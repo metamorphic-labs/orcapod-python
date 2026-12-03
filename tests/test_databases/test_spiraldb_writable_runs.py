@@ -15,7 +15,7 @@ import warnings
 import weakref
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Never, cast
 
 from typing_extensions import override
 
@@ -1768,7 +1768,7 @@ class _DeclaredPolling:
     def from_config(cls, config: dict[str, Any]) -> "_DeclaredPolling":
         raise NotImplementedError
 
-    def schema(self) -> pa.Schema:
+    def schema(self) -> pa.Schema | None:
         return self._table.schema
 
     async def poll(self, cursor: Any = None) -> bool:
@@ -1781,6 +1781,45 @@ class _DeclaredPolling:
 
     async def close(self) -> None:
         return None
+
+
+class _NeverPolled(_DeclaredPolling):
+    """A source that can declare its schema but must never be polled."""
+
+    def __init__(self, table: pa.Table, *, declare_schema: bool = True) -> None:
+        super().__init__(table)
+        self._declare_schema: bool = declare_schema
+
+    @override
+    def schema(self) -> pa.Schema | None:
+        return super().schema() if self._declare_schema else None
+
+    @override
+    async def poll(self, cursor: object = None) -> Never:
+        raise AssertionError("polled")
+
+    @override
+    async def fetch(self, cursor: object = None) -> Never:
+        raise AssertionError("fetched")
+
+
+@pytest.mark.parametrize("load_only", [False, True])
+def test_an_unpolled_source_cache_with_no_declared_schema_checks_path_depth(
+    load_only: bool,
+) -> None:
+    from orcapod.sources import PollingSource
+
+    deep = ConnectorArrowDatabase(_SQLiteForCachePathTests()).at(*"abcdefgh")
+    source = PollingSource(
+        _NeverPolled(_other_rows(), declare_schema=False),
+        tag_columns=["unit", "trial"],
+        record_id_columns=["unit", "trial"],
+    )
+    cached = CachedSource(source, label="deep cache", cache_database=deep)
+
+    with pytest.raises(ValueError, match=r"'deep cache'.*depth 11 exceeds maximum 10"):
+        node_run.preflight_run_writes([cached], load_only=load_only)
+    assert deep.list_table_paths() == []
 
 
 # Two arrangements of a polling source of two tags and three data columns: the table's
@@ -1864,6 +1903,10 @@ def test_bind_checks_the_replacement_content_scoped_path(
     attachment = node._pipeline_database  # pyright: ignore[reportPrivateUsage]
     assert attachment is not None
     assert attachment.base_path == ("replacement", JOB)
+
+    job.bind({slot.name: original})
+    assert job.sources[slot.name] is original
+    assert paths == [new_path, new_path]
 
 
 def _hash_source(n: int) -> ArrowTableSource:
@@ -1980,6 +2023,9 @@ def test_refused_candidate_does_not_fill_unbound_python_hash(
     monkeypatch.setattr(operator, "_pipeline_hash_cache", pipeline_memo)
 
     def check_path(_db: InMemoryArrowDatabase, _path: tuple[str, ...]) -> None:
+        # The earlier source consistency check can hash the replacement. Make
+        # its live memo cold again to detect writes made by the storage check.
+        replacement_memo.clear()
         _ = hash(slot)
         _ = operator.node_identity_path
         raise ValueError("candidate refused")
@@ -2175,10 +2221,9 @@ def test_refused_bind_preserves_bindings_and_corrected_retry_attaches_databases(
 
 
 @pytest.mark.usefixtures("root")
-@pytest.mark.parametrize(("entry", "kwargs"), PREFLIGHT_ENTRIES)
 @pytest.mark.parametrize("arrangement", sorted(POLLING_ARRANGEMENTS))
-def test_a_polling_sources_declared_unstorable_column_is_refused_before_writes(
-    entry: str, kwargs: dict[str, Any], arrangement: str
+def test_a_polling_sources_declared_unstorable_column_is_refused_at_attachment(
+    arrangement: str,
 ) -> None:
     """A polling source declaring ``large_list<duration[us]>`` feeds a logging
     operator on a writable SpiralDB database: its declared schema types the
@@ -2197,21 +2242,17 @@ def test_a_polling_sources_declared_unstorable_column_is_refused_before_writes(
     )
     database = _database()
 
-    class _NeverFetched(_DeclaredPolling):
-        async def fetch(self, cursor: Any = None) -> Any:
-            raise AssertionError("fetched")
-
     source = PollingSource(
-        _NeverFetched(table), tag_columns=tags, record_id_columns=tags
+        _NeverPolled(table), tag_columns=tags, record_id_columns=tags
     )
+    with PipelineJob(name=JOB, database=database) as job:
+        combine.pod(_cached(database, _rows()), label="first")
+        SelectDataColumns(selected)(source, label="second")
+
     with pytest.raises(UnstorableColumnError, match="payload"):
-        with PipelineJob(name=JOB, database=database) as job:
-            combine.pod(_cached(database, _rows()), label="first")
-            SelectDataColumns(selected)(source, label="second")
         job.nodes["second"].attach_databases(
             pipeline_database=database.at(JOB), cache_mode=CacheMode.LOG
         )
-        _start(job, entry, **kwargs)
     assert _database_tables() == [] and _lease_tables() == []
     assert calls == []
 

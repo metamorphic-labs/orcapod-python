@@ -428,6 +428,10 @@ class CachedSource(RootSource):
     # Cache path — scoped to source's content hash
     # -------------------------------------------------------------------------
 
+    def _automatic_unversioned_cache_path(self, node_component: str) -> tuple[str, ...]:
+        """Give the automatic path shape for a known or pending content hash."""
+        return self._cache_path_prefix + ("source", node_component)
+
     @property
     def _unversioned_cache_path(self) -> tuple[str, ...]:
         """The cache path without its layout component.
@@ -436,9 +440,8 @@ class CachedSource(RootSource):
         """
         if self._explicit_cache_path is not None:
             return self._explicit_cache_path
-        return self._cache_path_prefix + (
-            "source",
-            f"node:{self._source.content_hash().to_hex()}",
+        return self._automatic_unversioned_cache_path(
+            f"node:{self._source.content_hash().to_hex()}"
         )
 
     @property
@@ -472,24 +475,23 @@ class CachedSource(RootSource):
         # As every read of this source does first: a rebound wrapped source sets its
         # earlier cache path aside.
         _ = self._refresh_source_bindings()
-        if self._explicit_cache_path is None and schema_requires_io(
-            self._source, ColumnConfig()
-        ):
-            # The default path holds the source's content hash, which a source that
-            # knows no schema yet cannot give without reading; its columns are not
-            # known either.
-            return
-        path = self._cache_path_unless_set_aside()
-        if path is None:
-            # The run serves the live rows and writes no cache table.
-            return
+        schema_needs_io = schema_requires_io(self._source, ColumnConfig())
+        if self._explicit_cache_path is None and schema_needs_io:
+            # An unpolled source may have to fetch rows to compute its hash.
+            # The hash is one path component regardless of its value.
+            path = self._automatic_unversioned_cache_path("node:<pending>") + (
+                SOURCE_DB_SCHEMA_VERSION,
+            )
+        else:
+            path = self._cache_path_unless_set_aside()
+            if path is None:
+                # The run serves the live rows and writes no cache table.
+                return
         try:
             require_storable_record_path(database, lambda: path)
         except ValueError as exc:
             raise ValueError(f"Cached source {self.label!r}: {exc}") from exc
-        if schema_requires_io(self._source, ColumnConfig()) or not writable_connectors(
-            (database,)
-        ):
+        if schema_needs_io or not writable_connectors((database,)):
             return
         try:
             for schema in typed_arrow_schemas(self._source):
