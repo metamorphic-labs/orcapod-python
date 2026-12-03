@@ -11,9 +11,9 @@ attributes, source node access, and observer integration.
 
 from __future__ import annotations
 
+import json
 from typing import cast
 
-import networkx as nx
 import pyarrow as pa
 import pytest
 
@@ -489,24 +489,20 @@ class TestHashChainDetaching:
 
 class TestHashGraph:
     def test_graph_empty_before_context(self):
-        """pipeline.graph is an empty DiGraph before any with block."""
-        # Test the Pipeline object directly — no PipelineJob needed for this property check.
+        """An uncompiled pipeline exposes an empty label mapping."""
         pipeline = Pipeline(name="test")
-        assert isinstance(pipeline.graph, nx.DiGraph)
-        assert len(pipeline.graph.nodes) == 0
-        assert len(pipeline.graph.edges) == 0
+        assert pipeline.nodes == {}
+        with pytest.raises(RuntimeError, match="has not been compiled"):
+            _ = pipeline.dag
 
     def test_graph_has_edges_after_compile(self, pipeline_db):
-        """After a with block + compile, graph contains the right edges."""
+        """After compilation the DAG connects the labeled node to its sources."""
         src_a, src_b = _make_two_sources()
         job = PipelineJob(database=pipeline_db)
         with job:
             Join()(src_a, src_b, label="joiner")
         pipeline = job.pipeline
-        g = pipeline.graph
-        assert len(g.edges) > 0
-        joiner_hash = job.pipeline.nodes["joiner"].node_hash().to_string()
-        assert joiner_hash in g.nodes
+        assert len(pipeline.dag.predecessors(pipeline.nodes["joiner"])) == 2
 
     def test_graph_multi_node_has_more_edges_than_single_node(self, pipeline_db):
         """A pipeline with more nodes has more edges than one with fewer."""
@@ -517,14 +513,14 @@ class TestHashGraph:
         job1 = PipelineJob(database=pipeline_db)
         with job1:
             Join()(src_a, src_b, label="joiner")
-        edges_single = set(job1.pipeline.graph.edges)
+        edges_single = list(job1.pipeline.dag.edges())
         # Build two-node pipeline
         src_a2, src_b2 = _make_two_sources()
         job2 = PipelineJob(database=InMemoryArrowDatabase())
         with job2:
             joined = Join()(src_a2, src_b2, label="joiner")
             pod(joined, label="adder")
-        edges_double = set(job2.pipeline.graph.edges)
+        edges_double = list(job2.pipeline.dag.edges())
         assert len(edges_double) > len(edges_single)
 
     def test_graph_node_type_source(self, pipeline_db):
@@ -534,11 +530,8 @@ class TestHashGraph:
         with job:
             Join()(src_a, src_b, label="joiner")
         pipeline = job.pipeline
-        g = pipeline.graph
-        joiner_hash = pipeline.joiner.node_hash().to_string()
-        # Predecessors of joiner are source nodes
-        for src_hash in g.predecessors(joiner_hash):
-            assert g.nodes[src_hash].get("node_type") == "source"
+        for node in pipeline.dag.predecessors(pipeline.joiner):
+            assert node.node_type == "source"
 
     def test_graph_node_type_operator(self, pipeline_db):
         """Operator nodes have node_type='operator' after compile."""
@@ -547,8 +540,7 @@ class TestHashGraph:
         with job:
             Join()(src_a, src_b, label="joiner")
         pipeline = job.pipeline
-        joiner_hash = pipeline.joiner.node_hash().to_string()
-        assert pipeline.graph.nodes[joiner_hash].get("node_type") == "operator"
+        assert pipeline.nodes["joiner"].node_type == "operator"
 
     def test_graph_node_type_function(self, pipeline_db):
         """Function nodes have node_type='function' after compile."""
@@ -560,8 +552,7 @@ class TestHashGraph:
             joined = Join()(src_a, src_b)
             pod(joined, label="adder")
         pipeline = job.pipeline
-        adder_hash = pipeline.adder.node_hash().to_string()
-        assert pipeline.graph.nodes[adder_hash].get("node_type") == "function"
+        assert pipeline.nodes["adder"].node_type == "function"
 
     def test_graph_label_attribute(self, pipeline_db):
         """Labeled nodes carry their label in graph node attributes after compile."""
@@ -570,20 +561,26 @@ class TestHashGraph:
         with job:
             Join()(src_a, src_b, label="my_join")
         pipeline = job.pipeline
-        joiner_hash = pipeline.my_join.node_hash().to_string()
-        assert pipeline.graph.nodes[joiner_hash].get("label") == "my_join"
+        assert pipeline.nodes["my_join"].label == "my_join"
 
-    def test_graph_pipeline_hash_attribute(self, pipeline_db):
-        """Compiled nodes have pipeline_hash attribute set in the graph."""
+    def test_graph_pipeline_hash_attribute(self, pipeline_db, tmp_path):
+        """A compiled node's pipeline hash is recorded in the saved pipeline."""
         src_a, src_b = _make_two_sources()
         job = PipelineJob(database=pipeline_db)
         with job:
             Join()(src_a, src_b, label="joiner")
         pipeline = job.pipeline
-        joiner_hash = pipeline.joiner.node_hash().to_string()
-        stored_ph = pipeline.graph.nodes[joiner_hash].get("pipeline_hash")
-        assert stored_ph is not None
-        assert stored_ph == pipeline.joiner.pipeline_hash().to_string()
+        path = tmp_path / "pipeline.json"
+        pipeline.save(path)
+        saved = json.loads(path.read_text())
+        (descriptor,) = [
+            node for node in saved["nodes"].values() if node["label"] == "joiner"
+        ]
+        assert (
+            descriptor["pipeline_hash"] == pipeline.joiner.pipeline_hash().to_string()
+        )
+        loaded = Pipeline.load(path)
+        assert loaded.joiner.pipeline_hash() == pipeline.joiner.pipeline_hash()
 
 
 # ---------------------------------------------------------------------------

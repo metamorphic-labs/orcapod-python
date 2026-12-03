@@ -583,8 +583,18 @@ class FunctionNodeBase(StreamBase):
 
     @upstreams.setter
     def upstreams(self, value: tuple[StreamProtocol, ...]) -> None:
+        """Replace the node's input.
+
+        Raises:
+            ValueError: If ``value`` does not hold exactly one stream.
+            InconsistentSourceError: If a live pipeline or job captured this node as
+                an input and ``value`` holds another input (ITL-1848); nothing
+                changes.
+        """
         if len(value) != 1:
             raise ValueError("FunctionPod can only have one upstream")
+        if self._captured_rewire_is_noop(tuple(value)):
+            return
         with self._identity_lock:
             self._input_stream = value[0]
             invalidate_output_lineage()

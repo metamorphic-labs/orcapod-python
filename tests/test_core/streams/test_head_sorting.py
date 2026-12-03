@@ -451,3 +451,31 @@ def test_a_hash_column_named_like_a_system_tag_does_not_reorder_tied_rows() -> N
         assert shown.column("x").to_pylist() == [3, 1, 2]
         assert shown.column_names[-1] == ("_content_hash" if name is True else name)
         assert stream.head(2, columns=config).table.equals(shown.slice(0, 2))
+
+
+_MAP_TYPE = pa.map_(pa.int32(), pa.int32())
+
+
+@pytest.mark.parametrize("n", [0, 1])
+def test_sorted_head_with_a_row_hash_hashes_the_rows_of_a_held_stream(n: int) -> None:
+    """A stream holding its rows hashes every row for a sorted head, ``head(0)`` too.
+
+    A map value cannot be hashed, so ``as_table`` and the sorted head refuse it with
+    ``ValueError``, whatever ``n`` is; an unsorted ``head(0)`` assembles no row and
+    hashes none (review of PR 687 at 267a5edc, finding 2).
+    """
+    from orcapod.core.streams import ArrowTableStream
+
+    table = pa.table(
+        {"id": [2, 1], "x": pa.array([[(1, 2)], [(1, 2)]], type=_MAP_TYPE)}
+    )
+    stream = ArrowTableStream(table, tag_columns=["id"])
+    config = {"sort_by_tags": True, "content_hash": True}
+    with pytest.raises(ValueError, match="map"):
+        stream.as_table(columns=config)
+    with pytest.raises(ValueError, match="map"):
+        stream.head(n, columns=config)
+    shown = stream.head(0, columns={"sort_by_tags": True})
+    assert shown.table.num_rows == 0
+    assert shown.total_rows == 2
+    assert stream.head(0, columns={"content_hash": True}).table.num_rows == 0

@@ -22,6 +22,7 @@ import pyarrow as pa
 import pytest
 
 from orcapod import PipelineJob
+from orcapod.databases import spiraldb_connector as connector_module
 from orcapod.databases import (
     InMemoryArrowDatabase,
     SpiralDBConnector,
@@ -320,15 +321,19 @@ def test_each_read_resolves_once_and_reuses_its_client(
             else cast("list[int]", source.as_table()["k"].to_pylist())
         )
         assert sorted(keys) == expected
-        # No lookup, schema or schema-table read: the pinned handle is reused.
-        assert calls == {"scan": 1} | ({} if restricted or round_ else {"count": 1})
+        # No lookup, schema or schema-table read: the pinned handle is reused. Only a
+        # read that hands rows on before it ends counts first; as_table counts as it
+        # reads (ITL-1457).
+        counted = async_read and not restricted and not round_
+        assert calls == {"scan": 1} | ({"count": 1} if counted else {})
 
     calls.clear()
     head = source.head(1)
     assert head.table.num_rows == 1
     assert head.total_rows == 3
-    # The count was made by the reads above (or is made here, after a restricted read).
-    assert calls == {"scan": 1} | ({"count": 1} if restricted else {})
+    # The count was made by the reads above, or is made here.
+    counted = async_read and not restricted
+    assert calls == {"scan": 1} | ({} if counted else {"count": 1})
 
 
 @pytest.mark.parametrize(
@@ -485,12 +490,17 @@ def test_two_async_job_readers_use_the_restricted_sources_endpoint(
         with job:
             SelectColumns(["subject", "x"])(restricted, label="left")
             SelectColumns(["k", "x"])(restricted, label="right")
-        start = len(fake_spiral_sdk.scan_log)
+        start = len(fake_spiral_sdk.scan_log) + len(fake_spiral_sdk.count_log)
         job.run(orchestrator=AsyncPipelineOrchestrator())
         assert job.nodes["left"].as_table()["x"].to_pylist() == [14]
         assert job.nodes["right"].as_table()["x"].to_pylist() == [14]
-        # The async job fans one scan out to both readers of this source.
-        assert len(fake_spiral_sdk.scan_log) - start == 1
+        # The async job fans one scan out to both readers of this source. Both read
+        # only selected columns, so it is a scan of some columns (ITL-1798), which
+        # the fake logs beside its counts.
+        scans = len(fake_spiral_sdk.scan_log) + len(fake_spiral_sdk.count_log)
+        assert scans - start == 1
+        assert fake_spiral_sdk.count_log[-1].columns is not None
+        assert "y" not in fake_spiral_sdk.count_log[-1].columns
 
 
 @pytest.mark.parametrize("orchestrator", [None, AsyncPipelineOrchestrator])
@@ -507,14 +517,14 @@ def test_job_reuses_client_but_refreshes_table_each_run(
     calls.clear()
     job.run(orchestrator=runner)
     assert job.nodes["read"].as_table().num_rows == 3
-    # The run's check looks the table up once; its read reuses the pinned handle.
+    # The run's check looks the table up once; its read reuses the pinned handle. The
+    # sync run reads the whole table at once and counts as it reads (ITL-1457).
     assert calls == {
         "lookup": 1,
         "open_schemas": 1,
         "schema": 1,
-        "count": 1,
         "scan": 1,
-    }
+    } | ({"count": 1} if orchestrator is not None else {})
 
     calls.clear()
     job.run(orchestrator=runner)
@@ -798,3 +808,163 @@ def test_a_given_older_version_is_prepared_at_build(
     assert keys == [0, 1, 2]
     assert "schema" not in calls and "read_schemas" not in calls
     assert "open_schemas" not in calls and "lookup" not in calls
+
+
+# ----------------------------------------------- one client and schema table per process
+# ITL-1457: the sources of one process that use one service address and sign-in share an
+# SDK client, and the rows of a dataset's schema table are read once per snapshot of it.
+
+
+def _sdk_client(source: SpiralDBTableSource) -> object:
+    return source._connector()._client  # pyright: ignore[reportPrivateUsage]  # the test is about it
+
+
+@pytest.mark.parametrize("role", sorted(ROLES))
+def test_a_second_source_signs_in_and_reads_the_schema_table_no_more(
+    calls: collections.Counter[str], role: str
+) -> None:
+    first = _source(role)
+    calls.clear()
+    second = _source(role, record_id_columns=["k", "subject"])
+    # One snapshot check of the schema table remains: its open.
+    assert calls == {"lookup": 1, "schema": 1, "open_schemas": 1}
+    assert _sdk_client(first) is _sdk_client(second)
+    for source in (first, second):
+        sync, async_ = _sync_and_async_rows(source)
+        assert sorted(sync) == sorted(async_) == _expected_rows([0, 1, 2])
+    # Closing one source leaves the other's client and reads as they were.
+    first.close()
+    assert sorted(cast("list[int]", second.as_table()["k"].to_pylist())) == [0, 1, 2]
+
+
+def test_a_new_snapshot_of_the_schema_table_is_read_again(
+    calls: collections.Counter[str],
+) -> None:
+    first = _source("plain")
+    layout = _ARRANGED["layout"]
+    project = fake_spiral_sdk.ExternalProject(_PROJECT)
+    other = project.create_table("default.u", key_schema=_keys(["k"]))
+    other.write(_rows(layout, [5]))
+    other.record(_schema(layout))
+    calls.clear()
+    second = SpiralDBTableSource(
+        project_id=_PROJECT, table_name="u", tag_only_columns=True
+    )
+    # The schema table moved: its rows are read again, never served from the older one.
+    assert calls == {"lookup": 1, "schema": 1, "open_schemas": 1, "read_schemas": 1}
+    assert second.as_table()["k"].to_pylist() == [5]
+    assert first.check_for_new_data() is False
+
+
+def test_a_damaged_schema_table_is_refused_after_rows_were_kept(
+    calls: collections.Counter[str],
+) -> None:
+    _source("plain")
+    layout = _ARRANGED["layout"]
+    project = fake_spiral_sdk.ExternalProject(_PROJECT)
+    other = project.create_table("default.u", key_schema=_keys(["k"]))
+    other.write(_rows(layout, [5]))
+    # An interrupted migration: rows without a marker that fits them.
+    fake_spiral_sdk.migrate(_PROJECT, {"u": _schema(layout)}, complete=False)
+    for _ in range(2):
+        with pytest.raises(ValueError, match="does not fit its completion marker"):
+            _source("plain")
+
+
+def test_a_changed_environment_signs_in_again(
+    calls: collections.Counter[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = _source("plain")
+    monkeypatch.setenv("SPIRAL_TOKEN_TEST_ONLY", "another-account")
+    calls.clear()
+    second = _source("plain")
+    assert calls["client"] == 1
+    assert _sdk_client(first) is not _sdk_client(second)
+
+
+def test_a_client_whose_call_failed_is_given_to_no_new_source(
+    calls: collections.Counter[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = _source("plain")
+    original = fake_spiral_sdk.FakeClient.keyed_table
+
+    def failing(*args: Any, **kwargs: Any) -> Any:  # pyright: ignore[reportExplicitAny]
+        raise RuntimeError("status 503")
+
+    monkeypatch.setattr(fake_spiral_sdk.FakeClient, "keyed_table", failing)
+    with pytest.raises(RuntimeError, match="status 503"):
+        first.check_for_new_data()
+    monkeypatch.setattr(fake_spiral_sdk.FakeClient, "keyed_table", original)
+    calls.clear()
+    second = _source("plain")
+    assert calls["client"] == 1
+    assert _sdk_client(first) is not _sdk_client(second)
+    assert sorted(cast("list[int]", second.as_table()["k"].to_pylist())) == [0, 1, 2]
+
+
+def test_the_client_goes_with_the_last_source_that_uses_it(
+    calls: collections.Counter[str],
+) -> None:
+    first, second = _source("plain"), _source("plain")
+    client = weakref.ref(_sdk_client(first))
+    first.close()
+    gc.collect()
+    assert client() is not None
+    second.close()
+    gc.collect()
+    assert client() is None
+    calls.clear()
+    _source("plain")
+    assert calls["client"] == 1
+
+
+def test_sources_built_in_threads_share_one_client_and_read_alike(
+    calls: collections.Counter[str],
+) -> None:
+    anchor = _source("plain")  # holds the client, so the threads find it
+    built: list[SpiralDBTableSource] = []
+    errors: list[BaseException] = []
+    start = threading.Barrier(6)
+
+    def build() -> None:
+        try:
+            start.wait()
+            built.append(_source("data_tags"))
+        except BaseException as exc:  # pragma: no cover - reported below
+            errors.append(exc)
+
+    calls.clear()
+    threads = [threading.Thread(target=build) for _ in range(6)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == [] and len(built) == 6
+    assert calls["client"] == 0 and calls["read_schemas"] == 0
+    assert {id(_sdk_client(s)) for s in built} == {id(_sdk_client(anchor))}
+    for source in built:
+        sync, async_ = _sync_and_async_rows(source)
+        assert sorted(sync) == sorted(async_) == _expected_rows([0, 1, 2])
+
+
+def test_a_forked_child_keeps_no_client_or_rows_of_its_parent(
+    calls: collections.Counter[str],
+) -> None:
+    """The fork hook itself (``os.register_at_fork``): the child starts empty."""
+    source = _source("plain")
+    assert len(connector_module._clients) == 1  # pyright: ignore[reportPrivateUsage]
+    assert connector_module._kept_rows  # pyright: ignore[reportPrivateUsage]
+    clients, kept = connector_module._clients, connector_module._kept_rows  # pyright: ignore[reportPrivateUsage]
+    lock = connector_module._registry_lock  # pyright: ignore[reportPrivateUsage]
+    try:
+        connector_module._forget_in_child()  # pyright: ignore[reportPrivateUsage]
+        assert len(connector_module._clients) == 0  # pyright: ignore[reportPrivateUsage]
+        assert connector_module._kept_rows == {}  # pyright: ignore[reportPrivateUsage]
+        calls.clear()
+        _source("plain")
+        assert calls["client"] == 1 and calls["read_schemas"] == 1
+    finally:
+        connector_module._clients = clients  # pyright: ignore[reportPrivateUsage]
+        connector_module._kept_rows = kept  # pyright: ignore[reportPrivateUsage]
+        connector_module._registry_lock = lock  # pyright: ignore[reportPrivateUsage]
+    assert sorted(cast("list[int]", source.as_table()["k"].to_pylist())) == [0, 1, 2]
