@@ -12,6 +12,9 @@ differential (``dump.py``, ``compare.py``) runs it under both checkouts.
   unit and counted by a second function pod, with ``Batch``, ``MergeJoin``, ``SemiJoin``,
   ``PolarsFilter``, ``AddTags``, ``DropNulls``, ``MapData`` and ``Rejoin`` beside it, and a
   side effect at the end. Every operator of the stage-5 classification appears once.
+- ``wide``: stage 5a's batch region (ITL-1845): the spike table twice, more than one
+  source record batch with the stock dataset, through several unary operators (not
+  every kind: the public job tests of the batch region cover every unary operator).
 """
 
 from __future__ import annotations
@@ -166,7 +169,75 @@ def build_spikes(data_dir: Path, database: Any) -> Any:
     return job
 
 
+# How many times the wide fixture repeats the spike table: the stock dataset has
+# about 37,000 spikes, so two copies (about 73,000 rows) are more than one source
+# record batch (``SOURCE_BATCH_ROWS``, 65,536 rows).
+WIDE_COPIES = 2
+
+
+def wide_table(data_dir: Path) -> pa.Table:
+    """The spike table ``WIDE_COPIES`` times, each copy told apart by a ``copy`` tag
+    (0, 1, ...), copies in order, each in the spike table's order, in one chunk: the
+    source splits it at its own batch size (65,536 rows), not at the copies."""
+    spikes = spikes_table(data_dir)
+    copies = [
+        spikes.append_column(
+            pa.field("copy", pa.int64(), nullable=False),
+            pa.array([copy] * spikes.num_rows, pa.int64()),
+        )
+        for copy in range(WIDE_COPIES)
+    ]
+    return pa.concat_tables(copies).combine_chunks()
+
+
+def build_wide(data_dir: Path, database: Any) -> Any:
+    """Stage 5a's batch region (ITL-1845): the spike table twice (``wide_table``),
+    above 65,536 rows with the stock dataset so the in-memory source sends several
+    record batches, through several unary operators (not every kind; the public job
+    tests of the batch region cover every one), two chained, then a select and a
+    function node on several branches."""
+    from orcapod import PipelineJob, function_pod
+    from orcapod.sources import ArrowTableSource
+
+    spikes = ArrowTableSource(
+        wide_table(data_dir),
+        tag_columns=["copy", "subject_id", "session", "probe", "unit", "spike"],
+        tag_only_columns=True,
+        source_id="spikes",
+    )
+
+    @function_pod(output_keys="bin")
+    def time_bin(time_s: float) -> int:
+        return int(time_s // 10.0)
+
+    job = PipelineJob(name="itl1347_wide", database=database)
+    with job:
+        timed = spikes.select_data_columns(["time_s"], label="timed")
+        time_bin.pod(timed, label="binned")
+        early = spikes.filter(probe="imec0", label="probe0").select_data_columns(
+            ["time_s"], label="probe0_time"
+        )
+        time_bin.pod(early, label="probe0_binned")
+        fours = spikes.batch(batch_size=4, label="fours")
+        firsts = fours.index("time_s", 0, label="first_of_four")
+        time_bin.pod(
+            firsts.select_data_columns(["time_s"], label="first_time"),
+            label="first_binned",
+        )
+        spikes.batch(label="all_spikes")
+        spikes.group_by(
+            ["copy", "subject_id", "session", "probe", "unit"], label="per_unit"
+        )
+        spikes.map_data({"time_s": "t"}, label="renamed").add_tags(
+            study="itl1347", label="tagged"
+        ).drop_nulls(label="no_nulls")
+        spikes.tag_by("time_s", label="time_tagged")
+        spikes.drop_columns(["spike"], label="no_spike_index")
+    return job
+
+
 FIXTURES: dict[str, Callable[[Path, Any], Any]] = {
     "tutorial": build_tutorial,
     "spikes": build_spikes,
+    "wide": build_wide,
 }

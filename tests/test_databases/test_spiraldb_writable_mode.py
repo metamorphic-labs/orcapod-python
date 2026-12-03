@@ -13,6 +13,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 from collections.abc import Iterator
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
 
@@ -399,6 +400,57 @@ def test_a_column_the_codec_cannot_keep_is_named_by_require_storable() -> None:
     with pytest.raises(UnstorableColumnError, match="d"):
         db.require_storable(pa.schema([pa.field("d", pa.duration("s"))]))
     db.require_storable(rows(["r0"]).schema)
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize(
+    "logical",
+    [
+        pa.decimal32(9, 2),
+        pa.decimal64(18, 2),
+        pa.decimal128(38, 2),
+        pa.decimal256(76, 2),
+    ],
+)
+@pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize("nested", [False, True], ids=["column", "list-item"])
+def test_stored_decimal_precision_edges(logical: Any, sign: int, nested: bool) -> None:
+    db = ConnectorArrowDatabase(writable_connector())
+    boundary = 10**logical.precision
+    value = Decimal(f"{sign * (boundary - 1)}e-2")
+    expected = [[value]] if nested else [value]
+    logical_column = pa.array(
+        expected,
+        type=pa.large_list(logical) if nested else logical,
+    )
+    db.add_records(
+        RESULT,
+        rows(["edge"]).append_column("amount", logical_column),
+        record_id_column="__record_id",
+        flush=True,
+    )
+    read = db.get_all_records(RESULT, record_id_column="__record_id")
+    assert read is not None and read["amount"].to_pylist() == expected
+
+    table = _table(identity.spiral_table_name(RESULT))
+    physical = table.schema().field("amount").type
+    stored = physical.value_type if nested else physical
+    raw = (sign * boundary).to_bytes(stored.byte_width, "little", signed=True)
+    from_buffers: Any = pa.Array.from_buffers
+    bad = from_buffers(stored, 1, [None, pa.py_buffer(raw)])
+    if nested:
+        bad = pa.ListArray.from_arrays(pa.array([0, 1], pa.int32()), bad, type=physical)
+    table.append(
+        pa.table(
+            {
+                "__record_id": pa.array([b"edge"], pa.large_binary()),
+                "amount": bad,
+            }
+        )
+    )
+    with pytest.raises(OrcapodDatabaseReadError, match="column 'amount'") as raised:
+        _ = db.get_all_records(RESULT, record_id_column="__record_id")
+    assert isinstance(raised.value.__cause__, codec.StoredRowsError)
 
 
 def _make_table(name: str, metadata: dict[str, bytes], *, with_rows: bool) -> None:

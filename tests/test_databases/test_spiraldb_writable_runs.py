@@ -15,7 +15,7 @@ import warnings
 import weakref
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Never, cast
 
 from typing_extensions import override
 
@@ -23,13 +23,18 @@ import pyarrow as pa
 import pytest
 
 from orcapod import PipelineJob, function_pod
+from orcapod.core.nodes.function_node import FunctionJobNode
+from orcapod.core.nodes.operator_node import OperatorJobNode
+from orcapod.core.nodes.source_node import SourceJobNode, SourceNode
 from orcapod.core.operators import SelectDataColumns
-from orcapod.core.sources.cached_source import CachedSource
+from orcapod.core.sources.cached_source import CachedSource, SOURCE_RECORDED_AT_COL
+from orcapod.core.streams.base import typed_zero_row_table
 from orcapod.databases import (
     ConnectorArrowDatabase,
     DeltaTableDatabase,
     InMemoryArrowDatabase,
     SpiralDBConnector,
+    SQLiteConnector,
 )
 from orcapod.contexts import get_default_context
 from orcapod.databases import (
@@ -42,14 +47,20 @@ from orcapod.databases import (
 from orcapod.databases.extension_aware_database import ExtensionAwareDatabase
 from orcapod.databases.spiraldb_write_scope import database_writes, take_lease
 from orcapod.databases.store_table_names import is_spiral_lease_table_name
-from orcapod.errors import RowFailuresWarning, SpiralDBLeaseRequiredError
+from orcapod.errors import (
+    RowFailuresWarning,
+    SpiralDBLeaseRequiredError,
+    UnboundSourceError,
+    UnstorableColumnError,
+)
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.pipeline import node_run
+from orcapod.pipeline.execution_context import ExecutionContext
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.side_effects import InvocationContext, SideEffectPod, sink_pod
 from orcapod.sources import ArrowTableSource
 from orcapod.protocols.core_protocols import StreamProtocol
-from orcapod.types import CacheMode, ColumnConfig
+from orcapod.types import CacheMode, ColumnConfig, ContentHash
 from tests.test_databases import fake_spiral_sdk as fake
 
 pytestmark = [
@@ -233,6 +244,68 @@ LEASES = {"sync": 1, "async orchestrator": 1, "run_async": 1, "node run": 2}
 
 
 # ------------------------------------------------------------ every table kind
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ["sync", "run_async"])
+def test_overdeep_pipeline_path_is_refused_before_writes(entry: str) -> None:
+    database = _database().at("a", "b", "c", "d", "e")
+    with pytest.raises(ValueError, match=r"combine.*depth \d+ exceeds maximum 10"):
+        _run(_job(database, result_database=_database("results")), entry)
+    assert _database_tables() == [] and _lease_tables() == []
+    assert calls == []
+
+
+def test_sqlite_job_checks_the_pipeline_path_at_compile_time() -> None:
+    database = ConnectorArrowDatabase(SQLiteConnector()).at("a", "b", "c", "d", "e")
+    with pytest.raises(ValueError, match=r"combine.*depth \d+ exceeds maximum 10"):
+        with PipelineJob(
+            name=JOB, database=database, result_database=InMemoryArrowDatabase()
+        ):
+            combine.pod(_other_source(), label="combine")
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ["sync", "run_async"])
+@pytest.mark.parametrize("storage", ["source cache", "pipeline tag", "operator cache"])
+@pytest.mark.parametrize(
+    ("name", "values"),
+    [
+        ("elapsed", pa.array([1, 2, 3], type=pa.duration("us"))),
+        ("digest", pa.array([b"ab", b"cd", b"ef"], type=pa.binary(2))),
+    ],
+)
+def test_unsupported_job_column_is_refused_before_writes(
+    entry: str, storage: str, name: str, values: pa.Array[Any]
+) -> None:
+    database = _database()
+    tags = ["unit", "trial"]
+    if storage == "pipeline tag":
+        tags.append(name)
+    with pytest.raises(UnstorableColumnError, match=name):
+        with PipelineJob(name=JOB, database=database) as job:
+            combine.pod(_cached(database, _rows()), label="first")
+            source = ArrowTableSource(
+                _rows().append_column(name, values),
+                tag_columns=tags,
+                tag_only_columns=True,
+                source_id="other_trials",
+            )
+            if storage == "source cache":
+                combine.pod(
+                    CachedSource(source, cache_database=database), label="second"
+                )
+            elif storage == "pipeline tag":
+                combine.pod(source, label="second")
+            else:
+                SelectDataColumns(["x", name])(source, label="second")
+        if storage == "operator cache":
+            job.nodes["second"].attach_databases(
+                pipeline_database=database.at(JOB), cache_mode=CacheMode.LOG
+            )
+        _run(job, entry)
+    assert _database_tables() == [] and _lease_tables() == []
+    assert calls == []
 
 
 @pytest.mark.usefixtures("root")
@@ -778,7 +851,8 @@ def test_a_failed_release_after_a_failed_run_is_noted_on_its_error(
 def test_a_database_write_outside_a_run_is_refused_before_anything() -> None:
     spiral_db = _database()
     with pytest.raises(
-        SpiralDBLeaseRequiredError, match="through the connectors of a job run"
+        SpiralDBLeaseRequiredError,
+        match=r"through the connectors of a job run \(job\.run\(\)",
     ):
         _ = _cached(spiral_db, _rows()).as_table()
     spiral_db.add_records(
@@ -2165,3 +2239,857 @@ def test_an_ambiguous_batch_reply_publishes_the_accepted_prefix(
         10,
     ]
     assert referenced_totals(tables) == [6, 8, 10]
+
+
+# ------------------------------------- review of 4715effe3: one preflight (ITL-1871)
+
+# An entry and its keyword arguments: every way a run starts, load-only included.
+PREFLIGHT_ENTRIES = [
+    ("sync", {}),
+    ("run_async", {}),
+    ("second node", {}),
+    ("sync", {"load_only": True}),
+    ("run_async", {"load_only": True}),
+]
+
+
+def _start(job: PipelineJob, entry: str, **kwargs: Any) -> Any:
+    """Start a run of ``job`` by ``entry``: ``job.run``, ``run_async``, or the run of
+    the node labelled ``second`` (``"second node"``), with ``kwargs`` (``load_only``)."""
+    if entry == "second node":
+        return job.nodes["second"].run(**kwargs)
+    return _run(job, entry, **kwargs)
+
+
+def _other_rows() -> pa.Table:
+    """A second table of two tags and two data columns, a source of its own."""
+    rows = _rows()
+    return rows.set_column(
+        2, rows.schema.field("x"), pa.array([10, 20, 30], pa.int64())
+    )
+
+
+def _other_source() -> ArrowTableSource:
+    return ArrowTableSource(
+        _other_rows(),
+        tag_columns=["unit", "trial"],
+        tag_only_columns=True,
+        source_id="other_trials",
+        record_id_columns=["unit", "trial"],
+    )
+
+
+class _SQLiteForCachePathTests(SQLiteConnector):
+    """Allow cache construction so the test reaches the path check before any write."""
+
+    @override
+    def unstorable_column_reason(
+        self, name: str, arrow_type: pa.DataType, *, primary_key: bool
+    ) -> str | None:
+        if name == SOURCE_RECORDED_AT_COL:
+            return None
+        return super().unstorable_column_reason(
+            name, arrow_type, primary_key=primary_key
+        )
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize(("entry", "kwargs"), PREFLIGHT_ENTRIES)
+def test_an_overdeep_sql_cache_path_is_refused_before_any_lease_or_write(
+    entry: str, kwargs: dict[str, Any]
+) -> None:
+    """A cached source whose cache is on a SQL connector database too deep for its
+    path is refused by the run's preflight, naming the cached source, before any
+    lease is taken or any table written, in a job that also writes a writable
+    SpiralDB database."""
+    database = _database()
+    deep = ConnectorArrowDatabase(_SQLiteForCachePathTests()).at(*"abcdefgh")
+    with PipelineJob(name=JOB, database=database) as job:
+        combine.pod(_cached(database, _rows()), label="first")
+        combine.pod(
+            CachedSource(_other_source(), label="deep cache", cache_database=deep),
+            label="second",
+        )
+    with pytest.raises(ValueError, match=r"'deep cache'.*depth 11 exceeds maximum 10"):
+        _start(job, entry, **kwargs)
+    assert _database_tables() == [] and _lease_tables() == []
+    assert deep.list_table_paths() == []
+    assert calls == []
+
+
+@pytest.mark.parametrize(("entry", "kwargs"), PREFLIGHT_ENTRIES)
+def test_an_overdeep_sql_cache_path_is_refused_without_a_writable_database(
+    tmp_path: Path, entry: str, kwargs: dict[str, Any]
+) -> None:
+    """The same refusal on a job with no SpiralDB database at all: the preflight does
+    not depend on a writable SpiralDB connector existing."""
+    calls.clear()
+    database = DeltaTableDatabase(tmp_path / "delta")
+    deep = ConnectorArrowDatabase(_SQLiteForCachePathTests()).at(*"abcdefgh")
+    with PipelineJob(name=JOB, database=database) as job:
+        combine.pod(_cached(database, _rows()), label="first")
+        combine.pod(
+            CachedSource(_other_source(), label="deep cache", cache_database=deep),
+            label="second",
+        )
+    with pytest.raises(ValueError, match=r"'deep cache'.*depth 11 exceeds maximum 10"):
+        _start(job, entry, **kwargs)
+    assert database.list_table_paths() == []
+    assert deep.list_table_paths() == []
+    assert calls == []
+
+
+def _second_pod(cache: str, database: Any) -> Any:
+    """A second function over the first's outputs, caching in ``database``."""
+
+    def second(total: int, ratio: float) -> tuple[float, float]:
+        return total + ratio, total - ratio
+
+    return function_pod(output_keys=("sum", "difference"), **{cache: database})(second)
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("cache", ["result_database", "pod_cache_database"])
+@pytest.mark.parametrize("backend", ["writable SpiralDB", "SQLite"])
+def test_an_overdeep_function_result_path_is_refused_before_any_write(
+    cache: str, backend: str
+) -> None:
+    """A function's own result database (``result_database`` or ``pod_cache_database``)
+    too deep for the result table's path (six components under a base of five) is
+    refused with the job's own result database, naming the node, before anything is
+    computed or written."""
+    database = _database()
+    if backend == "SQLite":
+        own: Any = ConnectorArrowDatabase(SQLiteConnector())
+    else:
+        own = _database("own")
+    pod = _second_pod(cache, own.at(*"abcde"))
+    with pytest.raises(ValueError, match=r"'second'.*depth 11 exceeds maximum 10"):
+        with PipelineJob(name=JOB, database=database) as job:
+            first = combine.pod(_cached(database, _rows()), label="first")
+            pod.pod(first, label="second")
+        _ = job.run()
+    assert _database_tables() == [] and _lease_tables() == []
+    assert own.list_table_paths() == []
+    assert calls == []
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ["sync", "run_async", "select node"])
+@pytest.mark.parametrize("cache", ["result_database", "pod_cache_database"])
+@pytest.mark.parametrize(
+    "selected",
+    [("sum", "difference"), ("difference", "sum")],
+    ids=["given", "reversed"],
+)
+def test_an_overdeep_result_path_of_a_pod_built_outside_the_job_is_refused(
+    entry: str, cache: str, selected: tuple[str, str]
+) -> None:
+    """A function pod stream built outside the job and passed in caches in a database
+    too deep for its result table: the run's preflight refuses it, naming the stream,
+    before any lease is taken or anything computed or written, whichever order its
+    two selected data columns are named in."""
+    database = _database()
+    own = _database("own")
+    outside = _second_pod(cache, own.at(*"abcde")).pod(
+        combine.pod(_other_source(), label="outside first"), label="outside second"
+    )
+    with PipelineJob(name=JOB, database=database) as job:
+        combine.pod(_cached(database, _rows()), label="first")
+        SelectDataColumns(list(selected))(outside, label="select")
+    with pytest.raises(
+        ValueError, match=r"Stream 'outside second'.*depth 11 exceeds maximum 10"
+    ):
+        if entry == "select node":
+            _ = job.nodes["select"].run()
+        else:
+            _run(job, entry)
+    assert _database_tables() == [] and _database_tables("own") == []
+    assert _lease_tables() == [] and _lease_tables("own") == []
+    assert calls == []
+
+
+class _DeclaredPolling:
+    """A polling implementation declaring an Arrow schema, fetching one batch."""
+
+    def __init__(self, table: pa.Table) -> None:
+        self._table = table
+
+    def identity(self) -> Any:
+        return ("declared-polling", 1)
+
+    def to_config(self) -> dict[str, Any] | None:
+        return None
+
+    @classmethod
+    def from_config(cls, config: dict[str, Any]) -> "_DeclaredPolling":
+        raise NotImplementedError
+
+    def schema(self) -> pa.Schema | None:
+        return self._table.schema
+
+    async def poll(self, cursor: Any = None) -> bool:
+        return cursor is None
+
+    async def fetch(self, cursor: Any = None) -> Any:
+        from orcapod.types import Cursor
+
+        return Cursor.now(1), self._table
+
+    async def close(self) -> None:
+        return None
+
+
+class _NeverPolled(_DeclaredPolling):
+    """A source that can declare its schema but must never be polled."""
+
+    def __init__(self, table: pa.Table, *, declare_schema: bool = True) -> None:
+        super().__init__(table)
+        self._declare_schema: bool = declare_schema
+
+    @override
+    def schema(self) -> pa.Schema | None:
+        return super().schema() if self._declare_schema else None
+
+    @override
+    async def poll(self, cursor: object = None) -> Never:
+        raise AssertionError("polled")
+
+    @override
+    async def fetch(self, cursor: object = None) -> Never:
+        raise AssertionError("fetched")
+
+
+@pytest.mark.parametrize("load_only", [False, True])
+def test_an_unpolled_source_cache_with_no_declared_schema_checks_path_depth(
+    load_only: bool,
+) -> None:
+    from orcapod.sources import PollingSource
+
+    deep = ConnectorArrowDatabase(_SQLiteForCachePathTests()).at(*"abcdefgh")
+    source = PollingSource(
+        _NeverPolled(_other_rows(), declare_schema=False),
+        tag_columns=["unit", "trial"],
+        record_id_columns=["unit", "trial"],
+    )
+    cached = CachedSource(source, label="deep cache", cache_database=deep)
+
+    with pytest.raises(ValueError, match=r"'deep cache'.*depth 11 exceeds maximum 10"):
+        node_run.preflight_run_writes([cached], load_only=load_only)
+    assert deep.list_table_paths() == []
+
+
+# Two arrangements of a polling source of two tags and three data columns: the table's
+# column order, the tag order and the order of the two selected data columns.
+POLLING_ARRANGEMENTS = {
+    "given": (False, ["unit", "trial"], ["x", "payload"]),
+    "reordered": (True, ["trial", "unit"], ["payload", "x"]),
+}
+
+
+def _arranged(table: pa.Table, reverse: bool) -> pa.Table:
+    """``table`` with its columns in reverse order when ``reverse``."""
+    return table.select(list(reversed(table.column_names))) if reverse else table
+
+
+@pytest.mark.parametrize("kind", ["function", "operator"])
+def test_bind_checks_the_replacement_content_scoped_path(
+    kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The candidate path policy sees the replacement source's instance hash."""
+    original = ArrowTableSource(
+        _rows(), tag_columns=["unit", "trial"], tag_only_columns=True, source_id="old"
+    )
+    replacement = ArrowTableSource(
+        _rows(2), tag_columns=["unit", "trial"], tag_only_columns=True, source_id="new"
+    )
+    old_database = InMemoryArrowDatabase()
+    database = InMemoryArrowDatabase().at("replacement")
+    with PipelineJob(name=JOB, database=old_database) as job:
+        if kind == "function":
+            combine.pod(original, label="checked")
+        else:
+            SelectDataColumns(["x", "y"])(original, label="checked")
+
+    slot = next(node for node in job.nodes.values() if isinstance(node, SourceJobNode))
+    node = job.nodes["checked"]
+    assert isinstance(node, (FunctionJobNode, OperatorJobNode))
+    if isinstance(node, OperatorJobNode):
+        node.attach_databases(old_database.at(JOB), cache_mode=CacheMode.LOG)
+    monkeypatch.setattr(node, "_table_scope", "content_hash")
+    monkeypatch.setattr(node, "_node_identity_path_cache", None)
+    old_path = node.node_identity_path
+    old_attachment = node._pipeline_database  # pyright: ignore[reportPrivateUsage]
+    old_generation = slot.binding_generation
+    old_modified = slot.last_modified
+    paths: list[tuple[str, ...]] = []
+    refuse_new_path = True
+
+    def check_path(db: InMemoryArrowDatabase, record_path: tuple[str, ...]) -> None:
+        identity_path = record_path[:-1]
+        if not any(part.startswith("instance:") for part in identity_path):
+            return
+        assert db.base_path == ("replacement", JOB)
+        paths.append(identity_path)
+        if refuse_new_path and identity_path != old_path:
+            raise ValueError("replacement path refused")
+
+    monkeypatch.setattr(
+        InMemoryArrowDatabase, "require_storable_path", check_path, raising=False
+    )
+    with pytest.raises(ValueError, match=r"Node 'checked': replacement path refused"):
+        job.bind({slot.name: replacement}, database)
+
+    assert job.database is old_database
+    assert job.sources[slot.name] is original
+    assert slot.bound_source is original
+    assert slot.binding_generation == old_generation
+    assert slot.last_modified == old_modified
+    assert node.node_identity_path == old_path
+    assert node._pipeline_database is old_attachment  # pyright: ignore[reportPrivateUsage]
+
+    refuse_new_path = False
+    job.bind({slot.name: replacement}, database)
+    assert job.database is database
+    assert job.sources[slot.name] is replacement
+    assert slot.bound_source is replacement
+    assert slot.binding_generation == old_generation + 1
+    new_path = node.node_identity_path
+    assert new_path != old_path
+    assert paths == [new_path, new_path]
+    attachment = node._pipeline_database  # pyright: ignore[reportPrivateUsage]
+    assert attachment is not None
+    assert attachment.base_path == ("replacement", JOB)
+
+    job.bind({slot.name: original})
+    assert job.sources[slot.name] is original
+    assert paths == [new_path, new_path]
+
+
+def _hash_source(n: int) -> ArrowTableSource:
+    """Make a distinct source with the same declared schema."""
+    return ArrowTableSource(
+        _rows(n),
+        tag_columns=["unit", "trial"],
+        tag_only_columns=True,
+        source_id=f"input-{n}",
+    )
+
+
+def _job_for_binding_hashes(
+    source: ArrowTableSource, monkeypatch: pytest.MonkeyPatch
+) -> tuple[PipelineJob, SourceJobNode, OperatorJobNode]:
+    """Build a slot feeding a content-scoped operator and a downstream function."""
+    database = InMemoryArrowDatabase()
+    with PipelineJob(name=JOB, database=database) as job:
+        declaration = SourceNode(
+            "input", *source.output_schema(), arrow_schemas=source.arrow_schemas
+        )
+        selected = SelectDataColumns(["x", "y"])(declaration, label="selected")
+        combine.pod(selected, label="out")
+
+    slot = next(node for node in job.nodes.values() if isinstance(node, SourceJobNode))
+    job.bind({slot.name: source})
+    operator = job.nodes["selected"]
+    assert isinstance(operator, OperatorJobNode)
+    operator.attach_databases(database.at(JOB), cache_mode=CacheMode.LOG)
+    monkeypatch.setattr(operator, "_table_scope", "content_hash")
+    monkeypatch.setattr(operator, "_node_identity_path_cache", None)
+    return job, slot, operator
+
+
+def _binding_hashes(job: PipelineJob, slot: SourceJobNode) -> tuple[object, ...]:
+    """Read the public hashes and identity chains across the job."""
+    return tuple(
+        (
+            node.pipeline_hash(),
+            node.content_hash(),
+            node.name_chain(),
+            node.source_chain(),
+            node.node_hash(),
+            hash(node),
+        )
+        for node in (slot, job.nodes["selected"], job.nodes["out"])
+    )
+
+
+@pytest.mark.parametrize("prime", [False, True], ids=["cold", "warm"])
+def test_bind_hashes_match_fresh_jobs(
+    monkeypatch: pytest.MonkeyPatch, prime: bool
+) -> None:
+    """Check candidate identity and compare live hashes after refusal and acceptance."""
+    original, replacement = _hash_source(3), _hash_source(2)
+    fresh_a, slot_a, operator_a = _job_for_binding_hashes(_hash_source(3), monkeypatch)
+    fresh_b, slot_b, operator_b = _job_for_binding_hashes(_hash_source(2), monkeypatch)
+    expected_a = _binding_hashes(fresh_a, slot_a)
+    expected_b = _binding_hashes(fresh_b, slot_b)
+    job, slot, operator = _job_for_binding_hashes(original, monkeypatch)
+    if prime:
+        assert _binding_hashes(job, slot) == expected_a
+
+    refuse = True
+    candidate_reads: list[tuple[object, ...]] = []
+    candidate_paths: list[tuple[str, ...]] = []
+
+    def check_path(_db: InMemoryArrowDatabase, path: tuple[str, ...]) -> None:
+        if any(part.startswith("instance:") for part in path):
+            candidate_paths.append(path[:-1])
+            assert slot == slot_b
+            candidate_reads.append(_binding_hashes(job, slot))
+            if refuse:
+                raise ValueError("candidate refused")
+
+    monkeypatch.setattr(
+        InMemoryArrowDatabase, "require_storable_path", check_path, raising=False
+    )
+    database = InMemoryArrowDatabase()
+    with pytest.raises(ValueError, match="candidate refused"):
+        job.bind({slot.name: replacement}, database)
+    assert slot.bound_source is original
+    assert _binding_hashes(job, slot) == expected_a
+    assert operator.node_identity_path == operator_a.node_identity_path
+
+    refuse = False
+    job.bind({slot.name: replacement}, database)
+    assert slot.bound_source is replacement
+    assert _binding_hashes(job, slot) == expected_b
+    assert operator.node_identity_path == operator_b.node_identity_path
+    assert candidate_paths == [operator_b.node_identity_path] * 2
+    assert candidate_reads == [expected_b] * 2
+
+    job.bind({slot.name: original})
+    assert _binding_hashes(job, slot) == expected_a
+
+
+def test_refused_candidate_does_not_fill_unbound_python_hash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A structural path check leaves an unbound slot's Python hash intact."""
+    original, replacement = _hash_source(3), _hash_source(2)
+    _, fresh_slot, _ = _job_for_binding_hashes(original, monkeypatch)
+    fresh_slot.bound_source = None
+    expected = hash(fresh_slot)
+    job, slot, operator = _job_for_binding_hashes(original, monkeypatch)
+    slot.bound_source = None
+    monkeypatch.setattr(operator, "_table_scope", "pipeline_hash")
+    slot_memo: dict[str, ContentHash] = {}
+    replacement_memo: dict[str, ContentHash] = {}
+    pipeline_memo: dict[str, ContentHash] = {}
+    monkeypatch.setattr(slot, "_content_hash_cache", slot_memo)
+    monkeypatch.setattr(replacement, "_content_hash_cache", replacement_memo)
+    monkeypatch.setattr(operator, "_pipeline_hash_cache", pipeline_memo)
+
+    def check_path(_db: InMemoryArrowDatabase, _path: tuple[str, ...]) -> None:
+        # The earlier source consistency check can hash the replacement. Make
+        # its live memo cold again to detect writes made by the storage check.
+        replacement_memo.clear()
+        _ = hash(slot)
+        _ = operator.node_identity_path
+        raise ValueError("candidate refused")
+
+    monkeypatch.setattr(
+        InMemoryArrowDatabase, "require_storable_path", check_path, raising=False
+    )
+    with pytest.raises(ValueError, match="candidate refused"):
+        job.bind({slot.name: replacement}, InMemoryArrowDatabase())
+    assert slot.bound_source is None
+    assert slot_memo == replacement_memo == pipeline_memo == {}
+    assert operator._node_identity_path_cache is None  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(UnboundSourceError):
+        _ = slot.content_hash()
+    assert hash(slot) == expected
+
+
+class _StreamProxy:
+    """Expose the stream protocol through a wrapper with no base-class ancestry."""
+
+    def __init__(self, source: ArrowTableSource) -> None:
+        self._source = source
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._source, name)
+
+
+@pytest.mark.parametrize("wrap_replacement", [False, True], ids=["concrete", "proxy"])
+def test_refused_candidate_preserves_protocol_binding_python_hash(
+    monkeypatch: pytest.MonkeyPatch, wrap_replacement: bool
+) -> None:
+    """Refusing a replacement preserves the Python hash of a protocol-backed slot."""
+    original, replacement = _hash_source(3), _hash_source(2)
+    # The proxy forwards the protocol dynamically via __getattr__.
+    wrapped = cast(StreamProtocol, cast(object, _StreamProxy(original)))
+    candidate = (
+        cast(StreamProtocol, cast(object, _StreamProxy(replacement)))
+        if wrap_replacement
+        else replacement
+    )
+    job, slot, _ = _job_for_binding_hashes(original, monkeypatch)
+    job.bind({slot.name: wrapped})
+    fresh, fresh_slot, _ = _job_for_binding_hashes(original, monkeypatch)
+    fresh.bind({fresh_slot.name: wrapped})
+    expected = hash(fresh_slot)
+    candidate_job, candidate_slot, _ = _job_for_binding_hashes(replacement, monkeypatch)
+    candidate_job.bind({candidate_slot.name: candidate})
+    expected_candidate = hash(candidate_slot)
+    slot_memo: dict[str, ContentHash] = {}
+    monkeypatch.setattr(slot, "_content_hash_cache", slot_memo)
+
+    def check_path(_db: InMemoryArrowDatabase, path: tuple[str, ...]) -> None:
+        if any(part.startswith("instance:") for part in path):
+            assert slot == candidate_slot
+            assert hash(slot) == expected_candidate
+            raise ValueError("candidate refused")
+
+    monkeypatch.setattr(
+        InMemoryArrowDatabase, "require_storable_path", check_path, raising=False
+    )
+    with pytest.raises(ValueError, match="candidate refused"):
+        job.bind({slot.name: candidate}, InMemoryArrowDatabase())
+    assert slot.bound_source is wrapped
+    assert slot_memo == {}
+    assert hash(slot) == expected
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ["sync", "run_async"])
+@pytest.mark.parametrize("order", [("first", "second"), ("second", "first")])
+def test_refused_bind_preserves_bindings_and_corrected_retry_attaches_databases(
+    entry: str, order: tuple[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A storage refusal at the second operator leaves both slots and attachments intact."""
+
+    def source(source_id: str, table: pa.Table) -> ArrowTableSource:
+        tags = ["unit", "trial"]
+        if order[0] == "second":
+            table = _arranged(table, True)
+            tags.reverse()
+        return ArrowTableSource(
+            table,
+            tag_columns=tags,
+            tag_only_columns=True,
+            source_id=source_id,
+        )
+
+    table = _rows()
+    originals = {name: source(name, table) for name in order}
+    marked_field = table.schema.field("x").with_metadata({b"output": b"duration"})
+    unsupported = source(
+        "unsupported",
+        table.set_column(table.schema.get_field_index("x"), marked_field, table["x"]),
+    )
+    corrected: dict[str, StreamProtocol] = {
+        name: source(f"{name}-corrected", table) for name in order
+    }
+    old_database = InMemoryArrowDatabase()
+    old_result_database = InMemoryArrowDatabase()
+    old_context = ExecutionContext()
+    database = _database()
+    result_database = InMemoryArrowDatabase()
+    context = ExecutionContext()
+    with PipelineJob(
+        name=JOB,
+        database=old_database,
+        result_database=old_result_database,
+        execution_context=old_context,
+    ) as job:
+        for name, original in originals.items():
+            SelectDataColumns(["x", "y"])(original, label=f"select-{name}")
+        combine.pod(originals["first"], label="combined")
+
+    slots = {
+        node.name: node
+        for node in job.nodes.values()
+        if isinstance(node, SourceJobNode)
+    }
+    assert set(slots) == set(order)
+    operators = {
+        node.label.removeprefix("select-"): node
+        for node in job.nodes.values()
+        if isinstance(node, OperatorJobNode)
+    }
+    checked_order = tuple(operators)
+    assert set(checked_order) == set(order)
+    old_attachment = old_database.at(JOB)
+    old_state = {
+        name: (
+            slot.binding_generation,
+            slot.last_modified,
+            operators[name].content_hash(),
+        )
+        for name, slot in slots.items()
+    }
+    checked: list[str] = []
+    for name, node in operators.items():
+        node.attach_databases(old_attachment, cache_mode=CacheMode.LOG)
+        monkeypatch.setattr(originals[name], "_typed_zero_row_table", lambda: None)
+
+        # Arrow metadata changes the synthetic output without changing slot fit.
+        def predict_output(
+            slot: SourceJobNode = slots[name],
+            normal: Callable[[], pa.Table | None] = node._typed_zero_row_table,  # pyright: ignore[reportPrivateUsage]
+        ) -> pa.Table | None:
+            zero_rows = typed_zero_row_table(slot)
+            if zero_rows is None:
+                return None
+            checked.append(slot.name)
+            if zero_rows.schema.field("x").metadata == {b"output": b"duration"}:
+                return pa.schema(
+                    [pa.field("x", pa.large_list(pa.duration("us")))]
+                ).empty_table()
+            return normal()
+
+        monkeypatch.setattr(node, "_typed_zero_row_table", predict_output)
+
+    refused = checked_order[-1]
+    proposed = dict(corrected)
+    proposed[refused] = unsupported
+    with pytest.raises(UnstorableColumnError, match=f"select-{refused}.*'x'"):
+        job.bind(proposed, database, context, result_database=result_database)
+
+    assert tuple(checked) == checked_order
+    assert job.database is old_database
+    assert job.result_database is old_result_database
+    assert job.execution_context is old_context
+    for name, slot in slots.items():
+        node = operators[name]
+        assert job.sources[name] is originals[name]
+        assert slot.bound_source is originals[name]
+        assert (slot.binding_generation, slot.last_modified, node.content_hash()) == (
+            old_state[name]
+        )
+        assert node._pipeline_database is old_attachment  # pyright: ignore[reportPrivateUsage]
+
+    job.bind(corrected, database, context, result_database=result_database)
+    assert job.database is database
+    assert job.result_database is result_database
+    assert job.execution_context is context
+    for name, slot in slots.items():
+        assert job.sources[name] is corrected[name]
+        assert slot.bound_source is corrected[name]
+        assert slot.binding_generation == old_state[name][0] + 1
+        attachment = operators[name]._pipeline_database  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(attachment, ConnectorArrowDatabase)
+        assert attachment.base_path == (JOB,)
+    _run(job, entry)
+    assert _database_tables()
+    assert result_database.list_table_paths()
+    assert old_database.list_table_paths() == []
+    assert old_result_database.list_table_paths() == []
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("arrangement", sorted(POLLING_ARRANGEMENTS))
+def test_a_polling_sources_declared_unstorable_column_is_refused_at_attachment(
+    arrangement: str,
+) -> None:
+    """A polling source declaring ``large_list<duration[us]>`` feeds a logging
+    operator on a writable SpiralDB database: its declared schema types the
+    operator's output before any poll, so attaching the cache refuses the column,
+    and nothing is polled, leased or written, in either arrangement of its tags and
+    data columns."""
+    reverse, tags, selected = POLLING_ARRANGEMENTS[arrangement]
+    from orcapod.sources import PollingSource
+
+    payload = pa.array([[1], [2, 3], []], type=pa.large_list(pa.duration("us")))
+    table = _arranged(
+        _rows().append_column(
+            pa.field("payload", payload.type, nullable=False), payload
+        ),
+        reverse,
+    )
+    database = _database()
+
+    source = PollingSource(
+        _NeverPolled(table), tag_columns=tags, record_id_columns=tags
+    )
+    with PipelineJob(name=JOB, database=database) as job:
+        combine.pod(_cached(database, _rows()), label="first")
+        SelectDataColumns(selected)(source, label="second")
+
+    with pytest.raises(UnstorableColumnError, match="payload"):
+        job.nodes["second"].attach_databases(
+            pipeline_database=database.at(JOB), cache_mode=CacheMode.LOG
+        )
+    assert _database_tables() == [] and _lease_tables() == []
+    assert calls == []
+
+
+@pytest.mark.parametrize("arrangement", sorted(POLLING_ARRANGEMENTS))
+def test_a_polling_sources_zero_row_table_before_a_poll_is_its_declared_one(
+    arrangement: str,
+) -> None:
+    """Before its first poll a polling source with a declared Arrow schema gives the
+    zero-row table its first poll gives (types, nullability, every column group),
+    and the same public ``arrow_schema()`` (column by column; column order is
+    presentation), without polling, in either arrangement of its tags and data
+    columns."""
+    from orcapod.core.streams.base import typed_zero_row_table
+    from orcapod.sources import PollingSource
+
+    reverse, tags, _ = POLLING_ARRANGEMENTS[arrangement]
+    payload = pa.array([[1], [2, 3], []], type=pa.large_list(pa.int32()))
+    table = _arranged(
+        _rows().append_column(
+            pa.field("payload", payload.type, nullable=False), payload
+        ),
+        reverse,
+    )
+
+    class _CountedPolling(_DeclaredPolling):
+        fetched = 0
+
+        async def fetch(self, cursor: Any = None) -> Any:
+            _CountedPolling.fetched += 1
+            return await super().fetch(cursor)
+
+    def build() -> PollingSource[int]:
+        return PollingSource(
+            _CountedPolling(table), tag_columns=tags, record_id_columns=tags
+        )
+
+    unpolled = build()
+    before = typed_zero_row_table(unpolled)
+    declared = unpolled.arrow_schema()
+    assert _CountedPolling.fetched == 0
+    polled = build()
+    _ = polled.as_table()
+    after = typed_zero_row_table(polled)
+    assert before is not None and after is not None
+    assert before.schema == after.schema
+    fetched = polled.arrow_schema()
+    assert {f.name: f for f in declared} == {f.name: f for f in fetched}
+    assert set(declared.names) >= {*tags, "x", "y", "payload"}
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("cache", ["result_database", "pod_cache_database"])
+@pytest.mark.parametrize("backend", ["writable SpiralDB", "SQLite"])
+def test_an_overdeep_result_path_of_a_standalone_function_node_is_refused(
+    cache: str, backend: str
+) -> None:
+    """A function job node built on its own (no pipeline, no ephemeral database),
+    whose function caches in a database too deep for its result table, is refused by
+    its run's preflight, naming the node and the depth, before any lease is taken,
+    the function called or any table written (its input's cache included)."""
+    from orcapod.core.nodes.function_node import FunctionJobNode
+
+    if backend == "SQLite":
+        root_database: Any = ConnectorArrowDatabase(SQLiteConnector())
+        cache_database = InMemoryArrowDatabase()
+    else:
+        root_database = _database("own")
+        cache_database = root_database
+    node = FunctionJobNode(
+        function_pod=_second_pod(cache, root_database.at(*"abcde")).pod,
+        input_stream=combine.pod(_cached(cache_database, _rows())),
+        label="standalone",
+    )
+    with pytest.raises(
+        ValueError, match=r"Node 'standalone'.*depth 11 exceeds maximum 10"
+    ):
+        _ = node.run()
+    assert root_database.list_table_paths() == []
+    assert cache_database.list_table_paths() == []
+    assert _database_tables("own") == [] and _lease_tables("own") == []
+    assert calls == []
+
+
+# ------------------- review of 16ca64e4a: the preflight and a set-aside cache path
+
+
+def _origin_job(rows: pa.Table, tags: list[str]) -> PipelineJob:
+    """A job whose ``combine`` node reads a rebindable slot ``trials`` over ``rows``,
+    run once, so its node's stored results can be wrapped in a cached source."""
+    from orcapod import Pipeline, SourceNode
+
+    source = ArrowTableSource(
+        rows, tag_columns=tags, tag_only_columns=True, source_id="trials"
+    )
+    with Pipeline(name="origin") as pipeline:
+        combine.pod(SourceNode.from_stream(source, name="trials"), label="combine")
+    job = PipelineJob.from_pipeline(
+        pipeline, database=InMemoryArrowDatabase(), sources={"trials": source}
+    )
+    _ = job.run()
+    return job
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ["sync", "run_async"])
+@pytest.mark.parametrize("unstorable", ["overdeep SQLite path", "SpiralDB column"])
+def test_a_cache_path_set_aside_by_a_rebind_is_not_checked_by_the_preflight(
+    entry: str, unstorable: str
+) -> None:
+    """A cached source over another job's stored results, with a fixed cache path its
+    database cannot store (a path too deep for a SQLite database; a duration tag on a
+    writable SpiralDB database). Its cache path is used once (a direct read, which
+    fails at the write), then the
+    origin's slot is rebound, which sets that path aside: the source serves the live
+    rows and writes no cache table. A run over it completes as it did before the
+    preflight existed, and nothing is written to the set-aside path; without the
+    rebind the same run is refused, and a direct read fails at its write as it
+    always did."""
+    rows = _rows().append_column(
+        pa.field("elapsed", pa.duration("us"), nullable=False),
+        pa.array([1, 2, 3], type=pa.duration("us")),
+    )
+    tags = ["unit", "elapsed", "trial"]
+    origin = _origin_job(rows, tags)
+
+    def build() -> tuple[CachedSource, Any, PipelineJob]:
+        from orcapod import Pipeline, SourceNode
+
+        if unstorable == "overdeep SQLite path":
+            cache: Any = ConnectorArrowDatabase(_SQLiteForCachePathTests()).at(
+                *"abcdefghi"
+            )
+        else:
+            cache = _database("cache")
+        cached = CachedSource(
+            origin.nodes["combine"].as_source(),
+            cache_database=cache,
+            cache_path=("stored",),
+            label="cached results",
+        )
+        with Pipeline(name="reader") as pipeline:
+            slot = SourceNode.from_stream(cached, name="stored")
+            SelectDataColumns(["ratio", "total"])(slot, label="selected")
+        job = PipelineJob.from_pipeline(
+            pipeline, database=InMemoryArrowDatabase(), sources={"stored": cached}
+        )
+        return cached, cache, job
+
+    error = (
+        ValueError if unstorable == "overdeep SQLite path" else UnstorableColumnError
+    )
+    # Without a rebind the run would write the cache table: refused before writes.
+    _, cache, job = build()
+    with pytest.raises(error, match="cached results|elapsed"):
+        _ = _run(job, entry)
+    assert cache.list_table_paths() == []
+
+    # A direct read uses the cache path, and fails at its write as before.
+    cached, cache, job = build()
+    with pytest.raises(error, match="exceeds maximum|elapsed"):
+        _ = cached.as_table()
+    other = rows.set_column(
+        rows.column_names.index("x"),
+        rows.schema.field("x"),
+        pa.array([10, 20, 30], pa.int64()),
+    )
+    origin.bind(
+        sources={
+            "trials": ArrowTableSource(
+                other, tag_columns=tags, tag_only_columns=True, source_id="trials"
+            )
+        }
+    )
+    _ = origin.run()
+    _ = _run(job, entry)
+    # The live rows: every result stored for the origin node, both bindings.
+    stored = origin.nodes["combine"].as_source().as_table()["total"].to_pylist()
+    totals = job.nodes["selected"].as_table()["total"].to_pylist()
+    assert sorted(totals) == sorted(stored) and len(totals) == 6
+    assert cache.list_table_paths() == []
+    if unstorable == "SpiralDB column":
+        assert _database_tables("cache") == []

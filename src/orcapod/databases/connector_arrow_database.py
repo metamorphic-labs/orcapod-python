@@ -396,13 +396,17 @@ class ConnectorArrowDatabase:
             raise ValueError("record_path cannot be empty")
         if self._spiral_connector is not None:
             refuse_other_format_path(record_path)
-        if len(self._path_prefix) + len(record_path) > self.max_hierarchy_depth:
-            raise ValueError(
-                f"record_path depth {len(record_path)} exceeds maximum "
-                f"{self.max_hierarchy_depth - len(self._path_prefix)} "
-                f"(base_path uses {len(self._path_prefix)} components)"
-            )
         self._validate_path_components(record_path)
+        self.require_storable_path(record_path)
+
+    def require_storable_path(self, record_path: tuple[str, ...]) -> None:
+        """Refuse a record path whose full depth exceeds this database's limit."""
+        full_path = self.base_path + record_path
+        if len(full_path) > self.max_hierarchy_depth:
+            raise ValueError(
+                f"record_path depth {len(full_path)} exceeds maximum "
+                f"{self.max_hierarchy_depth} for {'/'.join(full_path)!r}"
+            )
 
     @staticmethod
     def _validate_path_components(path: tuple[str, ...]) -> None:

@@ -331,6 +331,7 @@ class Batch(UnaryOperator):
             await super().async_execute_batches(inputs, output)
             return
         (channel,) = inputs
+        streams = channel.batch_streams()
         try:
             waiting: list[pa.RecordBatch] = []
             rows = 0
@@ -347,14 +348,14 @@ class Batch(UnaryOperator):
                 arrived = concatenate_batches(waiting)
                 assert arrived is not None  # they hold rows
                 await self._send_processed(
-                    arrived.slice(0, full).to_batches(), channel.stream, output
+                    arrived.slice(0, full).to_batches(), streams, output
                 )
                 waiting = arrived.slice(full).to_batches()
                 rows -= full
             # The rows left over are fewer than one batch: the sync rule decides
             # whether they make a last one.
             if rows:
-                await self._send_processed(waiting, channel.stream, output)
+                await self._send_processed(waiting, streams, output)
         except BaseException as error:
             output.fail(error)
             await close_inputs(inputs, error)

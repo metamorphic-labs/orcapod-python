@@ -212,6 +212,15 @@ def _pod_result_databases(node: Any) -> list[Any]:
     (``set_ephemeral_database``, through the pod that writes it). Not the job's result
     database (``_databases``); not committed at the end of a run, only leased.
     """
+    return [getattr(owner, "result_database", None) for owner in _result_owners(node)]
+
+
+def _result_owners(node: Any) -> list[Any]:
+    """The pods and data functions under ``node`` that may own a result database.
+
+    Each has ``result_database`` (``None`` when it writes none) and, when it has one,
+    the ``record_path`` of its result table. See ``_pod_result_databases``.
+    """
     found: list[Any] = []
     pods: list[Any] = [
         getattr(node, "_function_pod", None),
@@ -223,14 +232,33 @@ def _pod_result_databases(node: Any) -> list[Any]:
         if pod is None or id(pod) in visited:
             continue
         visited.add(id(pod))
-        found.append(getattr(pod, "result_database", None))
+        found.append(pod)
         pods.append(getattr(pod, "_function_pod", None))  # a wrapping pod's inner pod
         function = getattr(pod, "data_function", None)
         while function is not None and id(function) not in visited:
             visited.add(id(function))
-            found.append(getattr(function, "result_database", None))
+            found.append(function)
             function = getattr(function, "_data_function", None)  # a wrapper's inner
     return found
+
+
+def _require_storable_result_paths(stream: Any) -> None:
+    """Refuse a function pod stream or function job node whose result table paths are
+    deeper than their databases allow (ITL-1871).
+
+    Every result database the stream's or node's own pods write (``_result_owners``)
+    is checked; the caller names the stream or node. Nothing is read or written.
+
+    Raises:
+        ValueError: If a result table's path is deeper than its database allows.
+    """
+    from orcapod.contexts.stored import require_storable_record_path
+
+    for owner in _result_owners(stream):
+        database = getattr(owner, "result_database", None)
+        if database is None:
+            continue
+        require_storable_record_path(database, lambda: owner.record_path)  # noqa: B023  # called at once
 
 
 def _job_name(node: Any) -> str:
@@ -293,26 +321,30 @@ def run_sources(streams: Iterable[Any]) -> list[Any]:
     return found
 
 
-def _source_side_databases(streams: Iterable[Any], *, load_only: bool) -> list[Any]:
-    """The databases written by what feeds ``streams`` from outside the job's nodes,
-    through bound sources, wrapped sources and streams.
+def _source_side_streams(
+    streams: Iterable[Any], *, load_only: bool
+) -> list[tuple[Any, bool]]:
+    """What feeds ``streams`` from outside the job's nodes, through bound sources,
+    wrapped sources and streams, each with whether a run reads its pods.
 
-    The cache of every ``CachedSource`` (written when it is checked, and a run checks
-    every source it finds, ``check_sources``), and the result databases of every
-    function pod stream a run reads (a stream built outside the job and bound to a
-    slot computes, and writes its pod's caches, when the run reads it;
-    ``_pod_result_databases``). Behind an ``ArrowTableStream`` no pod is read: the
-    table holds its rows, whatever its ``upstreams`` name (ITL-1121), so only the
-    caches of the sources there are collected. A load-only run reads no function pod
-    stream (``refuse_unloadable_inputs`` refuses one), so it leases none of their
-    databases: the refusal is the error it gives, never a busy lease. Each stream is
-    visited at most twice, behind a table and not (linear in the size of the graph).
+    A run checks every source it finds (``check_sources``), so the cache of every
+    ``CachedSource`` met is written. A function pod stream a run reads (a stream
+    built outside the job and bound to a slot, or passed into a step) computes, and
+    writes its pod's caches, when the run reads it. Behind an ``ArrowTableStream`` no
+    pod is read: the table holds its rows, whatever its ``upstreams`` name (ITL-1121).
+    A load-only run reads no function pod stream (``refuse_unloadable_inputs`` refuses
+    one). A job node's own pods are not counted here (``write_scope_databases``). Each
+    stream is visited at most twice, behind a table and not (linear in the size of the
+    graph).
+
+    Returns:
+        Each stream met (job nodes' bound sources in place of the nodes) and whether
+        a run reads its pods, in the order met.
     """
     from orcapod.core.nodes.source_node import SourceJobNode
-    from orcapod.core.sources.cached_source import CachedSource
     from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 
-    found: list[Any] = []
+    found: list[tuple[Any, bool]] = []
     visited: set[tuple[int, bool]] = set()
     pending: deque[tuple[Any, bool]] = deque((stream, False) for stream in streams)
     while pending:
@@ -324,16 +356,72 @@ def _source_side_databases(streams: Iterable[Any], *, load_only: bool) -> list[A
             if stream.bound_source is not None:
                 pending.append((stream.bound_source, behind_table))
             continue
-        if isinstance(stream, CachedSource):
-            found.append(stream._cache_database)  # pyright: ignore[reportPrivateUsage]  # the database a run must hold the lease of
-        if not load_only and not behind_table and not _is_job_node(stream):
-            # A job node's pods: ``write_scope_databases``.
-            found.extend(db for db in _pod_result_databases(stream) if db is not None)
+        reads_pods = not load_only and not behind_table and not _is_job_node(stream)
+        found.append((stream, reads_pods))
         behind = behind_table or isinstance(stream, ArrowTableStream)
         inputs = getattr(stream, "live_source_inputs", None)
         pending.extend((each, behind) for each in inputs or ())
         pending.extend((each, behind) for each in getattr(stream, "upstreams", ()))
     return found
+
+
+def _source_side_databases(streams: Iterable[Any], *, load_only: bool) -> list[Any]:
+    """The databases written by what feeds ``streams`` from outside the job's nodes
+    (``_source_side_streams``): the cache of every ``CachedSource`` and the result
+    databases of every function pod stream a run reads (``_pod_result_databases``).
+    """
+    from orcapod.core.sources.cached_source import CachedSource
+
+    found: list[Any] = []
+    for stream, reads_pods in _source_side_streams(streams, load_only=load_only):
+        if isinstance(stream, CachedSource):
+            found.append(stream._cache_database)  # pyright: ignore[reportPrivateUsage]  # the database a run must hold the lease of
+        if reads_pods:
+            found.extend(db for db in _pod_result_databases(stream) if db is not None)
+    return found
+
+
+def preflight_run_writes(streams: Sequence[Any], *, load_only: bool) -> None:
+    """Refuse a run that would write a table its database cannot store, before it takes
+    a lease, checks a source or writes anything (ITL-1871).
+
+    Whatever the backends, and whether or not a writable SpiralDB connector exists:
+    every cache table of a ``CachedSource`` the run checks
+    (``CachedSource.require_storable_cache``) and every result table of a function pod
+    stream outside the job the run reads (``_require_storable_result_paths``), found by
+    the walk the writer leases use (``_source_side_streams``), and, for a full run, the
+    result tables of every job node's own pods (``function_pod(result_database=)``,
+    ``pod_cache_database``, an ephemeral result database): a job checks them when it
+    attaches its databases (``require_storable_tables``), a job node built on its own
+    only here. Nothing is read or written.
+
+    Args:
+        streams: The nodes of the run, or the node whose ``run()`` it is.
+        load_only: Whether the run is load-only.
+
+    Raises:
+        ValueError: If a table's path is deeper than its database allows, naming the
+            cached source, stream or node.
+        UnstorableColumnError: If a writable SpiralDB cache cannot store a column.
+    """
+    from orcapod.core.sources.cached_source import CachedSource
+
+    if not load_only:
+        # A job node's pods are also checked when a job attaches its databases, but a
+        # job node built on its own (no pipeline, no ephemeral database) never is.
+        for node in _job_nodes_under(streams):
+            try:
+                _require_storable_result_paths(node)
+            except ValueError as exc:
+                raise ValueError(f"Node {node.label!r}: {exc}") from exc
+    for stream, reads_pods in _source_side_streams(streams, load_only=load_only):
+        if isinstance(stream, CachedSource):
+            stream.require_storable_cache()
+        if reads_pods:
+            try:
+                _require_storable_result_paths(stream)
+            except ValueError as exc:
+                raise ValueError(f"Stream {stream.label!r}: {exc}") from exc
 
 
 def _job_nodes_under(targets: Iterable[Any]) -> list[Any]:
@@ -406,7 +494,8 @@ def database_write_scope(
     whose source check would read an input that computes or delivers is refused first
     (``refuse_unloadable_source_checks``). When no writable
     SpiralDB connector exists in the process, no run can write one: nothing is walked
-    and the scope holds nothing.
+    for leases and the scope holds nothing. Either way, the run's preflight first
+    refuses a table its database cannot store (``preflight_run_writes``).
 
     Args:
         streams: The nodes of the run, or the node whose ``run()`` it is.
@@ -419,7 +508,9 @@ def database_write_scope(
         The context manager that holds the leases.
 
     Raises:
-        ValueError: As ``refuse_unloadable_source_checks``, for a load-only run.
+        ValueError: As ``refuse_unloadable_source_checks``, for a load-only run; as
+            ``preflight_run_writes``.
+        UnstorableColumnError: As ``preflight_run_writes``.
     """
     from orcapod.databases.spiraldb_writable_registry import any_writable_connector
 
@@ -427,6 +518,8 @@ def database_write_scope(
         # Before any lease is taken or source checked: a load-only run never reads an
         # input that computes or delivers, also through a source's live inputs.
         refuse_unloadable_source_checks(streams)
+    # The run's preflight, whatever the backends (ITL-1871), before a lease is taken.
+    preflight_run_writes(streams, load_only=load_only)
     if not any_writable_connector():
         return contextlib.nullcontext()
     from orcapod.databases.spiraldb_write_scope import database_writes

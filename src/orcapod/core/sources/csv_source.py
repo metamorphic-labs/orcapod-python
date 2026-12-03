@@ -6,13 +6,19 @@ import math
 import os
 import re
 from collections.abc import Collection
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 import pyarrow as pa
 from typing_extensions import override
 
 from orcapod.core.data_tags import TagOnlyColumns, source_data_tags
-from orcapod.core.sources.base import RootSource, saved_tag_only_columns
+from orcapod.core.sources.base import (
+    RootSource,
+    require_local_path,
+    resolved_local_path,
+    saved_tag_only_columns,
+    source_path_text,
+)
 from orcapod.core.sources.reload import keep_nullable_columns, same_rows
 from orcapod.core.sources.source_ids import location_source_name
 from orcapod.core.sources.stream_builder import (
@@ -174,7 +180,40 @@ def _refuse_overflow(values: pa.ChunkedArray[Any], texts: pa.ChunkedArray[Any]) 
                 )
 
 
-def _read_declared(path: str, schema: pa.Schema) -> pa.Table:
+_Compression = Literal["bz2", "gzip", "lz4", "zstd"]
+
+_COMPRESSION_SUFFIXES: dict[str, _Compression] = {
+    ".bz2": "bz2",
+    ".gz": "gzip",
+    ".lz4": "lz4",
+    ".zst": "zstd",
+}
+"""The suffixes pyarrow reads as a compression when it opens a file by its name."""
+
+
+def _compression_of(name: str) -> _Compression | None:
+    """Return the compression pyarrow would detect from a file's name, or ``None``.
+
+    The name the user supplied decides it, not the name of the file a symbolic link
+    resolves to: the file is opened at its resolved location, but decompressed as
+    its supplied name says.
+    """
+    for suffix, compression in _COMPRESSION_SUFFIXES.items():
+        if name.endswith(suffix):  # case-sensitive, as pyarrow's detection is
+            return compression
+    return None
+
+
+def _open_csv(path: str, name: str) -> pa.NativeFile:
+    """Open the file at ``path``, decompressed as its supplied ``name`` says."""
+    compression = _compression_of(name)
+    file = pa.OSFile(path, "r")
+    if compression is None:
+        return file
+    return pa.CompressedInputStream(file, compression)
+
+
+def _read_declared(path: str, name: str, schema: pa.Schema) -> pa.Table:
     """Read a CSV file with every column parsed as ``schema`` declares it (ITL-1322).
 
     The text of each cell is parsed as its column's declared type; nothing is
@@ -187,8 +226,8 @@ def _read_declared(path: str, schema: pa.Schema) -> pa.Table:
     - Any other column: pyarrow's null markers (an empty field, ``NA``, ``null``,
       ``N/A``, ``NaN`` and the rest of ``ConvertOptions().null_values``) are null.
 
-    The file is read once into memory (decompressed as the reader would from its
-    name) and every parse reads that one snapshot, so a file replaced meanwhile
+    The file at ``path`` is read once into memory (decompressed as the reader
+    would from ``name``, the path as supplied) and every parse reads that one snapshot, so a file replaced meanwhile
     cannot mix two versions. pyarrow's null list applies to a whole parse, so a file
     with both classes of columns is parsed twice with one set of read and parse
     options, the text-like columns the second time, and the row counts are compared.
@@ -210,7 +249,7 @@ def _read_declared(path: str, schema: pa.Schema) -> pa.Table:
     import pyarrow.csv as pa_csv
 
     # Check the same snapshot the typed parser will receive.
-    with pa.input_stream(path) as stream:
+    with _open_csv(path, name) as stream:
         data = stream.read()
     _require_csv_header_names(pa.BufferReader(data))
     reader_types: dict[str, pa.DataType] = {}
@@ -342,7 +381,7 @@ class CSVSource(RootSource):
 
     def __init__(
         self,
-        file_path: str,
+        file_path: str | os.PathLike[str],
         tag_columns: str | Collection[str] = (),
         record_id_columns: str | Collection[str] | None = None,
         source_id: str | None = None,
@@ -351,16 +390,18 @@ class CSVSource(RootSource):
         tag_only_columns: TagOnlyColumns = (),
         **kwargs: Any,
     ) -> None:
+        self._file_path = source_path_text(file_path)
+        require_local_path(self._file_path)
         super().__init__(source_id=source_id, **kwargs)
         if self._source_name is None:
             # A default name is where the data lives, not a name the user gave: it is
             # not checked for a start shaped like a source id (ITL-1425).
-            self._source_name = location_source_name(str(file_path))
+            self._source_name = location_source_name(self._file_path)
 
-        self._file_path = file_path
-        # Every later read (a check, ITL-1102) opens the file found now, whatever the
-        # working directory is then.
-        self._access_path = os.path.abspath(file_path)
+        # The first read and every later one (a check, ITL-1102) open the file the
+        # path names now, symbolic links followed, whatever the working directory is
+        # then.
+        self._access_path = resolved_local_path(self._file_path)
         self._schema = schema
         self._tag_columns: Collection[str] = _normalize_column_list(tag_columns)
         self._record_id_columns = normalize_record_id_columns(record_id_columns)
@@ -397,8 +438,10 @@ class CSVSource(RootSource):
         import pyarrow.csv as pa_csv
 
         if self._schema is None:
-            _require_csv_header_names(pa.input_stream(self._access_path))
-            table: pa.Table = pa_csv.read_csv(self._access_path)
+            # Opened at the resolved location, decompressed as the supplied name says.
+            _require_csv_header_names(_open_csv(self._access_path, self._file_path))
+            with _open_csv(self._access_path, self._file_path) as stream:
+                table: pa.Table = pa_csv.read_csv(stream)  # pyright: ignore[reportArgumentType]  # pyarrow reads a NativeFile; its stubs name only paths and IO
             require_source_column_names(table.column_names)
             require_supported_nullable_types(table.schema)
             return table.cast(arrow_utils.infer_schema_nullable(table))
@@ -406,7 +449,7 @@ class CSVSource(RootSource):
         require_supported_nullable_types(self._schema)
         require_live_logical_types(self._schema)
         try:
-            return _read_declared(self._access_path, self._schema)
+            return _read_declared(self._access_path, self._file_path, self._schema)
         except ValueError as exc:  # pyarrow's ArrowInvalid is a ValueError
             # The reader names a column by its position in the file, which is the
             # schema's field order (a schema names every column, in order).

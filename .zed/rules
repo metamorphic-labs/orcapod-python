@@ -1242,9 +1242,9 @@ these preimages anywhere else.
   The type rule is the pure function
   `schema_utils.token_layers_fit`; `token_shape_violations` lists the violating columns and
   `token_shape_error` words the `InputValidationError`, which names the token column, the
-  data column and both types. Never loosen it. NOT covered: a record batch sent into an
-  `OutputChannel` (the channels are not wired into nodes; the stream `result()` builds is
-  checked; the follow-up is ITL-1526), and a `Data` built by hand outside a stream. The null check reads the
+  data column and both types. Never loosen it. A record batch sent into an
+  `OutputChannel` is checked by the same rule, per batch, after its token types are settled
+  (ITL-1845, in part ITL-1526). NOT covered: a `Data` built by hand outside a stream. The null check reads the
   validity of EVERY list level of a list-typed token column (`schema_utils.null_list_level`:
   the null count of each level's arrays, no value), and the error says at which level (0 is the
   token itself). A typed zero-row table and a plain string token are unaffected. No
@@ -1621,7 +1621,7 @@ data. The rules:
   datagrams' Arrow tables (as_table()), never from as_dict() values, and take the data
   context from those datagrams (data_context_key). Add new async operators to
   tests/test_core/operators/test_async_sync_equivalence.py.
-- Record-batch channels (ITL-1347, ITL-1362; not wired into nodes or orchestrators yet):
+- Record-batch channels (ITL-1347, ITL-1362; wired into the async batch region, ITL-1845):
   InputChannel (core/streams/record_batch_input.py) and OutputChannel
   (core/record_batch_channels.py) carry a stream's rows as Arrow record batches; operators see
   them only through the protocols RecordBatchInput / RecordBatchOutput of
@@ -1647,6 +1647,31 @@ data. The rules:
   Batch with a size has its own form, grouping rows by arrival. A new operator whose output
   rows each come from one input row declares ROW_BY_ROW; write no other per-operator batch
   code.
+  The async orchestrator's batch region (stage 5a, ITL-1845; _batch_region): bound snapshot
+  source job nodes (the StreamBase default async_iter_data, or a source that answers
+  snapshot_batch_streams(), a required SourceProtocol member every source kind and wrapper
+  answers for itself: never probe it) and library unary operator job nodes whose one input is
+  a region node with declared Arrow types send record batches (async_execute_batches of
+  SourceNodeBase and OperatorJobNode, with main's hook placement, LOG, REPLAY, zero-row keep
+  and failure handling). Every other node (joins, function, side-effect, held, polling) keeps
+  the row form and gets rows from the boundary adapter _rows_from_batches, batch by batch,
+  which turns an UpstreamFailedError into a normal row-channel close. A region producer that
+  fails calls output.fail(error), so its readers raise at the failure point and a region LOG
+  node never stores a partial result; failure selection skips UpstreamFailedError. An output
+  channel and its readers share one BatchStreams (static_output_pod.py): the description is
+  derived once per channel, never per batch; read it when wiring, inside
+  shared_zero_row_memo().
+  A source with its own async_iter_data joins only where its batches are read exactly as
+  snapshot_batch_streams gives them, asked once when the region is decided, before it is
+  wired (SourceJobNode.region_snapshot_batches; the streams are what it sends), and only
+  when one class defines both its async_iter_data and its snapshot_batch_streams; None
+  keeps it on main's row route, its own reader; never read it whole in place of that reader. Every region
+  output holds its end (OutputChannel(hold_end=True)) until its node's work after the last
+  batch (kept output, LOG store, modified time, end hook) returned; the orchestrator then
+  calls release_end(), so a failure there reaches readers as UpstreamFailedError, never
+  as a normal end. A region node that sent no row is collected as the sync route collects
+  it (rows_on_read([], node)). A source keeps the whole batches of a narrowed whole read
+  only when the run collects results (keep_whole).
 - A Python declaration with a `float32` or `float16` dict key or set element raises
   `NarrowFloatKeyError` (ITL-1591, D16, D25 and D41). Narrowing can turn two distinct
   keys or elements into one stored value and lose an entry. The check in
