@@ -300,8 +300,9 @@ def test_each_existing_table_is_identified_once_per_run(
     assert len(tables) == counts["open by name"] == 5
     assert counts["key schema read"] == 5
     assert counts["metadata read"] == 5
+    # Cold cache freshness checks make one additional projected source-table read.
     assert (
-        counts["open by id"] <= {"new row": 10, "held rerun": 5, "REPLAY": 4}[scenario]
+        counts["open by id"] <= {"new row": 11, "held rerun": 6, "REPLAY": 5}[scenario]
     )
     assert counts["key read"] <= 2
 
