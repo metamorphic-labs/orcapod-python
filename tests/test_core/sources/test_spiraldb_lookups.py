@@ -242,15 +242,18 @@ def test_an_unchanged_check_reuses_the_pinned_schema(
     assert sorted(sync) == sorted(async_) == _expected_rows([0, 1, 2, 3])
 
 
+@pytest.mark.parametrize("already_historical", [False, True])
 @pytest.mark.parametrize("role", sorted(ROLES))
 def test_a_check_of_a_given_version_reuses_its_snapshot(
-    calls: collections.Counter[str], role: str
+    calls: collections.Counter[str], role: str, already_historical: bool
 ) -> None:
     """ITL-1791: a source built with ``asof`` keeps its version's handle and schema
     across checks, also once the table has a newer version; its record is read again."""
-    source = _source(role, asof=1)
     table = fake_spiral_sdk.ExternalProject(_PROJECT).table("default.t")
-    table.write(_rows(_ARRANGED["layout"], [3]))
+    if already_historical:
+        table.write(_rows(_ARRANGED["layout"], [3]))
+    source = _source(role, asof=1)
+    table.write(_rows(_ARRANGED["layout"], [4]))
     for _ in range(2):
         calls.clear()
         assert source.check_for_new_data() is False
@@ -258,6 +261,39 @@ def test_a_check_of_a_given_version_reuses_its_snapshot(
     assert source.pinned_version == 1
     sync, async_ = _sync_and_async_rows(source)
     assert sorted(sync) == sorted(async_) == _expected_rows([0, 1, 2])
+
+
+@pytest.mark.parametrize("arrangement", sorted(ARRANGEMENTS))
+@pytest.mark.parametrize("initial_version", [0, 1], ids=["empty", "written"])
+def test_a_check_reopens_an_asof_that_was_ahead_of_the_latest_version(
+    tmp_path: Path, arrangement: str, initial_version: int
+) -> None:
+    """Refuse a schema change at the requested version and keep refusing after it."""
+    keys, layout = ARRANGEMENTS[arrangement]
+    requested = initial_version + 1
+    with fake_spiral_sdk.install(tmp_path / "spiral"):
+        table = fake_spiral_sdk.ExternalProject(_PROJECT).create_table(
+            "default.t", key_schema=_keys(keys)
+        )
+        if initial_version:
+            table.write(_rows(layout, [1]))
+        with _source("data_tags", asof=requested) as source:
+            assert source.check_for_new_data() is False
+            assert source.pinned_version == requested
+            if initial_version:
+                sync, async_ = _sync_and_async_rows(source)
+                assert sync == async_ == _expected_rows([1])
+            for key in (2, 3):
+                widened = _rows(layout, [key]).append_column("extra", pa.array([key]))
+                table.write(widened)
+                with pytest.raises(ValueError, match="the table has columns") as check:
+                    _ = source.check_for_new_data()
+                for read in _bare_reads(source).values():
+                    with pytest.raises(
+                        ValueError, match="the table has columns"
+                    ) as held:
+                        _ = read()
+                    assert held.value is check.value
 
 
 def test_a_moving_source_retains_only_its_pinned_snapshot(

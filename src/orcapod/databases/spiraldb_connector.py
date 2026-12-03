@@ -712,7 +712,12 @@ class SpiralDBTable:
         return duplicate
 
     def _reading(self, table: Any, *, found: pa.Schema | None = None) -> _Reading:
-        """Return how a snapshot of this table is read, worked out once per version."""
+        """Return how a snapshot of this table is read, worked out once per version.
+
+        Args:
+            table: The SDK's handle of the snapshot.
+            found: The snapshot's schema as SpiralDB reports it, if already known.
+        """
         self._connector._require_open()  # pyright: ignore[reportPrivateUsage]  # owns the handle
         version = str(table.version_id)
         if version not in self._readings:
@@ -740,7 +745,8 @@ class SpiralDBTable:
             asof: Of this version; ``None`` for the version of the lookup.
             reuse_snapshot_of: An earlier lookup by the same connector. Reuse the
                 exact snapshot's reported schema and, for an older version, its SDK
-                handle (ITL-1791). This lookup still validates the recorded schema.
+                handle if the requested version already existed (ITL-1791). This
+                lookup still validates the recorded schema.
 
         Raises:
             TableSchemaError: If the table's row in the schema table cannot be read, or
@@ -755,17 +761,20 @@ class SpiralDBTable:
         ):
             own = str(self._table.version_id)
             version = own if asof is None else str(asof)
-            if version != own:
-                opened = (
-                    earlier._table
-                    if str(earlier._table.version_id) == version
-                    else earlier._versions.get(version)
-                )
-                if opened is not None:
+            earlier_latest = str(earlier._table.version_id)
+            opened = None
+            if version == earlier_latest:
+                opened = earlier._table
+            elif int(version) < int(earlier_latest):
+                # An asof ahead of the earlier lookup can have resolved to an
+                # empty snapshot that reports the requested version anyway.
+                opened = earlier._versions.get(version)
+            if opened is not None and str(opened.version_id) == version:
+                if version != own:
                     self._versions.setdefault(version, opened)
-            reading = earlier._readings.get(version)
-            if reading is not None:
-                found = reading.found
+                reading = earlier._readings.get(version)
+                if reading is not None:
+                    found = reading.found
         return self._reading(self._at(asof), found=found).schema
 
     def version(self) -> int:
