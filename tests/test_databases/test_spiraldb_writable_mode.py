@@ -753,6 +753,36 @@ def test_stale_layouts_are_found_by_their_recorded_paths() -> None:
 
 
 @pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("kind", ["absent", "empty", "pending", "stored"])
+def test_stale_context_counts_match_the_rows(kind: str) -> None:
+    db = ConnectorArrowDatabase(writable_connector())
+    if kind == "empty":
+        _make_table(
+            identity.spiral_table_name(RESULT),
+            identity.table_identity_metadata(RESULT, CONTEXT),
+            with_rows=False,
+        )
+    if kind in {"pending", "stored"}:
+        _add(db, rows(["r0", "r1"]), flush=kind == "stored")
+    fake.scan_log.clear()
+
+    assert find_stale_tables(db, current=(RESULT, CONTEXT)).tables == []
+    assert not [scan for scan in fake.scan_log if scan.limit is None]
+
+    found = find_stale_tables(db, current=(RESULT, "other"))
+    if kind in {"pending", "stored"}:
+        assert len(found.tables) == 1
+        stale = found.tables[0]
+        assert (stale.record_path, stale.data_context, stale.rows) == (
+            RESULT,
+            CONTEXT,
+            2,
+        )
+    else:
+        assert found.tables == []
+
+
+@pytest.mark.usefixtures("root")
 def test_a_listed_table_recording_a_path_of_another_name_is_refused() -> None:
     _make_table(
         "o1_my_fn_" + "0" * 64,

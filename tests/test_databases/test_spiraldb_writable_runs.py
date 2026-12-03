@@ -329,6 +329,27 @@ def test_replayed_completions_read_the_tracking_table_once(
     assert job.nodes["sink"].as_table().num_rows == 3
 
 
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_stale_checks_share_the_dataset_listing_during_each_run(
+    monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    listings: list[tuple[str, str]] = []
+    list_tables = spiraldb_connector._list_keyed_tables  # pyright: ignore[reportPrivateUsage]
+
+    def counted(client: Any, project: str, dataset: str) -> dict[str, str]:
+        listings.append((project, dataset))
+        return list_tables(client, project, dataset)
+
+    monkeypatch.setattr(spiraldb_connector, "_list_keyed_tables", counted)
+    for order in ("as given", "reversed"):
+        listings.clear()
+        database = _database()
+        separate_connector = _database().at(JOB, "results")
+        _ = _run(_job(database, result_database=separate_connector, order=order), entry)
+        assert listings == [("p", "d")] * LEASES[entry]
+
+
 # ------------------------------------------------------------------ load only
 
 

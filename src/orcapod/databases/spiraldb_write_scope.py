@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 from orcapod.databases import spiraldb_lease
 from orcapod.databases.spiraldb_connector import require_same_process
-from orcapod.databases.spiraldb_tables import WriterLease
+from orcapod.databases.spiraldb_tables import WriterLease, run_catalog
 
 if TYPE_CHECKING:
     from orcapod.databases.spiraldb_connector import SpiralDBConnector
@@ -115,7 +115,8 @@ def database_writes(databases: Iterable[object], *, owner: str) -> Iterator[None
         _release_all(held, error)
         raise
     try:
-        yield
+        with run_catalog():
+            yield
     except BaseException as error:
         _release_all(held, error)
         raise

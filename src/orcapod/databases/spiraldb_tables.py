@@ -40,6 +40,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Protocol, cast
 
@@ -63,6 +64,29 @@ from orcapod.types import ColumnInfo
 
 DATA_CONTEXT_COLUMN = constants.DATA_CONTEXT_COL
 """The column every stored row's data context is in."""
+
+
+@dataclass
+class _Catalog:
+    """One run's view of a dataset, updated as the run writes new tables."""
+
+    names: dict[str, str]
+    records: dict[str, tuple[identity.TableRecord, str]] = field(default_factory=dict)
+
+
+_run_catalogs: ContextVar[dict[tuple[str, str, str], _Catalog] | None] = ContextVar(
+    "spiral_run_catalogs", default=None
+)
+
+
+@contextmanager
+def run_catalog() -> Iterator[None]:
+    """Share each SpiralDB dataset's first listing for a pipeline run."""
+    token = _run_catalogs.set({})
+    try:
+        yield
+    finally:
+        _run_catalogs.reset(token)
 
 
 @dataclass
@@ -192,6 +216,7 @@ class SpiralDBTables:
         create_table: Creates a keyed table in the dataset, by name and key schema.
         list_tables: Lists the dataset's keyed tables: names by table id.
         service_call: A context that notes on a failing SDK call what it was doing.
+        service_address: Returns the resolved URL of the dataset's service.
     """
 
     def __init__(
@@ -204,6 +229,7 @@ class SpiralDBTables:
         create_table: Callable[[str, pa.Schema], object],
         list_tables: Callable[[], dict[str, str]],
         service_call: Callable[[str], AbstractContextManager[None]],
+        service_address: Callable[[], str],
     ) -> None:
         self._sdk: Any = sdk  # pyright: ignore[reportExplicitAny]
         self._project_id: str = project_id
@@ -213,6 +239,7 @@ class SpiralDBTables:
         self._create_table: Callable[[str, pa.Schema], object] = create_table
         self._list_tables: Callable[[], dict[str, str]] = list_tables
         self._service_call: Callable[[str], AbstractContextManager[None]] = service_call
+        self._service_address = service_address
         self._paths: dict[str, tuple[str, ...]] = {}
         # What a table that holds rows records, by its id: a table's key, record and
         # manifest never change once it holds rows. Which table a name opens is asked
@@ -531,13 +558,19 @@ class SpiralDBTables:
         """
         start = identity.spiral_table_name_prefix(prefix)
         found = {p for p in pending if p[: len(prefix)] == prefix}
-        with self._service_call("list the database tables"):
-            listed = self._list_tables()
-        for table_id, table_name in listed.items():
+        catalogs = _run_catalogs.get()
+        if catalogs is None:
+            catalog = _Catalog(self._list_dataset())
+        else:
+            key = self._catalog_key()
+            catalog = catalogs.get(key)
+            if catalog is None:
+                catalog = catalogs[key] = _Catalog(self._list_dataset())
+        for table_id, table_name in tuple(catalog.names.items()):
             if not table_name.startswith(start):
                 continue
             with self._about(table_name):
-                read = self._record_of(table_id, table_name)
+                read = self._record_of(table_id, table_name, catalog.records)
             if read is None:
                 continue
             record, table_format = read
@@ -550,8 +583,18 @@ class SpiralDBTables:
                 found.add((*record.path[:-1], last))
         return sorted(found)
 
+    def _catalog_key(self) -> tuple[str, str, str]:
+        return self._service_address(), self._project_id, self._dataset
+
+    def _list_dataset(self) -> dict[str, str]:
+        with self._service_call("list the database tables"):
+            return self._list_tables()
+
     def _record_of(
-        self, table_id: str, table_name: str
+        self,
+        table_id: str,
+        table_name: str,
+        run_records: dict[str, tuple[identity.TableRecord, str]],
     ) -> tuple[identity.TableRecord, str] | None:
         """The record of a listed table and the table format it names, read once per
         id; ``None`` without one, or when the table holds no rows.
@@ -563,8 +606,9 @@ class SpiralDBTables:
         Args:
             table_id: The listed table's id.
             table_name: The name it is listed under.
+            run_records: Records already judged on another connector this run.
         """
-        read = self._records_by_id.get(table_id)
+        read = self._records_by_id.get(table_id) or run_records.get(table_id)
         table: _KeyedTable | None = None
         if read is None:
             table = self._open_table_by_id(table_id)
@@ -588,7 +632,7 @@ class SpiralDBTables:
             )
             if not _holds_rows(table, self._service_call, columns):
                 return None  # never kept: its rows may be written later
-            self._records_by_id[table_id] = read
+        self._records_by_id[table_id] = run_records[table_id] = read
         return read
 
     # ── reading ──────────────────────────────────────────────────────────────
@@ -618,6 +662,11 @@ class SpiralDBTables:
             KeyError: If the table holds no rows.
         """
         return self._require(table_name).manifest.schema
+
+    def recorded_data_context(self, table_name: str) -> str | None:
+        """Return the recorded data context of a table with committed rows."""
+        opened = self._judge(table_name)
+        return None if opened is None else opened.found.record.data_context_key
 
     def arrow_schema(self, table_name: str) -> pa.Schema:
         """The schema rows of the table are read with: logical types live, field and
@@ -1028,6 +1077,15 @@ class SpiralDBTables:
             raise
         lease.keys_by_table.setdefault(found.table_id, set()).update(_ids(encoded))
         self._found_by_id[found.table_id] = found
+        catalogs = _run_catalogs.get()
+        if (
+            catalogs is not None
+            and (catalog := catalogs.get(self._catalog_key())) is not None
+        ):
+            _ = catalog.names.setdefault(
+                found.table_id, identity.spiral_table_name(found.record.path)
+            )
+            catalog.records[found.table_id] = (found.record, identity.TABLE_FORMAT)
 
 
 def _stored_names_difference(

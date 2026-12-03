@@ -1396,6 +1396,28 @@ class ConnectorArrowDatabase:
 
     # ── Read methods ──────────────────────────────────────────────────────────
 
+    @_one_spiral_operation
+    def spiral_records_match_context(
+        self, record_path: tuple[str, ...], current: str
+    ) -> bool:
+        """Whether a writable SpiralDB path has no rows of another data context."""
+        tables = self._spiral
+        if tables is None:
+            return False
+        full_path = self._path_prefix + record_path
+        name = self._path_to_table_name(full_path)
+        self._require_table_name(name)
+        try:
+            stored = tables.recorded_data_context(name)
+        except (OrcapodDatabaseError, SpiralTableCollisionError):
+            raise
+        except Exception as exc:
+            raise OrcapodDatabaseReadError(name, full_path) from exc
+        pending = self._pending_batches.get(self._get_record_key(record_path))
+        return (stored is None or stored == current) and (
+            pending is None or tables.data_context(pending) == current
+        )
+
     def spiral_completion_lookup(
         self, record_path: tuple[str, ...]
     ) -> Callable[[bytes], bool] | None:
