@@ -25,6 +25,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Mapping
 from typing import TYPE_CHECKING, Any, cast
 
+
 from orcapod.logical_types.database_hooks import register_discovered_logical_types
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 
@@ -32,6 +33,7 @@ if TYPE_CHECKING:
     from contextlib import AbstractContextManager
 
     import pyarrow as pa
+
     from orcapod.databases._pending_commits import PendingCommit
     from orcapod.logical_types.protocols import TypeConverterProtocol
 
@@ -130,6 +132,8 @@ class ExtensionAwareDatabase:
         column_values: Collection[tuple[str, Any]] | Mapping[str, Any],
         record_id_column: str | None = None,
         flush: bool = False,
+        *,
+        columns: Collection[str] | None = None,
     ) -> pa.Table | None:
         return self._process(
             self._db.get_records_with_column_value(
@@ -137,6 +141,7 @@ class ExtensionAwareDatabase:
                 column_values,
                 record_id_column=record_id_column,
                 flush=flush,
+                **({"columns": columns} if columns is not None else {}),
             )
         )
 

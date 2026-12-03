@@ -929,14 +929,26 @@ def test_a_cached_source_refuses_a_stored_row_with_a_repeated_key() -> None:
     key = cache.HASH_COLUMN_NAME
     stored = database.get_all_records(cache.cache_path, record_id_column=key)
     assert stored is not None
-    legacy = stored.set_column(
-        stored.schema.get_field_index("d"),
-        stored.schema.field("d"),
-        _one_row(["dup", "other", "dup"])["d"],
-    ).set_column(
-        stored.schema.get_field_index(key),
-        stored.schema.field(key),
-        pa.array([b"legacy-row"], stored.schema.field(key).type),
+    # Give the malformed row its own position so it violates only the dict rule.
+    record_id = next(
+        name for name in stored.column_names if name.startswith("_tag_record_id::")
+    )
+    legacy = (
+        stored.set_column(
+            stored.schema.get_field_index("d"),
+            stored.schema.field("d"),
+            _one_row(["dup", "other", "dup"])["d"],
+        )
+        .set_column(
+            stored.schema.get_field_index(key),
+            stored.schema.field(key),
+            pa.array([b"legacy-row"], stored.schema.field(key).type),
+        )
+        .set_column(
+            stored.schema.get_field_index(record_id),
+            stored.schema.field(record_id),
+            pa.array(["row_1"], stored.schema.field(record_id).type),
+        )
     )
     database.add_records(cache.cache_path, legacy, record_id_column=key, flush=True)
     with pytest.raises(RepeatedDictKeyError) as info:

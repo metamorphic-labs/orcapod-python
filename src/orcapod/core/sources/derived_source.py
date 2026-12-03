@@ -641,6 +641,13 @@ class DerivedSource(RootSource):
         self._require_origin_bindings()
         return self._columns_stream().keys(columns=columns, all_info=all_info)
 
+    @property
+    @override
+    def _generated_record_id_column(self) -> str | None:
+        """Return the exact name of this derivation's generated record ID field."""
+        self._require_origin_bindings()
+        return self._columns_stream().generated_record_id_column
+
     def _columns_stream(self) -> ArrowTableStream:
         """Return the held stream or predict its columns without reading rows."""
         self._refresh_origin_bindings()
