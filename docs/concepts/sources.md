@@ -1163,8 +1163,8 @@ gets a fresh source-info token from that pair. This also lets a source derived f
 
 When a node has stored several versions of the same input lineage, the default is to read
 the most recent readable version. A function node breaks recording-time ties by the greater
-result UUIDv7. Rows that still tie are refused, and the error names the lineage and both
-candidates (recording time, result id, tag and data values); nothing is read:
+result UUIDv7. Rows that still tie are refused. The error gives the lineage fold and
+both candidates' stored row indices, recording times, and result IDs when available:
 
 - an operator's rows of one lineage with one recording time, as can happen when one batch
   repeats those tags;

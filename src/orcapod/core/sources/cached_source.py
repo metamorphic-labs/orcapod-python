@@ -5,7 +5,7 @@ import logging
 import re
 from contextvars import ContextVar
 from datetime import datetime, timezone
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from typing import Any, ClassVar, TYPE_CHECKING, cast
 
 import pyarrow as pa
@@ -22,6 +22,7 @@ from orcapod.core.output_bindings import (
 )
 from orcapod.config import OrcapodConfig
 from orcapod.core.sources.base import RootSource
+from orcapod.core.sources.source_proxy import SourceProxy
 from orcapod.core.sources.source_ids import parse_source_id
 from orcapod.core.sources.stream_builder import (
     require_supported_nullable_types,
@@ -216,7 +217,7 @@ class CachedSource(RootSource):
         self._cache_database = cache_database
         self._cache_path_prefix = cache_path_prefix
         self._explicit_cache_path = cache_path
-        self._cache_path_given = cache_path is not None
+        self._cache_path_given: bool | None = cache_path is not None
         self._cached_stream: ArrowTableStream | None = None
         # The wrapped source's modified time when the cache last took in its rows, or
         # last found it had them all (ITL-1102): a check compares it with the wrapped
@@ -267,8 +268,13 @@ class CachedSource(RootSource):
             "cache_path_prefix": list(self._cache_path_prefix),
             # The path without its layout component, as ``cache_path`` takes it.
             "cache_path": list(self._unversioned_cache_path),
-            # An automatic path follows the rebuilt source's content hash on load.
-            "cache_path_given": self._cache_path_given,
+            # A legacy automatic path loaded without its live source still has
+            # to be recognized as legacy when the source can be rebuilt.
+            **(
+                {"cache_path_given": self._cache_path_given}
+                if self._cache_path_given is not None
+                else {}
+            ),
             # Note: identity fields (content_hash, pipeline_hash, etc.) intentionally
             # omitted: a cache has its wrapped source's identity, which the inner
             # source's config carries; a proxy for a cache config that cannot be
@@ -390,7 +396,11 @@ class CachedSource(RootSource):
             cache_path_prefix=prefix,
             cache_path=saved_path,
         )
-        cache._cache_path_given = given
+        cache._cache_path_given = (
+            None
+            if legacy and not given and isinstance(live_source, SourceProxy)
+            else given
+        )
         return cache
 
     # -------------------------------------------------------------------------
@@ -445,6 +455,14 @@ class CachedSource(RootSource):
         if isinstance(self._source, RootSource):
             return self._source._foreign_record_id(record_ids)
         return None
+
+    @property
+    @override
+    def _cache_tag_copies(self) -> Mapping[str, str]:
+        """Use the tag copies of the source these cached rows represent."""
+        if isinstance(self._source, RootSource):
+            return self._source._cache_tag_copies
+        return {}
 
     @override
     def _identity_pipeline_hash(self, hasher: SemanticHasherProtocol) -> ContentHash:
@@ -1001,6 +1019,9 @@ class CachedSource(RootSource):
             if path is None:
                 return None
         self._cache_database.refresh_table(path)
+        tag_copies: Mapping[str, str] = (
+            self._cache_tag_copies if self._explicit_cache_path is not None else {}
+        )
         if conflicts_only:
             schema = self._cache_database.get_table_schema(path)
             if schema is None:
@@ -1021,6 +1042,8 @@ class CachedSource(RootSource):
                     for name in schema.names
                     if name.startswith(constants.SYSTEM_TAG_SOURCE_ID_PREFIX)
                 )
+            copy_columns = set(tag_copies) | set(tag_copies.values())
+            columns.extend(name for name in schema.names if name in copy_columns)
             if not columns:
                 return None
             records = self._cache_database.get_records_with_column_value(
@@ -1047,11 +1070,35 @@ class CachedSource(RootSource):
             else keep_rows_of_data_context(records, self.data_context_key)
         )
         self._require_one_content_per_record_id(current_records, id_column)
+        if tag_copies and current_records.num_rows:
+            self._require_compatible_tag_copies(current_records, tag_copies)
         if delivery is not None:
             self._require_no_changed_rows(delivery, current_records, id_column)
         if check_source_ids:
             self._require_source_ids(current_records)
         return records
+
+    def _require_compatible_tag_copies(
+        self, records: pa.Table, copies: Mapping[str, str]
+    ) -> None:
+        """Verify the fixed path's rows implement the current copy mapping.
+
+        The cache stores the original tag and its copy, so this also verifies
+        earlier tables that predate the validation. Strict Arrow hashing keeps
+        the exact bits of copied values, including floats and nested values.
+        """
+        targets = list(copies.values())
+        if (set(copies) | set(targets)) <= set(records.column_names):
+            hasher = self.data_context.arrow_hasher
+            expected = records.select(list(copies)).rename_columns(targets)
+            actual = records.select(targets)
+            if hasher.hash_table_strict(expected) == hasher.hash_table_strict(actual):
+                return
+        raise CachedSourceIdMismatchError(
+            f"CachedSource at {'/'.join(self.cache_path)!r} reads {self.source_id!r}, "
+            "but its cached tag copies do not match the configured tags_as_data "
+            "mapping. Use a new cache_path for this source."
+        )
 
     def _require_recorded_at(self, schema: pa.Schema) -> None:
         """Refuse a prerelease cache written without its recorded-at column."""

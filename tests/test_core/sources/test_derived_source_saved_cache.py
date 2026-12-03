@@ -146,6 +146,50 @@ def test_an_automatic_path_round_trips(tmp_path: Path) -> None:
     assert _read(reloaded) == expected
 
 
+def test_a_legacy_automatic_path_migrates_after_a_cache_only_resave(
+    tmp_path: Path,
+) -> None:
+    _write_pre_fold_cache(tmp_path, OLD_PATH)
+    current = _derived(tmp_path).cached(DeltaTableDatabase(tmp_path / "cache"))
+    original = _pre_fold_config(current.to_config())
+    (tmp_path / "inputs.csv").unlink()
+    cache_only = CachedSource.from_config(original)
+    assert _read(cache_only) == ["row_0"]
+    resaved = cache_only.to_config()
+
+    _ = _csv(tmp_path)
+    restored = CachedSource.from_config(resaved)
+    assert restored.cache_path == current.cache_path
+    (record_id,) = _read(restored)
+    assert record_id.startswith("derived_row_v1:")
+    assert _stored(tmp_path / "cache", OLD_PATH) == ["row_0"]
+
+
+def test_a_fixed_cache_rejects_incompatible_tag_copies_with_disjoint_keys(
+    tmp_path: Path,
+) -> None:
+    path = ("fixed", "cache")
+    database = DeltaTableDatabase(tmp_path / "cache")
+    saved = CachedSource(_derived(tmp_path), database, cache_path=path)
+    assert saved.as_table()["k_copy"].to_pylist() == [1]
+    original = _stored(tmp_path / "cache", path)
+
+    _ = (tmp_path / "inputs.csv").write_text("a,k,b,l\n10,3,20,4\n")
+    swapped = DerivedSource(
+        _csv(tmp_path),
+        source_id="stored",
+        tags_as_data={"k": "l_copy", "l": "k_copy"},
+    )
+    reopened = CachedSource(swapped, database, cache_path=path)
+    with pytest.raises(CachedSourceIdMismatchError, match="tag copies"):
+        _ = reopened.head(1)
+    with pytest.raises(CachedSourceIdMismatchError, match="tag copies"):
+        _ = reopened.check_for_new_data()
+    with pytest.raises(CachedSourceIdMismatchError, match="tag copies"):
+        _ = reopened.as_table()
+    assert _stored(tmp_path / "cache", path) == original
+
+
 @pytest.mark.parametrize("through_config", [False, True])
 def test_an_explicit_path_holding_another_policys_rows_is_refused(
     tmp_path: Path, through_config: bool
@@ -265,7 +309,7 @@ def test_a_cache_only_reconstruction_reads_the_saved_path(
     reloaded = CachedSource.from_config(config)
     assert isinstance(reloaded.cached_source, SourceProxy)
     assert reloaded.cache_path == (*config["cache_path"], "sdb_v2")
-    assert reloaded.to_config()["cache_path_given"] is False
+    assert ("cache_path_given" not in reloaded.to_config()) is pre_fold
     assert _read(reloaded) == expected
 
 

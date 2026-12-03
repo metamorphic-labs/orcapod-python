@@ -15,6 +15,7 @@ import datetime as dt
 import itertools
 import warnings
 from pathlib import Path
+from typing import Any
 
 import pyarrow as pa
 import pytest
@@ -27,6 +28,7 @@ from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.errors import RowIdentifierError
 from orcapod.operators import MapData
 from orcapod.types import CacheMode
+from orcapod.utils import arrow_utils
 
 from ..conftest import double
 from ..operators.several_items import (
@@ -44,6 +46,40 @@ pytestmark = pytest.mark.filterwarnings("ignore::orcapod.errors.ProvisionalHashW
 def _record_ids(table: pa.Table) -> list[str]:
     (column,) = [c for c in table.column_names if c.startswith("_tag_record_id::")]
     return [str(value) for value in table[column].to_pylist()]
+
+
+@pytest.mark.parametrize("source_info", [False, True])
+def test_short_derived_preview_only_builds_requested_source_tokens(
+    monkeypatch: pytest.MonkeyPatch, source_info: bool
+) -> None:
+    origin = DictSource(
+        data=[{"key": key, "value": key + 10} for key in range(5)],
+        tag_columns=["key"],
+        tag_only_columns=True,
+        source_id="origin",
+    )
+    _ = origin.as_table()
+    derived = DerivedSource(
+        origin, source_id="derived", tags_as_data={"key": "key_copy"}
+    )
+    columns = {"source": source_info, "system_tags": True}
+    expected = derived.as_table(columns=columns).slice(0, 1)
+    preview = DerivedSource(
+        origin, source_id="derived", tags_as_data={"key": "key_copy"}
+    )
+    row_counts: list[int] = []
+    add_source_info = arrow_utils.add_source_info
+
+    def counted(table: pa.Table, *args: Any, **kwargs: Any) -> pa.Table:
+        if table.num_rows:
+            row_counts.append(table.num_rows)
+        return add_source_info(table, *args, **kwargs)
+
+    monkeypatch.setattr(arrow_utils, "add_source_info", counted)
+    head = preview.head(1, columns=columns)
+    assert head.table.equals(expected)
+    assert head.total_rows == 5
+    assert row_counts == ([1] if source_info else [])
 
 
 # ── 1. the record-id policy is part of the identity ─────────────────────────
@@ -284,10 +320,12 @@ def test_a_function_tie_of_time_and_result_id_is_refused(
         warnings.simplefilter("ignore")
         derived = node.as_source()
     with pytest.raises(RowIdentifierError) as raised:
-        derived.as_table()
+        derived.head(1)
     message = str(raised.value)
     assert "tie for the most recent" in message
-    assert "dict_v1:inputs" in message and '{"id":1}' in message
-    assert "state='before'" in message and "state='after'" in message
+    assert "derived_row_v1:" in message
+    assert "stored row 0" in message and "stored row 1" in message
+    assert "before" not in message and "after" not in message
+    assert '{"id":1}' not in message
     assert message.count("2026-01-02T03:04:05+00:00") == 2
     assert "One result id was stored for two versions" in message

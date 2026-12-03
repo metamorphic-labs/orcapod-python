@@ -115,12 +115,6 @@ def _most_recent_rows(
     return list(winners.values()), ties
 
 
-def _short(value: object) -> str:
-    """A value's ``repr`` cut to a length that fits an error message."""
-    text = repr(value)
-    return text if len(text) <= 80 else text[:77] + "..."
-
-
 def validate_tags_as_data(
     tags_as_data: Mapping[str, str],
     tag_keys: tuple[str, ...],
@@ -198,7 +192,7 @@ class DerivedSource(RootSource):
     of a DB-backed stream node. It presents the node's own tag and data columns.
     For each input lineage it reads the most recent readable stored record.
     Function ties in recording time use the greater result UUIDv7. Rows that
-    still tie are refused, naming the lineage and both candidates: operator rows
+    still tie are refused, naming the lineage by its fold and both candidate rows: operator rows
     (no result id) of one recording time, and function rows that share both the
     recording time and the result id. Other selection rules are planned.
 
@@ -483,6 +477,12 @@ class DerivedSource(RootSource):
             if record_id is not None and not self._matches_record_id_policy(record_id):
                 return record_id
         return None
+
+    @property
+    @override
+    def _cache_tag_copies(self) -> Mapping[str, str]:
+        """Return the copy mapping used to validate rows at a fixed cache path."""
+        return self._tags_as_data or {}
 
     def _matches_record_id_policy(self, record_id: str) -> bool:
         """Match the encoding of the configured record-id policy."""
@@ -921,7 +921,7 @@ class DerivedSource(RootSource):
             )
             indices, ties = _most_recent_rows(lineages, recorded_at, result_ids)
             if ties:
-                raise self._tie_error(table, ties, recorded_at, result_ids)
+                raise self._tie_error(ties, recorded_at, result_ids)
             table = table.take(indices)
             lineages = [lineages[i] for i in indices]
         seen: set[tuple[str, ...]] = set()
@@ -937,21 +937,21 @@ class DerivedSource(RootSource):
 
     def _tie_error(
         self,
-        table: pa.Table,
         ties: Mapping[tuple[str, ...], tuple[int, int]],
         recorded_at: Sequence[datetime],
         result_ids: Sequence[bytes] | None,
     ) -> RowIdentifierError:
         """The refusal of two stored rows of one lineage that tie for the latest.
 
-        Names the first tied lineage (in lineage order) and both candidates: their
-        recording time, their result id (a function's) and their tag and data values.
+        Names the first tied lineage by its fold and both candidates by their
+        stored row indices, recording times and result ids (if present).
         """
         import uuid
 
         lineage = min(ties)
-        tags, data = self._origin.keys()
-        names = list(dict.fromkeys((*tags, *data)))
+        lineage_id = arrow_utils.fold_system_tag_values(
+            lineage, label=DERIVED_ROW_FOLD_LABEL
+        )
 
         def candidate(index: int) -> str:
             result = (
@@ -959,10 +959,7 @@ class DerivedSource(RootSource):
                 if result_ids is None
                 else f", result id {uuid.UUID(bytes=result_ids[index])}"
             )
-            values = ", ".join(
-                f"{name}={_short(table[name][index].as_py())}" for name in names
-            )
-            return f"recorded at {recorded_at[index].isoformat()}{result}, {values}"
+            return f"stored row {index}, recorded at {recorded_at[index].isoformat()}{result}"
 
         first, second = ties[lineage]
         if result_ids is None:
@@ -977,7 +974,7 @@ class DerivedSource(RootSource):
             )
         return RowIdentifierError(
             f"DerivedSource over {self._origin.label!r}: two stored rows of lineage "
-            f"{lineage!r} tie for the most recent: ({candidate(first)}) and "
+            f"{lineage_id!r} tie for the most recent: ({candidate(first)}) and "
             f"({candidate(second)}). {cause} Nothing was read."
         )
 
@@ -986,7 +983,13 @@ class DerivedSource(RootSource):
         table = self._origin_records()
         return self._derive_from(self._empty_origin_table() if table is None else table)
 
-    def _derive_from(self, table: pa.Table) -> ArrowTableStream:
+    def _derive_from(
+        self,
+        table: pa.Table,
+        *,
+        limit: int | None = None,
+        with_source_info: bool = True,
+    ) -> ArrowTableStream:
         """Give the selected rows this source's system tags and data tokens."""
         table, lineages = self._select_origin_rows(table)
         tags, data = self._origin.keys()
@@ -1000,10 +1003,12 @@ class DerivedSource(RootSource):
                 arrow_utils.fold_system_tag_values(
                     lineage, label=DERIVED_ROW_FOLD_LABEL
                 )
-                for lineage in lineages
+                for lineage in lineages[:limit]
             ]
         else:
-            identifiers = row_identifiers(table, self._record_id_columns)
+            identifiers = row_identifiers(table, self._record_id_columns)[:limit]
+        if limit is not None:
+            table = table.slice(0, limit)
         schema_hash = schema_utils.compute_schema_hash(
             *self.arrow_schemas, self.data_context
         )
@@ -1014,6 +1019,7 @@ class DerivedSource(RootSource):
             source_id=self.source_id,
             row_identifiers=identifiers,
             data_tags=self._data_tags(),
+            with_source_info=with_source_info,
         )
 
     def _current_cached_stream(self) -> ArrowTableStream | None:
@@ -1151,7 +1157,11 @@ class DerivedSource(RootSource):
                     total_is_estimate=origin_head.total_is_estimate,
                     description=origin_head.description,
                 )
-            stream = self._derive_from(origin_head.table)
+            stream = self._derive_from(
+                origin_head.table,
+                limit=None if config.sort_by_tags else n,
+                with_source_info=bool(config.source or config.content_hash),
+            )
             return dataclasses.replace(
                 stream.head(n, columns=config).for_stream(self),
                 total_rows=origin_head.total_rows,

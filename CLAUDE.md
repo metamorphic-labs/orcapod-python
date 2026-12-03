@@ -975,7 +975,8 @@ record_id_columns for tags_as_data keeps its configured key policy. A job node s
 most recent readable stored record per lineage, breaking a function recording-time tie by
 the greater result UUIDv7. Rows still tied (an operator's rows of one recording time, a
 function's rows sharing the recording time and the result id) are refused, naming the
-lineage and both candidates. Other selection rules are planned. The source refuses missing
+lineage fold and both candidates' stored row indices, recording times, and result IDs
+when available. Other selection rules are planned. The source refuses missing
 or incomplete pairs and repeated lineages that survive selection.
 
 The `tags_as_data` argument is provisional and may be removed (ITL-1020), so when in

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterator, Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, cast
 
 from orcapod import contexts
@@ -524,6 +524,11 @@ class RootSource(StreamBase):
         on the cache's source-id check.
         """
         return None
+
+    @property
+    def _cache_tag_copies(self) -> Mapping[str, str]:
+        """Tag-to-data copies whose stored values must agree at a fixed path."""
+        return {}
 
     def identity_structure(self) -> Any:
         """Identity from the ``source_id``, the Arrow schema and the key columns.

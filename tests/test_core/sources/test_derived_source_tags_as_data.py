@@ -13,6 +13,7 @@ import datetime as dt
 import itertools
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -447,6 +448,33 @@ class _SourceWithoutSystemTags(DictSource):
         return super().head(n)
 
 
+class _SourceWithRepeatedLineage(DictSource):
+    """An origin that presents both rows with the first row's record ID."""
+
+    @staticmethod
+    def _repeat_lineage(table: pa.Table) -> pa.Table:
+        names = _prefixed(table, "_tag_record_id")
+        if not names or table.num_rows == 0:
+            return table
+        (name,) = names
+        field = table.schema.field(name)
+        record_id = table[name][0].as_py()
+        return table.set_column(
+            table.schema.get_field_index(name),
+            field,
+            pa.array([record_id] * table.num_rows, type=field.type),
+        )
+
+    def as_table(self, *, columns=None, all_info=False) -> pa.Table:
+        return self._repeat_lineage(
+            super().as_table(columns=columns, all_info=all_info)
+        )
+
+    def head(self, n=10, *, columns=None, all_info=False):
+        view = super().head(n, columns=columns, all_info=all_info)
+        return replace(view, table=self._repeat_lineage(view.table))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "route", ["table", "head", "column_only_head", "nested_head", "preview", "async"]
@@ -464,22 +492,13 @@ async def test_source_lineage_is_required_for_every_key_policy(
         )
         expected_error = "no complete system-tag pair"
     else:
-        database = InMemoryArrowDatabase()
-
-        def cached(cohort: str, value: int) -> CachedSource:
-            return CachedSource(
-                DictSource(
-                    [{"id": 1, "cohort": cohort, "x": value}],
-                    record_id_columns=["id"],
-                    source_id="history",
-                    tag_columns=["id", "cohort"],
-                    tag_only_columns=True,
-                ),
-                cache_database=database,
-            )
-
-        cached("a", 5).as_table()
-        origin = cached("b", 7)
+        origin = _SourceWithRepeatedLineage(
+            [{"id": 1, "cohort": "a", "x": 5}, {"id": 2, "cohort": "b", "x": 7}],
+            record_id_columns=["id"],
+            source_id="history",
+            tag_columns=["id", "cohort"],
+            tag_only_columns=True,
+        )
         history = origin.as_table(columns={"system_tags": True})
         (record_column,) = _prefixed(history, "_tag_record_id")
         assert history[record_column].to_pylist() == ['{"id":1}'] * 2
