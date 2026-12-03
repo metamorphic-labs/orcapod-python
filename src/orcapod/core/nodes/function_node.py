@@ -122,6 +122,7 @@ from orcapod.protocols.core_protocols import (
 )
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.protocols.hashing_protocols import IdentityWalkProtocol
+from orcapod.core.pod_result_databases import pod_result_databases
 from orcapod.protocols.spiraldb_run import (
     InOrderResultFlushProtocol,
     SpiralDBRunLookupProtocol,
@@ -1636,6 +1637,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             for pod in (self._cached_function_pod, self._ephemeral_cached_pod)
             if pod is not None
         )
+        # The result stores of the pods and data functions it wraps too: they are
+        # written after the function returns (``pod_result_databases``).
+        databases.extend(pod_result_databases(self))
         for database in databases:
             if isinstance(database, SpiralDBRunLookupProtocol):
                 database.spiral_claim_writer_lease()

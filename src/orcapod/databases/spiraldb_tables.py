@@ -108,6 +108,13 @@ class _Catalog:
         return table_name not in self._listed
 
 
+KEPT_ROWS_BUDGET_BYTES = 256 * 1024 * 1024
+"""The most bytes (``pa.Table.nbytes``) of whole reads a run keeps under its lease
+(ITL-1899): a read that does not fit is not kept, and the oldest kept reads are dropped
+to make room. A dropped read is read again from the service when needed, so the budget
+changes no result, only how often a table is read."""
+
+
 @dataclass
 class WriterLease:
     """A run's state for one dataset, shared by the dataset's connectors under the
@@ -126,13 +133,14 @@ class WriterLease:
         table_ids: The id of the table under each name that ``holds_record_id`` has
             looked up, ``None`` for a name that held no rows then: updated by every
             committed append, forgotten by a failed one.
-        catalog: The dataset's listing, taken at the first listing of the run and
-            updated by every committed append; a failed append lists its table
+        catalog: The dataset's listing, taken when the run started (the writer
+            lease's observation) or at its first listing, and updated by every committed append; a failed append lists its table
             unjudged, since it may hold rows; ``None`` until then.
         commits: Counts every append's start and its end (odd while one is in
             flight): a snapshot opened at an even count equal to the count now holds
             every append the lease's connectors made.
-        rows_by_table: The stored rows of each table a read of the run read whole,
+        rows_by_table: The stored rows of each table a read of the run read whole
+            (oldest first, within ``KEPT_ROWS_BUDGET_BYTES``),
             by table id, as the service returned them: kept only from a snapshot that
             held every append of the run, and dropped when an append to the table
             starts (ITL-1899), so a read from here is what a fresh read would give.
@@ -998,7 +1006,16 @@ class SpiralDBTables:
         with lease.lock:
             if not self._snapshot_is_current(table_name):
                 return
-            lease.rows_by_table[table_id] = stored
+            if stored.nbytes > KEPT_ROWS_BUDGET_BYTES:
+                return  # read again when needed
+            kept = lease.rows_by_table
+            _ = kept.pop(table_id, None)
+            total = sum(rows.nbytes for rows in kept.values()) + stored.nbytes
+            for oldest in list(kept):
+                if total <= KEPT_ROWS_BUDGET_BYTES:
+                    break
+                total -= kept.pop(oldest).nbytes
+            kept[table_id] = stored
             if table_id not in lease.keys_by_table:
                 lease.keys_by_table[table_id] = _keys_of(stored)
 

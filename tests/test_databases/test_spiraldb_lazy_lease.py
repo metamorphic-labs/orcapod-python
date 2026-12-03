@@ -2,7 +2,7 @@
 
 A run observes each leased dataset's newest lease generation when its write scope
 opens, and claims the lease at its first write to that dataset (a side-effect node:
-before it reads its invocation log). The claim is refused when the generation moved
+after it reads its invocation log, just before its first delivery). The claim is refused when the generation moved
 since the observation (``LeaseChangedError``) or is held (``LeaseBusyError``), with
 nothing written. A run that writes nothing takes no lease.
 """
@@ -31,6 +31,7 @@ from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.side_effects import SideEffectPod, sink_pod
 from orcapod.sources import ArrowTableSource
 from orcapod.types import CacheMode, NodeConfig
+from orcapod.databases import spiral_database_identity
 from tests.test_databases import fake_spiral_sdk as fake
 from tests.test_databases.test_spiraldb_writable_runs import (
     ENTRIES,
@@ -124,8 +125,15 @@ def test_a_writer_releasing_inside_the_window_refuses_the_first_write(
     leases = _lease_tables()
     done = _another_writer_inside_the_window(monkeypatch)
     job = _job(_database(), table=_rows(4))
-    with pytest.raises(spiraldb_lease.LeaseChangedError, match="Run again"):
+    with pytest.raises(
+        spiraldb_lease.LeaseChangedError,
+        match="lease of SpiralDB dataset p/d changed since this run started",
+    ) as raised:
         _ = _run(job, entry)
+    # Review of e82c9f276: the message says the lease changed and this write wrote
+    # nothing, never that the other writer wrote.
+    assert "wrote nothing to the dataset" in str(raised.value)
+    assert "Another writer wrote" not in str(raised.value)
     assert done
     assert _versions() == before
     assert calls == [] and delivered == []
@@ -234,9 +242,14 @@ def _run_side_effect(job: PipelineJob, entry: str) -> None:
         _ = _run(job, entry)
 
 
+# The tables a side-effect node reads to decide what it delivers: a sink's invocation
+# log; a context-taking function's pipeline and result tables.
+LOG_LAYOUTS = ("tdb_v2", "pdb_v2", "rdb_v1")
+
+
 def _recorded(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """The run's observations, claims, reads of database tables and deliveries, in
-    order."""
+    """The run's observations, claims, reads of the side-effect node's log tables
+    (``"log read"``) and deliveries, in order."""
     events = EVENTS
     events.clear()
     real_observe, real_acquire = spiraldb_lease.observe, spiraldb_lease.acquire
@@ -252,7 +265,11 @@ def _recorded(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
     def scan(table: fake.FakeKeyedTable, *args: Any, **kwargs: Any) -> Any:
         if not is_spiral_lease_table_name(table._table["name"]):  # pyright: ignore[reportPrivateUsage]
-            events.append("read")
+            record = spiral_database_identity.read_table_identity_metadata(
+                table.get_metadata()
+            )
+            if record is not None and record.path[-1] in LOG_LAYOUTS:
+                events.append("log read")
         return real_scan(table, *args, **kwargs)
 
     monkeypatch.setattr(spiraldb_lease, "observe", observe)
@@ -278,15 +295,15 @@ def test_a_side_effect_node_claims_just_before_its_first_delivery(
     events = _recorded(monkeypatch)
     _run_side_effect(build(_database(), 4), entry)
     assert sorted(delivered) == [4]
+    # Observe, read the log, claim, deliver: in that order, the claim once.
     assert events[0] == "observe", events
-    assert "read" in events
-    assert events.count("claim") == 1, events
-    assert events.index("claim") < events.index("deliver"), events
-    assert events.count("deliver") == 1, events
+    assert events.count("claim") == 1 and events.count("deliver") == 1, events
+    first_read = events.index("log read")
+    assert first_read < events.index("claim") < events.index("deliver"), events
     # A fresh job with nothing new to deliver reads its log and claims nothing.
     events.clear()
     _run_side_effect(build(_database(), 4), entry)
-    assert events[0] == "observe" and "read" in events, events
+    assert events[0] == "observe" and "log read" in events, events
     assert "claim" not in events and "deliver" not in events, events
 
 
@@ -326,6 +343,7 @@ def _operator_cache_job(database: Any) -> PipelineJob:
 
 
 def _result_database_job(database: Any) -> PipelineJob:
+    """A job whose function results go to ``database``, its pipeline tables elsewhere."""
     job = PipelineJob(name=JOB, database=_database("other"), result_database=database)
     with job:
         combine.pod(_source(), label="combine")
@@ -333,6 +351,7 @@ def _result_database_job(database: Any) -> PipelineJob:
 
 
 def _ephemeral_job(database: Any) -> PipelineJob:
+    """A job whose function results are ephemeral, kept in ``database``."""
     job = PipelineJob(name=JOB, database=_database("other"))
     with job:
         combine.pod(_source(), label="combine")
@@ -342,6 +361,7 @@ def _ephemeral_job(database: Any) -> PipelineJob:
 
 
 def _cached_source_job(database: Any) -> PipelineJob:
+    """A job reading a cached source stored in ``database``, its own tables elsewhere."""
     job = PipelineJob(name=JOB, database=_database("other"))
     with job:
         combine.pod(_cached(database, _rows()), label="combine")
@@ -530,6 +550,7 @@ def verifications(monkeypatch: pytest.MonkeyPatch) -> list[None]:
 
 
 def _write(database: ConnectorArrowDatabase, key: bytes) -> None:
+    """Write one row with record id ``key`` to a result table of ``database``."""
     database.add_records(
         ("recent", "rdb_v1"),
         pa.table(
@@ -614,3 +635,192 @@ def test_a_run_lists_its_dataset_once_when_it_starts(
         _ = _run(_job(_database(), table=table), entry)
         assert acquisitions == ["d"]
         assert listings == ["d"]
+
+
+# ------------------------------------------------------ review of e82c9f276 (#701)
+
+
+def _failing_lease_listing(
+    monkeypatch: pytest.MonkeyPatch, times: int | None = None
+) -> list[None]:
+    """The writer lease's listing of the dataset fails (the first ``times`` calls, or
+    every call); opens by name still work."""
+    from orcapod.databases import spiraldb_connector
+
+    failed: list[None] = []
+    real = spiraldb_connector._list_dataset_for_lease  # pyright: ignore[reportPrivateUsage]
+
+    def failing(*args: Any, **kwargs: Any) -> dict[str, str]:
+        if times is not None and len(failed) >= times:
+            return real(*args, **kwargs)
+        failed.append(None)
+        raise TimeoutError("the listing timed out")
+
+    monkeypatch.setattr(spiraldb_connector, "_list_dataset_for_lease", failing)
+    return failed
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ["sync", "async orchestrator", "run_async"])
+def test_a_failed_listing_leaves_the_observation_to_the_name_search(
+    monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    """Finding M1: a listing that fails does not block the run: the observation finds
+    the newest generation by name, and the run stores as it would."""
+    _ = _run(_job(_database()), entry)
+    failed = _failing_lease_listing(monkeypatch)
+    _ = _run(_job(_database(), table=_rows(4)), entry)
+    assert failed
+    assert calls[-1] == (4, 8)
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ["sync", "async orchestrator", "run_async"])
+def test_a_failed_listing_still_refuses_a_writer_inside_the_window(
+    monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    """Finding M1: with the listing failing, a writer that takes the lease after the
+    observation still has the run refused at its first write, with nothing written;
+    one held all along still gives the busy refusal."""
+    _ = _run(_job(_database()), entry)
+    before = _versions()
+    # The run's observation lists and fails; the other writer's own listing works.
+    failed = _failing_lease_listing(monkeypatch, times=1)
+    done = _another_writer_inside_the_window(monkeypatch)
+    with pytest.raises(spiraldb_lease.LeaseChangedError):
+        _ = _run(_job(_database(), table=_rows(4)), entry)
+    assert failed and done and _versions() == before
+    _, release = take_lease(SpiralDBConnector("p", "d", writable=True), "writer A")
+    try:
+        with pytest.raises(spiraldb_lease.LeaseBusyError, match="writer A"):
+            _ = _run(_job(_database(), table=_rows(4)), entry)
+    finally:
+        release()
+    assert _versions() == before
+
+
+def _two_tables(database: ConnectorArrowDatabase) -> list[tuple[str, ...]]:
+    """Write two tables of one row each; return their paths."""
+    paths = [("kept_a", "rdb_v1"), ("kept_b", "rdb_v1")]
+    for path in paths:
+        database.add_records(
+            path,
+            pa.table(
+                {
+                    "__record_id": pa.array([b"r"], pa.large_binary()),
+                    "value": [1],
+                    "__data_context": [get_default_context().context_key],
+                }
+            ),
+            record_id_column="__record_id",
+            flush=True,
+        )
+    return paths
+
+
+@pytest.mark.usefixtures("root")
+def test_kept_reads_stay_within_their_byte_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding M2: a run keeps whole reads within ``KEPT_ROWS_BUDGET_BYTES``: the
+    oldest is dropped to make room, a read that does not fit is not kept, and a
+    dropped table is read again with the same rows."""
+    from orcapod.databases import spiraldb_tables
+
+    database = _database()
+    with database_writes([database], owner="seed"):
+        paths = _two_tables(database)
+    kept_sizes: list[int] = []
+    real_keep = spiraldb_tables.SpiralDBTables._keep_read  # pyright: ignore[reportPrivateUsage]
+
+    def keep(self: Any, name: str, table_id: str, stored: pa.Table) -> None:
+        kept_sizes.append(stored.nbytes)
+        real_keep(self, name, table_id, stored)
+
+    monkeypatch.setattr(spiraldb_tables.SpiralDBTables, "_keep_read", keep)
+    with database_writes([database], owner="test"):
+        first = [database.get_all_records(p) for p in paths]
+    one = max(kept_sizes)
+    for budget, expected in ((10 * one, 2), (one, 3), (0, 4)):
+        monkeypatch.setattr(spiraldb_tables, "KEPT_ROWS_BUDGET_BYTES", budget)
+        kept_sizes.clear()  # one entry per read from the service
+        reader = _database()
+        with database_writes([reader], owner="test"):
+            order = [paths[0], paths[1], paths[1], paths[0]]
+            got = [reader.get_all_records(p) for p in order]
+        # Within budget both stay kept; at one table's size the first is dropped
+        # for the second (kept for its second read) and read again; with none,
+        # every read goes to the service.
+        assert len(kept_sizes) == expected, budget
+        assert [_comparable(t) for t in got if t is not None] == [
+            _comparable(t)
+            for t in (first[0], first[1], first[1], first[0])
+            if t is not None
+        ]
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.filterwarnings("ignore::orcapod.errors.ProvisionalHashWarning")
+@pytest.mark.parametrize("entry", ["sync", "async orchestrator", "run_async"])
+def test_a_context_function_claims_its_nested_result_store_before_it_is_called(
+    entry: str,
+) -> None:
+    """Finding M4: the function's own result store (``result_database=``), on a
+    dataset another writer holds, is claimed before the function is called: the run
+    is refused with the function not called and nothing written there."""
+    nested = _database("n")
+
+    @function_pod(output_keys="z", ctx_arg="ctx", result_database=nested.at("own"))
+    def act(x: int, ctx: InvocationContext) -> int:
+        _deliver(x)
+        return x
+
+    job = PipelineJob(name=JOB, database=_database())
+    with job:
+        act.pod(_source().select_data_columns(["x"]), label="act")
+    _, release = take_lease(SpiralDBConnector("p", "n", writable=True), "writer A")
+    try:
+        with pytest.raises(spiraldb_lease.LeaseBusyError, match="writer A"):
+            _ = _run(job, entry)
+    finally:
+        release()
+    assert delivered == []
+    assert _versions("n") == {}
+
+
+@pytest.mark.usefixtures("root")
+def test_a_write_long_after_a_claim_verifies_the_lease(
+    monkeypatch: pytest.MonkeyPatch, verifications: list[None]
+) -> None:
+    """Finding m4: a side-effect node's claim before a delivery does not stand in
+    for the write that follows 60 seconds or more later: that write verifies the
+    lease once; later writes do not."""
+    _clock(monkeypatch, 100.0, 100.0, 161.0)
+    database = _database()
+    with database_writes([database], owner="test"):
+        database.spiral_claim_writer_lease()  # the claim before a delivery
+        assert len(verifications) == 1  # the acquisition's own
+        _write(database, b"a")
+        _write(database, b"b")
+    assert len(verifications) == 2
+
+
+@pytest.mark.usefixtures("root")
+def test_an_interrupted_cleanup_of_kept_reads_still_releases_the_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding m8: an interruption while forgetting a run's kept reads does not skip
+    the lease's release."""
+    from orcapod.databases import spiraldb_tables
+
+    def interrupted(self: Any) -> None:
+        raise KeyboardInterrupt
+
+    database = _database()
+    monkeypatch.setattr(spiraldb_tables.WriterLease, "forget_reads", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        with database_writes([database], owner="interrupted"):
+            database.spiral_claim_writer_lease()
+    monkeypatch.undo()
+    _, release = take_lease(SpiralDBConnector("p", "d", writable=True), "after")
+    release()

@@ -1001,9 +1001,12 @@ def test_first_write_checks_a_shared_lease_once(
             # soon after (ITL-1901).
             assert len(reads) == 1 + count
 
+    # A run that writes nothing takes no lease, so it reads no lease state, from
+    # opening the scope to closing it.
+    reads.clear()
     with database_writes([first, second], owner="no writes"):
-        reads.clear()
-        assert reads == []
+        pass
+    assert reads == []
 
 
 @pytest.mark.usefixtures("root")
@@ -1974,8 +1977,9 @@ def test_a_permanent_result_failure_keeps_the_rows_before_it(
     records = stored.get("pdb_v2")
     assert (0 if records is None else records.num_rows) == len(kept)
     assert stored["sdb_v2"].num_rows == 3
+    # The failed run released its lease: a recovery run can claim it.
     with database_writes([fresh], owner="recovery"):
-        pass
+        fresh.spiral_claim_writer_lease()
 
 
 @pytest.mark.usefixtures("root")

@@ -148,8 +148,9 @@ class LeaseChangedError(LeaseBusyError):
 
     A run reads before it claims the lease, at its first write (ITL-1900): it observed
     the newest lease generation when it started (``observe``) and claims only if no
-    writer took or released a lease since, so nothing it read can have changed. The
-    run is refused at its first write, with nothing written, and is run again.
+    writer took or released a lease since, so nothing it read of this dataset can have
+    changed. The write is refused, with nothing written to the dataset by it, and the
+    run is run again.
 
     Attributes:
         table_id: Immutable ID of the newest generation found at the claim (``""``
@@ -167,9 +168,11 @@ class LeaseChangedError(LeaseBusyError):
         self.table_id = table_id
         LeaseError.__init__(
             self,
-            f"Another writer wrote SpiralDB dataset {project_id}/{dataset} while this "
-            "run was reading it (its writer lease changed since the run started), so "
-            "what the run read may be out of date. Nothing was written. Run again.",
+            f"The writer lease of SpiralDB dataset {project_id}/{dataset} changed "
+            "since this run started reading it: another writer took the lease and may "
+            "have written the dataset, so what the run read may be out of date. This "
+            "write was refused and wrote nothing to the dataset (rows the run wrote to "
+            "other datasets stay stored). Run again.",
         )
 
 
@@ -182,12 +185,13 @@ class Observed:
         generation: The newest generation's number, 0 when there is none.
         version: The version of its latest snapshot then; ``None`` without one.
         tables: The dataset's other tables, names by table id, as the listing the
-            observation made showed them: the run's first view of the dataset.
+            observation made showed them: the run's first view of the dataset;
+            ``None`` when the listing failed and the generation was found by name.
     """
 
     generation: int
     version: str | None
-    tables: dict[str, str] = field(default_factory=dict, compare=False)
+    tables: dict[str, str] | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -406,9 +410,16 @@ def observe(client: _Client, project_id: str, dataset: str) -> Observed:
         dataset: The dataset.
 
     Returns:
-        What was found, with the dataset's other tables from the same listing.
+        What was found, with the dataset's other tables from the same listing. A
+        listing that fails leaves the generation to the search by name alone, with no
+        tables: the observation only finds where the claim starts, and the claim's
+        exclusive create and verification are the same either way.
     """
-    listing = sdk._list_dataset_for_lease(client, project_id, dataset)
+    try:
+        listing = sdk._list_dataset_for_lease(client, project_id, dataset)
+    except Exception:  # noqa: BLE001  # any listing failure: the name search remains
+        generation, latest = _search(client, project_id, dataset)
+        return Observed(generation, None if latest is None else str(latest.version_id))
     generations = {n for n in listing.values() if is_spiral_lease_table_name(n)}
     generation, latest = _newest(client, project_id, dataset, generations)
     return Observed(

@@ -21,6 +21,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from orcapod.core.pod_result_databases import pod_result_databases
 from orcapod.errors import (
     OrcapodDatabaseError,
     OrcapodDatabaseWriteError,
@@ -202,36 +203,6 @@ def _databases(nodes: Iterable[Any]) -> list[ArrowDatabaseProtocol]:
     return found
 
 
-def _pod_result_databases(node: Any) -> list[Any]:
-    """The result databases a function node's own pod writes on a cache miss.
-
-    The result database of each pod the node's function pod is or wraps
-    (``@function_pod(pod_cache_database=...)``), of each data function under them
-    (``@function_pod(result_database=...)``), and the node's ephemeral result database
-    (``set_ephemeral_database``, through the pod that writes it). Not the job's result
-    database (``_databases``); not committed at the end of a run, only leased.
-    """
-    found: list[Any] = []
-    pods: list[Any] = [
-        getattr(node, "_function_pod", None),
-        getattr(node, "_ephemeral_cached_pod", None),
-    ]
-    visited: set[int] = set()
-    while pods:
-        pod = pods.pop(0)
-        if pod is None or id(pod) in visited:
-            continue
-        visited.add(id(pod))
-        found.append(getattr(pod, "result_database", None))
-        pods.append(getattr(pod, "_function_pod", None))  # a wrapping pod's inner pod
-        function = getattr(pod, "data_function", None)
-        while function is not None and id(function) not in visited:
-            visited.add(id(function))
-            found.append(getattr(function, "result_database", None))
-            function = getattr(function, "_data_function", None)  # a wrapper's inner
-    return found
-
-
 def _job_name(node: Any) -> str:
     """The name of the job ``node`` belongs to: its pipeline database's location."""
     database = getattr(node, "_pipeline_database", None)
@@ -300,7 +271,7 @@ def _source_side_databases(streams: Iterable[Any], *, load_only: bool) -> list[A
     every source it finds, ``check_sources``), and the result databases of every
     function pod stream a run reads (a stream built outside the job and bound to a
     slot computes, and writes its pod's caches, when the run reads it;
-    ``_pod_result_databases``). Behind an ``ArrowTableStream`` no pod is read: the
+    ``pod_result_databases``). Behind an ``ArrowTableStream`` no pod is read: the
     table holds its rows, whatever its ``upstreams`` name (ITL-1121), so only the
     caches of the sources there are collected. A load-only run reads no function pod
     stream (``refuse_unloadable_inputs`` refuses one), so it leases none of their
@@ -327,7 +298,7 @@ def _source_side_databases(streams: Iterable[Any], *, load_only: bool) -> list[A
             found.append(stream._cache_database)  # pyright: ignore[reportPrivateUsage]  # the database a run must hold the lease of
         if not load_only and not behind_table and not _is_job_node(stream):
             # A job node's pods: ``write_scope_databases``.
-            found.extend(db for db in _pod_result_databases(stream) if db is not None)
+            found.extend(db for db in pod_result_databases(stream) if db is not None)
         behind = behind_table or isinstance(stream, ArrowTableStream)
         inputs = getattr(stream, "live_source_inputs", None)
         pending.extend((each, behind) for each in inputs or ())
@@ -384,7 +355,7 @@ def write_scope_databases(
         written.extend(_databases(nodes))
         # A function pod's own result databases are written on a cache miss too.
         written.extend(
-            db for node in nodes for db in _pod_result_databases(node) if db is not None
+            db for node in nodes for db in pod_result_databases(node) if db is not None
         )
     written.extend(_source_side_databases(streams, load_only=load_only))
     return written

@@ -47,9 +47,11 @@ whose database and result database are on one dataset takes one lease.
 
 The lease is taken at the run's first write, not when the run starts:
 
-- **When the run starts**, it looks at the dataset's newest lease (one listing of the
-  dataset and one open, about half a second on the service; nothing is read from the
-  lease). It reads the stored tables as it needs them, with no lease.
+- **When the run starts**, it looks at the dataset's newest lease: one listing of the
+  dataset (several requests for a dataset of many tables), an open of the newest
+  listed lease table and a look for the next one, about half a second or more on the
+  service; nothing is read from the lease. The same listing is the run's view of the
+  dataset's tables. The run reads the stored tables as it needs them, with no lease.
 - **At its first write** to the dataset (a table created or rows appended), the run takes
   the lease. A run that writes nothing (a rerun with nothing new, a `REPLAY` run, a
   load-only run) takes no lease: only the look at the start.
@@ -62,9 +64,10 @@ The lease is refused, with nothing written by that write, nothing delivered and 
 function called, in two cases. Another run holds it: `LeaseBusyError`, naming the
 lease's table id and who holds it. Or another writer took the lease after this run
 started (and may have written since): `LeaseChangedError`, a `LeaseBusyError`, because
-what the run read may be out of date; run again. So what a run decided from its reads
-is what the store held when it wrote. Rows the run wrote to another dataset before the
-refusal stay stored, under that dataset's lease. The lease is refuse-only: the second
+what the run read of that dataset may be out of date; run again. So what a run read of
+a dataset is what that dataset held when the run first wrote it. The check is per
+dataset: a refused write to one dataset does not undo the run's earlier writes to
+another, which stay stored under that dataset's lease. The lease is refuse-only: the second
 writer does not wait and never takes the lease over, and a lease does not expire.
 
 <!-- docs-test: skip -->

@@ -8,12 +8,15 @@ at its first write to the dataset, and releases it when the run ends, also when 
 fails. A run that writes nothing takes no lease.
 
 Before it checks a source or reads anything, the run observes the dataset's newest lease
-generation (``spiraldb_lease.observe``: one listing and one open, no state read). At its
+generation (``spiraldb_lease.observe``: one listing, possibly paged, an open of the
+newest listed generation and a probe of the next; no state read). The listing is also
+the run's catalog of the dataset's tables. At its
 first write it claims the lease only if that generation is still the newest, at the same
 snapshot version: otherwise another writer took or released a lease while the run read
 the dataset, and the run is refused with nothing written
-(``spiraldb_lease.LeaseChangedError``). So what a run decided from its reads is what it
-would have decided holding the lease from its start. A second writer is refused at its
+(``spiraldb_lease.LeaseChangedError``). So what a run read of a dataset is what it
+would have read holding that dataset's lease from its start. The check is per dataset: a
+refused claim does not undo writes the run made to another dataset. A second writer is refused at its
 first write (``LeaseBusyError``), before anything is written; it may compute before. A
 node that delivers side effects reads its log without the lease and claims it just
 before its first delivery (``SpiralDBRunLookupProtocol.spiral_claim_writer_lease``):
@@ -79,17 +82,23 @@ _clock: Callable[[], float] = time.monotonic
 
 def _verify_unless_recent(
     client: Any, lease: spiraldb_lease.Lease, verified_at: float
-) -> None:  # pyright: ignore[reportExplicitAny]  # the SDK client
-    """Verify ``lease`` before the first write after its acquisition, unless its
-    acquisition verified it within ``RECENTLY_VERIFIED_SECONDS``.
+) -> bool:  # pyright: ignore[reportExplicitAny]  # the SDK client
+    """Verify ``lease`` before a write, unless its acquisition verified it within
+    ``RECENTLY_VERIFIED_SECONDS``.
 
     Interim (ITL-1901): the acquisition verifies the claim, so a second read of the
     lease state moments later finds what it found, and costs a service call. A longer
     gap verifies again, as every first write did before.
+
+    Returns:
+        Whether it verified now: until it has, every later write asks again, so a
+        write made 60 seconds or more after the acquisition (after a side-effect
+        node's claim and a long delivery) still verifies once.
     """
     if _clock() - verified_at < RECENTLY_VERIFIED_SECONDS:
-        return
+        return False
     spiraldb_lease.check(client, lease)
+    return True
 
 
 @contextlib.contextmanager
@@ -97,8 +106,9 @@ def database_writes(databases: Iterable[object], *, owner: str) -> Iterator[None
     """Hold the writer lease of every writable SpiralDB database dataset among
     ``databases`` from the body's first write to each dataset (ITL-1900).
 
-    On entry, each dataset's newest lease generation is observed (one listing and one
-    open; nothing is read from the lease). A dataset's lease is acquired at the body's
+    On entry, each dataset's newest lease generation is observed (one listing, possibly
+    paged, an open of the newest listed generation and a probe of the next; nothing is
+    read from the lease). A dataset's lease is acquired at the body's
     first write to it (a create or an append; a side-effect node's claim before its
     first delivery), only if the generation and its snapshot version are still those
     observed: otherwise ``LeaseChangedError``, since another writer may have written
@@ -223,7 +233,8 @@ class _LazyLease:
         self.refused: spiraldb_lease.LeaseBusyError | None = None
         self.writer: WriterLease = WriterLease(self._claim)
         # The observation's listing is the run's first view of the dataset.
-        self.writer.start_catalog(self._observed.tables)
+        if self._observed.tables is not None:
+            self.writer.start_catalog(self._observed.tables)
 
     def _claim(self) -> None:
         """Acquire the lease on first use, then verify it once."""
@@ -254,8 +265,9 @@ class _LazyLease:
                 assert self._lease is not None
                 # Interim (ITL-1901): skipped within RECENTLY_VERIFIED_SECONDS of the
                 # acquisition's own verification.
-                _verify_unless_recent(self._client, self._lease, self._verified_at)
-                self._checked = True
+                self._checked = _verify_unless_recent(
+                    self._client, self._lease, self._verified_at
+                )
 
     def release(self) -> None:
         """Release the lease if it was claimed."""
@@ -303,8 +315,7 @@ def take_lease(
                 if not checked:
                     # Interim (ITL-1901): skipped within RECENTLY_VERIFIED_SECONDS of
                     # the acquisition's own verification.
-                    _verify_unless_recent(client, lease, verified_at)
-                    checked = True
+                    checked = _verify_unless_recent(client, lease, verified_at)
 
         def release() -> None:
             spiraldb_lease.release(client, lease)
@@ -358,8 +369,12 @@ def _release_all(
                     tables.let_go_of_lease(check)
                 except BaseException as again:  # noqa: BLE001  # reported with the others
                     failures.append(again)
-        # What the run read under the lease ends with it (ITL-1899).
-        check.forget_reads()
+        # What the run read under the lease ends with it (ITL-1899); an interruption
+        # here still lets the remote release be attempted.
+        try:
+            check.forget_reads()
+        except BaseException as exc:  # noqa: BLE001  # reported with the others
+            failures.append(exc)
         try:
             release()
         except BaseException as exc:  # noqa: BLE001  # an interrupted release too: every lease is released; failures are reported below
