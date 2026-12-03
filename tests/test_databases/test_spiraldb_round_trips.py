@@ -15,8 +15,12 @@ from typing import Any, cast
 import pyarrow as pa
 import pytest
 
-from orcapod.databases import ConnectorArrowDatabase, spiraldb_connector
-from orcapod.databases.spiraldb_tables import SpiralDBTables, RunState
+from orcapod.databases import (
+    ConnectorArrowDatabase,
+    spiral_database_identity,
+    spiraldb_connector,
+)
+from orcapod.databases.spiraldb_tables import RunState, SpiralDBTables
 from orcapod.databases.spiraldb_write_scope import database_writes
 from orcapod.types import CacheMode
 from tests.test_databases import fake_spiral_sdk as fake
@@ -114,17 +118,27 @@ def sdk_calls(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[Call]]:
             if columns is None
             else "key read"
         )
+        try:
+            result = scan(table, *args, **kwargs)
+        except Exception:
+            calls.append(Call(kind, _name(table), ok=False))
+            raise
         calls.append(Call(kind, _name(table)))
-        return scan(table, *args, **kwargs)
+        return result
 
     monkeypatch.setattr(fake.FakeKeyedTable, "scan", scanned)
     # Every listing of a dataset: the scope's catalog.
     listing = spiraldb_connector._list_dataset  # pyright: ignore[reportPrivateUsage]
 
     def listed(client: Any, project: str, dataset: str) -> dict[str, str]:  # pyright: ignore[reportExplicitAny]
-        """Record a dataset listing before calling the service."""
+        """Record the outcome of a dataset listing."""
+        try:
+            result = listing(client, project, dataset)
+        except Exception:
+            calls.append(Call("listing", "", ok=False))
+            raise
         calls.append(Call("listing", ""))
-        return listing(client, project, dataset)
+        return result
 
     monkeypatch.setattr(spiraldb_connector, "_list_dataset", listed)
     yield calls
@@ -141,6 +155,38 @@ def _first_run(entry: str, calls: list[Call], rows: int = 3) -> None:
     calls.clear()
 
 
+@pytest.mark.usefixtures("root")
+def test_sdk_call_profile_records_a_failed_scan(sdk_calls: list[Call]) -> None:
+    db = _database()
+    path = ("fn", "rdb_v1")
+    db.add_records(path, _key_rows("a"), record_id_column="__record_id", flush=True)
+    table = fake.FakeClient().keyed_table(
+        "p", "d", spiral_database_identity.spiral_table_name(path)
+    )
+    sdk_calls.clear()
+    with pytest.raises(KeyError, match="missing"):
+        _ = table.scan(["missing"])
+    assert _counts(sdk_calls) == {"key read (failed)": 1}
+
+
+@pytest.mark.usefixtures("root")
+def test_sdk_call_profile_records_a_failed_listing_and_fallback(
+    sdk_calls: list[Call], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _first_run("sync", sdk_calls)
+    get_json = spiraldb_connector._http_get_json  # pyright: ignore[reportPrivateUsage]
+
+    def fail_once(url: str, token: str | None) -> dict[str, Any]:
+        """Fail the implicit catalog listing and allow later explicit listings."""
+        monkeypatch.setattr(spiraldb_connector, "_http_get_json", get_json)
+        raise TimeoutError("listing timed out")
+
+    monkeypatch.setattr(spiraldb_connector, "_http_get_json", fail_once)
+    assert _run(_job(_database(), table=_rows(4)), "sync").ok
+    assert sdk_calls[0] == Call("listing", "", ok=False)
+    assert _counts(sdk_calls)["open by name"] > 0
+
+
 # ── item 2: names the run's listing shows absent ─────────────────────────────
 
 
@@ -155,6 +201,8 @@ def test_a_first_run_opens_no_name_its_listing_shows_absent(
     failed 28 opens by name on the fake, one or more per computed row and table."""
     _ = _run(_job(_database(), table=_rows(3)), entry)
     assert sdk_calls[0].kind == "listing"
+    # The node route runs two nodes separately, with a scope per run.
+    assert _counts(sdk_calls)["listing"] == (2 if entry == "node run" else 1)
     assert [c for c in sdk_calls if c.kind == "open by name"] == []
     assert _counts(sdk_calls)["create"] == 5
 
@@ -285,6 +333,38 @@ def test_rows_read_from_a_snapshot_older_than_an_append_are_not_kept(
             b"a",
             b"b",
         ]
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("empty_table", [False, True])
+def test_key_checks_see_peer_appends_after_a_negative_judgment(
+    empty_table: bool, sdk_calls: list[Call]
+) -> None:
+    db, peer = _database(), _database()
+    path = ("fn", "rdb_v1")
+    tables = db._spiral  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(tables, SpiralDBTables)
+    name = tables.table_name(path)
+    if empty_table:
+        key = pa.field("__record_id", pa.large_binary(), nullable=False)
+        _ = (
+            fake.FakeClient()
+            .project("p")
+            .create_keyed_table("d", name, pa.schema([key]))
+        )
+
+    with database_writes([db, peer]), tables.operation():
+        ids = [b"a", b"b", b"missing"]
+        assert tables.existing_record_ids(name, ids) == set()
+        sdk_calls.clear()
+        assert tables.existing_record_ids(name, ids) == set()
+        assert sdk_calls == []
+        peer.add_records(
+            path, _key_rows("a", "b"), record_id_column="__record_id", flush=True
+        )
+        sdk_calls.clear()
+        assert tables.existing_record_ids(name, ids) == {b"a", b"b"}
+        assert sdk_calls == []
 
 
 @pytest.mark.usefixtures("root")

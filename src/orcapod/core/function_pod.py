@@ -13,7 +13,8 @@ from collections.abc import (
     Iterator,
     Sequence,
 )
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar
 from functools import update_wrapper, wraps
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
@@ -124,6 +125,11 @@ def _executor_supports_concurrent(
     """Return True if the data function's executor supports concurrent execution."""
     executor = data_function.executor
     return executor is not None and executor.supports_concurrent_execution
+
+
+_dispatched_row_override: ContextVar[_FunctionPodBase | None] = ContextVar(
+    "dispatched_row_override", default=None
+)
 
 
 class _FunctionPodBase(TraceableBase):
@@ -391,8 +397,8 @@ class _FunctionPodBase(TraceableBase):
         logger: DataExecutionLoggerProtocol | None = None,
         run_id: str | None = None,
     ) -> tuple[TagProtocol, DataProtocol | None]:
-        """Process one row as an independent execution."""
-        with self._standalone_writes():
+        """Process one row, sharing the invocation when a dispatched override delegates."""
+        with self._row_writes():
             return self._process_data(tag, data, logger=logger, run_id=run_id)
 
     def _process_data(
@@ -440,8 +446,8 @@ class _FunctionPodBase(TraceableBase):
         logger: DataExecutionLoggerProtocol | None = None,
         run_id: str | None = None,
     ) -> tuple[TagProtocol, DataProtocol | None]:
-        """Process one async row as an independent execution."""
-        with self._standalone_writes():
+        """Process one async row, sharing a dispatched override's invocation."""
+        with self._row_writes():
             return await self._async_process_data(
                 tag, data, logger=logger, run_id=run_id
             )
@@ -452,14 +458,46 @@ class _FunctionPodBase(TraceableBase):
 
         return database_writes(result_databases_of_pods(self))
 
+    @contextmanager
+    def _row_writes(self) -> Iterator[None]:
+        """Reuse the engine's scope for a call through the dispatched override."""
+        delegated = _dispatched_row_override.get()
+        if delegated is None:
+            with self._standalone_writes():
+                yield
+            return
+        # Consume the delegation before running user code. A direct call from
+        # that code starts its own execution, including on this same pod.
+        token = _dispatched_row_override.set(None)
+        try:
+            with nullcontext() if delegated is self else self._standalone_writes():
+                yield
+        finally:
+            _dispatched_row_override.reset(token)
+
     @property
     def _row_processor(
         self,
     ) -> Callable[..., tuple[TagProtocol, DataProtocol | None]]:
         """Use a custom row processor when the pod overrides the public method."""
-        if type(self).process_data is not _FunctionPodBase.process_data:
-            return self.process_data
-        return self._process_data
+        process = self.process_data
+        if getattr(process, "__func__", None) is _FunctionPodBase.process_data:
+            return self._process_data
+
+        def invoke(
+            tag: TagProtocol,
+            data: DataProtocol,
+            *,
+            logger: DataExecutionLoggerProtocol | None = None,
+            run_id: str | None = None,
+        ) -> tuple[TagProtocol, DataProtocol | None]:
+            token = _dispatched_row_override.set(self)
+            try:
+                return process(tag, data, logger=logger, run_id=run_id)
+            finally:
+                _dispatched_row_override.reset(token)
+
+        return invoke
 
     @property
     def _async_row_processor(self) -> AsyncRowInvoker:
@@ -467,7 +505,21 @@ class _FunctionPodBase(TraceableBase):
         process = self.async_process_data
         if getattr(process, "__func__", None) is _FunctionPodBase.async_process_data:
             return self._async_process_data
-        return process
+
+        async def invoke(
+            tag: TagProtocol,
+            data: DataProtocol,
+            *,
+            logger: DataExecutionLoggerProtocol | None = None,
+            run_id: str | None = None,
+        ) -> tuple[TagProtocol, DataProtocol | None]:
+            token = _dispatched_row_override.set(self)
+            try:
+                return await process(tag, data, logger=logger, run_id=run_id)
+            finally:
+                _dispatched_row_override.reset(token)
+
+        return invoke
 
     async def _async_process_data(
         self,

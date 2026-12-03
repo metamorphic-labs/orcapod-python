@@ -208,24 +208,30 @@ def _connector_scopes(
 def _refusal_behind(
     error: BaseException, scopes: list[_DatasetScope]
 ) -> BaseException | None:
-    """Recover a provider error behind a wrapper or a task group's exception."""
+    """Recover a provider error when every exception leads to the same refusal."""
     refusals = [scope.refused for scope in scopes if scope.refused is not None]
-    if not refusals or not isinstance(error, Exception):
-        return None
-    seen: set[int] = set()
-    pending: list[BaseException] = [error]
-    while pending:
-        current = pending.pop()
+
+    def find(current: BaseException, seen: set[int]) -> BaseException | None:
+        """Match every leaf of a group, guarding against cycles in chaining."""
         if id(current) in seen:
-            continue
-        seen.add(id(current))
+            return None
         if any(current is refusal for refusal in refusals):
             return current
+        seen = seen | {id(current)}
         if isinstance(current, BaseExceptionGroup):
-            pending.extend(reversed(current.exceptions))
-        if (cause := current.__cause__ or current.__context__) is not None:
-            pending.append(cause)
-    return None
+            first, *rest = current.exceptions
+            refusal = find(first, seen)
+            if refusal is not None and all(
+                find(child, seen) is refusal for child in rest
+            ):
+                return refusal
+            return None
+        cause = current.__cause__ or current.__context__
+        return None if cause is None else find(cause, seen)
+
+    if not refusals or not isinstance(error, Exception):
+        return None
+    return find(error, set())
 
 
 class _DatasetScope:
@@ -327,7 +333,11 @@ class _DatasetScope:
             The failures, in order.
         """
         failures: list[BaseException] = []
-        with self.state.lock:
+        try:
+            with self.state.lock:
+                self._accepting_joins = False
+        except BaseException as exc:  # noqa: BLE001  # still attempt all cleanup
+            failures.append(exc)
             self._accepting_joins = False
         for tables in self._holding:
             try:
@@ -374,7 +384,10 @@ def _close_all(scopes: list[_DatasetScope], error: BaseException | None) -> None
     """
     failures: list[BaseException] = []
     for scope in reversed(scopes):
-        failures.extend(scope.close())
+        try:
+            failures.extend(scope.close())
+        except BaseException as exc:  # noqa: BLE001  # close the remaining scopes
+            failures.append(exc)
     if not failures:
         return
     interruptions = [f for f in failures if not isinstance(f, Exception)]

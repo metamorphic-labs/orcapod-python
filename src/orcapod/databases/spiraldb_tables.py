@@ -1077,6 +1077,15 @@ class SpiralDBTables:
             judged = self._judged_now()
             reused = judged is not None and table_name in judged
             opened = self._judge(table_name)
+            if opened is None and reused and run is not None:
+                if (table_id := run.table_ids.get(table_name)) is not None:
+                    return self._indexed_keys(run, table_id).intersection(ids)
+                if not self._snapshot_is_current(table_name):
+                    # An append with a lost reply can leave no key index. Recheck
+                    # without replacing the operation's snapshot for other readers.
+                    with self.outside_operation():
+                        opened = self._judge(table_name)
+                    reused = False
             if opened is None:
                 return set()
             # A snapshot this operation opened earlier can predate another

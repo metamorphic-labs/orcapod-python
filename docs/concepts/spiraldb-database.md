@@ -124,13 +124,13 @@ read different tables.
 
 ## Limits
 
-- In a write scope, a key check for an existing table reads the whole key
-  column when the scope has neither an index nor keys from an earlier read.
-  This can happen on the first check or after a failed write invalidates the
-  scope's cached reads. Successful appends update the index, and later checks
-  reuse it across flushes. Outside a write scope, each nonempty key check on an
-  existing table scans the key column. Reads of stored rows load the whole table
-  and can be reused within a write scope under a 256 MiB budget.
+- In a write scope, a key check scans the whole key column of a table with rows
+  when the scope has neither an index nor reusable keys from an earlier read or
+  append. This can happen on the first check or after a failed append invalidates
+  the index. Successful appends update the index, and later checks reuse it
+  across flushes. Outside a write scope, every check for one or more keys in a
+  table with rows scans the key column. Reads of stored rows load the whole
+  table and can be reused within a write scope under a 256 MiB budget.
 - Status and logging observers do not write to SpiralDB: they raise
   `SpiralDBObserverNotSupportedError` at setup; give them another database such as
   Delta.

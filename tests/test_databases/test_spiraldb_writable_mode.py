@@ -2618,14 +2618,14 @@ def test_an_ambiguous_append_never_lets_another_connector_overwrite_its_key(
 def test_a_table_written_from_another_thread_is_reported_stale_at_once(
     revisions: tuple[str, ...],
 ) -> None:
-    """Review B3: the run keeps one dataset listing, so a table that
-    another connector of the run writes from a plain thread is in the next stale
-    report, as main reports it."""
+    """A peer connector writing from a thread with the copied run context updates
+    the run's dataset listing, so the next stale report includes the table."""
     from concurrent.futures import ThreadPoolExecutor
     from contextvars import copy_context
 
     first = ConnectorArrowDatabase(writable_connector())
-    second = ConnectorArrowDatabase(writable_connector())
+    connector = writable_connector()
+    second = ConnectorArrowDatabase(connector)
     paths = [(*RESULT[:-2], revision, "rdb_v1") for revision in revisions]
 
     def stale() -> list[tuple[str, ...]]:
@@ -2633,17 +2633,19 @@ def test_a_table_written_from_another_thread_is_reported_stale_at_once(
         return sorted(entry.record_path for entry in found.tables)
 
     with database_writes([first, second]):
+        state = tables_of(connector)._run_state  # pyright: ignore[reportPrivateUsage]
+        assert state is not None
+
+        def write_in_run(path: tuple[str, ...]) -> None:
+            assert tables_of(connector)._run_state is state  # pyright: ignore[reportPrivateUsage]
+            second.add_records(
+                path, rows(["key"]), record_id_column="__record_id", flush=True
+            )
+
         assert stale() == []
         with ThreadPoolExecutor(1) as threads:
             for path in reversed(paths):
-                threads.submit(
-                    copy_context().run,
-                    second.add_records,
-                    path,
-                    rows(["key"]),
-                    record_id_column="__record_id",
-                    flush=True,
-                ).result()
+                threads.submit(copy_context().run, write_in_run, path).result()
         assert stale() == sorted(paths)
     assert stale() == sorted(paths)
 

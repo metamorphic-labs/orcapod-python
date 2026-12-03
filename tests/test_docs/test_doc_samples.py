@@ -284,13 +284,14 @@ def test_spiraldb_limits_describe_when_key_scans_are_needed():
     )
     limits = " ".join(page.split("## Limits\n", 1)[1].split("\n## ", 1)[0].split())
 
+    assert "scans the whole key column of a table with rows" in limits
+    assert "neither an index nor reusable keys from an earlier read or append" in limits
+    assert "after a failed append invalidates the index" in limits
+    assert "Successful appends update the index" in limits
     assert (
-        "reads the whole key column when the scope has neither an index nor keys from an earlier read"
+        "Outside a write scope, every check for one or more keys in a table with rows scans the key column"
         in limits
     )
-    assert "after a failed write invalidates the scope's cached reads" in limits
-    assert "Successful appends update the index" in limits
-    assert "each nonempty key check on an existing table scans the key column" in limits
     assert "Reads of stored rows load the whole table" in limits
     assert "lease" not in limits
 

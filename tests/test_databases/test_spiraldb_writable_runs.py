@@ -952,6 +952,7 @@ def test_a_job_on_a_shared_writable_connector_takes_the_scope_after_its_original
     original.close()
     del original
     _ = gc.collect()
+    assert spiraldb_writable_registry.any_writable_connector()
     spiral_db = ConnectorArrowDatabase(shared)
     delta = DeltaTableDatabase(root / "delta")
     assert _job(spiral_db).run().ok

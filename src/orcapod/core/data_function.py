@@ -1733,7 +1733,11 @@ class CachedDataFunction(DataFunctionWrapper):
             if self._takes_context and not skip_cache_insert
             else nullcontext()
         ):
-            output_data = self._data_function.call(data, logger=logger, **kwargs)
+            call = self._data_function.call
+            # The standard method acquires after checking whether it is active.
+            if getattr(call, "__func__", None) is not PythonDataFunction.call:
+                acquire_invocation_write_locks()
+            output_data = call(data, logger=logger, **kwargs)
             if output_data is not None:
                 schema_utils.require_names_not_system(output_data.keys())
                 if not skip_cache_insert:
@@ -1785,9 +1789,10 @@ class CachedDataFunction(DataFunctionWrapper):
             if self._takes_context and not skip_cache_insert
             else nullcontext()
         ):
-            output_data = await self._data_function.async_call(
-                data, logger=logger, **kwargs
-            )
+            call = self._data_function.async_call
+            if getattr(call, "__func__", None) is not PythonDataFunction.async_call:
+                acquire_invocation_write_locks()
+            output_data = await call(data, logger=logger, **kwargs)
             if output_data is not None:
                 schema_utils.require_names_not_system(output_data.keys())
                 if not skip_cache_insert:

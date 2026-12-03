@@ -3,28 +3,39 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
-from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 import pyarrow as pa
 import pytest
+from typing_extensions import override
 
 from orcapod import PipelineJob, function_pod
 from orcapod.channels import Channel
 from orcapod.contexts import get_default_context
+from orcapod.core.data_function import CachedDataFunction, PythonDataFunction
+from orcapod.core.datagrams import Data
+from orcapod.core.function_pod import FunctionPod
 from orcapod.core.operators import SelectDataColumns
 from orcapod.databases import (
     ConnectorArrowDatabase,
     SpiralDBConnector,
     spiral_database_identity,
     spiraldb_connector,
+    spiraldb_write_scope,
 )
+from orcapod.databases.spiraldb_tables import SpiralDBTables
 from orcapod.databases.spiraldb_write_scope import database_writes
-from orcapod.errors import SpiralDBScopeOpenError
+from orcapod.errors import OrcapodDatabaseWriteError, SpiralDBScopeOpenError
 from orcapod.invocation import InvocationContext
-from orcapod.protocols.core_protocols import DataProtocol, TagProtocol
+from orcapod.protocols.core_protocols import (
+    DataFunctionProtocol,
+    DataProtocol,
+    TagProtocol,
+)
+from orcapod.protocols.observability_protocols import DataExecutionLoggerProtocol
 from orcapod.side_effects import SideEffectJobNode, SideEffectPod, sink_pod
 from orcapod.sources import ArrowTableSource
 from orcapod.types import CacheMode, NodeConfig
@@ -477,6 +488,102 @@ def test_all_handles_release_even_if_a_release_fails() -> None:
         pass
 
 
+@pytest.mark.parametrize("interrupt_at", ["lock entry", "scope close"])
+def test_scope_cleanup_continues_after_an_interruption(
+    monkeypatch: pytest.MonkeyPatch, interrupt_at: str
+) -> None:
+    first, second = RecordingLock([]), RecordingLock([])
+    first_db, second_db = _database("first", first), _database("second", second)
+    interruption = KeyboardInterrupt("interrupted while closing")
+    body_error = RuntimeError("run failed")
+
+    with pytest.raises(KeyboardInterrupt) as raised, monkeypatch.context() as patch:
+        with database_writes([first_db, second_db]):
+            first_db.spiral_acquire_write_lock()
+            second_db.spiral_acquire_write_lock()
+            if interrupt_at == "lock entry":
+                tables = second_db._spiral  # pyright: ignore[reportPrivateUsage]
+                assert isinstance(tables, SpiralDBTables)
+                state = tables._run_state  # pyright: ignore[reportPrivateUsage]
+                assert state is not None
+                real_lock = state.lock
+
+                class InterruptOnce:
+                    """Interrupt the next entry, then use the original lock."""
+
+                    interrupted: bool = False
+
+                    def __enter__(self) -> None:
+                        if not self.interrupted:
+                            self.interrupted = True
+                            raise interruption
+                        _ = real_lock.__enter__()
+
+                    def __exit__(self, *_exc: object) -> None:
+                        real_lock.release()
+
+                patch.setattr(state, "lock", InterruptOnce())
+            else:
+                scope_class = spiraldb_write_scope._DatasetScope  # pyright: ignore[reportPrivateUsage]
+                close = scope_class.close
+
+                def close_then_interrupt(
+                    scope: spiraldb_write_scope._DatasetScope,  # pyright: ignore[reportPrivateUsage]
+                ) -> list[BaseException]:
+                    failures = close(scope)
+                    if "release" not in first.events and second.events[-1] == "release":
+                        raise interruption
+                    return failures
+
+                patch.setattr(scope_class, "close", close_then_interrupt)
+            raise body_error
+
+    assert raised.value is interruption
+    assert raised.value.__cause__ is body_error
+    assert first.events == second.events == ["acquire", "release"]
+    with database_writes([first_db, second_db]):
+        pass
+
+
+@pytest.mark.parametrize("independent_error", [False, True])
+def test_provider_refusal_unwrap_preserves_other_task_failures(
+    independent_error: bool,
+) -> None:
+    refusal = OSError("provider refused")
+    independent = ValueError("another task failed")
+    database = _database(lock=RecordingLock([], refusal))
+    errors: list[Exception] = []
+
+    async def fail(*, independent_task: bool) -> None:
+        if independent_task:
+            raise independent
+        database.spiral_acquire_write_lock()
+
+    async def run() -> None:
+        with database_writes([database]):
+            try:
+                async with asyncio.TaskGroup() as tasks:
+                    _ = tasks.create_task(fail(independent_task=False))
+                    _ = tasks.create_task(fail(independent_task=independent_error))
+            except ExceptionGroup as group:
+                errors.append(group)
+                raise
+
+    if independent_error:
+        with pytest.raises(ExceptionGroup) as raised:
+            asyncio.run(run())
+        assert raised.value is errors[0]
+        assert independent in raised.value.exceptions
+        assert any(
+            isinstance(exc, OrcapodDatabaseWriteError)
+            for exc in raised.value.exceptions
+        )
+    else:
+        with pytest.raises(OSError) as raised:
+            asyncio.run(run())
+        assert raised.value is refusal
+
+
 def test_listing_failure_falls_back_to_resolving_names(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -679,6 +786,153 @@ def test_direct_nested_context_caches_share_one_dataset_scope(
     assert pod.pod(_source(1).select_data_columns(["x"])).as_table().num_rows == 1
     assert delivered == [1]
     assert "acquire" not in sdk_events
+
+
+@pytest.mark.parametrize("async_call", [False, True])
+def test_custom_cached_function_acquires_the_lock_before_invocation(
+    async_call: bool,
+) -> None:
+    refusal = OSError("cache lock refused")
+    lock = RecordingLock([], refusal)
+
+    def shape(x: int) -> int:
+        return x
+
+    class CustomFunction(PythonDataFunction):
+        """Supply the invocation directly through the data function protocol."""
+
+        @override
+        def call(
+            self,
+            data: DataProtocol,
+            *,
+            logger: DataExecutionLoggerProtocol | None = None,
+            **kwargs: object,
+        ) -> DataProtocol:
+            lock.events.append("call")
+            return Data({"total": data.as_dict()["x"]})
+
+        @override
+        async def async_call(
+            self,
+            data: DataProtocol,
+            *,
+            logger: DataExecutionLoggerProtocol | None = None,
+            **kwargs: object,
+        ) -> DataProtocol:
+            return self.call(data, logger=logger, **kwargs)
+
+    function = cast(object, CustomFunction(shape, output_keys="total"))
+    assert isinstance(function, DataFunctionProtocol)
+    cached = CachedDataFunction(function, _database(lock=lock), context_parameter="ctx")
+
+    def call() -> DataProtocol | None:
+        row = Data({"x": 3})
+        return asyncio.run(cached.async_call(row)) if async_call else cached.call(row)
+
+    with pytest.raises(OSError) as raised:
+        _ = call()
+    assert raised.value is refusal
+    assert lock.events == ["acquire"]
+    assert not _versions()
+
+    lock.refusal = None
+    lock.events.clear()
+    got = call()
+    assert got is not None and got.as_dict() == {"total": 3}
+    assert lock.events == ["acquire", "call", "release"]
+
+    lock.refusal = refusal
+    lock.events.clear()
+    got = call()
+    assert got is not None and got.as_dict() == {"total": 3}
+    assert lock.events == []
+
+
+@pytest.mark.parametrize("entry", ["sync", "async"])
+def test_pod_row_override_can_delegate_to_super_in_its_write_scope(entry: str) -> None:
+    lock = RecordingLock([])
+
+    def contextual(x: int, ctx: InvocationContext) -> int:
+        lock.events.append("call")
+        return x
+
+    class DelegatingPod(FunctionPod):
+        """Customize the row processors and delegate the work to the base pod."""
+
+        @override
+        def process_data(
+            self,
+            tag: TagProtocol,
+            data: DataProtocol,
+            *,
+            logger: DataExecutionLoggerProtocol | None = None,
+            run_id: str | None = None,
+        ) -> tuple[TagProtocol, DataProtocol | None]:
+            lock.events.append("override")
+            return super().process_data(tag, data, logger=logger, run_id=run_id)
+
+        @override
+        async def async_process_data(
+            self,
+            tag: TagProtocol,
+            data: DataProtocol,
+            *,
+            logger: DataExecutionLoggerProtocol | None = None,
+            run_id: str | None = None,
+        ) -> tuple[TagProtocol, DataProtocol | None]:
+            lock.events.append("override")
+            return await super().async_process_data(
+                tag, data, logger=logger, run_id=run_id
+            )
+
+    data_function = cast(
+        object, PythonDataFunction(contextual, output_keys="total", _ctx_arg_name="ctx")
+    )
+    assert isinstance(data_function, DataFunctionProtocol)
+    database = _database(lock=lock)
+    pod = DelegatingPod(
+        CachedDataFunction(data_function, database, context_parameter="ctx"),
+        ctx_arg_name="ctx",
+    )
+    source = _source(1).select_data_columns(["x"])
+
+    async def execute() -> list[dict[str, Any]]:
+        inputs: Channel[tuple[TagProtocol, DataProtocol]] = Channel(8)
+        outputs: Channel[tuple[TagProtocol, DataProtocol]] = Channel(8)
+        await inputs.writer.send(next(source.iter_data()))
+        await inputs.writer.close()
+        await pod.async_execute([inputs.reader], outputs.writer)
+        return [data.as_dict() async for _, data in outputs.reader]
+
+    if entry == "sync":
+        assert pod(source).as_table().column("total").to_pylist() == [1]
+    else:
+        assert asyncio.run(execute()) == [{"total": 1}]
+    assert lock.events == ["override", "acquire", "call", "release"]
+
+
+def test_sync_pod_stream_uses_an_instance_row_processor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unchanged(x: int) -> int:
+        return x
+
+    seen: list[int] = []
+
+    def override(
+        tag: TagProtocol, data: DataProtocol, **_kwargs: object
+    ) -> tuple[TagProtocol, DataProtocol]:
+        x = data.as_dict()["x"]
+        assert isinstance(x, int)
+        seen.append(x)
+        return tag, Data({"total": x * 10})
+
+    pod = FunctionPod.from_fn(unchanged, output_keys="total")
+    monkeypatch.setattr(pod, "process_data", override)
+    rows = pod(_source(3).select_data_columns(["x"])).iter_data()
+    assert {row.as_dict()["total"] for _, row in rows} == {10, 20, 30}
+    assert sorted(seen) == [1, 2, 3]
 
 
 @pytest.mark.parametrize("cache", ["result_database", "pod_cache_database"])
