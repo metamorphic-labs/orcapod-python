@@ -3118,44 +3118,40 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             missing entry: the run stops whatever the policy. The ``aborted`` rows,
             started and held behind it, are reported as crashed with the same error
             before the node's end, so every started row has a terminal event."""
-            kept = (
-                exc
-                if isinstance(exc, (OrcapodDatabaseError, TypeIdentityError))
-                else None
-            )
             if isinstance(exc, OrcapodDatabaseError):
                 exc.add_context(node_label=node_label, tag=tag.as_dict())
-            with keep_database_error(kept, "Observer on_data_crash"):
+            # Each report is isolated, as in the async cleanup: an observer that
+            # raises is noted on the error the run raises, and the remaining reports
+            # and the node's end still run.
+            with keep_run_error(run_error_for(exc), "Observer on_data_crash"):
                 ctx_obs.on_data_crash(node_label, tag, data, exc)
-            abort(aborted, exc, kept)
+            abort(aborted, exc)
 
-        def abort(
-            aborted: Sequence[_HeldRow],
-            exc: Exception,
-            kept: OrcapodDatabaseError | TypeIdentityError | None,
-        ) -> None:
+        def run_error_for(exc: Exception) -> Exception:
+            """The error the run raises when ``exc`` ends it: the fatal row's, when
+            one waits (finishing the rows held before it raised), else ``exc``."""
+            return fatal[2] if fatal is not None else exc
+
+        def abort(aborted: Sequence[_HeldRow], exc: Exception) -> None:
             """End the run for the observer: each started row held behind the failure
             crashes with ``exc``, the fatal row (if one waits) with its own error, then
-            the node ends, once."""
+            the node ends, once. An observer that raises cannot interrupt the reports
+            or replace the error the run raises."""
             nonlocal fatal
+            run_error = run_error_for(exc)
             for row in aborted:
-                with keep_database_error(kept, "Observer on_data_crash"):
+                with keep_run_error(run_error, "Observer on_data_crash"):
                     ctx_obs.on_data_crash(node_label, row.tag, row.data, exc)
             if fatal is not None:
                 fatal_tag, fatal_data, fatal_exc = fatal
                 fatal = None
-                fatal_kept = (
-                    fatal_exc
-                    if isinstance(fatal_exc, (OrcapodDatabaseError, TypeIdentityError))
-                    else None
-                )
                 if isinstance(fatal_exc, OrcapodDatabaseError):
                     fatal_exc.add_context(
                         node_label=node_label, tag=fatal_tag.as_dict()
                     )
-                with keep_database_error(fatal_kept, "Observer on_data_crash"):
+                with keep_run_error(run_error, "Observer on_data_crash"):
                     ctx_obs.on_data_crash(node_label, fatal_tag, fatal_data, fatal_exc)
-            end_node(kept)
+            end_node(database_error_of(run_error))
 
         def finish() -> None:
             """Fetch the held results' references together, then record, end and
@@ -3206,7 +3202,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                             self._row_processed()
                         except OrcapodDatabaseError as exc:
                             # As ``_commit_or_end_node``, after the rows held behind it.
-                            abort(rows[index + 1 :], exc, exc)
+                            abort(rows[index + 1 :], exc)
                             raise
 
         self._deferred_records = []

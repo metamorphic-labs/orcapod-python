@@ -471,9 +471,16 @@ def test_a_job_stores_references_and_computes_each_once(
         warnings.simplefilter("ignore")
         again = second.nodes["norm"].as_table()
     assert sorted(again.column("norm").to_pylist()) == [0.125, 1.5, 2.25]
-    assert sorted(_entries(again, "same"), key=lambda e: e.key) == sorted(
-        same, key=lambda e: e.key
-    )
+
+    # CodeRabbit on 1e627fc (test line 476): each replayed norm stays with its own
+    # reference, compared as pairs sorted by the reference's key.
+    def pairs(table: Any) -> list[tuple[Any, Any]]:
+        return sorted(
+            zip(_entries(table, "same"), table.column("norm").to_pylist()),
+            key=lambda pair: pair[0].key,
+        )
+
+    assert pairs(again) == pairs(result)
 
 
 def test_another_stored_type_beside_an_encoding_in_a_struct_is_refused():
@@ -1517,6 +1524,32 @@ def test_an_address_is_trusted_in_any_spelling_and_one_client_is_held_per_addres
         _ = spiraldb_connector.client_for_service(entries[0].service)
     held = spiraldb_connector._SERVICE_CLIENTS  # pyright: ignore[reportPrivateUsage]
     assert list(held) == ["https://api.fake.invalid"]
+
+
+@pytest.mark.parametrize("sign_in_known", [True, False])
+def test_a_reference_client_is_made_for_the_address_the_trust_check_matched(
+    stored: dict[str, Any], monkeypatch: pytest.MonkeyPatch, sign_in_known: bool
+):
+    """CodeRabbit on 1e627fc (spiraldb_connector.py:536): the client of a reference's
+    service is made for the normalized address the trust check matched, never for
+    the reference's own spelling, with and without a sign-in that can be told."""
+    from orcapod.databases import spiraldb_connector
+
+    _ = stored
+    _ = _source()  # reaches the service: its address is trusted
+    real = spiraldb_connector._client_for  # pyright: ignore[reportPrivateUsage]
+    asked: list[str | None] = []
+
+    def recording(overrides: Any) -> Any:
+        asked.append(dict(overrides or {}).get("server.url"))
+        return real(overrides)
+
+    monkeypatch.setattr(spiraldb_connector, "_client_for", recording)
+    if not sign_in_known:
+        monkeypatch.setattr(spiraldb_connector, "_sign_in_key", lambda: None)
+    spiraldb_connector._SERVICE_CLIENTS.clear()  # pyright: ignore[reportPrivateUsage]
+    _ = spiraldb_connector.client_for_service("HTTPS://API.FAKE.INVALID:443/")
+    assert asked == ["https://api.fake.invalid"]
 
 
 def _write_into(value: pa.Table) -> int:
@@ -2904,7 +2937,9 @@ def test_an_aborted_async_record_stage_ends_every_held_row(
     started = {
         e.split(" ")[2] for e in events.events if e.startswith("data_start pick")
     }
-    assert started
+    # CodeRabbit on 1e627fc (test line 2908): the three rows are started and held
+    # before the scan fails, so the cleanup ends siblings held behind the failure.
+    assert started == {"0", "1", "2"}
     assert events.terminal("pick") == {row: ["data_crash"] for row in started}
     assert events.ends_last("pick")
 
@@ -2959,6 +2994,59 @@ def test_an_observer_failing_on_a_held_crash_keeps_the_run_error(
     assert any("synthetic cleanup observer failure" in note for note in notes)
     assert events.terminal("pick") == {row: ["data_crash"] for row in ("0", "1", "2")}
     assert events.ends_last("pick")
+
+
+def test_an_observer_failing_on_a_sync_abort_keeps_the_hash_error(
+    stored: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """CodeRabbit on 1e627fc (function_node.py:3135): when a held result's hash
+    raises another error than a missing entry (a failing scan) in a sync run under
+    ``continue``, an observer that raises on a crash report replaces nothing: rows 0
+    to 2 each get their crash, the node's end is reported, and the run raises the
+    hash error, with the observer's failure noted on it. Once for the failing row's
+    own report (row 0), once for a row held behind it (row 1)."""
+    import orcapod.core.sources.spiraldb_entries as spiraldb_entries
+
+    entries = _entries(_table(_source()), "vector")
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise ValueError("synthetic scan failure")
+
+    for failing_row in (0, 1):
+        calls: list[int] = []
+        job = _picking_job(
+            tmp_path / str(failing_row), [entries[0], entries[1], entries[2]], calls
+        )
+
+        class FailsOnOneCrash(_CountingEvents):
+            """Records every event, then raises on one row's crash."""
+
+            def __getattr__(self, name: str) -> Any:
+                record = super().__getattr__(name)
+                if name != "on_data_crash":
+                    return record
+
+                def crash(node: str, tag: Any, *args: Any, **kwargs: Any) -> None:
+                    record(node, tag, *args, **kwargs)
+                    if tag.as_dict().get("id") == failing_row:
+                        raise RuntimeError("synthetic abort observer failure")
+
+                return crash
+
+        spiraldb_entries.clear_entry_cache()
+        monkeypatch.setattr(spiraldb_entries, "scan_keys", broken)
+        events = FailsOnOneCrash()
+        with pytest.raises(BaseException) as raised:
+            _run_observed(job, "sync", "continue", events)
+        chain = _error_chain(raised.value)
+        assert any("synthetic scan failure" in str(e) for e in chain)
+        assert not any("synthetic abort observer failure" in str(e) for e in chain)
+        notes = [note for e in chain for note in getattr(e, "__notes__", [])]
+        assert any("synthetic abort observer failure" in note for note in notes)
+        assert events.terminal("pick") == {
+            row: ["data_crash"] for row in ("0", "1", "2")
+        }
+        assert events.ends_last("pick")
 
 
 def test_a_primary_key_that_cannot_name_a_row_is_refused_beside_an_encoded_column(

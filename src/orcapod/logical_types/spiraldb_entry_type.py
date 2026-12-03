@@ -259,9 +259,12 @@ class SpiralDBEntry:
     def content_hash(self) -> ContentHash:
         """Return the hash of the entry's content (``entry_content_hash``).
 
-        Fetched once per process (``prefetch`` fetches many entries together). A
-        failure to reach the service, or to sign in, is not a missing entry: it
-        propagates as itself.
+        The entry is fetched when hashed, unless an outcome for it is retained for
+        the current sign-in (or the active batch): hashing reuses that outcome. A
+        miss, after the outcome was evicted or under another sign-in, fetches the
+        entry again (``prefetch`` fetches many entries together). A failure to
+        reach the service, or to sign in, is not a missing entry: it propagates as
+        itself.
 
         Raises:
             SpiralDBEntryMissingError: If the table or its exact ``version`` does not

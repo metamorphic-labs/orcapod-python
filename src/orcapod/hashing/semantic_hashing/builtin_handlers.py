@@ -115,8 +115,10 @@ class SpiralDBEntryHandler:
 
     The hash is ``entry_content_hash`` of the entry's value as SpiralDB holds it, labelled
     ``SPIRALDB_ENTRY_HASH_LABEL``; the reference's own fields (table, version, key,
-    column, service) are not part of it. The value is fetched once per process; a node
-    fetches the entries of many rows together through ``prefetched`` first.
+    column, service) are not part of it. A retained outcome for the current sign-in is
+    reused; otherwise the value is fetched (again after eviction or under another
+    sign-in). A node fetches the entries of many rows together through ``prefetched``
+    first.
     """
 
     EXTENSION_NAME = SPIRALDB_ENTRY_EXTENSION_NAME

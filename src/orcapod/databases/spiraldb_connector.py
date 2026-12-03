@@ -605,8 +605,9 @@ def client_for_service(service: str) -> Any:  # pyright: ignore[reportExplicitAn
     address = normalize_service_address(service)
     sign_in = _sign_in_key()
     if sign_in is None:
-        # Whose sign-in it is cannot be told: nothing is held for a later call.
-        return _client_for({"server.url": service}).sdk  # pyright: ignore[reportAny]
+        # Whose sign-in it is cannot be told: nothing is held for a later call. The
+        # client is made for the address the trust check matched, not the spelling.
+        return _client_for({"server.url": address}).sdk  # pyright: ignore[reportAny]
     with _service_clients_lock:
         held = _SERVICE_CLIENTS.get(address)
     if (
@@ -616,7 +617,7 @@ def client_for_service(service: str) -> Any:  # pyright: ignore[reportExplicitAn
         and not held[2].health.failed
     ):
         return held[2].sdk  # pyright: ignore[reportAny]
-    shared = _client_for({"server.url": service})
+    shared = _client_for({"server.url": address})
     if _sign_in_key() != sign_in:
         # The sign-in changed meanwhile: whose client it is is not known.
         return shared.sdk  # pyright: ignore[reportAny]
