@@ -60,7 +60,10 @@ from orcapod.logical_types.base_logical_type import BaseLogicalType
 from orcapod.operators import SelectDataColumns
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.types import CacheMode, Cursor, PollingConfig, Schema
-from orcapod.utils.arrow_utils import normalize_extension_columns
+from orcapod.utils.arrow_utils import (
+    add_system_tag_columns,
+    normalize_extension_columns,
+)
 from tests.test_databases import fake_spiral_sdk
 
 KV = pa.struct([("key", pa.large_string()), ("value", pa.int64())])
@@ -941,8 +944,18 @@ def test_a_cached_source_refuses_a_stored_row_with_a_repeated_key() -> None:
     _refused(info, "d", "dup")
 
 
+def _operator_input(keys: list[str]) -> ArrowTableStream:
+    """Give raw dict contents the lineage required by the derived-source read."""
+    table = add_system_tag_columns(
+        _one_row(keys), "fixture", "dict_v1:fixture", ["row_0"]
+    )
+    return ArrowTableStream._from_derived_table(  # pyright: ignore[reportPrivateUsage]  # synthetic stored lineage
+        table, tag_columns=["a", "b"]
+    )
+
+
 def test_a_plain_derived_source_refuses_a_stored_row_with_a_repeated_key() -> None:
-    stream = ArrowTableStream(_one_row(["dup", "dup"]), tag_columns=["a", "b"])
+    stream = _operator_input(["dup", "dup"])
     tables: dict[str, pa.Table] = {}
     database = InMemoryArrowDatabase(_shared_tables=tables)
     node = OperatorJobNode(
@@ -954,7 +967,7 @@ def test_a_plain_derived_source_refuses_a_stored_row_with_a_repeated_key() -> No
     node.run()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ProvisionalHashWarning)
-        derived = node.as_source()
+        derived = node.as_source(source_id="stored")
     with pytest.raises(RepeatedDictKeyError) as info:
         derived.as_table()
     _refused(info, "d", "dup")
@@ -974,7 +987,7 @@ def test_a_plain_derived_source_refuses_a_stored_row_with_a_repeated_key() -> No
 def test_a_plain_derived_source_validates_held_rows_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    stream = ArrowTableStream(_one_row(["ok"]), tag_columns=["a", "b"])
+    stream = _operator_input(["ok"])
     node = OperatorJobNode(
         operator=SelectDataColumns(["d"]),
         input_streams=[stream],
@@ -984,7 +997,7 @@ def test_a_plain_derived_source_validates_held_rows_once(
     node.run()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ProvisionalHashWarning)
-        derived = node.as_source()
+        derived = node.as_source(source_id="stored")
 
     sizes: list[int] = []
     scan = dict_keys.refuse_repeated_dict_keys
