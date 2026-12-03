@@ -23,6 +23,7 @@ import pyarrow as pa
 import pytest
 
 from orcapod import PipelineJob, function_pod
+from orcapod.core.function_pod import FallThroughPod, FunctionPod
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.nodes.source_node import SourceJobNode, SourceNode
@@ -57,10 +58,15 @@ from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.pipeline import node_run
 from orcapod.pipeline.execution_context import ExecutionContext
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
-from orcapod.side_effects import InvocationContext, SideEffectPod, sink_pod
+from orcapod.side_effects import (
+    InvocationContext,
+    SideEffectJobNode,
+    SideEffectPod,
+    sink_pod,
+)
 from orcapod.sources import ArrowTableSource
 from orcapod.protocols.core_protocols import StreamProtocol
-from orcapod.types import CacheMode, ColumnConfig, ContentHash
+from orcapod.types import CacheMode, ColumnConfig, ContentHash, NodeConfig
 from tests.test_databases import fake_spiral_sdk as fake
 
 pytestmark = [
@@ -1085,9 +1091,17 @@ def test_first_write_checks_a_shared_lease_once(
                 )
             assert len(reads) == 1
 
+    checks: list[str] = []
+    check = spiraldb_lease.check
+
+    def counted_check(client: Any, lease: spiraldb_lease.Lease) -> None:
+        checks.append(lease.table_id)
+        check(client, lease)
+
+    monkeypatch.setattr(spiraldb_lease, "check", counted_check)
     with database_writes([first, second], owner="no writes"):
-        reads.clear()
-        assert reads == []
+        pass
+    assert len(checks) == 1  # acquisition only
 
 
 @pytest.mark.usefixtures("root")
@@ -1798,8 +1812,8 @@ def test_a_cached_source_behind_a_held_table_is_still_leased() -> None:
 # ----------------------------------------------- independent review of 48aa8c871
 
 
-def _receipt_job(database: Any, table: pa.Table, observe: Any, *labels: str) -> Any:
-    """A tracked sink per label over one source of two tags and two data columns."""
+def _receipt_job(database: Any, table: pa.Table, observe: Any, label: str) -> Any:
+    """A job with one tracked sink over a source of two tags and two data columns."""
     source = ArrowTableSource(
         table,
         tag_columns=["group", "item"],
@@ -1811,12 +1825,12 @@ def _receipt_job(database: Any, table: pa.Table, observe: Any, *labels: str) -> 
     with job:
         pod = sink_pod(observe)
         assert isinstance(pod, SideEffectPod)
-        for label in labels:
-            pod.process(source, label=label)
+        pod.process(source, label=label)
     return job
 
 
 def _receipt_rows(items: list[int]) -> pa.Table:
+    """Keep item order and give each item the observable value ``x = 11 * item``."""
     schema = pa.schema(
         [
             pa.field("group", pa.large_string(), nullable=False),
@@ -1886,11 +1900,28 @@ def test_a_receipt_committed_during_the_run_is_not_delivered_again(
 @pytest.mark.parametrize("entry", ["sync", "async orchestrator", "run_async"])
 @pytest.mark.parametrize("labels", [("first", "second"), ("second", "first")])
 def test_two_sinks_sharing_a_tracking_table_deliver_each_row_once(
-    root: Path, entry: str, labels: tuple[str, str]
+    root: Path, monkeypatch: pytest.MonkeyPatch, entry: str, labels: tuple[str, str]
 ) -> None:
     """Two tracked sinks of one pod over one source share one invocation log; every
     row is delivered once, as on Delta."""
     observed: dict[str, list[int]] = {}
+    checked: dict[str, list[tuple[tuple[str, ...], bytes]]] = {}
+    completion_lookup = SideEffectJobNode._completion_lookup  # pyright: ignore[reportPrivateUsage]
+
+    def trace_lookup(node: SideEffectJobNode) -> Callable[[bytes], bool] | None:
+        lookup = completion_lookup(node)
+        if lookup is None:
+            return None
+        path = node._table_path  # pyright: ignore[reportPrivateUsage]
+        assert path is not None
+
+        def trace(record_id: bytes) -> bool:
+            checked.setdefault(node.label, []).append((path, record_id))
+            return lookup(record_id)
+
+        return trace
+
+    monkeypatch.setattr(SideEffectJobNode, "_completion_lookup", trace_lookup)
     for name, database in (
         ("spiral", _database()),
         ("delta", DeltaTableDatabase(root / "delta")),
@@ -1900,9 +1931,15 @@ def test_two_sinks_sharing_a_tracking_table_deliver_each_row_once(
         def observe(x: int, y: int, ctx: Any, found: list[int] = found) -> None:
             found.append(x)
 
-        job = _receipt_job(database, _receipt_rows([1, 2, 3]), observe, *labels)
-        _ = _run(job, entry)
+        # The same invocation captured twice in one graph is compiled to one node.
+        for label in labels:
+            job = _receipt_job(database, _receipt_rows([1, 2, 3]), observe, label)
+            _ = _run(job, entry)
         observed[name] = sorted(found)
+    assert set(checked) == set(labels)
+    assert len(checked[labels[0]]) == 3
+    assert sorted(checked[labels[0]]) == sorted(checked[labels[1]])
+    assert len({path for path, _ in checked[labels[0]]}) == 1
     assert observed["spiral"] == observed["delta"] == [11, 22, 33]
 
 
@@ -1966,8 +2003,6 @@ def test_a_node_run_over_an_ephemeral_spiral_result_store_appends_once(
     """Review S2: an in-memory job with a writable SpiralDB ephemeral result store
     batches its node run: the three results are one append, and the node shows the
     rows and counts an in-memory ephemeral store gives."""
-    from orcapod.types import NodeConfig
-
     outcomes: list[Any] = []
     for ephemeral in (_database(), InMemoryArrowDatabase()):
         job = PipelineJob(name=JOB, database=InMemoryArrowDatabase())
@@ -1991,6 +2026,34 @@ def test_a_node_run_over_an_ephemeral_spiral_result_store_appends_once(
             )
         )
     assert outcomes[0] == outcomes[1]
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("order", ORDERS)
+def test_a_standalone_ephemeral_node_commits_results_one_at_a_time(
+    monkeypatch: pytest.MonkeyPatch, order: str
+) -> None:
+    """A node with only an ephemeral store can run and commit each result."""
+    database = _database()
+    source = _cached(InMemoryArrowDatabase(), _rows(), order=order)
+    plain_pod = combine.pod
+    assert isinstance(plain_pod, FunctionPod)
+    pod = (
+        FallThroughPod(plain_pod, ("unit", "trial"))
+        if order == "data-tags"
+        else plain_pod
+    )
+    node = FunctionJobNode(pod, source, ephemeral_database=database)
+    node.node_config = NodeConfig(is_result_ephemeral=True)
+    appended = _result_appends(monkeypatch)
+
+    _ = node.run()
+
+    assert node.as_table().num_rows == 3
+    assert appended == [1, 1, 1]
+    [path] = database.list_table_paths()
+    stored = database.get_all_records(path)
+    assert stored is not None and stored.num_rows == 3
 
 
 @pytest.mark.usefixtures("root")

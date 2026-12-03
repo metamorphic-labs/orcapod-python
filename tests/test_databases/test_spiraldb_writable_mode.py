@@ -2407,13 +2407,11 @@ def test_a_table_left_empty_by_a_failed_first_write_is_not_listed(
     """Recorded, then its first append failed: no rows, so nothing stored there."""
     db = ConnectorArrowDatabase(writable_connector())
 
-    def failing(
-        self: SpiralDBTables, table: Any, found: Any, encoded: pa.Table
-    ) -> None:
+    def failing(table: fake.FakeKeyedTable, batch: pa.Table) -> fake.FakeKeyedTable:
         raise RuntimeError("the append failed")
 
     with monkeypatch.context() as patched:
-        patched.setattr(SpiralDBTables, "_append", failing)
+        patched.setattr(fake.FakeKeyedTable, "append", failing)
         with pytest.raises(Exception, match="the append failed"):
             db.add_records(
                 RESULT, rows(["r0"]), record_id_column="__record_id", flush=True
@@ -2534,6 +2532,37 @@ def test_the_schema_guard_checks_each_ordered_retry(
     assert stored["__record_id"].to_pylist() == [b"first"]
 
 
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("ids", [["first", "second"], ["second", "first"]])
+def test_an_ordered_flush_propagates_a_schema_guard_read_failure(
+    ids: list[str],
+) -> None:
+    """A transient pre-write read error still aborts the flush without appending."""
+    db = ConnectorArrowDatabase(writable_connector())
+    _add(db, rows(ids))
+    read_error = OrcapodDatabaseReadError("result", RESULT)
+    attempted: list[pa.Schema] = []
+
+    def check(schema: pa.Schema) -> None:
+        attempted.append(schema)
+        if len(attempted) == 1:
+            raise read_error
+
+    with (
+        db.guard_table_schema(RESULT, check),
+        pytest.raises(OrcapodDatabaseReadError) as raised,
+    ):
+        db.flush_result_batch_in_order(RESULT, publish_records=True)
+
+    assert raised.value is read_error
+    assert len(attempted) == 1
+    assert _get(ConnectorArrowDatabase(writable_connector())) is None
+    _add(db, rows(ids))
+    db.flush_result_batch_in_order(RESULT, publish_records=True)
+    assert (stored := _get(ConnectorArrowDatabase(writable_connector()))) is not None
+    assert sorted(_record_ids(stored)) == sorted(item.encode() for item in ids)
+
+
 # ------------------------------------- review round 7 (PR 692): CodeRabbit, final head
 
 
@@ -2650,6 +2679,7 @@ def test_an_ambiguous_append_never_lets_another_connector_overwrite_its_key(
     check = SpiralDBTables.existing_record_ids
 
     def lost_reply(table: fake.FakeKeyedTable, batch: pa.Table) -> Any:
+        """Store the rows before losing the reply for the selected append."""
         result = append(table, batch)
         if b"r1" in batch.column("__record_id").to_pylist():
             raise fake.SpiralError("the reply was lost")
@@ -2780,6 +2810,7 @@ def test_an_ambiguous_first_append_is_reported_stale_at_once(
     append = fake.FakeKeyedTable.append
 
     def lost_reply(table: fake.FakeKeyedTable, batch: pa.Table) -> Any:
+        """Store the rows before losing the reply for a database table append."""
         result = append(table, batch)
         if "__record_id" in batch.column_names:
             raise fake.SpiralError("the reply was lost")

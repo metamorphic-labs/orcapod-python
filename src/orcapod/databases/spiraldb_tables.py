@@ -1061,7 +1061,13 @@ class SpiralDBTables:
             )
         return _Found(str(table.resource_id), record, current)
 
-    def write(self, table_name: str, records: pa.Table) -> None:
+    def write(
+        self,
+        table_name: str,
+        records: pa.Table,
+        *,
+        on_append_error: Callable[[], None] | None = None,
+    ) -> None:
         """Write rows whose keys the table does not hold yet; the first write creates the
         table and records its identity and manifest. The lease keeps an index of the
         keys already stored and the keys appended during the run. Concurrent writes
@@ -1074,6 +1080,7 @@ class SpiralDBTables:
         Args:
             table_name: A name ``table_name`` returned.
             records: The rows, record id column included.
+            on_append_error: Called if the SDK append of the rows raises.
 
         Raises:
             ValueError: If the rows hold no ``__data_context`` column, or several data
@@ -1093,7 +1100,7 @@ class SpiralDBTables:
         # Before anything is created or written: one writer per dataset (ITL-1844).
         lease = self._require_lease()
         with lease.lock:
-            self._write(table_name, path, context, records)
+            self._write(table_name, path, context, records, on_append_error)
 
     def _write(
         self,
@@ -1101,6 +1108,7 @@ class SpiralDBTables:
         path: tuple[str, ...],
         context: str,
         records: pa.Table,
+        on_append_error: Callable[[], None] | None,
     ) -> None:
         """Write records while holding the lease's lock."""
         # A caller's schema check may have written rows since the earlier snapshot
@@ -1115,7 +1123,15 @@ class SpiralDBTables:
                     seen, seen_record = opened.seen, opened.record
                 else:
                     seen, seen_record = ("none", None), None
-                self._write_first(table_name, path, context, records, seen, seen_record)
+                self._write_first(
+                    table_name,
+                    path,
+                    context,
+                    records,
+                    seen,
+                    seen_record,
+                    on_append_error,
+                )
                 return
             found = opened.found
             _require_data_context(found, context)
@@ -1139,7 +1155,7 @@ class SpiralDBTables:
             if encoded.num_rows == 0:
                 return  # a write of no rows is never sent
             self._forget_opened(table_name)
-            self._append(opened.table, found, encoded)
+            self._append(opened.table, found, encoded, on_append_error)
 
     def _write_first(
         self,
@@ -1149,6 +1165,7 @@ class SpiralDBTables:
         records: pa.Table,
         seen: _Seen,
         seen_record: identity.TableRecord | None,
+        on_append_error: Callable[[], None] | None,
     ) -> None:
         """The first write of a table judged absent or new (``write``).
 
@@ -1161,6 +1178,7 @@ class SpiralDBTables:
                 (``_seen_manifest``; ``("none", None)`` when it was absent).
             seen_record: The identity record it held then (``None`` when absent or
                 unrecorded): a changed record is never recorded over.
+            on_append_error: Called if the SDK append of the rows raises.
         """
         manifest = codec.new_manifest(path, path[-1], records.schema)
         metadata = {
@@ -1190,7 +1208,7 @@ class SpiralDBTables:
             encoded = _encoded(_without_ids(records, held))
         self._ids_by_name[table_name] = recorded.table_id
         if encoded.num_rows > 0:
-            self._append(table, recorded, encoded)
+            self._append(table, recorded, encoded, on_append_error)
             if first_append:
                 try:
                     with self._service_call("mark a database table as holding rows"):
@@ -1200,13 +1218,20 @@ class SpiralDBTables:
                         "Could not mark SpiralDB table as holding rows", exc_info=True
                     )
 
-    def _append(self, table: _KeyedTable, found: _Found, encoded: pa.Table) -> None:
+    def _append(
+        self,
+        table: _KeyedTable,
+        found: _Found,
+        encoded: pa.Table,
+        on_append_error: Callable[[], None] | None,
+    ) -> None:
         """Append encoded rows; keep what the table records only once that succeeded.
 
         Args:
             table: The table, opened under its name.
             found: What it records.
             encoded: The rows, encoded.
+            on_append_error: Called if the SDK append of the rows raises.
         """
         lease = self._lease_check
         assert lease is not None
@@ -1230,6 +1255,8 @@ class SpiralDBTables:
                 _ = catalog.names.setdefault(
                     found.table_id, identity.spiral_table_name(found.record.path)
                 )
+            if on_append_error is not None:
+                on_append_error()
             raise
         finally:
             lease.commits += 1

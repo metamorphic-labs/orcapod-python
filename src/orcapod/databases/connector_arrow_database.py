@@ -1241,8 +1241,8 @@ class ConnectorArrowDatabase:
     def flush_result_batch_in_order(
         self, record_path: tuple[str, ...], *, publish_records: bool
     ) -> None:
-        """Commit a result table's ready records; if the batch fails, commit its rows
-        one at a time, in order, up to the first that fails.
+        """Commit a result table's ready records, retrying a failed SpiralDB append
+        one row at a time, in order, up to the first row that fails.
 
         A node run that batches its commits (``node_run.batch_node_commits``) uses
         this for its result tables, so a permanent failure keeps the results before
@@ -1267,7 +1267,7 @@ class ConnectorArrowDatabase:
 
         Raises:
             Exception: The first failing row's error, with the batch's error as a
-                note; nothing when every row commits on its own.
+                note, or the original error if the batch failed before an append.
         """
         self._flush_by_key(self._get_record_key(record_path), in_order=True)
 
@@ -1276,7 +1276,7 @@ class ConnectorArrowDatabase:
 
         Args:
             record_key: The table's record key.
-            in_order: After a failed write of several rows, write them one at a time
+            in_order: After a failed SpiralDB append, write the rows one at a time
                 (``flush_result_batch_in_order``).
         """
         queued_schema = self._schema_from_record_key(record_key)
@@ -1292,10 +1292,21 @@ class ConnectorArrowDatabase:
         if ready is None:
             return
         pending, ids = ready
+        append_failed = False
+
+        def note_append_failure() -> None:
+            nonlocal append_failed
+            append_failed = True
+
         try:
-            self._write_pending(record_key, pending, queued_schema)
+            self._write_pending(
+                record_key,
+                pending,
+                queued_schema,
+                on_append_error=note_append_failure if in_order else None,
+            )
         except Exception as batch_error:
-            if not in_order or pending.num_rows < 2:
+            if not append_failed or pending.num_rows < 2:
                 self._pending_commits.fail_batch(record_key, pending, ids)
                 raise
             # Raises, having failed the rows from the first failing one on.
@@ -1332,7 +1343,12 @@ class ConnectorArrowDatabase:
                     )
 
     def _write_pending(
-        self, record_key: str, pending: pa.Table, queued_schema: str | None
+        self,
+        record_key: str,
+        pending: pa.Table,
+        queued_schema: str | None,
+        *,
+        on_append_error: Callable[[], None] | None = None,
     ) -> None:
         """Write rows taken from a table's queue, in the table's transaction."""
         skip_duplicates = self._pending_skip_existing.get(record_key, False)
@@ -1360,6 +1376,7 @@ class ConnectorArrowDatabase:
                 skip_duplicates,
                 table_exists,
                 schema,
+                on_append_error=on_append_error,
             )
 
     def _write_rows_in_order(
@@ -1415,6 +1432,8 @@ class ConnectorArrowDatabase:
         skip_duplicates: bool,
         table_exists: bool,
         schema: str | None,
+        *,
+        on_append_error: Callable[[], None] | None,
     ) -> None:
         """Check the current schema and write the ready rows."""
         tables = self._spiral
@@ -1486,7 +1505,7 @@ class ConnectorArrowDatabase:
         # Use the connector's atomic insert-if-missing for both modes.
         if tables is not None:
             # Write only keys that are absent from the lease's key index.
-            tables.write(table_name, pending)
+            tables.write(table_name, pending, on_append_error=on_append_error)
         elif self._sql_store is None:
             self._connector.create_table_if_not_exists(
                 table_name, columns, pk_column=self.RECORD_ID_COLUMN
