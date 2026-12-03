@@ -265,7 +265,7 @@ class AsyncPipelineOrchestrator:
             # (each node derived once, not once per channel and per upstream path);
             # the memo ends before any task starts.
             with shared_zero_row_memo():
-                region = _batch_region(topo_order, in_edges, held_rows)
+                region, snapshots = _batch_region(topo_order, in_edges, held_rows)
                 for node in topo_order:
                     if node not in region:
                         continue
@@ -340,12 +340,12 @@ class AsyncPipelineOrchestrator:
             def collected_output(
                 rows: list[tuple[TagProtocol, DataProtocol]], node: StreamProtocol
             ) -> StreamProtocol:
+                if node in region_results:
+                    # A region node's output (``region_results``).
+                    return region_results[node]
                 whole = whole_outputs.get(id(node))
                 if whole is not None:
                     return whole
-                if node in region_results:
-                    # A region node's output: the record batches it sent.
-                    return region_results[node]
                 return rows_on_read(
                     rows, node, bindings=bindings_at_collection[id(node)]
                 )
@@ -370,6 +370,7 @@ class AsyncPipelineOrchestrator:
                             whole_outputs=whole_outputs,
                             load_only=load_only,
                             keep_whole=materialize_results,
+                            snapshot_streams=snapshots.get(id(node)),
                         )
                         continue
                     writer = node_output_channels[node].writer
@@ -479,19 +480,19 @@ class AsyncPipelineOrchestrator:
                 # ``StaleOutputError``, as main's collected output does.
                 # A region node that sent no row is collected as the sync route
                 # collects it, its rows (none) as a ``RowsOnRead`` (e10), so the two
-                # routes give one form, empty or not.
-                region_results.update(
-                    (
-                        node,
-                        output.result()
-                        if output.sent_rows
-                        else rows_on_read(
+                # routes give one form, empty or not: checked first, also for a
+                # source that sent a narrowed form of its whole read (its whole
+                # output holds no row either). A source that sent rows of a narrowed
+                # read is its whole output; any other node the batches it sent.
+                for node, output in batch_outputs.items():
+                    if not output.sent_rows:
+                        region_results[node] = rows_on_read(
                             [], node, bindings=bindings_at_collection[id(node)]
-                        ),
-                    )
-                    for node, output in batch_outputs.items()
-                    if id(node) not in whole_outputs
-                )
+                        )
+                    elif id(node) in whole_outputs:
+                        region_results[node] = whole_outputs[id(node)]
+                    else:
+                        region_results[node] = output.result()
             return OrchestratorResult(
                 node_outputs=(
                     StreamsOnRead(collectors, collected_output)
@@ -814,9 +815,10 @@ def _batch_region(
     topo_order: list[Any],
     in_edges: Mapping[Any, list[Any]],
     held_rows: Mapping[Any, Any] | None,
-) -> set[Any]:
+) -> tuple[set[Any], dict[int, Any]]:
     """The nodes of a run whose outputs travel as Arrow record batches (ITL-1347,
-    stage 5a).
+    stage 5a), and the snapshot batch streams of the region's sources that read
+    their rows their own way.
 
     The region is decided from the graph and the classes alone, never from rows:
 
@@ -838,8 +840,14 @@ def _batch_region(
         in_edges: Each node's inputs, in the operator's order.
         held_rows: The nodes the run holds rather than runs.
 
+    A source with its own ``async_iter_data`` is admitted only when its
+    ``snapshot_batch_streams``, asked here, once, before the source is wired into the
+    region, returns streams (``SourceJobNode.region_snapshot_batches``); those streams
+    are the ones the node sends. ``None`` (the protocol's answer for a kind with no
+    per-batch snapshot read) keeps it on main's row route, its own reader.
+
     Returns:
-        The region's nodes.
+        The region's nodes, and the snapshot batch streams asked for, by node id.
     """
     from orcapod.core.nodes.operator_node import OperatorJobNode
     from orcapod.core.nodes.source_node import SourceJobNode
@@ -848,6 +856,7 @@ def _batch_region(
 
     unary = _library_unary_operators()
     region: set[Any] = set()
+    snapshots: dict[int, Any] = {}
     # Whether each region node declares its Arrow types, asked once per node.
     declared: dict[int, bool] = {}
     for node in topo_order:
@@ -874,11 +883,18 @@ def _batch_region(
                 type(source).snapshot_batch_streams
                 is not RootSource.snapshot_batch_streams
             )
-            # A source with its own reader joins only where its batches are read
-            # exactly as its ``snapshot_batch_streams`` gives them; otherwise it
-            # stays on main's row route (its own ``async_iter_data``).
-            if reads_whole or (in_batches and source_node.reads_snapshot_batches()):
+            if reads_whole:
                 region.add(node)
+                continue
+            # A source with its own reader joins only where its batches are read
+            # exactly as its ``snapshot_batch_streams`` gives them, asked now, before
+            # it is wired: streams admit it, and are what it sends; ``None`` (no
+            # per-batch snapshot read) keeps it on main's row route, its own
+            # ``async_iter_data``.
+            streams = source_node.region_snapshot_batches() if in_batches else None
+            if streams is not None:
+                region.add(node)
+                snapshots[id(node)] = streams
         elif is_operator_node(node):
             if not reads_as_its_class(node, OperatorJobNode):
                 continue
@@ -892,7 +908,7 @@ def _batch_region(
             ):
                 region.add(node)
                 declared[id(node)] = operator_node.arrow_types_declared
-    return region
+    return region, snapshots
 
 
 def _library_unary_operators() -> frozenset[type]:
@@ -921,6 +937,7 @@ def _start_region_node(
     whole_outputs: dict[int, Any],
     load_only: bool,
     keep_whole: bool,
+    snapshot_streams: Any = None,
 ) -> None:
     """Start a region node's record-batch form (ITL-1347, stage 5a).
 
@@ -941,6 +958,8 @@ def _start_region_node(
         load_only: Whether the run is load-only.
         keep_whole: Whether a source node keeps its whole batches when it sends a
             narrowed form of them (only when the run's results are collected).
+        snapshot_streams: The snapshot batch streams a source node that reads its
+            rows its own way was admitted with (``_batch_region``), or ``None``.
     """
     if is_source_node(node):
         source_node = cast("SourceJobNode", node)
@@ -951,6 +970,7 @@ def _start_region_node(
                 observer=observer,
                 read_columns=demand,
                 keep_whole=keep_whole,
+                snapshot_streams=snapshot_streams,
             )
             if whole is not None:
                 whole_outputs[id(node)] = whole

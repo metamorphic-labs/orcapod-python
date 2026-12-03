@@ -1730,6 +1730,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         observer: ExecutionObserverProtocol | None = None,
         read_columns: Collection[str] | None = None,
         keep_whole: bool = True,
+        snapshot_streams: Iterator[StreamProtocol] | None = None,
     ) -> StreamProtocol | None:
         """Send this node's rows into ``output`` as Arrow record batches, as they are
         read (ITL-1347, stage 5a).
@@ -1762,6 +1763,10 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
                 sent are narrowed. Without it (a run that collects no result) the
                 whole batches of a narrowed whole read are not kept, and nothing is
                 returned for them.
+            snapshot_streams: The snapshot batch streams the node was admitted to
+                the region with (``region_snapshot_batches``), sent in place of
+                asking the source again; closed unread when a projected read is
+                sent instead. ``None``: asked here.
 
         Returns:
             The node's whole output when the batches sent are a narrowed read's
@@ -1824,9 +1829,14 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
                 whole_streams = BatchStreams(self) if kept is not None else None
                 if whole_streams is not None:
                     whole_streams.read_description()
-                streams = self._snapshot_batch_streams()
+                streams = (
+                    snapshot_streams
+                    if snapshot_streams is not None
+                    else self._snapshot_batch_streams()
+                )
+                snapshot_streams = None
                 if streams is None and self._reads_its_own_way():
-                    # Admitted for its batches (``reads_snapshot_batches``): a whole
+                    # Admitted for its batches (``region_snapshot_batches``): a whole
                     # read would bypass the source's own reader.
                     raise RuntimeError(
                         f"The source of {node_label!r} gave no snapshot batches in a "
@@ -1857,6 +1867,12 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         except BaseException as error:
             output.fail(error)
             raise
+        finally:
+            # Streams the node was admitted with and did not send (a projected read
+            # was sent): an unstarted scan, closed here.
+            close = getattr(snapshot_streams, "close", None)
+            if callable(close):
+                close()
         await output.close()
         return whole
 
@@ -2578,18 +2594,20 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
 
         return streams, lambda num_rows: WholeRead(whole, None, keys, num_rows)
 
-    def reads_snapshot_batches(self) -> bool:
-        """Whether a job's async batch region can read this node through its bound
-        source's ``snapshot_batch_streams`` (ITL-1347, stage 5a).
+    def region_snapshot_batches(self) -> Iterator[StreamProtocol] | None:
+        """The bound source's snapshot batch streams, asked when a job's async run
+        decides this node's route (ITL-1347, stage 5a), or ``None``.
 
-        Exactly where ``_snapshot_batch_streams`` asks the source for its batches: a
-        projected read could be made of it (``_projection_snapshot``: this class, the
-        table route, no declared form, the node's data context, a pinned version). A
-        source that reads its rows its own way (its own ``async_iter_data``) and
-        cannot be read so stays on main's row route, outside the region: it is never
-        read whole in place of its own reader.
+        For a source that reads its rows its own way (its own ``async_iter_data``):
+        streams admit the node to the batch region, and are what it sends
+        (``async_execute_batches``' ``snapshot_streams``); ``None`` keeps it on main's
+        row route, outside the region, so it is never read whole in place of its own
+        reader. ``None`` both where no projected read could be made of the source
+        (``_projection_snapshot``: this class, the table route, no declared form, the
+        node's data context, a pinned version) and where its
+        ``snapshot_batch_streams`` answers ``None``.
         """
-        return self._projection_snapshot() is not None
+        return self._snapshot_batch_streams()
 
     def _snapshot_batch_streams(self) -> Iterator[StreamProtocol] | None:
         """The bound source's per-batch snapshot streams (ITL-1347, stage 5a), or

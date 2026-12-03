@@ -546,17 +546,27 @@ class _Recorder(NoOpObserver):
         self._add("data_end", node_label, repr(sorted(tag.as_dict().items())))
 
 
+@pytest.mark.parametrize("batch_rows", [None, 32])
 @pytest.mark.parametrize("rows", [5, 300])
-def test_observer_events_keep_mains_invariants(rows: int) -> None:
-    """e9: a source, three region operators and a function node, async. Each node
-    starts in topological order, its row events lie between its start and end, an
-    upstream node ends before its downstream node, the function node's rows start in
-    the order they arrive (the sync run's order), each node's own event sequence is
-    the sync run's, and (v) holds at record-batch granularity: the source sends one
-    record batch, so every upstream node ends before the function node's first row
-    event."""
+def test_observer_events_keep_mains_invariants(
+    rows: int, batch_rows: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """e9 (approved): a source, three region operators and a function node, async,
+    the source sending one record batch or several. Exactly the rules e9 states:
+    each node's start comes before its own data events, and its successful end
+    after its own last send; successful ends stay in dependency order; the function
+    node's row starts keep arrival order (the sync run's order). Where an upstream
+    end falls among downstream data events, and the order in which the function
+    node's rows complete, depend on record batches, backpressure and scheduling, as
+    on main, so neither is asserted (delta review of PR #696, finding 3)."""
+    import orcapod.core.streams.base as stream_base
+    from orcapod.core.nodes.source_node import SourceJobNode
+    from orcapod.core.record_batch_channels import OutputChannel
+
+    if batch_rows is not None:
+        monkeypatch.setattr(stream_base, "SOURCE_BATCH_ROWS", batch_rows)
     # A source's node is named by its source's name.
-    chain = ("numbers", "selected", "filtered", "fn")
+    order = ("numbers", "selected", "filtered", "after", "fn")
 
     def build() -> PipelineJob:
         source = DictSource(
@@ -577,6 +587,28 @@ def test_observer_events_keep_mains_invariants(rows: int) -> None:
     sync_events = _Recorder()
     _run(build(), SyncPipelineOrchestrator(), observer=sync_events)
     recorder = _Recorder()
+    # A region node's sends, recorded beside its hooks: the output channel each
+    # region node is given, by the node's label.
+    owners: dict[int, str] = {}
+    source_batches = SourceJobNode.async_execute_batches
+    operator_batches = OperatorJobNode.async_execute_batches
+    send = OutputChannel.send
+
+    async def source_form(self: Any, output: Any, **kwargs: Any) -> Any:
+        owners[id(output)] = self.label
+        return await source_batches(self, output, **kwargs)
+
+    async def operator_form(self: Any, inputs: Any, output: Any, **kwargs: Any) -> Any:
+        owners[id(output)] = self.label
+        return await operator_batches(self, inputs, output, **kwargs)
+
+    async def recorded_send(self: Any, batch: Any) -> None:
+        await send(self, batch)
+        recorder._add("send", owners[id(self)])  # pyright: ignore[reportPrivateUsage]  # the recorder of this test
+
+    monkeypatch.setattr(SourceJobNode, "async_execute_batches", source_form)
+    monkeypatch.setattr(OperatorJobNode, "async_execute_batches", operator_form)
+    monkeypatch.setattr(OutputChannel, "send", recorded_send)
     _run(build(), AsyncPipelineOrchestrator(), observer=recorder)
     events = recorder.events
 
@@ -585,21 +617,27 @@ def test_observer_events_keep_mains_invariants(rows: int) -> None:
             i for i, (k, name, _) in enumerate(events) if (k, name) == (kind, label)
         )
 
-    labels = {name for _, name, _ in events}
-    assert set(chain) <= labels
-    order = (*chain[:3], "after", "fn")
-    starts = [index("start", label) for label in order]
+    # The four region nodes sent their batches.
+    assert set(owners.values()) == set(order[:-1])
+    assert {n for k, n, _ in events if k == "send"} >= {"numbers", "selected"}
+    source_sends = sum(1 for k, n, _ in events if (k, n) == ("send", "numbers"))
+    assert source_sends == (-(-rows // batch_rows) if batch_rows else 1)
+    # Each node's start comes before its own data events (and sends), and its
+    # successful end after its own last one.
+    for label in order:
+        own = [
+            i
+            for i, (k, n, _) in enumerate(events)
+            if n == label and k in ("data_start", "data_end", "send")
+        ]
+        assert own, label
+        assert index("start", label) < min(own), label
+        assert max(own) < index("end", label), label
+    # Successful ends stay in dependency order.
     ends = [index("end", label) for label in order]
-    # (i) starts in topological order; (iii) an upstream node ends before its
-    # downstream node.
-    assert starts == sorted(starts)
     assert ends == sorted(ends)
-    # (ii) every node's row events lie between its start and its end.
-    for position, (kind, label, _) in enumerate(events):
-        if kind in ("data_start", "data_end"):
-            assert index("start", label) < position < index("end", label)
-    # (iv) the function node's rows start in arrival order, the sync run's order, and
-    # each ends once, after it started.
+    # The function node's row starts keep arrival order, the sync run's; each row
+    # ends once, after it started, in an order scheduling decides.
     row_starts = [d for k, n, d in events if (k, n) == ("data_start", "fn")]
     row_ends = [d for k, n, d in events if (k, n) == ("data_end", "fn")]
     assert row_starts == [
@@ -610,27 +648,6 @@ def test_observer_events_keep_mains_invariants(rows: int) -> None:
         assert events.index(("data_start", "fn", row)) < events.index(
             ("data_end", "fn", row)
         )
-
-    # Each node's own events, in the order they happen (not as a set), are the sync
-    # run's; the function node's row ends follow its computations (checked above).
-    def sequence(recorded: list[tuple[str, str, Any]], label: str) -> list[Any]:
-        return [
-            (k, d)
-            for k, n, d in recorded
-            if n == label and not (label == "fn" and k == "data_end")
-        ]
-
-    for label in order:
-        assert sequence(events, label) == sequence(sync_events.events, label), label
-    # (v), at record-batch granularity (the approved rule): an upstream node's end
-    # and a downstream node's row events interleave only between record batches.
-    # This in-memory source sends its rows in one record batch, so it and the region
-    # operators after it end before the function node's first row event.
-    first_row = min(
-        i for i, (k, n, _) in enumerate(events) if n == "fn" and k == "data_start"
-    )
-    for label in order[:-1]:
-        assert index("end", label) < first_row, label
 
 
 def test_a_source_whose_instance_replaces_its_reader_keeps_mains_route(
@@ -771,6 +788,78 @@ def test_a_source_whose_own_reader_has_no_pinned_snapshot_keeps_mains_route(
         _run(job, AsyncPipelineOrchestrator())
     assert calls == ["async", "snapshot"]
     assert "selected" not in batch_nodes
+
+
+@pytest.mark.parametrize("read", [["y", "x"], ["x"]])
+def test_a_pinned_source_without_snapshot_batches_reads_with_its_own_reader(
+    batch_nodes: list[str], read: list[str]
+) -> None:
+    """A source that keeps a pinned version, reads its rows its own way
+    (``async_iter_data``) and answers ``None`` from ``snapshot_batch_streams`` (the
+    protocol's answer for a kind with no per-batch snapshot read) stays on main's
+    row route: the method is asked once, when the route is decided, and the
+    source's own reader gives the rows, those of the sync run (delta review of
+    PR #696, finding 1: the run raised)."""
+    calls: list[str] = []
+
+    class NoBatches(ArrowTableSource):
+        TABLE_IS_ROWS = True
+
+        def pinned_snapshot(self) -> "NoBatches":  # pyright: ignore[reportImplicitOverride]  # the snapshot under test
+            return self
+
+        def snapshot_batch_streams(self) -> None:  # pyright: ignore[reportImplicitOverride]  # the answer under test
+            calls.append("snapshot")
+            return None
+
+        async def async_iter_data(  # pyright: ignore[reportImplicitOverride]  # the reader under test
+            self,
+        ) -> AsyncIterator[tuple[Any, Any]]:
+            calls.append("async")
+            async for row in super().async_iter_data():
+                yield row
+
+    schema = pa.schema(
+        [
+            pa.field("part", pa.large_string(), False),
+            pa.field("idx", pa.int64(), False),
+            pa.field("x", pa.int64(), False),
+            pa.field("y", pa.int64(), False),
+        ]
+    )
+    table = pa.Table.from_pydict(
+        {
+            "part": ["b", "a", "a"],
+            "idx": [1, 2, 1],
+            "x": [2, 3, 4],
+            "y": [3, 4, 5],
+        },
+        schema=schema,
+    )
+
+    def build() -> PipelineJob:
+        job = PipelineJob(name="no_batches", database=InMemoryArrowDatabase())
+        with job:
+            NoBatches(
+                table,
+                tag_columns=["part", "idx"],
+                tag_only_columns=True,
+                source_id="no_batches",
+            ).select_data_columns(read, label="selected")
+        return job
+
+    expected = build()
+    _run(expected, SyncPipelineOrchestrator())
+    calls.clear()
+    got = build()
+    _run(got, AsyncPipelineOrchestrator())
+    assert calls == ["snapshot", "async"]
+    assert "selected" not in batch_nodes
+    assert (
+        got.nodes["selected"]
+        .as_table(all_info=True)
+        .equals(expected.nodes["selected"].as_table(all_info=True))
+    )
 
 
 class _KeptSync(SyncPipelineOrchestrator):

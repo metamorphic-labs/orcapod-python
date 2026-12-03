@@ -25,6 +25,7 @@ import pytest
 from orcapod import PipelineJob, function_pod
 from orcapod.core.operators.static_output_pod import (
     BatchStreams,
+    RowsOnRead,
     _RowsOfStream,  # pyright: ignore[reportPrivateUsage]  # main's sync output class
 )
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream, pending_whole_read
@@ -1669,9 +1670,12 @@ def test_a_source_that_sends_no_row_collects_every_column(
     successor reading one column: the async collected output keeps every column of
     the node, the unread ones and their source-info columns included, as the sync
     route's output does (CodeRabbit on PR #696: the projected read collected the
-    narrowed columns)."""
+    narrowed columns). Every collected entry, the source's and its successor's, is
+    of the sync route's class (``RowsOnRead``), also where the source cannot make
+    the narrowed read and sends a narrowed form of its whole read (delta review of
+    PR #696, finding 2: that source was collected as its whole batches' stream)."""
 
-    def collected(route: str) -> Any:
+    def collected(route: str) -> tuple[Any, Any]:
         with monkeypatch.context() as m:
             if whole:
                 _read_whole(m)
@@ -1689,10 +1693,18 @@ def test_a_source_that_sends_no_row_collects_every_column(
                 if route == "sync"
                 else AsyncPipelineOrchestrator()
             )
-            return orchestrator.run(dag).node_outputs[node]
+            outputs = orchestrator.run(dag).node_outputs
+            return outputs[node], outputs[job.nodes["sx"]]
 
-    got = collected("async").as_table(all_info=True)
-    expected = collected("sync").as_table(all_info=True)
+    got_source, got_selected = collected("async")
+    expected_source, expected_selected = collected("sync")
+    assert type(got_source) is type(expected_source) is RowsOnRead
+    assert type(got_selected) is type(expected_selected) is RowsOnRead
+    assert got_selected.as_table(all_info=True).equals(
+        expected_selected.as_table(all_info=True)
+    )
+    got = got_source.as_table(all_info=True)
+    expected = expected_source.as_table(all_info=True)
     assert got.num_rows == expected.num_rows == 0
     assert {"y", "blob", "_source_y", "_source_blob"} <= set(got.column_names)
     assert got.schema.equals(expected.schema)
