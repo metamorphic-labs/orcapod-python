@@ -1105,8 +1105,15 @@ gets a fresh source-info token from that pair. This also lets a source derived f
 
 When a node has stored several versions of the same input lineage, the default is to read
 the most recent readable version. A function node breaks recording-time ties by the greater
-result UUIDv7. An operator's tied rows are refused when they share one lineage, as can happen
-when one batch repeats those tags. Older rows of other lineages still appear. Other selection
+result UUIDv7. Rows that still tie are refused, and the error names the lineage and both
+candidates (recording time, result id, tag and data values); nothing is read:
+
+- an operator's rows of one lineage with one recording time, as can happen when one batch
+  repeats those tags;
+- a function's rows of one lineage that share both the recording time and the result id
+  (one result stored for two versions of the lineage in the same instant).
+
+Older rows of other lineages still appear. Other selection
 rules are planned. A nonempty origin read must supply complete, non-null source/record pairs.
 
 **Using a tag value as an input to a computation.** Tags identify a row and data is what a
@@ -1166,14 +1173,29 @@ print(onsets.as_table().select(["subject_id", "experiment_index", "onset_s"]).to
 ```
 
 The result still has `session_start` as a tag, so it joins with other tables on that key as
-before. Things to know:
+before. The mapping may copy several tags at once; the copies are placed in the order of their
+new names, whatever order the mapping lists them in:
+
+```python
+with_keys = DerivedSource(
+    experiments,
+    tags_as_data={"session_start": "session_start_value", "experiment_index": "index_value"},
+    source_id="experiments_with_keys",
+)
+print(with_keys.keys()[1])
+# ('experiment_start', 'index_value', 'session_start_value')
+print(with_keys.as_table().select(["experiment_index", "index_value"]).to_pylist())
+# [{'experiment_index': 0, 'index_value': 0}, {'experiment_index': 1, 'index_value': 1}, {'experiment_index': 0, 'index_value': 0}]
+```
+
+Things to know:
 
 - The mapping is `{tag column: new data column}`. The new name must not already be a column
   and must not start with `_`; a wrong name raises `InputValidationError` when the source is
   built.
-- The copies follow the origin's data columns, in the order of their new names. The mapping
-  names a set of copies: the order you give it in changes neither the columns, their order,
-  nor any hash.
+- The origin's tag and data columns keep the origin's layout, and the copies follow them, in
+  the order of their new names. The mapping names a set of copies: the order you give it in
+  changes neither the columns, their order, nor any hash.
 - The copy has exactly the tag's type, including whether it may be null. If the tag may be
   null, annotate the function parameter as optional (`datetime | None`).
 - The copy equals the tag when the source is read. After that it is ordinary data: a function
@@ -1189,8 +1211,10 @@ before. Things to know:
   identified by that name and the mapping, like any named source: the mapping is part of its
   `content_hash`, so two mappings never share one. Its record id folds the upstream
   system tags by default, just like the plain form. Set `record_id_columns` to choose key
-  columns, or pass `()` to keep positional IDs. Explicit positional IDs have a different
-  content hash and default cache path from folded IDs. The pipeline hash is schema-only.
+  columns, or pass `()` to keep positional IDs. The record-id policy is part of the
+  `content_hash` (folded, positional or the key columns), so each has its own default cache
+  path, and a cache written under one policy is never read under another. The pipeline hash
+  is schema-only.
 - When the origin source holds several rows with the same lineage, derived reads refuse
   them under every key policy. `head()` and the notebook preview validate all held rows
   before showing any, even when the repeated row falls outside the displayed slice.
@@ -1227,7 +1251,7 @@ print(sorted(PROVISIONAL_SOURCES))
 | Source | What is still open |
 |---|---|
 | `PollingSource` | its default source id hashes the implementation's own identity, and its content hash leaves out the declared schema (ITL-1316); it holds the source id (ITL-1425) |
-| `DerivedSource`, both forms | the plain form (`node.as_source()`) hashes its full source id, Arrow schema identity and empty key tuple (ITL-1564); the `tags_as_data` form changed just before this release (ITL-1317) |
+| `DerivedSource`, both forms | the plain form (`node.as_source()`) hashes its full source id, Arrow schema identity, empty key tuple and record-id policy (ITL-1564); the `tags_as_data` form changed just before this release (ITL-1317) |
 
 So everything built on a `DerivedSource`, whether it came from `node.as_source()` or from
 `DerivedSource(origin, tags_as_data=...)`, is provisional too: every step downstream of it

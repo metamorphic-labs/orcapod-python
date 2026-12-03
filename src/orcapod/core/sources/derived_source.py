@@ -64,19 +64,37 @@ if TYPE_CHECKING:
 DERIVED_ROW_FOLD_LABEL = "derived_row_v1"
 """The fold of a derived row's upstream source and record pairs by column name."""
 
+RECORD_ID_POLICY_LINEAGE_FOLD = "lineage_fold"
+"""The identity marker of the default record ids, the upstream lineage fold (ITL-1564).
+
+Every derived source whose record ids are the fold carries it in its content hash, so
+a cache kept under that hash (``CachedSource``) never holds rows of another record-id
+policy, such as the positional ids of an earlier version. It is a policy name, not a
+hash label: a new fold algorithm (a new ``DERIVED_ROW_FOLD_LABEL``) also needs a new
+marker.
+"""
+
+RECORD_ID_POLICY_POSITION = "position"
+"""The identity marker of explicit positional record ids (``record_id_columns=()``)."""
+
 
 def _most_recent_rows(
     lineages: Sequence[tuple[str, ...]],
     recorded_at: Sequence[datetime],
     result_ids: Sequence[bytes] | None,
-) -> list[int]:
-    """Select the latest stored row per lineage, keeping unresolved ties for validation.
+) -> tuple[list[int], dict[tuple[str, ...], tuple[int, int]]]:
+    """Select the latest stored row per lineage and report the unresolved ties.
 
     Function rows use their result UUID bytes as the second sort key. Operator
     rows have a recording time but no result UUID.
+
+    Returns:
+        The index of the latest row of each lineage, and for each lineage whose
+        latest rank is held by two rows, those two rows' indices (the first found
+        and the later one).
     """
     winners: dict[tuple[str, ...], int] = {}
-    ties: dict[tuple[str, ...], int] = {}
+    ties: dict[tuple[str, ...], tuple[int, int]] = {}
 
     def rank(index: int) -> tuple[datetime, bytes]:
         return recorded_at[index], b"" if result_ids is None else result_ids[index]
@@ -90,9 +108,15 @@ def _most_recent_rows(
         if current_rank > prior_rank:
             winners[lineage] = index
             ties.pop(lineage, None)
-        elif current_rank == prior_rank:
-            ties[lineage] = index
-    return [*winners.values(), *ties.values()]
+        elif current_rank == prior_rank and lineage not in ties:
+            ties[lineage] = (prior, index)
+    return list(winners.values()), ties
+
+
+def _short(value: object) -> str:
+    """A value's ``repr`` cut to a length that fits an error message."""
+    text = repr(value)
+    return text if len(text) <= 80 else text[:77] + "..."
 
 
 def validate_tags_as_data(
@@ -136,6 +160,21 @@ def validate_tags_as_data(
         seen.add(name)
 
 
+def _user_columns_in_table_order(table: pa.Table, names: Sequence[str]) -> list[str]:
+    """The origin's user columns ``names``, in the order ``table`` holds them.
+
+    A derived source presents its origin's tag and data columns as the origin lays
+    them out, and removes only provenance and bookkeeping columns (system tags,
+    source info, meta and context columns). Tag copies are appended after them.
+    """
+    wanted = set(names)
+    present = [name for name in table.column_names if name in wanted]
+    if len(present) != len(wanted):
+        # A missing column: selecting the names as given raises naming it.
+        return list(dict.fromkeys(names))
+    return present
+
+
 def _field_text(field: "pa.Field[Any]") -> str:
     """The Arrow type of ``field`` with its top-level nullability, for a message."""
     return f"{field.type}{'' if field.nullable else ' not null'}"
@@ -156,9 +195,10 @@ class DerivedSource(RootSource):
     or ``OperatorNode.as_source()``: a static stream backed by the computed records
     of a DB-backed stream node. It presents the node's own tag and data columns.
     For each input lineage it reads the most recent readable stored record.
-    Function ties in recording time use the greater result UUIDv7. If operator
-    rows still tie, the source refuses the duplicate lineage. Other selection
-    rules are planned.
+    Function ties in recording time use the greater result UUIDv7. Rows that
+    still tie are refused, naming the lineage and both candidates: operator rows
+    (no result id) of one recording time, and function rows that share both the
+    recording time and the result id. Other selection rules are planned.
 
     **With ``tags_as_data``**: a new root source over any source or job node that
     exposes chosen tag columns of the origin *also* as data columns, under the
@@ -168,7 +208,8 @@ class DerivedSource(RootSource):
     input to computation. The tags are the origin's tags. The data columns are the
     origin's data columns followed by the copies, in the order of their new names
     (``{"t1": "z1", "t3": "x3"}`` appends ``x3`` before ``z1``), whatever the
-    mapping's order (ITL-1271). Each copy has
+    mapping's order (ITL-1271). The origin's columns keep the origin's layout;
+    only its provenance and bookkeeping columns are removed. Each copy has
     the tag column's exact Arrow type, nullability and field metadata. The copy
     equals the tag when the source is read; downstream it is plain data.
 
@@ -185,15 +226,19 @@ class DerivedSource(RootSource):
           ``derived_v1:<name>``, output schema and key columns; no class name,
           ITL-1425) plus the sorted ``tags_as_data`` items,
           since two mappings can give one schema and one explicit ``source_id``.
-          Explicit ``record_id_columns=()`` appends the marker
-          ``("record_id_policy", "position")`` to distinguish positional IDs from
-          the default lineage fold.
+          The record-id policy is part of the identity: the default lineage
+          fold appends ``("record_id_policy", "lineage_fold")`` and explicit
+          ``record_id_columns=()`` appends ``("record_id_policy", "position")``;
+          key columns are already in the root rule. So a cache kept under the
+          content hash never mixes rows of two policies (ITL-1564).
         - ``pipeline_hash`` is schema-only, as for every root source.
 
     Identity (plain form):
         - ``content_hash`` follows the root source rule: the full source id,
-          the Arrow schema identity and the empty key tuple. The default source
-          id includes the job path and the origin's content hash (ITL-1564).
+          the Arrow schema identity and the empty key tuple, plus the marker
+          ``("record_id_policy", "lineage_fold")`` of its folded record ids. The
+          default source id includes the job path and the origin's content hash
+          (ITL-1564).
         - ``pipeline_hash`` is schema-only, so plain derived sources with
           identical schemas share the same pipeline DB table.
 
@@ -402,8 +447,10 @@ class DerivedSource(RootSource):
         Both forms start with the root source rule: the full source id, Arrow
         schema identity and key columns. The ``tags_as_data`` form appends the
         sorted mapping items so two mappings with the same schema and source id
-        can still name different copies (ITL-1000). Explicit positional ids add
-        a marker to distinguish them from the default fold.
+        can still name different copies (ITL-1000). Both forms then append
+        the record-id policy when it is not key columns: the lineage fold
+        (the default) or explicit positions, so a cache kept under the content
+        hash never holds rows identified by another policy (ITL-1564).
 
         Returns:
             The identity structure.
@@ -412,14 +459,15 @@ class DerivedSource(RootSource):
             require_bound_identity_origin(self._origin)
         self._require_origin_bindings()
         identity = super().identity_structure()
-        if self._tags_as_data is None:
-            return identity
-        identity = (
-            *identity,
-            ("tags_as_data", tuple(sorted(self._tags_as_data.items()))),
-        )
+        if self._tags_as_data is not None:
+            identity = (
+                *identity,
+                ("tags_as_data", tuple(sorted(self._tags_as_data.items()))),
+            )
+        if self._record_id_columns is None:
+            return (*identity, ("record_id_policy", RECORD_ID_POLICY_LINEAGE_FOLD))
         if self._record_id_columns == ():
-            return (*identity, ("record_id_policy", "position"))
+            return (*identity, ("record_id_policy", RECORD_ID_POLICY_POSITION))
         return identity
 
     # -------------------------------------------------------------------------
@@ -722,7 +770,7 @@ class DerivedSource(RootSource):
         typed = typed_zero_row_table(self._origin)
         if isinstance(typed, pa.Table):
             require_supported_nullable_types(typed.schema)
-            return typed.select(names)
+            return typed.select(_user_columns_in_table_order(typed, names))
         # An origin that cannot type its zero-row table states its Arrow types (a
         # read-only loaded operator, from its saved text), or gives its declared
         # Python schema, converted (``typed_arrow_schemas``).
@@ -815,7 +863,6 @@ class DerivedSource(RootSource):
 
         node_origin = not isinstance(self._origin, RootSource)
         lineages = self._read_lineage(table)
-        operator_ties = False
         if node_origin and len(set(lineages)) < len(lineages):
             recorded_at = cast(
                 "list[datetime]", table[PIPELINE_RECORDED_AT_COL].to_pylist()
@@ -825,26 +872,67 @@ class DerivedSource(RootSource):
                 if constants.DATA_RECORD_ID in table.column_names
                 else None
             )
-            operator_ties = result_ids is None
-            indices = _most_recent_rows(lineages, recorded_at, result_ids)
+            indices, ties = _most_recent_rows(lineages, recorded_at, result_ids)
+            if ties:
+                raise self._tie_error(table, ties, recorded_at, result_ids)
             table = table.take(indices)
             lineages = [lineages[i] for i in indices]
         seen: set[tuple[str, ...]] = set()
         for lineage in lineages:
             if lineage in seen:
-                detail = (
-                    " An operator cache can hold tied rows when one batch "
-                    "already repeated the same system tags."
-                    if operator_ties
-                    else ""
-                )
                 raise RowIdentifierError(
                     f"DerivedSource over {self._origin.label!r}: the origin's rows "
                     "are not uniquely identified by their system tags. "
-                    f"Repeated pair {lineage[:3]!r} in lineage {lineage!r}.{detail}"
+                    f"Repeated pair {lineage[:3]!r} in lineage {lineage!r}."
                 )
             seen.add(lineage)
         return table, lineages
+
+    def _tie_error(
+        self,
+        table: pa.Table,
+        ties: Mapping[tuple[str, ...], tuple[int, int]],
+        recorded_at: Sequence[datetime],
+        result_ids: Sequence[bytes] | None,
+    ) -> RowIdentifierError:
+        """The refusal of two stored rows of one lineage that tie for the latest.
+
+        Names the first tied lineage (in lineage order) and both candidates: their
+        recording time, their result id (a function's) and their tag and data values.
+        """
+        import uuid
+
+        lineage = min(ties)
+        tags, data = self._origin.keys()
+        names = list(dict.fromkeys((*tags, *data)))
+
+        def candidate(index: int) -> str:
+            result = (
+                ""
+                if result_ids is None
+                else f", result id {uuid.UUID(bytes=result_ids[index])}"
+            )
+            values = ", ".join(
+                f"{name}={_short(table[name][index].as_py())}" for name in names
+            )
+            return f"recorded at {recorded_at[index].isoformat()}{result}, {values}"
+
+        first, second = ties[lineage]
+        if result_ids is None:
+            cause = (
+                "An operator cache can hold tied rows when one batch already "
+                "repeated the same system tags."
+            )
+        else:
+            cause = (
+                "One result id was stored for two versions of the lineage with "
+                "one recording time, so neither is the most recent."
+            )
+        return RowIdentifierError(
+            f"DerivedSource over {self._origin.label!r}: two stored rows of lineage "
+            f"{lineage!r} tie for the most recent: ({candidate(first)}) and "
+            f"({candidate(second)}). {cause} Nothing was read."
+        )
 
     def _build_derived_stream(self) -> ArrowTableStream:
         """Read the origin and enrich its selected rows without computing it."""
@@ -855,7 +943,7 @@ class DerivedSource(RootSource):
         """Give the selected rows this source's system tags and data tokens."""
         table, lineages = self._select_origin_rows(table)
         tags, data = self._origin.keys()
-        table = table.select(list(dict.fromkeys((*tags, *data))))
+        table = table.select(_user_columns_in_table_order(table, (*tags, *data)))
         for tag, name in (self._tags_as_data or {}).items():
             table = table.append_column(
                 table.schema.field(tag).with_name(name), table.column(tag)

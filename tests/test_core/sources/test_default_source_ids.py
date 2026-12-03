@@ -262,8 +262,11 @@ def test_plain_content_identity_uses_the_given_source_name(label):
     first = node.as_source(source_id="my:first")
     second = node.as_source(source_id="my:second")
     assert first.source_id == "derived_v1:my:first"
-    assert first.identity_structure() == RootSource.identity_structure(first)
-    assert first.identity_structure()[-1] == ()
+    assert first.identity_structure() == (
+        *RootSource.identity_structure(first),
+        ("record_id_policy", "lineage_fold"),
+    )
+    assert first.identity_structure()[-2] == ()
     assert first.content_hash() != second.content_hash()
     assert first.pipeline_hash() == second.pipeline_hash()
 

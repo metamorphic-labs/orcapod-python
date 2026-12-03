@@ -29,10 +29,12 @@ PROVISIONAL_SOURCES: Mapping[str, str] = MappingProxyType(
         # Its default source id hashes the implementation's own identity(), and its
         # content hash leaves out the source id and the declared schema (ITL-1316).
         "PollingSource": "ITL-1316",
-        # Both forms are provisional (ITL-1331). The plain form uses the root source
-        # recipe with its full source id, Arrow schema identity and an empty key tuple
-        # (ITL-1564). The tags_as_data form adds the sorted copy mapping and requires
-        # an explicit source id (ITL-1313).
+        # Both forms are provisional (ITL-1331). Both use the root source recipe
+        # with the full source id, Arrow schema identity and key columns, plus the
+        # record-id policy when it is the lineage fold or explicit positions
+        # (ITL-1564). The tags_as_data form adds the sorted copy mapping. Over a job
+        # node both forms default to the job-qualified source id; over another
+        # source the tags_as_data form requires an explicit source id (ITL-1313).
         "DerivedSource": "ITL-1317",
     }
 )

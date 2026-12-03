@@ -293,6 +293,7 @@ def test_the_binding_enters_the_content_and_pipeline_identity_through_the_schema
         with_data_tags.source_id,
         schema_identity,
         (),
+        ("record_id_policy", "lineage_fold"),
     )
     assert with_data_tags.content_hash() != plain.content_hash()
     assert with_data_tags.pipeline_identity_structure() == schema_identity

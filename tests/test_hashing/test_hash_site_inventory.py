@@ -53,8 +53,8 @@ def test_named_root_source_identity_guidance_uses_qualified_id(path: str) -> Non
     assert "(full source id, Arrow schema identity, key columns)" in guidance
 
 
-def test_tagged_derived_source_identity_table_documents_positional_marker() -> None:
-    """The identity table lists the marker and the explicit empty tuple that adds it."""
+def test_tagged_derived_source_identity_table_documents_policy_markers() -> None:
+    """The identity table lists both record-id policy markers and what adds each."""
     identity_table = (
         REFERENCE.read_text(encoding="utf-8")
         .split("### 1a. ", 1)[1]
@@ -68,15 +68,23 @@ def test_tagged_derived_source_identity_table_documents_positional_marker() -> N
     recipe = row.split("|")[2]
     assert '("record_id_policy", "position")' in recipe
     assert "record_id_columns=()" in recipe
+    assert '("record_id_policy", "lineage_fold")' in recipe
+    (plain,) = [
+        line
+        for line in identity_table.splitlines()
+        if line.startswith("| `DerivedSource` over stored job records |")
+    ]
+    assert '("record_id_policy", "lineage_fold")' in plain.split("|")[2]
 
 
-def test_derived_source_docstring_documents_positional_marker() -> None:
+def test_derived_source_docstring_documents_policy_markers() -> None:
     """The class docstring gives the tagged form's identity as the reference table does."""
     from orcapod.core.sources import DerivedSource
 
     docstring = " ".join((DerivedSource.__doc__ or "").split())
     assert (
-        'Explicit ``record_id_columns=()`` appends the marker ``("record_id_policy", '
+        'the default lineage fold appends ``("record_id_policy", "lineage_fold")`` '
+        'and explicit ``record_id_columns=()`` appends ``("record_id_policy", '
         '"position")``'
     ) in docstring
 

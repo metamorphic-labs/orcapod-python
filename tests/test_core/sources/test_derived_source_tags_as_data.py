@@ -576,6 +576,8 @@ class TestIdentity:
             schema_identity,
             (),  # the key columns: none, rows are named by position (ITL-1154)
             ("tags_as_data", tuple(sorted(COPY.items()))),
+            # the record ids are the lineage fold, a policy of its own (ITL-1564)
+            ("record_id_policy", "lineage_fold"),
         )
 
     def test_mappings_with_one_schema_have_different_content_hashes(self):

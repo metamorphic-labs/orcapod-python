@@ -940,7 +940,12 @@ origin enters only through the schema). The
 config type key stays derived. DerivedSource without tags_as_data (a job node's stored records)
 uses the root source identity: full source id, Arrow schema identity and an empty key
 tuple. The default source id carries the job path and the node's labelled content hash
-(ITL-1564). A given source name also enters the content hash.
+(ITL-1564). A given source name also enters the content hash. Both forms put the
+record-id policy into the content hash when it is not key columns: the marker
+`("record_id_policy", "lineage_fold")` for the default fold, `"position"` for explicit
+`record_id_columns=()`, so a cache kept under the hash never mixes two policies' rows.
+A derived source keeps its origin's user-column order and appends tag copies in sorted
+new-name order.
 
 Both forms stamp one pair and fresh tokens through SourceStreamBuilder. The default
 record id folds all upstream pairs with arrow_utils.fold_system_tag_values, sorting by
@@ -948,7 +953,9 @@ full record-id column name and flattening each triple (record-id column name, so
 value, record-id value). DerivedSource defines the derived_row_v1 label once. An explicit
 record_id_columns for tags_as_data keeps its configured key policy. A job node serves the
 most recent readable stored record per lineage, breaking a function recording-time tie by
-the greater result UUIDv7. Other selection rules are planned. The source refuses missing
+the greater result UUIDv7. Rows still tied (an operator's rows of one recording time, a
+function's rows sharing the recording time and the result id) are refused, naming the
+lineage and both candidates. Other selection rules are planned. The source refuses missing
 or incomplete pairs and repeated lineages that survive selection.
 
 The tags_as_data argument is provisional and may be removed (ITL-1020), so when in
