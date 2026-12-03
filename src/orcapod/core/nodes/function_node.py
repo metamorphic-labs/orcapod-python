@@ -3098,10 +3098,17 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 end_node(None)
                 raise exc
 
-        def stop(tag: TagProtocol, data: DataProtocol, exc: Exception) -> None:
+        def stop(
+            tag: TagProtocol,
+            data: DataProtocol,
+            exc: Exception,
+            aborted: Sequence[_HeldRow] = (),
+        ) -> None:
             """Report a row whose database read or write failed, whose stored result
             cannot be decoded, or whose result's hash raised another error than a
-            missing entry: the run stops whatever the policy."""
+            missing entry: the run stops whatever the policy. The ``aborted`` rows,
+            started and held behind it, are reported as crashed with the same error
+            before the node's end, so every started row has a terminal event."""
             kept = (
                 exc
                 if isinstance(exc, (OrcapodDatabaseError, TypeIdentityError))
@@ -3111,6 +3118,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 exc.add_context(node_label=node_label, tag=tag.as_dict())
             with keep_database_error(kept, "Observer on_data_crash"):
                 ctx_obs.on_data_crash(node_label, tag, data, exc)
+            for row in aborted:
+                with keep_database_error(kept, "Observer on_data_crash"):
+                    ctx_obs.on_data_crash(node_label, row.tag, row.data, exc)
             end_node(kept)
 
         def finish() -> None:
@@ -3128,7 +3138,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 self.data_context.type_converter,
                 self.data_context.semantic_hasher,
             ):
-                for row in rows:
+                for index, row in enumerate(rows):
                     if row.record is not None:
                         deferred = pending[row.record]
                         try:
@@ -3145,7 +3155,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                             failed += 1
                             continue
                         except Exception as exc:
-                            stop(row.tag, row.data, exc)
+                            stop(row.tag, row.data, exc, rows[index + 1 :])
                             raise
                     elif row.instance_id in missing:
                         crash(row.tag, row.data, missing[row.instance_id])
@@ -3571,7 +3581,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         error hashing a row is raised before anything after it is read (ITL-1789).
         With ``stop_at_missing`` (a ``fail_fast`` run), the rows end at the first one
         whose entry is missing: the run stops there, so no later row is hashed and no
-        later error can take its place.
+        later error can take its place; an error reading the input after that row is
+        not raised either, as the row-by-row path would never have read on. Otherwise
+        an error reading the input is raised after the rows read before it are hashed.
         """
         entries: list[
             tuple[TagProtocol, DataProtocol, bytes | SpiralDBEntryMissingError]
@@ -3582,7 +3594,12 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             if fetching is None and not isinstance(data, EmptyData):
                 fetching = self._inputs_fetch(data)
                 if fetching:
-                    pairs = [(tag, data), *rows]
+                    pairs = [(tag, data)]
+                    read_error: Exception | None = None
+                    try:
+                        pairs.extend(rows)
+                    except Exception as exc:
+                        read_error = exc
                     ids = self._instance_ids_of(pairs, stop_at_missing=stop_at_missing)
                     entries += [
                         (pair_tag, pair_data, eid)
@@ -3590,6 +3607,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                             pairs[: len(ids)], ids, strict=True
                         )
                     ]
+                    stopped = stop_at_missing and any(
+                        isinstance(eid, SpiralDBEntryMissingError) for eid in ids
+                    )
+                    if read_error is not None and not stopped:
+                        raise read_error
                     return entries
             entries.append((tag, data, self.compute_instance_id(tag, data)))
         return entries

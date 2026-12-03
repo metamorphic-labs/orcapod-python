@@ -2719,18 +2719,103 @@ def test_an_async_held_row_crashes_with_the_input_its_start_was_reported_with(
             return real(self, tag, *args, **kwargs)
 
         monkeypatch.setattr(FunctionJobNode, "_add_pipeline_record", failing_second)
-    seen: dict[str, list[str]] = {}
+    seen: dict[str, dict[str, Any]] = {}
 
     class Seen(_Events):
         def on_data_start(self, node: str, tag: Any, data: Any) -> None:
             if node == "pick" and tag.as_dict()["id"] == 1:
-                seen["start"] = sorted(data.keys())
+                seen["start"] = data.as_dict()
 
         def on_data_crash(self, node: str, tag: Any, data: Any, exc: Any) -> None:
             if node == "pick" and tag.as_dict()["id"] == 1:
-                seen["crash"] = sorted(data.keys())
+                seen["crash"] = data.as_dict()
 
-    with contextlib.suppress(BaseException):
-        _run_observed(job, "async", "continue", Seen())
-    assert seen["start"] == ["count", "slot"]
+    if failure == "record":
+        with pytest.raises(BaseException) as raised:
+            _run_observed(job, "async", "continue", Seen())
+        assert any(
+            isinstance(e, OrcapodDatabaseError) and "synthetic record failure" in str(e)
+            for e in _error_chain(raised.value)
+        )
+    else:
+        summary = _run_observed(job, "async", "continue", Seen())
+        assert summary.nodes["pick"].failed == 1
+    assert seen["start"] == {"slot": 1, "count": 1}
     assert seen["crash"] == seen["start"]
+
+
+def test_a_hash_that_aborts_a_sync_batch_ends_every_row_held_behind_it(
+    stored: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """CodeRabbit on 9905e20 (function_node.py:3149): under ``continue``, when a held
+    result's hash raises another error than a missing entry, the run stops and every
+    row started and held behind it is reported as crashed with that error, before
+    the node's end, reported once. Three held rows."""
+    import orcapod.core.sources.spiraldb_entries as spiraldb_entries
+
+    entries = _entries(_table(_source()), "vector")
+    calls: list[int] = []
+    job = _picking_job(tmp_path, [entries[0], entries[1], entries[2]], calls)
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise ValueError("synthetic scan failure")
+
+    spiraldb_entries.clear_entry_cache()
+    monkeypatch.setattr(spiraldb_entries, "scan_keys", broken)
+    events = _CountingEvents()
+    with pytest.raises(BaseException) as raised:
+        _run_observed(job, "sync", "continue", events)
+    assert any("synthetic scan failure" in str(e) for e in _error_chain(raised.value))
+    assert sorted(calls) == [0, 1, 2]
+    assert events.terminal("pick") == {
+        "0": ["data_crash"],
+        "1": ["data_crash"],
+        "2": ["data_crash"],
+    }
+    assert events.node_ends.count("pick") == 1
+
+
+@pytest.mark.parametrize("error_policy", ["fail_fast", "continue"])
+def test_an_input_read_error_after_a_missing_entry(
+    stored: dict[str, Any], tmp_path: Path, error_policy: str
+):
+    """CodeRabbit on 9905e20 (function_node.py:3585): a sync input of references that
+    fails when read after its second row, whose entry is missing. Under ``fail_fast``
+    the missing row's failure is reported and raised, as the row-by-row path stops
+    there before reading on; under ``continue`` the read error is raised after the
+    rows read before it are hashed."""
+    from orcapod import PipelineJob
+    from orcapod.databases import DeltaTableDatabase
+
+    @function_pod(output_keys=("size",))
+    def size(vector: SpiralDBEntry) -> int:
+        return len(vector.key)
+
+    source = _source_with_a_missing_entry()
+    job = PipelineJob(name="read", database=DeltaTableDatabase(tmp_path / "db"))
+    with job:
+        size.pod(source, label="size")
+    node: Any = job.nodes["size"]
+
+    class Input:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(source, name)
+
+        def iter_data(self) -> Any:
+            rows = iter(source.iter_data())
+            yield next(rows)
+            yield next(rows)
+            raise RuntimeError("synthetic input read failure")
+
+    events = _Events()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pytest.raises(BaseException) as raised:
+            node.execute(Input(), observer=events, error_policy=error_policy)
+    chain = _error_chain(raised.value)
+    if error_policy == "fail_fast":
+        assert any(isinstance(e, SpiralDBEntryMissingError) for e in chain)
+        assert not any("synthetic input read failure" in str(e) for e in chain)
+        assert events.terminal("size") == {"0": ["data_end"], "1": ["data_crash"]}
+    else:
+        assert any("synthetic input read failure" in str(e) for e in chain)
