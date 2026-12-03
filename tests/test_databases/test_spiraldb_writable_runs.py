@@ -350,14 +350,16 @@ def test_replayed_completions_read_the_tracking_table_once(
 def test_stale_checks_share_the_dataset_listing_during_each_run(
     monkeypatch: pytest.MonkeyPatch, entry: str
 ) -> None:
+    """Every listing of the dataset in a run: the one the run makes when it starts
+    (the writer lease's observation) serves every stale check (ITL-1899)."""
     listings: list[tuple[str, str]] = []
-    list_tables = spiraldb_connector._list_keyed_tables  # pyright: ignore[reportPrivateUsage]
+    list_tables = spiraldb_connector._list_dataset  # pyright: ignore[reportPrivateUsage]
 
     def counted(client: Any, project: str, dataset: str) -> dict[str, str]:
         listings.append((project, dataset))
         return list_tables(client, project, dataset)
 
-    monkeypatch.setattr(spiraldb_connector, "_list_keyed_tables", counted)
+    monkeypatch.setattr(spiraldb_connector, "_list_dataset", counted)
     for order in ORDERS:
         listings.clear()
         database = _database()

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Protocol, cast
 from uuid import uuid4
@@ -21,6 +21,7 @@ import pyarrow as pa
 from orcapod.databases import spiraldb_connector as sdk
 from orcapod.databases.store_table_names import (
     SPIRAL_LEASE_KEY_PREFIX,
+    is_spiral_lease_table_name,
     spiral_lease_key_column,
     spiral_lease_table_name,
 )
@@ -180,10 +181,13 @@ class Observed:
     Attributes:
         generation: The newest generation's number, 0 when there is none.
         version: The version of its latest snapshot then; ``None`` without one.
+        tables: The dataset's other tables, names by table id, as the listing the
+            observation made showed them: the run's first view of the dataset.
     """
 
     generation: int
     version: str | None
+    tables: dict[str, str] = field(default_factory=dict, compare=False)
 
 
 @dataclass(frozen=True)
@@ -216,7 +220,7 @@ def _open(
 
 
 def _newest(
-    client: _Client, project_id: str, dataset: str
+    client: _Client, project_id: str, dataset: str, listed: set[str] | None = None
 ) -> tuple[int, _KeyedTable | None]:
     """Return the end of the contiguous generation sequence and its latest snapshot.
 
@@ -224,9 +228,11 @@ def _newest(
     generations from 1. That generation is opened by name, and the next ones are opened
     by name while they exist, so a listing that lags the service still ends at the
     newest generation. A listed generation that does not open falls back to the search
-    by name alone (``_search``).
+    by name alone (``_search``). ``listed``, when given, holds the generation names of
+    a listing the caller just made.
     """
-    listed = sdk._list_lease_generations(client, project_id, dataset)
+    if listed is None:
+        listed = sdk._list_lease_generations(client, project_id, dataset)
     start = 0
     while spiral_lease_table_name(start + 1) in listed:
         start += 1
@@ -400,10 +406,34 @@ def observe(client: _Client, project_id: str, dataset: str) -> Observed:
         dataset: The dataset.
 
     Returns:
-        What was found.
+        What was found, with the dataset's other tables from the same listing.
     """
-    generation, latest = _newest(client, project_id, dataset)
-    return Observed(generation, None if latest is None else str(latest.version_id))
+    listing = sdk._list_dataset_for_lease(client, project_id, dataset)
+    generations = {n for n in listing.values() if is_spiral_lease_table_name(n)}
+    generation, latest = _newest(client, project_id, dataset, generations)
+    return Observed(
+        generation,
+        None if latest is None else str(latest.version_id),
+        {i: n for i, n in listing.items() if not is_spiral_lease_table_name(n)},
+    )
+
+
+def _observed_still_newest(
+    client: _Client, project_id: str, dataset: str, expected: Observed
+) -> tuple[bool, _KeyedTable | None]:
+    """Whether the observed generation is still the newest, at the observed version,
+    with its snapshot now: opened by name, and the next generation probed by name
+    (no listing). A newer generation is a change, whatever else."""
+    latest = None
+    if expected.generation > 0:
+        latest = _open(client, project_id, dataset, expected.generation)
+        if latest is None or str(latest.version_id) != expected.version:
+            return False, latest
+    elif expected.version is not None:
+        return False, None
+    if _open(client, project_id, dataset, expected.generation + 1) is not None:
+        return False, latest
+    return True, latest
 
 
 def acquire(
@@ -447,14 +477,19 @@ def acquire(
             is between the claim's return and its assignment: an interruption there
             leaves the generation held until it is cleared.
     """
-    generation, latest = _newest(client, project_id, dataset)
-    if expected is not None and (
-        generation != expected.generation
-        or (None if latest is None else str(latest.version_id)) != expected.version
-    ):
-        raise LeaseChangedError(
-            project_id, dataset, "" if latest is None else latest.resource_id
+    if expected is None:
+        generation, latest = _newest(client, project_id, dataset)
+    else:
+        # From the observed generation, without listing again: a newer generation, or
+        # a newer snapshot of it, means another writer took a lease since.
+        unchanged, latest = _observed_still_newest(
+            client, project_id, dataset, expected
         )
+        if not unchanged:
+            raise LeaseChangedError(
+                project_id, dataset, "" if latest is None else latest.resource_id
+            )
+        generation = expected.generation
     if latest is not None:
         state = _state(latest, _key(latest))
         if not state.released:

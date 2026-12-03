@@ -118,13 +118,14 @@ def sdk_calls(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[Call]]:
         return scan(table, *args, **kwargs)
 
     monkeypatch.setattr(fake.FakeKeyedTable, "scan", scanned)
-    listing = spiraldb_connector._list_keyed_tables  # pyright: ignore[reportPrivateUsage]
+    # Every listing of a dataset: the lease's observation and the catalog's alike.
+    listing = spiraldb_connector._list_dataset  # pyright: ignore[reportPrivateUsage]
 
     def listed(client: Any, project: str, dataset: str) -> dict[str, str]:  # pyright: ignore[reportExplicitAny]
         calls.append(Call("listing", ""))
         return listing(client, project, dataset)
 
-    monkeypatch.setattr(spiraldb_connector, "_list_keyed_tables", listed)
+    monkeypatch.setattr(spiraldb_connector, "_list_dataset", listed)
     yield calls
 
 
@@ -145,17 +146,13 @@ def _first_run(entry: str, calls: list[Call], rows: int = 3) -> None:
 def test_a_first_run_opens_no_name_its_listing_shows_absent(
     entry: str, sdk_calls: list[Call]
 ) -> None:
-    """After the run lists its dataset, a name the listing does not show is never
-    opened: it is created at once (exclusive create), and judged absent until then.
-    Before ITL-1899 the first run failed 28 opens by name on the fake, one or more
-    per computed row and table."""
+    """The run lists its dataset once, when it starts (the writer lease's observation),
+    and never opens a name that listing does not show: it is created at once
+    (exclusive create), and judged absent until then. Before ITL-1899 the first run
+    failed 28 opens by name on the fake, one or more per computed row and table."""
     _ = _run(_job(_database(), table=_rows(3)), entry)
-    listed = next(i for i, c in enumerate(sdk_calls) if c.kind == "listing")
-    after = sdk_calls[listed:]
-    assert [c for c in after if c.kind == "open by name"] == []
-    # Before the listing: the cached source's first check of its table.
-    before = [c for c in sdk_calls[:listed] if c.kind == "open by name"]
-    assert all(not c.ok for c in before) and len(before) <= 2
+    assert sdk_calls[0].kind == "listing"
+    assert [c for c in sdk_calls if c.kind == "open by name"] == []
     assert _counts(sdk_calls)["create"] == 5
 
 

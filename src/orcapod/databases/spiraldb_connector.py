@@ -609,6 +609,21 @@ def _list_keyed_tables(client: Any, project_id: str, dataset: str) -> dict[str, 
     }
 
 
+def _list_dataset_for_lease(
+    client: Any, project_id: str, dataset: str
+) -> dict[str, str]:
+    """Return every table name of the dataset by ID, lease generations included, as
+    the writer lease lists it.
+
+    Args:
+        client: A spiral-sdk client.
+        project_id: The project.
+        dataset: The dataset.
+    """
+    with _service_call(f"list the writer lease generations of {project_id}/{dataset}"):
+        return _list_dataset(client, project_id, dataset)
+
+
 def _list_lease_generations(client: Any, project_id: str, dataset: str) -> set[str]:
     """Return the names of the writer lease generations a listing of the dataset shows.
 
@@ -617,8 +632,7 @@ def _list_lease_generations(client: Any, project_id: str, dataset: str) -> set[s
         project_id: The project.
         dataset: The dataset.
     """
-    with _service_call(f"list the writer lease generations of {project_id}/{dataset}"):
-        listed = _list_dataset(client, project_id, dataset)
+    listed = _list_dataset_for_lease(client, project_id, dataset)
     return {name for name in listed.values() if is_spiral_lease_table_name(name)}
 
 

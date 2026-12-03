@@ -222,6 +222,8 @@ class _LazyLease:
         # The refusal of the claim, if it was refused: nothing was written then.
         self.refused: spiraldb_lease.LeaseBusyError | None = None
         self.writer: WriterLease = WriterLease(self._claim)
+        # The observation's listing is the run's first view of the dataset.
+        self.writer.start_catalog(self._observed.tables)
 
     def _claim(self) -> None:
         """Acquire the lease on first use, then verify it once."""

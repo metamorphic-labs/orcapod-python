@@ -588,3 +588,29 @@ def test_a_lease_taken_at_once_verifies_at_its_first_write_after_60_seconds(
     finally:
         release()
     assert len(verifications) == expected
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ["sync", "async orchestrator", "run_async"])
+def test_a_run_lists_its_dataset_once_when_it_starts(
+    monkeypatch: pytest.MonkeyPatch, acquisitions: list[str], entry: str
+) -> None:
+    """The observation's listing finds the newest generation and is the run's
+    catalog; the claim starts from the observed generation without listing again
+    (ITL-1899)."""
+    from orcapod.databases import spiraldb_connector
+
+    listings: list[str] = []
+    real = spiraldb_connector._list_dataset  # pyright: ignore[reportPrivateUsage]
+
+    def counted(client: Any, project: str, dataset: str) -> dict[str, str]:
+        listings.append(dataset)
+        return real(client, project, dataset)
+
+    monkeypatch.setattr(spiraldb_connector, "_list_dataset", counted)
+    for table in (_rows(), _rows(4)):
+        listings.clear()
+        acquisitions.clear()
+        _ = _run(_job(_database(), table=table), entry)
+        assert acquisitions == ["d"]
+        assert listings == ["d"]

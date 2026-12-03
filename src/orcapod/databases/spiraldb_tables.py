@@ -156,6 +156,12 @@ class WriterLease:
         """Verify the writer lease on first use."""
         self.verify()
 
+    def start_catalog(self, names: dict[str, str]) -> None:
+        """Take a listing of the dataset's tables (names by table id), made when the
+        run started, as the run's catalog (ITL-1899)."""
+        with self.lock:
+            self.catalog = _Catalog(dict(names))
+
     def forget_reads(self) -> None:
         """Forget everything the run read (``WriterLease`` attributes): the key index,
         the catalog, the rows read and what the tables record."""
