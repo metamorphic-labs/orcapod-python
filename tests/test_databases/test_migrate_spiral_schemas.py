@@ -481,6 +481,13 @@ def _add_table(project: Any) -> None:
     )
 
 
+def _add_lease_lookalike(project: Any) -> None:
+    name = spiral_lease_table_name(1)
+    project.create_table(f"two.{name}", key_schema=[("k", pa.string())]).write(
+        pa.table({"k": ["a"], "v": [1]})
+    )
+
+
 def _drop_table(project: Any) -> None:
     project.drop_table("two.units")
 
@@ -495,6 +502,7 @@ def _recreate_table(project: Any) -> None:
 _DRIFTS: dict[str, Callable[[Any], None]] = {
     "rows written": _write_rows,
     "table added": _add_table,
+    "lease lookalike added": _add_lease_lookalike,
     "table dropped": _drop_table,
     "table created again": _recreate_table,
 }

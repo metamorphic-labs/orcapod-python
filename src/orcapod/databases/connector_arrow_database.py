@@ -1552,6 +1552,11 @@ class ConnectorArrowDatabase:
             pending is None or tables.data_context(pending) == current
         )
 
+    def spiral_write_scope(self) -> AbstractContextManager[None]:
+        """Use this writable database's run scope or open a direct one."""
+        tables = self._spiral
+        return tables.write_scope() if tables is not None else nullcontext()
+
     def spiral_acquire_write_lock(self) -> None:
         """Acquire the active write scope's lock for this writable SpiralDB database."""
         if (tables := self._spiral) is not None:

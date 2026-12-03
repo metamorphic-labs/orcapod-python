@@ -284,8 +284,8 @@ def dry_run(args: argparse.Namespace) -> None:
         for dataset in sorted(set(args.dataset))
         if dataset in tables or dataset in reserved
     }
-    # A reserved name holds a writer lease generation, which is not migrated, or a
-    # table the upgraded connector no longer reads: refuse before planning anything.
+    # Skip retired writer lease generations. Require an explicit rename of any
+    # legacy table using the same naming convention with a different key.
     generations: dict[str, list[str]] = {}
     collisions: dict[str, list[str]] = {}
     for dataset, connector in connectors.items():
@@ -425,11 +425,19 @@ def require_unchanged(
 
     # Not the connector's listing: it refuses a dataset whose migration was interrupted.
     listed = _list_dataset(client, project, dataset)
-    names = sorted(
-        name
-        for name in listed.values()
-        if name != SCHEMA_TABLE and LEASE_TABLE_PATTERN.fullmatch(name) is None
-    )
+    names: list[str] = []
+    for name in sorted(listed.values()):
+        if name == SCHEMA_TABLE:
+            continue
+        if LEASE_TABLE_PATTERN.fullmatch(name) is not None:
+            handle = _open_keyed_table(client, project, dataset, name)
+            if handle is not None:
+                schema = handle.schema()
+                if is_lease_generation(
+                    [(key, schema.field(key).type) for key in handle.key_columns]
+                ):
+                    continue
+        names.append(name)
     planned = sorted(row.table_name for row in rows)
     if names != planned:
         raise MigrationError(

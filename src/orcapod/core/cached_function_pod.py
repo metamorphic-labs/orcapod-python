@@ -6,6 +6,7 @@ import asyncio
 import dataclasses
 import logging
 from datetime import datetime, timezone
+from contextlib import nullcontext
 from collections.abc import Iterator
 from functools import partial
 from typing import TYPE_CHECKING, Any, TypeAlias
@@ -33,6 +34,7 @@ from orcapod.core.result_cache import (
     pod_timestamp_type,
 )
 from orcapod.hooks import InvocationStatus
+from orcapod.protocols.spiraldb_run import invocation_write_database
 from orcapod.protocols.core_protocols import (
     FunctionPodProtocol,
     DataProtocol,
@@ -245,36 +247,47 @@ class CachedFunctionPod(WrappedFunctionPod):
             module_logger.info("Pod-level cache hit")
             return tag, cached
 
-        tag, output = self._function_pod.process_data(
-            tag, data, logger=logger, run_id=run_id
-        )
-        if output is not None:
-            pf = self._function_pod.data_function
-            var_dg = Datagram(
-                pf.get_function_variation_data(),
-                python_schema=pf.get_function_variation_data_schema(),
-                _inherited_schema=True,
-                data_context=pf.data_context,
+        with (
+            invocation_write_database(self.result_database)
+            if self.ctx_arg_name is not None
+            else nullcontext()
+        ):
+            tag, output = self._function_pod.process_data(
+                tag, data, logger=logger, run_id=run_id
             )
-            exec_dg = Datagram(
-                pf.get_execution_data(),
-                python_schema=pf.get_execution_data_schema(),
-                _inherited_schema=True,
-                data_context=pf.data_context,
-            )
-            # Write if missing (ITL-1503): a result stored for this input since the
-            # lookup above (an equal input computed at the same moment) is used and
-            # this one discarded, reported as a cache hit.
-            stored = self._cache.store_if_missing(
-                data, output, var_dg, exec_dg, data_context_key=self.data_context_key
-            )
-            if stored is not None:
-                module_logger.info(
-                    "A result for this input was stored meanwhile; using it"
+            if output is not None:
+                pf = self._function_pod.data_function
+                var_dg = Datagram(
+                    pf.get_function_variation_data(),
+                    python_schema=pf.get_function_variation_data_schema(),
+                    _inherited_schema=True,
+                    data_context=self.data_context,
                 )
-                output = self._cache_hit_output(stored)
-            else:
-                output = output.with_meta_columns(**{self.RESULT_COMPUTED_FLAG: True})
+                exec_dg = Datagram(
+                    pf.get_execution_data(),
+                    python_schema=pf.get_execution_data_schema(),
+                    _inherited_schema=True,
+                    data_context=self.data_context,
+                )
+                # Write if missing (ITL-1503): a result stored for this input since the
+                # lookup above (an equal input computed at the same moment) is used and
+                # this one discarded, reported as a cache hit.
+                stored = self._cache.store_if_missing(
+                    data,
+                    output,
+                    var_dg,
+                    exec_dg,
+                    data_context_key=self.data_context_key,
+                )
+                if stored is not None:
+                    module_logger.info(
+                        "A result for this input was stored meanwhile; using it"
+                    )
+                    output = self._cache_hit_output(stored)
+                else:
+                    output = output.with_meta_columns(
+                        **{self.RESULT_COMPUTED_FLAG: True}
+                    )
         return tag, output
 
     async def async_process_data(
@@ -316,36 +329,47 @@ class CachedFunctionPod(WrappedFunctionPod):
         run_id: str | None,
     ) -> tuple[TagProtocol, DataProtocol | None]:
         """Run one invocation after a cache miss and conditionally store its result."""
-        tag, output = await self._function_pod.async_process_data(
-            tag, data, logger=logger, run_id=run_id
-        )
-        if output is not None:
-            pf = self._function_pod.data_function
-            var_dg = Datagram(
-                pf.get_function_variation_data(),
-                python_schema=pf.get_function_variation_data_schema(),
-                _inherited_schema=True,
-                data_context=pf.data_context,
+        with (
+            invocation_write_database(self.result_database)
+            if self.ctx_arg_name is not None
+            else nullcontext()
+        ):
+            tag, output = await self._function_pod.async_process_data(
+                tag, data, logger=logger, run_id=run_id
             )
-            exec_dg = Datagram(
-                pf.get_execution_data(),
-                python_schema=pf.get_execution_data_schema(),
-                _inherited_schema=True,
-                data_context=pf.data_context,
-            )
-            # Write if missing (ITL-1503): a result stored for this input since the
-            # lookup above (an equal input computed at the same moment) is used and
-            # this one discarded, reported as a cache hit.
-            stored = self._cache.store_if_missing(
-                data, output, var_dg, exec_dg, data_context_key=self.data_context_key
-            )
-            if stored is not None:
-                module_logger.info(
-                    "A result for this input was stored meanwhile; using it"
+            if output is not None:
+                pf = self._function_pod.data_function
+                var_dg = Datagram(
+                    pf.get_function_variation_data(),
+                    python_schema=pf.get_function_variation_data_schema(),
+                    _inherited_schema=True,
+                    data_context=self.data_context,
                 )
-                output = self._cache_hit_output(stored)
-            else:
-                output = output.with_meta_columns(**{self.RESULT_COMPUTED_FLAG: True})
+                exec_dg = Datagram(
+                    pf.get_execution_data(),
+                    python_schema=pf.get_execution_data_schema(),
+                    _inherited_schema=True,
+                    data_context=self.data_context,
+                )
+                # Write if missing (ITL-1503): a result stored for this input since the
+                # lookup above (an equal input computed at the same moment) is used and
+                # this one discarded, reported as a cache hit.
+                stored = self._cache.store_if_missing(
+                    data,
+                    output,
+                    var_dg,
+                    exec_dg,
+                    data_context_key=self.data_context_key,
+                )
+                if stored is not None:
+                    module_logger.info(
+                        "A result for this input was stored meanwhile; using it"
+                    )
+                    output = self._cache_hit_output(stored)
+                else:
+                    output = output.with_meta_columns(
+                        **{self.RESULT_COMPUTED_FLAG: True}
+                    )
         return tag, output
 
     def _invoke_with_hooks(

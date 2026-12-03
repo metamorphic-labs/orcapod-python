@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import contextlib
 import threading
+from asyncio import CancelledError
 from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING
 
@@ -153,20 +154,24 @@ def _connector_scopes(writable: list[SpiralDBConnector]) -> Iterator[None]:
 
 def _refusal_behind(
     error: BaseException, scopes: list[_DatasetScope]
-) -> Exception | None:
-    """The error a write lock of ``scopes`` raised that ``error`` is or was raised
-    from, if any; never for an interruption."""
-    if not isinstance(error, Exception):
-        return None
+) -> BaseException | None:
+    """Recover a provider error behind a wrapper or a task group's exception."""
     refusals = [scope.refused for scope in scopes if scope.refused is not None]
-    seen: list[BaseException] = []
-    current: BaseException | None = error
-    while current is not None and not any(current is s for s in seen):
-        for refusal in refusals:
-            if current is refusal:
-                return refusal
-        seen.append(current)
-        current = current.__cause__ or current.__context__
+    if not refusals or not isinstance(error, Exception):
+        return None
+    seen: set[int] = set()
+    pending: list[BaseException] = [error]
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if any(current is refusal for refusal in refusals):
+            return current
+        if isinstance(current, BaseExceptionGroup):
+            pending.extend(reversed(current.exceptions))
+        if (cause := current.__cause__ or current.__context__) is not None:
+            pending.append(cause)
     return None
 
 
@@ -192,7 +197,7 @@ class _DatasetScope:
         self._handle: WriteLockHandle | None = None
         self._holding: list[SpiralDBTables] = []
         self._registered = False
-        self.refused: Exception | None = None
+        self.refused: BaseException | None = None
         self.state = RunState(self._acquire)
 
     def open(self, connectors: list[SpiralDBConnector]) -> None:
@@ -232,7 +237,7 @@ class _DatasetScope:
                 return
             try:
                 self._handle = self._lock.acquire(self._project_id, self._dataset)
-            except Exception as refusal:
+            except (Exception, CancelledError) as refusal:
                 self.refused = refusal
                 # The orchestrators must treat a lock refusal as a database failure
                 # even when acquisition happens in a function's per-row path.

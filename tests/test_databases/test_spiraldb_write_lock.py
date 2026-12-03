@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from collections.abc import Callable
@@ -21,7 +22,7 @@ from orcapod.databases import (
 from orcapod.databases.spiraldb_write_scope import database_writes
 from orcapod.errors import SpiralDBScopeOpenError
 from orcapod.invocation import InvocationContext
-from orcapod.side_effects import SideEffectPod, sink_pod
+from orcapod.side_effects import SideEffectJobNode, SideEffectPod, sink_pod
 from orcapod.sources import ArrowTableSource
 from orcapod.types import CacheMode, NodeConfig
 from tests.test_databases import fake_spiral_sdk as fake
@@ -51,7 +52,7 @@ class RecordingLock:
     def __init__(
         self,
         events: list[str],
-        refusal: Exception | None = None,
+        refusal: BaseException | None = None,
         release_error: BaseException | None = None,
     ) -> None:
         self.events = events
@@ -294,12 +295,20 @@ def sdk_events(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 
 @pytest.mark.parametrize("entry", ENTRIES)
-def test_lock_wraps_creates_and_appends(entry: str, sdk_events: list[str]) -> None:
+def test_storage_acquires_before_creates_and_appends(
+    entry: str, sdk_events: list[str]
+) -> None:
     lock = RecordingLock(sdk_events)
     for n, operation in ((3, "create"), (4, "append")):
         sdk_events.clear()
         lock.targets.clear()
-        _run_side_effect(_context_job(_database(lock=lock), n), entry)
+        job = PipelineJob(name=JOB, database=_database(lock=lock))
+        with job:
+            combine.pod(_source(n), label="combine")
+        if entry == "node run":
+            _ = job.nodes["combine"].run()
+        else:
+            _ = _run(job, entry)
         assert lock.targets == [("p", "d")]
         assert sdk_events.index("acquire") < sdk_events.index(operation)
         assert sdk_events[-1] == "release"
@@ -507,3 +516,127 @@ def test_first_writes_in_one_scope_share_one_handle() -> None:
         assert lock.events == ["acquire"]
     assert lock.events == ["acquire", "release"]
     assert len(_versions()) == 2
+
+
+@pytest.mark.parametrize("entry", ENTRIES[:3])
+@pytest.mark.parametrize("cache", ["result_database", "pod_cache_database"])
+def test_live_context_pod_stream_acquires_before_call(entry: str, cache: str) -> None:
+    refusal = OSError("live pod cache refused")
+    lock = RecordingLock([], refusal)
+    shared = _database("cache", lock)
+
+    def act(x: int, ctx: InvocationContext) -> int:
+        _deliver(x)
+        return x
+
+    pod = function_pod(
+        output_keys="total",
+        ctx_arg="ctx",
+        result_database=shared if cache == "result_database" else None,
+        pod_cache_database=shared if cache == "pod_cache_database" else None,
+    )(act)
+    outside = pod.pod(_source().select_data_columns(["x"]))
+    job = PipelineJob(name=JOB, database=_database())
+    with job:
+        SelectDataColumns(["total"])(outside, label="select")
+    with pytest.raises(OSError) as raised:
+        _run(job, entry)
+    assert raised.value is refusal
+    assert delivered == []
+    assert _versions("cache") == {}
+    assert lock.events == ["acquire"]
+
+
+@pytest.mark.parametrize("entry", ENTRIES[:3])
+@pytest.mark.parametrize("cache", ["result_database", "pod_cache_database"])
+def test_shared_context_cache_hit_skips_its_provider(entry: str, cache: str) -> None:
+    lock = RecordingLock([])
+    shared = _database("cache", lock)
+
+    def act(x: int, ctx: InvocationContext) -> int:
+        _deliver(x)
+        return x
+
+    pod = function_pod(
+        output_keys="total",
+        ctx_arg="ctx",
+        result_database=shared if cache == "result_database" else None,
+        pod_cache_database=shared if cache == "pod_cache_database" else None,
+    )(act)
+
+    def build(dataset: str) -> PipelineJob:
+        job = PipelineJob(name=JOB, database=_database(dataset))
+        with job:
+            pod.pod(_source().select_data_columns(["x"]), label="act")
+        return job
+
+    _ = _run(build("first"), entry)
+    assert sorted(delivered) == [1, 2, 3]
+    assert lock.events == ["acquire", "release"]
+    lock.refusal = OSError("the populated cache should never be written")
+    lock.events.clear()
+    delivered.clear()
+    replay = build("second")
+    _ = _run(replay, entry)
+    assert replay.nodes["act"].as_table().num_rows == 3
+    assert delivered == []
+    assert lock.events == []
+
+
+@pytest.mark.parametrize("refuse", [False, True])
+def test_direct_sink_execute_uses_one_scope_before_delivering(refuse: bool) -> None:
+    refusal = OSError("direct sink refused")
+    lock = RecordingLock([], refusal if refuse else None)
+    database = _database(lock=lock)
+    node = _sink_job(database, 3).nodes["sink"]
+    assert isinstance(node, SideEffectJobNode)
+    if refuse:
+        with pytest.raises(OSError) as raised:
+            _ = node.execute(_source())
+        assert raised.value is refusal
+        assert not delivered and not _versions()
+        assert lock.events == ["acquire"]
+    else:
+        _ = node.execute(_source())
+        assert sorted(delivered) == [1, 2, 3]
+        assert lock.events == ["acquire", "release"]
+        database.flush()
+
+
+@pytest.mark.parametrize("entry", ["async orchestrator", "run_async"])
+def test_async_sink_raises_cancelled_provider_error_once(entry: str) -> None:
+    refusal = asyncio.CancelledError("provider cancelled acquisition")
+    lock = RecordingLock([], refusal)
+    with pytest.raises(asyncio.CancelledError) as raised:
+        _run_side_effect(_sink_job(_database(lock=lock), 3), entry)
+    assert raised.value is refusal
+    assert lock.events == ["acquire"]
+    assert not delivered and not _versions()
+
+
+@pytest.mark.parametrize("cache", ["result_database", "pod_cache_database"])
+def test_direct_context_cache_keeps_its_lock_through_storage(
+    cache: str, sdk_events: list[str]
+) -> None:
+    lock = RecordingLock(sdk_events)
+    database = _database(lock=lock)
+
+    def act(x: int, ctx: InvocationContext) -> int:
+        _deliver(x)
+        return x
+
+    pod = function_pod(
+        output_keys="total",
+        ctx_arg="ctx",
+        result_database=database if cache == "result_database" else None,
+        pod_cache_database=database if cache == "pod_cache_database" else None,
+    )(act)
+    assert pod.pod(_source(1).select_data_columns(["x"])).as_table().num_rows == 1
+    assert delivered == [1]
+    assert sdk_events.count("acquire") == sdk_events.count("release") == 1
+    assert (
+        sdk_events.index("acquire")
+        < sdk_events.index("deliver")
+        < sdk_events.index("append")
+        < sdk_events.index("release")
+    )

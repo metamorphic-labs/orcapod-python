@@ -122,10 +122,9 @@ from orcapod.protocols.core_protocols import (
 )
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.protocols.hashing_protocols import IdentityWalkProtocol
-from orcapod.core.pod_result_databases import pod_result_databases
 from orcapod.protocols.spiraldb_run import (
     InOrderResultFlushProtocol,
-    SpiralDBRunLookupProtocol,
+    invocation_write_database,
 )
 from orcapod.protocols.observability_protocols import (
     DataExecutionLoggerProtocol,
@@ -1626,21 +1625,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             self._current_tables_checked = False
             self._account_for_stale_tables()
 
-    def _acquire_write_locks(self) -> None:
-        """Acquire the run's write locks before calling a context-taking function
-        for an uncached row."""
-        databases = [self._pipeline_database]
-        databases.extend(
-            pod.result_database
-            for pod in (self._cached_function_pod, self._ephemeral_cached_pod)
-            if pod is not None
-        )
-        # The result stores of the pods and data functions it wraps too: they are
-        # written after the function returns (``pod_result_databases``).
-        databases.extend(pod_result_databases(self))
-        for database in databases:
-            if isinstance(database, SpiralDBRunLookupProtocol):
-                database.spiral_acquire_write_lock()
+    def _invocation_write_database(self) -> contextlib.AbstractContextManager[None]:
+        """Register the pipeline store when the node can deliver side effects."""
+        if self._delivers_side_effects:
+            return invocation_write_database(self._pipeline_database)
+        return contextlib.nullcontext()
 
     def _refresh_stored_tables(self) -> None:
         """Read this node's stored tables from the store's current version (ITL-1408).
@@ -3048,9 +3037,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         if isinstance(data, EmptyData):
             return self._empty_data_cache_hit(tag, data, instance_id)
 
-        if self._delivers_side_effects:
-            # Acquire the write lock before the function can be called.
-            self._acquire_write_locks()
         self._preflight_pipeline_write_schema()
         ephemeral_result = bool(self._node_config.is_result_ephemeral)
 
@@ -3067,12 +3053,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             if from_persistent:
                 tag_out = tag
             else:
-                tag_out, output_data = self._ephemeral_cached_pod.process_data(
-                    tag,
-                    function_input(self._function_pod, data),
-                    logger=logger,
-                    run_id=run_id,
-                )
+                with self._invocation_write_database():
+                    tag_out, output_data = self._ephemeral_cached_pod.process_data(
+                        tag,
+                        function_input(self._function_pod, data),
+                        logger=logger,
+                        run_id=run_id,
+                    )
             if output_data is not None:
                 result_computed = bool(
                     output_data.get_meta_value(
@@ -3091,12 +3078,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         run_id=run_id,
                     )
         elif self._cached_function_pod is not None:
-            tag_out, output_data = self._cached_function_pod.process_data(
-                tag,
-                function_input(self._function_pod, data),
-                logger=logger,
-                run_id=run_id,
-            )
+            with self._invocation_write_database():
+                tag_out, output_data = self._cached_function_pod.process_data(
+                    tag,
+                    function_input(self._function_pod, data),
+                    logger=logger,
+                    run_id=run_id,
+                )
             if output_data is not None:
                 result_computed = bool(
                     output_data.get_meta_value(
@@ -3113,9 +3101,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     run_id=run_id,
                 )
         else:
-            tag_out, output_data = self._function_pod.process_data(
-                tag, data, logger=logger, run_id=run_id
-            )
+            with self._invocation_write_database():
+                tag_out, output_data = self._function_pod.process_data(
+                    tag, data, logger=logger, run_id=run_id
+                )
 
         if ephemeral_result or self._cached_function_pod is not None:
             # The stored result is the function's; the row's data-tag columns fall
@@ -3196,9 +3185,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         if isinstance(data, EmptyData):
             return self._empty_data_cache_hit(tag, data, instance_id)
 
-        if self._delivers_side_effects:
-            # Acquire the write lock before the function can be called.
-            self._acquire_write_locks()
         self._preflight_pipeline_write_schema()
         ephemeral_result = bool(self._node_config.is_result_ephemeral)
 
@@ -3215,12 +3201,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             if from_persistent:
                 tag_out = tag
             else:
-                (
-                    tag_out,
-                    output_data,
-                ) = await self._ephemeral_cached_pod.async_process_data(
-                    tag, function_input(self._function_pod, data), logger=logger
-                )
+                with self._invocation_write_database():
+                    (
+                        tag_out,
+                        output_data,
+                    ) = await self._ephemeral_cached_pod.async_process_data(
+                        tag, function_input(self._function_pod, data), logger=logger
+                    )
             if output_data is not None:
                 result_computed = bool(
                     output_data.get_meta_value(
@@ -3238,9 +3225,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         output_data_hash=output_data.content_hash(),
                     )
         elif self._cached_function_pod is not None:
-            tag_out, output_data = await self._cached_function_pod.async_process_data(
-                tag, function_input(self._function_pod, data), logger=logger
-            )
+            with self._invocation_write_database():
+                (
+                    tag_out,
+                    output_data,
+                ) = await self._cached_function_pod.async_process_data(
+                    tag, function_input(self._function_pod, data), logger=logger
+                )
             if output_data is not None:
                 result_computed = bool(
                     output_data.get_meta_value(
@@ -3256,9 +3247,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     output_data_hash=output_data.content_hash(),
                 )
         else:
-            tag_out, output_data = await self._function_pod.async_process_data(
-                tag, data, logger=logger
-            )
+            with self._invocation_write_database():
+                tag_out, output_data = await self._function_pod.async_process_data(
+                    tag, data, logger=logger
+                )
 
         if ephemeral_result or self._cached_function_pod is not None:
             # The stored result is the function's; the row's data-tag columns fall
@@ -4949,10 +4941,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                                         (stamped_tag, found)
                                     )
                                     continue
-                                if self._delivers_side_effects:
-                                    # Before the function can be called for the
-                                    # row, as on the sync path.
-                                    self._acquire_write_locks()
                                 # The function takes the row without its
                                 # fall-through columns (ITL-1023).
                                 await compute_channel.writer.send(
@@ -5114,18 +5102,23 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         )
                         return ctx_obs.create_data_logger(clean, data)
 
-                async with asyncio.TaskGroup() as tg:
-                    tg.create_task(route_inputs())
-                    tg.create_task(
-                        execution_pod.async_execute(
-                            [compute_channel.reader],
-                            result_channel.writer,
-                            observer=_NodeLabelObserver(),
-                            error_policy=error_policy,
-                            run_id=run_id,
+                with self._invocation_write_database():
+                    async with asyncio.TaskGroup() as tg:
+                        tg.create_task(route_inputs())
+                        tg.create_task(
+                            execution_pod.async_execute(
+                                [compute_channel.reader],
+                                result_channel.writer,
+                                # The adapter forwards the pod observer callbacks.
+                                observer=cast(
+                                    ExecutionObserverProtocol,
+                                    cast(object, _NodeLabelObserver()),
+                                ),
+                                error_policy=error_policy,
+                                run_id=run_id,
+                            )
                         )
-                    )
-                    tg.create_task(record_and_forward())
+                        tg.create_task(record_and_forward())
                 # Commit the last rows inside a job (ITL-919); a no-op otherwise.
                 self._commit_at_node_end()
                 # The node's rows are those of this run's inputs, as the sync path's:

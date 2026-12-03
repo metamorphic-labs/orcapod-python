@@ -26,6 +26,8 @@ from collections.abc import Callable, Collection, Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 
+from contextlib import nullcontext
+
 from orcapod.logical_types.database_hooks import register_discovered_logical_types
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.protocols.spiraldb_run import (
@@ -104,6 +106,12 @@ class ExtensionAwareDatabase:
         if isinstance(self._db, SpiralDBRunLookupProtocol):
             return self._db.spiral_completion_lookup(record_path)
         return None
+
+    def spiral_write_scope(self) -> AbstractContextManager[None]:
+        """Delegate the write scope when the wrapped store supports it."""
+        if isinstance(self._db, SpiralDBRunLookupProtocol):
+            return self._db.spiral_write_scope()
+        return nullcontext()
 
     def spiral_acquire_write_lock(self) -> None:
         """Delegate write lock acquisition when the wrapped store supports it."""

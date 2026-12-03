@@ -2489,6 +2489,7 @@ def test_an_ambiguous_append_never_lets_another_connector_overwrite_its_key(
     """
     import threading
     from concurrent.futures import ThreadPoolExecutor
+    from contextvars import copy_context
 
     first = ConnectorArrowDatabase(writable_connector())
     second = ConnectorArrowDatabase(writable_connector())
@@ -2521,7 +2522,7 @@ def test_an_ambiguous_append_never_lets_another_connector_overwrite_its_key(
         _add(first, rows(["r1"], offset=10), skip_duplicates=True)
         with monkeypatch.context() as patch, ThreadPoolExecutor(1) as threads:
             patch.setattr(SpiralDBTables, "existing_record_ids", paused)
-            future = threads.submit(peer)
+            future = threads.submit(copy_context().run, peer)
             assert ready.wait(10)
             try:
                 with monkeypatch.context() as lost:
@@ -2530,7 +2531,7 @@ def test_an_ambiguous_append_never_lets_another_connector_overwrite_its_key(
                         first.flush()
             finally:
                 appended.set()
-            _ = future.result()
+            assert future.result() == "refused"
         second.flush()
     got = _get(ConnectorArrowDatabase(writable_connector()))
     assert got is not None

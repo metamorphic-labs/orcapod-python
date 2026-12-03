@@ -11,7 +11,7 @@ import types
 import uuid
 from abc import abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import typing
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeVar
 
@@ -40,6 +40,10 @@ from orcapod.errors import (
     OutputContainerTypeError,
     OutputTypeError,
     UnstorableDatetimeError,
+)
+from orcapod.protocols.spiraldb_run import (
+    acquire_invocation_write_locks,
+    invocation_write_database,
 )
 from orcapod.protocols.core_protocols import DataFunctionProtocol, DataProtocol
 from orcapod.protocols.core_protocols.executor import (
@@ -1288,6 +1292,7 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
         if self._executor is not None:
             if not self._active:
                 return None
+            acquire_invocation_write_locks()
             with _log_validated_outcome(logger) as execution_logger:
                 try:
                     raw = self._executor.execute_callable(
@@ -1320,6 +1325,7 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
         if self._executor is not None:
             if not self._active:
                 return None
+            acquire_invocation_write_locks()
             with _log_validated_outcome(logger) as execution_logger:
                 try:
                     raw = await self._executor.async_execute_callable(
@@ -1356,6 +1362,7 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
         if not self._active:
             return None
 
+        acquire_invocation_write_locks()
         if self._is_async:
             raw_result = self._call_async_function_sync(data, **kwargs)
         else:
@@ -1381,6 +1388,7 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
         if not self._active:
             return None
 
+        acquire_invocation_write_locks()
         call_dict = {**data.as_dict(), **kwargs}
         if self._is_async:
             raw_result = await self._function(**call_dict)
@@ -1635,6 +1643,7 @@ class CachedDataFunction(DataFunctionWrapper):
         super().__init__(data_function, **kwargs)
         self._result_database = result_database
         self._record_path_prefix = record_path_prefix
+        self._takes_context: bool = context_parameter is not None
         if context_parameter is not None:
             warn_provisional_pod(CONTEXT_FUNCTION_POD)
             record_path_prefix += ("side_effect_function",)
@@ -1719,21 +1728,26 @@ class CachedDataFunction(DataFunctionWrapper):
                 return output_data
         else:
             self._cache.check_before_side_effect(self.data_context_key)
-        output_data = self._data_function.call(data, logger=logger, **kwargs)
-        if output_data is not None:
-            schema_utils.require_names_not_system(output_data.keys())
-            if not skip_cache_insert:
-                var_dg, exec_dg = self._build_metadata_datagrams()
-                self._cache.store(
-                    data,
-                    output_data,
-                    var_dg,
-                    exec_dg,
-                    data_context_key=self.data_context_key,
+        with (
+            invocation_write_database(self.result_database)
+            if self._takes_context and not skip_cache_insert
+            else nullcontext()
+        ):
+            output_data = self._data_function.call(data, logger=logger, **kwargs)
+            if output_data is not None:
+                schema_utils.require_names_not_system(output_data.keys())
+                if not skip_cache_insert:
+                    var_dg, exec_dg = self._build_metadata_datagrams()
+                    self._cache.store(
+                        data,
+                        output_data,
+                        var_dg,
+                        exec_dg,
+                        data_context_key=self.data_context_key,
+                    )
+                output_data = output_data.with_meta_columns(
+                    **{self.RESULT_COMPUTED_FLAG: True}
                 )
-            output_data = output_data.with_meta_columns(
-                **{self.RESULT_COMPUTED_FLAG: True}
-            )
         return output_data
 
     async def async_call(
@@ -1766,23 +1780,28 @@ class CachedDataFunction(DataFunctionWrapper):
                 return output_data
         else:
             self._cache.check_before_side_effect(self.data_context_key)
-        output_data = await self._data_function.async_call(
-            data, logger=logger, **kwargs
-        )
-        if output_data is not None:
-            schema_utils.require_names_not_system(output_data.keys())
-            if not skip_cache_insert:
-                var_dg, exec_dg = self._build_metadata_datagrams()
-                self._cache.store(
-                    data,
-                    output_data,
-                    var_dg,
-                    exec_dg,
-                    data_context_key=self.data_context_key,
-                )
-            output_data = output_data.with_meta_columns(
-                **{self.RESULT_COMPUTED_FLAG: True}
+        with (
+            invocation_write_database(self.result_database)
+            if self._takes_context and not skip_cache_insert
+            else nullcontext()
+        ):
+            output_data = await self._data_function.async_call(
+                data, logger=logger, **kwargs
             )
+            if output_data is not None:
+                schema_utils.require_names_not_system(output_data.keys())
+                if not skip_cache_insert:
+                    var_dg, exec_dg = self._build_metadata_datagrams()
+                    self._cache.store(
+                        data,
+                        output_data,
+                        var_dg,
+                        exec_dg,
+                        data_context_key=self.data_context_key,
+                    )
+                output_data = output_data.with_meta_columns(
+                    **{self.RESULT_COMPUTED_FLAG: True}
+                )
         return output_data
 
     def get_cached_output_for_data(

@@ -1,6 +1,8 @@
 """Run capabilities of writable SpiralDB stores and their database views."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar
 from typing import Protocol, runtime_checkable
 
 
@@ -20,10 +22,46 @@ class SpiralDBRunLookupProtocol(Protocol):
         """Return an execution-scoped lookup for a writable SpiralDB invocation log."""
         ...
 
+    def spiral_write_scope(self) -> AbstractContextManager[None]:
+        """Use the current scope or open one for a direct invocation."""
+        ...
+
     def spiral_acquire_write_lock(self) -> None:
         """Acquire the run's write lock before delivering effects or calling a
-        context-taking function. Do nothing outside a write scope."""
+        context-taking function."""
         ...
+
+
+_invocation_databases: ContextVar[tuple[SpiralDBRunLookupProtocol, ...]] = ContextVar(
+    "spiraldb_invocation_databases", default=()
+)
+
+
+def invocation_write_scope(database: object) -> AbstractContextManager[None]:
+    """Keep the write scope open through a delivery or cached invocation."""
+    if isinstance(database, SpiralDBRunLookupProtocol):
+        return database.spiral_write_scope()
+    return nullcontext()
+
+
+@contextmanager
+def invocation_write_database(database: object) -> Iterator[None]:
+    """Register a store the enclosing invocation may need to write after a call."""
+    if not isinstance(database, SpiralDBRunLookupProtocol):
+        yield
+        return
+    with database.spiral_write_scope():
+        token = _invocation_databases.set((*_invocation_databases.get(), database))
+        try:
+            yield
+        finally:
+            _invocation_databases.reset(token)
+
+
+def acquire_invocation_write_locks() -> None:
+    """Acquire the registered stores' write locks before calling the user function."""
+    for database in _invocation_databases.get():
+        database.spiral_acquire_write_lock()
 
 
 @runtime_checkable

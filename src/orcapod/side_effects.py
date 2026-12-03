@@ -64,7 +64,10 @@ from orcapod.system_constants import (
     TRACKING_DB_SCHEMA_VERSION,
     constants,
 )
-from orcapod.protocols.spiraldb_run import SpiralDBRunLookupProtocol
+from orcapod.protocols.spiraldb_run import (
+    SpiralDBRunLookupProtocol,
+    invocation_write_scope,
+)
 from orcapod.types import ColumnConfig
 from orcapod.utils import arrow_utils
 from orcapod.utils.database_errors import flush_best_effort
@@ -1299,29 +1302,30 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
         self, input_stream: StreamProtocol, *, run_id: str | None
     ) -> list[tuple[TagProtocol, DataProtocol]]:
         """Deliver every row of ``input_stream``; return the rows passed on."""
-        self._refuse_log_of_another_data_context()
-        lookup = self._completion_lookup()
-        results: list[tuple[TagProtocol, DataProtocol]] = []
-        for tag, data in input_stream.iter_data():
-            result = _execute_side_effect_row(
-                fn=self._pod._fn,
-                tag=tag,
-                data=data,
-                pod_config=self._pod.pod_config,
-                pipeline_hash_ch=self.pipeline_hash(),
-                pod_name=self._pod.label,
-                run_id=run_id,
-                arrow_hasher=self._pod.data_context.arrow_hasher,
-                data_context_key=self._pod.data_context_key,
-                ctx_arg_name=self._pod.ctx_arg_name,
-                pipeline_database=self._pipeline_database,
-                table_path=self._table_path,
-                completion_lookup=lookup,
-                before_delivery=self._acquire_write_lock,
-            )
-            if result is not None:
-                results.append(result)
-        return results
+        with invocation_write_scope(self._pipeline_database):
+            self._refuse_log_of_another_data_context()
+            lookup = self._completion_lookup()
+            results: list[tuple[TagProtocol, DataProtocol]] = []
+            for tag, data in input_stream.iter_data():
+                result = _execute_side_effect_row(
+                    fn=self._pod._fn,
+                    tag=tag,
+                    data=data,
+                    pod_config=self._pod.pod_config,
+                    pipeline_hash_ch=self.pipeline_hash(),
+                    pod_name=self._pod.label,
+                    run_id=run_id,
+                    arrow_hasher=self._pod.data_context.arrow_hasher,
+                    data_context_key=self._pod.data_context_key,
+                    ctx_arg_name=self._pod.ctx_arg_name,
+                    pipeline_database=self._pipeline_database,
+                    table_path=self._table_path,
+                    completion_lookup=lookup,
+                    before_delivery=self._acquire_write_lock,
+                )
+                if result is not None:
+                    results.append(result)
+            return results
 
     def _acquire_write_lock(self) -> None:
         """Acquire the run's write lock for a writable SpiralDB invocation log before a
@@ -1578,43 +1582,44 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
         # the order downstream received. Never held across the delivery itself.
         send_lock = asyncio.Lock()
         try:
-            self._refuse_log_of_another_data_context()
-            lookup = self._completion_lookup()
+            with invocation_write_scope(self._pipeline_database):
+                self._refuse_log_of_another_data_context()
+                lookup = self._completion_lookup()
 
-            async def process_one(tag: TagProtocol, data: DataProtocol) -> None:
-                try:
-                    result = _execute_side_effect_row(
-                        fn=self._pod._fn,
-                        tag=tag,
-                        data=data,
-                        pod_config=self._pod.pod_config,
-                        pipeline_hash_ch=self.pipeline_hash(),
-                        pod_name=self._pod.label,
-                        run_id=run_id,
-                        arrow_hasher=self._pod.data_context.arrow_hasher,
-                        data_context_key=self._pod.data_context_key,
-                        ctx_arg_name=self._pod.ctx_arg_name,
-                        pipeline_database=self._pipeline_database,
-                        table_path=self._table_path,
-                        completion_lookup=lookup,
-                        before_delivery=self._acquire_write_lock,
-                    )
-                    if result is not None:
-                        async with send_lock:
-                            passed_on.append(result)
-                            await output.send(result)
-                finally:
-                    if sem is not None:
-                        sem.release()
+                async def process_one(tag: TagProtocol, data: DataProtocol) -> None:
+                    try:
+                        result = _execute_side_effect_row(
+                            fn=self._pod._fn,
+                            tag=tag,
+                            data=data,
+                            pod_config=self._pod.pod_config,
+                            pipeline_hash_ch=self.pipeline_hash(),
+                            pod_name=self._pod.label,
+                            run_id=run_id,
+                            arrow_hasher=self._pod.data_context.arrow_hasher,
+                            data_context_key=self._pod.data_context_key,
+                            ctx_arg_name=self._pod.ctx_arg_name,
+                            pipeline_database=self._pipeline_database,
+                            table_path=self._table_path,
+                            completion_lookup=lookup,
+                            before_delivery=self._acquire_write_lock,
+                        )
+                        if result is not None:
+                            async with send_lock:
+                                passed_on.append(result)
+                                await output.send(result)
+                    finally:
+                        if sem is not None:
+                            sem.release()
 
-            async with asyncio.TaskGroup() as tg:
-                async for tag, data in inputs[0]:
-                    if sem is not None:
-                        await sem.acquire()
-                    tg.create_task(process_one(tag, data))
-            # Held and stamped before the output closes, so every downstream node, which
-            # stamps after it has seen that close, is newer than this one (ITL-1042).
-            self._hold(passed_on)
+                async with asyncio.TaskGroup() as tg:
+                    async for tag, data in inputs[0]:
+                        if sem is not None:
+                            await sem.acquire()
+                        tg.create_task(process_one(tag, data))
+                # Held and stamped before the output closes, so every downstream node, which
+                # stamps after it has seen that close, is newer than this one (ITL-1042).
+                self._hold(passed_on)
         except BaseException:
             # A run that raised or was cancelled defines no rows (ITL-1095).
             self.clear_cache()

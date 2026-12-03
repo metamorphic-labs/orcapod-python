@@ -1177,11 +1177,10 @@ class SpiralDBTables:
         self._attached_run = state
 
     def acquire_write_lock(self) -> None:
-        """Acquire the scope's write lock now, as a first write would; nothing outside
-        a scope or once acquired.
-
-        """
-        if (state := self._run_state) is not None:
+        """Acquire the scope's write lock before an invocation."""
+        with self.write_scope():
+            state = self._run_state
+            assert state is not None
             state.acquire_lock()
 
     def detach_run(self, state: RunState) -> None:
