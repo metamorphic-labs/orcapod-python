@@ -2656,6 +2656,52 @@ class _CountingEvents(_Events):
         return self.node_ends.count(node) == 1 and at[-1] == f"node_end {node} -"
 
 
+@pytest.mark.parametrize("orchestrator", ["sync", "async"])
+def test_fail_fast_keeps_a_missing_input_error_when_the_crash_observer_raises(
+    stored: dict[str, Any], tmp_path: Path, orchestrator: str
+) -> None:
+    """A scalar-output node reports its end and raises the missing input error."""
+    from orcapod import PipelineJob
+    from orcapod.databases import DeltaTableDatabase
+
+    @function_pod(output_keys=("size",))
+    def size(vector: SpiralDBEntry) -> int:
+        return len(vector.key)
+
+    class FailingObserver(_CountingEvents):
+        """Record the crash and node end before raising from their callbacks."""
+
+        def on_data_crash(self, node: str, tag: Any, data: Any, exc: Any) -> None:
+            self.__getattr__("on_data_crash")(node, tag, data, exc)
+            if node == "size":
+                raise RuntimeError("synthetic crash observer failure")
+
+        def on_node_end(self, node: str, *args: Any, **kwargs: Any) -> None:
+            super().on_node_end(node, *args, **kwargs)
+            if node == "size" and orchestrator == "sync":
+                raise RuntimeError("synthetic node-end observer failure")
+
+    job = PipelineJob(
+        name="missing_input", database=DeltaTableDatabase(tmp_path / "db")
+    )
+    with job:
+        size.pod(_source_with_a_missing_entry(), label="size")
+
+    events = FailingObserver()
+    with pytest.raises(Exception) as raised:
+        _run_observed(job, orchestrator, "fail_fast", events)
+
+    chain = _error_chain(raised.value)
+    assert any(isinstance(error, SpiralDBEntryMissingError) for error in chain), chain
+    assert all("synthetic crash observer failure" not in str(error) for error in chain)
+    notes = [note for error in chain for note in getattr(error, "__notes__", [])]
+    assert any("synthetic crash observer failure" in note for note in notes)
+    if orchestrator == "sync":
+        assert any("synthetic node-end observer failure" in note for note in notes)
+    assert events.terminal("size")["1"] == ["data_crash"]
+    assert events.ends_last("size")
+
+
 def test_fail_fast_reports_the_first_missing_input_entry_not_a_later_error(
     stored: dict[str, Any], tmp_path: Path
 ):

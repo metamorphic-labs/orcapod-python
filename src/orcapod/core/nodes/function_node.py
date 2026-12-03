@@ -2853,10 +2853,15 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                             node_label,
                             instance_id,
                         )
-                        ctx_obs.on_data_crash(node_label, tag, data, instance_id)
                         if error_policy == "fail_fast":
-                            ctx_obs.on_node_end(node_label, node_hash)
+                            with keep_run_error(instance_id, "Observer on_data_crash"):
+                                ctx_obs.on_data_crash(
+                                    node_label, tag, data, instance_id
+                                )
+                            with keep_run_error(instance_id, "Observer on_node_end"):
+                                ctx_obs.on_node_end(node_label, node_hash)
                             raise instance_id
+                        ctx_obs.on_data_crash(node_label, tag, data, instance_id)
                         failed_rows += 1
                         continue
 
@@ -5289,6 +5294,12 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         exc.add_context(node_label=node_label, tag=tag.as_dict())
                     if isinstance(exc, (OrcapodDatabaseError, TypeIdentityError)):
                         with keep_database_error(exc, "Observer on_data_crash"):
+                            ctx_obs.on_data_crash(node_label, tag, data, exc)
+                        return False
+                    if error_policy == "fail_fast" and isinstance(
+                        exc, SpiralDBEntryMissingError
+                    ):
+                        with keep_run_error(exc, "Observer on_data_crash"):
                             ctx_obs.on_data_crash(node_label, tag, data, exc)
                         return False
                     ctx_obs.on_data_crash(node_label, tag, data, exc)
