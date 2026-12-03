@@ -110,7 +110,12 @@ class TestRecordFunctionPodInvocation:
         with pipeline:
             pod(stream, label="out")
         source_hash = stream.content_hash().to_string()
-        assert isinstance(pipeline._persistent_node_map[source_hash], SourceNode)
+        # Compiled nodes are held under their node hash (ITL-1848).
+        source_node = pipeline._persistent_node_map[pipeline._compiled_key(source_hash)]
+        assert isinstance(source_node, SourceNode)
+        assert (
+            pipeline._compiled_key(source_hash) == source_node.node_hash().to_string()
+        )
 
 
 class TestSourceNodeNaming:
