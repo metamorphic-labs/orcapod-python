@@ -332,17 +332,16 @@ class DerivedSource(RootSource):
                 raise ValueError(
                     "record_id_columns is only used together with tags_as_data."
                 )
+        if isinstance(origin, RunHoldingNode):
+            # Constructing a stored-result source can inspect the live node's
+            # schema or hash.
+            require_live_source_bindings((origin,))
         if source_id is None:
             if isinstance(origin, RootSource) or (
                 tags_as_data is not None and not isinstance(origin, RunHoldingNode)
             ):
                 raise self._missing_source_id()
             derived_source_job_path(origin.job_name)
-
-        if isinstance(origin, RunHoldingNode):
-            # Constructing a stored-result source can inspect the live node's
-            # schema or hash.
-            require_live_source_bindings((origin,))
         self._tags_as_data: dict[str, str] | None = None
         if tags_as_data is not None:
             # The mapping names a set of copies: they are placed in the order of their
