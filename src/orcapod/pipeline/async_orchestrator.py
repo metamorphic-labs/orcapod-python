@@ -8,6 +8,7 @@ Uses TypeGuard dispatch with tightened per-type async_execute signatures.
 from __future__ import annotations
 
 import asyncio
+import sys
 import contextlib
 import contextvars
 import logging
@@ -282,11 +283,12 @@ class AsyncPipelineOrchestrator:
                     # after its last batch succeeded (``_start_region_node``). A
                     # reader of an output that keeps no batch queues at most
                     # ``BATCH_BUFFER_SIZE`` batches, fewer when the orchestrator's
-                    # buffer size is smaller, so lowering it bounds the region too.
+                    # buffer size is smaller, so lowering it bounds the region too
+                    # (``_region_buffer_size``).
                     batch_outputs[node] = OutputChannel(
                         description,
                         retain=retain,
-                        buffer_size=min(buf, BATCH_BUFFER_SIZE),
+                        buffer_size=_region_buffer_size(buf, BATCH_BUFFER_SIZE),
                         hold_end=True,
                     )
                     try:
@@ -922,6 +924,22 @@ def _batch_region(
                 region.add(node)
                 declared[id(node)] = operator_node.arrow_types_declared
     return region, snapshots
+
+
+def _region_buffer_size(buffer_size: int, batch_buffer_size: int) -> int:
+    """How many record batches a region output's reader queues.
+
+    At most ``batch_buffer_size``, fewer when the orchestrator's ``buffer_size`` is
+    smaller. A ``buffer_size`` below 1 makes the row channels unbounded
+    (``asyncio.Queue``), so it makes the region's queues unbounded too.
+
+    Args:
+        buffer_size: The orchestrator's buffer size (rows per row channel).
+        batch_buffer_size: The record-batch channels' default queue length.
+    """
+    if buffer_size < 1:
+        return sys.maxsize
+    return min(buffer_size, batch_buffer_size)
 
 
 def _defined_by(kind: type, name: str) -> type | None:

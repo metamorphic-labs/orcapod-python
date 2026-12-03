@@ -650,14 +650,17 @@ def test_observer_events_keep_mains_invariants(
         )
 
 
-@pytest.mark.parametrize("buffer_size", [1, 3, 64])
+@pytest.mark.parametrize("buffer_size", [-1, 0, 1, 3, 64])
 def test_region_readers_queue_no_more_than_the_orchestrators_buffer_size(
     monkeypatch: pytest.MonkeyPatch, buffer_size: int
 ) -> None:
     """A region output's readers queue at most ``BATCH_BUFFER_SIZE`` record batches,
     fewer when the orchestrator's buffer size is smaller, and the run shows the sync
     run's rows (CodeRabbit on PR #696: a lowered buffer size did not bound the
-    region's queues)."""
+    region's queues). A buffer size below 1, unbounded row channels, makes the
+    region's queues unbounded too, never an error (CodeRabbit on PR #696)."""
+    import sys
+
     import orcapod.core.streams.base as stream_base
     from orcapod.core.record_batch_channels import BATCH_BUFFER_SIZE, OutputChannel
 
@@ -689,7 +692,10 @@ def test_region_readers_queue_no_more_than_the_orchestrators_buffer_size(
     _run(expected, SyncPipelineOrchestrator())
     got = build()
     _run(got, AsyncPipelineOrchestrator(buffer_size=buffer_size))
-    assert sizes and set(sizes) == {min(buffer_size, BATCH_BUFFER_SIZE)}
+    expected_size = (
+        min(buffer_size, BATCH_BUFFER_SIZE) if buffer_size >= 1 else sys.maxsize
+    )
+    assert sizes and set(sizes) == {expected_size}
     for label in ("selected", "left", "right"):
         assert (
             got.nodes[label]
