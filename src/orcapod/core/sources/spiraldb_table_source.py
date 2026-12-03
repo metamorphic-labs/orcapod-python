@@ -460,7 +460,17 @@ class SpiralDBTableSource(RootSource):
                     "column must hold strings, integers, booleans, timestamps or dates."
                 )
             # A reference names its row by the table's primary key (ITL-1789), so with
-            # an encoded column every primary-key column must form a key value.
+            # an encoded column the table needs a primary key, whatever
+            # record_id_columns says, and every primary-key column must form a key
+            # value.
+            if self._encoded and not primary_key:
+                raise ValueError(
+                    f"{location}: table {table_name!r} has column(s) "
+                    f"{list(self._encoded)} stored in a Vortex encoding, presented as "
+                    "references that name their row by the primary key, but the table "
+                    "has no primary key columns, so no reference could name its row. "
+                    "record_id_columns names a source's rows, not a reference's."
+                )
             if self._encoded and (
                 unreferable := [
                     f"{c!r} has type {schema.field(c).type}"

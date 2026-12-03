@@ -2909,6 +2909,58 @@ def test_an_aborted_async_record_stage_ends_every_held_row(
     assert events.ends_last("pick")
 
 
+def test_an_observer_failing_on_a_held_crash_keeps_the_run_error(
+    stored: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Delta review of 7089f1f (function_node.py:5687): when the async record stage
+    stops (a failing scan) with three rows held, an observer that raises on row 1's
+    crash replaces nothing: rows 0 to 2 each get their crash, the node's end is
+    reported, and the run raises the scan failure, with the observer's failure noted
+    on it."""
+    import orcapod.core.sources.spiraldb_entries as spiraldb_entries
+    from orcapod.databases import InMemoryArrowDatabase
+    from orcapod.types import NodeConfig
+
+    entries = _entries(_table(_source()), "vector")
+    calls: list[int] = []
+    job = _picking_job(tmp_path, [_missing_reference(entries[0])] * 3, calls)
+    assert _run(job, "async").nodes["pick"].failed == 3
+    node = job.nodes["pick"]
+    node.node_config = NodeConfig(is_result_ephemeral=True)
+    node.set_ephemeral_database(InMemoryArrowDatabase())
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise ValueError("synthetic scan failure")
+
+    class FailsOnRowOneCrash(_CountingEvents):
+        """Records every event, then raises on row 1's crash."""
+
+        def __getattr__(self, name: str) -> Any:
+            record = super().__getattr__(name)
+            if name != "on_data_crash":
+                return record
+
+            def crash(node: str, tag: Any, *args: Any, **kwargs: Any) -> None:
+                record(node, tag, *args, **kwargs)
+                if tag.as_dict().get("id") == 1:
+                    raise RuntimeError("synthetic cleanup observer failure")
+
+            return crash
+
+    spiraldb_entries.clear_entry_cache()
+    monkeypatch.setattr(spiraldb_entries, "scan_keys", broken)
+    events = FailsOnRowOneCrash()
+    with pytest.raises(BaseException) as raised:
+        _run_observed(job, "async", "continue", events)
+    chain = _error_chain(raised.value)
+    assert any("synthetic scan failure" in str(e) for e in chain)
+    assert not any("synthetic cleanup observer failure" in str(e) for e in chain)
+    notes = [note for e in chain for note in getattr(e, "__notes__", [])]
+    assert any("synthetic cleanup observer failure" in note for note in notes)
+    assert events.terminal("pick") == {row: ["data_crash"] for row in ("0", "1", "2")}
+    assert events.ends_last("pick")
+
+
 def test_a_primary_key_that_cannot_name_a_row_is_refused_beside_an_encoded_column(
     tmp_path: Path,
 ):
@@ -2936,6 +2988,28 @@ def test_a_primary_key_that_cannot_name_a_row_is_refused_beside_an_encoded_colum
     for kwargs in ({}, {"record_id_columns": ["unit", "time"]}):
         with pytest.raises(ValueError, match=r"'blob' has type large_binary"):
             _source("binkey", **kwargs)
+
+
+def test_a_table_without_a_primary_key_is_refused_beside_an_encoded_column(
+    stored: dict[str, Any],
+):
+    """Delta review of 7089f1f (spiraldb_table_source.py:416): a reference names its
+    row by the primary key, so a table with an encoded column and an empty primary key
+    is refused when built, also with explicit ``record_id_columns`` (which used to
+    give references named ``row_0`` that could not be read). The same key metadata as
+    ``test_a_table_without_a_key_schema_raises``; the table without the encoded
+    column still builds with explicit ``record_id_columns``."""
+    from unittest.mock import PropertyMock, patch
+
+    from orcapod.databases.spiraldb_connector import SpiralDBTable
+
+    with patch.object(
+        SpiralDBTable, "key_columns", new_callable=PropertyMock, return_value=[]
+    ):
+        assert _source("plain", record_id_columns=["unit", "time"]) is not None
+        for kwargs in ({}, {"record_id_columns": ["unit", "time"]}):
+            with pytest.raises(ValueError, match="no primary key"):
+                _source("encoded", **kwargs)
 
 
 def test_two_reads_missing_one_version_together_share_its_handle(

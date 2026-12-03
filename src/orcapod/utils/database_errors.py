@@ -97,6 +97,48 @@ def keep_database_error(
         note_callback_failure(database_error, during, failure)
 
 
+@contextmanager
+def keep_run_error(run_error: BaseException, during: str) -> Iterator[None]:
+    """Run a cleanup callback so that it cannot replace the run's own error.
+
+    Used while a failed run reports its held rows' crashes before the node's end: an
+    ``Exception`` the block raises is logged and noted on the error the run carries
+    (its database error when it holds one, otherwise the first error inside it, which
+    an orchestrator raises out of a task group) and not
+    re-raised, so the next callback still runs and the caller's ``raise`` propagates
+    the original error.
+
+    Args:
+        run_error: The error the run failed with, which the caller re-raises.
+        during: What the block runs, for the log and the note.
+
+    Yields:
+        Nothing; the block runs inside the context.
+    """
+    try:
+        yield
+    except Exception as failure:
+        logger.warning(
+            "%s raised while a failed run was reporting its end; the run's own "
+            + "error is raised instead: %s",
+            during,
+            failure,
+            exc_info=failure,
+        )
+        carrier = database_error_of(run_error) or _first_leaf(run_error)
+        carrier.add_note(
+            f"{during} also raised while this error propagated: "
+            + f"{type(failure).__name__}: {failure}"
+        )
+
+
+def _first_leaf(error: BaseException) -> BaseException:
+    """Return ``error``, or the first error inside it when it is an exception group."""
+    while isinstance(error, BaseExceptionGroup) and error.exceptions:
+        error = error.exceptions[0]
+    return error
+
+
 def database_write_path(
     database: ArrowDatabaseProtocol, record_path: tuple[str, ...] = ()
 ) -> tuple[str, ...]:

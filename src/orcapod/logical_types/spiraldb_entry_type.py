@@ -199,8 +199,11 @@ class SpiralDBEntry:
     def scan(self, client: Any = None) -> Any:  # pyright: ignore[reportExplicitAny, reportAny]  # an SDK object, untyped
         """Return spiral-sdk's scan of this entry: the one key, the one column.
 
-        The table is opened by its id at ``version``; the scan's key range is the one
-        primary key, so it holds at most one row.
+        The table is opened by its id at exactly ``version``; the scan's key range is
+        the one primary key, so it holds at most one row. The scan is lazy: for a key
+        the version does not hold it yields no row, which the caller must handle. A failure
+        to reach the service, or to sign in, is not a missing entry: it propagates as
+        itself.
 
         Args:
             client: A ``spiral.Client``. ``None`` (default) makes one for ``service``
@@ -212,8 +215,13 @@ class SpiralDBEntry:
 
         Raises:
             ImportError: If spiral-sdk is not installed (``orcapod[spiraldb]``).
+            SpiralDBEntryMissingError: If the table or its exact ``version`` does not
+                exist.
+            SpiralDBUntrustedServiceError: If ``client`` is ``None`` and ``service``
+                is not one this process reached.
             SpiralDBSignInError: If ``client`` is ``None`` and spiral-sdk would have
                 to ask a person to sign in.
+            ValueError: If the key does not fit the table's primary key.
         """
         from orcapod.core.sources.spiraldb_entries import scan_entry
 
@@ -224,7 +232,8 @@ class SpiralDBEntry:
 
         The value comes from this process's entry cache when the entry was fetched
         before (to hash it, for example), else from SpiralDB at ``version``. It is never
-        read at another version.
+        read at another version. A failure to reach the service, or to sign in, is not a
+        missing entry: it propagates as itself.
 
         Args:
             client: As for ``scan``.
@@ -236,8 +245,12 @@ class SpiralDBEntry:
 
         Raises:
             ImportError: If spiral-sdk is not installed (``orcapod[spiraldb]``).
-            SpiralDBEntryMissingError: If the table at ``version`` has no row with this
-                key, or the version cannot be read any more.
+            SpiralDBEntryMissingError: If the table or its exact ``version`` does not
+                exist, or that version has no row with this key.
+            SpiralDBUntrustedServiceError: If ``client`` is ``None`` and ``service``
+                is not one this process reached.
+            SpiralDBSignInError: If ``client`` is ``None`` and spiral-sdk would have
+                to ask a person to sign in.
         """
         from orcapod.core.sources.spiraldb_entries import read_entry
 
@@ -246,11 +259,15 @@ class SpiralDBEntry:
     def content_hash(self) -> ContentHash:
         """Return the hash of the entry's content (``entry_content_hash``).
 
-        Fetched once per process (``prefetch`` fetches many entries together).
+        Fetched once per process (``prefetch`` fetches many entries together). A
+        failure to reach the service, or to sign in, is not a missing entry: it
+        propagates as itself.
 
         Raises:
-            SpiralDBEntryMissingError: If the table at ``version`` has no row with this
-                key, or the version cannot be read any more.
+            SpiralDBEntryMissingError: If the table or its exact ``version`` does not
+                exist, or that version has no row with this key.
+            SpiralDBUntrustedServiceError: If ``service`` is not one this process
+                reached.
         """
         from orcapod.core.sources.spiraldb_entries import cached_content_hash
 

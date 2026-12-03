@@ -112,6 +112,7 @@ from orcapod.utils.database_errors import (
     commit_best_effort,
     database_write_path,
     keep_database_error,
+    keep_run_error,
     database_error_of,
 )
 from orcapod.protocols.core_protocols import (
@@ -5684,10 +5685,12 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         if isinstance(run_error, ExceptionGroup)
                         else run_error
                     )
+                    # Each crash report is isolated: an observer that raises is
+                    # logged and noted on the run's error, every other held row and
+                    # the node's end are still reported, and the run's own error is
+                    # raised.
                     for held_tag, held_input, _, _ in list(held_ends.values()):
-                        with keep_database_error(
-                            database_error_of(run_error), "Observer on_data_crash"
-                        ):
+                        with keep_run_error(run_error, "Observer on_data_crash"):
                             ctx_obs.on_data_crash(
                                 node_label, held_tag, held_input, cause
                             )
