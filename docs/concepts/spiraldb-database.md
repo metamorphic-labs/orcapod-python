@@ -77,21 +77,21 @@ handle whose `release()` method runs when the scope ends, including on failure.
 An acquisition error reaches the caller unchanged and prevents the write or
 delivery. A scope that has no writes or effects to perform never acquires the lock.
 
-A job node's `run()` commits a function node's writes in batches (every 100 rows and
-at the node's end, as `job.run()` does) for pods without an invocation context when
-every database the node commits to (its pipeline database, its result database, and
-its ephemeral result database when its results are ephemeral) is a writable SpiralDB
-database or an `InMemoryArrowDatabase`,
-and at least one is a writable SpiralDB database. Any other store among them (Delta,
-SQL, PostgreSQL) keeps the node committing after every row, so another reader of that
-store sees each result as soon as it is stored. A context-taking function node commits
-each result before starting the next call. If a batched result append fails, its
-rows are appended one at a time, in order, up to the first that fails: the results
-before that row and their pipeline records stay stored, as a node committing after
-every row keeps them, and the run stops with that row's error. For a definite
-failure, the rows that stay stored are those a node committing after every row
-keeps. After an ambiguous reply (the service may have accepted some of the batch's
-rows before the reply was lost), the ordered retry still publishes a pipeline record
+A function job node's `run()` can commit every 100 rows and at the end of the node.
+Batching requires an attached pipeline database and a pod that takes no invocation
+context. The node must commit only to writable SpiralDB databases or
+`InMemoryArrowDatabase` instances, including at least one writable SpiralDB database.
+Other node runs commit after each row. This includes a standalone function node
+with only an ephemeral result database and a node writing to a store such as Delta
+or PostgreSQL, where another reader can see each result as it is stored. A
+context-taking function node commits each result before starting the next call.
+
+If a batched result append fails, the node retries the rows one at a time in order.
+It stops at the first failing row and raises that row's error. A read or validation
+failure before the append stops the run immediately. After a definite
+append failure, the results and pipeline records for the successful prefix stay
+stored, as they do with per-row commits. After an ambiguous reply (the service may
+have accepted some of the batch's rows), the ordered retry publishes a pipeline record
 for every row before the first failing row, including a row the service had already
 accepted (the retry finds it stored and does not append it again). Only a row the
 service accepted beyond that prefix, from the failing row on, can stay stored with

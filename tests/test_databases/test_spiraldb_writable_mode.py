@@ -2375,14 +2375,12 @@ def test_a_table_left_empty_by_a_failed_first_write_is_not_listed(
     """Recorded, then its first append failed: no rows, so nothing stored there."""
     db = ConnectorArrowDatabase(writable_connector())
 
-    def failing(
-        self: SpiralDBTables, table: Any, found: Any, encoded: pa.Table
-    ) -> None:
-        """Fail before calling the service to append any rows."""
+    def failing(table: fake.FakeKeyedTable, batch: pa.Table) -> fake.FakeKeyedTable:
+        """Reject the append without storing any rows."""
         raise RuntimeError("the append failed")
 
     with monkeypatch.context() as patched:
-        patched.setattr(SpiralDBTables, "_append", failing)
+        patched.setattr(fake.FakeKeyedTable, "append", failing)
         with pytest.raises(Exception, match="the append failed"):
             db.add_records(
                 RESULT, rows(["r0"]), record_id_column="__record_id", flush=True
@@ -2469,11 +2467,14 @@ def test_a_partial_flush_releases_only_the_written_rows() -> None:
 
 
 @pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("existing", [False, True])
 def test_the_schema_guard_checks_each_ordered_retry(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, existing: bool
 ) -> None:
     """A schema guard can reject the next retry after the first row commits."""
     db = ConnectorArrowDatabase(writable_connector())
+    if existing:
+        _add(db, rows(["stored"]), flush=True)
     _add(db, rows(["first", "second", "third"]))
     first = db.pending_result(RESULT, b"first")
     second = db.pending_result(RESULT, b"second")
@@ -2501,7 +2502,68 @@ def test_the_schema_guard_checks_each_ordered_retry(
     assert not second.committed
     fresh = ConnectorArrowDatabase(writable_connector())
     assert (stored := _get(fresh)) is not None
-    assert stored["__record_id"].to_pylist() == [b"first"]
+    expected = [b"first", b"stored"] if existing else [b"first"]
+    assert sorted(_record_ids(stored)) == expected
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("ids", [["first", "second"], ["second", "first"]])
+def test_an_ordered_flush_propagates_a_schema_guard_read_failure(
+    ids: list[str],
+) -> None:
+    """A transient pre-write read error still aborts the flush without appending."""
+    db = ConnectorArrowDatabase(writable_connector())
+    _add(db, rows(ids))
+    read_error = OrcapodDatabaseReadError("result", RESULT)
+    attempted: list[pa.Schema] = []
+
+    def check(schema: pa.Schema) -> None:
+        attempted.append(schema)
+        if len(attempted) == 1:
+            raise read_error
+
+    with (
+        db.guard_table_schema(RESULT, check),
+        pytest.raises(OrcapodDatabaseReadError) as raised,
+    ):
+        db.flush_result_batch_in_order(RESULT, publish_records=True)
+
+    assert raised.value is read_error
+    assert len(attempted) == 1
+    assert _get(ConnectorArrowDatabase(writable_connector())) is None
+    _add(db, rows(ids))
+    db.flush_result_batch_in_order(RESULT, publish_records=True)
+    assert (stored := _get(ConnectorArrowDatabase(writable_connector()))) is not None
+    assert sorted(_record_ids(stored)) == sorted(item.encode() for item in ids)
+
+
+@pytest.mark.usefixtures("root")
+def test_an_ordered_flush_propagates_a_failure_recording_a_new_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An SDK metadata error before the append must not start ordered retries."""
+    db = ConnectorArrowDatabase(writable_connector())
+    _add(db, rows(["first", "second"]))
+    error = fake.SpiralError("could not record table metadata")
+    set_metadata = fake.FakeKeyedTable.set_metadata
+    attempts = 0
+
+    def fail_once(table: fake.FakeKeyedTable, metadata: dict[str, bytes]) -> None:
+        """Fail on the first metadata write so an accidental retry can succeed."""
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise error
+        set_metadata(table, metadata)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(fake.FakeKeyedTable, "set_metadata", fail_once)
+        with pytest.raises(fake.SpiralError) as raised:
+            db.flush_result_batch_in_order(RESULT, publish_records=True)
+
+    assert raised.value is error
+    assert attempts == 1
+    assert _get(ConnectorArrowDatabase(writable_connector())) is None
 
 
 # ------------------------------------- review round 7 (PR 692): CodeRabbit, final head

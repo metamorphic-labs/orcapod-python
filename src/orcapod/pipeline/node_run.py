@@ -702,10 +702,9 @@ def batches_node_commits(node: Any) -> bool:
     """Whether a node run (a job node's ``run()``, outside ``job.run()``) commits this
     node's writes in batches; the one place this is decided.
 
-    A function job node without an invocation context batches when every database
-    its commits write (its pipeline database, its result database, and its ephemeral
-    result database when its results are ephemeral) is either a writable SpiralDB
-    database or an ``InMemoryArrowDatabase``, and at least one is a writable SpiralDB
+    A function job node with a pipeline database and without an invocation context
+    batches when every store it commits to is a writable SpiralDB database or an
+    ``InMemoryArrowDatabase``, and at least one is a writable SpiralDB
     database. Each SpiralDB append is a service request, and an in-memory store has
     no reader outside the process. Every other node keeps committing after every row.
     A Delta, SQL, PostgreSQL or read-only store anywhere among its databases keeps
@@ -724,6 +723,8 @@ def batches_node_commits(node: Any) -> bool:
     from orcapod.databases.spiraldb_write_scope import writable_connectors
 
     if not isinstance(node, FunctionJobNode) or not any_writable_connector():
+        return False
+    if node._pipeline_database is None:  # pyright: ignore[reportPrivateUsage]  # batched commits publish pipeline records
         return False
     if node._delivers_side_effects:  # pyright: ignore[reportPrivateUsage]  # the run sets the commit cadence
         return False
