@@ -23,7 +23,7 @@ import pytest
 from orcapod import PipelineJob
 from orcapod.core.function_pod import FunctionPod
 from orcapod.core.nodes import function_node
-from orcapod.core.sources import CachedSource, DerivedSource, DictSource
+from orcapod.core.sources import DerivedSource, DictSource
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.errors import RowIdentifierError
 from orcapod.operators import MapData
@@ -53,20 +53,20 @@ def test_short_derived_preview_only_builds_requested_source_tokens(
     monkeypatch: pytest.MonkeyPatch, source_info: bool
 ) -> None:
     origin = DictSource(
-        data=[{"key": key, "value": key + 10} for key in range(5)],
-        tag_columns=["key"],
+        data=[
+            {"key": key, "group": key % 2, "value": key + 10, "count": key + 20}
+            for key in range(5)
+        ],
+        tag_columns=["key", "group"],
         tag_only_columns=True,
         source_id="origin",
     )
     _ = origin.as_table()
-    derived = DerivedSource(
-        origin, source_id="derived", tags_as_data={"key": "key_copy"}
-    )
+    copies = {"key": "key_copy", "group": "group_copy"}
+    derived = DerivedSource(origin, source_id="derived", tags_as_data=copies)
     columns = {"source": source_info, "system_tags": True}
     expected = derived.as_table(columns=columns).slice(0, 1)
-    preview = DerivedSource(
-        origin, source_id="derived", tags_as_data={"key": "key_copy"}
-    )
+    preview = DerivedSource(origin, source_id="derived", tags_as_data=copies)
     row_counts: list[int] = []
     add_source_info = arrow_utils.add_source_info
 
@@ -127,21 +127,29 @@ def test_a_cache_written_before_the_fold_is_never_read(tmp_path: Path) -> None:
     positional = DerivedSource(
         node, tags_as_data=copies, source_id="stored", record_id_columns=()
     )
-    old_path = ("source", f"node:{_PRE_FOLD_CONTENT_HEX}")
-    old_cache = CachedSource(positional, cache_database=cache_db, cache_path=old_path)
+    old_path = ("source", f"node:{_PRE_FOLD_CONTENT_HEX}", "sdb_v2")
+    scratch = InMemoryArrowDatabase()
+    old_cache = positional.cached(scratch)
     assert _record_ids(old_cache.as_table(columns={"system_tags": True})) == ["row_0"]
+    stored = scratch.get_all_records(
+        old_cache.cache_path, record_id_column="_record_hash"
+    )
+    assert stored is not None
+    cache_db.add_records(old_path, stored, record_id_column="_record_hash")
+    cache_db.flush()
 
     folded = node.as_source(tags_as_data=copies, source_id="stored")
     assert folded.content_hash().to_hex() != _PRE_FOLD_CONTENT_HEX
     cache = folded.cached(cache_db)
-    assert cache.cache_path[:2] != old_path
+    assert cache.cache_path != old_path
     direct = _record_ids(folded.as_table(columns={"system_tags": True}))
     cached = _record_ids(cache.as_table(columns={"system_tags": True}))
     assert len(direct) == 1 and direct[0].startswith("derived_row_v1:")
     assert cached == direct
 
-    reopened = CachedSource(positional, cache_database=cache_db, cache_path=old_path)
-    assert _record_ids(reopened.as_table(columns={"system_tags": True})) == ["row_0"]
+    reopened = cache_db.get_all_records(old_path, record_id_column="_record_hash")
+    assert reopened is not None
+    assert _record_ids(reopened) == ["row_0"]
 
 
 @pytest.mark.parametrize("origin_kind", ["job_node", "source"])

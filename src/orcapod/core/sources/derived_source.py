@@ -945,6 +945,11 @@ class DerivedSource(RootSource):
 
         Names the first tied lineage by its fold and both candidates by their
         stored row indices, recording times and result ids (if present).
+
+        Args:
+            ties: The candidate row indices for each tied lineage.
+            recorded_at: The recording time of each stored row.
+            result_ids: The stored result IDs, when the origin has them.
         """
         import uuid
 
@@ -990,7 +995,13 @@ class DerivedSource(RootSource):
         limit: int | None = None,
         with_source_info: bool = True,
     ) -> ArrowTableStream:
-        """Give the selected rows this source's system tags and data tokens."""
+        """Give the selected rows this source's system tags and data tokens.
+
+        Args:
+            table: The origin rows and their provenance columns.
+            limit: Maximum number of rows to enrich after validating lineage.
+            with_source_info: Whether to build source-info tokens for the data columns.
+        """
         table, lineages = self._select_origin_rows(table)
         tags, data = self._origin.keys()
         table = table.select(_user_columns_in_table_order(table, (*tags, *data)))

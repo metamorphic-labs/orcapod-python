@@ -10,9 +10,10 @@ unless a live source has been bound via `bind`.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextvars import ContextVar
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from typing_extensions import override
 
@@ -92,6 +93,20 @@ class SourceProxy(RootSource):
         self._expected_class_name = expected_class_name
         self._source_config = source_config or {}
         self._delegate: SourceProtocol | None = None
+
+    @property
+    @override
+    def _cache_tag_copies(self) -> Mapping[str, str]:
+        """Recover the original source's tag-copy mapping from its saved config."""
+        config: Mapping[str, object] = self._source_config
+        while config.get("source_type") == "cached":
+            inner = config.get("inner_source")
+            if not isinstance(inner, dict):
+                return {}
+            config = cast("Mapping[str, object]", inner)
+        if config.get("source_type") != "derived":
+            return {}
+        return cast("Mapping[str, str]", config.get("tags_as_data") or {})
 
     # -------------------------------------------------------------------------
     # Binding a live source

@@ -21,10 +21,11 @@ from typing import Any
 import pyarrow as pa
 import pytest
 
-from orcapod import PipelineJob
-from orcapod.core.sources import CachedSource, CSVSource, DerivedSource
+from orcapod import File, PipelineJob
+from orcapod.core.sources import CachedSource, CSVSource, DerivedSource, DictSource
 from orcapod.core.sources.source_proxy import SourceProxy
-from orcapod.databases import DeltaTableDatabase
+from orcapod.core.streams.view import ViewStatus
+from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.errors import CachedSourceIdMismatchError, InputValidationError
 from orcapod.operators import MapData
 
@@ -78,10 +79,18 @@ def _stored(cache_db: Path, path: tuple[str, ...]) -> list[str]:
 def _write_pre_fold_cache(root: Path, path: tuple[str, ...]) -> None:
     """The rows the earlier version cached for ``_derived``: positional ids."""
     positional = _derived(root, record_id_columns=())
-    old = CachedSource(
-        positional, cache_database=DeltaTableDatabase(root / "cache"), cache_path=path
-    )
-    assert _read(old) == ["row_0"]
+    database = DeltaTableDatabase(root / "cache")
+    if path != OLD_PATH:
+        assert _read(CachedSource(positional, database, cache_path=path)) == ["row_0"]
+        return
+
+    scratch = InMemoryArrowDatabase()
+    seed = positional.cached(scratch)
+    assert _read(seed) == ["row_0"]
+    stored = scratch.get_all_records(seed.cache_path, record_id_column="_record_hash")
+    assert stored is not None
+    database.add_records((*path, "sdb_v2"), stored, record_id_column="_record_hash")
+    database.flush()
 
 
 def _pre_fold_config(config: dict[str, Any]) -> dict[str, Any]:
@@ -165,29 +174,137 @@ def test_a_legacy_automatic_path_migrates_after_a_cache_only_resave(
     assert _stored(tmp_path / "cache", OLD_PATH) == ["row_0"]
 
 
-def test_a_fixed_cache_rejects_incompatible_tag_copies_with_disjoint_keys(
+def test_fixed_caches_with_swapped_copies_of_equal_content_files_keep_separate_rows(
     tmp_path: Path,
 ) -> None:
-    path = ("fixed", "cache")
-    database = DeltaTableDatabase(tmp_path / "cache")
-    saved = CachedSource(_derived(tmp_path), database, cache_path=path)
-    assert saved.as_table()["k_copy"].to_pylist() == [1]
-    original = _stored(tmp_path / "cache", path)
+    first = tmp_path / "first.txt"
+    second = tmp_path / "second.txt"
+    _ = first.write_bytes(b"same content")
+    _ = second.write_bytes(b"same content")
+    database = InMemoryArrowDatabase()
 
-    _ = (tmp_path / "inputs.csv").write_text("a,k,b,l\n10,3,20,4\n")
-    swapped = DerivedSource(
-        _csv(tmp_path),
-        source_id="stored",
-        tags_as_data={"k": "l_copy", "l": "k_copy"},
+    def cache(key: int, copies: dict[str, str]) -> CachedSource:
+        origin = DictSource(
+            [{"key": key, "first": File(first), "second": File(second), "value": key}],
+            tag_columns=["key", "first", "second"],
+            tag_only_columns=True,
+            record_id_columns=["key"],
+            source_id="inputs",
+        )
+        source = DerivedSource(origin, source_id="stored", tags_as_data=copies)
+        return CachedSource(source, database, cache_path=("fixed", "cache"))
+
+    initial = cache(1, {"first": "left", "second": "right"})
+    original = initial.as_table()
+    assert original["left"].equals(original["first"])
+    assert not original["first"].equals(original["second"])
+
+    swapped = cache(2, {"first": "right", "second": "left"})
+    assert swapped.head(1).status is ViewStatus.NOT_COMPUTED
+    updated = swapped.as_table()
+    assert updated["key"].to_pylist() == [2]
+    assert updated["left"].equals(updated["second"])
+    assert swapped.cache_path != initial.cache_path
+    assert initial.as_table().equals(original)
+    stored = database.get_all_records(
+        initial.cache_path, record_id_column="_record_hash"
     )
-    reopened = CachedSource(swapped, database, cache_path=path)
-    with pytest.raises(CachedSourceIdMismatchError, match="tag copies"):
-        _ = reopened.head(1)
-    with pytest.raises(CachedSourceIdMismatchError, match="tag copies"):
-        _ = reopened.check_for_new_data()
-    with pytest.raises(CachedSourceIdMismatchError, match="tag copies"):
-        _ = reopened.as_table()
-    assert _stored(tmp_path / "cache", path) == original
+    assert stored is not None
+    assert stored["key"].to_pylist() == [1]
+    assert stored["left"].equals(stored["first"])
+
+
+def test_cold_fixed_cache_head_does_not_hash_a_deleted_file(tmp_path: Path) -> None:
+    path = tmp_path / "input.txt"
+    _ = path.write_bytes(b"content")
+    database = InMemoryArrowDatabase()
+
+    def cache() -> CachedSource:
+        origin = DictSource(
+            [{"key": 1, "file": File(path), "value": 5}],
+            tag_columns=["key", "file"],
+            tag_only_columns=True,
+            record_id_columns=["key"],
+            source_id="inputs",
+        )
+        source = DerivedSource(
+            origin, source_id="stored", tags_as_data={"file": "copy"}
+        )
+        return CachedSource(source, database, cache_path=("fixed", "cache"))
+
+    written = cache()
+    assert written.as_table().num_rows == 1
+    reopened = cache()
+    path.unlink()
+
+    view = reopened.head(1)
+    assert view.status is ViewStatus.NOT_COMPUTED
+    assert view.table.num_rows == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_read", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_fixed_cache_selects_exact_tag_copies_in_either_mapping_order(
+    async_read: bool,
+    reverse: bool,
+) -> None:
+    database = InMemoryArrowDatabase()
+    path = ("fixed", "cache")
+    origin = DictSource(
+        [{"k": 1, "l": 2, "m": 3, "value": 4}],
+        tag_columns=["k", "l", "m"],
+        tag_only_columns=True,
+        source_id="inputs",
+    )
+    copies = [("k", "k_copy"), ("l", "l_copy"), ("m", "m_copy")]
+
+    def cache(items: list[tuple[str, str]]) -> CachedSource:
+        source = DerivedSource(origin, source_id="stored", tags_as_data=dict(items))
+        return CachedSource(source, database, cache_path=path)
+
+    async def read(cache: CachedSource) -> list[tuple[str, ...]]:
+        if async_read:
+            return [data.keys() async for _, data in cache.async_iter_data()]
+        return [data.keys() for _, data in cache.iter_data()]
+
+    for size in (2, 3) if reverse else (3, 2):
+        items = copies[:size]
+        written = cache(items)
+        expected = [("value", *(target for _, target in items))]
+        assert await read(written) == expected
+        reordered = cache(items[::-1])
+        assert reordered.cache_path == written.cache_path
+        assert await read(reordered) == expected
+    assert cache(copies[:2]).cache_path != cache(copies).cache_path
+
+
+@pytest.mark.parametrize("alteration", ["swapped", "missing"])
+def test_cache_only_fixed_paths_use_saved_tag_copies(
+    tmp_path: Path,
+    alteration: str,
+) -> None:
+    database = DeltaTableDatabase(tmp_path / "cache")
+    cache = CachedSource(_derived(tmp_path), database, cache_path=("fixed", "cache"))
+    assert cache.as_table()["k_copy"].to_pylist() == [1]
+    config = cache.to_config()
+    config["inner_source"]["tags_as_data"] = dict(reversed(COPIES.items()))
+    (tmp_path / "inputs.csv").unlink()
+
+    reopened = CachedSource.from_config(config)
+    assert isinstance(reopened.cached_source, SourceProxy)
+    assert reopened.cache_path == cache.cache_path
+    assert reopened.as_table()["k_copy"].to_pylist() == [1]
+
+    if alteration == "swapped":
+        config["inner_source"]["tags_as_data"] = {"k": "l_copy", "l": "k_copy"}
+    else:
+        del config["inner_source"]["tags_as_data"]
+    changed = CachedSource.from_config(config)
+    assert isinstance(changed.cached_source, SourceProxy)
+    assert changed.get_all_records() is None
+    assert changed.as_table().num_rows == 0
+    assert changed.cache_path != cache.cache_path
 
 
 @pytest.mark.parametrize("through_config", [False, True])
@@ -204,15 +321,16 @@ def test_an_explicit_path_holding_another_policys_rows_is_refused(
     if through_config:
         config = folded.to_config()
         assert config["cache_path_given"] is True
+        path = folded.cache_path
         folded = CachedSource.from_config(config)
-        assert folded.cache_path == (*explicit, "sdb_v2")
+        assert folded.cache_path == path
     with pytest.raises(CachedSourceIdMismatchError, match="record-id policy") as caught:
         _ = folded.as_table()
     assert "row_0" in str(caught.value)
     assert "new cache_path" in str(caught.value)
     with pytest.raises(CachedSourceIdMismatchError):
         _ = folded.check_for_new_data()
-    assert _stored(tmp_path / "cache", explicit) == ["row_0"]
+    assert _stored(tmp_path / "cache", folded.cache_path[:-1]) == ["row_0"]
 
 
 @pytest.mark.parametrize(
@@ -277,7 +395,7 @@ def test_repeated_key_columns_read_their_own_rows_at_an_explicit_path(
     assert _read(cache()) == [expected]
     reloaded = CachedSource.from_config(cache().to_config())
     assert _read(reloaded) == [expected]
-    assert _stored(tmp_path / "cache", explicit) == [expected]
+    assert _stored(tmp_path / "cache", reloaded.cache_path[:-1]) == [expected]
 
 
 def test_an_explicit_path_of_the_same_policy_reads_its_rows(tmp_path: Path) -> None:
@@ -290,9 +408,10 @@ def test_an_explicit_path_of_the_same_policy_reads_its_rows(tmp_path: Path) -> N
             cache_path=explicit,
         )
 
-    first = _read(cache())
+    written = cache()
+    first = _read(written)
     assert _read(cache()) == first
-    assert _stored(tmp_path / "cache", explicit) == first
+    assert _stored(tmp_path / "cache", written.cache_path[:-1]) == first
 
 
 @pytest.mark.parametrize("pre_fold", [False, True])

@@ -1274,9 +1274,13 @@ Things to know:
   path. A `CachedSource` config saved before its path was recorded as automatic or
   given, whose automatic path followed a derived source with default record IDs, opens
   the path of the rebuilt source's content hash when the source ID is unchanged; every
-  other saved cache, and a cache-only reconstruction, keeps the saved path. A fixed path is checked against the
-  stored derived record IDs in the current data context before ingest. If their encoding
-  indicates a different policy, use a new cache path. The pipeline hash is schema-only.
+  other saved cache, and a cache-only reconstruction, keeps the saved base path.
+  For a nonempty copy mapping, an explicit cache path adds a component based on the sorted
+  tag-copy pairs before the layout version. Changing the mapping opens a different table.
+  A cache-only reconstruction uses the mapping from the saved source config. At the resulting
+  path, stored derived record IDs in the current data context are checked before ingest.
+  If their encoding indicates a different policy, use a new cache path. The pipeline hash
+  is schema-only.
 - When the origin source holds several rows with the same lineage, derived reads refuse
   them under every key policy. `head()` and the notebook preview validate all held rows
   before showing any, even when the repeated row falls outside the displayed slice.

@@ -247,8 +247,8 @@ class CachedSource(RootSource):
 
         Returns:
             Dict containing the inner source config, cache database config,
-            cache path prefix, the resolved cache path (for cache-only loading)
-            and whether that path was given (``cache_path_given``) or follows the
+            cache path prefix, the base path (for cache-only loading) and
+            whether that path was given (``cache_path_given``) or follows the
             source's content hash.
         """
         db_config = self._cache_database.to_config()
@@ -266,7 +266,8 @@ class CachedSource(RootSource):
             "inner_source": inner_source_config,
             "cache_database": cache_db_ref,
             "cache_path_prefix": list(self._cache_path_prefix),
-            # The path without its layout component, as ``cache_path`` takes it.
+            # Save the base path as the constructor takes it. The table path
+            # adds the tag-copy scope when needed, then the layout version.
             "cache_path": list(self._unversioned_cache_path),
             # A legacy automatic path loaded without its live source still has
             # to be recognized as legacy when the source can be rebuilt.
@@ -497,9 +498,9 @@ class CachedSource(RootSource):
 
     @property
     def _unversioned_cache_path(self) -> tuple[str, ...]:
-        """The cache path without its layout component.
+        """The base path stored in the cache config.
 
-        This is where Orcapod up to v0.2 stored the cache table (the old layout).
+        This path precedes the tag-copy scope and layout components.
         """
         if self._explicit_cache_path is not None:
             return self._explicit_cache_path
@@ -508,13 +509,26 @@ class CachedSource(RootSource):
         )
 
     @property
-    def cache_path(self) -> tuple[str, ...]:
-        """Cache table path: scoped to the source's content hash, then the layout version.
+    def _cache_table_base_path(self) -> tuple[str, ...]:
+        """Scope a fixed path by its tag-copy mapping before adding the layout."""
+        path = self._unversioned_cache_path
+        # A loaded automatic cache also has a saved path, but its content hash
+        # already distinguishes tag-copy mappings.
+        if self._cache_path_given and (copies := self._cache_tag_copies):
+            digest = self.data_context.semantic_hasher.hash_object(
+                tuple(sorted(copies.items()))
+            )
+            return (*path, f"tag_copies_{digest.to_hex()}")
+        return path
 
-        The layout version (``sdb_v2``) is always the last component, also when an
-        explicit ``cache_path`` was given.
+    @property
+    def cache_path(self) -> tuple[str, ...]:
+        """Cache table path ending in the layout version.
+
+        An automatic path is scoped to the source's content hash. An explicit
+        path adds a component for a nonempty tag-copy mapping.
         """
-        return self._unversioned_cache_path + (SOURCE_DB_SCHEMA_VERSION,)
+        return self._cache_table_base_path + (SOURCE_DB_SCHEMA_VERSION,)
 
     def _account_for_stale_tables(self) -> None:
         """Report, once per source object, cache tables of another layout.
@@ -523,7 +537,8 @@ class CachedSource(RootSource):
         builds, so caches of another layout are looked for anywhere under
         ``<cache_path_prefix>/source`` (ITL-954): those are caches of any source stored
         there, and they are reported without a number of rows. With an explicit path,
-        list the layouts under that path. Older layouts are left untouched.
+        list the layouts under its tag-copy scope when present. Older layouts are left
+        untouched.
         """
         if self._stale_tables_checked:
             return
@@ -531,7 +546,7 @@ class CachedSource(RootSource):
         account_for_stale_tables(
             find_stale_tables(
                 self._cache_database,
-                name_path=self._unversioned_cache_path
+                name_path=self._cache_table_base_path
                 if self._explicit_cache_path is not None
                 else self._cache_path_prefix + ("source",),
             ),
@@ -1019,9 +1034,6 @@ class CachedSource(RootSource):
             if path is None:
                 return None
         self._cache_database.refresh_table(path)
-        tag_copies: Mapping[str, str] = (
-            self._cache_tag_copies if self._explicit_cache_path is not None else {}
-        )
         if conflicts_only:
             schema = self._cache_database.get_table_schema(path)
             if schema is None:
@@ -1042,8 +1054,6 @@ class CachedSource(RootSource):
                     for name in schema.names
                     if name.startswith(constants.SYSTEM_TAG_SOURCE_ID_PREFIX)
                 )
-            copy_columns = set(tag_copies) | set(tag_copies.values())
-            columns.extend(name for name in schema.names if name in copy_columns)
             if not columns:
                 return None
             records = self._cache_database.get_records_with_column_value(
@@ -1070,35 +1080,11 @@ class CachedSource(RootSource):
             else keep_rows_of_data_context(records, self.data_context_key)
         )
         self._require_one_content_per_record_id(current_records, id_column)
-        if tag_copies and current_records.num_rows:
-            self._require_compatible_tag_copies(current_records, tag_copies)
         if delivery is not None:
             self._require_no_changed_rows(delivery, current_records, id_column)
         if check_source_ids:
             self._require_source_ids(current_records)
         return records
-
-    def _require_compatible_tag_copies(
-        self, records: pa.Table, copies: Mapping[str, str]
-    ) -> None:
-        """Verify the fixed path's rows implement the current copy mapping.
-
-        The cache stores the original tag and its copy, so this also verifies
-        earlier tables that predate the validation. Strict Arrow hashing keeps
-        the exact bits of copied values, including floats and nested values.
-        """
-        targets = list(copies.values())
-        if (set(copies) | set(targets)) <= set(records.column_names):
-            hasher = self.data_context.arrow_hasher
-            expected = records.select(list(copies)).rename_columns(targets)
-            actual = records.select(targets)
-            if hasher.hash_table_strict(expected) == hasher.hash_table_strict(actual):
-                return
-        raise CachedSourceIdMismatchError(
-            f"CachedSource at {'/'.join(self.cache_path)!r} reads {self.source_id!r}, "
-            "but its cached tag copies do not match the configured tags_as_data "
-            "mapping. Use a new cache_path for this source."
-        )
 
     def _require_recorded_at(self, schema: pa.Schema) -> None:
         """Refuse a prerelease cache written without its recorded-at column."""
