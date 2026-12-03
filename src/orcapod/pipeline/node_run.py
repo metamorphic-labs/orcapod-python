@@ -264,7 +264,9 @@ def run_sources(streams: Iterable[Any]) -> list[Any]:
     return found
 
 
-def _source_side_databases(streams: Iterable[Any], *, load_only: bool) -> list[Any]:
+def _source_side_databases(
+    streams: Iterable[Any], *, load_only: bool, source_streams: list[Any] | None = None
+) -> list[Any]:
     """The databases written by what feeds ``streams`` from outside the job's nodes,
     through bound sources, wrapped sources and streams.
 
@@ -279,6 +281,7 @@ def _source_side_databases(streams: Iterable[Any], *, load_only: bool) -> list[A
     those databases. The walk visits each stream at most twice, depending on whether
     it is behind a held table.
     """
+    from orcapod.core.function_pod import FunctionPodStream
     from orcapod.core.nodes.source_node import SourceJobNode
     from orcapod.core.sources.cached_source import CachedSource
     from orcapod.core.streams.arrow_table_stream import ArrowTableStream
@@ -300,6 +303,8 @@ def _source_side_databases(streams: Iterable[Any], *, load_only: bool) -> list[A
         if not load_only and not behind_table and not _is_job_node(stream):
             # A job node's pods: ``write_scope_databases``.
             found.extend(db for db in pod_result_databases(stream) if db is not None)
+            if source_streams is not None and isinstance(stream, FunctionPodStream):
+                source_streams.append(stream)
         behind = behind_table or isinstance(stream, ArrowTableStream)
         inputs = getattr(stream, "live_source_inputs", None)
         pending.extend((each, behind) for each in inputs or ())
@@ -328,7 +333,11 @@ def _job_nodes_under(targets: Iterable[Any]) -> list[Any]:
 
 
 def write_scope_databases(
-    streams: Sequence[Any], *, load_only: bool, databases: Iterable[Any] = ()
+    streams: Sequence[Any],
+    *,
+    load_only: bool,
+    databases: Iterable[Any] = (),
+    source_streams: list[Any] | None = None,
 ) -> list[Any]:
     """The databases a run may write, for its write scopes (``database_write_scope``).
 
@@ -345,6 +354,7 @@ def write_scope_databases(
         streams: The nodes of the run, or the node whose ``run()`` it is.
         load_only: Whether the run is load-only.
         databases: The job's own databases, for a full run.
+        source_streams: If provided, collect the live pod streams the job reads.
 
     Returns:
         The databases, in the order met (repeats are left to ``database_writes``).
@@ -358,7 +368,11 @@ def write_scope_databases(
         written.extend(
             db for node in nodes for db in pod_result_databases(node) if db is not None
         )
-    written.extend(_source_side_databases(streams, load_only=load_only))
+    written.extend(
+        _source_side_databases(
+            streams, load_only=load_only, source_streams=source_streams
+        )
+    )
     return written
 
 
@@ -398,8 +412,11 @@ def database_write_scope(
         return contextlib.nullcontext()
     from orcapod.databases.spiraldb_write_scope import database_writes
 
-    written = write_scope_databases(streams, load_only=load_only, databases=databases)
-    return database_writes(written)
+    source_streams: list[Any] = []
+    written = write_scope_databases(
+        streams, load_only=load_only, databases=databases, source_streams=source_streams
+    )
+    return database_writes(written, source_streams=source_streams)
 
 
 def check_sources(streams: Iterable[Any]) -> tuple[str, ...]:

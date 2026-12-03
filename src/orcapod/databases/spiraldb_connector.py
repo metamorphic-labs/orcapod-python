@@ -1176,18 +1176,6 @@ class SpiralDBConnector:
         self._require_open()
         return (_service_address(self._client), self._project_id, self._dataset)
 
-    def _list_tables_for_scope(self) -> dict[str, str]:
-        """List the dataset's tables (names by table id) once, for a write scope's
-        catalog (``spiraldb_write_scope``).
-
-        Raises:
-            RuntimeError: If this connector has been closed.
-        """
-        self._require_open()
-        project_id, dataset = self._project_id, self._dataset
-        with _service_call(f"list the tables of {project_id}/{dataset}", self._health):
-            return _list_dataset(self._client, project_id, dataset)
-
     def _refuse_if_writable(self) -> None:
         """Refuse an operation on raw tables of a writable connector."""
         if self._writable:

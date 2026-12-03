@@ -11,7 +11,7 @@ may write (``database_writes``), for the whole run; a write outside a run (a
 ``CachedSource`` read outside a run, a ``ConnectorArrowDatabase`` flushed directly)
 opens one of its own for that call (``one_call_scope``). A scope's state
 (``spiraldb_tables.RunState``) holds what the scope read of the dataset: the key index,
-the catalog (one listing of the dataset when the scope opens) and the kept reads. It is
+the catalog (one listing of the dataset on first use) and the kept reads. It is
 shared by the scope's connectors of the dataset, and forgotten when the scope ends.
 
 At most one scope of a dataset is open in a process. Cache stores used in the same
@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING
 from orcapod.databases.spiraldb_tables import RunState, active_run_states
 from orcapod.databases.write_lock import NoWriteLock, WriteLockHandle
 from orcapod.errors import OrcapodDatabaseWriteError, SpiralDBScopeOpenError
+from orcapod.protocols.spiraldb_run import invocation_boundary
 
 if TYPE_CHECKING:
     from orcapod.databases.spiraldb_connector import SpiralDBConnector
@@ -55,6 +56,11 @@ _invocation_scopes: ContextVar[dict[tuple[str, str, str], _DatasetScope]] = Cont
     "spiraldb_invocation_scopes", default={}
 )
 """The dataset scopes that cache writes can join in their current execution."""
+
+_source_streams: ContextVar[frozenset[int]] = ContextVar(
+    "spiraldb_source_streams", default=frozenset()
+)
+"""The source streams delegated by the current execution's job graph."""
 
 
 def writable_connectors(databases: Iterable[object]) -> list[SpiralDBConnector]:
@@ -82,11 +88,13 @@ def writable_connectors(databases: Iterable[object]) -> list[SpiralDBConnector]:
 
 
 @contextlib.contextmanager
-def database_writes(databases: Iterable[object]) -> Iterator[None]:
+def database_writes(
+    databases: Iterable[object], *, source_streams: Iterable[object] = ()
+) -> Iterator[None]:
     """Open one write scope per writable SpiralDB dataset among ``databases`` for the
     body, attached to each of its connectors there.
 
-    Each dataset is listed once when its scope opens (the scope's catalog; a listing
+    Each dataset is listed once on first use (the scope's catalog; a listing
     that fails leaves the scope without one, and tables are then found by name). Its
     ``WriteLock`` is acquired at the body's first write to it and released when the
     body ends, also when it raises (or is cancelled or interrupted). Every release is
@@ -101,6 +109,7 @@ def database_writes(databases: Iterable[object]) -> Iterator[None]:
     Args:
         databases: The databases the run may write. Nothing happens when none is a
             writable SpiralDB database.
+        source_streams: Live pod streams the job delegates to for its source rows.
 
     Raises:
         SpiralDBScopeOpenError: If a scope of one of the datasets is open in this
@@ -108,8 +117,21 @@ def database_writes(databases: Iterable[object]) -> Iterator[None]:
         Exception: Whatever a ``WriteLock`` raises, unchanged; nothing was written to
             that dataset after it.
     """
-    with _connector_scopes(writable_connectors(databases)):
-        yield
+    token = _source_streams.set(frozenset(map(id, source_streams)))
+    try:
+        with invocation_boundary(), _connector_scopes(writable_connectors(databases)):
+            yield
+    finally:
+        _source_streams.reset(token)
+
+
+def stream_writes(
+    stream: object, databases: Iterable[object]
+) -> contextlib.AbstractContextManager[None]:
+    """Join only for streams delegated by the current job's graph."""
+    if id(stream) in _source_streams.get():
+        return invocation_writes(databases)
+    return database_writes(databases)
 
 
 @contextlib.contextmanager
@@ -164,7 +186,10 @@ def _connector_scopes(
         yield
         return
     invocation_token = _invocation_scopes.set(inherited | owned)
-    token = active_run_states.set(active_run_states.get() | {s.state for s in scopes})
+    states = frozenset(s.state for s in scopes)
+    if join:
+        states |= active_run_states.get()
+    token = active_run_states.set(states)
     try:
         try:
             yield
@@ -230,7 +255,7 @@ class _DatasetScope:
         self.state = RunState(self._acquire)
 
     def open(self, connectors: list[SpiralDBConnector]) -> None:
-        """Reserve the dataset, seed the catalog and attach each tables object."""
+        """Reserve the dataset and attach each tables object."""
         with _open_scopes_lock:
             if self._reservation in _open_scopes:
                 raise SpiralDBScopeOpenError(
@@ -239,13 +264,6 @@ class _DatasetScope:
                 )
             _open_scopes.add(self._reservation)
             self._registered = True
-        try:
-            # The scope's view of the dataset's tables: one listing (ITL-1899).
-            listing = connectors[0]._list_tables_for_scope()  # pyright: ignore[reportPrivateUsage]  # scopes are opened by this module only
-        except Exception:  # noqa: BLE001  # without a catalog, tables are found by name
-            listing = None
-        if listing is not None:
-            self.state.start_catalog(listing)
         for connector in connectors:
             self._attach(_tables(connector))
         self._accepting_joins = True

@@ -142,9 +142,10 @@ class RunState:
         table_ids: The id of the table under each name that ``holds_record_id`` has
             looked up, ``None`` for a name that held no rows then: updated by every
             committed append, forgotten by a failed one.
-        catalog: The dataset's listing, taken when the scope opened (or at its first
-            listing), and updated by every committed append; a failed append lists
-            its table unjudged, since it may hold rows; ``None`` until then.
+        catalog: The dataset's listing, loaded on first use and updated by every
+            committed append. A failed append lists its table unjudged since it may
+            hold rows. The catalog is ``None`` until a listing succeeds.
+        catalog_attempted: Whether a listing has already been attempted in the scope.
         commits: Counts every append's start and its end (odd while one is in
             flight): a snapshot opened at an even count equal to the count now holds
             every append the scope's connectors made.
@@ -166,16 +167,25 @@ class RunState:
     )
     table_ids: dict[str, str | None] = field(default_factory=dict)
     catalog: _Catalog | None = None
+    catalog_attempted: bool = False
     commits: int = 0
     rows_by_table: dict[str, pa.Table] = field(default_factory=dict)
     found_by_id: dict[str, _Found] = field(default_factory=dict)
     ids_by_name: dict[str, str] = field(default_factory=dict)
 
-    def start_catalog(self, names: dict[str, str]) -> None:
-        """Take a listing of the dataset's tables (names by table id), made when the
-        scope opened, as its catalog (ITL-1899)."""
+    def get_catalog(
+        self, listing: Callable[[], dict[str, str]], *, required: bool = False
+    ) -> _Catalog | None:
+        """List tables on first use. An explicit listing can retry a failed preload."""
         with self.lock:
-            self.catalog = _Catalog(dict(names))
+            if self.catalog is None and (required or not self.catalog_attempted):
+                self.catalog_attempted = True
+                try:
+                    self.catalog = _Catalog(listing())
+                except Exception:  # noqa: BLE001  # ordinary lookups can fall back to a name
+                    if required:
+                        raise
+            return self.catalog
 
     def forget_reads(self) -> None:
         """Forget everything the scope read (``RunState`` attributes): the key index,
@@ -184,6 +194,7 @@ class RunState:
             self.keys_by_table.clear()
             self.table_ids.clear()
             self.catalog = None
+            self.catalog_attempted = False
             self.commits = 0
             self.rows_by_table.clear()
             self.found_by_id.clear()
@@ -649,6 +660,8 @@ class SpiralDBTables:
         if judged is not None and table_name in judged:
             return judged[table_name]
         run = self._run_state
+        if run is not None:
+            _ = run.get_catalog(self._list_dataset)
         # Read before the snapshot is opened (``_snapshot_is_current``).
         commits_before = None if run is None else run.commits
         with self._about(table_name):
@@ -816,9 +829,8 @@ class SpiralDBTables:
             else:
                 # The run's one listing, kept with the run: every connector of the
                 # dataset under it, on any thread, updates it as it writes.
-                if run.catalog is None:
-                    run.catalog = _Catalog(self._list_dataset())
-                catalog = run.catalog
+                catalog = run.get_catalog(self._list_dataset, required=True)
+                assert catalog is not None
             self._collect_paths(catalog, start, prefix, found)
         return sorted(found)
 

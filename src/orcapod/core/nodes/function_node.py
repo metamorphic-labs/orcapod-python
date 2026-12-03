@@ -41,6 +41,7 @@ from orcapod.core.output_bindings import (
 )
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
 from orcapod.core.function_pod import (
+    _FunctionPodBase,  # pyright: ignore[reportPrivateUsage]  # function pod dispatch within a node
     fall_through_tags,
     function_input,
     function_input_schema,
@@ -3054,7 +3055,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 tag_out = tag
             else:
                 with self._invocation_write_database():
-                    tag_out, output_data = self._ephemeral_cached_pod.process_data(
+                    tag_out, output_data = self._ephemeral_cached_pod._process_data(  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
                         tag,
                         function_input(self._function_pod, data),
                         logger=logger,
@@ -3079,7 +3080,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     )
         elif self._cached_function_pod is not None:
             with self._invocation_write_database():
-                tag_out, output_data = self._cached_function_pod.process_data(
+                tag_out, output_data = self._cached_function_pod._process_data(  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
                     tag,
                     function_input(self._function_pod, data),
                     logger=logger,
@@ -3102,9 +3103,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 )
         else:
             with self._invocation_write_database():
-                tag_out, output_data = self._function_pod.process_data(
-                    tag, data, logger=logger, run_id=run_id
+                pod = self._function_pod
+                process = (
+                    pod._row_processor  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
+                    if isinstance(pod, _FunctionPodBase)
+                    else pod.process_data
                 )
+                tag_out, output_data = process(tag, data, logger=logger, run_id=run_id)
 
         if ephemeral_result or self._cached_function_pod is not None:
             # The stored result is the function's; the row's data-tag columns fall
@@ -3205,7 +3210,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     (
                         tag_out,
                         output_data,
-                    ) = await self._ephemeral_cached_pod.async_process_data(
+                    ) = await self._ephemeral_cached_pod._async_process_data(  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
                         tag, function_input(self._function_pod, data), logger=logger
                     )
             if output_data is not None:
@@ -3229,7 +3234,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 (
                     tag_out,
                     output_data,
-                ) = await self._cached_function_pod.async_process_data(
+                ) = await self._cached_function_pod._async_process_data(  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
                     tag, function_input(self._function_pod, data), logger=logger
                 )
             if output_data is not None:
@@ -3248,8 +3253,14 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 )
         else:
             with self._invocation_write_database():
-                tag_out, output_data = await self._function_pod.async_process_data(
-                    tag, data, logger=logger
+                pod = self._function_pod
+                process = (
+                    pod._async_row_processor  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
+                    if isinstance(pod, _FunctionPodBase)
+                    else pod.async_process_data
+                )
+                tag_out, output_data = await process(
+                    tag, data, logger=logger, run_id=None
                 )
 
         if ephemeral_result or self._cached_function_pod is not None:
@@ -5106,7 +5117,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     async with asyncio.TaskGroup() as tg:
                         tg.create_task(route_inputs())
                         tg.create_task(
-                            execution_pod.async_execute(
+                            execution_pod._async_execute(  # pyright: ignore[reportPrivateUsage]  # delegated work of this node's execution
                                 [compute_channel.reader],
                                 result_channel.writer,
                                 # The adapter forwards the pod observer callbacks.
@@ -5128,7 +5139,14 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 # No-DB path: delegate dispatch entirely to the pod. The pod closes
                 # the writer it is given; that close waits for the finally below, so
                 # the node is stamped before its downstream nodes see the end.
-                await self._function_pod.async_execute(
+                pod = self._function_pod
+                execute = (
+                    pod._async_execute  # pyright: ignore[reportPrivateUsage]  # delegated work of this node's execution
+                    if isinstance(pod, _FunctionPodBase)
+                    and type(pod).async_execute is _FunctionPodBase.async_execute
+                    else getattr(pod, "async_execute")
+                )
+                await execute(
                     [input_channel],
                     _CloseDeferredWriter(output),
                     observer=ctx_obs,

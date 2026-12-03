@@ -331,7 +331,7 @@ def test_replayed_completions_read_the_tracking_table_once(
 def test_stale_checks_share_the_dataset_listing_during_each_run(
     monkeypatch: pytest.MonkeyPatch, entry: str
 ) -> None:
-    """Every listing of the dataset in a run: the one the run makes when it starts
+    """Every listing of the dataset in a run: the one the run makes on first use
     (the run's catalog) serves every stale check (ITL-1899)."""
     listings: list[tuple[str, str]] = []
     list_tables = spiraldb_connector._list_dataset  # pyright: ignore[reportPrivateUsage]

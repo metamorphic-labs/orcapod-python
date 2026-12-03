@@ -15,6 +15,7 @@ from typing_extensions import override
 from orcapod.core.data_function import CachedDataFunction
 from orcapod.core.datagrams import Datagram
 from orcapod.core.function_pod import (
+    _FunctionPodBase,  # pyright: ignore[reportPrivateUsage]  # delegated work within a pod
     AsyncRowInvoker,
     FunctionPodStream,
     WrappedFunctionPod,
@@ -215,7 +216,7 @@ class CachedFunctionPod(WrappedFunctionPod):
         require_names_not_system(cached.keys())
         return cached.with_meta_columns(**{self.RESULT_COMPUTED_FLAG: False})
 
-    def process_data(
+    def _process_data(
         self,
         tag: TagProtocol,
         data: DataProtocol,
@@ -252,9 +253,13 @@ class CachedFunctionPod(WrappedFunctionPod):
             if self.ctx_arg_name is not None
             else nullcontext()
         ):
-            tag, output = self._function_pod.process_data(
-                tag, data, logger=logger, run_id=run_id
+            pod = self._function_pod
+            process = (
+                pod._row_processor  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
+                if isinstance(pod, _FunctionPodBase)
+                else pod.process_data
             )
+            tag, output = process(tag, data, logger=logger, run_id=run_id)
             if output is not None:
                 pf = self._function_pod.data_function
                 var_dg = Datagram(
@@ -290,7 +295,7 @@ class CachedFunctionPod(WrappedFunctionPod):
                     )
         return tag, output
 
-    async def async_process_data(
+    async def _async_process_data(
         self,
         tag: TagProtocol,
         data: DataProtocol,
@@ -334,9 +339,13 @@ class CachedFunctionPod(WrappedFunctionPod):
             if self.ctx_arg_name is not None
             else nullcontext()
         ):
-            tag, output = await self._function_pod.async_process_data(
-                tag, data, logger=logger, run_id=run_id
+            pod = self._function_pod
+            process = (
+                pod._async_row_processor  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
+                if isinstance(pod, _FunctionPodBase)
+                else pod.async_process_data
             )
+            tag, output = await process(tag, data, logger=logger, run_id=run_id)
             if output is not None:
                 pf = self._function_pod.data_function
                 var_dg = Datagram(
@@ -384,7 +393,7 @@ class CachedFunctionPod(WrappedFunctionPod):
 
         When ``_post_run_hooks`` is empty, delegates directly to
         ``process_data`` with zero overhead. Otherwise calls
-        ``self.process_data()`` (which owns all cache lookup and store logic),
+        ``self._process_data()`` (which owns all cache lookup and store logic),
         reads ``RESULT_COMPUTED_FLAG`` from the output data meta to determine
         ``InvocationStatus.HIT`` vs ``InvocationStatus.COMPUTED``, and fires
         registered hooks.
@@ -400,14 +409,14 @@ class CachedFunctionPod(WrappedFunctionPod):
             A ``(tag, output_data)`` tuple.
         """
         if not self._post_run_hooks:
-            return self.process_data(tag, data, logger=logger, run_id=run_id)
+            return self._process_data(tag, data, logger=logger, run_id=run_id)
 
         started_at = datetime.now(timezone.utc)
         out_tag = tag
         output_data: DataProtocol | None = None
 
         try:
-            out_tag, output_data = self.process_data(
+            out_tag, output_data = self._process_data(
                 tag, data, logger=logger, run_id=run_id
             )
             if output_data is not None:
@@ -527,7 +536,7 @@ class CachedFunctionPod(WrappedFunctionPod):
         Returns:
             A ``(tag, output_data)`` tuple.
         """
-        process = self.async_process_data if process is None else process
+        process = self._async_process_data if process is None else process
         if not self._post_run_hooks:
             return await process(tag, data, logger=logger, run_id=run_id)
 

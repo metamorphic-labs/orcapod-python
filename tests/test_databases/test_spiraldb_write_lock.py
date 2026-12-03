@@ -19,6 +19,7 @@ from orcapod.databases import (
     ConnectorArrowDatabase,
     SpiralDBConnector,
     spiral_database_identity,
+    spiraldb_connector,
 )
 from orcapod.databases.spiraldb_write_scope import database_writes
 from orcapod.errors import SpiralDBScopeOpenError
@@ -481,10 +482,13 @@ def test_listing_failure_falls_back_to_resolving_names(
 ) -> None:
     _run(_job(_database()), "sync")
 
-    def fail_listing(connector: SpiralDBConnector) -> dict[str, str]:
+    def fail_listing(client: Any, project: str, dataset: str) -> dict[str, str]:
+        """Fail the implicit listing once and let explicit listings proceed."""
+        monkeypatch.setattr(spiraldb_connector, "_list_dataset", listing)
         raise TimeoutError("listing timed out")
 
-    monkeypatch.setattr(SpiralDBConnector, "_list_tables_for_scope", fail_listing)
+    listing = spiraldb_connector._list_dataset  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(spiraldb_connector, "_list_dataset", fail_listing)
     _run(_job(_database(), table=_rows(4)), "sync")
     assert calls[-1] == (4, 8)
 
@@ -729,3 +733,96 @@ def test_standalone_async_cache_shares_scope_and_raises_provider_error(
         assert sorted(delivered) == [1, 2, 3]
         assert len(_versions()) == 1
         assert lock.events == ["acquire", "release"]
+
+
+@pytest.mark.parametrize("entry", ["task", "thread", "sync row", "async row", "stream"])
+def test_a_nested_standalone_pod_cannot_share_an_execution_scope(
+    entry: str,
+) -> None:
+    """A copied context cannot let a separate pod deliver under the first lock."""
+    lock = RecordingLock([])
+    refused: list[bool] = []
+
+    async def execute(pod: Any) -> list[dict[str, Any]]:
+        """Execute one standalone row through an input and output channel."""
+        inputs: Channel[tuple[TagProtocol, DataProtocol]] = Channel(8)
+        outputs: Channel[tuple[TagProtocol, DataProtocol]] = Channel(8)
+        await inputs.writer.send(
+            next(_source(1).select_data_columns(["x"]).iter_data())
+        )
+        await inputs.writer.close()
+        await pod.async_execute([inputs.reader], outputs.writer)
+        return [data.as_dict() async for _, data in outputs.reader]
+
+    @function_pod(
+        output_keys="inner",
+        ctx_arg="ctx",
+        result_database=_database(lock=lock).at("inner"),
+    )
+    def inner(x: int, ctx: InvocationContext) -> int:
+        _deliver(x)
+        return x
+
+    @function_pod(
+        output_keys="outer",
+        ctx_arg="ctx",
+        result_database=_database(lock=lock).at("outer"),
+    )
+    async def outer(x: int, ctx: InvocationContext) -> int:
+        source = _source(1).select_data_columns(["x"])
+        tag, data = next(source.iter_data())
+        try:
+            if entry == "task":
+                _ = await asyncio.create_task(execute(inner.pod))
+            elif entry == "thread":
+                _ = await asyncio.to_thread(lambda: asyncio.run(execute(inner.pod)))
+            elif entry == "sync row":
+                _ = inner.pod.process_data(tag, data)
+            elif entry == "async row":
+                _ = await inner.pod.async_process_data(tag, data)
+            else:
+                _ = inner.pod(source).as_table()
+        except SpiralDBScopeOpenError:
+            refused.append(True)
+        return x
+
+    assert asyncio.run(execute(outer.pod)) == [{"outer": 1}]
+    assert refused == [True]
+    assert delivered == []
+    assert lock.events == ["acquire", "release"]
+    assert len(_versions()) == 1
+
+
+def test_empty_standalone_async_cache_makes_no_sdk_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Closing an empty input reaches no SDK method and never invokes the function."""
+
+    @function_pod(output_keys="total", result_database=_database())
+    async def act(x: int) -> int:
+        _deliver(x)
+        return x
+
+    def unexpected(*args: Any, **kwargs: Any) -> Any:
+        """Fail if an empty execution talks to the fake service."""
+        pytest.fail("empty execution made an SDK call")
+
+    monkeypatch.setattr(spiraldb_connector, "_list_dataset", unexpected)
+    for cls, methods in (
+        (fake.FakeClient, ("keyed_table", "keyed_table_by_id", "project")),
+        (fake.FakeProject, ("create_keyed_table",)),
+        (fake.FakeKeyedTable, ("get_metadata", "scan", "set_metadata", "append")),
+    ):
+        for method in methods:
+            monkeypatch.setattr(cls, method, unexpected)
+
+    async def execute() -> None:
+        """Run the pod with no rows and check that its output closes empty."""
+        inputs: Channel[tuple[TagProtocol, DataProtocol]] = Channel(1)
+        outputs: Channel[tuple[TagProtocol, DataProtocol]] = Channel(1)
+        await inputs.writer.close()
+        await act.pod.async_execute([inputs.reader], outputs.writer)
+        assert not [data async for _, data in outputs.reader]
+
+    asyncio.run(execute())
+    assert delivered == []

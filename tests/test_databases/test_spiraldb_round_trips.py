@@ -149,7 +149,7 @@ def _first_run(entry: str, calls: list[Call], rows: int = 3) -> None:
 def test_a_first_run_opens_no_name_its_listing_shows_absent(
     entry: str, sdk_calls: list[Call]
 ) -> None:
-    """The run lists its dataset once, when it starts,
+    """The run lists its dataset once, at first use,
     and never opens a name that listing does not show: it is created at once
     (exclusive create), and judged absent until then. Before ITL-1899 the first run
     failed 28 opens by name on the fake, one or more per computed row and table."""

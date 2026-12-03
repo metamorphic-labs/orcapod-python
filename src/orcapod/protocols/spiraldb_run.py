@@ -37,6 +37,16 @@ _invocation_databases: ContextVar[tuple[SpiralDBRunLookupProtocol, ...]] = Conte
 )
 
 
+@contextmanager
+def invocation_boundary() -> Iterator[None]:
+    """Start an independent execution without inheriting registered stores."""
+    token = _invocation_databases.set(())
+    try:
+        yield
+    finally:
+        _invocation_databases.reset(token)
+
+
 def invocation_write_scope(database: object) -> AbstractContextManager[None]:
     """Keep the write scope open through a delivery or cached invocation."""
     if isinstance(database, SpiralDBRunLookupProtocol):

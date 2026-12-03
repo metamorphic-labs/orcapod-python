@@ -53,8 +53,8 @@ run. A direct flush or a cache write outside a run opens a scope just for that
 call and discards its state afterward. A standalone async pod execution
 shares one scope per dataset across its nested caches and concurrent rows.
 
-The scope lists the dataset once and shares the resulting table catalog, stored
-key index and recent whole-table reads across its connectors. A commit updates
+The scope lists the dataset once on first use. Its connectors share the table
+catalog, stored key index and recent whole-table reads. A commit updates
 the shared state so subsequent reads see new tables and receipts. After an
 append with an unknown outcome, the next key lookup refreshes the affected
 index from the service.

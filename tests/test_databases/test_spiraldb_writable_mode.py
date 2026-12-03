@@ -993,7 +993,7 @@ def _rename(table_name: str, new_name: str) -> None:
 
 @pytest.mark.usefixtures("root")
 def test_a_listed_table_renamed_since_its_record_was_read_is_refused() -> None:
-    # Listed outside a run: a run lists the dataset once, at scope entry.
+    # Listed outside a run: a run lists the dataset once, at first use.
     db = ConnectorArrowDatabase(writable_connector())
     with database_writes([db]):
         db.add_records(RESULT, rows(["r0"]), record_id_column="__record_id", flush=True)
@@ -2618,7 +2618,7 @@ def test_an_ambiguous_append_never_lets_another_connector_overwrite_its_key(
 def test_a_table_written_from_another_thread_is_reported_stale_at_once(
     revisions: tuple[str, ...],
 ) -> None:
-    """Review B3: the run's dataset listing is kept at scope entry, so a table that
+    """Review B3: the run keeps one dataset listing, so a table that
     another connector of the run writes from a plain thread is in the next stale
     report, as main reports it."""
     from concurrent.futures import ThreadPoolExecutor
