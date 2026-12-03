@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import gzip
 import sqlite3
 from collections.abc import Callable
 from contextlib import closing
@@ -304,6 +305,75 @@ def test_source_follows_a_symlink_before_a_parent_segment(
     monkeypatch.chdir(tmp_path)
     assert source.check_for_new_data() is False
     assert sorted_values(source.as_table(), "reading") == [15, 50]
+
+
+def csv_readings_bytes(
+    folder: Path, readings: list[int], *, alternate_layout: bool
+) -> bytes:
+    """Return the CSV text ``write_readings`` writes, as bytes."""
+    path = folder / "readings-bytes.csv"
+    write_readings("csv", path, readings, alternate_layout=alternate_layout)
+    data = path.read_bytes()
+    path.unlink()
+    return data
+
+
+@pytest.mark.parametrize("declared", [False, True], ids=["inferred", "declared"])
+@pytest.mark.parametrize(
+    ("link_name", "target_name", "compressed"),
+    [
+        ("readings.csv.gz", "payload", True),
+        ("readings.csv", "payload.csv.gz", False),
+    ],
+    ids=["gz-link-to-plain-name", "plain-link-to-gz-name"],
+)
+def test_csv_compression_follows_the_supplied_name(
+    link_name: str,
+    target_name: str,
+    compressed: bool,
+    declared: bool,
+    alternate_layout: bool,
+    tmp_path: Path,
+) -> None:
+    """A link's own name, not its target's, says how the CSV file is compressed.
+
+    The file is read at the link's resolved target, on construction and on a check,
+    but decompressed as the supplied name says, as before links were resolved.
+    """
+    target = tmp_path / target_name
+
+    def write(readings: list[int]) -> None:
+        data = csv_readings_bytes(tmp_path, readings, alternate_layout=alternate_layout)
+        _ = target.write_bytes(gzip.compress(data) if compressed else data)
+
+    write([12, 15])
+    link = tmp_path / link_name
+    link.symlink_to(target)
+    types = {
+        "station": pa.large_string(),
+        "trial": pa.int64(),
+        "reading": pa.int64(),
+        "offset": pa.int64(),
+    }
+    order = (
+        ("offset", "trial", "reading", "station")
+        if alternate_layout
+        else ("station", "trial", "reading", "offset")
+    )
+    schema = pa.schema([(name, types[name]) for name in order]) if declared else None
+
+    source = CSVSource(
+        str(link),
+        tag_columns=["trial", "station"] if alternate_layout else ["station", "trial"],
+        schema=schema,
+        tag_only_columns=True,
+    )
+    assert_path_contract(source, "file_path", str(link))
+    assert sorted_values(source.as_table(), "reading") == [12, 15]
+
+    write([90, 15])
+    assert source.check_for_new_data() is True
+    assert sorted_values(source.as_table(), "reading") == [15, 90]
 
 
 @pytest.mark.parametrize(
