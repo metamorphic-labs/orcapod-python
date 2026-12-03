@@ -1108,8 +1108,9 @@ The library value types (NumPy, pandas, Polars, torch) are
 
 The databases: `InMemoryArrowDatabase` (in-memory), `DeltaTableDatabase` (Delta), and
 `ConnectorArrowDatabase` over `SQLiteConnector` and `PostgreSQLConnector`. Orcapod reads
-SpiralDB but does not write it for now (`SpiralDBWriteNotSupportedError`). See [The database](../concepts/pipeline-job.md#the-database) for how a
-job uses one.
+SpiralDB and writes it only as a writable SpiralDB database ([SpiralDB as a Job's
+Database](../concepts/spiraldb-database.md)), not compared here. See [The
+database](../concepts/pipeline-job.md#the-database) for how a job uses one.
 
 Some refusals depend on the values or names as well as the type:
 

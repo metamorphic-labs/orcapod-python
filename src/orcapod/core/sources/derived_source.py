@@ -6,14 +6,13 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import pyarrow as pa
+from typing_extensions import override
 
 from orcapod.core.data_tags import (
     stored_data_tags,
     stream_data_tags,
     without_tag_kind_marks,
 )
-from typing_extensions import override
-
 from orcapod.core.identity_chains import require_bound_identity_origin
 from orcapod.core.output_bindings import (
     binding_checked_rows,
@@ -33,20 +32,20 @@ from orcapod.core.sources.reload import same_rows
 from orcapod.core.sources.source_ids import hash_source_name
 from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
+    _source_stream,
     normalize_record_id_columns,
     require_supported_nullable_types,
-    source_stream,
     validate_source_table,
-)
-from orcapod.core.streams.view import (
-    ViewStatus,
-    StreamView,
 )
 from orcapod.core.streams.base import (
     check_head_size,
     schema_requires_io,
     typed_arrow_schemas,
     typed_zero_row_table,
+)
+from orcapod.core.streams.view import (
+    StreamView,
+    ViewStatus,
 )
 from orcapod.errors import InputValidationError
 from orcapod.system_constants import constants
@@ -55,9 +54,9 @@ from orcapod.utils import arrow_utils, schema_utils
 from orcapod.utils.provisional import provisional_class_name
 
 if TYPE_CHECKING:
-    from orcapod.core.streams.arrow_table_stream import ArrowTableStream
     from orcapod.core.nodes.function_node import FunctionJobNode
     from orcapod.core.nodes.operator_node import OperatorJobNode
+    from orcapod.core.streams.arrow_table_stream import ArrowTableStream
     from orcapod.protocols.core_protocols import StreamProtocol
     from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
     from orcapod.types import ContentHash
@@ -82,6 +81,7 @@ def validate_tags_as_data(
             name is already a column, is used twice, or starts with the prefix
             reserved for system columns.
     """
+    schema_utils.require_names_not_system(tags_as_data.values())
     seen: set[str] = set()
     for tag, name in tags_as_data.items():
         if tag not in tag_keys:
@@ -99,11 +99,6 @@ def validate_tags_as_data(
             raise InputValidationError(
                 f"tags_as_data: the name {name!r} is given to more than one tag. "
                 "Each copy needs its own name."
-            )
-        if name.startswith(constants.DATAGRAM_PREFIX):
-            raise InputValidationError(
-                f"tags_as_data: cannot copy tag {tag!r} to {name!r}: names starting "
-                f"with {constants.DATAGRAM_PREFIX!r} are reserved for system columns."
             )
         seen.add(name)
 
@@ -449,6 +444,12 @@ class DerivedSource(RootSource):
         }
 
     @classmethod
+    def check_saved_config(cls, config: dict[str, Any]) -> None:
+        """Validate saved tag-copy names before resolving the origin."""
+        if targets := config.get("tags_as_data"):
+            schema_utils.require_names_not_system(targets.values())
+
+    @classmethod
     def from_config(
         cls, config: dict[str, Any], db_registry: Any = None
     ) -> "DerivedSource":
@@ -469,6 +470,7 @@ class DerivedSource(RootSource):
         """
         from orcapod.pipeline.serialization import resolve_source_from_config
 
+        cls._require_no_saved_system_tags(config)
         # Reading a saved DerivedSource is a use of a provisional source, also when its
         # origin (a job node) cannot be rebuilt and the constructor is never reached: a
         # loaded job warns for it as for a rebuilt one (ITL-1331).
@@ -476,6 +478,7 @@ class DerivedSource(RootSource):
         if provisional is not None:
             warn_provisional_source(provisional)
         cls.require_saved_source_id(config)
+        cls.check_saved_config(config)
 
         if config.get("origin") is None:
             raise NotImplementedError(
@@ -781,6 +784,8 @@ class DerivedSource(RootSource):
             table: Rows of the origin.
             tags_as_data: Maps a tag column of the origin to the name of its copy.
         """
+        table = arrow_utils.drop_system_columns(table)
+        require_supported_nullable_types(table.schema)
         for tag, name in tags_as_data.items():
             # The copy is the tag's own Arrow column under a renamed field, so its
             # type, nullability and field metadata are the tag's exactly.
@@ -997,7 +1002,7 @@ class DerivedSource(RootSource):
         """Return this source's stream over the origin rows ``table``."""
         if self._tags_as_data is not None:
             return self._derive_from(table, self._tags_as_data)
-        return source_stream(
+        return _source_stream(
             validate_source_table(table),
             self.data_context.type_converter,
             tag_columns=self._origin.keys()[0],

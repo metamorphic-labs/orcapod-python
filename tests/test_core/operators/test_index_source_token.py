@@ -186,7 +186,7 @@ def test_index_keeps_a_projected_token_type_its_value_cannot_show(
             "_source_y": pa.array(["kept", "kept"], type=pa.large_string()),
         }
     )
-    upstream = ArrowTableStream(
+    upstream = ArrowTableStream._from_derived_table(
         table.set_column(2, pa.field("x", data_type, nullable=False), values),
         tag_columns=list(tags),
     )

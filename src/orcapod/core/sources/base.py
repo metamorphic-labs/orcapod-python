@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
+from collections.abc import Callable, Collection, Iterator
+from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, cast
 
 from orcapod import contexts
 from orcapod.config import OrcapodConfig
@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
     from orcapod.core.sources.cached_source import CachedSource
+    from orcapod.protocols.core_protocols import SourceProtocol
     from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
     from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
 
@@ -275,6 +276,22 @@ class RootSource(StreamBase):
         }
 
     @classmethod
+    def _require_no_saved_system_tags(cls, config: dict[str, Any]) -> None:
+        """Refuse saved system tags before reconstructing any wrapped source."""
+        from orcapod.pipeline.serialization import NESTED_SOURCE_CONFIG_KEYS
+
+        if names := config.get("system_tag_columns"):
+            raise ValueError(
+                f"Saved source config contains system_tag_columns {names!r}. "
+                "Orcapod creates system tags itself. Remove this setting and use "
+                "ordinary tag columns for those fields."
+            )
+        for key in NESTED_SOURCE_CONFIG_KEYS:
+            nested = config.get(key)
+            if isinstance(nested, dict):
+                cls._require_no_saved_system_tags(cast("dict[str, Any]", nested))
+
+    @classmethod
     def _from_saved_name(
         cls, config: dict[str, Any], build: Callable[[str | None], _SourceT]
     ) -> _SourceT:
@@ -306,7 +323,7 @@ class RootSource(StreamBase):
 
     @classmethod
     def require_saved_name_fields(cls, config: dict[str, Any]) -> None:
-        """Refuse a saved config written before source ids named their kind (ITL-1425).
+        """Check reserved settings in a saved source config.
 
         Such a config holds a ``source_id`` and no ``source_name``. It is not read as
         anything else: ``from_config`` refuses it, and ``PipelineJob.load`` refuses a
@@ -317,8 +334,10 @@ class RootSource(StreamBase):
             config: A saved source config (``to_config``).
 
         Raises:
-            ValueError: If the config holds a ``source_id`` but no ``source_name``.
+            ValueError: If the config names custom system tags or holds a
+                ``source_id`` without a ``source_name``.
         """
+        cls._require_no_saved_system_tags(config)
         if "source_id" in config and "source_name" not in config:
             raise ValueError(
                 f"the saved {cls.SOURCE_KIND} source config holds a source_id but no "
@@ -380,6 +399,66 @@ class RootSource(StreamBase):
     def row_limit(self) -> int | None:
         """The most rows this source reads (ITL-1218): ``None``, no limit, unless
         its kind can be limited (``SpiralDBTableSource(limit=...)``)."""
+        return None
+
+    PROJECTS_COLUMNS: ClassVar[bool] = False
+    """Whether ``projected_table`` can read fewer columns (ITL-1798). A job asks a
+    source node's source for a narrower read only when its class says so, so a
+    source that cannot changes nothing in how a job runs."""
+
+    def projected_table(
+        self,
+        data_columns: Collection[str],
+        *,
+        columns: ColumnConfig | dict[str, Any] | None = None,
+    ) -> "pa.Table | None":
+        """Read only the columns needed for ``data_columns``, when this kind can.
+
+        Asked by a column selection placed directly on the source (ITL-1776):
+        ``SelectDataColumns``, ``DropDataColumns``, ``SelectColumns`` and
+        ``DropColumns``. A kind that can scan fewer columns returns
+        ``as_table(columns=columns)`` without the data columns not in
+        ``data_columns`` (never a tag column, also a data-tag) and their
+        source-info columns; everything else in it is what the whole read gives.
+        It is an execution detail: no identity, schema, record id or stored path
+        depends on it.
+
+        Returns:
+            ``None``: the source is read whole. ``SpiralDBTableSource`` scans fewer
+            columns.
+        """
+        return None
+
+    def projected_batch_streams(
+        self, data_columns: Collection[str]
+    ) -> "Iterator[StreamProtocol] | None":
+        """This source's rows in batches, read with only ``data_columns``, or ``None``.
+
+        A kind that can scan fewer columns hands on, as its ``async_iter_data`` reads
+        them, streams of the rows it gives without the data columns not in
+        ``data_columns`` (and their source-info columns). A job's async route sends a
+        source node's rows from them (ITL-1798), one batch held at a time, as it
+        sends a whole read's.
+
+        Returns:
+            ``None``: this kind reads every column. ``SpiralDBTableSource`` returns its
+            batches.
+        """
+        return None
+
+    def pinned_snapshot(self) -> "SourceProtocol | None":
+        """A source that reads this source's current version, or ``None``.
+
+        A kind whose reads scan a pinned version returns a copy that keeps reading
+        that version after a check pins a newer one on this source. A job projects a
+        source node's read (ITL-1798) only over such a snapshot, so a run's output
+        always reads the version the run used, as a whole read held when produced
+        does.
+
+        Returns:
+            ``None``: this kind keeps no version. ``SpiralDBTableSource`` returns a
+            copy at its pinned version.
+        """
         return None
 
     # -------------------------------------------------------------------------

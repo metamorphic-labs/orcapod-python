@@ -282,7 +282,7 @@ whatever order the rows were computed in. A stream that has only some of its row
 those: a source that reads a bounded number of rows (such as a `SpiralDBTableSource`) shows
 the rows it read, in tag order, and a stream computed only in part shows the rows computed so
 far in tag order. It is not "the first `n` rows in tag order" of rows it never read, and the
-preview's header line says so ("10 rows read, sorted by tags, of about 63,349"). A stream
+preview's header line says so ("10 rows read, sorted by tags, of about 25,000"). A stream
 with no tag columns previews its rows in stream order.
 
 A head of an operator is never the operator applied to the heads of its inputs: a group over
@@ -335,6 +335,13 @@ shortcut) to control which column groups are included.
 | `context` | Data context column | `_context_key` |
 | `content_hash` | Content hash column | `_content_hash` |
 | `sort_by_tags` | Sort rows by tag columns | (ordering only) |
+
+Every column name beginning with `_` is reserved for Orcapod. Use another name for
+user tags, data columns, operator outputs and function pod output keys. Underscores
+after the first character are allowed.
+
+When reading a table back as a source, drop its system columns first. If you still
+have the original stream, `stream.as_table()` gives you its user-facing columns.
 
 Pass config as a dict or a `ColumnConfig` object:
 

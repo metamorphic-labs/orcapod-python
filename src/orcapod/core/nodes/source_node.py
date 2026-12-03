@@ -8,6 +8,7 @@ Both share SourceNodeBase which provides schema-based identity.
 from __future__ import annotations
 
 
+import asyncio
 import contextlib
 import dataclasses
 import functools
@@ -15,13 +16,24 @@ import json
 import logging
 import weakref
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Collection, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Callable,
+    Collection,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 
 from orcapod import contexts
+from orcapod.semantic_types.narrow_float_keys import (
+    require_python_schema_without_narrow_float_keys,
+)
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
 from orcapod.config import OrcapodConfig
 from orcapod.core.base import ContentIdentifiableBase, TraceableBase
@@ -33,10 +45,7 @@ from orcapod.core.identity_chains import (
 )
 from orcapod.core.operators.drop_nulls import _without_none  # pyright: ignore[reportPrivateUsage]  # DropNulls' rule for removing None from a type, shared, never copied
 from orcapod.core.sources.base import RootSource, table_is_rows
-from orcapod.core.streams.arrow_table_stream import (
-    ArrowTableStream,
-    stream_from_derived_table,
-)
+from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
     CompleteStreamFeed,
@@ -71,21 +80,24 @@ from orcapod.utils.schema_utils import (
     arrow_schema_identity,
     compute_schema_hash,
     declared_arrow_schema,
+    require_names_not_system,
 )
 
 if TYPE_CHECKING:
-    from orcapod.pipeline.job import PipelineJob
-    from orcapod.types.explanation import Explanation
     from orcapod.channels import WritableChannel
-    from orcapod.protocols.core_protocols import StreamProtocol
+    from orcapod.core.output_bindings import OutputBindings
+    from orcapod.core.streams.arrow_table_stream import WholeRead
+    from orcapod.pipeline.job import PipelineJob
+    from orcapod.protocols.core_protocols import SourceProtocol, StreamProtocol
     from orcapod.protocols.core_protocols.streams import (
         RecordBatchInput,
     )
-    from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
     from orcapod.protocols.hashing_protocols import (
         IdentityWalkProtocol,
         SemanticHasherProtocol,
     )
+    from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
+    from orcapod.types.explanation import Explanation
 
 logger = logging.getLogger(__name__)
 
@@ -557,7 +569,18 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         label: str | None = None,
         config: OrcapodConfig | None = None,
         arrow_schemas: "tuple[pa.Schema, pa.Schema] | None" = None,
+        *,
+        _inherited_types: bool = False,
     ) -> None:
+        tag_names = (
+            tag_schema.names if isinstance(tag_schema, pa.Schema) else tag_schema.keys()
+        )
+        data_names = (
+            data_schema.names
+            if isinstance(data_schema, pa.Schema)
+            else data_schema.keys()
+        )
+        require_names_not_system((*tag_names, *data_names))
         super().__init__(label=label, data_context=data_context, config=config)
         if isinstance(tag_schema, pa.Schema) or isinstance(data_schema, pa.Schema):
             # A slot declared in Arrow holds exactly those types (ITL-640).
@@ -580,6 +603,11 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
             arrow_schemas = (tag_schema, data_schema)
             tag_schema = Schema(converter.arrow_schema_to_python_schema(tag_schema))
             data_schema = Schema(converter.arrow_schema_to_python_schema(data_schema))
+        elif not _inherited_types:
+            converter = self.data_context.type_converter
+            require_python_schema_without_narrow_float_keys(
+                tag_schema, converter, data_schema
+            )
         self._name = name
         self._tag_schema = tag_schema
         self._data_schema = data_schema
@@ -1390,6 +1418,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         self,
         *,
         observer: ExecutionObserverProtocol | None = None,
+        read_columns: Collection[str] | None = None,
     ) -> StreamProtocol:
         """Execute this source node: read its source once and return its output stream.
 
@@ -1400,6 +1429,13 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
 
         Args:
             observer: Optional execution observer.
+            read_columns: The data columns every successor reads, when the
+                orchestrator knows them (``pipeline.column_demand``, ITL-1798); ``None``
+                reads every column. A source that can scan fewer columns reads only
+                these (and every tag and key column), and the output is the whole
+                read's own stream, its rows read whole when first read
+                (``whole_on_read``). An execution detail: no hash, schema, record id
+                or stored row depends on it.
 
         Returns:
             The node's output stream.
@@ -1408,42 +1444,106 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
             UnboundSourceError: When no concrete data is available.
         """
         from orcapod.core.output_bindings import capture_output_bindings
-        from orcapod.core.operators.static_output_pod import (
-            RowBuiltFormUnavailable,
-            StaticOutputOperatorPod,
-            rows_on_read,
-        )
 
         bindings = capture_output_bindings(self)
         node_label = self.label
         node_hash = graph_hash(self).to_string()
         if observer is not None:
             observer.on_node_start(node_label, node_hash)
-        # The table and keys of this node's rows, when F of the table is provably the
-        # rows' own table; otherwise (a narrower bind) the rows, built when read.
-        rows_table = self._rows_table()
-        result: StreamProtocol
-        if rows_table is None:
-            result = rows_on_read(self.iter_data(), self, bindings=bindings)
-        else:
-            table, keys = rows_table
-            try:
-                result = StaticOutputOperatorPod._output_stream(
-                    table, keys, self, bindings=bindings
-                )
-            except RowBuiltFormUnavailable:
-                # The rows decide (read once, here), built when read, as on main.
-                result = rows_on_read(self.iter_data(), self, bindings=bindings)
+        result = None
+        if read_columns is not None:
+            result = self._projected_output(read_columns, bindings)
+        if result is None:
+            result = self._whole_output(bindings)
         if observer is not None:
             observer.on_node_end(node_label, node_hash)
         return result
+
+    def _whole_output(self, bindings: OutputBindings) -> StreamProtocol:
+        """This node's output, its source read whole (``execute``).
+
+        Args:
+            bindings: The bindings at production.
+        """
+        from orcapod.core.operators.static_output_pod import (
+            RowBuiltFormUnavailable,
+            StaticOutputOperatorPod,
+            rows_on_read,
+        )
+
+        # The table and keys of this node's rows, when F of the table is provably the
+        # rows' own table; otherwise (a narrower bind) the rows, built when read.
+        rows_table = self._rows_table()
+        if rows_table is None:
+            return rows_on_read(self.iter_data(), self, bindings=bindings)
+        table, keys = rows_table
+        try:
+            return StaticOutputOperatorPod._output_stream(
+                table, keys, self, bindings=bindings
+            )
+        except RowBuiltFormUnavailable:
+            # The rows decide (read once, here), built when read, as on main.
+            return rows_on_read(self.iter_data(), self, bindings=bindings)
+
+    def _projected_output(
+        self, read_columns: Collection[str], bindings: OutputBindings
+    ) -> StreamProtocol | None:
+        """This node's output read with only ``read_columns`` of its data, or ``None``.
+
+        The output is main's own (``_output_stream``), its rows read whole when first
+        read (``whole_on_read``), or, with no row, the narrowed read's zero-row output.
+
+        Args:
+            read_columns: The data columns the node's successors read.
+            bindings: The bindings at production.
+        """
+        from orcapod.core.operators.static_output_pod import whole_on_read
+
+        projected = self._projected_read(read_columns, bindings)
+        if projected is None:
+            return None
+        narrow, loader = projected
+        if loader is None:
+            return narrow
+        return whole_on_read(self, loader, bindings=bindings)
+
+    def _projected_read(
+        self, read_columns: Collection[str], bindings: OutputBindings
+    ) -> tuple[StreamProtocol, WholeRead | None] | None:
+        """The narrowed read and the node's whole read, or ``None``: read whole.
+
+        ``None`` here: a node that carries no data of its own is read whole. A bound
+        job node whose source can scan fewer columns reads only those (ITL-1798).
+
+        Args:
+            read_columns: The data columns the node's successors read.
+            bindings: The bindings at production.
+        """
+        return None
+
+    def _projected_batches(
+        self, read_columns: Collection[str], bindings: OutputBindings
+    ) -> tuple[Iterator[StreamProtocol], Callable[[int], WholeRead]] | None:
+        """The narrowed read in batches and the way to the node's whole read, or ``None``.
+
+        The async route's form of ``_projected_read``: the streams are read as they
+        are asked for, one batch held at a time; the second member makes the node's
+        whole read (``WholeRead``) from the row count sent. ``None`` here: a node that
+        carries no data of its own is read whole.
+
+        Args:
+            read_columns: The data columns the node's successors read.
+            bindings: The bindings at production.
+        """
+        return None
 
     async def async_execute(
         self,
         output: "WritableChannel[tuple[TagProtocol, DataProtocol]]",
         *,
         observer: ExecutionObserverProtocol | None = None,
-    ) -> None:
+        read_columns: Collection[str] | None = None,
+    ) -> StreamProtocol | None:
         """Push all (tag, data) pairs to the output channel.
 
         Delegates to ``async_iter_data`` so that dynamic sources
@@ -1453,19 +1553,53 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         Args:
             output: Channel to write results to.
             observer: Optional execution observer.
+            read_columns: As for ``execute`` (ITL-1798): a source that can scan fewer
+                columns reads only these and sends the rows of that read, each
+                without the unread data columns, which every successor drops. They
+                are read and sent batch by batch, off the event loop, as the whole
+                read's are (``async_iter_data``).
+
+        Returns:
+            The node's whole output when the rows sent are a narrowed read's (main's
+            ``RowsOnRead``, its rows read whole when first read: ``rows_on_read_of``):
+            the node's output is that, never the narrowed rows sent, so a caller that
+            collects the node's output takes it in their place. ``None`` when the
+            rows sent are the node's whole output.
 
         Raises:
             UnboundSourceError: When no concrete data is available.
         """
+        from orcapod.core.operators.static_output_pod import rows_on_read_of
+        from orcapod.core.output_bindings import capture_output_bindings
+
         node_label = self.label
         try:
             node_hash = graph_hash(self).to_string()
             if observer is not None:
                 observer.on_node_start(node_label, node_hash)
-            async for tag, data in self.async_iter_data():
-                await output.send((tag, data))
+            projected = None
+            whole: StreamProtocol | None = None
+            if read_columns is not None:
+                bindings = capture_output_bindings(self)
+                projected = await asyncio.to_thread(
+                    self._projected_batches, read_columns, bindings
+                )
+                if projected is not None:
+                    streams, whole_read = projected
+                    sent = await _send_batches(streams, output)
+                    if sent:
+                        # Collected as this route collects a node's output: its rows,
+                        # read whole when first read. With no row, the rows sent
+                        # (none) are the node's output, as for the whole read.
+                        whole = rows_on_read_of(
+                            self, whole_read(sent), bindings=bindings
+                        )
+            if projected is None:
+                async for tag, data in self.async_iter_data():
+                    await output.send((tag, data))
             if observer is not None:
                 observer.on_node_end(node_label, node_hash)
+            return whole
         finally:
             await output.close()
 
@@ -1603,12 +1737,26 @@ class SourceNode(SourceNodeBase):
                 if isinstance(stream, SourceNodeBase)
                 else typed_arrow_schemas(stream)
             ),
+            _inherited_types=True,
         )
         if isinstance(stream, SourceNodeBase):
             # A loaded job's slot keeps all its saved state (ITL-1138, ITL-640),
             # through the one method every copy of a slot uses.
             node._take_saved_state_of(stream)
+        else:
+            # The stream a slot was declared from, named or not: a pipeline refuses
+            # to capture it directly as well (ITL-1848). Only weakly held.
+            try:
+                node._declared_from = weakref.ref(stream)
+            except TypeError:
+                pass
         return node
+
+    # The stream a slot declared with ``from_stream`` was declared from (ITL-1848).
+    _declared_from: weakref.ReferenceType[StreamProtocol] | None = None
+    # Whether a pipeline's compile built this slot over a source it captured
+    # directly, rather than a user declaring it (ITL-1848).
+    _built_by_compile: bool = False
 
 
 class SourceJobNode(ProvenanceMethods, SourceNodeBase):
@@ -1656,6 +1804,8 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         bound_source: StreamProtocol | None = None,
         data_context: str | contexts.DataContext | None = None,
         arrow_schemas: "tuple[pa.Schema, pa.Schema] | None" = None,
+        *,
+        _inherited_types: bool = False,
     ) -> None:
         from orcapod.pipeline.source_consistency import (
             binding_dependency_error,
@@ -1669,6 +1819,12 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                 raise ValueError(
                     "SourceJobNode requires either explicit tag_schema/data_schema "
                     "or a bound_source to derive schemas from."
+                )
+            declared_schema = tag_schema if tag_schema is not None else data_schema
+            if declared_schema is not None and not _inherited_types:
+                converter = contexts.resolve_context(data_context).type_converter
+                require_python_schema_without_narrow_float_keys(
+                    declared_schema, converter
                 )
             derived_tag, derived_data = bound_source.output_schema()
             if arrow_schemas is None:
@@ -1690,12 +1846,14 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                 tag_schema = derived_tag
             if data_schema is None:
                 data_schema = derived_data
+            _inherited_types = True
         super().__init__(
             name=name,
             tag_schema=tag_schema,
             data_schema=data_schema,
             data_context=data_context,
             arrow_schemas=arrow_schemas,
+            _inherited_types=_inherited_types,
         )
         self._bound_source: StreamProtocol | None = None
         self._binding_generation = 0
@@ -1733,7 +1891,11 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             ValueError: If ``load_only`` and the bound stream computes or delivers
                 when read (``node_run.refuse_unloadable_inputs``).
         """
-        from orcapod.pipeline.node_run import check_sources, refuse_unloadable_inputs
+        from orcapod.pipeline.node_run import (
+            check_sources,
+            refuse_unloadable_inputs,
+            database_write_scope,
+        )
         from orcapod.pipeline.source_consistency import (
             require_consistent_sources,
             require_live_source_bindings,
@@ -1741,10 +1903,13 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
 
         require_live_source_bindings([self])
         require_consistent_sources([(f"node {self.label!r}", self)])
-        _ = check_sources([self])
-        if load_only:
-            refuse_unloadable_inputs(self)
-        return super().run()
+        # A cached source writes its cache when checked or read: its store's writer
+        # lease is held for the run (ITL-1844).
+        with database_write_scope([self], load_only=load_only):
+            _ = check_sources([self])
+            if load_only:
+                refuse_unloadable_inputs(self)
+            return super().run()
 
     @property
     def bound_source(self) -> StreamProtocol | None:
@@ -1942,7 +2107,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         *table* must hold the system-tag, source-info and context columns, so the
         stream selects, sorts and hashes the declared rows as any stream does.
         """
-        return stream_from_derived_table(
+        return ArrowTableStream._from_derived_table(
             form.apply(table),
             tag_columns=tuple(self._tag_schema.keys()),
             data_context=source.data_context,  # pyright: ignore[reportAttributeAccessIssue]  # StreamProtocol omits data_context, which every concrete stream provides (ITL-844)
@@ -2064,6 +2229,182 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             # nullable field): the rows decide, as on main.
             return None
         return table, keys_of_rows(table, source.keys())
+
+    def _projected_read(
+        self, read_columns: Collection[str], bindings: OutputBindings
+    ) -> tuple[StreamProtocol, WholeRead | None] | None:
+        """The bound source read with only ``read_columns`` of its data (ITL-1798).
+
+        Only where the whole read takes the table route (``_rows_table``) and the
+        source can scan fewer columns (``SourceProtocol.projected_table``): the
+        narrowed table goes through the same F as the whole one. The whole read
+        (``WholeRead``) is made when the output's rows are first read; a column
+        selection on the output takes the narrowed table in its place. With no row,
+        the narrowed read's output is the node's zero-row output, as for the whole
+        read, and there is no whole read to make.
+
+        Only over a snapshot of the source at its pinned version
+        (``SourceProtocol.pinned_snapshot``): the narrowed rows are read from it now
+        and the whole rows, when read, from the same snapshot, so they are always of
+        the version the run used, as the whole output held when produced is, also
+        after a later check or run pins a newer version on the source. A kind that
+        keeps no version is read whole.
+
+        Args:
+            read_columns: The data columns the node's successors read.
+            bindings: The bindings at production.
+
+        Returns:
+            The narrowed read's output and the whole read (``None`` with no row), or
+            ``None``: the node is read whole.
+        """
+        from orcapod.core.operators.static_output_pod import (
+            RowBuiltFormUnavailable,
+            StaticOutputOperatorPod,
+            at_edge,
+        )
+        from orcapod.core.streams.arrow_table_stream import ArrowTableStream, WholeRead
+
+        found = self._projection_snapshot()
+        if found is None:
+            return None
+        source, snapshot, zero_rows = found
+        table = snapshot.projected_table(read_columns, columns=ZERO_ROW_INPUT_COLUMNS)
+        if table is None:
+            return None
+        if not system_tags_as_rows_give(table):
+            return None
+        source_keys = source.keys()
+        names = set(table.column_names)
+        narrow_keys = keys_of_rows(
+            table,
+            (source_keys[0], tuple(c for c in source_keys[1] if c in names)),
+        )
+        try:
+            narrow = StaticOutputOperatorPod._output_stream(  # pyright: ignore[reportPrivateUsage]  # F and the identity, as the whole read
+                table, narrow_keys, self, bindings=bindings
+            )
+        except RowBuiltFormUnavailable:
+            return None
+        if table.num_rows == 0:
+            # The node's zero-row output: what the whole read hands on with no row.
+            return narrow, None
+        assert isinstance(narrow, ArrowTableStream)
+
+        def whole() -> ArrowTableStream:
+            # The whole read, of the snapshot the narrowed rows were read from, as a
+            # table (rows the row-built form refuses are built here, as at an edge).
+            stream = at_edge(self._whole_output_of(snapshot, bindings))
+            assert isinstance(stream, ArrowTableStream)
+            return stream
+
+        return narrow, WholeRead(
+            whole, narrow, keys_of_rows(zero_rows, source_keys), table.num_rows
+        )
+
+    def _projected_batches(
+        self, read_columns: Collection[str], bindings: OutputBindings
+    ) -> tuple[Iterator[StreamProtocol], Callable[[int], WholeRead]] | None:
+        """The bound source read with only ``read_columns``, in batches (ITL-1798).
+
+        The async route's projected read: the snapshot's batches
+        (``SourceProtocol.projected_batch_streams``), each the rows the whole read's
+        batch gives (``async_iter_data``) without the unread data columns, read as
+        they are asked for. The node's whole read (``WholeRead``) is of the same
+        snapshot, as for ``_projected_read``; it keeps no narrowed read.
+
+        Args:
+            read_columns: The data columns the node's successors read.
+            bindings: The bindings at production.
+
+        Returns:
+            The batches and the way to the whole read (from the row count sent), or
+            ``None``: the node is read whole.
+        """
+        from orcapod.core.operators.static_output_pod import at_edge
+        from orcapod.core.streams.arrow_table_stream import ArrowTableStream, WholeRead
+
+        found = self._projection_snapshot()
+        if found is None:
+            return None
+        source, snapshot, zero_rows = found
+        streams = snapshot.projected_batch_streams(read_columns)
+        if streams is None:
+            return None
+        keys = keys_of_rows(zero_rows, source.keys())
+
+        def whole() -> ArrowTableStream:
+            # As ``_projected_read``'s: the snapshot read whole, as a table.
+            stream = at_edge(self._whole_output_of(snapshot, bindings))
+            assert isinstance(stream, ArrowTableStream)
+            return stream
+
+        return streams, lambda num_rows: WholeRead(whole, None, keys, num_rows)
+
+    def _projection_snapshot(
+        self,
+    ) -> tuple[SourceProtocol, SourceProtocol, pa.Table] | None:
+        """The bound source, its snapshot at its pinned version and its zero-row
+        table, when a projected read may be made of it; ``None``: read whole.
+
+        Only where the whole read takes the table route (``_rows_table``) and the
+        source keeps a version (``SourceProtocol.pinned_snapshot``): both reads, the
+        narrowed one now and the whole one when asked, are of the version the run
+        uses, whatever a later check pins on the source. A kind that cannot keep a
+        version is read whole now, as on main.
+        """
+        from orcapod.protocols.core_protocols import SourceProtocol
+
+        if not reads_as_its_class(self, SourceJobNode):
+            return None
+        source = self._bound_stream()
+        if (
+            source is None
+            or self._declared_form is not None
+            or not isinstance(source, SourceProtocol)
+            or not table_is_rows(source)
+            or source.data_context_key != self.data_context_key
+        ):
+            # As ``_rows_table``: the whole read decides (and raises when unbound).
+            return None
+        zero_rows = typed_zero_row_table(source)
+        if zero_rows is None:
+            return None
+        snapshot = source.pinned_snapshot()
+        if snapshot is None:
+            return None
+        return source, snapshot, zero_rows
+
+    def _whole_output_of(
+        self, snapshot: SourceProtocol, bindings: OutputBindings
+    ) -> StreamProtocol:
+        """This node's whole output read from ``snapshot`` (a projected output's).
+
+        ``_whole_output`` over the snapshot in place of the bound source: the same
+        table route, and the same rows when the row-built form decides, read at the
+        snapshot's version. ``_projected_read`` has checked what ``_rows_table``
+        checks of the source (class, declared form, kind, data context).
+
+        Args:
+            snapshot: The source at the version the narrowed rows were read at.
+            bindings: The bindings at production.
+        """
+        from orcapod.core.operators.static_output_pod import (
+            RowBuiltFormUnavailable,
+            StaticOutputOperatorPod,
+            rows_on_read,
+        )
+
+        table = snapshot.as_table(columns=ZERO_ROW_INPUT_COLUMNS)
+        if system_tags_as_rows_give(table):
+            try:
+                return StaticOutputOperatorPod._output_stream(  # pyright: ignore[reportPrivateUsage]  # F and the identity, as the whole read
+                    table, keys_of_rows(table, snapshot.keys()), self, bindings=bindings
+                )
+            except RowBuiltFormUnavailable:
+                pass
+        # The rows decide, as on main.
+        return rows_on_read(snapshot.iter_data(), self, bindings=bindings)
 
     def iter_data(self) -> Iterator[tuple[TagProtocol, DataProtocol]]:
         """Delegate to concrete source, or raise if unbound.
@@ -2305,6 +2646,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                     data_schema=stream.data_schema,
                     arrow_schemas=stream._given_arrow_schemas,  # pyright: ignore[reportPrivateUsage]  # one slot copied into another
                     bound_source=stream.bound_source,
+                    _inherited_types=True,
                 )
                 node._take_saved_state_of(stream)
                 return node
@@ -2316,6 +2658,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                     data_schema=stream.data_schema,
                     arrow_schemas=stream._given_arrow_schemas,  # pyright: ignore[reportPrivateUsage]  # one slot copied into another
                     bound_source=None,
+                    _inherited_types=True,
                 )
                 node._take_saved_state_of(stream)
                 return node
@@ -2342,6 +2685,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                     data_schema=data_schema,
                     arrow_schemas=typed_arrow_schemas(stream),
                     bound_source=stream,
+                    _inherited_types=True,
                 )
 
     @classmethod
@@ -2366,6 +2710,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             tag_schema=slot.tag_schema,
             data_schema=slot.data_schema,
             arrow_schemas=slot._given_arrow_schemas,  # pyright: ignore[reportPrivateUsage]  # one slot copied into another
+            _inherited_types=True,
         )
         node._take_saved_state_of(slot)
         if bound_source is not None:
@@ -2383,6 +2728,40 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             tag_schema=self._tag_schema,
             data_schema=self._data_schema,
             arrow_schemas=self._given_arrow_schemas,
+            _inherited_types=True,
         )
         node._take_saved_state_of(self)
         return node
+
+
+async def _send_batches(
+    streams: Iterator[StreamProtocol],
+    output: "WritableChannel[tuple[TagProtocol, DataProtocol]]",
+) -> int:
+    """Send the rows of ``streams`` to ``output``, each batch read off the event loop.
+
+    As ``SpiralDBTableSource.async_iter_data`` reads a whole source: one thread owns
+    the reader for its whole life, a batch is read only when the previous one's rows
+    were sent, and when the sending stops or is cancelled that thread closes the
+    reader, after a read in progress has ended (ITL-1798).
+
+    Returns:
+        The number of rows sent.
+    """
+    owner = ThreadPoolExecutor(max_workers=1, thread_name_prefix="source-read")
+    loop = asyncio.get_running_loop()
+    sent = 0
+    try:
+        while True:
+            stream = await loop.run_in_executor(owner, next, streams, None)
+            if stream is None:
+                break
+            for pair in stream.iter_data():
+                await output.send(pair)
+                sent += 1
+    finally:
+        close = getattr(streams, "close", None)
+        if close is not None:
+            _ = owner.submit(close)
+        owner.shutdown(wait=False)
+    return sent

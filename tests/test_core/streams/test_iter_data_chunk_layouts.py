@@ -60,7 +60,9 @@ def _chunked_stream(
             [f"src::{i}" for i in range(n)], source_sizes, pa.large_string()
         )
     table = pa.Table.from_pydict(columns)
-    return ArrowTableStream(table, tag_columns=["id", "grp"] if with_tags else [])
+    return ArrowTableStream._from_derived_table(
+        table, tag_columns=["id", "grp"] if with_tags else []
+    )
 
 
 LAYOUTS = [
@@ -211,7 +213,7 @@ def _system_tag_stream(
     )
     columns["x"] = _chunked([i * 10 for i in range(n)], data_sizes, pa.int64())
     columns["y"] = _chunked([f"v{i}" for i in range(n)], data_sizes, pa.large_string())
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         pa.Table.from_pydict(columns),
         tag_columns=["id"] if tag_sizes is not None else [],
     )
@@ -317,7 +319,7 @@ def test_nested_source_info_pairs_with_its_own_row(
             SOURCE_X: _chunked(tokens, source_sizes, NESTED_SOURCE_TYPE),
         }
     )
-    stream = ArrowTableStream(table, tag_columns=["id"])
+    stream = ArrowTableStream._from_derived_table(table, tag_columns=["id"])
     pairs = list(stream.iter_data())
     assert len(pairs) == n
     for row, (tag, data) in enumerate(pairs):
@@ -348,7 +350,7 @@ def test_iter_data_keeps_the_source_info_arrow_type() -> None:
             SOURCE_X: pa.array(tokens, type=source_type),
         }
     )
-    stream = ArrowTableStream(table, tag_columns=["id"])
+    stream = ArrowTableStream._from_derived_table(table, tag_columns=["id"])
     rows = list(stream.iter_data())
     assert [data.source_info()["x"] for _, data in rows] == tokens
     for _, data in rows:

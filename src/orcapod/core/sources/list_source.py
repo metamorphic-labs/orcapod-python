@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import pyarrow as pa
 
@@ -13,11 +13,17 @@ from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
     normalize_record_id_columns,
+    require_source_column_names,
 )
 from orcapod.protocols.core_protocols import TagProtocol
 from orcapod.types import SchemaLike
 from orcapod.utils import arrow_utils
 from orcapod.utils.tensor_conversions import warn_source_tensor_conversions
+
+from orcapod.semantic_types.narrow_float_keys import (
+    require_python_schema_without_narrow_float_keys,
+)
+from orcapod.semantic_types._schema_conversion import arrow_table_for_rows
 
 if TYPE_CHECKING:
     pass
@@ -84,7 +90,17 @@ class ListSource(RootSource):
             **kwargs: Passed on to ``RootSource``.
         """
         super().__init__(source_id=source_id, **kwargs)
+        if data_schema is not None:
+            require_python_schema_without_narrow_float_keys(
+                data_schema, self.data_context.type_converter
+            )
 
+        declared_names = {name}
+        if expected_tag_keys is not None:
+            declared_names.update(expected_tag_keys)
+        if data_schema is not None:
+            declared_names.update(data_schema.keys())
+        require_source_column_names(declared_names)
         self.name = name
         self._elements = list(data)
 
@@ -105,24 +121,15 @@ class ListSource(RootSource):
             else float32_column_names(data_schema)
         )
         rows: list[dict[str, Any]] = []
-        elements = enumerate(self._elements)
         first_tag = None
-        if float32_columns and self._elements:
-            idx, element = next(elements)
-            first_tag = tag_function(element, idx)
-            row = dict(
-                cast(TagProtocol, first_tag).as_dict()
-                if hasattr(first_tag, "as_dict")
-                else first_tag
-            )
-            row[name] = element
-            rows.append(row)
-
-        for idx, element in elements:
+        for idx, element in enumerate(self._elements):
             tag_fields = tag_function(element, idx)
+            if idx == 0 and float32_columns:
+                first_tag = tag_fields
             if hasattr(tag_fields, "as_dict"):
                 tag_fields = tag_fields.as_dict()
             row = dict(tag_fields)
+            require_source_column_names(row.keys())
             row[name] = element
             rows.append(row)
 
@@ -136,8 +143,8 @@ class ListSource(RootSource):
             warn_first_python_float(
                 rows[0], float32_columns, first_tag, python_column=name
             )
-        arrow_table = self.data_context.type_converter.python_dicts_to_arrow_table(
-            rows, python_schema=data_schema
+        arrow_table = arrow_table_for_rows(
+            self.data_context.type_converter, rows, python_schema=data_schema
         )
         if data_schema is None:
             # Canonical pattern for Python-origin sources: the type converter
@@ -178,8 +185,10 @@ class ListSource(RootSource):
         """Not supported — ListSource data cannot be reconstructed from config.
 
         Raises:
-            NotImplementedError: Always.
+            ValueError: If the config names custom system tags.
+            NotImplementedError: For all other configs.
         """
+        cls._require_no_saved_system_tags(config)
         raise NotImplementedError(
             "ListSource cannot be reconstructed from config — "
             "original list data is not serializable."

@@ -659,9 +659,12 @@ algorithm produced it.**
   alike).
 - Record ids (developer, November 16, 2026, ITL-1154): the record-id system tag holds the row
   identifier itself, as text (`large_string`): `row_<n>`, or the canonical JSON of the key
-  columns in key order (`{"unit":"u1","time":1700000000}`, built only by
-  `stream_builder.key_row_identifier`). It is not a hash, holds no source id and carries no
-  label; never build it with `uuid5`. A source-info token is `<source id>::<record id>::<column>`.
+  columns in key order (`{"unit":"u1","time":1700000000}`). Build these identifiers only in
+  `stream_builder`. `key_row_identifier` defines the canonical key text row by row.
+  `row_identifiers` writes the same text for whole columns, and a property test in CI checks
+  that the two agree byte for byte over generated keys. Never format a record id by hand
+  or build it with `uuid5`. It is not a hash, holds no source id and carries no label.
+  A source-info token is `<source id>::<record id>::<column>`.
 - A hash stored as a value in its own column or field carries its label: `to_string()` as
   text, `to_prefixed_digest()` in a binary column.
 - A random identifier (`uuid7`, `uuid4`) is not a hash and carries no label.
@@ -999,11 +1002,16 @@ of its identity (GroupBy's member_order), never the input's column order.
 
 ### Column naming conventions
 
+All column names beginning with `_` are reserved for Orcapod (ITL-1165). Sources refuse
+raw input with these names and tell callers to rename the columns or drop them first.
+Sources, raw Arrow streams, operators and function pods validate user column names
+with `schema_utils.require_names_not_system`.
+
   __ prefix            — System metadata (ColumnConfig meta)
   _source_ prefix      — Source info provenance (ColumnConfig source)
   _input_source_ prefix — Source-info provenance of an input data column as stored by a
                          function node, e.g. _input_source_age (ColumnConfig(source=True))
-  _tag:: prefix         — System tag (ColumnConfig system_tags)
+  _tag_ prefix         — System tag (ColumnConfig system_tags)
   _context_key          — Data context (ColumnConfig context)
 
 Prefixes are computed from SystemConstant in system_constants.py.
@@ -1316,8 +1324,9 @@ these preimages anywhere else.
 1. Name-preserving — single-stream ops. Column name/value pass through unchanged.
 2. Name-extending — multi-input ops. System tag column name gets
    ::{pipeline_hash}:{canonical_position} appended. Commutative operators sort by
-   pipeline_hash and sort system tag values per row. MergeJoin is ordered (ITL-1281): the
-   position is the argument index and nothing is sorted.
+   pipeline_hash. For tied inputs, Join orders each row's complete provenance bundles,
+   keeping all of an input's source and record IDs together. MergeJoin is ordered
+   (ITL-1281): the position is the argument index.
 3. Reducing — many→one ops (Batch, GroupBy). Data columns become list[T]; Batch makes every
    user tag list[T] and keeps it a tag, while GroupBy keeps its scalar keys and drops every
    other user tag (ITL-1070). No tag ever moves to the data group. Source-info columns become
@@ -1523,19 +1532,18 @@ data. The rules:
   to large_list, recursively). Width, nullability and logical (extension) types are never
   changed, so `int8` stays `int8`. Sources refuse Arrow type `null` at any depth, including
   in reserved raw columns. Declare a supported nullable type for missing values.
-  A source's custom system-tag names must each identify an existing non-nullable text
-  column with no null values and no Arrow field metadata. Remove field metadata before
-  building the source. This restriction is a stopgap pending ITL-1561. System-tag fields on
-  a raw ArrowTableStream keep their metadata. DataFrameSource uses an explicit schema for
-  custom system-tag nullability and validates the raw values, types and metadata before casting.
-  Join's sync and batch sort pairs source and record IDs within each printed
-  provenance path. The rebuilt ID field can hold nulls when any corresponding
-  input field can hold nulls or an input lacks that field. Custom tags keep their
-  input positions in these tables. Standalone row channels sort the custom tags
-  of a tied path with its IDs at every link. Join rows infer tied system-tag
-  fields from values. Non-tied system-tag fields keep their Arrow declarations.
-  A raw `ArrowTableStream` preserves the system-tag fields in its table and
-  rows, including the Arrow Null type (ITL-1543).
+  Orcapod constructs system tags (ITL-1751). Public source and stream inputs refuse
+  columns in the system-tag namespace. Function pod outputs and operator rename targets
+  cannot use reserved system column names. Saved source configs that nominate system
+  tags are refused before loading a wrapped source or resolving its cache.
+  Tables built by operators, sources, row transport
+  and storage reads enter through the private Arrow stream factory. It preserves system-tag
+  field declarations and requires string values without nulls. Cached source rows also
+  require non-nullable fields without metadata, pending ITL-1561.
+  Join sorts each row's complete provenance bundles among tied inputs after all operands
+  are present, keeping each input's source and record IDs together. The sync table, row
+  channel, and record-batch paths use the declared Arrow system-tag types and nullability,
+  widening corresponding fields among tied inputs when any declaration is nullable.
   Streams, rows and record batches declare every `_source_*` token field nullable (ITL-1557).
   The top-level flag comes from `arrow_utils.source_info_field` and is independent
   of the token values and of any list item fields. CachedSource writes these fields
@@ -1638,6 +1646,13 @@ data. The rules:
   Batch with a size has its own form, grouping rows by arrival. A new operator whose output
   rows each come from one input row declares ROW_BY_ROW; write no other per-operator batch
   code.
+- A Python declaration with a `float32` or `float16` dict key or set element raises
+  `NarrowFloatKeyError` (ITL-1591, D16, D25 and D41). Narrowing can turn two distinct
+  keys or elements into one stored value and lose an entry. The check in
+  `semantic_types/narrow_float_keys.py` reads Python annotations at declaration
+  boundaries, including native user-class fields at any depth. A registered custom
+  logical type owns its storage. Inferred types and Arrow inputs use their existing
+  conversion paths. Plain narrow floats, list elements and dict values are supported.
 - The type converter keys synthesized struct classes by the large-normalized struct, so
   struct<b: string> and struct<b: large_string> are one Python type (a workaround,
   TODO(ITL-841)).

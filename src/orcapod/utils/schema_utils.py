@@ -13,6 +13,8 @@ from orcapod.errors import InputValidationError
 from orcapod.types import ContentHash, Schema, SchemaLike
 from orcapod.utils.output_containers import EXCLUDED_OUTPUT_CONTAINERS
 
+from orcapod.semantic_types._schema_conversion import arrow_schema_for_types
+
 logger = logging.getLogger(__name__)
 
 TokenShapeViolation = tuple[str, str, pa.DataType, pa.DataType, int | None]
@@ -622,7 +624,7 @@ def declared_arrow_schema(schema: SchemaLike, converter: Any) -> "pa.Schema":
         TypeError, ValueError: If a field has no Arrow type even after registration.
     """
     try:
-        return converter.python_schema_to_arrow_schema(schema)
+        return arrow_schema_for_types(converter, schema)
     except (TypeError, ValueError):
         pass
     optional = getattr(schema, "optional_fields", frozenset())
@@ -632,10 +634,10 @@ def declared_arrow_schema(schema: SchemaLike, converter: Any) -> "pa.Schema":
             {name: python_type}, optional_fields=[name] if name in optional else None
         )
         try:
-            converted = converter.python_schema_to_arrow_schema(single)
+            converted = arrow_schema_for_types(converter, single)
         except (TypeError, ValueError):
             converter.ensure_types_registered_for_schemas(single)
-            converted = converter.python_schema_to_arrow_schema(single)
+            converted = arrow_schema_for_types(converter, single)
         fields.append(converted.field(name))
     return pa.schema(fields)
 
@@ -775,32 +777,6 @@ def require_names_without_separator(names: Collection[str]) -> None:
                 f"column name {name!r} contains {constants.BLOCK_SEPARATOR!r} or "
                 "starts with ':', which would blur the separator of the parts of a "
                 "source-info token; give the column another name."
-            )
-
-
-def require_names_not_meta(names: Collection[str]) -> None:
-    """Raise if a tag or data column name starts with the reserved meta prefix.
-
-    Names starting with the meta prefix (``__``) are meta columns: a datagram
-    keeps them apart from its tags and data, and no operator carries them
-    (ITL-1080). A tag or data column given such a name would silently stop being
-    one on every path that rebuilds rows, so no stream, source or operator may
-    produce one.
-
-    Args:
-        names: Tag or data column names.
-
-    Raises:
-        InputValidationError: If a name starts with the meta prefix. The message
-            names the column.
-    """
-    from orcapod.system_constants import constants
-
-    for name in sorted(names):
-        if name.startswith(constants.META_PREFIX):
-            raise InputValidationError(
-                f"column name {name!r} starts with {constants.META_PREFIX!r}, which is "
-                "reserved for meta columns; a tag or data column needs another name."
             )
 
 
@@ -1021,7 +997,6 @@ def dictionary_columns_error(
     found: "Sequence[tuple[str, pa.DataType, pa.DataType]]",
     tag_columns: Collection[str],
     data_tags: Collection[str],
-    system_tag_columns: Collection[str] = (),
 ) -> InputValidationError:
     """Return the error refusing the dictionary-encoded columns ``found``.
 
@@ -1034,8 +1009,6 @@ def dictionary_columns_error(
         found: The columns, as ``dictionary_columns`` returns them.
         tag_columns: The stream's tag columns, in tag order.
         data_tags: The tags that are data-tags.
-        system_tag_columns: Names the stream will read as system tags beside those with
-            the system-tag prefix.
 
     Returns:
         An ``InputValidationError`` naming each column (tags first, in tag order, then
@@ -1048,7 +1021,7 @@ def dictionary_columns_error(
         key=lambda item: (0, tags.index(item[0])) if item[0] in tags else (1, 0),
     )
     lines = [
-        f"  - {_column_role(name, tag_columns, data_tags, system_tag_columns)} column "
+        f"  - {_column_role(name, tag_columns, data_tags)} column "
         f"{name!r} has type {arrow_type} (decoded: {decoded})"
         for name, arrow_type, decoded in ordered
     ]
@@ -1073,7 +1046,6 @@ def _column_role(
     name: str,
     tag_columns: Collection[str],
     data_tags: Collection[str],
-    system_tag_columns: Collection[str],
 ) -> str:
     """The role a stream gives the column ``name``, for an error that names it."""
     from orcapod.system_constants import constants
@@ -1082,7 +1054,7 @@ def _column_role(
         return "data-tag"
     if name in tag_columns:
         return "tag"
-    if name in system_tag_columns or name.startswith(constants.SYSTEM_TAG_PREFIX):
+    if name.startswith(constants.SYSTEM_TAG_PREFIX):
         return "system-tag"
     if name.startswith(constants.INPUT_SOURCE_PREFIX):
         return "input source-info"
@@ -1183,7 +1155,6 @@ def schema_hash_rejected_columns_error(
     found: "Sequence[tuple[str, pa.DataType]]",
     tag_columns: Collection[str],
     data_tags: Collection[str],
-    system_tag_columns: Collection[str] = (),
 ) -> InputValidationError:
     """Return the error refusing the columns ``found`` whose types the schema hash rejects.
 
@@ -1193,8 +1164,6 @@ def schema_hash_rejected_columns_error(
         found: The columns, as ``schema_hash_rejected_columns`` returns them.
         tag_columns: The stream's tag columns, in tag order.
         data_tags: The tags that are data-tags.
-        system_tag_columns: Names the stream will read as system tags beside those with
-            the system-tag prefix.
 
     Returns:
         An ``InputValidationError`` naming each column (tags first, in tag order, then
@@ -1206,7 +1175,7 @@ def schema_hash_rejected_columns_error(
         key=lambda item: (0, tags.index(item[0])) if item[0] in tags else (1, 0),
     )
     lines = [
-        f"  - {_column_role(name, tag_columns, data_tags, system_tag_columns)} column "
+        f"  - {_column_role(name, tag_columns, data_tags)} column "
         f"{name!r} has type {arrow_type}"
         for name, arrow_type in ordered
     ]
@@ -1221,40 +1190,56 @@ def schema_hash_rejected_columns_error(
     )
 
 
-def require_names_not_system(names: Collection[str]) -> None:
-    """Raise if a tag or data column name is one a stream reads as a system column.
+class ReservedColumnNameError(InputValidationError):
+    """A user column is named in Orcapod's reserved namespace."""
 
-    A stream reads a column whose name starts with the system-tag prefix
-    (``_tag_``) as a system tag, one that starts with the source-info prefix
-    (``_source_``) as source info, and the context key column (``_context_key``)
-    as the data context, so a tag or data column renamed to such a name stops
-    being one (ITL-1160). Function pipeline tables also reserve a prefix for
-    input source info. The meta prefix has its own check,
-    ``require_names_not_meta``.
+
+def reserved_system_names(names: Iterable[str]) -> set[str]:
+    """Return the names in Orcapod's reserved column namespace."""
+    from orcapod.system_constants import constants
+
+    return {name for name in names if name.startswith(constants.DATAGRAM_PREFIX)}
+
+
+def require_names_not_system(names: Collection[str]) -> None:
+    """Raise if any user column name begins with the reserved underscore.
 
     Args:
         names: Tag or data column names.
 
     Raises:
-        InputValidationError: If a name starts with a reserved prefix or is the
-            context key column. The message names the column.
+        InputValidationError: If any name starts with the reserved prefix. The
+            message names every offending column.
     """
     from orcapod.system_constants import constants
 
-    reserved_prefixes = {
-        constants.SYSTEM_TAG_PREFIX: "system tags",
-        constants.SOURCE_PREFIX: "source info",
-        constants.INPUT_SOURCE_PREFIX: "input source info",
+    prefix = constants.DATAGRAM_PREFIX
+    reserved = sorted(reserved_system_names(names))
+    if reserved:
+        columns = ", ".join(repr(name) for name in reserved)
+        raise ReservedColumnNameError(
+            f"Column names {columns} start with {prefix!r}. Names beginning with "
+            f"{prefix!r} are reserved for Orcapod. Use another column name."
+        )
+
+
+def require_stored_stream_column_names(
+    names: Collection[str], bookkeeping: Collection[str]
+) -> None:
+    """Validate the user columns of a stored stream.
+
+    Stored streams carry system tags and source info alongside the user columns.
+    System tags have their own prefix. Source info names the column it describes.
+    """
+    from orcapod.system_constants import constants
+
+    system_columns = {
+        name
+        for name in names
+        if name.startswith(constants.SYSTEM_TAG_PREFIX)
+        or (
+            name.startswith(constants.SOURCE_PREFIX)
+            and name.removeprefix(constants.SOURCE_PREFIX) in names
+        )
     }
-    for name in sorted(names):
-        for prefix, kind in reserved_prefixes.items():
-            if name.startswith(prefix):
-                raise InputValidationError(
-                    f"column name {name!r} starts with {prefix!r}, which is reserved "
-                    f"for {kind}; a tag or data column needs another name."
-                )
-        if name == constants.CONTEXT_KEY:
-            raise InputValidationError(
-                f"column name {name!r} is reserved for the data context; a tag or "
-                "data column needs another name."
-            )
+    require_names_not_system(set(names) - set(bookkeeping) - system_columns)

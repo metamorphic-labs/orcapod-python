@@ -760,20 +760,20 @@ def _bare_stream(
     context_key: str | None = None,
 ) -> ArrowTableStream:
     """Build a one-row stream with no producer; each argument sets one value."""
-    names = ["id", "x", "__note", "_tag_origin"]
+    names = ["id", "x", "__note", "_tag_origin", "_source_x"]
     arrays: list[pa.Array[Any]] = [
         pa.array([tag], pa.large_string()),
         pa.array([data], pa.int64()),
         pa.array([meta], pa.large_string()),
         pa.array([system_tag], pa.large_string()),
+        pa.array([source_info], pa.large_string()),
     ]
     if context_key is not None:
         names.append("_context_key")
         arrays.append(pa.array([context_key], pa.large_string()))
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         pa.Table.from_arrays(arrays, names=names),
         tag_columns=["id"],
-        source_info={"x": source_info},
     )
 
 

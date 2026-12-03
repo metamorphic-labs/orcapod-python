@@ -3,10 +3,11 @@
 Run from the repository root after ``spiral login``, with the ``spiraldb`` extra
 (``uv sync --all-extras``). Prints a JSON report; exit status 0 when every check passed.
 
-**Write mode** (scratch tables only; repeat the project id to allow writes):
+**Write mode** uses scratch tables in a dedicated project whose ID starts with ``test-``.
+Repeat the project ID to allow writes:
 
-    uv run python superpowers/specs/itl-936-live/live_nullability.py write \
-        --project edi-tutorial-v1-841226 --allow-writes edi-tutorial-v1-841226 \
+    uv run python docs/dev/specs/itl-936-live/live_nullability.py write \
+        --project test-example --allow-writes test-example \
         [--dataset meta] [--report write.json]   # dataset defaults to meta
 
 Creates tables ``<dataset>.itl936_<run>_*`` and drops every one of them at the end, even on
@@ -32,10 +33,10 @@ may be left behind). Checks:
 5. ``metadata``: several keys in one ``set_metadata`` call; a 400-column record (chunked);
    an entry over 8 KiB (expected refused).
 
-**Read mode** (read-only; for the tutorial tables once they carry the record):
+**Read mode** checks existing tables that carry the record:
 
-    uv run python superpowers/specs/itl-936-live/live_nullability.py read \
-        --project edi-tutorial-v1-841226 --tables session,experiment \
+    uv run python docs/dev/specs/itl-936-live/live_nullability.py read \
+        --project my-project-123456 --tables session,session_event \
         --float-column <a required float column of the second table> [--report read.json]
 
 For each table: the record, the source's ``output_schema``, and that every recorded
@@ -510,8 +511,10 @@ def main() -> int:
     if args.mode == "write":
         if args.allow_writes != args.project:
             parser.error("write mode needs --allow-writes repeating --project")
-        if args.project.startswith("edi-sample-v"):
-            parser.error("never write to an edi-sample-v* project")
+        if not args.project.startswith("test-"):
+            parser.error(
+                "write mode requires a dedicated project whose ID starts with 'test-'"
+            )
         ok = write_mode(args.project, args.dataset or "meta", report)
     else:
         tables = [t for t in args.tables.split(",") if t]

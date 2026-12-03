@@ -115,7 +115,7 @@ def _stream(arrangement: Arrangement) -> ArrowTableStream:
         ),
     )
     tag_columns, data_columns = source.keys()
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         table,
         tag_columns=tag_columns,
         data_tags=[name for name in tag_columns if name in data_columns],
@@ -134,7 +134,7 @@ def _right(stream: ArrowTableStream, ids: tuple[int, ...]) -> ArrowTableStream:
             for name in data_columns
         },
     }
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         table.take(positions).rename_columns(
             [renames.get(name, name) for name in table.column_names]
         ),
@@ -303,7 +303,7 @@ def test_drop_nulls_keeps_context_and_provenance(
         outgoing: Channel[Row] = Channel()
         for index, key in enumerate(HELD_KEYS):
             # Form each channel row in its own registered stream context.
-            singleton = ArrowTableStream(
+            singleton = ArrowTableStream._from_derived_table(
                 table.slice(index, 1),
                 tag_columns=stream.keys()[0],
                 data_tags=[

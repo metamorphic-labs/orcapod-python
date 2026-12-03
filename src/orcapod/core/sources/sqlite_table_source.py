@@ -26,15 +26,15 @@ from __future__ import annotations
 import os
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager
-from typing import Any, ClassVar, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, ClassVar
 
-from orcapod.core.data_tags import TagOnlyColumns
 from typing_extensions import override
 
+from orcapod.core.data_tags import TagOnlyColumns
+from orcapod.core.sources.base import saved_tag_only_columns
 from orcapod.core.sources.db_table_source import DBTableSource
 from orcapod.core.sources.source_ids import joined_location
 from orcapod.core.sources.stream_builder import normalize_record_id_columns
-from orcapod.core.sources.base import saved_tag_only_columns
 from orcapod.databases.sqlite_connector import SQLiteConnector
 from orcapod.protocols.db_connector_protocol import DBConnectorProtocol
 from orcapod.utils.schema_utils import _normalize_column_list
@@ -82,7 +82,6 @@ class SQLiteTableSource(DBTableSource):
             accepted as a single column name. If ``None`` (default),
             the table's primary-key columns are used; ROWID-only tables fall
             back to ``["rowid"]``.
-        system_tag_columns: Additional system-level tag columns.
         record_id_columns: The key columns that identify a row; ``None``: the
             primary key (a table without one is refused); ``()``: the position.
         source_id: The source's name; its id is ``sqlite_table_v1:<name>``
@@ -111,7 +110,6 @@ class SQLiteTableSource(DBTableSource):
         db_path: str | os.PathLike,
         table_name: str,
         tag_columns: str | Collection[str] | None = None,
-        system_tag_columns: Collection[str] = (),
         record_id_columns: str | Collection[str] | None = None,
         source_id: str | None = None,
         label: str | None = None,
@@ -162,7 +160,6 @@ class SQLiteTableSource(DBTableSource):
                 connector,
                 table_name,
                 tag_columns=resolved_tags,
-                system_tag_columns=system_tag_columns,
                 record_id_columns=record_id_columns,
                 source_id=source_id,
                 label=label,
@@ -245,7 +242,6 @@ class SQLiteTableSource(DBTableSource):
                 table_name=config["table_name"],
                 tag_columns=config.get("tag_columns"),
                 tag_only_columns=saved_tag_only_columns(config),
-                system_tag_columns=config.get("system_tag_columns", ()),
                 record_id_columns=config.get("record_id_columns"),
                 source_id=name,
                 label=config.get("label"),

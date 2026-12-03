@@ -1,14 +1,14 @@
 import logging
 import sys
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from typing import Any, ClassVar, TYPE_CHECKING, TypeAlias
+from typing import TYPE_CHECKING, Any, ClassVar, TypeAlias
 
 import polars as pl
 import pyarrow as pa
 
 from orcapod.core.data_tags import stream_data_tags
 from orcapod.core.operators.base import UnaryOperator
-from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
+from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.errors import PolarsFilterWarning
 from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.types import ColumnConfig, Schema
@@ -128,7 +128,7 @@ class PolarsFilter(UnaryOperator):
             filtered_table, pa.schema(input_fields)
         )
 
-        return stream_from_derived_table(
+        return ArrowTableStream._from_derived_table(
             filtered_table,
             tag_columns=stream.keys()[0],
             data_tags=stream_data_tags(stream),

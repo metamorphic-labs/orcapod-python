@@ -33,6 +33,7 @@ import polars as pl
 import pyarrow as pa
 
 from orcapod import contexts
+from orcapod.core.result_cache import read_stored_result_table
 from orcapod.core.output_bindings import (
     OutputBindings,
     capture_output_bindings,
@@ -58,10 +59,7 @@ from orcapod.config import OrcapodConfig
 from orcapod.core.cached_function_pod import CachedFunctionPod
 from orcapod.core.data_function import PYTHON_FUNCTION, declaration_for
 from orcapod.core.result_cache import with_recorded_output_keys
-from orcapod.core.streams.arrow_table_stream import (
-    ArrowTableStream,
-    stream_from_derived_table,
-)
+from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
     StreamBase,
@@ -140,6 +138,8 @@ from orcapod.types import (
     Schema,
 )
 from orcapod.utils import arrow_utils, schema_utils
+
+from orcapod.semantic_types._schema_conversion import arrow_schema_for_types
 
 logger = logging.getLogger(__name__)
 
@@ -371,6 +371,7 @@ def run_job_node(
         depends_on_job_nodes,
         refuse_unloadable_inputs,
         run_with_dependencies,
+        database_write_scope,
     )
     from orcapod.pipeline.restrictions import refuse_restriction_conflicts
     from orcapod.pipeline.run_summary import warn_row_failures
@@ -385,18 +386,22 @@ def run_job_node(
     # source, is refused before any source is checked and before anything is
     # computed or written (ITL-1218).
     refuse_restriction_conflicts([node])
-    # Every source feeding the run first takes in any new data (ITL-1102).
-    unchecked = check_sources([node])
-    if node.holds_current_run(load_only=load_only):
-        return
-    if depends_on_job_nodes(node):
-        summary = run_with_dependencies(
-            node, load_only=load_only, unchecked_sources=unchecked
-        )
-    else:
-        if load_only:
-            refuse_unloadable_inputs(node)
-        summary = run_alone(unchecked)
+    # The writer leases of the writable SpiralDB databases the run may write are held
+    # from the source check to the end of the run; a second writer is refused
+    # (ITL-1844).
+    with database_write_scope([node], load_only=load_only):
+        # Every source feeding the run first takes in any new data (ITL-1102).
+        unchecked = check_sources([node])
+        if node.holds_current_run(load_only=load_only):
+            return
+        if depends_on_job_nodes(node):
+            summary = run_with_dependencies(
+                node, load_only=load_only, unchecked_sources=unchecked
+            )
+        else:
+            if load_only:
+                refuse_unloadable_inputs(node)
+            summary = run_alone(unchecked)
     if summary is None:
         return
     node._last_run = summary
@@ -583,8 +588,18 @@ class FunctionNodeBase(StreamBase):
 
     @upstreams.setter
     def upstreams(self, value: tuple[StreamProtocol, ...]) -> None:
+        """Replace the node's input.
+
+        Raises:
+            ValueError: If ``value`` does not hold exactly one stream.
+            InconsistentSourceError: If a live pipeline or job captured this node as
+                an input and ``value`` holds another input (ITL-1848); nothing
+                changes.
+        """
         if len(value) != 1:
             raise ValueError("FunctionPod can only have one upstream")
+        if self._captured_rewire_is_noop(tuple(value)):
+            return
         with self._identity_lock:
             self._input_stream = value[0]
             invalidate_output_lineage()
@@ -625,11 +640,11 @@ class FunctionNodeBase(StreamBase):
                 restored to a Python type (an unregistered logical type).
         """
         if self._function_pod is None:
-            from orcapod.pipeline.serialization import (
-                deserialize_output_schema,
-                SavedSchemaVersionError,
-            )
             from orcapod.logical_types.identifier import LogicalTypeIdentifierError
+            from orcapod.pipeline.serialization import (
+                SavedSchemaVersionError,
+                deserialize_output_schema,
+            )
 
             try:
                 return deserialize_output_schema(
@@ -856,8 +871,9 @@ class FunctionNodeBase(StreamBase):
             tag_python_schema, data_python_schema = self.output_schema(all_info=True)
             return pa.Table.from_pylist(
                 [],
-                schema=self.data_context.type_converter.python_schema_to_arrow_schema(
-                    tag_python_schema + data_python_schema
+                schema=arrow_schema_for_types(
+                    self.data_context.type_converter,
+                    tag_python_schema + data_python_schema,
                 ),
             )
         try:
@@ -3722,8 +3738,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             )
         for database, path in places:
             database.refresh_table(path)
-            stored = database.get_all_records(
-                path, record_id_column=constants.DATA_RECORD_ID
+            stored = read_stored_result_table(
+                database, path, record_id_column=constants.DATA_RECORD_ID
             )
             if stored is not None:
                 if path[-3:-2] == (PYTHON_FUNCTION.type_id,):
@@ -3828,7 +3844,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         eph_results: pa.Table | None = None
         persistent_df = pl.DataFrame()
         if persistent_taginfo_df.height > 0:
-            results = self._cached_function_pod.result_database.get_all_records(
+            results = read_stored_result_table(
+                self._cached_function_pod.result_database,
                 record_path,
                 record_id_column=constants.DATA_RECORD_ID,
             )
@@ -3859,11 +3876,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         if ephemeral_taginfo_df.height > 0:
             eph_frame: pl.DataFrame | None = None
             if self._ephemeral_cached_pod is not None:
-                eph_results = (
-                    self._ephemeral_cached_pod.result_database.get_all_records(
-                        self._ephemeral_cached_pod.record_path,
-                        record_id_column=constants.DATA_RECORD_ID,
-                    )
+                eph_results = read_stored_result_table(
+                    self._ephemeral_cached_pod.result_database,
+                    self._ephemeral_cached_pod.record_path,
+                    record_id_column=constants.DATA_RECORD_ID,
                 )
             if eph_results is not None:
                 eph_results = keep_rows_of_data_context(eph_results, context_key).drop(
@@ -4160,7 +4176,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         # A fall-through column is the stored tag column in its data role (ITL-1023):
         # the table states which (ITL-1019). In the stream the binding is the shared
         # name, so the marker stays with the stored table.
-        stream = stream_from_derived_table(
+        stream = ArrowTableStream._from_derived_table(
             without_tag_kind_marks(joined.drop(drop_cols)),
             tag_columns=self._stored_tag_keys(fetched),
             data_tags=fetched.data_tags,

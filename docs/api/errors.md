@@ -70,6 +70,8 @@ These exceptions and warnings report problems running pipelines, processing rows
 
 ::: orcapod.errors.PipelineJobRequiredError
 
+::: orcapod.errors.UndefinedGraphMembershipError
+
 ::: orcapod.errors.DataFunctionUnavailableError
 
 ::: orcapod.errors.OutputTypeError
@@ -133,6 +135,8 @@ These exceptions and warnings report storage, schema, and connector problems.
 ::: orcapod.errors.SpiralDBWriteNotSupportedError
 
 ::: orcapod.errors.SpiralDBObserverNotSupportedError
+
+::: orcapod.errors.SpiralDBLeaseRequiredError
 
 ::: orcapod.errors.SpiralDBSignInError
 

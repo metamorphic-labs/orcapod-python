@@ -6,12 +6,14 @@ import hashlib
 import json as _json
 import logging
 import re
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable
 from enum import Enum
 from functools import partial
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
 from orcapod.types import Schema
+from orcapod.types.argument_groups import SymmetricGroup
 from orcapod.logical_types.canonical_form import (
     declaration_form_field,
     declaration_form_schema,
@@ -23,6 +25,9 @@ from orcapod.logical_types.identifier import (
     arrow_type_identifier,
     require_readable,
 )
+
+from orcapod.semantic_types._schema_conversion import arrow_schema_for_types
+from orcapod.utils.schema_utils import ReservedColumnNameError, require_names_not_system
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -75,8 +80,9 @@ def require_positively_commutative(
     Its argument order cannot be known, so an operator node with two or more
     different inputs is accepted only when it is positively known to be fully
     commutative: the operator is available, and ``argument_symmetry``, called as its
-    contract requires (on the rebuilt input streams), returns a flat ``frozenset`` of
-    exactly those inputs. A binary operator with other than two edges (one stream
+    contract requires (on the rebuilt input streams), returns a flat ``SymmetricGroup``
+    of exactly those inputs, each as many times as it is an input (ITL-1590), or a
+    flat ``frozenset`` of exactly those inputs (a set collapses repeats). A binary operator with other than two edges (one stream
     given twice) cannot have its inputs restored and is refused too. Anything else (the call raises, a tuple, a nested group, an
     operator that is not available, an input not restored) is refused: when in doubt,
     refuse.
@@ -117,10 +123,18 @@ def require_positively_commutative(
         symmetry = operator.argument_symmetry(input_streams)
     except Exception as exc:
         raise refusal from exc
-    if not isinstance(symmetry, frozenset):
-        raise refusal
-    members = cast("frozenset[Any]", symmetry)
-    if {id(member) for member in members} != {id(stream) for stream in input_streams}:
+    inputs = Counter(id(stream) for stream in input_streams)
+    if isinstance(symmetry, SymmetricGroup):
+        # A SymmetricGroup counts every occurrence (ITL-1590): the same inputs with
+        # another multiplicity are not these inputs.
+        if Counter(id(member) for member in symmetry.members) != inputs:
+            raise refusal
+    elif isinstance(symmetry, frozenset):
+        # A set collapses repeats: it can only name which inputs commute.
+        members = cast("frozenset[Any]", symmetry)
+        if {id(member) for member in members} != set(inputs):
+            raise refusal
+    else:
         raise refusal
 
 
@@ -568,6 +582,86 @@ def saved_connector_kind(config: Any) -> str | None:
     return "unknown connector kind"
 
 
+def spiraldb_saved_config_refusal(config: Any) -> str | None:
+    """Why a saved SpiralDB connector configuration is not read, or ``None``.
+
+    A saved SpiralDB connector with a ``store`` key (not an option of this version:
+    ``writable`` is), or a ``writable`` that is not a boolean, is refused whatever
+    database is given, also when none is: ``PipelineJob.load`` checks it before it
+    asks for a missing connector, so an old file is told about ``writable=True``.
+
+    Args:
+        config: The saved database configuration.
+
+    Returns:
+        The reason, or ``None`` when the configuration is not a SpiralDB connector's or
+        is one this version reads.
+    """
+    from orcapod.databases.spiraldb_connector import STORE_KEY_REFUSAL
+
+    if saved_connector_kind(config) != "spiraldb":
+        return None
+    saved = cast("dict[str, Any]", cast("dict[str, Any]", config)["connector"])
+    if "store" in saved:
+        return STORE_KEY_REFUSAL
+    writable = saved.get("writable", False)
+    if not isinstance(writable, bool):
+        return (
+            f"the saved SpiralDB connector's 'writable' is {writable!r}; it must be "
+            "true or false (writable=True makes a writable SpiralDB database: "
+            "SpiralDBConnector(..., writable=True), saved as 'writable': true)"
+        )
+    return None
+
+
+def spiraldb_writable_mismatch(config: Any, given: Any) -> str | None:
+    """Why a database given at load cannot stand for a saved SpiralDB one, or ``None``.
+
+    A job saved on a writable SpiralDB database (``SpiralDBConnector(...,
+    writable=True)``, ITL-1844) is loaded with a writable connector, and one saved on a
+    plain SpiralDB connector with a plain one: the two read different tables. The
+    project and dataset are not compared (a job may be pointed at a copy). A saved
+    configuration this version does not read (``spiraldb_saved_config_refusal``) is
+    refused whatever is given.
+
+    Args:
+        config: The saved database configuration.
+        given: The database given to ``PipelineJob.load``, wrapped in library views
+            (``ExtensionAwareDatabase``) or not.
+
+    Returns:
+        The reason, or ``None`` when they agree or either is not a SpiralDB database.
+    """
+    from orcapod.databases.connector_arrow_database import ConnectorArrowDatabase
+    from orcapod.databases.extension_aware_database import unwrap_database_views
+    from orcapod.databases.spiraldb_connector import SpiralDBConnector
+
+    if (refusal := spiraldb_saved_config_refusal(config)) is not None:
+        return refusal
+    if saved_connector_kind(config) != "spiraldb":
+        return None
+    saved = cast("dict[str, Any]", cast("dict[str, Any]", config)["connector"])
+    given = unwrap_database_views(given)  # a library view over the connector database
+    if not isinstance(given, ConnectorArrowDatabase):
+        return None
+    connector = given._connector  # pyright: ignore[reportPrivateUsage]  # which connector the given database is over
+    if not isinstance(connector, SpiralDBConnector):
+        return None
+    saved_writable = saved.get("writable", False) is True
+    given_writable = connector._writable  # pyright: ignore[reportPrivateUsage]  # whether it opens the dataset as a writable database
+    if saved_writable == given_writable:
+        return None
+    if saved_writable:
+        return (
+            "the job was saved on a writable SpiralDB database: pass a writable "
+            "connector, SpiralDBConnector(..., writable=True)"
+        )
+    return (
+        "the job was saved on a plain SpiralDB connector: pass one without "
+        "writable=True"
+    )
+
+
 def _warn_unknown_resave_block(block: str) -> None:
     """Name the retained block without logging its type or values."""
     logger.warning("Saving unknown %s block unchanged. It may hold credentials.", block)
@@ -755,7 +849,7 @@ def resolve_source_from_config(
         # All sources accept db_registry — always forward it.
         # Sources that don't embed database references simply ignore it.
         return cls.from_config(config, db_registry=db_registry)
-    except Warning:
+    except (ReservedColumnNameError, Warning):
         # A warning turned into an error (a ProvisionalHashWarning under an error
         # filter) propagates; it is not a source that could not be rebuilt (ITL-1331).
         raise
@@ -876,6 +970,8 @@ def _source_proxy_from_config(
         tag_schema_dict = config.get("tag_schema", {})
         data_schema_dict = config.get("data_schema", {})
         saved_nullable = config.get("nullable")
+
+    require_names_not_system((*tag_schema_dict, *data_schema_dict))
 
     if not content_hash or not pipeline_hash_val:
         raise ValueError(
@@ -1115,9 +1211,7 @@ def nullable_column_names(schema: Any, type_converter: Any) -> list[str]:
     names: list[str] = []
     for name, python_type in schema.items():
         try:
-            arrow_schema = type_converter.python_schema_to_arrow_schema(
-                {name: python_type}
-            )
+            arrow_schema = arrow_schema_for_types(type_converter, {name: python_type})
         except Exception:
             continue
         if arrow_schema.field(name).nullable:
@@ -1434,6 +1528,9 @@ def deserialize_output_schema(
             such as an unregistered logical type, or a saved nullable column name is
             not a saved column. The message names the column and its saved type string.
     """
+    tag_columns = output_schema.get("tag", {})
+    data_columns = output_schema.get("data", {})
+    require_names_not_system((*tag_columns, *data_columns))
     saved_nullable: dict[str, list[str]] | None = output_schema.get("nullable")
 
     def restore(columns: dict[str, str], nullable: list[str] | None) -> Schema:
@@ -1465,11 +1562,11 @@ def deserialize_output_schema(
 
     return (
         restore(
-            output_schema.get("tag", {}),
+            tag_columns,
             None if saved_nullable is None else saved_nullable["tag"],
         ),
         restore(
-            output_schema.get("data", {}),
+            data_columns,
             None if saved_nullable is None else saved_nullable["data"],
         ),
     )

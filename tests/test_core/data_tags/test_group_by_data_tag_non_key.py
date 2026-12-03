@@ -194,7 +194,7 @@ def test_sync_table_keeps_the_pinned_key_token() -> None:
     assert table.column("_source_v").to_pylist() == [V_TOKENS["m1"], V_TOKENS["m2"]]
 
 
-# An EDI-shaped series: the rows of trial 1 are not in time order, so the record-id
+# A synthetic time series: the rows of trial 1 are not in time order, so the record-id
 # order and the time order differ.
 SERIES = [
     {"trial": 1, "timestamp": 30, "value": "c"},

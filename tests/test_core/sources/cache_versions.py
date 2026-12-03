@@ -9,10 +9,57 @@ of that refusal build the state with ``write_outside_the_rule``.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from hashlib import sha256
 from typing import Any
 
+import pyarrow as pa
+
+from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.databases import InMemoryArrowDatabase
-from orcapod.sources import CachedSource
+from orcapod.sources import ArrowTableSource, CachedSource
+from orcapod.system_constants import constants
+from orcapod.utils.arrow_utils import system_tag_column_names
+
+
+def with_custom_provenance(
+    source: ArrowTableSource, tags: Mapping[str, str]
+) -> ArrowTableSource:
+    """Simulate an adapter with extra provenance in its enriched source table.
+
+    Raw source inputs reserve system-column names. An adapter's declaration
+    still distinguishes its generated pair when custom tags reuse another
+    source's generated names.
+    """
+    if not tags:
+        return source
+    stream = source._stream  # pyright: ignore[reportPrivateUsage]
+    record_id = stream.generated_record_id_column
+    assert record_id is not None
+    digest = record_id.split(constants.BLOCK_SEPARATOR, 1)[1]
+    pair = system_tag_column_names(digest)
+    names = [f"{constants.SYSTEM_TAG_PREFIX}{name}" for name in tags]
+    table = source.table
+    if set(names).intersection(pair):
+        other_digest = sha256(f"adapter:{digest}".encode()).hexdigest()
+        new_pair = system_tag_column_names(other_digest)
+        table = table.rename_columns(dict(zip(pair, new_pair, strict=True)))
+        pair = new_pair
+    start = table.schema.get_field_index(pair[0])
+    for offset, (name, value) in enumerate(zip(names, tags.values(), strict=True)):
+        table = table.add_column(
+            start + offset,
+            pa.field(name, pa.large_string(), nullable=False),
+            pa.array([value] * table.num_rows, pa.large_string()),
+        )
+    source._stream = ArrowTableStream._from_derived_table(  # pyright: ignore[reportPrivateUsage]
+        table,
+        tag_columns=source.keys()[0],
+        data_tags=stream.data_tags,
+        data_context=source.data_context,
+        generated_record_id_column=pair[1],
+    )
+    return source
 
 
 def write_outside_the_rule(

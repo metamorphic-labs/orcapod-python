@@ -57,7 +57,7 @@ from orcapod.core.output_bindings import (
 )
 from orcapod.core.streams.arrow_table_stream import (
     ArrowTableStream,
-    stream_from_derived_table,
+    WholeRead,
 )
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
@@ -267,22 +267,26 @@ class StaticOutputOperatorPod(TraceableBase):
         """Describe symmetry/ordering constraints on input arguments.
 
         Returns a structure encoding which arguments can be reordered:
-        - ``frozenset``: Arguments commute (order doesn't matter).
+        - ``SymmetricGroup``: Arguments commute (order doesn't matter); every
+          occurrence is kept, so an input given twice counts twice.
+        - ``frozenset``: Arguments commute too, but a set collapses repeated inputs
+          and hashes its members (the streams); prefer ``SymmetricGroup``.
         - ``tuple``: Arguments have fixed positions.
         - Nesting expresses partial symmetry.
 
         Examples:
             Full symmetry (Join)::
 
-                return frozenset([a, b, c])
+                return SymmetricGroup((a, b, c))
 
             No symmetry (Concatenate)::
 
                 return (a, b, c)
 
-            Partial symmetry::
+            Partial symmetry (``a`` and ``b`` are interchangeable, ``c`` has a
+            fixed position)::
 
-                return (frozenset([a, b]), c)
+                return (SymmetricGroup((a, b)), c)
         """
         ...
 
@@ -494,7 +498,7 @@ class StaticOutputOperatorPod(TraceableBase):
         table = StaticOutputOperatorPod._in_row_order(
             result.as_table(columns=ZERO_ROW_INPUT_COLUMNS), tag_keys
         )
-        return stream_from_derived_table(
+        return ArrowTableStream._from_derived_table(
             table,
             tag_columns=tag_keys,
             data_tags=stream_data_tags(result),
@@ -517,7 +521,7 @@ class StaticOutputOperatorPod(TraceableBase):
     def _keep_output_table(table: pa.Table, result: StreamProtocol) -> ArrowTableStream:
         """Put the result table in row order using its declared fields."""
         tag_keys = result.keys()[0]
-        return stream_from_derived_table(
+        return ArrowTableStream._from_derived_table(
             StaticOutputOperatorPod._in_row_order(table, tag_keys),
             tag_columns=tag_keys,
             data_tags=stream_data_tags(result),
@@ -720,7 +724,7 @@ class StaticOutputOperatorPod(TraceableBase):
                     for field in schema
                 ]
             )
-            return stream_from_derived_table(
+            return ArrowTableStream._from_derived_table(
                 normalized.empty_table(),
                 tag_columns=only.keys()[0],
                 data_tags=stream_data_tags(only),
@@ -769,7 +773,7 @@ class StaticOutputOperatorPod(TraceableBase):
         table, tag_keys, data_tags = row_table
         # No ``source_info`` argument: the table's own ``_source_*`` columns
         # pass through, one value per row.
-        return stream_from_derived_table(
+        return ArrowTableStream._from_derived_table(
             table, tag_columns=tag_keys, data_tags=data_tags
         )
 
@@ -878,18 +882,18 @@ class StaticOutputOperatorPod(TraceableBase):
             # otherwise it would fall back to a root's schema-only hash and an
             # operator would name its system tags after that. A source's pipeline
             # hash is that schema-only hash already.
-            stream = _RowsOfStream(
+            stream = _RowsOfStream._from_derived_table(
                 table,
                 tag_columns=tag_keys,
-                pipeline_hash=upstream.pipeline_hash(),
                 data_tags=data_tags,
                 upstreams=upstream.upstreams,
                 data_context=context,
             )
+            stream._input_pipeline_hash = upstream.pipeline_hash()
         else:
             # No ``source_info`` argument: the table's own ``_source_*`` columns
             # pass through, one value per row.
-            stream = stream_from_derived_table(
+            stream = ArrowTableStream._from_derived_table(
                 table,
                 tag_columns=tag_keys,
                 data_tags=data_tags,
@@ -945,13 +949,13 @@ class StaticOutputOperatorPod(TraceableBase):
             pa.field(constants.CONTEXT_KEY, pa.large_string(), nullable=False),
             pa.array([data.data_context_key for _, data in rows], pa.large_string()),
         )
-        stream = _RowsOfStream(
+        stream = _RowsOfStream._from_derived_table(
             table,
             tag_columns=tag_keys,
-            pipeline_hash=pipeline_hash,
             data_tags=data_tags,
             data_context=contexts.resolve_context(rows[0][1].data_context_key),
         )
+        stream._input_pipeline_hash = pipeline_hash
         stream._identity_origin = job_input_stream(reader)  # pyright: ignore[reportPrivateUsage]  # This stream is a row representation.
         return stream
 
@@ -1450,6 +1454,10 @@ class RowsOnRead(MaterializedOutput):
     # Not a stream the row-built form already made: a channel opened on it reads it.
     _orcapod_row_built_output = False
 
+    # A projected source node's output (ITL-1798): its rows are this whole read's,
+    # made when they are first read (``rows_on_read_of``).
+    _row_loader: WholeRead | None = None
+
     def __init__(
         self,
         rows: Iterable[tuple[TagProtocol, DataProtocol]],
@@ -1476,9 +1484,17 @@ class RowsOnRead(MaterializedOutput):
         self._require_current_output()
         if self._stream is None:
             refuse_identity_io("this stream requires materializing rows")
-            stream = StaticOutputOperatorPod._materialize_upstream(
-                self._rows, self._node
-            )
+            # Read once: a concurrent ``iter_data`` clears it after taking the rows.
+            loader = self._row_loader
+            if loader is not None:
+                # Rows not read yet: the stream reads them on its first row access.
+                stream = whole_on_read(
+                    self._node, loader, bindings=self._output_bindings
+                )
+            else:
+                stream = StaticOutputOperatorPod._materialize_upstream(
+                    self._rows, self._node
+                )
             assert isinstance(stream, ArrowTableStream)
             stream._output_bindings = self._output_bindings  # pyright: ignore[reportPrivateUsage]  # The view represents these same rows.
             self._stream = stream
@@ -1496,6 +1512,12 @@ class RowsOnRead(MaterializedOutput):
     def iter_data(self) -> Iterator[tuple[TagProtocol, DataProtocol]]:
         """The rows it holds, unchanged (their meta columns included), as ``main``."""
         self._require_current_output()
+        # Read once: a concurrent reader clears it after taking the rows (the rows
+        # are set first, so a reader that finds no loader finds them).
+        loader = self._row_loader
+        if loader is not None:
+            self._rows = list(loader().iter_data())
+            self._row_loader = None
         if not self._output_bindings:
             return iter(self._rows)
         return self._iter_current_rows()
@@ -1680,6 +1702,54 @@ def rows_on_read(
     return cast(StreamProtocol, cast(object, RowsOnRead(rows, node, bindings=bindings)))
 
 
+def whole_on_read(
+    node: StreamProtocol, loader: WholeRead, *, bindings: OutputBindings
+) -> StreamProtocol:
+    """A projected source node's output: main's stream, its rows read when first read.
+
+    The stream the whole read gives (``_output_stream``: the node's table as the
+    node's stream), built now from the node's zero-row table, so that every member
+    that describes it reads nothing; its first row access takes ``loader``'s whole
+    read (ITL-1798).
+
+    Args:
+        node: The source node.
+        loader: The node's whole read.
+        bindings: The bindings at production.
+    """
+    table = typed_zero_row_table(node)
+    if table is None:  # pragma: no cover - a projected node types its rows
+        raise RuntimeError("A projected source node types its rows.")
+    tag_keys, data_keys = loader.keys
+    stream = StaticOutputOperatorPod._as_upstream_stream(
+        StaticOutputOperatorPod._in_row_order(table, tag_keys),
+        tag_keys,
+        data_tag_names(tag_keys, data_keys),
+        node,
+        bindings=bindings,
+    )
+    stream._row_loader = loader  # pyright: ignore[reportPrivateUsage]  # its rows, read when first read
+    return stream
+
+
+def rows_on_read_of(
+    node: StreamProtocol, loader: WholeRead, *, bindings: OutputBindings
+) -> StreamProtocol:
+    """A projected source node's output as the async route collects it (``RowsOnRead``).
+
+    It holds no row: its rows are ``loader``'s whole read, made when they are first
+    read, and its stream, until then, ``whole_on_read`` (ITL-1798).
+
+    Args:
+        node: The source node.
+        loader: The node's whole read.
+        bindings: The bindings at production.
+    """
+    output = RowsOnRead([], node, bindings=bindings)
+    output._row_loader = loader  # pyright: ignore[reportPrivateUsage]  # its rows, read when first read
+    return cast(StreamProtocol, cast(object, output))
+
+
 def at_edge(stream: StreamProtocol) -> StreamProtocol:
     """``stream`` as a node's input: a ``RowsOnRead`` output is built here.
 
@@ -1709,33 +1779,9 @@ class _RowsOfStream(ArrowTableStream):
     node's ``input_pipeline_hashes``, or the upstream's own). Its content hash is
     that of its table, as for any ``ArrowTableStream`` without a producer.
 
-    Args:
-        table: The rows.
-        tag_columns: The user tag columns.
-        pipeline_hash: The pipeline hash of the stream the rows came from.
-        upstreams: The upstreams of the stream the rows came from, if any.
-        data_context: The rows' data context; ``None`` for the default.
     """
 
-    def __init__(
-        self,
-        table: pa.Table,
-        *,
-        tag_columns: Collection[str],
-        pipeline_hash: ContentHash,
-        data_tags: Collection[str] = (),
-        upstreams: tuple[StreamProtocol, ...] = (),
-        data_context: DataContext | None = None,
-    ) -> None:
-        super().__init__(
-            table,
-            tag_columns=tag_columns,
-            data_tags=data_tags,
-            upstreams=upstreams,
-            data_context=data_context,
-            _system_tags_are_derived=True,
-        )
-        self._input_pipeline_hash: ContentHash = pipeline_hash
+    _input_pipeline_hash: ContentHash
 
     def _identity_inputs(self) -> tuple[StreamProtocol, ...]:
         """Preserve the restored node's lineage even without its pod."""
@@ -1886,19 +1932,19 @@ class DynamicPodStream(StreamBase):
                 # not (a raw stream's meta columns enter its hash, and its zero-row
                 # table has none): the system-tag names then follow the upstream's
                 # hash, as on the sync path (``_as_upstream_stream``'s rule).
-                rows = _RowsOfStream(
+                rows = _RowsOfStream._from_derived_table(
                     table,
                     tag_columns=upstream.keys()[0],
-                    pipeline_hash=upstream.pipeline_hash(),
                     data_tags=stream_data_tags(upstream),
                     upstreams=upstream.upstreams,
                     data_context=context,
                 )
+                rows._input_pipeline_hash = upstream.pipeline_hash()
                 rows._identity_origin = upstream  # pyright: ignore[reportPrivateUsage]  # This stream is a row representation.
                 inputs.append(rows)
                 continue
             inputs.append(
-                stream_from_derived_table(
+                ArrowTableStream._from_derived_table(
                     table,
                     tag_columns=upstream.keys()[0],
                     data_tags=stream_data_tags(upstream),

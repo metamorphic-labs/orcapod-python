@@ -1,7 +1,7 @@
 """Compositional builder for enriching raw Arrow tables into source streams.
 
 Extracts the enrichment pipeline that was previously embedded in
-``ArrowTableSource.__init__``: dropping system columns, validating tags,
+``ArrowTableSource.__init__``: validating input columns and tags,
 computing schema/table hashes, adding source-info provenance, adding system
 tag columns, and wrapping the result in an ``ArrowTableStream``.
 """
@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from orcapod.core.sources import dict_keys
 from orcapod.core.sources.source_ids import (
@@ -23,7 +24,7 @@ from orcapod.core.sources.source_ids import (
     parse_kind_part,
     require_source_name,
 )
-from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
+from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.errors import (
     InputValidationError,
     RepeatedDictKeyError,
@@ -37,7 +38,7 @@ from orcapod.logical_types.identifier import LogicalTypeIdentifierError
 from orcapod.system_constants import constants
 from orcapod.types import ContentHash
 from orcapod.utils import arrow_utils, schema_utils
-from orcapod.utils.schema_utils import compute_schema_hash
+from orcapod.utils.schema_utils import ReservedColumnNameError, compute_schema_hash
 
 if TYPE_CHECKING:
     from polars._typing import (
@@ -74,18 +75,11 @@ def _stored_logical_fields(field: pa.Field[Any]) -> Iterator[tuple[str, str]]:
             yield f"{field.name!r}.{path}", identifier
 
 
-def require_live_logical_types(
-    schema: pa.Schema, *, exclude: Collection[str] = ()
-) -> None:
-    """Refuse stored logical fields in external Arrow inputs, at any depth.
-
-    Early checks before a lossy conversion may exclude custom system tags,
-    which already have their own metadata validation.
-    """
+def require_live_logical_types(schema: pa.Schema) -> None:
+    """Refuse stored logical fields in external Arrow inputs, at any depth."""
     columns = sorted(
         f"{path} ({identifier})"
         for field in schema
-        if field.name not in exclude
         for path, identifier in _stored_logical_fields(field)
     )
     if columns:
@@ -96,14 +90,13 @@ def require_live_logical_types(
         )
 
 
-def read_arrow_frame_input(
-    data: FrameInitTypes, *, system_tag_columns: Collection[str] = ()
-) -> tuple[pa.Table, pa.Schema] | None:
+def read_arrow_frame_input(data: FrameInitTypes) -> tuple[pa.Table, pa.Schema] | None:
     """Read Arrow frame inputs and validate annotations before Polars can drop them."""
     import pandas as pd
     import polars as pl
 
     if isinstance(data, pd.DataFrame):
+        require_source_column_names([str(name) for name in data.columns])
         # Arrow-backed dtypes retain nested field metadata. Check them before
         # Polars reads the frame, while keeping its normal conversion for pandas.
         require_live_logical_types(
@@ -127,7 +120,8 @@ def read_arrow_frame_input(
         # Passing the StructType directly to pa.schema would also use C import.
         input_schema = pa.schema(list(data.type))
     if input_schema is not None:
-        require_live_logical_types(input_schema, exclude=system_tag_columns)
+        require_source_column_names(input_schema.names)
+        require_live_logical_types(input_schema)
     # Like Polars, prefer the array export when both are available.
     if hasattr(data, "__arrow_c_array__"):
         batch = pa.record_batch(cast("ArrowArrayExportable", data))
@@ -136,11 +130,12 @@ def read_arrow_frame_input(
         table = pa.table(cast("ArrowStreamExportable", data))
     else:
         return None
+    require_source_column_names(table.column_names)
     if input_schema is None:
         # C exporters describe live and stored extensions the same way. Validate
         # the imported field types and any annotations that remain on storage.
         input_schema = table.schema
-        require_live_logical_types(input_schema, exclude=system_tag_columns)
+        require_live_logical_types(input_schema)
     return table, input_schema
 
 
@@ -159,6 +154,16 @@ def require_supported_nullable_types(schema: pa.Schema) -> None:
         )
 
 
+def require_source_column_names(names: Collection[str]) -> None:
+    """Refuse raw source columns in Orcapod's reserved namespace."""
+    try:
+        schema_utils.require_names_not_system(names)
+    except ReservedColumnNameError as exc:
+        raise ReservedColumnNameError(
+            f"{exc} To build the source, rename the reserved columns or drop them first."
+        ) from exc
+
+
 def require_system_tag_without_field_metadata(
     field: pa.Field[Any], *, stored_cache: bool = False
 ) -> None:
@@ -173,7 +178,7 @@ def require_system_tag_without_field_metadata(
             "Arrow field metadata on a system tag. Rebuild the cache."
         )
     raise InputValidationError(
-        f"Custom system-tag column {field.name!r} has Arrow field metadata. "
+        f"System-tag column {field.name!r} has Arrow field metadata. "
         "Remove the field metadata before building the source."
     )
 
@@ -189,58 +194,13 @@ def validate_source_table(table: pa.Table, *, stored_cache: bool = False) -> pa.
         The same table, with fields and values unchanged.
     """
     require_supported_nullable_types(table.schema)
-    require_custom_system_tags(
-        table,
-        [
-            name
-            for name in table.column_names
-            if name.startswith(constants.SYSTEM_TAG_PREFIX)
-        ],
-        stored_cache=stored_cache,
-    )
-    return table
-
-
-def require_custom_system_tags(
-    table: pa.Table,
-    names: Collection[str],
-    *,
-    schema: pa.Schema | None = None,
-    stored_cache: bool = False,
-) -> None:
-    """Validate custom system-tag declarations and values.
-
-    Args:
-        table: The source's Arrow columns.
-        names: The columns nominated as system tags.
-        schema: The declared fields if the reader has yet to apply them.
-        stored_cache: Report the rebuild remedy for a persisted source cache.
-
-    Raises:
-        ValueError: If a nominated column is missing from the source table.
-        InputValidationError: If a nominated column has field metadata, can
-            hold nulls or is not text.
-    """
-    if not names:
-        return
-    fields = table.schema if schema is None else schema
-    available = set(fields.names).intersection(table.column_names)
-    if missing := sorted(set(names) - available):
-        raise ValueError(
-            f"system_tag_columns not found in table: {missing}. "
-            f"Available columns: {sorted(available)}"
-        )
-    for name in names:
-        field = fields.field(name)
+    for index, field in enumerate(table.schema):
+        if not field.name.startswith(constants.SYSTEM_TAG_PREFIX):
+            continue
         require_system_tag_without_field_metadata(field, stored_cache=stored_cache)
-        if schema is not None:
-            require_system_tag_without_field_metadata(
-                table.schema.field(name), stored_cache=stored_cache
-            )
-        has_nulls = table.column(name).null_count > 0
         if (
             field.nullable
-            or has_nulls
+            or table.column(index).null_count
             or not (
                 pa.types.is_string(field.type)
                 or pa.types.is_large_string(field.type)
@@ -248,80 +208,10 @@ def require_custom_system_tags(
             )
         ):
             raise InputValidationError(
-                f"Custom system-tag column {name!r} has type {field.type} "
-                f"({'nullable' if field.nullable else 'non-nullable'}"
-                f"{', contains null values' if has_nulls else ''}). "
-                "Declare a non-nullable string column with no null values "
-                "and convert its values to text first."
+                f"System-tag column {field.name!r} must be a non-nullable string "
+                "column with no null values."
             )
-
-
-def declare_native_custom_system_tags(
-    table: pa.Table, names: Collection[str]
-) -> pa.Table:
-    """Declare native custom system tags as required large strings.
-
-    Args:
-        table: A table inferred from native Python values.
-        names: The columns nominated as custom system tags.
-
-    Returns:
-        The table with nominated fields declared as non-nullable large strings.
-
-    Raises:
-        InputValidationError: If a nominated column is not text or contains nulls.
-    """
-    if not names:
-        return table
-    require_custom_system_tags_values(table, names)
-    schema = pa.schema(
-        [
-            pa.field(
-                field.name,
-                pa.large_string(),
-                nullable=False,
-                metadata=field.metadata,
-            )
-            if field.name in names
-            else field
-            for field in table.schema
-        ],
-        metadata=cast(dict[bytes | str, bytes | str] | None, table.schema.metadata),
-    )
-    return table.cast(schema)
-
-
-def require_custom_system_tags_values(table: pa.Table, names: Collection[str]) -> None:
-    """Validate values and types before declaring native custom system tags.
-
-    Args:
-        table: A table inferred from native Python values.
-        names: The columns nominated as custom system tags.
-
-    Raises:
-        ValueError: If a nominated column is missing.
-        InputValidationError: If a nominated column is not text or contains nulls.
-    """
-    if missing := sorted(set(names) - set(table.column_names)):
-        raise ValueError(
-            f"system_tag_columns not found in table: {missing}. "
-            f"Available columns: {sorted(table.column_names)}"
-        )
-    for name in names:
-        field = table.schema.field(name)
-        require_system_tag_without_field_metadata(field)
-        has_nulls = table.column(name).null_count > 0
-        if has_nulls or not (
-            pa.types.is_string(field.type)
-            or pa.types.is_large_string(field.type)
-            or pa.types.is_string_view(field.type)
-        ):
-            raise InputValidationError(
-                f"Custom system-tag column {name!r} has type {field.type} "
-                f"({'contains null values' if has_nulls else 'non-text values'}). "
-                "Declare a non-nullable string column with no null values "
-                "and convert its values to text first."
-            )
+    return table
 
 
 def normalize_record_id_columns(
@@ -450,8 +340,11 @@ def key_row_identifier(key: Sequence[tuple[str, object]]) -> str:
 
     The canonical JSON object of the key columns in the declared key order, with no
     spaces: ``{"unit":"u1","time":1700000000}``. It handles composite keys and keeps
-    value types apart (``17`` and ``"17"`` differ). This is the one definition of the
-    form (ITL-1154).
+    value types apart (``17`` and ``"17"`` differ). This function defines the canonical
+    key text (ITL-1154). ``row_identifiers`` writes the same text for whole columns
+    (ITL-1790). The ``TestByteIdentity`` property tests in
+    ``test_record_ids_in_arrow.py`` check byte-for-byte agreement over generated keys
+    in CI.
 
     Args:
         key: ``(column, value)`` pairs in the declared key order; each value a
@@ -491,6 +384,13 @@ def key_column_type_allowed(arrow_type: pa.DataType) -> bool:
 def row_identifiers(table: pa.Table, record_id_columns: Sequence[str]) -> list[str]:
     """Return each row's identifier: its key, or its position when no key is named.
 
+    A key identifier is written over whole columns with Arrow compute (ITL-1790),
+    byte for byte the text ``key_row_identifier`` writes for the row: each key
+    column's values as JSON text, joined after their names in key order. A row
+    holding a string that JSON escapes is written again with ``key_row_identifier``
+    itself, and a null or repeated key is found and worded row by row
+    (``_row_identifiers_per_row``), so the errors are those of the per-row form.
+
     Args:
         table: The source's rows.
         record_id_columns: The key columns, in key order; empty for position.
@@ -521,15 +421,268 @@ def row_identifiers(table: pa.Table, record_id_columns: Sequence[str]) -> list[s
                 "record_id_columns, or pass record_id_columns=() to identify rows by "
                 "position."
             )
+    if table.num_rows == 0:
+        return []
+    if any(table.column(c).null_count for c in record_id_columns):
+        # A null key: the per-row form finds the first one in row order and words
+        # the error.
+        return _row_identifiers_per_row(table, record_id_columns)
+    keys = _wide_key_columns(table, record_id_columns)
+    texts: dict[str, pa.Array[Any]] = {}
+    needs_escape: pa.Array[Any] | None = None
+    for column in keys.column_names:
+        try:
+            text, escape = _key_value_texts(keys.column(column))
+        except OverflowError as exc:
+            raise _key_out_of_range_error(table, column) from exc
+        texts[column] = text
+        if escape is not None:
+            needs_escape = (
+                escape if needs_escape is None else pc.or_(needs_escape, escape)
+            )
+    identifiers = _joined_key_texts(texts)
+    if needs_escape is not None and pc.any(needs_escape).as_py():
+        identifiers = _with_escaped_rows(
+            identifiers, needs_escape, keys, record_id_columns
+        )
+    if pc.count_distinct(identifiers).as_py() != table.num_rows:
+        # A repeated key: the per-row form finds the first one in row order and
+        # words the error.
+        return _row_identifiers_per_row(table, record_id_columns)
+    # Through NumPy: the same ``str`` values, without a pyarrow scalar per row.
+    return cast("list[str]", identifiers.to_numpy(zero_copy_only=False).tolist())
+
+
+_JSON_ESCAPED = r'[\x00-\x1f"\\]'
+"""RE2 class of the characters ``json.dumps`` escapes in a string.
+
+With ``ensure_ascii=False`` it escapes exactly the quote, the backslash and the
+control characters U+0000 to U+001F (``json.encoder.ESCAPE``); every other character,
+U+007F and U+2028 included, is written as it is.
+"""
+
+_SECONDS_YEAR_1 = -62_135_596_800
+"""Seconds from the epoch to 0001-01-01T00:00:00, the first writable moment."""
+
+_SECONDS_YEAR_10000 = 253_402_300_800
+"""Seconds from the epoch to 10000-01-01T00:00:00, the first moment past year 9999."""
+
+_DAYS_YEAR_1 = -719_162
+"""Days from the epoch to 0001-01-01, the first writable date."""
+
+_DAYS_YEAR_10000 = 2_932_897
+"""Days from the epoch to 10000-01-01, the first date past year 9999."""
+
+_MILLIS_PER_DAY = 86_400_000
+
+
+def _require_iso_years(values: pa.Array[Any], start: int, stop: int) -> None:
+    """Raise ``OverflowError`` if a valid value of ``values`` is outside ``[start, stop)``.
+
+    Args:
+        values: Integers (units since the epoch); nulls are ignored.
+        start: The smallest value whose moment lies in year 1.
+        stop: The smallest value whose moment lies past year 9999.
+
+    Raises:
+        OverflowError: If a value lies outside years 1 to 9999, as the per-row
+            formatting raises (``_key_values``).
+    """
+    bounds = pc.min_max(values)
+    low, high = bounds["min"].as_py(), bounds["max"].as_py()
+    if low is not None and (low < start or high >= stop):
+        raise OverflowError("key value outside years 1 to 9999")
+
+
+def _wide_key_columns(table: pa.Table, record_id_columns: Sequence[str]) -> pa.Table:
+    """Return the key columns, each once, with a ``string`` column as ``large_string``.
+
+    A ``string`` column may hold more than 2 GiB across its chunks, which one
+    ``string`` array cannot (its offsets are 32-bit): concatenating or taking from
+    it raises. The cast is made chunk by chunk, before anything concatenates the
+    chunks, so every array built from the keys has 64-bit offsets. The values are
+    unchanged.
+
+    Args:
+        table: The source's rows.
+        record_id_columns: The key columns, in key order.
+
+    Returns:
+        A table of the key columns in key order, each named once.
+    """
+    keys = table.select(list(dict.fromkeys(record_id_columns)))
+    for i, field in enumerate(keys.schema):
+        if pa.types.is_string(field.type):
+            keys = keys.set_column(
+                i,
+                field.with_type(pa.large_string()),
+                keys.column(i).cast(pa.large_string()),
+            )
+    return keys
+
+
+def _key_value_texts(
+    column: "pa.ChunkedArray[Any]",
+) -> tuple[pa.Array[Any], pa.Array[Any] | None]:
+    """Return a key column's values as JSON text, computed over the whole column.
+
+    The vectorized form of ``_key_values`` followed by ``key_row_identifier``'s JSON
+    writing of each value: an integer as its decimal digits, a boolean as ``true``
+    or ``false``, a string, a timestamp (``_timestamp_text``) and a date
+    (``YYYY-MM-DD``) as a quoted JSON string. A string holding a character that
+    JSON escapes is written here without its escapes; the second array marks those
+    values, which the caller writes again row by row.
+
+    Args:
+        column: A key column of an allowed type (``key_column_type_allowed``), a
+            string column as ``large_string`` (``_wide_key_columns``), so that its
+            chunks combine into one array whatever their total size.
+
+    Returns:
+        One ``large_string`` text per row (null for a null value), and for a string
+        column the mask of values that need escaping (``None`` for other types).
+
+    Raises:
+        OverflowError: If a timestamp or date lies outside years 1 to 9999.
+    """
+    values = column.combine_chunks()
+    arrow_type = values.type
+    escape: pa.Array[Any] | None = None
+    if pa.types.is_timestamp(arrow_type):
+        unit = arrow_type.unit
+        scale = 10 ** _FRACTION_DIGITS[unit]
+        ints = values.cast(pa.int64())
+        _require_iso_years(ints, _SECONDS_YEAR_1 * scale, _SECONDS_YEAR_10000 * scale)
+        # Arrow writes ``YYYY-MM-DD HH:MM:SS[.fraction]`` with the unit's digits, as
+        # ``_timestamp_text`` does after the ``T``; a zoned value is written as its
+        # UTC moment, from the stored integer.
+        text = pc.replace_substring(
+            ints.cast(pa.timestamp(unit)).cast(pa.large_string()),
+            " ",
+            "T",
+            max_replacements=1,
+        )
+        if arrow_type.tz is not None:
+            text = pc.binary_join_element_wise(text, _large("Z"), _large(""))  # pyright: ignore[reportCallIssue, reportArgumentType]  # pyarrow joins arrays and scalars; the stubs type scalars only
+    elif pa.types.is_date32(arrow_type):
+        days = values.cast(pa.int32())
+        _require_iso_years(days, _DAYS_YEAR_1, _DAYS_YEAR_10000)
+        text = values.cast(pa.large_string())
+    elif pa.types.is_date64(arrow_type):
+        millis = values.cast(pa.int64())
+        _require_iso_years(
+            millis, _DAYS_YEAR_1 * _MILLIS_PER_DAY, _DAYS_YEAR_10000 * _MILLIS_PER_DAY
+        )
+        # The day holding the moment (floored, as ``date + timedelta`` does): the
+        # date part of the moment's text, always ten characters in years 1 to 9999.
+        text = pc.utf8_slice_codeunits(
+            millis.cast(pa.timestamp("ms")).cast(pa.large_string()), 0, 10
+        )
+    elif pa.types.is_boolean(arrow_type) or pa.types.is_integer(arrow_type):
+        return values.cast(pa.large_string()), None
+    else:
+        text = values.cast(pa.large_string())
+        escape = cast(
+            "pa.Array[Any]",
+            pc.fill_null(
+                pc.match_substring_regex(text, _JSON_ESCAPED), pa.scalar(False)
+            ),
+        )
+    quote = _large('"')
+    joined = pc.binary_join_element_wise(quote, text, quote, _large(""))  # pyright: ignore[reportCallIssue, reportArgumentType]  # pyarrow joins arrays and scalars; the stubs type scalars only
+    return joined, escape
+
+
+def _large(text: str) -> pa.Scalar[Any]:
+    """Return ``text`` as a ``large_string`` scalar, for Arrow's string kernels."""
+    return pa.scalar(text, pa.large_string())
+
+
+def _joined_key_texts(texts: dict[str, pa.Array[Any]]) -> pa.Array[Any]:
+    """Join each row's key value texts into the row's JSON object, in key order.
+
+    Each value follows its column name written as JSON (``json.dumps`` of the name,
+    as ``key_row_identifier`` writes a dictionary key), with no spaces.
+
+    Args:
+        texts: Each key column's value texts (``_key_value_texts``), in key order,
+            each column once.
+
+    Returns:
+        One identifier per row; null where a value is null.
+    """
+    parts: list[pa.Scalar[Any] | pa.Array[Any]] = []
+    for position, (name, text) in enumerate(texts.items()):
+        lead = "{" if position == 0 else ","
+        parts += [_large(f"{lead}{json.dumps(name, ensure_ascii=False)}:"), text]
+    parts.append(_large("}"))
+    return pc.binary_join_element_wise(*parts, _large(""))  # pyright: ignore[reportCallIssue, reportArgumentType]  # pyarrow joins arrays and scalars; the stubs type scalars only
+
+
+def _with_escaped_rows(
+    identifiers: pa.Array[Any],
+    rows: pa.Array[Any],
+    keys: pa.Table,
+    record_id_columns: Sequence[str],
+) -> pa.Array[Any]:
+    """Write the identifiers of the marked rows again with ``key_row_identifier``.
+
+    Args:
+        identifiers: The joined identifiers, wrong at the marked rows.
+        rows: Marks the rows holding a string key value that JSON escapes.
+        keys: The key columns (``_wide_key_columns``), so that taking rows from a
+            string column never concatenates it with 32-bit offsets.
+        record_id_columns: The key columns, in key order.
+
+    Returns:
+        ``identifiers`` with each marked row's identifier replaced.
+    """
+    marked = keys.take(pc.indices_nonzero(rows))
+    columns = {
+        c: _key_values(marked.column(c)) for c in dict.fromkeys(record_id_columns)
+    }
+    replacements = [
+        key_row_identifier([(c, columns[c][i]) for c in record_id_columns])
+        for i in range(marked.num_rows)
+    ]
+    return pc.replace_with_mask(
+        identifiers, rows, pa.array(replacements, pa.large_string())
+    )
+
+
+def _key_out_of_range_error(table: pa.Table, column: str) -> RowIdentifierError:
+    """Return the error for a timestamp or date key outside years 1 to 9999."""
+    return RowIdentifierError(
+        f"key column {column!r} holds a {table.schema.field(column).type} "
+        "value outside years 1 to 9999, which a row identifier cannot write"
+    )
+
+
+def _row_identifiers_per_row(
+    table: pa.Table, record_id_columns: Sequence[str]
+) -> list[str]:
+    """Return each row's key identifier, written row by row with ``key_row_identifier``.
+
+    The per-row form of ``row_identifiers``: ``row_identifiers`` uses it to find and
+    word the first null or repeated key in row order.
+
+    Args:
+        table: The source's rows; its key columns are present and of allowed types.
+        record_id_columns: The key columns, in key order (at least one).
+
+    Returns:
+        One identifier per row, in row order.
+
+    Raises:
+        RowIdentifierError: If a timestamp or date key lies outside years 1 to 9999,
+            a key value is null, or two rows have the same key.
+    """
     columns: dict[str, list[object]] = {}
     for column in record_id_columns:
         try:
             columns[column] = _key_values(table.column(column))
         except OverflowError as exc:
-            raise RowIdentifierError(
-                f"key column {column!r} holds a {table.schema.field(column).type} "
-                "value outside years 1 to 9999, which a row identifier cannot write"
-            ) from exc
+            raise _key_out_of_range_error(table, column) from exc
     identifiers: list[str] = []
     seen: dict[str, int] = {}
     for i in range(table.num_rows):
@@ -654,7 +807,6 @@ class SourceStreamResult:
     source_id: str
     source_name: str
     tag_columns: tuple[str, ...]
-    system_tag_columns: tuple[str, ...]
     data_tags: tuple[str, ...] = ()
 
 
@@ -674,7 +826,6 @@ class SourceStreamBuilder:
         tag_columns: Collection[str],
         source_name: str | None = None,
         record_id_columns: str | Collection[str] | None = (),
-        system_tag_columns: Collection[str] = (),
         kind_part: str | None = None,
         data_tags: Collection[str] = (),
         *,
@@ -705,7 +856,6 @@ class SourceStreamBuilder:
                 (``key_row_identifier``), which follows the row regardless of its
                 position (given a stable ``source_id``). Empty: the row's position,
                 ``row_<n>``, stable only while row order is.
-            system_tag_columns: Additional system-level tag columns.
             kind_part: The kind part of the source id, ``<kind>_v<N>``, for example
                 ``dict_v1`` (``source_ids.kind_part``). Required: the source id is
                 ``<kind part>:<name>`` (``source_ids.build_source_id``).
@@ -734,9 +884,9 @@ class SourceStreamBuilder:
                 ``kind_part`` is not given or is not ``<kind>_v<N>``, or if the
                 source id it builds is not valid, or if ``hash_in_key_order`` is given with
                 a ``source_name`` or without key columns.
-            InputValidationError: If an external column carries a stored logical
-                type, or if a column's type is or contains a dictionary
-                (ITL-1264, ITL-1277).
+            InputValidationError: If a raw column has a reserved name, carries
+                a stored logical type, or has a type that is or contains a
+                dictionary (ITL-1264, ITL-1277).
         """
         # Whole-argument checks first, before the table is read.
         key_columns = normalize_record_id_columns(record_id_columns) or ()
@@ -746,7 +896,11 @@ class SourceStreamBuilder:
             hash_in_key_order, source_name=source_name, key_columns=key_columns
         )
         tag_columns_tuple = tuple(tag_columns)
-        system_tag_columns_tuple = tuple(system_tag_columns)
+        require_source_column_names(
+            (*table.column_names, *tag_columns_tuple, *data_tags)
+        )
+        if input_schema is not None:
+            require_source_column_names(input_schema.names)
         require_supported_nullable_types(table.schema)
         data_tags_tuple = tuple(c for c in tag_columns_tuple if c in data_tags)
         if unknown := set(data_tags) - set(tag_columns_tuple):
@@ -757,36 +911,25 @@ class SourceStreamBuilder:
         # Tag-only columns: the tags that are not also data.
         tag_only_tuple = tuple(c for c in tag_columns_tuple if c not in data_tags_tuple)
 
-        # A tag never has a meta column's name; the meta columns are dropped next,
-        # so say so here rather than report the tag as missing (ITL-1080).
-        schema_utils.require_names_not_meta(tag_columns_tuple)
-
         if not from_origin:
             require_live_logical_types(
                 table.schema if input_schema is None else input_schema,
-                exclude=system_tag_columns_tuple,
             )
 
         # Dictionary-encoded columns are not currently supported (ITL-1264,
         # ITL-1277). The stream refuses them too; checking first reports the
-        # dictionary, not a key column error, and before anything is hashed. It runs
-        # before the system columns are dropped: a hand-built meta, source-info or
-        # system-tag column holding a dictionary is refused, not dropped silently.
+        # dictionary, not a key column error, and before anything is hashed.
         if found := schema_utils.dictionary_columns(table.schema):
             raise schema_utils.dictionary_columns_error(
-                found, tag_columns_tuple, data_tags_tuple, system_tag_columns_tuple
+                found, tag_columns_tuple, data_tags_tuple
             )
         # Nor are columns of a type the schema hash rejects (a union, a list view, a
         # run-end-encoded type; ITL-640): refused here first, as the stream refuses
         # them, with the same message.
         if found := schema_utils.schema_hash_rejected_columns(table.schema):
             raise schema_utils.schema_hash_rejected_columns_error(
-                found, tag_columns_tuple, data_tags_tuple, system_tag_columns_tuple
+                found, tag_columns_tuple, data_tags_tuple
             )
-
-        # 1. Drop system columns from raw input.
-        table = arrow_utils.drop_system_columns(table)
-        require_custom_system_tags(table, system_tag_columns_tuple)
 
         # 2. Validate tag_columns. A table with no columns at all (e.g. a
         # DictSource built from no rows and no schema) gets its own error, since
@@ -811,9 +954,8 @@ class SourceStreamBuilder:
         # 4. Compute schema hash from the tag/data Arrow schemas (ITL-640).
         # Nullable flags in the incoming table are trusted as-is — callers must
         # set them correctly before calling build().
-        non_sys = arrow_utils.drop_system_columns(table)
-        tag_schema = non_sys.select(list(tag_columns_tuple)).schema
-        data_schema = non_sys.drop(list(tag_only_tuple)).schema
+        tag_schema = table.select(list(tag_columns_tuple)).schema
+        data_schema = table.drop(list(tag_only_tuple)).schema
         try:
             schema_hash = compute_schema_hash(
                 tag_schema,
@@ -858,10 +1000,9 @@ class SourceStreamBuilder:
         source_id = build_source_id(kind, version, source_name)
 
         # 7. Attach the source-info tokens and the system tags.
-        stream = self.attach_provenance(
+        stream = self._attach_provenance(
             table,
             tag_columns=tag_columns_tuple,
-            system_tag_columns=system_tag_columns_tuple,
             schema_hash=schema_hash,
             source_id=source_id,
             row_identifiers=identifiers,
@@ -875,16 +1016,14 @@ class SourceStreamBuilder:
             source_id=source_id,
             source_name=source_name,
             tag_columns=tag_columns_tuple,
-            system_tag_columns=system_tag_columns_tuple,
             data_tags=data_tags_tuple,
         )
 
-    def attach_provenance(
+    def _attach_provenance(
         self,
         table: pa.Table,
         *,
         tag_columns: Sequence[str],
-        system_tag_columns: Sequence[str],
         schema_hash: str,
         source_id: str,
         row_identifiers: Sequence[str],
@@ -904,7 +1043,6 @@ class SourceStreamBuilder:
         Args:
             table: The rows, with nullable flags already set correctly.
             tag_columns: Column names forming the tag for each row.
-            system_tag_columns: Additional system-level tag columns.
             schema_hash: The source's schema hash, which names its system-tag columns.
             source_id: The canonical source name.
             row_identifiers: One identifier per row, identifying the row within the
@@ -938,23 +1076,21 @@ class SourceStreamBuilder:
         )
         _, record_id_column = arrow_utils.system_tag_column_names(schema_hash)
         # Nullable flags are already correct — the caller set them.
-        return source_stream(
+        return _source_stream(
             table,
             self._data_context.type_converter,
             tag_columns=tag_columns,
-            system_tag_columns=system_tag_columns,
             data_tags=data_tags,
             generated_record_id_column=record_id_column,
             data_context=self._data_context,
         )
 
 
-def source_stream(
+def _source_stream(
     table: pa.Table,
     converter: TypeConverterProtocol,
     *,
     tag_columns: Collection[str],
-    system_tag_columns: Collection[str] = (),
     data_tags: Collection[str] = (),
     data_context: DataContext | None = None,
     generated_record_id_column: str | None = None,
@@ -974,10 +1110,9 @@ def source_stream(
                     dict_keys.refuse_repeated_dict_keys(table.column(index), converter)
                 except RepeatedDictKeyError as exc:
                     raise exc.in_column(field.name) from exc
-    return stream_from_derived_table(
+    return ArrowTableStream._from_derived_table(
         table,
         tag_columns=tag_columns,
-        system_tag_columns=system_tag_columns,
         data_tags=data_tags,
         data_context=data_context,
         generated_record_id_column=generated_record_id_column,

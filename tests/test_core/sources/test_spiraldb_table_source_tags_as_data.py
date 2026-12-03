@@ -1,7 +1,7 @@
 """SpiralDBTableSource copies named key columns into data as rows are read (ITL-996).
 
 Runs against the disk-backed pyspiral fake, whose ``scan_log`` records every scan a source
-opens. The ``spike`` table mirrors the EDI ``spike_event`` table: its key holds
+opens. The synthetic ``spike`` table has a composite key with
 ``timestamp`` before ``unit_id``, and it is read 2 rows per batch.
 """
 
@@ -38,7 +38,7 @@ pytestmark = pytest.mark.filterwarnings(
     "ignore:tags_as_data is provisional:orcapod.errors.ProvisionalHashWarning"
 )
 
-_PROJECT = "edi-sample"
+_PROJECT = "example-project"
 _KEYS = pa.schema(
     [
         pa.field("subject_id", pa.string()),

@@ -14,14 +14,21 @@ from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
     normalize_record_id_columns,
-    declare_native_custom_system_tags,
-    require_supported_nullable_types,
+    require_source_column_names,
     require_live_logical_types,
+    require_supported_nullable_types,
 )
 from orcapod.types import DataValue, SchemaLike
 from orcapod.utils import arrow_utils
-from orcapod.utils.schema_utils import _normalize_column_list
+from orcapod.utils.schema_utils import (
+    _normalize_column_list,
+)
 from orcapod.utils.tensor_conversions import warn_source_tensor_conversions
+
+from orcapod.semantic_types.narrow_float_keys import (
+    require_python_schema_without_narrow_float_keys,
+)
+from orcapod.semantic_types._schema_conversion import arrow_table_for_rows
 
 
 class DictSource(RootSource):
@@ -55,7 +62,6 @@ class DictSource(RootSource):
         self,
         data: Collection[Mapping[str, DataValue]],
         tag_columns: str | Collection[str] = (),
-        system_tag_columns: Collection[str] = (),
         data_schema: SchemaLike | pa.Schema | None = None,
         source_id: str | None = None,
         *,
@@ -67,41 +73,51 @@ class DictSource(RootSource):
         super().__init__(source_id=source_id, **kwargs)
         tag_columns = _normalize_column_list(tag_columns)
 
-        # Read the first input row before its origin is erased by dict(row).
-        float32_columns = (
-            ()
-            if isinstance(data_schema, pa.Schema)
-            else float32_column_names(data_schema)
-        )
-        if float32_columns:
-            rows = []
-            remaining = iter(data)
-            for first in remaining:
-                rows.append(dict(first))
-                rows.extend(map(dict, remaining))
-                warn_first_python_float(rows[0], float32_columns, first)
-                break
-        else:
+        if data_schema is not None:
+            names = (
+                data_schema.names
+                if isinstance(data_schema, pa.Schema)
+                else data_schema.keys()
+            )
+            require_source_column_names(names)
+        if not isinstance(data_schema, pa.Schema) and data_schema is not None:
+            require_python_schema_without_narrow_float_keys(
+                data_schema, self.data_context.type_converter
+            )
+        # Retain the first mapping's origin if dict(row) would erase it.
+        first_row = None
+        if type(data) in (list, tuple) and all(type(row) is dict for row in data):
+            # All keys are already available without advancing a user iterator.
+            require_source_column_names({name for row in data for name in row})
             rows = [dict(row) for row in data]
+        else:
+            rows = []
+            for row in data:
+                require_source_column_names(row.keys())
+                if not rows:
+                    first_row = row
+                rows.append(dict(row))
 
         # Accept either a Python SchemaLike (Mapping[str, type]) or a
         # pa.Schema directly via data_schema; route to the converter accordingly.
         if isinstance(data_schema, pa.Schema):
             require_supported_nullable_types(data_schema)
-            require_live_logical_types(data_schema, exclude=system_tag_columns)
-            arrow_table = self.data_context.type_converter.python_dicts_to_arrow_table(
+            require_live_logical_types(data_schema)
+            arrow_table = arrow_table_for_rows(
+                self.data_context.type_converter,
                 rows,
                 arrow_schema=data_schema,
             )
         else:
-            arrow_table = self.data_context.type_converter.python_dicts_to_arrow_table(
+            float32_columns = float32_column_names(data_schema)
+            if float32_columns and rows:
+                warn_first_python_float(rows[0], float32_columns, first_row)
+            arrow_table = arrow_table_for_rows(
+                self.data_context.type_converter,
                 rows,
                 python_schema=data_schema,
             )
             if data_schema is None:
-                arrow_table = declare_native_custom_system_tags(
-                    arrow_table, system_tag_columns
-                )
                 # No explicit schema — infer nullable from actual values.
                 # The type converter defaults all fields to nullable=True; derive
                 # the correct flags here so the builder can trust the schema as-is.
@@ -119,7 +135,6 @@ class DictSource(RootSource):
             kind_part=self.kind_part(),
             record_id_columns=self._key_columns,
             hash_in_key_order=hash_in_key_order,
-            system_tag_columns=system_tag_columns,
         )
 
         self._stream = result.stream
@@ -148,6 +163,7 @@ class DictSource(RootSource):
         Raises:
             NotImplementedError: Always.
         """
+        cls._require_no_saved_system_tags(config)
         raise NotImplementedError(
             "DictSource cannot be reconstructed from config — "
             "original data is not serializable."

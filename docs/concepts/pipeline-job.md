@@ -63,7 +63,7 @@ Among `job.run()`'s optional arguments, the tutorial
 `SyncPipelineOrchestrator(error_policy="fail_fast")` to stop at the first failing row; the
 default policy skips failed rows and continues) and `observer=` (`StatusObserver`,
 `LoggingObserver`) to record what happened during the run. Both observers raise
-`SpiralDBObserverNotSupportedError` at setup if given a SpiralDB store, so give them
+`SpiralDBObserverNotSupportedError` at setup if given a SpiralDB database, so give them
 another database such as Delta (ITL-1540). If a built-in observer cannot encode or write
 an event, the failure is logged, the run continues, the summary counts the lost events
 per observer kind in `lost_observer_events`, and one `ObserverEventsLostWarning` is
@@ -277,8 +277,9 @@ refused. PostgreSQL also refuses column names and explicit table identifiers lon
 63 bytes, which it would truncate (`UnstorableTableNameError` for a table).
 SQLite and PostgreSQL stores generate table names within 63 bytes from the node's
 path, using a readable hint and a digest of the full path. A database on
-`SpiralDBConnector` refuses every write for now (`SpiralDBWriteNotSupportedError`): Orcapod
-reads SpiralDB only. The full list,
+`SpiralDBConnector` refuses every write (`SpiralDBWriteNotSupportedError`) unless it is opened
+writable, `SpiralDBConnector(..., writable=True)`: see
+[SpiralDB as a Job's Database](spiraldb-database.md). The full list,
 type by type, is [Data types per database](../reference/database-types.md).
 
 Orcapod's own stored tables hold such columns. A function node's result table holds
@@ -292,7 +293,8 @@ is attached to them, before anything runs:
 - every side-effect node, on SQLite;
 - every operator node with caching on (`CacheMode.LOG` or `REPLAY`), on SQLite: the SQLite
   connector has no column type for a timestamp (adding one is ITL-1482);
-- every node that stores anything, on SpiralDB.
+- every node that stores anything, on a plain SpiralDB connector (a writable SpiralDB database
+  keeps them all).
 
 An operator cache or cached source on a SQL connector is also refused when it is written, before
 anything is stored, if one of its own columns has a type or name the connector does not store. On
@@ -456,6 +458,31 @@ print(job_c.nodes["bmi"].as_table().num_rows)
 ```
 
 Every job also carries its blueprint as `job.pipeline`.
+
+## Job graph limitations
+
+Orcapod refuses to build a job graph when distinct steps would share an execution vertex (ITL-1767).
+This includes a direct self-join alongside a join of two slots bound to the same source, or the
+same function pod applied to both slots. Put the conflicting steps in separate jobs or use just
+one form in the job.
+
+Within one pipeline or job, a node hash names one node: two distinct nodes with one node
+hash are refused, never told apart. A step's inputs are fixed while a live pipeline or job
+holds it as a captured input, or as an upstream of one: setting its `upstreams` to other
+streams raises `InconsistentSourceError` (following such a change is ITL-1847); build a new
+step for the new inputs. The setter of a pipeline's or job's own compiled step
+(`job.nodes[label].upstreams`) still works as before. The same rule holds wherever nodes reach a compiled graph: adding to `job.dag` a node
+whose node hash another of its nodes holds, `job.as_pipeline()` of a job whose steps would
+give two nodes one node hash, and loading a saved file in which two distinct nodes share one
+node hash all raise `InconsistentSourceError`.
+
+The compiled graph is `job.dag` (or `pipeline.dag`), a `CompiledDAG`, which is an `OrcaDAG`;
+`job.dag.nodes()` is a `CompiledNodeView`. `job.nodes[label]` gives a node by its label. A
+pipeline or job has no `graph` attribute. `node in job.dag` answers for the
+DAG's own nodes; for any other node, stream or invocation object it raises
+`UndefinedGraphMembershipError`, since membership of a node object is not defined yet
+(ITL-1559): look the node up by label instead.
+
 
 ## Seeing the graph
 

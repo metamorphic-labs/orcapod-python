@@ -819,13 +819,19 @@ def _relayout(
     an override changes.
     """
     tag_columns, _ = stream.keys()
-    return ArrowTableStream(_relayout_table(stream, overrides), tag_columns=tag_columns)
+    return ArrowTableStream._from_derived_table(
+        _relayout_table(stream, overrides), tag_columns=tag_columns
+    )
 
 
 def _stream_hash(stream: StreamProtocol) -> str:
     """Return the content hash of ``stream``'s full table."""
     table = stream.as_table(columns={"source": True, "system_tags": True})
-    return ArrowTableStream(table, tag_columns=stream.keys()[0]).content_hash().to_hex()
+    return (
+        ArrowTableStream._from_derived_table(table, tag_columns=stream.keys()[0])
+        .content_hash()
+        .to_hex()
+    )
 
 
 class TestContentHashes:

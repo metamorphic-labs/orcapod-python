@@ -20,6 +20,10 @@ dependencies -- it sits at the root of the computational graph. Key properties:
 
 ### Concrete source types
 
+Names beginning with `_` are reserved for Orcapod. Rename or drop any such columns
+before passing data or a schema to a source. If you have the original stream,
+`stream.as_table()` gives you the user-facing columns for a new source.
+
 All sources follow the same pattern: convert input data to a PyArrow Table, then pass it
 through `SourceStreamBuilder` which handles enrichment (provenance columns, system tags,
 hashing) and produces the final immutable stream.
@@ -100,6 +104,20 @@ must be unbound. Rebinding or unbinding a slot blocks recording until all
 original bindings are restored. InconsistentSourceError names the changed
 slots. Restore the original bindings or build a new job. A job can compile
 and run with its replacement bindings. ITL-1559 tracks capture after rebinding.
+
+A slot holds one source object. Read a source either through an explicit slot
+(`SourceNode.from_stream(source, name="units")`) or directly, never both in one pipeline
+or job: the capture that brings the second form raises `InconsistentSourceError`, under
+the same name or another, and also when the slot takes the source's own name
+(`SourceNode.from_stream(source)`). Likewise, two slots that would have one node hash are
+refused: an explicit slot `units` and another source object named `units`, or a source and
+the slot another pipeline's compile built over it (`other_pipeline.nodes["units"]`). The
+capture that brings the second one raises `InconsistentSourceError`. For two sources, read
+the source through one of them, or give the second its own slot name
+(`SourceNode.from_stream(other, name="units_2")`). For another pipeline's compiled slot,
+which keeps its name, capture the source itself in its place, or read every use through one
+slot declared from the source (`SourceNode.from_stream(source, name="units_2")`). Until source equivalence is
+defined (ITL-1553), a slot holds one source object.
 
 An output stream returned by a run uses the slot bindings that were in effect when
 its rows were produced. Binding any slot that feeds it makes that output stale,
@@ -379,6 +397,9 @@ categorical column) is not a dictionary column: it is a library value, stored an
 (see [Arrays and other library values](arrays.md)), and is accepted. Supporting
 dictionary-encoded columns themselves is future work (ITL-1277).
 
+`DataFrameSource` uses Polars to infer the columns of Python inputs and checks the
+resulting column names for reserved names.
+
 ### A bare list of key/value structs is a dict
 
 A `dict[K, V]` column is stored as a list of structs with the two fields `key` and `value`,
@@ -539,19 +560,28 @@ from the saved login. With neither, Orcapod raises `SpiralDBSignInError` instead
 the client start a sign-in. A saved login that has expired is not detected: the client may
 then print a sign-in prompt and wait. Stop it and run `uv run spiral login` again.
 
-Orcapod only reads SpiralDB for now. Writing a SpiralDB table (`SpiralDBConnector`, or a job
-whose database is on one) raises `SpiralDBWriteNotSupportedError`; store a job's results in
-another database, such as `DeltaTableDatabase`.
+The SpiralDB sources of one process that use one service address and one sign-in share one
+spiral-sdk client, and a dataset's schema table is read once for each of its versions: a new
+source of an already-read dataset opens the schema table to see its version, and reads it
+again only when the version moved. A changed environment or saved login, or a client one of
+whose calls failed, gives the next new source a new client. Closing a source affects no other;
+the client goes with the last source that uses it, and a forked process starts with none.
 
-To find the tables of a project and their key columns:
+A plain `SpiralDBConnector` only reads: a write through it (or a job whose database is on
+one) raises `SpiralDBWriteNotSupportedError`. A job can keep its tables in SpiralDB through
+a writable SpiralDB database, `SpiralDBConnector(..., writable=True)`: see
+[SpiralDB as a Job's Database](spiraldb-database.md).
+
+Replace the example project, dataset and table names with identifiers you can access.
+To find the tables of a dataset and their key columns:
 
 <!-- docs-test: skip -->
 ```python
 from orcapod.databases import SpiralDBConnector
 
-with SpiralDBConnector("edi-sample-v1-855632") as spiral:
+with SpiralDBConnector("my-project-123456", dataset="my_dataset") as spiral:
     print(spiral.get_table_names())
-    print(spiral.get_pk_columns("session"))
+    print(spiral.get_pk_columns("sensor_reading"))
 ```
 
 The table's key columns become the tag columns, and every other column is a data column:
@@ -560,10 +590,9 @@ The table's key columns become the tag columns, and every other column is a data
 ```python
 from orcapod.sources import SpiralDBTableSource
 
-sessions = SpiralDBTableSource("edi-sample-v1-855632", "session")
-experiments = SpiralDBTableSource("edi-sample-v1-855632", "experiment")
-print(sessions.output_schema())
-sessions.as_df()  # also as_polars_df(), as_pandas_df(), as_lazy_frame(), as_table()
+readings = SpiralDBTableSource("my-project-123456", "sensor_reading", dataset="my_dataset")
+print(readings.output_schema())
+readings.as_df()  # also as_polars_df(), as_pandas_df(), as_lazy_frame(), as_table()
 ```
 
 Things to know about Spiral tables:
@@ -581,12 +610,12 @@ Things to know about Spiral tables:
 - **Source identity.** A Spiral source is identified by where its table is, never by its
   rows. The default `source_id` is `spiraldb_table_v1:<project id>.<dataset>.<table>@<Spiral
   table id>`, for example
-  `spiraldb_table_v1:edi-tutorial-v1-841226.default.session@table_Jo7J0lpkLcOM`. The table id is
+  `spiraldb_table_v1:my-project-123456.my_dataset.sensor_reading@table_example12345`. The table id is
   SpiralDB's own, so tables with the same name in different projects stay apart, and a table
   that is dropped and created again under the same name is a different source: nothing
   recorded for the old table is reused. A renamed table also gets a new `source_id`.
 - **Record identity.** A row is identified by its primary key: its record ID is the
-  canonical JSON of its key columns (`{"session_id":"s1"}`). A row keeps its record ID when
+  canonical JSON of its key columns (`{"sensor_id":106,"site_id":2,"timestamp":0}`). A row keeps its record ID when
   other rows are added, and has
   the same one whichever read returned it.
 
@@ -595,7 +624,10 @@ Things to know about Spiral tables:
 Building a `SpiralDBTableSource` reads no rows. It reads the table's schema, key columns and
 table id, which takes about a second whatever the table's size. `output_schema()`, `keys()`,
 `content_hash()` and `pipeline_hash()` read no rows either. Rows are read when you ask for
-them, and every read scans the table again:
+them, and every read scans the table again. What the build read about the table (the table
+of the pinned version, its schema and its recorded schema) is kept and reused, so a read
+makes no metadata round trip and reads only the pinned version; a check
+([What a source does at a run](#what-a-source-does-at-a-run)) reads the metadata again:
 
 - `iter_data()` and a pipeline job hand the rows on in batches of at most `batch_rows`
   rows (default 8,192). SpiralDB sends a scan in batches that follow its stored fragments,
@@ -609,9 +641,11 @@ Orcapod applies to the rows it receives, and then the limit):
 
 <!-- docs-test: skip -->
 ```python
-first = SpiralDBTableSource("edi-tutorial-v1-841226", "spike_event", limit=1000)
-unit = SpiralDBTableSource(
-    "edi-tutorial-v1-841226", "spike_event", where={"unit_id": 106}
+first = SpiralDBTableSource(
+    "my-project-123456", "sensor_reading", dataset="my_dataset", limit=1000
+)
+sensor = SpiralDBTableSource(
+    "my-project-123456", "sensor_reading", dataset="my_dataset", where={"sensor_id": 106}
 )
 print(first.row_count_estimate)  # rows in the whole table; reads every key to count them
 ```
@@ -624,14 +658,42 @@ print(first.row_count_estimate)  # rows in the whole table; reads every key to c
 - `asof=` reads the table as of an earlier version, and keeps reading it. Without it, a
   source reads the version the table had when the source was built, in every read, until a
   run finds a newer one (see [What a source does at a run](#what-a-source-does-at-a-run)):
-  `head()`, `as_table()` and the preview outside a run never move it.
+  `head()`, `as_table()` and the preview outside a run never move it. To know, outside a
+  run, whether the reads are behind the table: `source.pinned_version` is the version every
+  read scans, and `source.has_newer_version()` says whether the table has a newer one (one
+  metadata lookup; it reads no row and moves nothing). `check_for_new_data()`, which every
+  run calls first, moves the pin. `head()` and the preview never ask.
+
+**Reading only the columns a selection keeps.** A column selection placed directly on the
+source (`select_data_columns`, `drop_data_columns`, `select_columns`, `drop_columns`, or the
+selection a function pod adds before itself for columns it does not take) asks SpiralDB for
+the columns it keeps, so a wide column it drops (images, long arrays) is never transferred.
+Every tag column, every key column and the columns of a `where` condition are still read.
+This is only how the rows are read: the result, its hashes, schema and record ids are those
+of the whole read followed by the selection. In a pipeline job, a source node reads only
+the columns its steps keep when every step that reads it directly is a `select_data_columns`
+or `select_columns` (several such steps read the union of their columns); any other step on
+the source (a drop, a join, a function pod given the source's every column) means the whole
+table is read. With `run_async()`, the narrowed rows are read and sent batch by batch, as a
+whole read's are: the first row reaches the next step before the scan ends, and one batch
+is held at a time. The job's rows, stored rows, hashes and stored paths are the same either way.
+The source node's own output, as an orchestrator collects it (`node_outputs`), still stands
+for every column: reading it whole (its `as_table()`, its rows, or any read that needs the
+columns the selections left out) reads the source again, whole, the first time, and so
+transfers those columns after all. That read is of the version the run used, also after
+a later check or run has pinned a newer version, so it gives the rows a whole read gave
+when the run made the output. Describing that output reads nothing: its keys, schemas,
+hashes, `explain()` and a `head(0)` that asks for no row hash, and a step built on it reads only when its own rows
+are read.
 
 **The row cap.** One read returns at most `max_rows` rows (default 100,000). A read that
 would return more raises `SourceTooLargeError`, which says so and gives the ways out:
 `limit=`, `where=`, or a larger `max_rows` (`max_rows=None` removes the cap). When nothing
 but `limit=` bounds the read, the source decides before it hands on any row, by counting the
 table's keys. SpiralDB keeps no row count of a keyed table, so the count is a read of one key
-column; it stops one past the cap and is remembered for the version. The cap is there
+column; it stops one past the cap and is remembered for the version. `as_table()` hands on no
+row before it ends, so it does not count first: it reads at most one row past the cap and
+raises the same error. The cap is there
 because a pipeline job keeps every row it processes in memory, about 5 KB per row for each
 node, so 100,000 rows cost about 0.5 GB per node. A table of millions of rows can be iterated
 with `max_rows=None`, but it cannot yet be run through a job on a laptop.
@@ -642,12 +704,12 @@ rows, in one scan to which the row cap does not apply, so a table of any size ca
 at; `head(n)` reads `n`. The preview shows the rows it read in tag order (it asks for
 `sort_by_tags`, as does `head(columns={"sort_by_tags": True})` or `all_info=True`): the rows
 read, sorted, not the first `n` of the table in tag order. The header line says what is
-shown, for example `SpiralDBTableSource[spike_event] — 10 rows read, sorted by tags, of
-about 63,349` (the table's row count, from its keys; above 100,000 rows, or `max_rows` when
+shown, for example `SpiralDBTableSource[sensor_reading] — 10 rows read, sorted by tags, of
+about 25,000` (the table's row count, from its keys; above 100,000 rows, or `max_rows` when
 that is smaller, it says `of more than 100,000`), `all 4 rows, sorted
 by tags` when the source reads no more than that, or `10 matching rows read, sorted by tags
-(where unit_id=106); the table has about 63,349 rows` with `where=`. The unsorted `head()`
-says `first 10 rows of about 63,349`. Tag columns come first, and the line above the table
+(where sensor_id=106); the table has about 25,000 rows` with `where=`. The unsorted `head()`
+says `first 10 rows of about 25,000`. Tag columns come first, and the line above the table
 names them. To see more rows, use `as_df()` with a `limit=` or `where=` source.
 
 **Restrictions are not part of identity.** `where`, `limit` and `asof` choose rows of the
@@ -663,11 +725,11 @@ sent downstream during a run are only the rows that run read.
 `source.where(column=value, ...)` returns a new source on the same table that reads only the
 rows in which every named column equals its value. Several conditions can be given in one
 call, as keywords or as a mapping, or across chained calls:
-`events.where(unit_id=106, session_index=2)` and
-`events.where(unit_id=106).where(session_index=2)` are the same restriction, reading the
+`readings.where(sensor_id=106, site_id=2)` and
+`readings.where(sensor_id=106).where(site_id=2)` are the same restriction, reading the
 same rows. The conditions are a `Condition` (`orcapod.types`): `where(...)` builds one with
 `Condition.of(...)`, which takes the same arguments, and a `Condition` built beforehand can be
-given instead (`events.where(Condition.of(unit_id=106, session_index=2))`). A source
+given instead (`readings.where(Condition.of(sensor_id=106, site_id=2))`). A source
 restricted by a condition, a `limit=`, or both is **restricted**. Every source states its
 restriction through two read-only properties: `condition` (the empty `Condition` when it
 reads every row) and `row_limit` (`None` without a limit).
@@ -686,9 +748,9 @@ when it has none.
 from orcapod import col
 
 hour = 3_600_000_000
-first_hour = events.where(col("timestamp") >= 0, col("timestamp") < hour)
-second_hour = events.where(col("timestamp") >= hour, col("timestamp") < 2 * hour)
-one_unit = first_hour.where(unit_id=106)  # a range and an equality
+first_hour = readings.where(col("timestamp") >= 0, col("timestamp") < hour)
+second_hour = readings.where(col("timestamp") >= hour, col("timestamp") < 2 * hour)
+one_sensor = first_hour.where(sensor_id=106)  # a range and an equality
 ```
 
 Ranges and equalities all must hold, on one column or several, given in one call or across
@@ -722,7 +784,7 @@ A restriction is not an operator:
   still keeps its record ID. It adds no node, so a job bound to a restricted source is the
   same job, run over fewer rows.
 
-Use a restriction to work on part of a table (one subject, one session) with the pipeline you
+Use a restriction to work on part of a table (one sensor, one site) with the pipeline you
 will later run on all of it: results computed under the restriction are stored under the same
 identities and reused by the full run. Use an operator when selecting rows is part of what
 the pipeline computes. Restrict on tag (key) columns where you can; a condition on a data
@@ -743,14 +805,18 @@ selection lives:
 ```python
 from orcapod import col
 
+readings = SpiralDBTableSource(
+    "my-project-123456", "sensor_reading", dataset="my_dataset", source_id="readings"
+)
+
 # Exploring: the source reads only these rows; no step is added and no hash moves.
-explore = events.where(unit_id=106, session_index=2)
+explore = readings.where(sensor_id=106, site_id=2)
 
 # The pipeline: the same selection as a step, part of every downstream identity.
-kept = events.filter(unit_id=106, session_index=2)
+kept = readings.filter(sensor_id=106, site_id=2)
 
 # Use a filter for conditions such as is_in that where cannot apply.
-late = events.filter(col("spike_time_us") >= 1_000_000, col("unit_id").is_in([106, 107]))
+late = readings.filter(col("timestamp") >= 1_000_000, col("sensor_id").is_in([106, 107]))
 ```
 
 A filter directly over a source reads every row the source reads (the whole table, or what
@@ -760,7 +826,7 @@ pushed into the source. `where` reads only the matching rows. On a large table, 
 above apply to the source. This holds for equalities on integer, string, bytes, bool, date and
 timestamp columns, on a source without a `limit`. With a `limit` it does not: the source
 reads the first rows that match the `where`, so the `filter` sees other rows than it would
-over the source alone (with `limit=2` and unit ids `[1, 2, 2]`, `filter(unit_id=2)` alone
+over the source alone (with `limit=2` and sensor ids `[1, 2, 2]`, `filter(sensor_id=2)` alone
 keeps one row, the `where` and the `filter` together keep two). On a float column it does
 not either when the value is `0.0`: `where` matches by the table system's equality (`0.0`
 does not match `-0.0`), `filter` by Orcapod's (it does), so `where` can drop rows the `filter`
@@ -768,31 +834,33 @@ alone would keep. For such a value, use `filter` on its own.
 
 <!-- docs-test: skip -->
 ```python
-events = SpiralDBTableSource("my-project-123456", "spike_event", source_id="spikes")
-one_unit = events.where(unit_id=106)  # or events.where({"unit_id": 106})
-one_session = one_unit.where(session_index=2)  # conditions add up
-same_session = events.where(unit_id=106, session_index=2)  # both in one call
-print(one_session.condition)
-# unit_id=106, session_index=2
-print(one_session.row_limit)
+readings = SpiralDBTableSource(
+    "my-project-123456", "sensor_reading", dataset="my_dataset", source_id="readings"
+)
+one_sensor = readings.where(sensor_id=106)  # or readings.where({"sensor_id": 106})
+one_site = one_sensor.where(site_id=2)  # conditions add up
+same_site = readings.where(sensor_id=106, site_id=2)  # both in one call
+print(one_site.condition)
+# sensor_id=106, site_id=2
+print(one_site.row_limit)
 # None
 
-assert same_session.to_config() == one_session.to_config()
-assert one_unit.content_hash() == events.content_hash()
-job.bind(sources={"spikes": one_unit})  # the slot the unrestricted source fills
+assert same_site.to_config() == one_site.to_config()
+assert one_sensor.content_hash() == readings.content_hash()
+job.bind(sources={"readings": one_sensor})  # the slot the unrestricted source fills
 summary = job.run()
 print(summary.conditions)
-# {'spikes': Condition.of({'unit_id': 106})}
+# {'readings': Condition.of({'sensor_id': 106})}
 print(summary.restricted_source_ids)
-# {'spikes': 'spikes'}
+# {'readings': 'readings'}
 ```
 
 (This sample needs a SpiralDB project, so it is not run with the documentation; `job` is a
-job built over `events`, whose slot is named by the source id.)
+job built over `readings`, whose slot is named by the source id.)
 
 To restrict on two columns, pass separate equality keywords such as
-`events.where(unit_id=106, session_index=2)`. Combining comparisons as
-`(col("unit_id") == 106) and (col("session_index") == 2)` raises `TypeError`.
+`readings.where(sensor_id=106, site_id=2)`. Combining comparisons as
+`(col("sensor_id") == 106) and (col("site_id") == 2)` raises `TypeError`.
 When building a `Condition` to pass to `where()`, combine parenthesized equalities with `&`.
 
 ```python
@@ -800,13 +868,13 @@ from orcapod import col
 from orcapod.types import Condition
 
 try:
-    Condition.of((col("unit_id") == 106) and (col("session_index") == 2))
+    Condition.of((col("sensor_id") == 106) and (col("site_id") == 2))
 except TypeError as error:
     print(str(error).split(".")[0])
 # Condition has no truth value
 
-both = (col("unit_id") == 106) & (col("session_index") == 2)
-assert both == Condition.of(unit_id=106, session_index=2)
+both = (col("sensor_id") == 106) & (col("site_id") == 2)
+assert both == Condition.of(sensor_id=106, site_id=2)
 ```
 
 A date or a time written as text is converted explicitly, with the function of its column's
@@ -872,7 +940,7 @@ print(Condition.of(day=day, started=started, recorded=recorded))
   two 01:30 of a daylight-saving overlap (`fold`) are two. This equality decides whether two
   restrictions are one restriction (for the one-restriction rule above); it does not decide
   which rows a source returns.
-  `str(condition)` (or `condition.text()`) reads `unit_id=106, session_index=2`, and
+  `str(condition)` (or `condition.text()`) reads `sensor_id=106, site_id=2`, and
   `condition.equalities` maps each column to its value. A `Condition` has a Python hash,
   consistent with that equality, so it can be a dictionary key or a set member; it never
   enters an Orcapod source or pipeline hash.
@@ -932,30 +1000,29 @@ type, never null:
 
 <!-- docs-test: skip -->
 ```python
-spikes = SpiralDBTableSource(
-    "edi-tutorial-v1-841226", "spike_event", tags_as_data={"timestamp": "spike_time_us"}
+readings = SpiralDBTableSource(
+    "my-project-123456",
+    "sensor_reading",
+    dataset="my_dataset",
+    tag_only_columns=True,
+    tags_as_data={"timestamp": "reading_time"},
 )
-unit_key = [
-    "spike_extraction_hash", "subject_id", "session_start_datetime",
-    "recording_index", "probe_index", "unit_id",
-]
-per_unit = spikes.group_by(unit_key)
-print(per_unit.keys())
-# (('spike_extraction_hash', 'subject_id', 'session_start_datetime', 'recording_index', 'probe_index', 'unit_id'), ('spike_amplitude_uv', 'spike_time_us'))
+per_sensor = readings.group_by(["sensor_id", "site_id"])
+print(per_sensor.keys())
+# (('sensor_id', 'site_id'), ('temperature', 'reading_time'))
 ```
 
-`per_unit` has one row per unit, and its `spike_time_us` list is in time order: `group_by`
-orders the members of a group by the tags outside the group key, and on the full unit key
-the only such tag is `timestamp`. The `timestamp` tag itself is dropped, as `group_by` drops
-every tag outside the key; its copy `spike_time_us` is data and stays. `group_by(["unit_id"])` alone sorts by
-`spike_extraction_hash`, subject, session, recording, probe, then `timestamp`, so time order
-holds only within one session and probe; group on the full unit key.
+The example table is keyed by `sensor_id`, `site_id` and `timestamp` and stores `temperature`.
+`per_sensor` has one row per sensor and site. `group_by` orders the members by `timestamp`,
+the only tag outside the group key. It drops the `timestamp` tag and keeps its copy as the
+time-ordered `reading_time` list. Grouping by `sensor_id` alone would order the members by
+`site_id` and then `timestamp`, so time order would hold only within a site.
 
 The copies are data columns, so they are part of the schema, the `content_hash` and the
 `pipeline_hash`; the mapping itself is part of the `content_hash` too, because two mappings
 can give the same schema while the copy holds different values. The `source_id` and every
 row's record id are the same as without the option. Compared with
-`DerivedSource(spikes, tags_as_data=...)`, which reads the whole table as soon as its schema
+`DerivedSource(readings, tags_as_data=...)`, which reads the whole table as soon as its schema
 or rows are asked for (building a job asks for the schema), the option keeps a Spiral source,
 whose schema is known without a scan.
 
@@ -995,7 +1062,9 @@ every depth and metadata. The name is reserved, and listings leave it out.
   and dataset, how many tables, and a digest of their rows. When it is missing or does not
   fit, every read that opens a table of the dataset raises `TableSchemaError`, and so does a
   schema table that cannot be read. A connector's table handle that has already read one
-  version keeps the schema it read it with.
+  version keeps the schema it read it with, and so does a `SpiralDBTableSource`: it reads
+  the record when it is built and at each check, and refuses every read after a check that
+  raised `TableSchemaError`, until a check accepts the table again.
 - **Joins are type strict.** A key column that is `T` in a recorded table and `T | None` in one
   that is not is an error, not a conversion.
 
@@ -1241,10 +1310,8 @@ and neither does a source's own `run()` outside a job (`source.run()` does what
 | `DerivedSource` | over a source, checks it; reads the origin's rows again when the origin's modified time moved since this source read them (a source that took in new data, a job node that ran again); holds the new rows if they changed; one that holds no rows (over a job node that had not run) moves when its origin's time moves |
 | `SourceProxy` | checks the source bound to it; its modified time follows that source's, and binding or unbinding moves it |
 
-Rows read again are compared with the rows read before, as read from the table or file
-(every column, a `system_tag_columns` column too), value by value, with a
-NaN equal to a NaN (and -0.0 equal to 0.0), so a table holding a NaN is not a change at every
-check. A check that raises part way changes nothing, so the next run checks again.
+A check compares every column from the original table or file, value by value. NaN equals
+NaN and -0.0 equals 0.0 for this comparison. A check that raises part way changes nothing, so the next run checks again.
 
 Row order follows the source's record id rule (developer, November 14, 2026). Without
 key columns a row's record id is its position: a change of row order is a change, so
@@ -1264,7 +1331,13 @@ only the table's metadata.
 A table or file whose columns changed (a CSV file's types are inferred again on each read,
 so a null in a column that had none is a change of type), a table that is gone or empty, or a
 SpiralDB table dropped and created again, fails the check: the source's schema and table are
-part of its identity, so build a new source to read it. A column that loses its nulls keeps
+part of its identity, so build a new source to read it. A SpiralDB source whose check failed
+this way (or because the table is gone) refuses every read after it too, before scanning; a
+source built with `asof` is checked the same way, and its pin never moves. A SpiralDB read
+outside a run
+(`as_table()`, `iter_data()`, `head()`) makes no lookup of its own: it reads the pinned
+version of the table the source was built on, and finds a replaced table only at the next
+check. A column that loses its nulls keeps
 its nullable type (where nullability is inferred from the rows: a CSV file read without
 `schema=`, a database whose connector gives no column information), so it is not a
 change of columns.

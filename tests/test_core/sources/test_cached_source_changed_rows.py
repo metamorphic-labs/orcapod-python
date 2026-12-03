@@ -46,6 +46,7 @@ from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.sources import ArrowTableSource, CachedSource, CSVSource, DerivedSource
 from orcapod.system_constants import SOURCE_DB_SCHEMA_VERSION, constants
+from tests.test_core.sources.cache_versions import with_custom_provenance
 
 ORCHESTRATORS = {"sync": SyncPipelineOrchestrator, "async": AsyncPipelineOrchestrator}
 
@@ -827,22 +828,16 @@ class _ReorderedDeliverySource(ArrowTableSource):
 def test_a_clean_cache_accepts_a_sorted_first_delivery(custom_tags: bool) -> None:
     """An adapter reordering a delivery still identifies the generated record ID."""
     table = pa.table({"id": [1, 2], "value": [10, 20]})
-    system_tags: list[str] = []
-    if custom_tags:
-        system_tags = ["record_id::custom", "source_id::custom"]
-        for name, value in zip(
-            system_tags, ["constant", "arrow_table_v1:sorted_readings"], strict=True
-        ):
-            table = table.append_column(
-                pa.field(name, pa.large_string(), nullable=False),
-                pa.array([value, value], pa.large_string()),
-            )
     source = _ReorderedDeliverySource(
         table,
         record_id_columns="id",
         source_id="sorted_readings",
-        system_tag_columns=system_tags,
     )
+    if custom_tags:
+        with_custom_provenance(
+            source,
+            {"record_id::custom": "constant", "source_id::custom": source.source_id},
+        )
     database = InMemoryArrowDatabase()
     cached = source.cached(database)
     assert cached.as_table().equals(source.as_table())
@@ -860,20 +855,14 @@ def test_a_source_adapter_can_cache_custom_provenance_without_a_generated_id(
     tmp_path: Path, store: str, suffix: str
 ) -> None:
     """A custom provenance token can describe more than one distinct row."""
-    provenance = [f"source_id::{suffix}", f"record_id::{suffix}"]
     table = pa.table({"id": [1, 2], "value": [10, 20]})
-    for name, value in zip(
-        provenance, ["arrow_table_v1:readings", "shared"], strict=True
-    ):
-        table = table.append_column(
-            pa.field(name, pa.large_string(), nullable=False),
-            pa.array([value, value], pa.large_string()),
-        )
-    source = ArrowTableSource(
-        table,
-        record_id_columns="id",
-        source_id="readings",
-        system_tag_columns=provenance,
+    provenance = {
+        f"source_id::{suffix}": "arrow_table_v1:readings",
+        f"record_id::{suffix}": "shared",
+    }
+    source = with_custom_provenance(
+        ArrowTableSource(table, record_id_columns="id", source_id="readings"),
+        provenance,
     )
 
     class CustomProvenanceSource:
@@ -1349,26 +1338,21 @@ def test_a_custom_record_id_like_tag_cannot_mask_a_changed_row(
                 pa.field("session", pa.int64()),
                 pa.field("value", pa.float64()),
                 pa.field("count", pa.int64()),
-                pa.field(name, pa.large_string(), nullable=False),
             ]
         )
-        row = {"subject": "s1", "session": 1, "value": value, "count": 10, name: tag}
-        system_tags = [name]
+        row = {"subject": "s1", "session": 1, "value": value, "count": 10}
+        custom = {name: tag}
         if source_tag is not None:
-            schema = schema.append(
-                pa.field(source_tag, pa.large_string(), nullable=False)
-            )
-            row[source_tag] = "arrow_table_v1:readings"
-            system_tags.append(source_tag)
+            custom[source_tag] = "arrow_table_v1:readings"
         table = pa.Table.from_pylist([row], schema=schema)
-        return ArrowTableSource(
+        source = ArrowTableSource(
             table,
             tag_columns=["subject", "session"],
             tag_only_columns=True,
             record_id_columns=["subject", "session"],
-            system_tag_columns=system_tags,
             source_id="readings",
-        ).cached(cache)
+        )
+        return with_custom_provenance(source, custom).cached(cache)
 
     first = cached(1.0, "before")
     assert _presented(first) == ROWS[:1]

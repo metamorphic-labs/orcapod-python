@@ -980,6 +980,8 @@ def _builder_table() -> pa.Table:
 
 @case("schema", "source_stream_builder")
 def schema_source_stream_builder() -> dict[str, Any]:
+    from orcapod.system_constants import constants
+
     # SourceStreamBuilder is not public API; the issue names it as a pinned call site.
     from orcapod.core.sources.stream_builder import SourceStreamBuilder
 
@@ -1003,7 +1005,13 @@ def schema_source_stream_builder() -> dict[str, Any]:
         out[f"{variant}.schema_hash"] = result.schema_hash
         out[f"{variant}.table_hash"] = result.table_hash.to_string()
         out[f"{variant}.source_id"] = result.source_id
-        out[f"{variant}.system_tag_columns"] = list(result.system_tag_columns)
+        out[f"{variant}.system_tag_columns"] = [
+            name
+            for name in result.stream.as_table(
+                columns={"system_tags": True}
+            ).column_names
+            if name.startswith(constants.SYSTEM_TAG_PREFIX)
+        ]
         out.update(_prefixed(variant, stream_summary(result.stream)))
     return out
 
@@ -2052,6 +2060,60 @@ def pipeline_join_pod() -> dict[str, Any]:
     out = _prefixed("join", stream_summary(joined))
     out.update(_prefixed("pod", stream_summary(golden_adjust.pod(joined))))
     return out
+
+
+def tied_join_sources() -> tuple[Any, Any, Any, Any, Any]:
+    """Build two matching rows in each branch of the tied Join review example."""
+    from orcapod.sources import ArrowTableSource
+
+    table = pa.Table.from_arrays(
+        [pa.array([1, 2]), pa.array([3, 4])],
+        schema=pa.schema(
+            [pa.field("k", pa.int64(), False), pa.field("l", pa.int64(), False)]
+        ),
+    )
+
+    def source(name: str) -> Any:
+        return ArrowTableSource(table, tag_columns=["k", "l"], source_id=name)
+
+    return source("0"), source("a"), source("b"), source("c"), source("z")
+
+
+def _join_entry_ids_and_system_tags(stream: Any) -> dict[str, Any]:
+    """Pin the provenance fields of each row and the entry ID hashed from them."""
+    from orcapod.contexts import get_default_arrow_hasher
+    from orcapod.core.row_ids import entry_id
+    from orcapod.system_constants import constants
+
+    hasher = get_default_arrow_hasher()
+    out: dict[str, Any] = {}
+    for tag, data in stream.iter_data():
+        row = _row_key(tag.as_dict())
+        for name, value in tag.as_dict(columns={"system_tags": True}).items():
+            if name.startswith(constants.SYSTEM_TAG_PREFIX):
+                out[f"row[{row}].{name}"] = _jsonable(value)
+        out[f"row[{row}].entry_id"] = entry_id(hasher, tag, data).to_string()
+    return out
+
+
+@case("pipeline", "tied_join")
+def pipeline_tied_join() -> dict[str, Any]:
+    """Two equal-schema inputs preserve their system tags and row identities."""
+    from orcapod.operators import Join
+
+    _, a, b, _, _ = tied_join_sources()
+    return _join_entry_ids_and_system_tags(Join()(a, b))
+
+
+@case("pipeline", "tied_join_diamond")
+def pipeline_tied_join_diamond() -> dict[str, Any]:
+    """An outer tie keeps the two inner branches' provenance bundles intact."""
+    from orcapod.operators import Join
+
+    shared, a, b, c, z = tied_join_sources()
+    return _join_entry_ids_and_system_tags(
+        Join()(Join()(shared, a, z), Join()(shared, b, c))
+    )
 
 
 @case("pipeline", "merge_join", provisional=("MergeJoin",))
@@ -3505,20 +3567,16 @@ def pipeline_tagless_producerless_stream() -> dict[str, Any]:
     def table(record_ids: list[str], xs: list[int]) -> pa.Table:
         return pa.table(
             [pa.array(record_ids, pa.string()), pa.array(xs, pa.int64())],
-            names=["record_id", "x"],
+            names=["_tag_record_id", "x"],
         )
 
     rows = table(["b", "c", "a"], [1, 2, 3])
     reordered = table(["c", "a", "b"], [2, 3, 1])
     return {
-        "as_given": ArrowTableStream(
-            rows, tag_columns=[], system_tag_columns=["record_id"]
-        )
+        "as_given": ArrowTableStream._from_derived_table(rows)
         .content_hash()
         .to_string(),
-        "reordered": ArrowTableStream(
-            reordered, tag_columns=[], system_tag_columns=["record_id"]
-        )
+        "reordered": ArrowTableStream._from_derived_table(reordered)
         .content_hash()
         .to_string(),
     }

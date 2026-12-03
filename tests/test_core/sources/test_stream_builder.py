@@ -9,7 +9,7 @@ import pytest
 
 from orcapod.core.sources.stream_builder import SourceStreamBuilder, SourceStreamResult
 from orcapod.core.sources.arrow_table_source import ArrowTableSource
-from orcapod.errors import RowIdentifierError
+from orcapod.errors import InputValidationError, RowIdentifierError
 
 
 class TestSourceStreamBuilder:
@@ -24,6 +24,21 @@ class TestSourceStreamBuilder:
         table = pa.table({"id": pa.array([1, 2]), "x": pa.array([10, 20])})
         result = builder.build(table, tag_columns=["id"], kind_part="arrow_table_v1")
         assert isinstance(result, SourceStreamResult)
+
+    def test_build_refuses_user_system_tags(self, builder):
+        table = pa.table({"id": [1, 2], "x": [10, 20], "_tag_user": ["a", "b"]})
+        with pytest.raises(InputValidationError, match="'_tag_user'.*reserved"):
+            builder.build(table, tag_columns=["id"], kind_part="arrow_table_v1")
+
+    def test_build_has_no_system_tag_columns_argument(self, builder):
+        table = pa.table({"id": [1, 2], "x": [10, 20]})
+        with pytest.raises(TypeError, match="system_tag_columns"):
+            builder.build(
+                table,
+                tag_columns=["id"],
+                kind_part="arrow_table_v1",
+                system_tag_columns=["x"],
+            )
 
     def test_build_stream_has_correct_row_count(self, builder):
         table = pa.table({"id": pa.array([1, 2, 3]), "x": pa.array([10, 20, 30])})
@@ -95,7 +110,7 @@ class TestSourceStreamBuilder:
         )
         assert result.stream.as_table().num_rows == 2
 
-    def test_build_drops_system_columns_from_input(self, builder):
+    def test_build_refuses_system_columns_in_input(self, builder):
         table = pa.table(
             {
                 "id": pa.array([1]),
@@ -103,9 +118,10 @@ class TestSourceStreamBuilder:
                 "__system_col": pa.array(["sys"]),
             }
         )
-        result = builder.build(table, tag_columns=["id"], kind_part="arrow_table_v1")
-        tag_schema, data_schema = result.stream.output_schema()
-        assert "__system_col" not in data_schema
+        with pytest.raises(
+            InputValidationError, match="'__system_col'.*drop them first"
+        ):
+            builder.build(table, tag_columns=["id"], kind_part="arrow_table_v1")
 
 
 class TestSourceStreamBuilderRespectsSchema:

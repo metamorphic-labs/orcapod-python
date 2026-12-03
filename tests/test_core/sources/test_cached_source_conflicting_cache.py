@@ -21,7 +21,10 @@ from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.errors import CachedSourceChangedRowError, InputValidationError
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.sources import ArrowTableSource, CachedSource
-from tests.test_core.sources.cache_versions import write_outside_the_rule
+from tests.test_core.sources.cache_versions import (
+    with_custom_provenance,
+    write_outside_the_rule,
+)
 
 ORCHESTRATORS = {"sync": SyncPipelineOrchestrator, "async": AsyncPipelineOrchestrator}
 
@@ -77,18 +80,16 @@ def _source(
     table = pa.table({name: cells[name] for name in names})
     if extra:
         table = table.append_column("extra", pa.nulls(len(rows), pa.int32()))
-    for name, value in (custom or {}).items():
-        table = table.append_column(name, pa.array([value] * len(rows), pa.string()))
-    return ArrowTableSource(
+    source = ArrowTableSource(
         table.cast(
             pa.schema([f.with_nullable(f.name == "extra") for f in table.schema])
         ),
         tag_columns=ARRANGEMENTS[arrangement]["tags"],
         tag_only_columns=True,
         source_id="readings",
-        system_tag_columns=tuple(custom or ()),
         **kwargs,
     )
+    return with_custom_provenance(source, custom or {})
 
 
 def _database(store: str, tmp_path: Path, name: str = "cache") -> Any:
@@ -508,21 +509,17 @@ def test_an_unbound_proxy_refuses_conflicts_with_a_custom_provenance_pair(
     tmp_path: Path, read: str
 ) -> None:
     def with_custom_pair(value: int) -> ArrowTableSource:
-        table = pa.table(
-            {
-                "id": [1],
-                "value": [value],
-                "record_id::custom": ["constant"],
-                "source_id::custom": ["arrow_table_v1:proxy"],
-            }
-        )
-        return ArrowTableSource(
+        table = pa.table({"id": [1], "value": [value]})
+        source = ArrowTableSource(
             table.cast(pa.schema([f.with_nullable(False) for f in table.schema])),
             source_id="proxy",
             record_id_columns="id",
             tag_columns="id",
             tag_only_columns=True,
-            system_tag_columns=["record_id::custom", "source_id::custom"],
+        )
+        return with_custom_provenance(
+            source,
+            {"record_id::custom": "constant", "source_id::custom": source.source_id},
         )
 
     db = DeltaTableDatabase(tmp_path)

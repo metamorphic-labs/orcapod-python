@@ -190,7 +190,7 @@ def test_a_stream_names_its_violating_columns_in_name_order(
     for name in columns:
         held[f"_source_{name}"] = pa.array([None, ["a"]], TOKENS)
     with pytest.raises(InputValidationError) as refused:
-        _ = ArrowTableStream(pa.table(held), tag_columns=["k"])
+        _ = ArrowTableStream._from_derived_table(pa.table(held), tag_columns=["k"])
     message = str(refused.value)
     assert message.index("'_source_x'") < message.index("'_source_y'")
 
@@ -280,7 +280,7 @@ def _shaped(
     }
     names = list(columns) if layout == "tags_first" else list(reversed(columns))
     data_tag = role == "data_tag"
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         pa.table({name: columns[name] for name in names}),
         tag_columns=["g", "k", "x"] if data_tag else ["g", "k"],
         data_tags=["x"] if data_tag else [],
@@ -334,6 +334,8 @@ def test_a_table_cut_into_chunks_is_checked_in_every_chunk() -> None:
     chunked = pa.concat_tables([one.slice(0, 1), one.slice(1, 1)])
     assert chunked.column("_source_x").num_chunks == 2
     with pytest.raises(InputValidationError, match="list level 1"):
-        _ = ArrowTableStream(chunked)
+        _ = ArrowTableStream._from_derived_table(chunked)
     # The valid first row alone, as a slice of the same table, is a stream.
-    assert ArrowTableStream(one.slice(0, 1)).as_table().num_rows == 1
+    assert (
+        ArrowTableStream._from_derived_table(one.slice(0, 1)).as_table().num_rows == 1
+    )

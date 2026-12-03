@@ -95,6 +95,8 @@ from orcapod.hooks import (
     RunStats,
 )
 
+from orcapod.semantic_types._schema_conversion import struct_dicts_for_rows
+
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
@@ -134,6 +136,9 @@ class _FunctionPodBase(TraceableBase):
         config: OrcapodConfig | None = None,
         ctx_arg_name: str | None = None,
     ) -> None:
+        output_schema = data_function.output_data_schema
+        schema_utils.require_names_not_system(output_schema.keys())
+
         super().__init__(
             label=label,
             data_context=data_context,
@@ -156,7 +161,7 @@ class _FunctionPodBase(TraceableBase):
         # Register types for schema validation, excluding ctx (not a data column).
         self.data_context.type_converter.ensure_types_registered_for_schemas(
             self.input_data_schema,
-            data_function.output_data_schema,
+            output_schema,
         )
         if self._ctx_arg_name is not None:
             warn_provisional_pod(CONTEXT_FUNCTION_POD)
@@ -399,13 +404,19 @@ class _FunctionPodBase(TraceableBase):
         Returns:
             A ``(tag, output_data)`` tuple; ``output_data`` is ``None`` if
             the function filters the data out.
+
+        Raises:
+            InputValidationError: If a returned data column uses a reserved name.
         """
         extra: dict[str, Any] = {}
         if self._ctx_arg_name is not None:
             extra[self._ctx_arg_name] = self._build_invocation_context(
                 tag, data, run_id=run_id
             )
-        return tag, self.data_function.call(data, logger=logger, **extra)
+        output = self.data_function.call(data, logger=logger, **extra)
+        if output is not None:
+            schema_utils.require_names_not_system(output.keys())
+        return tag, output
 
     async def async_process_data(
         self,
@@ -430,13 +441,19 @@ class _FunctionPodBase(TraceableBase):
         Returns:
             A ``(tag, output_data)`` tuple; ``output_data`` is ``None`` if
             the function filters the data out.
+
+        Raises:
+            InputValidationError: If a returned data column uses a reserved name.
         """
         extra: dict[str, Any] = {}
         if self._ctx_arg_name is not None:
             extra[self._ctx_arg_name] = self._build_invocation_context(
                 tag, data, run_id=run_id
             )
-        return tag, await self.data_function.async_call(data, logger=logger, **extra)
+        output = await self.data_function.async_call(data, logger=logger, **extra)
+        if output is not None:
+            schema_utils.require_names_not_system(output.keys())
+        return tag, output
 
     def add_post_run_hook(self, hook: PostRunHook) -> None:
         """Register a post-run hook on this pod.
@@ -991,6 +1008,7 @@ class FunctionPod(_FunctionPodBase):
             version=version,
             label=label,
             data_context=data_context,
+            _ctx_arg_name=ctx_arg_name,
         )
         return cls(
             data_function=data_function,
@@ -1720,8 +1738,8 @@ class FunctionPodStream(StreamBase):
         # typed from their values.
         python_schema = dict(infer_python_schema_from_pylist_data(all_data))
         python_schema.update(self.output_schema()[1])
-        struct_data = converter.python_dicts_to_struct_dicts(
-            all_data, python_schema=python_schema
+        struct_data = struct_dicts_for_rows(
+            converter, all_data, python_schema=python_schema
         )
         all_tags_as_tables = arrow_utils.concat_tables_by_name(tag_tables)
         all_data_as_tables: pa.Table = pa.Table.from_pylist(
@@ -2017,6 +2035,7 @@ def function_pod(
             version=version,
             label=label,
             executor=executor,
+            _ctx_arg_name=ctx_arg,
             **kwargs,
         )
 

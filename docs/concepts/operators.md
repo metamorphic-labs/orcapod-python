@@ -772,6 +772,7 @@ The conditions are:
 | comparison | `col(c) < v`, `<=`, `>`, `>=` | integers, floats, strings, binary, dates, timestamps |
 | range | `col(c).between(low, high)`, both ends included | the same |
 | null test | `col(c).is_null()`, `col(c).is_not_null()` | every type |
+| boolean column | `col(c)` (true rows, `col(c) == True`), `~col(c)` (false rows, `col(c) == False`) | bool |
 | struct field | `col(c).field("f")`, then any condition above | a struct column |
 | two columns | `col(a) < col(b)` and the other comparisons | two columns of one Arrow type |
 | combined | several arguments and keywords (all hold), `a & b`, `a \| b`, `~a` | |
@@ -805,6 +806,50 @@ assert (False or bounds) is bounds
 ```
 
 Use `col(c).is_in([...])` to test membership in a list.
+
+A boolean column is a condition on its own: `col("c")` keeps the rows where it is true and
+`~col("c")` the rows where it is false. They are the conditions `col("c") == True` and
+`col("c") == False`, with the same identity. A null is neither true nor false, so a row
+with a null is kept by neither. A column that is not boolean is refused when the filter
+meets the stream:
+
+```python
+from orcapod.errors import InputValidationError
+
+checked = ArrowTableSource(
+    pa.table(
+        {
+            "unit": [3, 7, 9, 11],
+            "noisy": [False, True, None, False],
+            "sorted": [True, True, False, None],
+        }
+    ),
+    tag_columns=["unit"],
+    tag_only_columns=True,
+    source_id="checked",
+)
+
+
+def units(stream):
+    return sorted(stream.as_table()["unit"].to_pylist())
+
+
+print(units(checked.filter(col("noisy"))))
+# [7]
+print(units(checked.filter(~col("noisy"))))
+# [3, 11]
+print(units(checked.filter(~col("noisy") & col("sorted"))))
+# [3]
+print(units(checked.filter(col("noisy") | ~col("sorted"))))
+# [7, 9]
+assert checked.filter(~col("noisy")).content_hash() == checked.filter(noisy=False).content_hash()
+
+try:
+    checked.filter(col("unit"))
+except InputValidationError as error:
+    print(str(error).split(";")[0])
+# Filter: column 'unit' holds int, but the value True is a bool
+```
 
 A condition that no row can satisfy is kept as written and keeps zero rows: Orcapod does not
 try to tell a contradiction (there is no general way). Naming one column twice in one call

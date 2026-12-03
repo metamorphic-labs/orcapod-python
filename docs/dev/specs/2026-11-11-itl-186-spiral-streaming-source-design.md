@@ -7,11 +7,10 @@ under ITL-926 (workshop re-verification); the implementation is ITL-186, its own
 
 `SpiralDBTableSource` reads the whole table when it is constructed
 (`DBTableSource.__init__`: `list(connector.iter_batches(query))`) and then builds every
-provenance token through `table.to_pylist()`. In the EDI sample, `spike_event` has 8,087,906
-rows; `lfp_timeseries`, `experiment_gaze_online_timeseries` and
-`experiment_screen_capture_frame_270p` are also large. Measured on spike_event-shaped data:
+provenance token through `table.to_pylist()`. A keyed table can have millions of rows or wide binary columns. Measured on synthetic
+sensor readings:
 200,000 rows (8.6 MB of Arrow) take 0.9 s and about 210 MB of peak RSS. At that rate an
-attendee calling `SpiralDBTableSource(project, "spike_event")` waits minutes and needs
+attendee calling `SpiralDBTableSource(project, "sensor_reading")` waits minutes and needs
 roughly 8–9 GB of RAM, so on a laptop the kernel is likely to die. (Live per-table timings
 come from `superpowers/specs/itl-926-live/size_probe.py`, which reads row counts from Spiral's
 manifests without scanning.)
@@ -68,7 +67,7 @@ names), the `async_iter_data` hook that `SourceJobNode.async_execute` already st
 * The sync orchestrator materializes a source: `list(iter_data())` (`sync_orchestrator.py:91`).
 * The async binary `Join` (`_binary_streaming_join`, `core/operators/join.py`) is a symmetric
   hash join that **keeps every row of both sides**, even after one side has closed. Streaming
-  `spike_event` against a 2-row `session` table would therefore buffer all 8M rows inside the
+  `sensor_reading` against a small keyed lookup table would therefore buffer all 8M rows inside the
   Join.
 * `FunctionNode` keeps outputs in memory unless the run uses `materialize_results=False`;
   to be checked.
@@ -211,12 +210,12 @@ the Polars lazy plugin, and the generic streaming `DBTableSource`.
    * memory stays bounded on a synthetic 2M-row table;
    * an async Join of a streamed table against a small one;
    * save and load.
-6. A live read-only check on `spike_event`: `head`, plus an async run with a cheap pod over
+6. A live read-only check on `sensor_reading`: `head`, plus an async run with a cheap pod over
    one session's rows.
 
 If D2 is approved, key-based record IDs replace step 1's tokens.
 
-`lfp_timeseries` stays blocked by C2 (`fixed_size_list` hashing) until Orcapod adopts
+`sensor_timeseries` stays blocked by C2 (`fixed_size_list` hashing) until Orcapod adopts
 starfix 0.5.0 (ITL-910)
 whatever this design does.
 

@@ -159,7 +159,7 @@ tracker.
 | `at-database3.stanford.edu` with user `eywalker` (MySQL, port 3306) | `notebooks/old_tutorials/05_orcabridge_dj_integration.ipynb` lines 160-161 (cell output) | Internal university database host name and a username. History: 6 commits (2025-04-28 to 2025-05-05) in deleted notebooks too |
 | `ray://op-pipe-kuberay-head-svc.ray.svc.cluster.local:10001` | `notebooks/tutorials/02_parallel_execution_on_ray.ipynb` line 38 | Internal Kubernetes service name. History also has `raycluster-op-test-kuberay-head-svc…` |
 | `api.spiraldb.dev` | `.github/workflows/run-tests.yml:59`, two `src/` docstrings, tests, plans | SpiralDB's development API endpoint (vendor host, not ours) |
-| SpiralDB project ID `test-orcapod-362211` | `.github/workflows/run-tests.yml:58`, `tests/test_databases/test_spiraldb_connector_integration.py:48`, one plan | Our SpiralDB test project. Not a credential (the workload ID is a secret), but an internal identifier |
+| SpiralDB integration project ID | CI workflow, connector integration tests and an upgrade plan | CI supplies the project ID through configuration. Authentication uses a workload secret. |
 | `t3.storage.dev` | `DESIGN_ISSUES.md` (SP1), two `superpowers/` files | SpiralDB's object store; incident history |
 | `metamorphic-brain/axon` | `RELEASING.md:162`, three `superpowers/` files | Internal repository (now `metamorphic-labs/devenv-cli`); `RELEASING.md` says the Linear key is shared with it |
 | `orcapod.dev` | `src/orcapod/contexts/data/schemas/context_schema.json` (`$id`) | A JSON Schema identifier; the domain is not ours to verify |

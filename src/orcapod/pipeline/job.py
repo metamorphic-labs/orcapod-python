@@ -7,7 +7,7 @@ import enum
 import logging
 import sys
 import uuid
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from itertools import chain
@@ -35,12 +35,22 @@ from orcapod.errors import (
     UnboundSourceError,
 )
 from orcapod.pipeline.base import AbstractPipelineBase
-from orcapod.pipeline.dag import OrcaDAG
+from orcapod.pipeline.dag import CompiledDAG, OrcaDAG
+from orcapod.pipeline.graph_keys import (
+    compiled_graph_key,
+    defined_node_hash,
+    is_legacy_graph_key,
+    legacy_graph_key,
+    shared_graph_keys,
+    shared_node_hash_error,
+)
 from orcapod.pipeline.node_run import (
     RunPlan,
     check_sources,
     clear_run_rows,
     plan_run,
+    run_owner,
+    database_write_scope,
 )
 from orcapod.pipeline.observer_losses import RunLosses
 from orcapod.pipeline.restrictions import (
@@ -71,9 +81,9 @@ from orcapod.utils.database_errors import (
     commit_best_effort,
     database_write_path,
 )
+from orcapod.utils.schema_utils import ReservedColumnNameError
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
     from pathlib import Path
     from types import FrameType
 
@@ -102,6 +112,24 @@ def _backend(database: WriteDatabase) -> WriteDatabase:
     while isinstance(database, orcapod.databases.ExtensionAwareDatabase):
         database = database._db  # pyright: ignore[reportPrivateUsage]
     return database
+
+
+def _refuse_shadowed_steps(nodes: Iterable[JobNode]) -> None:
+    """Refuse distinct steps that would share an object-keyed DAG vertex (ITL-1767)."""
+    steps: dict[JobNode, JobNode] = {}
+    for node in nodes:
+        # Source slots can safely read the same source. Steps hold their own run
+        # rows and each needs a vertex to receive them. Use the DAG's own Python
+        # key semantics: equal content hashes alone do not imply equal keys.
+        if isinstance(node, SourceJobNode):
+            continue
+        previous = steps.setdefault(node, node)
+        if previous is not node:
+            raise ValueError(
+                f"Steps {previous.label!r} and {node.label!r} have the same "
+                "identity in this job (ITL-1767). Put them in separate jobs or use "
+                "only one of the two forms."
+            )
 
 
 def _supports_attachment_enrollment(database: WriteDatabase) -> bool:
@@ -295,6 +323,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._unresolved_database: dict[str, Any] | None = None
         self._execution_context = execution_context
         self._auto_compile = auto_compile
+        self._has_uncompiled_invocations = False
         # name → bound concrete source (user-facing API: job.sources).
         self._sources: dict[str, cp.StreamProtocol] = {}
         # Saved configs for untouched slots whose sources could not be rebuilt on load.
@@ -328,14 +357,24 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             self, exc_type, exc_value, traceback
         )
         if exc_type is None and self._auto_compile:
-            self.compile()
+            if not self._compiled or self._has_uncompiled_invocations:
+                self.compile()
+            else:
+                # A block that accepted no invocations can leave bindings partway
+                # through a restore. Keep the normal refresh, and check the
+                # bindings on an explicit compile or before running.
+                self._compile_job()
+
+    def _record_invocation(self, invocation: PodInvocation) -> None:
+        super()._record_invocation(invocation)
+        self._has_uncompiled_invocations = True
 
     def _input_graph_key(self, upstream: cp.StreamProtocol) -> str:
         """Reuse an active slot's recorded key when capturing from that slot."""
         if isinstance(upstream, SourceJobNode):
             for key, slot in self._persistent_node_map.items():
                 if slot is upstream:
-                    return key
+                    return self._capture_key(key)
         return super()._input_graph_key(upstream)
 
     def _validate_capture_sources(self, streams: Iterable[cp.StreamProtocol]) -> None:
@@ -410,8 +449,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         for key, stream in self._source_streams.items():
             if key in self._invocation_lut:
                 continue
-            slot = self._persistent_node_map.get(key)
-            if key in self._rebound_source_keys and isinstance(slot, SourceJobNode):
+            compiled_key = self._compiled_key(key)
+            slot = self._persistent_node_map.get(compiled_key)
+            if compiled_key in self._rebound_source_keys and isinstance(
+                slot, SourceJobNode
+            ):
                 yield f"node {slot.label!r}", slot
             else:
                 yield f"source {stream.label!r}", stream
@@ -421,8 +463,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
     def _source_node_from_recording(self, key: str) -> SourceJobNode:
         """Preserve an explicit binding when recompiling its slot."""
         stream = self._source_streams[key]
-        if key in self._rebound_source_keys:
-            slot = self._persistent_node_map.get(key)
+        compiled_key = self._compiled_key(key)
+        if compiled_key in self._rebound_source_keys:
+            slot = self._persistent_node_map.get(compiled_key)
             if isinstance(slot, SourceJobNode):
                 stream = slot
         source = stream.bound_source if isinstance(stream, SourceJobNode) else stream
@@ -438,8 +481,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
     def compile(self) -> None:
         """Compile recorded invocations into a frozen DAG of job nodes.
 
-        Delegates to ``AbstractPipelineBase.compile()`` which uses
-        ``source_node_class``, ``function_node_class``, and
+        The base class uses ``source_node_class``, ``function_node_class``, and
         ``operator_node_class`` to create job node instances.
 
         Concrete source bindings already in ``_sources`` are preserved.
@@ -451,13 +493,24 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         If ``_database`` is set, distributes databases to all function and
         operator job nodes.
+
+        Raises:
+            ValueError: If distinct steps would share a vertex in the job graph
+                and one would lose its current-run rows (ITL-1767).
         """
+        self._compile_job(_refuse_shadowed_steps)
+
+    def _compile_job(
+        self, validate_nodes: Callable[[Iterable[JobNode]], None] | None = None
+    ) -> None:
+        """Rebuild the graph and wire the compiled job's bindings and databases."""
         previous_slots = [
             node
             for node in self._persistent_node_map.values()
             if isinstance(node, SourceJobNode)
         ]
-        super().compile()
+        self._compile_nodes(validate_nodes)
+        self._has_uncompiled_invocations = False
 
         for slot in previous_slots:
             slot._set_binding_owner(None)  # pyright: ignore[reportPrivateUsage]  # the replaced slot no longer belongs to this job
@@ -599,7 +652,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             A new ``PipelineJob`` ready to run (or ``bind()`` further).
 
         Raises:
-            ValueError: If *pipeline* has not been compiled.
+            ValueError: If *pipeline* has not been compiled or the supplied
+                bindings would make distinct steps share a job graph vertex (ITL-1767).
         """
         from orcapod.core.nodes.source_node import SourceNodeBase
 
@@ -636,6 +690,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # Bind concrete sources and distribute databases.
         if bound_sources:
             job.bind(sources=bound_sources)
+            _refuse_shadowed_steps(job._persistent_node_map.values())
         if database is not None:
             job._distribute_databases()
 
@@ -1068,6 +1123,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         old_to_new: dict[str, str] = {
             h: graph_hash(bp_node).to_string() for h, bp_node in node_map.items()
         }
+        # Two distinct nodes under one key would collapse into one below: refuse
+        # them first, never keep one silently (rule iii, ITL-1848).
+        for _, first, second in shared_graph_keys(old_to_new):
+            raise shared_node_hash_error(node_map[first], node_map[second])
         # Re-key node_map with declaration hashes.
         new_node_map: dict[str, object] = {
             new_h: node_map[h] for h, new_h in old_to_new.items()
@@ -1079,8 +1138,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # valid for the blueprint nodes.
         bp_hash_graph = _nx.DiGraph()
         for old_h, new_h in old_to_new.items():
+            captured = self._capture_key(old_h)
             old_attrs = (
-                dict(self._hash_graph.nodes[old_h]) if old_h in self._hash_graph else {}
+                dict(self._hash_graph.nodes[captured])
+                if captured in self._hash_graph
+                else {}
             )
             bp_hash_graph.add_node(new_h, **old_attrs)
         new_graph_edges = sorted(
@@ -1109,12 +1171,25 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         # Build _node_graph (OrcaDAG with node objects as vertices).
         # node_map here contains GraphNode objects (blueprint nodes).
-        bp_dag: OrcaDAG = OrcaDAG()
-        for node in pipeline._persistent_node_map.values():
-            bp_dag.add_node(node)
-        for up_h, down_h in new_graph_edges:
-            bp_dag.add_edge(new_node_map[up_h], new_node_map[down_h])
+        bp_dag: OrcaDAG = _checked_compiled_dag(
+            pipeline._persistent_node_map,
+            (
+                (new_node_map[up_h], new_node_map[down_h])
+                for up_h, down_h in new_graph_edges
+            ),
+        )
         pipeline._node_graph = bp_dag
+
+        # The blueprint's graph keys (ITL-1848): each node's node hash, or its
+        # capture key under legacy: where the job's node has none or was loaded.
+        blueprint_keys = {
+            new_h: legacy_graph_key(new_h)
+            if is_legacy_graph_key(old_h)
+            else compiled_graph_key(new_node_map[new_h], new_h)
+            for old_h, new_h in old_to_new.items()
+        }
+        pipeline._require_one_node_per_graph_key(new_node_map, blueprint_keys)  # pyright: ignore[reportPrivateUsage]  # the blueprint is built here
+        pipeline._publish_graph_keys(blueprint_keys)  # pyright: ignore[reportPrivateUsage]  # the blueprint is built here
 
         pipeline._compiled = True
 
@@ -1210,11 +1285,12 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         target_hash = node_id_to_hash.get(id(target))
         if target_hash is None:
             return False
+        target_hash = self._capture_key(target_hash)
 
         import networkx as nx
 
         for h in nx.ancestors(self._hash_graph, target_hash) | {target_hash}:
-            node = self._persistent_node_map.get(h)
+            node = self._persistent_node_map.get(self._compiled_key(h))
             if isinstance(node, SourceJobNode) and node.bound_source is None:
                 return False
         return True
@@ -1331,10 +1407,45 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 whatever the orchestrator's ``error_policy``, also when the read
                 was needed to write a node's results. Its rows are not recomputed
                 and the table is not overwritten.
+            LeaseBusyError: If another writer holds a writable SpiralDB database the
+                run would write (ITL-1844): refused before any source is checked and
+                before anything is computed or written. The leases a run takes are
+                released when it ends, also when it fails.
+            LeaseError: If a SpiralDB writer lease cannot be verified, or released
+                at the end of a run that succeeded (its writes are committed).
         """
+        # The writer leases of the writable SpiralDB databases the run writes are held
+        # from the source check to the end of the run (ITL-1844).
+        with contextlib.ExitStack() as leases:
+            summary = self._run_holding(
+                leases,
+                orchestrator,
+                observer,
+                materialize_results,
+                commit_every_rows,
+                load_only=load_only,
+            )
+        # Warned from here: the warnings point at the caller's line.
+        if not summary.ok or summary.lost_observer_events:
+            _warn_run_completion(summary)
+        return summary
+
+    def _run_holding(
+        self,
+        leases: contextlib.ExitStack,
+        orchestrator: "SyncPipelineOrchestrator | AsyncPipelineOrchestrator | None",
+        observer: "ExecutionObserverProtocol | None",
+        materialize_results: bool,
+        commit_every_rows: int,
+        *,
+        load_only: bool,
+    ) -> RunSummary:
+        """``run``, with the run's writer leases entered on ``leases``."""
         from orcapod.pipeline.sync_orchestrator import SyncPipelineOrchestrator
 
-        prepared = self._prepare_run(commit_every_rows, load_only=load_only)
+        prepared = self._prepare_run(
+            commit_every_rows, load_only=load_only, leases=leases
+        )
         # The state rule (ITL-1095): a node that holds a current run is not run again.
         plan = prepared.plan
         counter = RunCountingObserver()
@@ -1376,8 +1487,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             asynchronous=not is_sync,
             lost_observer_events=losses.by_kind(),
         )
-        if not summary.ok or summary.lost_observer_events:
-            _warn_run_completion(summary)
         return summary
 
     async def run_async(
@@ -1416,6 +1525,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             RuntimeError: As for ``run``.
             OrcapodDatabaseWriteError: As for ``run``.
             OrcapodDatabaseReadError: As for ``run``.
+            LeaseBusyError: As for ``run``.
+            LeaseError: As for ``run``.
         """
         from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
 
@@ -1427,7 +1538,36 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 f"{type(orchestrator).__name__}. Use job.run(orchestrator=...) to run "
                 "it."
             )
-        prepared = self._prepare_run(commit_every_rows, load_only=load_only)
+        # The writer leases of the writable SpiralDB databases the run writes
+        # (ITL-1844).
+        with contextlib.ExitStack() as leases:
+            summary = await self._run_async_holding(
+                leases,
+                orchestrator,
+                observer,
+                materialize_results,
+                commit_every_rows,
+                load_only=load_only,
+            )
+        # Warned from here: the warnings point at the caller's line.
+        if not summary.ok or summary.lost_observer_events:
+            _warn_run_completion(summary)
+        return summary
+
+    async def _run_async_holding(
+        self,
+        leases: contextlib.ExitStack,
+        orchestrator: "AsyncPipelineOrchestrator",
+        observer: "ExecutionObserverProtocol | None",
+        materialize_results: bool,
+        commit_every_rows: int,
+        *,
+        load_only: bool,
+    ) -> RunSummary:
+        """``run_async``, with the run's writer leases entered on ``leases``."""
+        prepared = self._prepare_run(
+            commit_every_rows, load_only=load_only, leases=leases
+        )
         # The state rule (ITL-1095): a node that holds a current run is not run again.
         plan = prepared.plan
         counter = RunCountingObserver()
@@ -1452,18 +1592,22 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             asynchronous=True,
             lost_observer_events=losses.by_kind(),
         )
-        if not summary.ok or summary.lost_observer_events:
-            _warn_run_completion(summary)
         return summary
 
     def _prepare_run(
-        self, commit_every_rows: int, *, load_only: bool = False
+        self,
+        commit_every_rows: int,
+        *,
+        load_only: bool = False,
+        leases: contextlib.ExitStack | None = None,
     ) -> "_PreparedRun":
         """Check the job can run and build what a run needs; shared by both run forms.
 
         Args:
             commit_every_rows: As for ``run``.
             load_only: As for ``run``: a loaded job can run only this way.
+            leases: Where the run's SpiralDB writer leases are entered (ITL-1844),
+                just before its sources are checked; ``None`` takes none.
 
         Returns:
             The execution DAG, run id, pipeline URI and the database views of the run.
@@ -1570,9 +1714,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             (f"node {node.label!r}", node)
             for node in self._persistent_node_map.values()
         )
-        # Once source preflight passes, stored row counts may change during the run.
-        self._last_run_finished = False
-
         hash_dag: OrcaDAG[str] = OrcaDAG()
         for u, v in self._graph_edges:
             hash_dag.add_edge(u, v)
@@ -1605,12 +1746,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     continue  # below an unbound source: not part of this run
                 if not isinstance(node, (FunctionJobNode, OperatorJobNode)):
                     continue
-                if node_hash not in self._hash_graph:
+                capture_key = self._capture_key(node_hash)
+                if capture_key not in self._hash_graph:
                     continue
                 missing = [
                     upstream
-                    for upstream in self._hash_graph.predecessors(node_hash)
-                    if upstream not in self._persistent_node_map
+                    for upstream in self._hash_graph.predecessors(capture_key)
+                    if self._compiled_key(upstream) not in self._persistent_node_map
                 ]
                 if missing:
                     raise RuntimeError(
@@ -1621,11 +1763,18 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                         "results with node.as_source()."
                     )
 
+        # Later bindings can make previously distinct graph vertices equal.
+        runnable_nodes = [
+            node
+            for key, node in self._persistent_node_map.items()
+            if key not in excluded_hashes
+        ]
+        _refuse_shadowed_steps(runnable_nodes)
+
         # --- Build execution OrcaDAG from existing node objects (no cloning) ---
         exec_dag: OrcaDAG = OrcaDAG()
-        for node_hash, node in self._persistent_node_map.items():
-            if node_hash not in excluded_hashes:
-                exec_dag.add_node(node)
+        for node in runnable_nodes:
+            exec_dag.add_node(node)
         for u_hash, v_hash in self._graph_edges:
             if (
                 u_hash not in excluded_hashes
@@ -1659,6 +1808,30 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # source, is refused before any source is checked and before anything is
         # computed or written (ITL-1218).
         refuse_restriction_conflicts(exec_dag.nodes())
+        # One writer per SpiralDB database (ITL-1844): the run takes the writer lease of
+        # every database it may write before a source is checked (a cached source writes
+        # its cache then) and before anything is computed or written. A second writer
+        # is refused here.
+        if leases is not None:
+            leases.enter_context(
+                database_write_scope(
+                    list(exec_dag.nodes()),
+                    load_only=load_only,
+                    # Every database a full run's flushes may write: its own, the
+                    # node views and the attachments whose failed flush it retries.
+                    databases=(
+                        pipeline_db,
+                        result_db,
+                        *self._node_database_views,
+                        self._database,
+                        *(r.database for r in self._retry_attachment_flushes.values()),
+                    ),
+                    owner=run_owner("/".join(self._name)),
+                )
+            )
+        # Once preflight passes and the leases are held, stored row counts may change
+        # during the run. A run refused its lease keeps the last run's save state.
+        self._last_run_finished = False
         # Every source first takes in any new data, moving its modified time, before
         # the state rule judges any node (ITL-1102).
         unchecked = check_sources(exec_dag.nodes())
@@ -2173,11 +2346,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             path: Path to the JSON file produced by ``save()``.
             database: Optional database override. When provided, takes precedence
                 over any database configuration in the file. Required when the file's
-                database is a connector database.
+                database is a connector database. When the saved and the given databases
+                are both SpiralDB, their modes (writable or plain) must match; any
+                other database may be given.
             result_database: Optional override of the separate function-result
                 database (ITL-1408), required when the file names a connector
                 database. When provided, it is used whatever the file
-                says. Otherwise the one the file names is rebuilt from its saved
+                says, except that when the saved and the given databases are both
+                SpiralDB, their modes (writable or plain) must match. Otherwise the one the file names is rebuilt from its saved
                 configuration, as the job's database is; a file that names none
                 keeps the results in the job's database (``<name>/_result``). When
                 the file names one that cannot be rebuilt, the function nodes get no
@@ -2202,7 +2378,15 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 such a file then loads. Also if the file's database or result
                 database is a connector database (SQLite, PostgreSQL, SpiralDB) and
                 the argument that gives it is missing: a connector is not rebuilt
-                from a file. The message names each such binding.
+                from a file. The message names each such binding. Also if a
+                SpiralDB database was saved writable
+                (``SpiralDBConnector(..., writable=True)``) and the one given is a
+                plain SpiralDB connector database, or the other way round
+                (ITL-1844). Only a SpiralDB database of the other kind is refused:
+                a database that is not a SpiralDB one may stand for a saved
+                SpiralDB database. A saved SpiralDB connector with a ``store`` key
+                or a ``writable`` that is not a boolean is refused whatever
+                database is given, also when none is (checked first).
         """
         import json as _json
         import os
@@ -2221,6 +2405,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             saved_connector_kind,
             saved_database_kind,
             saved_source_kind,
+            spiraldb_saved_config_refusal,
+            spiraldb_writable_mismatch,
             warn_saved_tags_as_data,
         )
 
@@ -2237,6 +2423,21 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             exc.add_note(f"Loading the job file {path}")
             raise
 
+        # A saved SpiralDB connector configuration this version does not read (a
+        # ``store`` key, a ``writable`` that is not a boolean) is refused first, given
+        # a connector or not, so an old file is told about writable=True (ITL-1844).
+        unreadable = [
+            f"bindings.{slot_name}: {reason}"
+            for slot_name in ("database", "result_database")
+            if (
+                reason := spiraldb_saved_config_refusal(
+                    data.get("bindings", {}).get(slot_name)
+                )
+            )
+            is not None
+        ]
+        if unreadable:
+            raise ValueError(f"{path}: " + "; ".join(unreadable) + ".")
         # A connector is supplied by the user, never rebuilt from the file (ITL-1391):
         # refused before anything is rebuilt. Nothing of the saved configuration is
         # shown.
@@ -2256,6 +2457,23 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 f"{path}: a database connector is not rebuilt from a saved job; it "
                 "must be given to PipelineJob.load. " + "; ".join(missing) + "."
             )
+        # A writable SpiralDB database and a plain SpiralDB connector read different
+        # tables (ITL-1844).
+        mismatched = [
+            f"bindings.{slot_name}: {reason}"
+            for slot_name, given in (
+                ("database", database),
+                ("result_database", result_database),
+            )
+            if (
+                reason := spiraldb_writable_mismatch(
+                    data.get("bindings", {}).get(slot_name), given
+                )
+            )
+            is not None
+        ]
+        if mismatched:
+            raise ValueError(f"{path}: " + "; ".join(mismatched) + ".")
 
         # Reconstruct pipeline from embedded blueprint data
         with tempfile.NamedTemporaryFile(suffix=".json", delete=False, mode="w") as tmp:
@@ -2317,7 +2535,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                         deepcopy(src_config)
                     )
                 source = sources_by_config[config_key]
-            except Warning:
+            except (ReservedColumnNameError, Warning):
                 # A warning treated as an error propagates (ITL-1331).
                 raise
             except Exception as exc:
@@ -2465,13 +2683,16 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         job._compiled = True
 
         # Populate _upstreams / _node_lut / _graph_edges / _hash_graph from pipeline.
-        job._upstreams = dict(pipeline._upstreams)
-        job._node_lut = dict(pipeline._node_lut)
-        job._graph_edges = list(pipeline._graph_edges)
+        # The job is built by saved (capture) keys, then holds its nodes under the
+        # loaded pipeline's graph keys (``legacy:`` and the saved key until ITL-1864).
+        bp_map = pipeline._capture_keyed(pipeline._persistent_node_map)  # pyright: ignore[reportPrivateUsage]  # the loader reads the loaded pipeline
+        job._upstreams = pipeline._capture_keyed(pipeline._upstreams)  # pyright: ignore[reportPrivateUsage]  # the loader reads the loaded pipeline
+        job._node_lut = pipeline._capture_keyed(pipeline._node_lut)  # pyright: ignore[reportPrivateUsage]  # the loader reads the loaded pipeline
+        job._graph_edges = pipeline._capture_keyed_edges()  # pyright: ignore[reportPrivateUsage]  # the loader reads the loaded pipeline
         job._hash_graph = pipeline._hash_graph.copy()
 
         # Populate _persistent_node_map with job-node instances for ALL node types,
-        # keyed by the same hash keys as pipeline._persistent_node_map.
+        # keyed by the same hash keys as bp_map.
         #
         # SourceJobNode stubs must be present so that bind() can locate source slots
         # and update them in-place.  FunctionJobNode and OperatorJobNode stubs must
@@ -2506,14 +2727,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         unbound_slots = set(run_block.get("unbound_sources", ()))
         unbound_nodes = {
-            pipeline._persistent_node_map[downstream].label
-            for key, slot in pipeline._persistent_node_map.items()
+            bp_map[downstream].label
+            for key, slot in bp_map.items()
             if isinstance(slot, SourceNodeBase) and slot.name in unbound_slots
             for downstream in descendants(pipeline._hash_graph, key)
         }
         unrecorded = sorted(
             bp_node.label
-            for bp_node in pipeline._persistent_node_map.values()
+            for bp_node in bp_map.values()
             if isinstance(bp_node, (_FunctionNode, _OperatorNode, SideEffectNode))
             and (
                 bp_node.label not in node_job_content_hashes
@@ -2539,7 +2760,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # is the source of truth.
         expected_rows: dict[str, int] = run_block.get("expected_rows", {})
 
-        for node_hash, bp_node in pipeline._persistent_node_map.items():
+        for node_hash, bp_node in bp_map.items():
             if isinstance(bp_node, _SourceNode):
                 # Keeps the loaded slot's saved hashes and saved type texts (ITL-1138).
                 sjn = SourceJobNode._from_loaded_slot(  # pyright: ignore[reportPrivateUsage]  # the loader is the one caller
@@ -2607,9 +2828,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # Update _nodes to point to job nodes (FunctionJobNode/OperatorJobNode stubs)
         # rather than blueprint nodes, so that job.nodes["label"].get_all_records()
         # works on a loaded job.
-        bp_id_to_hash: dict[int, str] = {
-            id(bp): h for h, bp in pipeline._persistent_node_map.items()
-        }
+        bp_id_to_hash: dict[int, str] = {id(bp): h for h, bp in bp_map.items()}
         job._nodes = {
             label: job._persistent_node_map.get(
                 bp_id_to_hash.get(id(bp_node), ""), bp_node
@@ -2621,16 +2840,21 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # node map.  This makes job.dag consistent with the compiled-job path
         # (where compile() builds _node_graph from job nodes).
         # Callers needing blueprint nodes for rendering use job.pipeline.dag.
-        job_dag: OrcaDAG = OrcaDAG()
+        # Stored views read the persistent nodes directly. Check for shadowed
+        # steps if a load-only run builds an execution graph to fill live views.
+        job._publish_graph_keys(pipeline._graph_key_of)  # pyright: ignore[reportPrivateUsage]  # the loaded pipeline's graph keys
         for node in job._persistent_node_map.values():
             if isinstance(node, RunHoldingNode):
                 node._set_pipeline_job(job)  # pyright: ignore[reportPrivateUsage]  # restored node provenance
-            job_dag.add_node(node)
-        for u_hash, v_hash in job._graph_edges:
-            u_node = job._persistent_node_map.get(u_hash)
-            v_node = job._persistent_node_map.get(v_hash)
-            if u_node is not None and v_node is not None:
-                job_dag.add_edge(u_node, v_node)
+        persistent = job._persistent_node_map
+        job_dag: OrcaDAG = _checked_compiled_dag(
+            persistent,
+            (
+                (persistent[u_hash], persistent[v_hash])
+                for u_hash, v_hash in job._graph_edges
+                if u_hash in persistent and v_hash in persistent
+            ),
+        )
         job._node_graph = job_dag
 
         if effective_database is not None:
@@ -2644,3 +2868,31 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             job._run_id = run_id
 
         return job
+
+
+def _checked_compiled_dag(
+    nodes: Mapping[str, Any], edges: Iterable[tuple[Any, Any]]
+) -> CompiledDAG[Any]:
+    """A compiled DAG of *nodes*, their node hashes checked once (ITL-1848).
+
+    Reads each node's node hash once, refuses two distinct nodes with one node hash
+    before anything is built, then builds the DAG without reading them again (a
+    vertex-by-vertex ``add_node`` reads every held vertex's node hash each time).
+
+    Args:
+        nodes: The vertices by key, in insertion order.
+        edges: The edges, as pairs of vertices among *nodes*.
+
+    Raises:
+        InconsistentSourceError: If two distinct nodes share one node hash.
+    """
+    unique: dict[str, Any] = {}
+    seen: set[int] = set()
+    for key, node in nodes.items():
+        if id(node) not in seen:
+            seen.add(id(node))
+            unique[key] = node
+    PipelineJob._require_one_node_per_graph_key(  # pyright: ignore[reportPrivateUsage]  # the one uniqueness rule
+        unique, {key: defined_node_hash(node) for key, node in unique.items()}
+    )
+    return CompiledDAG._from_checked(unique.values(), edges)  # pyright: ignore[reportPrivateUsage]  # node hashes checked just above

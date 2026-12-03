@@ -9,6 +9,7 @@ from orcapod.core.streams.view import ViewStatus
 from orcapod.databases import DeltaTableDatabase
 from orcapod.sources import ArrowTableSource
 from orcapod.system_constants import constants
+from tests.test_core.sources.cache_versions import with_custom_provenance
 
 
 def _source(
@@ -18,24 +19,19 @@ def _source(
     data_tag: bool = False,
 ) -> ArrowTableSource:
     """Make a keyed source with optional custom provenance and a nullable tag."""
-    custom = custom or {}
     table = pa.table({"id": [1, 2], "session": [1, 1], "value": [10, 20]})
-    for name, value in custom.items():
-        table = table.append_column(
-            pa.field(name, pa.string(), nullable=False), pa.array([value, value])
-        )
     tag_only = ["id", "session"]
     if new_tag:
         table = table.append_column("site", pa.array(["lab", None]))
         tag_only.append("site")
-    return ArrowTableSource(
+    source = ArrowTableSource(
         table,
         source_id="readings",
         tag_columns=[*tag_only, "value"] if data_tag else tag_only,
         tag_only_columns=tag_only,
         record_id_columns=["id", "session"],
-        system_tag_columns=tuple(custom),
     )
+    return with_custom_provenance(source, custom or {})
 
 
 @pytest.mark.parametrize("read", ["head", "get_all_records"])
@@ -93,20 +89,16 @@ def test_a_short_custom_suffix_cannot_impersonate_the_stored_record_id(
     table = pa.table(
         {"id": [1, 2], "site": ["lab", "lab"], "value": [10, 20], "count6": [100, 200]}
     )
-    for name, value in custom.items():
-        table = table.append_column(
-            pa.field(name, pa.string(), nullable=False), pa.array([value, value])
-        )
 
     def source(*, data_tag: bool) -> ArrowTableSource:
-        return ArrowTableSource(
+        built = ArrowTableSource(
             table,
             source_id="readings",
             tag_columns=["id", "site", "value"] if data_tag else ["id", "site"],
             tag_only_columns=["id", "site"],
             record_id_columns="id",
-            system_tag_columns=tuple(custom),
         )
+        return with_custom_provenance(built, custom)
 
     path = ("fixed",)
     writer = source(data_tag=True).cached(DeltaTableDatabase(tmp_path), cache_path=path)

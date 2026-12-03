@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import cast
+from typing import Any, cast
 
 import pyarrow as pa
 import pytest
@@ -11,11 +11,23 @@ import pytest
 from orcapod.core.operators import Join
 from orcapod.core.streams import ArrowTableStream
 from orcapod.errors import InputValidationError
-from orcapod.sources import ArrowTableSource, DataFrameSource, DictSource
+from orcapod.sources import ArrowTableSource
 from orcapod.system_constants import constants
-from orcapod.utils.arrow_utils import add_system_tag_columns, system_tag_column_names
+from orcapod.utils.arrow_utils import add_system_tag_columns
 
-SOURCE_ID, RECORD_ID = system_tag_column_names("origin")
+
+@pytest.mark.parametrize("name", ["_tag_application", "_tag::application"])
+def test_public_stream_refuses_system_tag_names(name: str) -> None:
+    with pytest.raises(InputValidationError, match=rf"{name!r}.*reserved"):
+        ArrowTableStream(pa.table({"data": [1, 2], name: ["a", "b"]}))
+
+
+def test_public_stream_has_no_system_tag_columns_argument() -> None:
+    constructor: Any = ArrowTableStream
+    with pytest.raises(TypeError, match="system_tag_columns"):
+        constructor(
+            pa.table({"data": [1, 2], "tag": ["a", "b"]}), system_tag_columns=["tag"]
+        )
 
 
 @pytest.mark.parametrize(
@@ -26,112 +38,61 @@ SOURCE_ID, RECORD_ID = system_tag_column_names("origin")
         (pa.string(), [None], True, "null values"),
     ],
 )
-@pytest.mark.parametrize("nominated", [False, True])
 def test_invalid_system_tags_are_refused_at_construction(
     dtype: pa.DataType,
     values: list[object],
     nullable: bool,
     message: str,
-    nominated: bool,
 ) -> None:
-    """Both ways of defining a system tag validate its field and values."""
-    name = "st" if nominated else f"{constants.SYSTEM_TAG_PREFIX}st"
+    """Internal tables validate system-tag fields and values."""
+    name = f"{constants.SYSTEM_TAG_PREFIX}st"
     table = add_system_tag_columns(pa.table({"x": [1]}), "origin", "source", ["row"])
     table = table.append_column(
         pa.field(name, dtype, nullable=nullable), pa.array(values, type=dtype)
     )
     with pytest.raises(InputValidationError, match=rf"_tag_st.*{message}"):
-        ArrowTableStream(table, system_tag_columns=[name] if nominated else ())
-
-
-@pytest.mark.parametrize("name", [SOURCE_ID, RECORD_ID])
-def test_a_system_tag_id_requires_its_partner(name: str) -> None:
-    """Report the present column when either partner is missing."""
-    table = pa.table({"x": [1]}).append_column(
-        pa.field(name, pa.string(), nullable=False), pa.array(["id"])
-    )
-    with pytest.raises(InputValidationError, match=re.escape(name)):
-        ArrowTableStream(table)
-
-
-def test_pairing_uses_the_full_provenance_path() -> None:
-    """A second source ID cannot be paired with a record ID of another path."""
-    table = add_system_tag_columns(pa.table({"x": [1]}), "origin", "source", ["row"])
-    unpaired, _ = system_tag_column_names("origin::branch:1")
-    table = table.append_column(
-        pa.field(unpaired, pa.string(), nullable=False), pa.array(["id"])
-    )
-    with pytest.raises(InputValidationError, match=re.escape(unpaired)):
-        ArrowTableStream(table)
+        ArrowTableStream._from_derived_table(table)
 
 
 def test_nullable_string_field_is_preserved_when_values_are_present() -> None:
-    """Wrapping a raw stream preserves the declaration of a valid string tag."""
+    """Wrapping an internal table preserves the declaration of a valid string tag."""
     name = f"{constants.SYSTEM_TAG_PREFIX}label"
     table = pa.table({"x": [1], name: ["custom"]})
-    stream = ArrowTableStream(table)
+    stream = ArrowTableStream._from_derived_table(table)
     result = stream.as_table(columns={"system_tags": True})
     assert result.schema.field(name).equals(pa.field(name, pa.large_string()))
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("source_type", [ArrowTableSource, DataFrameSource, DictSource])
-@pytest.mark.parametrize("name", ["source_id::external", "record_id::external"])
-async def test_source_preserves_nominated_custom_id_tag(
-    source_type: type[ArrowTableSource] | type[DataFrameSource] | type[DictSource],
-    name: str,
-) -> None:
-    """Sources nominate custom tags separately from the pair they generate."""
-    table = pa.table({"k": [1, 2], "x": [3, 4]}).append_column(
-        pa.field(name, pa.string(), nullable=False), pa.array(["a", "b"])
-    )
-    if issubclass(source_type, DictSource):
-        source = source_type(
-            table.to_pylist(), tag_columns=["k"], system_tag_columns=[name]
-        )
-    else:
-        source = source_type(table, tag_columns=["k"], system_tag_columns=[name])
-
-    expected_name = f"{constants.SYSTEM_TAG_PREFIX}{name}"
-    sync = source.as_table(columns={"system_tags": True})
-    asynchronous = pa.Table.from_batches(await source.open_channel().collect())
-    for result in (sync, asynchronous):
-        assert result[expected_name].to_pylist() == ["a", "b"]
-        assert result.schema.field(expected_name).equals(
-            pa.field(expected_name, pa.large_string(), nullable=False)
-        )
-
-
-def test_join_extends_complete_pairs_and_custom_system_tags() -> None:
-    """Joined output can carry multiple valid pairs and preserve custom tags."""
-    left_table = add_system_tag_columns(pa.table({"x": [1]}), "left", "l", ["row"])
-    left_table = left_table.append_column(
-        pa.field("label", pa.string_view(), nullable=False),
-        pa.array(["custom"], type=pa.string_view()),
-    )
-    right_table = add_system_tag_columns(pa.table({"y": [2]}), "right", "r", ["row"])
-    left = ArrowTableStream(left_table, system_tag_columns=["label"])
-    right = ArrowTableStream(right_table)
-    joined = Join()(left, right).as_table(columns={"system_tags": True})
-    system_names = [
-        name
-        for name in joined.column_names
+def test_join_extends_complete_identifier_pairs() -> None:
+    """Join extends each source's qualified source-ID and record-ID pair."""
+    left = ArrowTableSource(pa.table({"x": [1]}), source_id="left")
+    right = ArrowTableSource(pa.table({"y": [2]}), source_id="right")
+    config = {"system_tags": True}
+    joined = Join()(left, right).as_table(columns=config)
+    system_tags = {
+        name: value
+        for name, value in joined.to_pylist()[0].items()
         if name.startswith(constants.SYSTEM_TAG_PREFIX)
-    ]
-    assert len(system_names) == 5
-    custom = next(name for name in system_names if name.startswith("_tag_label::"))
-    assert joined.column(custom).to_pylist() == ["custom"]
+    }
+    ordered = sorted((left, right), key=lambda stream: stream.pipeline_hash().to_hex())
+    expected = {
+        f"{name}::{stream.pipeline_hash().to_hex()}:{position}": values[0]
+        for position, stream in enumerate(ordered)
+        for name, values in stream.as_table(columns=config).to_pydict().items()
+        if name.startswith(constants.SYSTEM_TAG_PREFIX)
+    }
+    assert len(expected) == 4
+    assert system_tags == expected
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("custom_name", ["source_id", "record_id"])
+@pytest.mark.parametrize("identifier", ["source_id", "record_id"])
 @pytest.mark.parametrize("operation", ["join", "merge_join", "batch", "group_by"])
 @pytest.mark.parametrize("execution", ["sync", "async"])
-@pytest.mark.parametrize("raw", [False, True], ids=["source", "raw"])
-async def test_extended_custom_id_tags_survive_operator_log(
-    custom_name: str, operation: str, execution: str, raw: bool
+async def test_extended_identifier_tags_survive_operator_log(
+    identifier: str, operation: str, execution: str
 ) -> None:
-    """An ordinary custom string tag survives extension, LOG and further operators."""
+    """A library identifier survives extension, LOG and further operators."""
     from orcapod.channels import Channel, ReadableChannel
     from orcapod.core.nodes.operator_node import OperatorJobNode
     from orcapod.databases import InMemoryArrowDatabase
@@ -143,18 +104,11 @@ async def test_extended_custom_id_tags_survive_operator_log(
     )
     from orcapod.types import CacheMode
 
-    table = pa.table({"k": [1, 2], "x": [3, 4]}).append_column(
-        pa.field(custom_name, pa.string(), nullable=False), pa.array(["a", "b"])
-    )
-    left: StreamProtocol = (
-        ArrowTableStream(table, tag_columns=["k"], system_tag_columns=[custom_name])
-        if raw
-        else ArrowTableSource(
-            table,
-            tag_columns=["k"],
-            tag_only_columns=True,
-            system_tag_columns=[custom_name],
-        )
+    left: StreamProtocol = ArrowTableSource(
+        pa.table({"k": [1, 2], "x": [3, 4]}),
+        tag_columns=["k"],
+        tag_only_columns=True,
+        source_id="left",
     )
     right: StreamProtocol = ArrowTableSource(
         pa.table({"k": [1, 2], "y": [5, 6]}),
@@ -172,14 +126,15 @@ async def test_extended_custom_id_tags_survive_operator_log(
 
     config = {"system_tags": True}
     expected = operator(*inputs).as_table(columns=config)
-    suffix = left.pipeline_hash().to_hex()
-    prefix = f"{constants.SYSTEM_TAG_PREFIX}{custom_name}{constants.BLOCK_SEPARATOR}"
+    prefix = f"{constants.SYSTEM_TAG_PREFIX}{identifier}{constants.BLOCK_SEPARATOR}"
+    (base_name,) = (
+        name for name in left.keys(columns=config)[0] if name.startswith(prefix)
+    )
+    path = f"{base_name}{constants.BLOCK_SEPARATOR}{left.pipeline_hash().to_hex()}"
     [extended_name] = [
         name
         for name in expected.column_names
-        if name == prefix + suffix
-        or name.startswith(prefix + suffix + constants.FIELD_SEPARATOR)
-        and constants.BLOCK_SEPARATOR not in name[len(prefix) :]
+        if name == path or name.startswith(path + constants.FIELD_SEPARATOR)
     ]
     assert expected[extended_name].null_count == 0
     projected = SelectDataColumns(["x"])(operator(*inputs)).as_table(columns=config)
@@ -216,14 +171,13 @@ async def test_extended_custom_id_tags_survive_operator_log(
         )
 
 
-def test_detached_custom_id_tag_read_as_raw_requires_its_partner() -> None:
-    """A detached table can no longer distinguish a custom tag from a raw ID."""
+def test_public_stream_refuses_a_detached_system_tag() -> None:
+    """A detached system-tag column still belongs to Orcapod."""
     from orcapod.operators import Batch
 
-    table = pa.table({"x": [1], "source_id": ["custom"]})
-    source = ArrowTableStream(table, system_tag_columns=["source_id"])
+    source = ArrowTableSource(pa.table({"x": [1]}), source_id="original")
     detached = Batch(batch_size=1)(source).as_table(columns={"system_tags": True})
-    _, partner = system_tag_column_names(source.pipeline_hash().to_hex())
+    (name,) = (c for c in detached.column_names if c.startswith("_tag_source_id"))
 
-    with pytest.raises(InputValidationError, match=re.escape(partner)):
-        _ = ArrowTableStream(detached)
+    with pytest.raises(InputValidationError, match=rf"{re.escape(name)}.*reserved"):
+        _ = ArrowTableStream(detached.select(["x", name]))

@@ -97,6 +97,16 @@ class TypeIdentityError(ValueError):
     """
 
 
+class UndefinedGraphMembershipError(TypeError):
+    """Raised when ``in`` asks a compiled pipeline DAG about an object it does not hold.
+
+    A compiled DAG (``pipeline.dag``, ``job.dag``) answers ``in`` for the node objects
+    it holds. Asking about any other node, stream or pod invocation, even one that
+    compares equal, has no defined answer yet (ITL-1559): access a node by label with
+    ``pipeline.nodes[label]`` or ``job.nodes[label]``.
+    """
+
+
 class RecursiveTypeError(TypeError):
     """Raised when a class refers back to itself through its fields.
 
@@ -730,16 +740,31 @@ class TableSchemaError(ValueError):
 
 
 class SpiralDBWriteNotSupportedError(NotImplementedError):
-    """Orcapod does not write SpiralDB through spiral-sdk yet (ITL-1186): it reads it.
+    """A plain SpiralDB connector was asked to write: it only reads (ITL-1186).
 
-    Raised by every write of ``SpiralDBConnector`` (creating or deleting a table, storing
-    rows), so also by a job whose database is a ``ConnectorArrowDatabase`` on one. Nothing
-    is written. Writing is a follow-up of ITL-1186.
+    Raised by every write of a plain ``SpiralDBConnector`` (creating or deleting a table,
+    storing rows), so also by a job whose database is a ``ConnectorArrowDatabase`` on one.
+    Nothing is written. A job keeps its tables in SpiralDB through a writable SpiralDB
+    database, ``SpiralDBConnector(..., writable=True)`` (ITL-1844).
+    """
+
+
+class SpiralDBLeaseRequiredError(RuntimeError):
+    """A writable SpiralDB database was written outside a job run (ITL-1844).
+
+    A writable SpiralDB database (``SpiralDBConnector(..., writable=True)``) is written
+    only while a job run (``job.run()``, ``job.run_async()`` or a job node's ``run()``)
+    holds the dataset's writer lease. A write anywhere else (a ``CachedSource`` read
+    outside a run, a ``ConnectorArrowDatabase`` flushed directly) is refused before
+    anything is written.
     """
 
 
 class SpiralDBObserverNotSupportedError(SpiralDBWriteNotSupportedError):
-    """A status or logging observer was given a SpiralDB store at setup (ITL-1540)."""
+    """A status or logging observer was given a SpiralDB database at setup.
+
+    Any SpiralDB connector is refused (ITL-1540).
+    """
 
 
 class SpiralDBSignInError(RuntimeError):

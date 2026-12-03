@@ -23,7 +23,7 @@ from orcapod.pipeline.serialization import resolve_source_from_config
 from orcapod.sources import SpiralDBTableSource
 from tests.test_databases import fake_spiral_sdk
 
-_PROJECT = "edi-sample"
+_PROJECT = "example-project"
 _KEYS = pa.schema(
     [pa.field("subject_id", pa.string()), pa.field("timestamp", pa.uint64())]
 )
@@ -123,7 +123,8 @@ class TestNoRowIsReadUntilAsked:
         assert empty.schema == rows.as_table(all_info=True).schema
 
     def test_a_metadata_change_after_construction_is_refused(self, project):
-        """Field metadata changed after construction fails the read: rebuild needed."""
+        """Field metadata changed after construction fails the check, and every read
+        after it (ITL-1774: a read reuses the schema the build read): rebuild needed."""
         source = SpiralDBTableSource(_PROJECT, "event", tag_only_columns=True)
         marked = _rows([1]).cast(
             pa.schema(
@@ -136,10 +137,11 @@ class TestNoRowIsReadUntilAsked:
         )
         project.table("default.event").record(marked.schema)
 
-        with pytest.raises(
-            ValueError, match="column 'amplitude'.*build the source again"
-        ):
-            source.as_table()
+        for read in (source.check_for_new_data, source.as_table):
+            with pytest.raises(
+                ValueError, match="(?i)column 'amplitude'.*build the source again"
+            ):
+                read()
 
     def test_a_table_with_key_columns_only_is_refused(self, project):
         """A table never written, holding key columns only, is refused."""
@@ -308,26 +310,29 @@ class TestRestrictions:
         assert source.to_config()["asof"] == 1
 
     def test_a_given_version_zero_is_used(self, project):
-        """An ``asof`` of ``0`` is passed to the scan and saved, not taken as unset."""
-        source = SpiralDBTableSource(_PROJECT, "event", asof=0, tag_only_columns=True)
+        """An ``asof`` of ``0`` is used, not taken as unset.
 
-        source.as_table()
-
-        assert fake_spiral_sdk.scan_log[-1].kwargs["asof"] == 0
-        assert source.to_config()["asof"] == 0
+        The source is built from the version it reads (CodeRabbit on #675), and
+        version 0 is the table before its first write: key columns only, so the
+        source is refused for having no data column. Taken as unset, it would
+        read the latest version and be built.
+        """
+        with pytest.raises(ValueError, match="No data columns"):
+            SpiralDBTableSource(_PROJECT, "event", asof=0, tag_only_columns=True)
 
 
 class TestRowCap:
     """``max_rows`` refuses a read that could exceed it."""
 
     def test_a_read_over_the_cap_is_refused_before_scanning(self, project):
-        """A read over ``max_rows`` fails before any scan, saying how to narrow it."""
+        """A read that hands rows on over ``max_rows`` fails before any scan, saying
+        how to narrow it."""
         source = SpiralDBTableSource(
             _PROJECT, "event", max_rows=3, tag_only_columns=True
         )
 
         with pytest.raises(SourceTooLargeError) as raised:
-            source.as_table()
+            next(source.iter_data())
 
         assert fake_spiral_sdk.scan_log == []
         message = str(raised.value)
@@ -335,8 +340,24 @@ class TestRowCap:
         # Counting stopped one past the cap.
         assert [c.limit for c in fake_spiral_sdk.count_log] == [4]
         assert "limit=" in message and "where=" in message
-        with pytest.raises(SourceTooLargeError):
-            list(source.iter_data())
+
+    def test_a_whole_table_over_the_cap_is_refused_without_a_count(self, project):
+        """``as_table`` hands no row on before it ends: it reads one row past the cap
+        and refuses with the error a counted read gives, with no separate count
+        (ITL-1457)."""
+        source = SpiralDBTableSource(
+            _PROJECT, "event", max_rows=3, tag_only_columns=True
+        )
+
+        with pytest.raises(SourceTooLargeError) as raised:
+            source.as_table()
+
+        assert fake_spiral_sdk.count_log == []
+        assert [s.limit for s in fake_spiral_sdk.scan_log] == [4]
+        with pytest.raises(SourceTooLargeError) as counted:
+            next(source.iter_data())
+        assert [c.limit for c in fake_spiral_sdk.count_log] == [4]
+        assert str(raised.value) == str(counted.value)
 
     def test_a_limit_within_the_cap_is_read(self, project):
         """A ``limit`` within ``max_rows`` lets a larger table be read."""
@@ -425,8 +446,11 @@ class TestIdentity:
         # The record id is the row's key, not the source: the same key, the same id
         # (ITL-1154); the source-id system tag tells the two tables' rows apart.
         assert _record_ids(after)[1] == before_ids[1]
-        with pytest.raises(ValueError, match="dropped and created again"):
-            before.as_table()
+        # The check (which every run makes first) refuses the old source, and so does
+        # every read after it (ITL-1774).
+        for read in (before.check_for_new_data, before.as_table):
+            with pytest.raises(ValueError, match="dropped and created again"):
+                read()
 
     def test_restrictions_do_not_change_identity(self, project):
         """Restrictions on the read leave the source id and both hashes unchanged."""
@@ -533,11 +557,11 @@ class TestSaveAndLoad:
         """A datetime value in ``where`` survives the config round trip."""
         keys = pa.schema([pa.field("start", pa.timestamp("us"))])
         start = dt.datetime(2026, 3, 24, 17, 54, 17)
-        project.create_table("default.session", key_schema=keys).write(
+        project.create_table("default.machine_session", key_schema=keys).write(
             pa.table({"start": pa.array([start], pa.timestamp("us")), "n": [1]})
         )
         source = SpiralDBTableSource(
-            _PROJECT, "session", where={"start": start}, tag_only_columns=True
+            _PROJECT, "machine_session", where={"start": start}, tag_only_columns=True
         )
 
         loaded = SpiralDBTableSource.from_config(source.to_config())

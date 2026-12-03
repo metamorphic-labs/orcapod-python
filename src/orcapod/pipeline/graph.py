@@ -17,9 +17,11 @@ from orcapod.core.nodes import (
 from orcapod.side_effects import SideEffectNode
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
 from orcapod.pipeline.base import AbstractPipelineBase
-from orcapod.pipeline.dag import OrcaDAG
+from orcapod.pipeline.dag import CompiledDAG
+from orcapod.pipeline.graph_keys import legacy_graph_key, defined_node_hash
 from orcapod.protocols import core_protocols as cp
 from orcapod.utils.lazy_module import LazyModule
+from orcapod.utils.schema_utils import ReservedColumnNameError
 
 if TYPE_CHECKING:
     import networkx as nx
@@ -152,8 +154,11 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
         # A slot's column types, from the one writer (``saved_type_texts``): its
         # output_schema and its source_config are both this entry (ITL-640).
         slot_types: dict[str, dict[str, Any]] = {}
+        # A file names each node by its capture key, as before ITL-1848; saved
+        # files record node hashes in step 4 (ITL-1864).
+        node_map = self._capture_keyed(self._persistent_node_map)
         with shared_zero_row_memo():
-            for key, node in self._persistent_node_map.items():
+            for key, node in node_map.items():
                 if isinstance(node, SourceNodeClass):
                     try:
                         slot_types[key] = node.saved_type_texts()
@@ -172,8 +177,8 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                         raise
                     retained[key] = stored
         nodes: dict[str, Any] = {}
-        key_of = {id(node): key for key, node in self._persistent_node_map.items()}
-        for content_hash_str, node in self._persistent_node_map.items():
+        key_of = {id(node): key for key, node in node_map.items()}
+        for content_hash_str, node in node_map.items():
             try:
                 type_converter = node.data_context.type_converter
             except (AttributeError, TypeError):
@@ -305,7 +310,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
             "orcapod_version": orcapod.__version__,
             "pipeline": {"name": list(self._name)},
             "nodes": nodes,
-            "edges": [list(edge) for edge in self._graph_edges],
+            "edges": [list(edge) for edge in self._capture_keyed_edges()],
         }
 
         path = Path(path)
@@ -484,6 +489,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                         data_schema=data_schema,
                         data_context=saved_context,
                         arrow_schemas=arrow_schemas,
+                        _inherited_types=True,
                     )
                     # The saved hashes, and the saved type text of a column whose
                     # class this process has not registered yet (ITL-1138).
@@ -537,7 +543,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                         )
 
                         operator = resolve_operator_from_config(op_config)
-                    except Warning:
+                    except (ReservedColumnNameError, Warning):
                         # A warning turned into an error (a ProvisionalHashWarning
                         # under an error filter) propagates (ITL-1331).
                         raise
@@ -648,14 +654,22 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                     nodes_by_label[node.label] = node
         pipeline._nodes = nodes_by_label
 
-        node_dag: OrcaDAG[GraphNode] = OrcaDAG()
-        for node in reconstructed.values():
-            node_dag.add_node(node)
-        for up_hash, down_hash in edges:
-            up_node = reconstructed.get(up_hash)
-            down_node = reconstructed.get(down_hash)
-            if up_node is not None and down_node is not None:
-                node_dag.add_edge(up_node, down_node)
+        # A file in which two distinct nodes share one node hash is refused before
+        # anything is built from it (LOAD-DUP, ITL-1848). A loaded node is held under
+        # ``legacy:`` and its saved key until saved files record node hashes
+        # (ITL-1864).
+        pipeline._require_one_node_per_graph_key(
+            reconstructed,
+            {key: defined_node_hash(node) for key, node in reconstructed.items()},
+        )
+        node_dag: CompiledDAG[GraphNode] = CompiledDAG._from_checked(  # pyright: ignore[reportPrivateUsage]  # node hashes checked just above
+            reconstructed.values(),
+            (
+                (reconstructed[up_hash], reconstructed[down_hash])
+                for up_hash, down_hash in edges
+                if up_hash in reconstructed and down_hash in reconstructed
+            ),
+        )
         pipeline._node_graph = node_dag
 
         pipeline._graph_edges = edges
@@ -680,6 +694,10 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
         pipeline._upstreams = {
             h: n for h, n in reconstructed.items() if n.node_type == "source"
         }
+
+        pipeline._publish_graph_keys(
+            {key: legacy_graph_key(key) for key in reconstructed}
+        )
 
         pipeline._compiled = True
         return pipeline
@@ -715,6 +733,10 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
         clone._graph_edges = self._graph_edges
         clone._hash_graph = self._hash_graph
         clone._persistent_node_map = self._persistent_node_map
+        clone._graph_key_of = self._graph_key_of
+        clone._capture_key_of = self._capture_key_of
+        clone._pinned_slot_names = self._pinned_slot_names
+        clone._capture_leaves = self._capture_leaves
         clone._node_graph = self._node_graph
         clone._auto_compile = self._auto_compile
         clone._compiled = self._compiled

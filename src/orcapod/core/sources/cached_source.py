@@ -25,7 +25,7 @@ from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.source_ids import parse_source_id
 from orcapod.core.sources.stream_builder import (
     require_supported_nullable_types,
-    source_stream,
+    _source_stream,
     validate_source_table,
 )
 from orcapod.errors import (
@@ -66,6 +66,8 @@ from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.system_constants import SOURCE_DB_SCHEMA_VERSION, constants
 from orcapod.types import ColumnConfig, Schema
 from orcapod.utils import arrow_utils, schema_utils
+
+from orcapod.semantic_types._schema_conversion import arrow_schema_for_types
 
 if TYPE_CHECKING:
     from orcapod.core.streams.arrow_table_stream import ArrowTableStream
@@ -317,6 +319,8 @@ class CachedSource(RootSource):
             resolve_source_from_config,
         )
 
+        # An invalid saved config cannot fall back to a proxy that replays its cache.
+        cls._require_no_saved_system_tags(config)
         cache_db_ref = config["cache_database"]
         if isinstance(cache_db_ref, str):
             if db_registry is None:
@@ -1037,6 +1041,15 @@ class CachedSource(RootSource):
         records = self._read_cache_table()
         if records is None:
             return None
+        try:
+            schema_utils.require_stored_stream_column_names(
+                records.column_names, self._STORED_ONLY_COLUMNS
+            )
+        except InputValidationError as exc:
+            location = "/".join(self._cache_database.base_path + self.cache_path)
+            raise InputValidationError(
+                f"{exc} Stored stream table: {location}"
+            ) from exc
         stored_rows = records.num_rows
         records = keep_rows_of_data_context(records, self.data_context_key)
         if records.num_rows < stored_rows and not self._skipped_rows_reported:
@@ -1141,7 +1154,7 @@ class CachedSource(RootSource):
     def _stream_over(self, records: pa.Table) -> ArrowTableStream:
         """Present cached-source rows with the source's tag columns and context."""
         # Cached rows are this source's: give them its data context, not the default.
-        return source_stream(
+        return _source_stream(
             records,
             self.data_context.type_converter,
             tag_columns=self._source.keys()[0],
@@ -1190,7 +1203,7 @@ class CachedSource(RootSource):
         merged = dict(tag_schema)
         merged.update(data_schema)
         type_converter = self.data_context.type_converter
-        arrow_schema = type_converter.python_schema_to_arrow_schema(merged)
+        arrow_schema = arrow_schema_for_types(type_converter, merged)
         require_supported_nullable_types(arrow_schema)
         return pa.Table.from_pylist([], schema=arrow_schema)
 

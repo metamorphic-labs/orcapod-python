@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable, Iterator
 from pathlib import Path
 from typing import Any, cast
 
+import pyarrow as pa
 import pytest
 
 from orcapod import Pipeline, PipelineJob, function_pod, side_effect_pod
@@ -18,6 +19,7 @@ from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.protocols.core_protocols import SourceProtocol, StreamProtocol
 from orcapod.side_effects import SideEffectPod
 from orcapod.sources import CSVSource, DictSource
+from orcapod.types import ColumnConfig
 
 Orchestrator = type[AsyncPipelineOrchestrator] | type[SyncPipelineOrchestrator]
 ORCHESTRATORS = [SyncPipelineOrchestrator, AsyncPipelineOrchestrator]
@@ -297,6 +299,17 @@ def test_load_shares_repeated_configs_written_by_main(
     assert job.nodes["b"].as_table().to_pylist() == ROWS
 
 
+def test_load_refuses_a_saved_custom_system_tag(tmp_path: Path) -> None:
+    fixture = Path(__file__).with_name("fixtures") / "itl_1469_main_shared_source.json"
+    saved = json.loads(fixture.read_text())
+    saved["bindings"]["sources"]["b"]["system_tag_columns"] = ["revision"]
+    path = tmp_path / "custom-tags.json"
+    path.write_text(json.dumps(saved))
+
+    with pytest.raises(ValueError, match="system_tag_columns.*revision"):
+        PipelineJob.load(path)
+
+
 def test_itl_1554_loading_shared_slots_feeding_the_same_pod(tmp_path: Path) -> None:
     """Record the existing read-only DAG failure for this shared-source topology."""
     db = InMemoryArrowDatabase()
@@ -305,12 +318,15 @@ def test_itl_1554_loading_shared_slots_feeding_the_same_pod(tmp_path: Path) -> N
             total.pod(_source(tmp_path, "dict", slot), label=f"total_{slot}")
     source = _source(tmp_path, "csv", "shared")
     job.bind(sources={"a": source, "b": source})
-    job.run()
     path = tmp_path / "job.json"
     job.save(path)
 
     with pytest.raises(NotImplementedError, match="StreamBase.identity_structure"):
         PipelineJob.load(path, database=db)
+    with pytest.raises(
+        ValueError, match="Steps 'total_a' and 'total_b' have the same identity"
+    ):
+        job.run()
 
 
 @pytest.mark.parametrize("kind", ["equal", "different", "csv"])
@@ -1557,6 +1573,22 @@ def test_live_derived_source_refuses_a_wrapped_foreign_slot(
         def row_limit(self) -> int | None:
             return None
 
+        def projected_table(
+            self,
+            data_columns: Collection[str],
+            *,
+            columns: ColumnConfig | dict[str, Any] | None = None,
+        ) -> pa.Table | None:
+            return None
+
+        def projected_batch_streams(
+            self, data_columns: Collection[str]
+        ) -> Iterator[StreamProtocol] | None:
+            return None
+
+        def pinned_snapshot(self) -> SourceProtocol | None:
+            return None
+
         def to_config(
             self, db_registry: DatabaseRegistryProtocol | None = None
         ) -> dict[str, Any]:
@@ -1856,8 +1888,9 @@ def test_transitive_stored_result_capture_leaves_active_graphs_unchanged(
         """Snapshot public topology, compiled nodes and registered sources."""
         invocations = pipeline.to_invocations()
         return (
-            tuple(pipeline.graph.nodes),
-            tuple(pipeline.graph.edges),
+            # The capture graph: the ``graph`` property is gone (ITL-1848, R-GRAPH).
+            tuple(pipeline._hash_graph.nodes),  # pyright: ignore[reportPrivateUsage]  # the capture record
+            tuple(pipeline._hash_graph.edges),  # pyright: ignore[reportPrivateUsage]  # the capture record
             {label: id(node) for label, node in pipeline.nodes.items()},
             tuple(invocations.source_streams),
             tuple(invocation.label for invocation in invocations.invocations),

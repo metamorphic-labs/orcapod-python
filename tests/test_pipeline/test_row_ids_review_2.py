@@ -251,7 +251,13 @@ def test_two_jobs_binding_one_slot_each_keep_their_stored_rows(
         job = PipelineJob(name="scope", database=database)
         with job:
             add.pod(seed(), label="f")
-        job.bind(sources={"slot": ArrowTableStream(table, tag_columns=["k", "j"])})
+        job.bind(
+            sources={
+                "slot": ArrowTableStream._from_derived_table(
+                    table, tag_columns=["k", "j"]
+                )
+            }
+        )
         _ = job.run(orchestrator=ORCHESTRATORS[orchestrator]())
         jobs[session] = job
     assert calls["add"] == 4
@@ -560,7 +566,7 @@ def _list_session_table(session: str) -> pa.Table:
 def _token_stream(kind: str, session: str = "first") -> ArrowTableStream:
     """The list-valued session rows with a token column ``_source_a`` of the kind."""
     tokens = {**TOKEN_KINDS, **NULL_LIST_TOKENS}[kind]
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         _list_session_table(session).append_column(
             pa.field("_source_a", tokens.type), tokens
         ),
@@ -805,7 +811,9 @@ def _data_tag_stream(tags: tuple[str, ...]) -> ArrowTableStream:
             [pa.field(n, columns[n][1], nullable=columns[n][2]) for n in names]
         ),
     )
-    return ArrowTableStream(table, tag_columns=list(tags), data_tags=["d", "e"])
+    return ArrowTableStream._from_derived_table(
+        table, tag_columns=list(tags), data_tags=["d", "e"]
+    )
 
 
 def _two_nodes_on(

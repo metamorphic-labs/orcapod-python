@@ -11,17 +11,16 @@ from orcapod.core.data_tags import TagOnlyColumns, source_data_tags
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
-    declare_native_custom_system_tags,
     normalize_record_id_columns,
     read_arrow_frame_input,
-    require_custom_system_tags,
-    require_custom_system_tags_values,
+    require_source_column_names,
     require_live_logical_types,
     require_supported_nullable_types,
 )
-from orcapod.errors import InputValidationError
-from orcapod.utils import arrow_utils, polars_data_utils
+from orcapod.utils import arrow_utils
 from orcapod.utils.schema_utils import _normalize_column_list
+
+from orcapod.semantic_types._schema_conversion import arrow_table_for_rows
 
 if TYPE_CHECKING:
     from polars._typing import FrameInitTypes
@@ -30,10 +29,12 @@ logger = logging.getLogger(__name__)
 
 
 class DataFrameSource(RootSource):
-    """A source backed by a Polars DataFrame (or any Polars-compatible data).
+    """A source backed by a Polars DataFrame or other Polars-compatible data.
 
     The DataFrame is converted to an Arrow table and enriched by
     ``SourceStreamBuilder`` (source-info, schema-hash, system tags).
+    Column names beginning with an underscore are reserved. For Python row
+    inputs, the check applies to the columns inferred by Polars.
 
     Data-tags (ITL-1023): every declared tag column is a data-tag by default,
     also a data column of the same name. ``tag_only_columns`` (keyword-only) names the
@@ -59,7 +60,6 @@ class DataFrameSource(RootSource):
         self,
         data: FrameInitTypes,
         tag_columns: str | Collection[str] = (),
-        system_tag_columns: Collection[str] = (),
         source_id: str | None = None,
         schema: pa.Schema | None = None,
         *,
@@ -70,20 +70,11 @@ class DataFrameSource(RootSource):
     ) -> None:
         super().__init__(source_id=source_id, **kwargs)
 
+        if schema is not None:
+            require_source_column_names(schema.names)
         input_schema = arrow_input_schema = None
-        if (
-            arrow_frame := read_arrow_frame_input(
-                data, system_tag_columns=system_tag_columns
-            )
-        ) is not None:
+        if (arrow_frame := read_arrow_frame_input(data)) is not None:
             arrow_input, input_schema = arrow_frame
-            if schema is None:
-                require_custom_system_tags(arrow_input, system_tag_columns)
-            else:
-                require_custom_system_tags_values(arrow_input, system_tag_columns)
-                require_custom_system_tags(
-                    arrow_input, system_tag_columns, schema=schema
-                )
             arrow_input_schema = arrow_input.schema
             # Polars rechunks native tables but preserves chunks on exporter inputs.
             df = cast(
@@ -92,32 +83,22 @@ class DataFrameSource(RootSource):
             )
         else:
             df = pl.DataFrame(data)
+        require_source_column_names(df.columns)
 
         # Convert any Object-dtype columns to Arrow-compatible types.
         object_columns = [c for c in df.columns if df[c].dtype == pl.Object]
-        for name in object_columns:
-            if name in system_tag_columns:
-                raise InputValidationError(
-                    f"Custom system-tag column {name!r} has type {pl.Object}. "
-                    "Declare a non-nullable string column with no null values "
-                    "and convert its values to text first."
-                )
         if object_columns:
             logger.info(
                 f"Converting {len(object_columns)} object column(s) to Arrow format"
             )
-            sub_table = self.data_context.type_converter.python_dicts_to_arrow_table(
-                df.select(object_columns).to_dicts()
+            sub_table = arrow_table_for_rows(
+                self.data_context.type_converter, df.select(object_columns).to_dicts()
             )
             df = df.with_columns([pl.from_arrow(c) for c in sub_table])
 
         tag_columns = _normalize_column_list(tag_columns)
 
-        system_schema = polars_data_utils.get_system_columns(df).to_arrow().schema
-        require_supported_nullable_types(system_schema)
-        if input_schema is None:
-            require_live_logical_types(system_schema)
-        df = polars_data_utils.drop_system_columns(df)
+        require_source_column_names(tag_columns)
 
         missing = set(tag_columns) - set(df.columns)
         if missing:
@@ -125,14 +106,9 @@ class DataFrameSource(RootSource):
 
         arrow_table = df.to_arrow()
         if input_schema is None:
-            require_live_logical_types(arrow_table.schema, exclude=system_tag_columns)
+            require_live_logical_types(arrow_table.schema)
         if schema is not None:
             require_supported_nullable_types(schema)
-            if arrow_input_schema is None:
-                require_custom_system_tags_values(arrow_table, system_tag_columns)
-                require_custom_system_tags(
-                    arrow_table, system_tag_columns, schema=schema
-                )
             require_live_logical_types(schema)
             arrow_table = arrow_table.cast(schema)
         elif arrow_input_schema is not None:
@@ -140,14 +116,9 @@ class DataFrameSource(RootSource):
                 arrow_table, arrow_input_schema
             )
         else:
-            arrow_table = declare_native_custom_system_tags(
-                arrow_table, system_tag_columns
-            )
             require_supported_nullable_types(arrow_table.schema)
             # Native frames carry no Arrow nullability declarations.
-            inferred = arrow_utils.infer_schema_nullable(
-                arrow_table.drop_columns(list(system_tag_columns))
-            )
+            inferred = arrow_utils.infer_schema_nullable(arrow_table)
             arrow_table = arrow_utils.restore_schema_nullability(arrow_table, inferred)
 
         self._key_columns = normalize_record_id_columns(record_id_columns) or ()
@@ -160,7 +131,6 @@ class DataFrameSource(RootSource):
             kind_part=self.kind_part(),
             record_id_columns=self._key_columns,
             hash_in_key_order=hash_in_key_order,
-            system_tag_columns=system_tag_columns,
             input_schema=input_schema if schema is None else schema,
         )
 
@@ -189,6 +159,7 @@ class DataFrameSource(RootSource):
         Raises:
             NotImplementedError: Always.
         """
+        cls._require_no_saved_system_tags(config)
         raise NotImplementedError(
             "DataFrameSource cannot be reconstructed from config — "
             "the original DataFrame is not serializable."

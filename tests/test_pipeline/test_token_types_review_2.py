@@ -62,7 +62,7 @@ def _keyed(
     if data_tag:
         columns["_source_k"] = pa.array(tokens, token_type)
         names.append("_source_k")
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         pa.table({name: columns[name] for name in names}),
         tag_columns=list(tags),
         data_tags=["k"] if data_tag else [],
@@ -237,7 +237,7 @@ def test_a_join_job_with_an_empty_input_refuses_two_declarations_on_both_routes(
             columns={"source": True, "system_tags": True}
         )
         if name == empty:
-            return ArrowTableStream(
+            return ArrowTableStream._from_derived_table(
                 table.slice(0, 0), tag_columns=list(order), data_tags=list(order)
             )
         table = table.set_column(
@@ -245,7 +245,9 @@ def test_a_join_job_with_an_empty_input_refuses_two_declarations_on_both_routes(
             pa.field("_source_k", TOKENS),
             pa.array([["p"], ["q"]], TOKENS),
         )
-        return ArrowTableStream(table, tag_columns=list(order), data_tags=list(order))
+        return ArrowTableStream._from_derived_table(
+            table, tag_columns=list(order), data_tags=list(order)
+        )
 
     for orchestrator in ORCHESTRATORS.values():
         job = PipelineJob(name="empty_input", database=InMemoryArrowDatabase())
@@ -386,7 +388,7 @@ def test_a_token_that_looks_like_the_joins_pending_marker_is_left_alone(
                 f"_source_{data[1]}": pa.array(["t0", PENDING_LOOKALIKE], STR),
             }
         )
-        return ArrowTableStream(table, tag_columns=list(order))
+        return ArrowTableStream._from_derived_table(table, tag_columns=list(order))
 
     streams = [
         stream(("x", "w"), PENDING_LOOKALIKE),
