@@ -50,6 +50,7 @@ from orcapod.databases.spiraldb_schema_table import (
 )
 from orcapod.databases.spiraldb_sign_in import require_sign_in, saved_login_path
 from orcapod.databases.spiraldb_store_tables import StoreTables
+from orcapod.databases.store_table_names import is_spiral_lease_table_name
 from orcapod.errors import (
     NullInNonNullableColumnError,
     SpiralDBUntrustedServiceError,
@@ -219,6 +220,13 @@ def _open_keyed_table(
     SpiralDB has no error class for a missing table. Only its exact message for this
     name means "no such table"; a missing project, a refused sign-in or a transport
     failure has another and is raised.
+
+    Args:
+        client: The SDK client.
+        project_id: The project containing the table.
+        dataset: The dataset containing the table.
+        name: The plain table name.
+        health: Optional connector client health to update on failure.
     """
     with _service_call(f"open table {project_id}/{dataset}/{name}", health):
         try:
@@ -230,14 +238,21 @@ def _open_keyed_table(
             return None
 
 
-def _open_keyed_table_by_id(client: Any, table_id: str) -> Any:
-    """Return the latest snapshot of the keyed table with id ``table_id``.
+def _open_keyed_table_by_id(client: Any, table_id: str, asof: int | None = None) -> Any:
+    """Open a keyed table by its id, at version ``asof`` or the latest.
 
-    Opened here, so spiral-sdk's keyed-table deprecation is ignored for it as for every
-    other open Orcapod makes (``_ignore_keyed_table_deprecation``).
+    The one place Orcapod opens a keyed table by id, covered by the same filter as its
+    opens by name; the SDK's errors are raised as they are.
+
+    Args:
+        client: The spiral-sdk client.
+        table_id: The table's immutable id.
+        asof: The version to open, or ``None`` for the latest.
     """
     _ignore_keyed_table_deprecation()
-    return client.keyed_table_by_id(table_id)
+    if asof is None:
+        return client.keyed_table_by_id(table_id)
+    return client.keyed_table_by_id(table_id, asof=asof)
 
 
 def _create_keyed_table(
@@ -784,7 +799,7 @@ def _http_get_json(url: str, token: str | None) -> dict[str, Any]:
 
 
 def _list_keyed_tables(client: Any, project_id: str, dataset: str) -> dict[str, str]:
-    """Return a dataset's keyed tables: their names by table id.
+    """Return keyed table names by ID, omitting writer lease generations.
 
     spiral-sdk offers no listing of keyed tables, so this is the documented endpoint
     (docs.spiraldb.com, "List Keyed tables"), called with the client's address and
@@ -811,9 +826,12 @@ def _list_keyed_tables(client: Any, project_id: str, dataset: str) -> dict[str, 
             f"{base}?{urllib.parse.urlencode(query)}", native.access_token()
         )
         # A page can be empty before the last one.
-        names.update(
-            (t["id"], t["table"]) for t in page["items"] if t["dataset"] == dataset
-        )
+        entries = cast("list[dict[str, str]]", page["items"])
+        for entry in entries:
+            name = entry["table"]
+            if entry["dataset"] != dataset or is_spiral_lease_table_name(name):
+                continue
+            names[entry["id"]] = name
         following = page.get("nextPageToken")
         if following is None:
             return names
@@ -1017,9 +1035,10 @@ class SpiralDBTable:
         opened = self._versions.get(str(asof))
         if opened is None:
             with self._connector._service_call("open a version of", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
-                _ignore_keyed_table_deprecation()
-                opened = self._connector._client.keyed_table_by_id(  # pyright: ignore[reportPrivateUsage]  # owns the handle
-                    self.table_id, asof=asof
+                opened = _open_keyed_table_by_id(
+                    self._connector._client,  # pyright: ignore[reportPrivateUsage]  # owns the handle
+                    self.table_id,
+                    asof,
                 )
             self._versions[str(asof)] = opened
         return opened
@@ -1348,18 +1367,20 @@ class SpiralDBConnector:
         return _service_call(f"{doing} {self._qualified(table_name)}", self._health)
 
     def _require_user_table(self, table_name: str) -> None:
-        """Refuse the reserved name of the dataset's schema table."""
+        """Refuse names reserved for the dataset's internal tables."""
         if table_name == SCHEMA_TABLE:
             raise ValueError(
                 f"{SCHEMA_TABLE!r} is reserved: it is where Orcapod keeps the schemas of "
                 f"the tables of dataset {self._dataset!r}"
             )
+        if is_spiral_lease_table_name(table_name):
+            raise ValueError(f"{table_name!r} is reserved for SpiralDB writer leases")
 
     def get_table_names(self) -> list[str]:
         """Return all table names in this connector's dataset, sorted alphabetically.
 
-        The dataset's schema table is not one of them. A table it records that the
-        dataset no longer holds is warned about.
+        The listing excludes internal schema and lease tables. A table recorded in
+        the schema table that the dataset no longer holds is warned about.
 
         Raises:
             TableSchemaError: If the dataset's schema table is not complete.
@@ -1375,7 +1396,11 @@ class SpiralDBConnector:
             recorded = (
                 (self._schemas.rows() or {}) if SCHEMA_TABLE in listed.values() else {}
             )
-        gone = sorted(row.table_name for i, row in recorded.items() if i not in listed)
+        gone = sorted(
+            row.table_name
+            for i, row in recorded.items()
+            if i not in listed and not is_spiral_lease_table_name(row.table_name)
+        )
         if gone:
             _warn_once(
                 (f"{self._project_id}/{self._dataset}", str(gone)),
@@ -1395,8 +1420,8 @@ class SpiralDBConnector:
 
         Raises:
             SpiralDBTableNotFoundError: If there is no such table.
-            ValueError: If the name is the schema table's, or this connector is in store
-                mode.
+            ValueError: If the table is an internal schema or lease table, or this
+                connector is in store mode.
         """
         self._require_open()
         self._refuse_in_store_mode()
@@ -1665,9 +1690,11 @@ class SpiralDBConnector:
         """Refuse to create a table: Orcapod does not write SpiralDB yet.
 
         Raises:
-            SpiralDBWriteNotSupportedError: Always (ITL-1186).
+            ValueError: If the name is reserved for an internal table.
+            SpiralDBWriteNotSupportedError: For user tables (ITL-1186).
         """
         self._require_open()
+        self._require_user_table(table_name)
         raise SpiralDBWriteNotSupportedError(_NO_WRITES)
 
     def existing_record_ids(

@@ -105,6 +105,20 @@ original bindings are restored. InconsistentSourceError names the changed
 slots. Restore the original bindings or build a new job. A job can compile
 and run with its replacement bindings. ITL-1559 tracks capture after rebinding.
 
+A slot holds one source object. Read a source either through an explicit slot
+(`SourceNode.from_stream(source, name="units")`) or directly, never both in one pipeline
+or job: the capture that brings the second form raises `InconsistentSourceError`, under
+the same name or another, and also when the slot takes the source's own name
+(`SourceNode.from_stream(source)`). Likewise, two slots that would have one node hash are
+refused: an explicit slot `units` and another source object named `units`, or a source and
+the slot another pipeline's compile built over it (`other_pipeline.nodes["units"]`). The
+capture that brings the second one raises `InconsistentSourceError`. For two sources, read
+the source through one of them, or give the second its own slot name
+(`SourceNode.from_stream(other, name="units_2")`). For another pipeline's compiled slot,
+which keeps its name, capture the source itself in its place, or read every use through one
+slot declared from the source (`SourceNode.from_stream(source, name="units_2")`). Until source equivalence is
+defined (ITL-1553), a slot holds one source object.
+
 An output stream returned by a run uses the slot bindings that were in effect when
 its rows were produced. Binding any slot that feeds it makes that output stale,
 even if you bind A to B and then back to A, or never hashed the output before

@@ -68,6 +68,8 @@ These exceptions and warnings report problems running pipelines, processing rows
 
 ::: orcapod.errors.PipelineJobRequiredError
 
+::: orcapod.errors.UndefinedGraphMembershipError
+
 ::: orcapod.errors.DataFunctionUnavailableError
 
 ::: orcapod.errors.OutputTypeError

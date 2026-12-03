@@ -433,11 +433,15 @@ class OperatorNodeBase(StreamBase):
         """Replace the node's inputs.
 
         Raises:
+            InconsistentSourceError: If a live pipeline or job captured this node as
+                an input and ``value`` holds other inputs (ITL-1848); nothing changes.
             ValueError: If the node caches (``LOG`` or ``REPLAY``) and a source
                 feeding ``value`` is restricted (ITL-1218); nothing changes.
         """
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
 
+        if self._captured_rewire_is_noop(tuple(value)):
+            return
         refuse_restricted_operator_cache(self, self.cache_mode, streams=value)
         with self._identity_lock:
             self._input_streams = value

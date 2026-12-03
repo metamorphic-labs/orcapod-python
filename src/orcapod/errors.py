@@ -97,6 +97,16 @@ class TypeIdentityError(ValueError):
     """
 
 
+class UndefinedGraphMembershipError(TypeError):
+    """Raised when ``in`` asks a compiled pipeline DAG about an object it does not hold.
+
+    A compiled DAG (``pipeline.dag``, ``job.dag``) answers ``in`` for the node objects
+    it holds. Asking about any other node, stream or pod invocation, even one that
+    compares equal, has no defined answer yet (ITL-1559): access a node by label with
+    ``pipeline.nodes[label]`` or ``job.nodes[label]``.
+    """
+
+
 class RecursiveTypeError(TypeError):
     """Raised when a class refers back to itself through its fields.
 

@@ -464,6 +464,23 @@ This includes a direct self-join alongside a join of two slots bound to the same
 same function pod applied to both slots. Put the conflicting steps in separate jobs or use just
 one form in the job.
 
+Within one pipeline or job, a node hash names one node: two distinct nodes with one node
+hash are refused, never told apart. A step's inputs are fixed while a live pipeline or job
+holds it as a captured input, or as an upstream of one: setting its `upstreams` to other
+streams raises `InconsistentSourceError` (following such a change is ITL-1847); build a new
+step for the new inputs. The setter of a pipeline's or job's own compiled step
+(`job.nodes[label].upstreams`) still works as before. The same rule holds wherever nodes reach a compiled graph: adding to `job.dag` a node
+whose node hash another of its nodes holds, `job.as_pipeline()` of a job whose steps would
+give two nodes one node hash, and loading a saved file in which two distinct nodes share one
+node hash all raise `InconsistentSourceError`.
+
+The compiled graph is `job.dag` (or `pipeline.dag`), a `CompiledDAG`, which is an `OrcaDAG`;
+`job.dag.nodes()` is a `CompiledNodeView`. `job.nodes[label]` gives a node by its label. A
+pipeline or job has no `graph` attribute. `node in job.dag` answers for the
+DAG's own nodes; for any other node, stream or invocation object it raises
+`UndefinedGraphMembershipError`, since membership of a node object is not defined yet
+(ITL-1559): look the node up by label instead.
+
 
 ## Seeing the graph
 
