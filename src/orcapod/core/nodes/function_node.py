@@ -3078,6 +3078,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         held: list[_HeldRow] = []
         # The node's end is reported once, by whichever failure ends the run first.
         node_ended = False
+        # The row whose database or identity error the run raises, while the rows held
+        # before it are finished: its crash is reported before the node's end.
+        fatal: tuple[TagProtocol, DataProtocol, Exception] | None = None
 
         def end_node(kept: OrcapodDatabaseError | TypeIdentityError | None) -> None:
             """Report the node's end, unless it was already reported; an observer
@@ -3123,15 +3126,40 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 exc.add_context(node_label=node_label, tag=tag.as_dict())
             with keep_database_error(kept, "Observer on_data_crash"):
                 ctx_obs.on_data_crash(node_label, tag, data, exc)
+            abort(aborted, exc, kept)
+
+        def abort(
+            aborted: Sequence[_HeldRow],
+            exc: Exception,
+            kept: OrcapodDatabaseError | TypeIdentityError | None,
+        ) -> None:
+            """End the run for the observer: each started row held behind the failure
+            crashes with ``exc``, the fatal row (if one waits) with its own error, then
+            the node ends, once."""
+            nonlocal fatal
             for row in aborted:
                 with keep_database_error(kept, "Observer on_data_crash"):
                     ctx_obs.on_data_crash(node_label, row.tag, row.data, exc)
+            if fatal is not None:
+                fatal_tag, fatal_data, fatal_exc = fatal
+                fatal = None
+                fatal_kept = (
+                    fatal_exc
+                    if isinstance(fatal_exc, (OrcapodDatabaseError, TypeIdentityError))
+                    else None
+                )
+                if isinstance(fatal_exc, OrcapodDatabaseError):
+                    fatal_exc.add_context(
+                        node_label=node_label, tag=fatal_tag.as_dict()
+                    )
+                with keep_database_error(fatal_kept, "Observer on_data_crash"):
+                    ctx_obs.on_data_crash(node_label, fatal_tag, fatal_data, fatal_exc)
             end_node(kept)
 
         def finish() -> None:
             """Fetch the held results' references together, then record, end and
             emit the held rows in order."""
-            nonlocal failed, node_ended
+            nonlocal failed
             pending = self._deferred_records or []
             self._deferred_records = []
             rows = list(held)
@@ -3174,11 +3202,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         output.append((row.tag_out, row.result))
                     if not row.cached:
                         try:
-                            self._commit_or_end_node(
-                                self._row_processed, ctx_obs, node_label, node_hash
-                            )
-                        except BaseException:
-                            node_ended = True  # reported by ``_commit_or_end_node``
+                            self._row_processed()
+                        except OrcapodDatabaseError as exc:
+                            # As ``_commit_or_end_node``, after the rows held behind it.
+                            abort(rows[index + 1 :], exc, exc)
                             raise
 
         self._deferred_records = []
@@ -3215,10 +3242,14 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     )
                 except (OrcapodDatabaseError, TypeIdentityError) as exc:
                     # The rows held before it are recorded first; this error is the
-                    # one the run raises.
+                    # one the run raises. When finishing them ends the run, this row's
+                    # crash is reported there, before the node's end.
+                    fatal = (tag, data, exc)
                     with keep_database_error(exc, "Finishing the rows held before it"):
                         finish()
-                    stop(tag, data, exc)
+                    if fatal is not None:
+                        fatal = None
+                        stop(tag, data, exc)
                     raise
                 except Exception as exc:
                     if error_policy == "fail_fast":
@@ -3580,8 +3611,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         """Return each input row with its instance id, in input order.
 
         Decided from the first row with a payload, as the async router decides: when
-        its hash fetches (``_inputs_fetch``), the rest of the input is read and the
-        rows' entries fetched together (``_instance_ids_of``); otherwise each row's
+        its hash fetches (``_inputs_fetch``), the rest of the input is read first,
+        under either policy, and the rows' entries fetched together
+        (``_instance_ids_of``); otherwise each row's
         id is computed as the row arrives, before the next row is asked for, so an
         error hashing a row is raised before anything after it is read (ITL-1789).
         With ``stop_at_missing`` (a ``fail_fast`` run), the rows end at the first one
@@ -5153,6 +5185,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         # Whether the node has started for the observer and not yet ended.
         node_open = False
+        # When the results' values fetch when hashed (ITL-1789), the end events held
+        # until each result is hashed and recorded, by correlation key.
+        held_ends: dict[
+            bytes, tuple[TagProtocol, DataProtocol, DataProtocol, bool]
+        ] = {}
         try:
             tag_schema = self._input_stream.output_schema(
                 columns={"system_tags": True}
@@ -5218,9 +5255,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 # reported only once its result is hashed and recorded: the end
                 # events held meanwhile, by correlation key.
                 outputs_fetch = self._outputs_fetch()
-                held_ends: dict[
-                    bytes, tuple[TagProtocol, DataProtocol, DataProtocol, bool]
-                ] = {}
 
                 def lookup_crashed(
                     tag: TagProtocol, data: DataProtocol, exc: Exception
@@ -5643,6 +5677,21 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         except Exception as run_error:
             try:
                 if node_open:
+                    # Rows whose end was held for their record (ITL-1789) and never
+                    # reached it end in a crash, before the node's end.
+                    cause = (
+                        run_error.exceptions[0]
+                        if isinstance(run_error, ExceptionGroup)
+                        else run_error
+                    )
+                    for held_tag, held_input, _, _ in list(held_ends.values()):
+                        with keep_database_error(
+                            database_error_of(run_error), "Observer on_data_crash"
+                        ):
+                            ctx_obs.on_data_crash(
+                                node_label, held_tag, held_input, cause
+                            )
+                    held_ends.clear()
                     # The node ends for the observer before it raises, as in execute;
                     # a failing observer must not replace a database error on its way out.
                     with keep_database_error(

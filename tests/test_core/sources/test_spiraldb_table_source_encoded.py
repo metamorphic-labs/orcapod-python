@@ -465,8 +465,15 @@ def test_a_job_stores_references_and_computes_each_once(
     assert sorted(same, key=lambda e: e.key) == sorted(calls, key=lambda e: e.key)
 
     calls.clear()
-    run()
+    second = run()
     assert calls == []
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        again = second.nodes["norm"].as_table()
+    assert sorted(again.column("norm").to_pylist()) == [0.125, 1.5, 2.25]
+    assert sorted(_entries(again, "same"), key=lambda e: e.key) == sorted(
+        same, key=lambda e: e.key
+    )
 
 
 def test_another_stored_type_beside_an_encoding_in_a_struct_is_refused():
@@ -2528,6 +2535,12 @@ class _CountingEvents(_Events):
 
     def on_node_end(self, node: str, *args: Any, **kwargs: Any) -> None:
         self.node_ends.append(node)
+        self.events.append(f"node_end {node} -")
+
+    def ends_last(self, node: str) -> bool:
+        """Whether ``node`` ended once, after every row event at it."""
+        at = [e for e in self.events if e.split(" ")[1] == node]
+        return self.node_ends.count(node) == 1 and at[-1] == f"node_end {node} -"
 
 
 def test_fail_fast_reports_the_first_missing_input_entry_not_a_later_error(
@@ -2606,7 +2619,7 @@ def test_a_fatal_row_error_during_a_failing_batch_ends_the_node_once(
     notes = "\n".join(getattr(chain[0], "__notes__", []))
     assert "synthetic scan failure" in notes
     assert events.terminal("pick") == {"0": ["data_crash"], "1": ["data_crash"]}
-    assert events.node_ends.count("pick") == 1
+    assert events.ends_last("pick")
 
 
 def test_a_sync_batch_is_bounded_by_its_held_rows(
@@ -2772,7 +2785,7 @@ def test_a_hash_that_aborts_a_sync_batch_ends_every_row_held_behind_it(
         "1": ["data_crash"],
         "2": ["data_crash"],
     }
-    assert events.node_ends.count("pick") == 1
+    assert events.ends_last("pick")
 
 
 @pytest.mark.parametrize("error_policy", ["fail_fast", "continue"])
@@ -2819,3 +2832,135 @@ def test_an_input_read_error_after_a_missing_entry(
         assert events.terminal("size") == {"0": ["data_end"], "1": ["data_crash"]}
     else:
         assert any("synthetic input read failure" in str(e) for e in chain)
+
+
+def test_a_commit_that_fails_in_a_held_batch_ends_every_row_held_behind_it(
+    stored: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """CodeRabbit on 629cf51 (function_node.py:3182): when the commit after a held
+    row's record fails, that row keeps its end, every row held behind it crashes
+    with the commit's error before the node's end, reported once, and the commit's
+    error is the one raised. Three held rows."""
+    from orcapod.core.nodes.function_node import FunctionJobNode
+    from orcapod.errors import OrcapodDatabaseError
+
+    entries = _entries(_table(_source()), "vector")
+    calls: list[int] = []
+    job = _picking_job(tmp_path, [entries[0], entries[1], entries[2]], calls)
+    real = FunctionJobNode._row_processed  # pyright: ignore[reportPrivateUsage]
+    commits: list[int] = []
+
+    def failing_first(self: Any) -> None:
+        commits.append(1)
+        if len(commits) == 1:
+            raise OrcapodDatabaseError("synthetic commit failure")
+        real(self)
+
+    monkeypatch.setattr(FunctionJobNode, "_row_processed", failing_first)
+    events = _CountingEvents()
+    with pytest.raises(BaseException) as raised:
+        _run_observed(job, "sync", "continue", events)
+    chain = _error_chain(raised.value)
+    assert isinstance(chain[0], OrcapodDatabaseError)
+    assert "synthetic commit failure" in str(chain[0])
+    assert events.terminal("pick") == {
+        "0": ["data_end"],
+        "1": ["data_crash"],
+        "2": ["data_crash"],
+    }
+    assert events.ends_last("pick")
+
+
+def test_an_aborted_async_record_stage_ends_every_held_row(
+    stored: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """CodeRabbit on 629cf51 (function_node.py:5498): in ephemeral mode, stored
+    results whose end events wait for their hash, when hashing one stops the run (a
+    failing scan), every started row ends once, in a crash, before the node's end.
+    The first run stores the three results but records none (their references name
+    a missing entry), so the second run finds them in the result store."""
+    import orcapod.core.sources.spiraldb_entries as spiraldb_entries
+    from orcapod.databases import InMemoryArrowDatabase
+    from orcapod.types import NodeConfig
+
+    entries = _entries(_table(_source()), "vector")
+    calls: list[int] = []
+    job = _picking_job(tmp_path, [_missing_reference(entries[0])] * 3, calls)
+    assert _run(job, "async").nodes["pick"].failed == 3
+    node = job.nodes["pick"]
+    node.node_config = NodeConfig(is_result_ephemeral=True)
+    node.set_ephemeral_database(InMemoryArrowDatabase())
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise ValueError("synthetic scan failure")
+
+    spiraldb_entries.clear_entry_cache()
+    monkeypatch.setattr(spiraldb_entries, "scan_keys", broken)
+    events = _CountingEvents()
+    calls.clear()
+    with pytest.raises(BaseException) as raised:
+        _run_observed(job, "async", "continue", events)
+    assert any("synthetic scan failure" in str(e) for e in _error_chain(raised.value))
+    started = {
+        e.split(" ")[2] for e in events.events if e.startswith("data_start pick")
+    }
+    assert started
+    assert events.terminal("pick") == {row: ["data_crash"] for row in started}
+    assert events.ends_last("pick")
+
+
+def test_a_primary_key_that_cannot_name_a_row_is_refused_beside_an_encoded_column(
+    tmp_path: Path,
+):
+    """CodeRabbit on 629cf51 (spiraldb_table_source.py:599): a reference names its row
+    by the primary key, so a source over a table with an encoded column and a binary
+    primary-key column is refused when built, also with string ``record_id_columns``;
+    the same table without the encoded column is accepted."""
+    project = fake_spiral_sdk.ExternalProject(_PROJECT)
+    rows = _plain_rows().append_column(
+        "blob", pa.array([b"a", b"b", b"c"], pa.large_binary())
+    )
+    key = pa.schema([rows.schema.field("unit"), rows.schema.field("blob")])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        plain = project.create_table("default.binkey_plain", key_schema=key)
+        plain.write(rows)
+        encoded = project.create_table("default.binkey", key_schema=key)
+        encoded.write(rows)
+        encoded.write_encoded(
+            "vector",
+            _encoded_values(0),
+            pa.field("vector", _STORAGE, metadata=_ENCODING),
+        )
+    assert _source("binkey_plain", record_id_columns=["unit", "time"]) is not None
+    for kwargs in ({}, {"record_id_columns": ["unit", "time"]}):
+        with pytest.raises(ValueError, match=r"'blob' has type large_binary"):
+            _source("binkey", **kwargs)
+
+
+def test_two_reads_missing_one_version_together_share_its_handle(
+    stored: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+):
+    """CodeRabbit on 629cf51 (spiraldb_table_source.py:1199): when two reads open one
+    version at once, the handle stored first is the one both use, so the version a
+    reference records and the scan read are one snapshot. The race is simulated: the
+    other read stores its handle while this one opens."""
+    from orcapod.databases import spiraldb_connector as connector
+
+    source = _source()
+    table: Any = source._handle  # pyright: ignore[reportPrivateUsage]
+    real = connector._open_keyed_table_by_id  # pyright: ignore[reportPrivateUsage]
+    first: list[Any] = []
+
+    def racing(client: Any, table_id: str, asof: Any) -> Any:
+        if not first:
+            first.append(real(client, table_id, asof))
+            table._versions[str(asof)] = first[0]  # the other read stored first
+        return real(client, table_id, asof)
+
+    monkeypatch.setattr(connector, "_open_keyed_table_by_id", racing)
+    version = int(str(table._table.version_id))  # pyright: ignore[reportPrivateUsage]
+    older = version - 1
+    handles = [table._at(older), table._at(older)]  # pyright: ignore[reportPrivateUsage]
+    assert handles[0] is first[0]
+    assert handles[1] is first[0]

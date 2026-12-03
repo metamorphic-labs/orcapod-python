@@ -507,17 +507,6 @@ def _kept_rows_for(api_url: str | None, project_id: str, dataset: str) -> KeptRo
         return _kept_rows.setdefault((api_url, project_id, dataset), KeptRows())
 
 
-def new_client() -> Any:  # pyright: ignore[reportExplicitAny]  # an SDK client, untyped
-    """Return this process's spiral-sdk client of spiral-sdk's own sign-in and service
-    address, shared as the connectors share it (``_client_for``).
-
-    Raises:
-        SpiralDBSignInError: If spiral-sdk would have to ask a person to sign in.
-        ImportError: If spiral-sdk is not installed.
-    """
-    return _client_for(None).sdk  # pyright: ignore[reportAny]
-
-
 def normalize_service_address(address: str) -> str:
     """Return the form of a service address that two spellings of one address share.
 
@@ -690,7 +679,7 @@ def open_table_version(client: Any, table_id: str, version: int) -> Any:  # pyri
     snapshot opened must have ``version`` itself, or the version is not there.
 
     Args:
-        client: A ``spiral.Client``; ``None`` uses ``new_client``.
+        client: A ``spiral.Client``.
         table_id: SpiralDB's id of the table.
         version: The version.
 
@@ -698,8 +687,6 @@ def open_table_version(client: Any, table_id: str, version: int) -> Any:  # pyri
         TableVersionNotFoundError: If the table does not exist, or holds no snapshot of
             exactly ``version``.
     """
-    if client is None:
-        client = new_client()
     with _service_call(f"open table {table_id} at version {version}"):
         try:
             _ignore_keyed_table_deprecation()
@@ -1107,7 +1094,9 @@ class SpiralDBTable:
                     self.table_id,
                     asof,
                 )
-            self._versions[str(asof)] = opened
+            # Two reads that miss together keep the first handle stored, so every
+            # read of ``asof`` uses one snapshot (ITL-1789).
+            opened = self._versions.setdefault(str(asof), opened)
         return opened
 
     def scan_batches(

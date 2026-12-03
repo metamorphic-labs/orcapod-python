@@ -1121,12 +1121,13 @@ as **references** to its entries, one per row:
   that service first, or pass a client of it (`entry.read(client=...)`). A process forked
   from one that reached an address trusts it too, as the same program with the same
   credentials, but holds none of its parent's clients or entries.
-- When the version no longer holds a row with the key, or the table or that version can
-  no longer be opened, `entry.read()` raises `orcapod.errors.SpiralDBEntryMissingError`
+- When the version no longer holds a row with the key, or the table or that exact
+  version no longer exists, `entry.read()` raises `orcapod.errors.SpiralDBEntryMissingError`
   (a `LookupError`) naming the reference; a newer version is never read in its place.
-  `entry.scan()` raises it only when the table or the version cannot be opened: the scan
+  `entry.scan()` raises it only when the table or the version does not exist: the scan
   is lazy, and for a key the version does not hold it yields no row, which its caller
-  must handle.
+  must handle. A failure to reach the service or to sign in is not a missing entry: it
+  is raised as itself, by `read()`, `scan()` and hashing alike.
 - A function pod over the source receives `SpiralDBEntry` objects, and can return one: it is
   stored as the reference. An encoded column cannot be a tag or key column, and `where`
   cannot name it.

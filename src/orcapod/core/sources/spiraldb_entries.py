@@ -303,8 +303,8 @@ def scan_entry(entry: SpiralDBEntry, client: Any = None) -> Any:  # pyright: ign
         SpiralDBSignInError: If ``client`` is ``None`` and spiral-sdk would have to
             ask a person to sign in.
         ValueError: If the key does not fit the table's primary key.
-        SpiralDBEntryMissingError: If the table or the entry's version cannot be
-            opened. (For a key the version does not hold, the scan yields no row.)
+        SpiralDBEntryMissingError: If the table or the entry's version does
+            not exist. (For a key the version does not hold, the scan yields no row.)
     """
     try:
         table = _table_of(entry, client)  # pyright: ignore[reportAny]
@@ -847,7 +847,7 @@ def cached_content_hash(entry: SpiralDBEntry) -> ContentHash:
 
     Raises:
         SpiralDBEntryMissingError: If its version holds no row with its key, or the
-            table or that version cannot be opened.
+            table or that version does not exist.
         SpiralDBUntrustedServiceError: If its service is not one this process reached.
         ValueError: If its key does not fit the table's primary key, or the table
             has no column of its name.
@@ -886,7 +886,7 @@ def read_entry(entry: SpiralDBEntry, client: Any = None) -> pa.Table:  # pyright
 
     Raises:
         SpiralDBEntryMissingError: If its version holds no row with its key, or the
-            table or that version cannot be opened.
+            table or that version does not exist.
         SpiralDBUntrustedServiceError: If ``client`` is ``None`` and the entry's service
             is not one this process reached.
         ValueError: If the key does not fit the table's primary key, or the table
