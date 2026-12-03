@@ -185,6 +185,7 @@ def root(tmp_path: Path) -> Iterator[Path]:
 def _database(
     dataset: str = "d", *, write_lock: WriteLock | None = None
 ) -> ConnectorArrowDatabase:
+    """Open a fresh writable database handle with an optional lock provider."""
     return ConnectorArrowDatabase(
         SpiralDBConnector("p", dataset, writable=True, write_lock=write_lock)
     )
@@ -708,6 +709,7 @@ def _count_source_checks(job: PipelineJob) -> list[None]:
     check = source.check_for_new_data
 
     def counted() -> bool:
+        """Record the source check before running it."""
         checks.append(None)
         return check()
 
@@ -778,10 +780,12 @@ def test_a_record_batch_reader_flushes_under_the_jobs_write_scope() -> None:
 
         @override
         def pinned_snapshot(self) -> SnapshotSource:
+            """Keep this instrumented snapshot for the reader."""
             return self
 
         @override
         def snapshot_batch_streams(self) -> Iterator[StreamProtocol]:
+            """Flush from the reader before yielding the instrumented batch."""
             reads.append(None)
             database.flush()
             assert database.get_all_records(path) is not None
@@ -853,6 +857,7 @@ def test_a_retried_attachment_flush_runs_under_its_dataset_scope() -> None:
     failures: list[None] = []
 
     def failing_once() -> None:
+        """Leave the first flush queued and delegate later attempts."""
         if not failures:
             failures.append(None)
             raise RuntimeError("flush lost")
@@ -865,7 +870,14 @@ def test_a_retried_attachment_flush_runs_under_its_dataset_scope() -> None:
     job.nodes["select"].attach_databases(
         pipeline_database=_database("b").at(JOB), cache_mode=CacheMode.LOG
     )
+    checks = _count_source_checks(job)
+    with database_writes([_database("a")]):
+        with pytest.raises(SpiralDBScopeOpenError):
+            _ = job.run()
+        assert checks == []
+        assert _database_tables("a") == []
     _ = job.run()
+    assert checks
     # The retry wrote the old attachment's operator cache, under a scope of its dataset.
     assert [p[-1] for p in _database("a").list_table_paths()] == ["odb_v3"]
 
@@ -1640,6 +1652,7 @@ def test_two_sinks_sharing_a_tracking_table_deliver_each_row_once(
     completion_lookup = SideEffectJobNode._completion_lookup  # pyright: ignore[reportPrivateUsage]
 
     def trace_lookup(node: SideEffectJobNode) -> Callable[[bytes], bool] | None:
+        """Trace the table and receipt IDs each sink checks."""
         lookup = completion_lookup(node)
         if lookup is None:
             return None
@@ -1647,6 +1660,7 @@ def test_two_sinks_sharing_a_tracking_table_deliver_each_row_once(
         assert path is not None
 
         def trace(record_id: bytes) -> bool:
+            """Record a receipt lookup and return its actual result."""
             checked.setdefault(node.label, []).append((path, record_id))
             return lookup(record_id)
 
@@ -1790,8 +1804,9 @@ def test_a_standalone_ephemeral_node_commits_results_one_at_a_time(
 @pytest.mark.usefixtures("root")
 @pytest.mark.parametrize("order", ORDERS)
 @pytest.mark.parametrize("target", ["combine", "select"])
+@pytest.mark.parametrize("separate_results", [False, True])
 def test_a_permanent_result_failure_keeps_the_rows_before_it(
-    monkeypatch: pytest.MonkeyPatch, order: str, target: str
+    monkeypatch: pytest.MonkeyPatch, order: str, target: str, separate_results: bool
 ) -> None:
     """Review S1: a node run whose batched result append fails permanently writes the
     batch's rows one at a time, in order, up to the failing row: the results and
@@ -1803,6 +1818,7 @@ def test_a_permanent_result_failure_keeps_the_rows_before_it(
     attempted: list[list[int]] = []
 
     def trace_results(table: fake.FakeKeyedTable, batch: pa.Table) -> list[int]:
+        """Extract the fixture's totals from a result-table append."""
         record = spiral_database_identity.read_table_identity_metadata(
             table.get_metadata()
         )
@@ -1818,12 +1834,14 @@ def test_a_permanent_result_failure_keeps_the_rows_before_it(
     def record_per_row_append(
         table: fake.FakeKeyedTable, batch: pa.Table
     ) -> fake.FakeKeyedTable:
+        """Record result order for the per-row reference run."""
         totals = trace_results(table, batch)
         if totals:
             attempted.append(totals)
         return append(table, batch)
 
     def refuse_total_8(table: fake.FakeKeyedTable, batch: pa.Table) -> Any:
+        """Fail any result append that includes the chosen row."""
         totals = trace_results(table, batch)
         if totals:
             attempted.append(totals)
@@ -1840,7 +1858,11 @@ def test_a_permanent_result_failure_keeps_the_rows_before_it(
     assert sorted(reference) == [6, 8, 10]
     attempted.clear()
 
-    job = _job(_database(), order=order)
+    job = _job(
+        _database(),
+        result_database=_database("results") if separate_results else None,
+        order=order,
+    )
     with monkeypatch.context() as patch:
         patch.setattr(fake.FakeKeyedTable, "append", refuse_total_8)
         with pytest.raises(OrcapodDatabaseWriteError, match="total=8"):
@@ -1859,6 +1881,16 @@ def test_a_permanent_result_failure_keeps_the_rows_before_it(
         is not None
     }
     results = stored.get("rdb_v1")
+    if separate_results:
+        assert results is None
+        result_store = _database("results")
+        result_paths = result_store.list_table_paths()
+        if result_paths:
+            [result_path] = result_paths
+            assert result_path[-1] == "rdb_v1"
+            results = result_store.get_all_records(
+                result_path, record_id_column="result_id"
+            )
     totals = [] if results is None else cast("list[int]", results["total"].to_pylist())
     assert sorted(totals) == kept
     records = stored.get("pdb_v2")
@@ -2081,6 +2113,7 @@ class _SQLiteForCachePathTests(SQLiteConnector):
     def unstorable_column_reason(
         self, name: str, arrow_type: pa.DataType, *, primary_key: bool
     ) -> str | None:
+        """Allow the cache timestamp while retaining SQLite's other checks."""
         if name == SOURCE_RECORDED_AT_COL:
             return None
         return super().unstorable_column_reason(
@@ -2144,6 +2177,7 @@ def _second_pod(cache: str, database: Any) -> Any:
     """A second function over the first's outputs, caching in ``database``."""
 
     def second(total: int, ratio: float) -> tuple[float, float]:
+        """Return two outputs for the nested cache."""
         return total + ratio, total - ratio
 
     return function_pod(output_keys=("sum", "difference"), **{cache: database})(second)
@@ -2329,6 +2363,7 @@ def test_bind_checks_the_replacement_content_scoped_path(
     refuse_new_path = True
 
     def check_path(db: InMemoryArrowDatabase, record_path: tuple[str, ...]) -> None:
+        """Record the candidate path and optionally refuse a replacement."""
         identity_path = record_path[:-1]
         if not any(part.startswith("instance:") for part in identity_path):
             return
@@ -2435,6 +2470,7 @@ def test_bind_hashes_match_fresh_jobs(
     candidate_paths: list[tuple[str, ...]] = []
 
     def check_path(_db: InMemoryArrowDatabase, path: tuple[str, ...]) -> None:
+        """Capture the candidate's paths and hashes while they are visible."""
         if any(part.startswith("instance:") for part in path):
             candidate_paths.append(path[:-1])
             assert slot == slot_b
@@ -2483,6 +2519,7 @@ def test_refused_candidate_does_not_fill_unbound_python_hash(
     monkeypatch.setattr(operator, "_pipeline_hash_cache", pipeline_memo)
 
     def check_path(_db: InMemoryArrowDatabase, _path: tuple[str, ...]) -> None:
+        """Exercise both hash lookups before refusing the candidate."""
         # The earlier source consistency check can hash the replacement. Make
         # its live memo cold again to detect writes made by the storage check.
         replacement_memo.clear()
@@ -2538,6 +2575,7 @@ def test_refused_candidate_preserves_protocol_binding_python_hash(
     monkeypatch.setattr(slot, "_content_hash_cache", slot_memo)
 
     def check_path(_db: InMemoryArrowDatabase, path: tuple[str, ...]) -> None:
+        """Compare the protocol binding's Python hash before refusing it."""
         if any(part.startswith("instance:") for part in path):
             assert slot == candidate_slot
             assert hash(slot) == expected_candidate
@@ -2562,6 +2600,7 @@ def test_refused_bind_preserves_bindings_and_corrected_retry_attaches_databases(
     """A storage refusal at the second operator leaves both slots and attachments intact."""
 
     def source(source_id: str, table: pa.Table) -> ArrowTableSource:
+        """Build a source in the requested fixture column order."""
         tags = ["unit", "trial"]
         if order[0] == "second":
             table = _arranged(table, True)
@@ -2631,6 +2670,7 @@ def test_refused_bind_preserves_bindings_and_corrected_retry_attaches_databases(
             slot: SourceJobNode = slots[name],
             normal: Callable[[], pa.Table | None] = node._typed_zero_row_table,  # pyright: ignore[reportPrivateUsage]
         ) -> pa.Table | None:
+            """Synthesize a duration output when the candidate asks for one."""
             zero_rows = typed_zero_row_table(slot)
             if zero_rows is None:
                 return None
@@ -2743,10 +2783,12 @@ def test_a_polling_sources_zero_row_table_before_a_poll_is_its_declared_one(
         fetched = 0
 
         async def fetch(self, cursor: Any = None) -> Any:
+            """Count actual polls so schema inspection can be checked separately."""
             _CountedPolling.fetched += 1
             return await super().fetch(cursor)
 
     def build() -> PollingSource[int]:
+        """Build a fresh polling source with a declared schema."""
         return PollingSource(
             _CountedPolling(table), tag_columns=tags, record_id_columns=tags
         )
@@ -2842,6 +2884,7 @@ def test_a_cache_path_set_aside_by_a_rebind_is_not_checked_by_the_preflight(
     origin = _origin_job(rows, tags)
 
     def build() -> tuple[CachedSource, Any, PipelineJob]:
+        """Attach a cache with the unsupported path and return its consumer job."""
         from orcapod import Pipeline, SourceNode
 
         if unstorable == "overdeep SQLite path":

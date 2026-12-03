@@ -2092,6 +2092,7 @@ def test_append_copies_sliced_empty_string_and_binary_list_children(
     written: list[pa.Table] = []
 
     def captured(table: fake.FakeKeyedTable, batch: pa.Table) -> fake.FakeKeyedTable:
+        """Capture the Arrow buffers the SDK receives for database records."""
         if "__record_id" in batch.column_names:
             written.append(batch)
         return append(table, batch)
@@ -2108,6 +2109,27 @@ def test_append_copies_sliced_empty_string_and_binary_list_children(
         buf.address for buf in written[0]["__record_id"].chunks[0].buffers() if buf
     }
     assert not before & after
+
+    def child_buffers(table: pa.Table) -> tuple[set[int], ...]:
+        """Return the buffer addresses of each sliced list's string or binary child."""
+        nested = table["nested"].chunks[0]
+        assert isinstance(nested, pa.StructArray)
+        lists = (
+            table["texts"].chunks[0],
+            nested.field("blobs"),
+            nested.field("optional"),
+        )
+        addresses: list[set[int]] = []
+        for column in lists:
+            assert isinstance(column, pa.LargeListArray)
+            addresses.append({buf.address for buf in column.values.buffers() if buf})
+        return tuple(addresses)
+
+    for original, appended in zip(
+        child_buffers(given), child_buffers(written[0]), strict=True
+    ):
+        assert original and appended
+        assert not original & appended
     got = _get(ConnectorArrowDatabase(connector))
     assert got is not None
     assert by_id(got.select(given.column_names)).equals(by_id(given))
@@ -2504,6 +2526,57 @@ def test_the_schema_guard_checks_each_ordered_retry(
     assert (stored := _get(fresh)) is not None
     expected = [b"first", b"stored"] if existing else [b"first"]
     assert sorted(_record_ids(stored)) == expected
+
+
+@pytest.mark.usefixtures("root")
+def test_an_unprintable_append_error_does_not_strand_the_ordered_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The failing row's error survives and its suffix's dependents are withdrawn."""
+
+    class UnprintableError(fake.SpiralError):
+        """An SDK append error whose message cannot be formatted."""
+
+        def __str__(self) -> str:
+            """Simulate a failing SDK error formatter."""
+            raise RuntimeError("the append error cannot be formatted")
+
+    db = ConnectorArrowDatabase(writable_connector())
+    dependent_store = ConnectorArrowDatabase(writable_connector(dataset="dependents"))
+    ids = ["first", "second", "third"]
+    _add(db, rows(ids))
+    for item in ids:
+        dependency = db.pending_result(RESULT, item.encode())
+        assert dependency is not None
+        with dependent_store.guard_record(RESULT, item.encode(), dependency):
+            _add(dependent_store, rows([item]))
+
+    append = fake.FakeKeyedTable.append
+    row_error = fake.SpiralError("the second row failed")
+
+    def fail(table: fake.FakeKeyedTable, batch: pa.Table) -> fake.FakeKeyedTable:
+        """Refuse the batch and second row after allowing the first row to commit."""
+        if batch.num_rows > 1:
+            raise UnprintableError()
+        if batch["__record_id"][0].as_py() == b"second":
+            raise row_error
+        return append(table, batch)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(fake.FakeKeyedTable, "append", fail)
+        with pytest.raises(fake.SpiralError) as raised:
+            db.flush_result_batch_in_order(RESULT, publish_records=True)
+    assert raised.value is row_error
+
+    dependent_store.flush()
+    fresh = ConnectorArrowDatabase(writable_connector())
+    assert (results := _get(fresh)) is not None
+    assert _record_ids(results) == [b"first"]
+    fresh_dependents = ConnectorArrowDatabase(writable_connector(dataset="dependents"))
+    assert (dependents := _get(fresh_dependents)) is not None
+    assert _record_ids(dependents) == [b"first"]
+    assert (queued_view := _get(dependent_store)) is not None
+    assert _record_ids(queued_view) == [b"first"]
 
 
 @pytest.mark.usefixtures("root")

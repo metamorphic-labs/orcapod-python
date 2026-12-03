@@ -1416,7 +1416,7 @@ class ConnectorArrowDatabase:
             batch_error: The failed write's error.
 
         Raises:
-            BaseException: The first failing row's error, noted with ``batch_error``;
+            BaseException: The first failing row's error, noted with the batch error's type;
                 the rows from it on are failed as the batch would have been.
         """
         row_ids = cast("list[bytes]", pending[self.RECORD_ID_COLUMN].to_pylist())
@@ -1426,15 +1426,15 @@ class ConnectorArrowDatabase:
                     record_key, pending.slice(position, 1), queued_schema
                 )
             except BaseException as row_error:
-                row_error.add_note(
-                    f"Writing the {pending.num_rows} rows as one batch failed first "
-                    f"({type(batch_error).__name__}: {batch_error}); the "
-                    f"{position} rows before this one were written one at a time."
-                )
                 self._pending_commits.fail_batch(
                     record_key,
                     pending.slice(position),
                     ids.difference(row_ids[:position]),
+                )
+                row_error.add_note(
+                    f"Writing the {pending.num_rows} rows as one batch failed first "
+                    f"({type(batch_error).__name__}). The "
+                    f"{position} rows before this one were written one at a time."
                 )
                 raise
             self._pending_commits.forget(
