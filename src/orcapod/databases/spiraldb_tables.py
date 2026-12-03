@@ -40,7 +40,6 @@ import logging
 import threading
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Protocol, cast
 
@@ -77,28 +76,37 @@ class _Catalog:
     records: dict[str, tuple[identity.TableRecord, str]] = field(default_factory=dict)
 
 
-_run_catalogs: ContextVar[dict[tuple[str, str, str], _Catalog] | None] = ContextVar(
-    "spiral_run_catalogs", default=None
-)
-
-
-@contextmanager
-def run_catalog() -> Iterator[None]:
-    """Share each SpiralDB dataset's first listing for a pipeline run."""
-    token = _run_catalogs.set({})
-    try:
-        yield
-    finally:
-        _run_catalogs.reset(token)
-
-
 @dataclass
 class WriterLease:
-    """A run's verification and key index, shared by its dataset's connectors."""
+    """A run's state for one dataset, shared by the dataset's connectors under the
+    lease: the lease verification, the key index and the catalog.
+
+    Every connector of the dataset that the run attached the lease to reads and
+    updates the key index and the catalog under ``lock``, from whichever thread it
+    is called on: a write from any thread under the run's lease is seen by every
+    later lookup of the run.
+
+    Attributes:
+        verify: Verifies the lease on its first use.
+        lock: Guards the key index and the catalog, and serializes writes.
+        keys_by_table: The keys each table holds, by table id: filled from a snapshot
+            taken under ``lock`` and updated by every committed append.
+        table_ids: The id of the table under each name that ``holds_record_id`` has
+            looked up, ``None`` for a name that held no rows then: updated by every
+            committed append, forgotten by a failed one.
+        catalog: The dataset's listing, taken at the first listing of the run and
+            updated by every committed append; ``None`` until then.
+        commits: Counts every append's start and its end (odd while one is in
+            flight): a snapshot opened at an even count equal to the count now holds
+            every append the lease's connectors made.
+    """
 
     verify: Callable[[], None]
     lock: threading.RLock = field(default_factory=threading.RLock)
     keys_by_table: dict[str, set[bytes]] = field(default_factory=dict)
+    table_ids: dict[str, str | None] = field(default_factory=dict)
+    catalog: _Catalog | None = None
+    commits: int = 0
 
     def __call__(self) -> None:
         """Verify the writer lease on first use."""
@@ -219,7 +227,6 @@ class SpiralDBTables:
         create_table: Creates a keyed table in the dataset, by name and key schema.
         list_tables: Lists the dataset's keyed tables: names by table id.
         service_call: A context that notes on a failing SDK call what it was doing.
-        service_address: Returns the resolved URL of the dataset's service.
     """
 
     def __init__(
@@ -232,7 +239,6 @@ class SpiralDBTables:
         create_table: Callable[[str, pa.Schema], object],
         list_tables: Callable[[], dict[str, str]],
         service_call: Callable[[str], AbstractContextManager[None]],
-        service_address: Callable[[], str],
     ) -> None:
         self._sdk: Any = sdk  # pyright: ignore[reportExplicitAny]
         self._project_id: str = project_id
@@ -242,7 +248,6 @@ class SpiralDBTables:
         self._create_table: Callable[[str, pa.Schema], object] = create_table
         self._list_tables: Callable[[], dict[str, str]] = list_tables
         self._service_call: Callable[[str], AbstractContextManager[None]] = service_call
-        self._service_address: Callable[[], str] = service_address
         self._paths: dict[str, tuple[str, ...]] = {}
         self._ids_by_name: dict[str, str] = {}
         # What a table that holds rows records, by its id: a table's key, record and
@@ -400,6 +405,7 @@ class SpiralDBTables:
         depth = cast(int, getattr(self._now, "depth", 0))
         if depth == 0:
             self._now.judged = {}
+            self._now.commits = {}
         self._now.depth = depth + 1
         try:
             yield
@@ -407,6 +413,7 @@ class SpiralDBTables:
             self._now.depth = depth
             if depth == 0:
                 self._now.judged = None
+                self._now.commits = None
 
     @contextmanager
     def outside_operation(self) -> Iterator[None]:
@@ -415,11 +422,13 @@ class SpiralDBTables:
         judged = self._judged_now()
         self._now.depth = 0
         self._now.judged = None
+        self._now.commits = None
         try:
             yield
         finally:
             self._now.depth = depth
             self._now.judged = None if judged is None else {}
+            self._now.commits = None if judged is None else {}
 
     def _judged_now(self) -> dict[str, _Judgment] | None:
         """What each name was judged in this thread's operation; ``None`` outside one."""
@@ -432,6 +441,31 @@ class SpiralDBTables:
         judged = self._judged_now()
         if judged is not None:
             _ = judged.pop(table_name, None)
+        commits = self._commits_now()
+        if commits is not None:
+            _ = commits.pop(table_name, None)
+
+    def _commits_now(self) -> dict[str, int | None] | None:
+        """The lease's commit count when each name was judged in this thread's
+        operation (``WriterLease.commits``); ``None`` outside one."""
+        return cast("dict[str, int | None] | None", getattr(self._now, "commits", None))
+
+    def _snapshot_is_current(self, table_name: str) -> bool:
+        """Whether the snapshot this operation holds for a name was opened after every
+        append the lease's connectors have made (called under the lease's lock).
+
+        Args:
+            table_name: A name this operation judged.
+        """
+        lease = self._lease_check
+        commits = self._commits_now()
+        opened_at = None if commits is None else commits.get(table_name)
+        return (
+            lease is not None
+            and opened_at is not None
+            and opened_at % 2 == 0
+            and opened_at == lease.commits
+        )
 
     # ── finding a table ──────────────────────────────────────────────────────
 
@@ -469,10 +503,16 @@ class SpiralDBTables:
         judged = self._judged_now()
         if judged is not None and table_name in judged:
             return judged[table_name]
+        lease = self._lease_check
+        # Read before the snapshot is opened (``_snapshot_is_current``).
+        commits_before = None if lease is None else lease.commits
         with self._about(table_name):
             judgment = self._judge_table(table_name, self._path_of(table_name))
         if judged is not None:
             judged[table_name] = judgment
+            commits = self._commits_now()
+            if commits is not None:
+                commits[table_name] = commits_before
         return judgment
 
     def _judge_table(self, table_name: str, path: tuple[str, ...]) -> _Judgment:
@@ -565,14 +605,35 @@ class SpiralDBTables:
         """
         start = identity.spiral_table_name_prefix(prefix)
         found = {p for p in pending if p[: len(prefix)] == prefix}
-        catalogs = _run_catalogs.get()
-        if catalogs is None:
-            catalog = _Catalog(self._list_dataset())
-        else:
-            key = self._catalog_key()
-            catalog = catalogs.get(key)
-            if catalog is None:
-                catalog = catalogs[key] = _Catalog(self._list_dataset())
+        lease = self._lease_check
+        with lease.lock if lease is not None else nullcontext():
+            if lease is None:
+                catalog = _Catalog(self._list_dataset())
+            else:
+                # The run's one listing, kept with the lease: every connector of the
+                # dataset under it, on any thread, updates it as it writes.
+                if lease.catalog is None:
+                    lease.catalog = _Catalog(self._list_dataset())
+                catalog = lease.catalog
+            self._collect_paths(catalog, start, prefix, found)
+        return sorted(found)
+
+    def _collect_paths(
+        self,
+        catalog: _Catalog,
+        start: str,
+        prefix: tuple[str, ...],
+        found: set[tuple[str, ...]],
+    ) -> None:
+        """Add to ``found`` the recorded paths of the catalog's tables under ``prefix``
+        (``table_paths``).
+
+        Args:
+            catalog: The listing to read.
+            start: The table name prefix of ``prefix``.
+            prefix: The full path prefix.
+            found: The paths found so far.
+        """
         for table_id, table_name in tuple(catalog.names.items()):
             if not table_name.startswith(start):
                 continue
@@ -588,10 +649,6 @@ class SpiralDBTables:
             else:
                 last = identity.other_format_last_component(record, table_format)
                 found.add((*record.path[:-1], last))
-        return sorted(found)
-
-    def _catalog_key(self) -> tuple[str, str, str]:
-        return self._service_address(), self._project_id, self._dataset
 
     def _list_dataset(self) -> dict[str, str]:
         with self._service_call("list the database tables"):
@@ -754,36 +811,100 @@ class SpiralDBTables:
             lease.lock if lease is not None else nullcontext(),
             self._about(table_name),
         ):
+            judged = self._judged_now()
+            reused = judged is not None and table_name in judged
             opened = self._judge(table_name)
             if opened is None:
                 return set()
-            return self._held_ids(opened.table, ids)
+            # A snapshot this operation opened earlier can predate another
+            # connector's append; one opened now, under the lock, cannot.
+            fresh = not reused or self._snapshot_is_current(table_name)
+            return self._held_ids(opened.table, ids, fresh=fresh)
 
-    def _held_ids(self, table: _KeyedTable, ids: Collection[bytes]) -> set[bytes]:
-        """The ids among ``ids`` a snapshot holds (``existing_record_ids``).
+    def holds_record_id(self, table_name: str, record_id: bytes) -> bool | None:
+        """Whether the table at ``table_name`` holds a committed row of ``record_id``,
+        as the run's lease-wide key index has it; ``None`` when no lease is attached.
+
+        The index is updated by every append any connector of the lease commits, on
+        any thread, so a row committed during the run is seen at once. A name or a key
+        set the index does not hold yet is read from a snapshot opened under the
+        lease's lock: one open of the name, and one read of its key column when it
+        holds rows.
+
+        Args:
+            table_name: A name ``table_name`` returned.
+            record_id: A record id.
+
+        Returns:
+            Whether it is held, or ``None`` without a lease.
+        """
+        lease = self._lease_check
+        if lease is None:
+            return None
+        with lease.lock, self._about(table_name):
+            if table_name not in lease.table_ids:
+                self._forget_opened(table_name)
+                opened = self._judge(table_name)
+                if opened is None:
+                    lease.table_ids[table_name] = None
+                    return False
+                lease.table_ids[table_name] = opened.found.table_id
+                return bool(self._held_ids(opened.table, (record_id,), fresh=True))
+            table_id = lease.table_ids[table_name]
+            if table_id is None:
+                return False
+            held = lease.keys_by_table.get(table_id)
+            if held is None:
+                # Forgotten after an ambiguous append: read again from a snapshot
+                # opened now, under the lock.
+                held = self._scan_keys(self._open_table_by_id(table_id))
+                lease.keys_by_table[table_id] = held
+            return record_id in held
+
+    def _held_ids(
+        self, table: _KeyedTable, ids: Collection[bytes], *, fresh: bool
+    ) -> set[bytes]:
+        """The ids among ``ids`` the table holds (``existing_record_ids``).
+
+        Under a lease, the answer comes from the lease-wide key index, which every
+        committed append of the lease's connectors updates. On a miss the index is
+        filled from a snapshot taken under the lease's lock: ``table`` itself when the
+        caller opened it under that lock (``fresh``), a newly opened one otherwise.
 
         Args:
             table: The snapshot opened under the table's name.
             ids: Record ids.
+            fresh: Whether ``table`` was opened while the caller held the lease's lock,
+                after every append the lease's connectors have committed.
 
         Returns:
             The ids it holds.
         """
         lease = self._lease_check
+        if lease is None:
+            return self._scan_keys(table).intersection(ids)
         table_id = str(table.resource_id)
-        held = None if lease is None else lease.keys_by_table.get(table_id)
-        if held is None:
-            with self._service_call("read the keys of a database table"):
-                stored = table.scan([codec.KEY_COLUMN]).to_table()
-            held = set(
-                cast(
-                    "list[bytes]",
-                    stored.column(codec.KEY_COLUMN).cast(pa.large_binary()).to_pylist(),
-                )
-            )
-            if lease is not None:
+        with lease.lock:
+            held = lease.keys_by_table.get(table_id)
+            if held is None:
+                # The lease-wide index is filled from a snapshot opened now, under
+                # the lock: never from one this operation opened earlier, which
+                # can predate a commit (an ambiguous append) by another connector.
+                current = table if fresh else self._open_table_by_id(table_id)
+                held = self._scan_keys(current)
                 lease.keys_by_table[table_id] = held
-        return held.intersection(ids)
+            return held.intersection(ids)
+
+    def _scan_keys(self, table: _KeyedTable) -> set[bytes]:
+        """Every key a snapshot holds: one read of the key column alone."""
+        with self._service_call("read the keys of a database table"):
+            stored = table.scan([codec.KEY_COLUMN]).to_table()
+        return set(
+            cast(
+                "list[bytes]",
+                stored.column(codec.KEY_COLUMN).cast(pa.large_binary()).to_pylist(),
+            )
+        )
 
     # ── writing ──────────────────────────────────────────────────────────────
 
@@ -1012,7 +1133,7 @@ class SpiralDBTables:
                     f"the table stores its columns under other names ({difference}): "
                     + "an append would write columns its manifest does not record"
                 )
-            held = self._held_ids(opened.table, _ids(records))
+            held = self._held_ids(opened.table, _ids(records), fresh=True)
             encoded = _encoded(_without_ids(records, held))
             if encoded.num_rows == 0:
                 return  # a write of no rows is never sent
@@ -1064,7 +1185,7 @@ class SpiralDBTables:
             recorded = self._require_same_manifest(table, path, manifest)
             _require_data_context(recorded, context)
             # Another writer may have written these keys meanwhile.
-            held = self._held_ids(table, _ids(records))
+            held = self._held_ids(table, _ids(records), fresh=True)
             encoded = _encoded(_without_ids(records, held))
         self._ids_by_name[table_name] = recorded.table_id
         if encoded.num_rows > 0:
@@ -1092,6 +1213,7 @@ class SpiralDBTables:
         # binary child of a list. Arrow's take copies the physical columns and
         # rebases their children before handing the batch to spiral-sdk 0.16.
         batch = encoded.take(pa.array(range(encoded.num_rows), pa.int64()))
+        lease.commits += 1  # odd while the append is in flight
         try:
             with self._service_call("write a database table"):
                 _ = table.append(batch)
@@ -1099,14 +1221,14 @@ class SpiralDBTables:
             # The service may hold the rows, some, or none: judged again next call.
             _ = self._found_by_id.pop(found.table_id, None)
             _ = lease.keys_by_table.pop(found.table_id, None)
+            _ = lease.table_ids.pop(identity.spiral_table_name(found.record.path), None)
             raise
+        finally:
+            lease.commits += 1
         lease.keys_by_table.setdefault(found.table_id, set()).update(_ids(encoded))
+        lease.table_ids[identity.spiral_table_name(found.record.path)] = found.table_id
         self._found_by_id[found.table_id] = found
-        catalogs = _run_catalogs.get()
-        if (
-            catalogs is not None
-            and (catalog := catalogs.get(self._catalog_key())) is not None
-        ):
+        if (catalog := lease.catalog) is not None:
             _ = catalog.names.setdefault(
                 found.table_id, identity.spiral_table_name(found.record.path)
             )

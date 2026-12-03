@@ -27,7 +27,10 @@ from typing import TYPE_CHECKING, Any, cast
 
 from orcapod.logical_types.database_hooks import register_discovered_logical_types
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
-from orcapod.protocols.spiraldb_run import SpiralDBRunLookupProtocol
+from orcapod.protocols.spiraldb_run import (
+    InOrderResultFlushProtocol,
+    SpiralDBRunLookupProtocol,
+)
 
 if TYPE_CHECKING:
     from contextlib import AbstractContextManager
@@ -238,6 +241,17 @@ class ExtensionAwareDatabase:
     ) -> None:
         """Flush the wrapped result batch."""
         self._db.flush_result_batch(record_path, publish_records=publish_records)
+
+    def flush_result_batch_in_order(
+        self, record_path: tuple[str, ...], *, publish_records: bool
+    ) -> None:
+        """Flush the wrapped result batch in order when the wrapped store can."""
+        if isinstance(self._db, InOrderResultFlushProtocol):
+            self._db.flush_result_batch_in_order(
+                record_path, publish_records=publish_records
+            )
+        else:
+            self._db.flush_result_batch(record_path, publish_records=publish_records)
 
     def pending_result(
         self, record_path: tuple[str, ...], record_id: bytes

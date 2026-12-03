@@ -78,8 +78,23 @@ whose client reaches the same service share it, whether their address was left t
 default or given (`overrides={"server.url": ...}`).
 
 The run checks for stored keys using an index shared by its writable connectors.
+Every write any of them commits, from any thread, updates it, and so does the run's
+listing of the dataset's tables: a side-effect receipt or a table written during the
+run is seen at once by every later lookup of the run. After an append whose outcome
+is unknown (a lost reply), the index is read again from the table as it is then.
 Every writer must respect the dataset's lease. Writes from outside the lease can
 invalidate the index and are unsupported.
+
+A job node's `run()` commits a function node's writes in batches (every 100 rows and
+at the node's end, as `job.run()` does) when every database the node commits to (its
+pipeline database, its result database, and its ephemeral result database when its
+results are ephemeral) is a writable SpiralDB database or an `InMemoryArrowDatabase`,
+and at least one is a writable SpiralDB database. Any other store among them (Delta,
+SQL, PostgreSQL) keeps the node committing after every row, so another reader of that
+store sees each result as soon as it is stored. If a batched result append fails, its
+rows are appended one at a time, in order, up to the first that fails: the results
+before that row and their pipeline records stay stored, as a node committing after
+every row keeps them, and the run stops with that row's error.
 
 A connection resolves a table by name and checks its recorded path when it finds
 the table. Later operations use the resolved table ID for that connection.

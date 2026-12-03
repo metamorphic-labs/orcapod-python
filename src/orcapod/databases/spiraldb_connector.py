@@ -1118,7 +1118,6 @@ class SpiralDBConnector:
             ),
             lambda: _list_keyed_tables(client, project_id, dataset),
             lambda doing: _service_call(f"{doing} of {project_id}/{dataset}", health),
-            lambda: _service_address(client),
         )
 
     def _require_open(self) -> None:

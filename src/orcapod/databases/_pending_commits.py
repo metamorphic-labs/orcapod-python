@@ -46,6 +46,7 @@ class PendingCommits:
         self._ids = ids
         self._on_empty = on_empty
         self._attempts: dict[str, PendingCommit] = {}
+        self._row_attempts: dict[str, dict[bytes, PendingCommit]] = {}
         self._guards: dict[str, dict[bytes, PendingCommit]] = {}
         self._schema_checks: dict[str, Callable[[pa.Schema], None]] = {}
         self._receipts: dict[str, set[bytes]] = {}
@@ -114,18 +115,52 @@ class PendingCommits:
         """Return whether any of the given IDs are still queued."""
         return not ids.isdisjoint(self._ids.get(key, ()))
 
-    def attempt(self, key: str) -> PendingCommit:
-        """Get the attempt shared by all rows currently pending for a table."""
+    def attempt(self, key: str, record_id: bytes | None = None) -> PendingCommit:
+        """Get the attempt to commit a table's pending rows.
+
+        Args:
+            key: The table's record key.
+            record_id: A pending row whose own commit the attempt follows: a database
+                that can commit a batch's rows one at a time (``finish`` with ``ids``)
+                gives each row its own attempt. ``None`` for the attempt shared by
+                every row pending for the table.
+        """
+        if record_id is not None:
+            rows = self._row_attempts.setdefault(key, {})
+            attempt = rows.get(record_id)
+            if attempt is None:
+                attempt = rows[record_id] = PendingCommit()
+            return attempt
         attempt = self._attempts.get(key)
         if attempt is None:
             attempt = self._attempts[key] = PendingCommit()
         return attempt
 
-    def finish(self, key: str, *, committed: bool) -> None:
-        """Resolve an attempt before another flush can consider its dependents."""
+    def finish(
+        self, key: str, *, committed: bool, ids: Set[bytes] | None = None
+    ) -> None:
+        """Resolve an attempt before another flush can consider its dependents.
+
+        Args:
+            key: The table's record key.
+            committed: Whether the rows committed.
+            ids: Resolve only these rows' own attempts (``attempt`` with a record id);
+                ``None`` resolves every attempt of the table.
+        """
+        rows = self._row_attempts.get(key, {})
+        if ids is not None:
+            for record_id in ids:
+                row = rows.pop(record_id, None)
+                if row is not None:
+                    row.finish(committed=committed)
+            if not rows:
+                _ = self._row_attempts.pop(key, None)
+            return
         attempt = self._attempts.pop(key, None)
         if attempt is not None:
             attempt.finish(committed=committed)
+        for row in self._row_attempts.pop(key, {}).values():
+            row.finish(committed=committed)
 
     @contextmanager
     def guard(

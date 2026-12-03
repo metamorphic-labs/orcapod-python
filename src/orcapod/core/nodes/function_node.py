@@ -122,6 +122,7 @@ from orcapod.protocols.core_protocols import (
 )
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.protocols.hashing_protocols import IdentityWalkProtocol
+from orcapod.protocols.spiraldb_run import InOrderResultFlushProtocol
 from orcapod.protocols.observability_protocols import (
     DataExecutionLoggerProtocol,
     ExecutionObserverProtocol,
@@ -1536,6 +1537,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         self._row_count_checked: bool = False
         # Batched commits, set only while PipelineJob.run runs the node (ITL-919).
         self._commit_every_rows: int | None = None
+        self._results_in_order = False
         self._rows_since_commit = 0
         self._commit_failed = False
 
@@ -1979,6 +1981,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         node._expected_row_count = expected_row_count
         node._row_count_checked = False
         node._commit_every_rows = None
+        node._results_in_order = False
         node._rows_since_commit = 0
         node._commit_failed = False
 
@@ -2425,19 +2428,41 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
     # Batched commits (ITL-919)
     # ------------------------------------------------------------------
 
+    def _committed_databases(self) -> list[ArrowDatabaseProtocol]:
+        """The databases this node's commits write: its pipeline database, its result
+        database, and its ephemeral result database when its results are ephemeral."""
+        databases: list[ArrowDatabaseProtocol] = []
+        if self._pipeline_database is not None:
+            databases.append(self._pipeline_database)
+        pod = self._cached_function_pod
+        if isinstance(pod, CachedFunctionPod):
+            databases.append(pod.result_database)
+        ephemeral = self._ephemeral_cached_pod
+        if self._node_config.is_result_ephemeral and isinstance(
+            ephemeral, CachedFunctionPod
+        ):
+            databases.append(ephemeral.result_database)
+        return databases
+
     @contextlib.contextmanager
-    def _batched_commits(self, rows_per_commit: int) -> Iterator[None]:
+    def _batched_commits(
+        self, rows_per_commit: int, *, results_in_order: bool = False
+    ) -> Iterator[None]:
         """Commit this node's writes every ``rows_per_commit`` rows inside the block.
 
         ``PipelineJob.run`` runs each function node inside this block. Its result
         caches stop committing after every stored result, and the node commits its
         pending writes (ephemeral results, then its result table, then the pipeline
-        records) every ``rows_per_commit`` rows and at its end. A node run writing
-        to SpiralDB uses the same block. Outside it every result is committed as
-        it is stored.
+        records) every ``rows_per_commit`` rows and at its end. A node run uses the
+        same block when ``node_run.batches_node_commits`` says so. Outside it every
+        result is committed as it is stored.
 
         Args:
             rows_per_commit: How many processed rows' writes one commit holds.
+            results_in_order: Commit a failed result batch's rows one at a time, in
+                order, up to the first that fails, where the result store can
+                (``InOrderResultFlushProtocol``): the results before the failing
+                row, and their records, stay as a node committing every row keeps.
 
         Yields:
             Nothing; the node commits in batches while the block runs.
@@ -2448,6 +2473,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             if isinstance(pod, CachedFunctionPod)
         ]
         self._commit_every_rows = rows_per_commit
+        self._results_in_order = results_in_order
         self._rows_since_commit = 0
         self._commit_failed = False
         for pod in pods:
@@ -2456,6 +2482,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             yield
         finally:
             self._commit_every_rows = None
+            self._results_in_order = False
             for pod in pods:
                 pod.set_auto_flush(True)
 
@@ -2469,7 +2496,15 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
     ) -> None:
         """Flush one batch and withdraw dependent records if a result write fails."""
         try:
-            if result:
+            if (
+                result
+                and self._results_in_order
+                and isinstance(database, InOrderResultFlushProtocol)
+            ):
+                database.flush_result_batch_in_order(
+                    path, publish_records=publish_records
+                )
+            elif result:
                 database.flush_result_batch(path, publish_records=publish_records)
             else:
                 database.flush_batch(path)
@@ -4507,7 +4542,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         """
         from dataclasses import replace
 
-        from orcapod.pipeline.node_run import batch_spiral_node_commits, commit_run
+        from orcapod.pipeline.node_run import batch_node_commits, commit_run
         from orcapod.pipeline.restrictions import restrictions_in_force
         from orcapod.pipeline.run_summary import RunCountingObserver, RunSummary
         from orcapod.utils.database_errors import flush_best_effort
@@ -4526,7 +4561,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             if database is not None
         ]
         try:
-            with batch_spiral_node_commits([self], databases, load_only=load_only):
+            with batch_node_commits([self], load_only=load_only):
                 _ = self.execute(
                     self._input_stream, observer=counter, load_only=load_only
                 )

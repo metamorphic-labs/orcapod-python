@@ -15,7 +15,7 @@ import warnings
 import weakref
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from typing_extensions import override
 
@@ -52,7 +52,12 @@ from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.types import CacheMode, ColumnConfig
 from tests.test_databases import fake_spiral_sdk as fake
 
-pytestmark = pytest.mark.filterwarnings("ignore::orcapod.errors.ProvisionalHashWarning")
+pytestmark = [
+    pytest.mark.filterwarnings("ignore::orcapod.errors.ProvisionalHashWarning"),
+    pytest.mark.filterwarnings(
+        "ignore::orcapod.core.data_tags.DataTagMaterializationWarning"
+    ),
+]
 
 JOB = "itl1844"
 LAYOUTS = ("odb_v3", "pdb_v2", "rdb_v1", "sdb_v2", "tdb_v2")
@@ -105,18 +110,26 @@ def _rows(n: int = 3) -> pa.Table:
 
 
 def _cached(cache: Any, table: pa.Table, *, order: str = "as given") -> CachedSource:
+    """The rows as a cached source, in one of the ``ORDERS`` arrangements: the
+    columns as given or reversed, the tag argument in the other order, or the tags
+    also data columns (data-tags)."""
     if order == "reversed":
         table = table.select(list(reversed(table.column_names)))
     return CachedSource(
         ArrowTableSource(
             table,
-            tag_columns=["unit", "trial"],
-            tag_only_columns=True,
+            tag_columns=["trial", "unit"]
+            if order == "tags reversed"
+            else ["unit", "trial"],
+            tag_only_columns=order != "data-tags",
             source_id="trials",
             record_id_columns=["unit", "trial"],
         ),
         cache_database=cache,
     )
+
+
+ORDERS = ["as given", "reversed", "tags reversed", "data-tags"]
 
 
 def _job(
@@ -224,7 +237,7 @@ LEASES = {"sync": 1, "async orchestrator": 1, "run_async": 1, "node run": 2}
 
 @pytest.mark.usefixtures("root")
 @pytest.mark.parametrize("entry", ENTRIES)
-@pytest.mark.parametrize("order", ["as given", "reversed"])
+@pytest.mark.parametrize("order", ORDERS)
 def test_every_table_kind_is_stored_as_on_delta(
     root: Path, entry: str, order: str
 ) -> None:
@@ -302,7 +315,7 @@ def test_a_new_input_and_a_replay_are_stored_as_on_delta(
 
 @pytest.mark.usefixtures("root")
 @pytest.mark.parametrize("entry", ENTRIES)
-@pytest.mark.parametrize("order", ["as given", "reversed"])
+@pytest.mark.parametrize("order", ORDERS)
 def test_replayed_completions_read_the_tracking_table_once(
     monkeypatch: pytest.MonkeyPatch, entry: str, order: str
 ) -> None:
@@ -315,16 +328,17 @@ def test_replayed_completions_read_the_tracking_table_once(
     name = spiral_database_identity.spiral_table_name(tracking_path)
     table_id = fake.ExternalProject("p").table(f"d.{name}").table_id
     scan = fake.FakeKeyedTable.scan
-    reads: list[str] = []
+    reads: list[Any] = []
 
     def counted(table_handle: fake.FakeKeyedTable, *args: Any, **kwargs: Any) -> Any:
-        if table_handle.resource_id == table_id and not args and not kwargs:
-            reads.append(table_handle.resource_id)
+        if table_handle.resource_id == table_id:
+            reads.append(args[0] if args else kwargs.get("columns"))
         return scan(table_handle, *args, **kwargs)
 
     monkeypatch.setattr(fake.FakeKeyedTable, "scan", counted)
     _ = _run(job, entry)
-    assert len(reads) == 1
+    # One read of the log, of its key column alone (the lease's key index).
+    assert reads == [["__record_id"]]
     assert delivered == []
     assert job.nodes["sink"].as_table().num_rows == 3
 
@@ -342,7 +356,7 @@ def test_stale_checks_share_the_dataset_listing_during_each_run(
         return list_tables(client, project, dataset)
 
     monkeypatch.setattr(spiraldb_connector, "_list_keyed_tables", counted)
-    for order in ("as given", "reversed"):
+    for order in ORDERS:
         listings.clear()
         database = _database()
         separate_connector = _database().at(JOB, "results")
@@ -351,7 +365,7 @@ def test_stale_checks_share_the_dataset_listing_during_each_run(
 
 
 @pytest.mark.usefixtures("root")
-@pytest.mark.parametrize("order", ["as given", "reversed"])
+@pytest.mark.parametrize("order", ORDERS)
 @pytest.mark.parametrize("target", ["combine", "select"])
 def test_node_run_appends_function_results_as_one_batch(
     monkeypatch: pytest.MonkeyPatch, order: str, target: str
@@ -381,7 +395,7 @@ def test_node_run_appends_function_results_as_one_batch(
 
 @pytest.mark.usefixtures("root")
 @pytest.mark.parametrize("entry", ["sync", "run_async", "node run"])
-@pytest.mark.parametrize("order", ["as given", "reversed"])
+@pytest.mark.parametrize("order", ORDERS)
 def test_a_failed_row_keeps_the_same_results_and_run_counts(
     root: Path, entry: str, order: str
 ) -> None:
@@ -1667,3 +1681,258 @@ def test_a_cached_source_behind_a_held_table_is_still_leased() -> None:
     databases = node_run.write_scope_databases([node], load_only=False)
     leased = spiraldb_write_scope.writable_connectors(databases)
     assert any(c is connector for c in leased)
+
+
+# ----------------------------------------------- independent review of 48aa8c871
+
+
+def _receipt_job(database: Any, table: pa.Table, observe: Any, *labels: str) -> Any:
+    """A tracked sink per label over one source of two tags and two data columns."""
+    source = ArrowTableSource(
+        table,
+        tag_columns=["group", "item"],
+        tag_only_columns=True,
+        source_id="input",
+        record_id_columns=["group", "item"],
+    )
+    job = PipelineJob(name="receipt", database=database)
+    with job:
+        pod = sink_pod(observe)
+        assert isinstance(pod, SideEffectPod)
+        for label in labels:
+            pod.process(source, label=label)
+    return job
+
+
+def _receipt_rows(items: list[int]) -> pa.Table:
+    schema = pa.schema(
+        [
+            pa.field("group", pa.large_string(), nullable=False),
+            pa.field("item", pa.int64(), nullable=False),
+            pa.field("x", pa.int64(), nullable=False),
+            pa.field("y", pa.int64(), nullable=False),
+        ]
+    )
+    return pa.table(
+        {
+            "group": ["g"] * len(items),
+            "item": items,
+            "x": [11 * i for i in items],
+            "y": [i + 1 for i in items],
+        },
+        schema=schema,
+    )
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ["sync", "async orchestrator"])
+@pytest.mark.parametrize("items", [[1, 2], [2, 1]])
+def test_a_receipt_committed_during_the_run_is_not_delivered_again(
+    entry: str, items: list[int]
+) -> None:
+    """Review B2: a receipt the run's leased database commits during the execution
+    (here from the first delivery, for the row not delivered yet) is seen by the
+    completion lookup, as main's per-row lookup sees it: that row is not delivered
+    again."""
+    observed: list[int] = []
+    receipts: dict[int, pa.Table] = {}
+    database = _database()
+    tracking: list[tuple[str, ...]] = []
+    armed: list[bool] = []
+
+    def observe(x: int, y: int, ctx: Any) -> None:
+        if not armed:
+            return  # the seed runs
+        observed.append(x)
+        if len(observed) == 1:
+            later = 11 * items[1]
+            database.add_records(
+                tracking[0],
+                receipts[later],
+                record_id_column="__record_id",
+                skip_duplicates=True,
+                flush=True,
+            )
+
+    # The receipt of each row, as a run of that row alone records it.
+    for item in items:
+        seed = _database(f"seed{item}")
+        _ = _receipt_job(seed, _receipt_rows([item]), observe, "sink").run()
+        path = next(p for p in seed.list_table_paths() if p[-1] == "tdb_v2")
+        receipt = seed.get_all_records(path, record_id_column="__record_id")
+        assert receipt is not None and receipt.num_rows == 1
+        receipts[11 * item] = receipt
+        tracking[:] = [path]
+
+    armed.append(True)
+    job = _receipt_job(database, _receipt_rows(items), observe, "sink")
+    _ = _run(job, entry)
+    assert observed == [11 * items[0]]
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ["sync", "async orchestrator", "run_async"])
+@pytest.mark.parametrize("labels", [("first", "second"), ("second", "first")])
+def test_two_sinks_sharing_a_tracking_table_deliver_each_row_once(
+    root: Path, entry: str, labels: tuple[str, str]
+) -> None:
+    """Two tracked sinks of one pod over one source share one invocation log; every
+    row is delivered once, as on Delta."""
+    observed: dict[str, list[int]] = {}
+    for name, database in (
+        ("spiral", _database()),
+        ("delta", DeltaTableDatabase(root / "delta")),
+    ):
+        found: list[int] = []
+
+        def observe(x: int, y: int, ctx: Any, found: list[int] = found) -> None:
+            found.append(x)
+
+        job = _receipt_job(database, _receipt_rows([1, 2, 3]), observe, *labels)
+        _ = _run(job, entry)
+        observed[name] = sorted(found)
+    assert observed["spiral"] == observed["delta"] == [11, 22, 33]
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("order", ORDERS)
+def test_a_node_run_over_a_delta_result_store_commits_every_row(
+    root: Path, order: str
+) -> None:
+    """Review B4: a function node whose pipeline database is SpiralDB and whose result
+    database is Delta keeps main's per-row commits: a fresh Delta reader sees each
+    result as soon as it is stored."""
+    results_root = root / "delta-results"
+    visible: list[int] = []
+
+    @function_pod(output_keys=("total", "ratio"))
+    def counted(x: int, y: int) -> tuple[int, float]:
+        reader = DeltaTableDatabase(results_root)
+        visible.append(
+            sum(
+                stored.num_rows
+                for path in reader.list_table_paths()
+                if (stored := reader.get_all_records(path)) is not None
+            )
+        )
+        return x + y, x / y
+
+    job = PipelineJob(
+        name=JOB,
+        database=_database(),
+        result_database=DeltaTableDatabase(results_root),
+    )
+    with job:
+        source = _cached(InMemoryArrowDatabase(), _rows(), order=order)
+        counted.pod(source, label="compute")
+    _ = job.nodes["compute"].run()
+    assert visible == [0, 1, 2]
+
+
+def _result_appends(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Record the row count of every append to a result table (``rdb_v1``)."""
+    append = fake.FakeKeyedTable.append
+    appended: list[int] = []
+
+    def counted(table: fake.FakeKeyedTable, batch: pa.Table) -> fake.FakeKeyedTable:
+        record = spiral_database_identity.read_table_identity_metadata(
+            table.get_metadata()
+        )
+        if record is not None and record.path[-1] == "rdb_v1":
+            appended.append(batch.num_rows)
+        return append(table, batch)
+
+    monkeypatch.setattr(fake.FakeKeyedTable, "append", counted)
+    return appended
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("order", ORDERS)
+def test_a_node_run_over_an_ephemeral_spiral_result_store_appends_once(
+    monkeypatch: pytest.MonkeyPatch, order: str
+) -> None:
+    """Review S2: an in-memory job with a writable SpiralDB ephemeral result store
+    batches its node run: the three results are one append, and the node shows the
+    rows and counts an in-memory ephemeral store gives."""
+    from orcapod.types import NodeConfig
+
+    outcomes: list[Any] = []
+    for ephemeral in (_database(), InMemoryArrowDatabase()):
+        job = PipelineJob(name=JOB, database=InMemoryArrowDatabase())
+        with job:
+            source = _cached(InMemoryArrowDatabase(), _rows(), order=order)
+            combine.pod(source, label="combine")
+        job.set_ephemeral_database(ephemeral)
+        job.nodes["combine"].node_config = NodeConfig(is_result_ephemeral=True)
+        with monkeypatch.context() as patch:
+            appended = _result_appends(patch)
+            _ = job.nodes["combine"].run()
+        if isinstance(ephemeral, ConnectorArrowDatabase):
+            assert appended == [3]
+        summary = job.nodes["combine"].last_run
+        assert summary is not None
+        node = summary.nodes["combine"]
+        outcomes.append(
+            (
+                (node.computed, node.reused, node.failed),
+                _comparable(job.nodes["combine"].as_table()),
+            )
+        )
+    assert outcomes[0] == outcomes[1]
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("order", ORDERS)
+@pytest.mark.parametrize("target", ["combine", "select"])
+def test_a_permanent_result_failure_keeps_the_rows_before_it(
+    monkeypatch: pytest.MonkeyPatch, order: str, target: str
+) -> None:
+    """Review S1: a node run whose batched result append fails permanently writes the
+    batch's rows one at a time, in order, up to the failing row: the results and
+    pipeline records before it stay, as a node committing every row keeps them, the
+    run fails with the row's error, and the lease is released."""
+    from orcapod.errors import OrcapodDatabaseWriteError
+
+    append = fake.FakeKeyedTable.append
+    attempted: list[list[int]] = []
+
+    def refuse_total_8(table: fake.FakeKeyedTable, batch: pa.Table) -> Any:
+        record = spiral_database_identity.read_table_identity_metadata(
+            table.get_metadata()
+        )
+        if record is not None and record.path[-1] == "rdb_v1":
+            totals = [
+                value
+                for column in batch.columns
+                for value in column.to_pylist()
+                if value in (6, 8, 10)
+            ]
+            attempted.append(totals)
+            if 8 in totals:
+                raise fake.SpiralError("permanent failure writing total=8")
+        return append(table, batch)
+
+    job = _job(_database(), order=order)
+    with monkeypatch.context() as patch:
+        patch.setattr(fake.FakeKeyedTable, "append", refuse_total_8)
+        with pytest.raises(OrcapodDatabaseWriteError, match="total=8"):
+            _ = job.nodes[target].run()
+    # One batch of three, then one row at a time up to the failing row.
+    batch, *single = attempted
+    assert sorted(batch) == [6, 8, 10]
+    assert [len(s) for s in single] == [1] * len(single) and single[-1] == [8]
+    kept = sorted(s[0] for s in single[:-1])
+    fresh = _database()
+    stored = {
+        path[-1]: table
+        for path in fresh.list_table_paths()
+        if (table := fresh.get_all_records(path)) is not None
+    }
+    results = stored.get("rdb_v1")
+    totals = [] if results is None else cast("list[int]", results["total"].to_pylist())
+    assert sorted(totals) == kept
+    records = stored.get("pdb_v2")
+    assert (0 if records is None else records.num_rows) == len(kept)
+    assert stored["sdb_v2"].num_rows == 3
+    with database_writes([fresh], owner="recovery"):
+        pass

@@ -1171,7 +1171,9 @@ class ConnectorArrowDatabase:
         """Return a commit dependency for a buffered result, or verify it is stored."""
         key = self._get_record_key(record_path)
         if record_id in self._pending_record_ids.get(key, ()):
-            return self._pending_commits.attempt(key)
+            # Each result its own attempt: ``flush_result_batch_in_order`` can commit
+            # a batch's results one at a time and release only their records.
+            return self._pending_commits.attempt(key, record_id)
         if self.get_record_by_id(record_path, record_id) is None:
             raise ValueError("The referenced result is neither stored nor pending.")
         return None
@@ -1219,8 +1221,39 @@ class ConnectorArrowDatabase:
         """Commit one table's ready records."""
         self._flush_by_key(self._get_record_key(record_path))
 
-    def _flush_by_key(self, record_key: str) -> None:
-        """Commit the ready records at a key shared by all views."""
+    @_one_spiral_operation
+    def flush_result_batch_in_order(
+        self, record_path: tuple[str, ...], *, publish_records: bool
+    ) -> None:
+        """Commit a result table's ready records; if the batch fails, commit its rows
+        one at a time, in order, up to the first that fails.
+
+        A node run that batches its commits (``node_run.batch_node_commits``) uses
+        this for its result tables, so a permanent failure keeps the results before
+        the failing row durable, and their records publishable, as a node committing
+        after every row does. The failing row's and every later row's records are
+        withdrawn. A write of one row reads the keys the table holds again, so a
+        row the failed batch stored after all is never written twice.
+
+        Args:
+            record_path: The result table's path.
+            publish_records: As for ``flush_result_batch`` (this store publishes
+                every committed result).
+
+        Raises:
+            Exception: The first failing row's error, with the batch's error as a
+                note; nothing when every row commits on its own.
+        """
+        self._flush_by_key(self._get_record_key(record_path), in_order=True)
+
+    def _flush_by_key(self, record_key: str, *, in_order: bool = False) -> None:
+        """Commit the ready records at a key shared by all views.
+
+        Args:
+            record_key: The table's record key.
+            in_order: After a failed write of several rows, write them one at a time
+                (``flush_result_batch_in_order``).
+        """
         queued_schema = self._schema_from_record_key(record_key)
         if self._sql_store is not None:
             active_schema = self._sql_store.get_current_store_schema()
@@ -1234,52 +1267,114 @@ class ConnectorArrowDatabase:
         if ready is None:
             return
         pending, ids = ready
-        skip_duplicates = self._pending_skip_existing.get(record_key, False)
         try:
-            record_path = self._record_path_from_key(record_key)
-            table_name = self._path_to_table_name(record_path)
-            self._require_table_name(table_name)
-            if (tables := self._spiral) is not None:
-                transaction = nullcontext((None, tables.has_table(table_name)))
-            elif self._sql_store is None:
-                transaction = nullcontext(
-                    (None, table_name in self._connector.get_table_names())
-                )
-            else:
-                assert queued_schema is not None
-                transaction = self._sql_store.store_table_transaction(
-                    table_name,
-                    store_table_path_json(record_path).decode(),
-                    schema=queued_schema,
-                )
-            with transaction as (schema, table_exists):
-                self._write_ready_batch(
-                    record_key,
-                    table_name,
-                    pending,
-                    skip_duplicates,
-                    table_exists,
-                    schema,
-                )
+            self._write_pending(record_key, pending, queued_schema)
+        except Exception as batch_error:
+            if not in_order or pending.num_rows < 2:
+                self._pending_commits.fail_batch(record_key, pending, ids)
+                raise
+            # Raises, having failed the rows from the first failing one on.
+            self._write_rows_in_order(
+                record_key, pending, ids, queued_schema, batch_error
+            )
+            self._committed(record_key, ids)
         except BaseException:
             self._pending_commits.fail_batch(record_key, pending, ids)
             raise
         else:
-            self._pending_commits.forget(record_key, ids)
-            self._pending_commits.finish(record_key, committed=True)
-            if self._receipt_peers is not None:
-                with _receipt_queue_lock:
-                    peers = tuple(self._receipt_peers.items())
-                for peer, connector in peers:
-                    if peer is not self._pending_commits:
-                        peer.note_peer_receipts(
-                            record_key,
-                            ids,
-                            same_connection=connector is self._connector,
-                        )
+            self._committed(record_key, ids)
         finally:
             if record_key not in self._pending_batches:
                 self._discard_pending_state(record_key)
+
+    def _committed(self, record_key: str, ids: set[bytes]) -> None:
+        """Release committed rows' dependents and tell the receipt peers."""
+        self._pending_commits.forget(record_key, ids)
+        self._pending_commits.finish(record_key, committed=True)
+        if self._receipt_peers is not None:
+            with _receipt_queue_lock:
+                peers = tuple(self._receipt_peers.items())
+            for peer, connector in peers:
+                if peer is not self._pending_commits:
+                    peer.note_peer_receipts(
+                        record_key,
+                        ids,
+                        same_connection=connector is self._connector,
+                    )
+
+    def _write_pending(
+        self, record_key: str, pending: pa.Table, queued_schema: str | None
+    ) -> None:
+        """Write rows taken from a table's queue, in the table's transaction."""
+        skip_duplicates = self._pending_skip_existing.get(record_key, False)
+        record_path = self._record_path_from_key(record_key)
+        table_name = self._path_to_table_name(record_path)
+        self._require_table_name(table_name)
+        if (tables := self._spiral) is not None:
+            transaction = nullcontext((None, tables.has_table(table_name)))
+        elif self._sql_store is None:
+            transaction = nullcontext(
+                (None, table_name in self._connector.get_table_names())
+            )
+        else:
+            assert queued_schema is not None
+            transaction = self._sql_store.store_table_transaction(
+                table_name,
+                store_table_path_json(record_path).decode(),
+                schema=queued_schema,
+            )
+        with transaction as (schema, table_exists):
+            self._write_ready_batch(
+                record_key,
+                table_name,
+                pending,
+                skip_duplicates,
+                table_exists,
+                schema,
+            )
+
+    def _write_rows_in_order(
+        self,
+        record_key: str,
+        pending: pa.Table,
+        ids: set[bytes],
+        queued_schema: str | None,
+        batch_error: Exception,
+    ) -> None:
+        """Write a failed batch's rows one at a time, in order, up to the first that
+        fails (``flush_result_batch_in_order``); release each committed row's records.
+
+        Args:
+            record_key: The table's record key.
+            pending: The rows the failed write held.
+            ids: Their record ids.
+            queued_schema: The store schema they were queued under.
+            batch_error: The failed write's error.
+
+        Raises:
+            BaseException: The first failing row's error, noted with ``batch_error``;
+                the rows from it on are failed as the batch would have been.
+        """
+        row_ids = cast("list[bytes]", pending[self.RECORD_ID_COLUMN].to_pylist())
+        for position, record_id in enumerate(row_ids):
+            try:
+                self._write_pending(
+                    record_key, pending.slice(position, 1), queued_schema
+                )
+            except BaseException as row_error:
+                row_error.add_note(
+                    f"Writing the {pending.num_rows} rows as one batch failed first "
+                    f"({type(batch_error).__name__}: {batch_error}); the "
+                    f"{position} rows before this one were written one at a time."
+                )
+                self._pending_commits.fail_batch(
+                    record_key,
+                    pending.slice(position),
+                    ids.difference(row_ids[:position]),
+                )
+                raise
+            self._pending_commits.forget(record_key, {record_id})
+            self._pending_commits.finish(record_key, committed=True, ids={record_id})
 
     def _write_ready_batch(
         self,
@@ -1423,8 +1518,12 @@ class ConnectorArrowDatabase:
     ) -> Callable[[bytes], bool] | None:
         """Create a completion lookup for one execution of a side-effect node.
 
-        Keep stored IDs from the first lookup that needs them and consult the live
-        queue for each lookup. Receipts added during delivery enter that queue.
+        Each lookup consults this database's pending receipts, then the committed
+        receipts as the run's lease-wide key index has them. Every connector of the
+        dataset under the run's lease updates that index as it commits, so a receipt
+        committed during the execution, by any of them, is seen at once. Without a
+        lease (no write can happen then) the committed ids are read once, at the
+        first lookup that needs them.
 
         Args:
             record_path: The invocation log's path.
@@ -1436,25 +1535,37 @@ class ConnectorArrowDatabase:
         if tables is None:
             return None
         record_key = self._get_record_key(record_path)
+        full_path = self._path_prefix + record_path
         stored_ids: set[bytes] | None = None
 
-        def completed(record_id: bytes) -> bool:
+        def committed(record_id: bytes) -> bool:
             nonlocal stored_ids
-            if record_id in self._pending_record_ids.get(record_key, ()):
-                return True
+            table_name = self._path_to_table_name(full_path)
+            self._require_table_name(table_name)
+            try:
+                held = tables.holds_record_id(table_name, record_id)
+            except (OrcapodDatabaseError, SpiralTableCollisionError):
+                raise
+            except Exception as exc:
+                raise OrcapodDatabaseReadError(table_name, full_path) from exc
+            if held is not None:
+                return held
             if stored_ids is None:
                 with tables.operation():
-                    committed = self._get_committed_table(record_path, schema=None)
+                    table = self._get_committed_table(record_path, schema=None)
                 stored_ids = (
                     set()
-                    if committed is None
+                    if table is None
                     else set(
-                        cast(
-                            "list[bytes]", committed[self.RECORD_ID_COLUMN].to_pylist()
-                        )
+                        cast("list[bytes]", table[self.RECORD_ID_COLUMN].to_pylist())
                     )
                 )
-            if record_id in stored_ids:
+            return record_id in stored_ids
+
+        def completed(record_id: bytes) -> bool:
+            if record_id in self._pending_record_ids.get(record_key, ()):
+                return True
+            if committed(record_id):
                 report_records(record_key, added=set(), durable={record_id})
                 return True
             return False
