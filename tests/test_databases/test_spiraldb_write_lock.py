@@ -488,7 +488,7 @@ def test_all_handles_release_even_if_a_release_fails() -> None:
         pass
 
 
-@pytest.mark.parametrize("interrupt_at", ["lock entry", "scope close"])
+@pytest.mark.parametrize("interrupt_at", ["state lock", "scope close", "registry lock"])
 def test_scope_cleanup_continues_after_an_interruption(
     monkeypatch: pytest.MonkeyPatch, interrupt_at: str
 ) -> None:
@@ -501,12 +501,17 @@ def test_scope_cleanup_continues_after_an_interruption(
         with database_writes([first_db, second_db]):
             first_db.spiral_acquire_write_lock()
             second_db.spiral_acquire_write_lock()
-            if interrupt_at == "lock entry":
-                tables = second_db._spiral  # pyright: ignore[reportPrivateUsage]
-                assert isinstance(tables, SpiralDBTables)
-                state = tables._run_state  # pyright: ignore[reportPrivateUsage]
-                assert state is not None
-                real_lock = state.lock
+            if interrupt_at != "scope close":
+                if interrupt_at == "state lock":
+                    tables = second_db._spiral  # pyright: ignore[reportPrivateUsage]
+                    assert isinstance(tables, SpiralDBTables)
+                    state = tables._run_state  # pyright: ignore[reportPrivateUsage]
+                    assert state is not None
+                    real_lock = state.lock
+                    owner, attribute = state, "lock"
+                else:
+                    real_lock = spiraldb_write_scope._open_scopes_lock  # pyright: ignore[reportPrivateUsage]  # interrupt registry lock entry
+                    owner, attribute = spiraldb_write_scope, "_open_scopes_lock"
 
                 class InterruptOnce:
                     """Interrupt the next entry, then use the original lock."""
@@ -522,7 +527,7 @@ def test_scope_cleanup_continues_after_an_interruption(
                     def __exit__(self, *_exc: object) -> None:
                         real_lock.release()
 
-                patch.setattr(state, "lock", InterruptOnce())
+                patch.setattr(owner, attribute, InterruptOnce())
             else:
                 scope_class = spiraldb_write_scope._DatasetScope  # pyright: ignore[reportPrivateUsage]
                 close = scope_class.close
@@ -545,31 +550,36 @@ def test_scope_cleanup_continues_after_an_interruption(
         pass
 
 
-@pytest.mark.parametrize("independent_error", [False, True])
+@pytest.mark.parametrize("second_error", ["refusal", "independent", "suppressed"])
 def test_provider_refusal_unwrap_preserves_other_task_failures(
-    independent_error: bool,
+    second_error: str,
 ) -> None:
     refusal = OSError("provider refused")
     independent = ValueError("another task failed")
     database = _database(lock=RecordingLock([], refusal))
     errors: list[Exception] = []
 
-    async def fail(*, independent_task: bool) -> None:
-        if independent_task:
+    async def fail(kind: str) -> None:
+        if kind == "independent":
             raise independent
-        database.spiral_acquire_write_lock()
+        try:
+            database.spiral_acquire_write_lock()
+        except OrcapodDatabaseWriteError:
+            if kind == "suppressed":
+                raise independent from None
+            raise
 
     async def run() -> None:
         with database_writes([database]):
             try:
                 async with asyncio.TaskGroup() as tasks:
-                    _ = tasks.create_task(fail(independent_task=False))
-                    _ = tasks.create_task(fail(independent_task=independent_error))
+                    _ = tasks.create_task(fail("refusal"))
+                    _ = tasks.create_task(fail(second_error))
             except ExceptionGroup as group:
                 errors.append(group)
                 raise
 
-    if independent_error:
+    if second_error != "refusal":
         with pytest.raises(ExceptionGroup) as raised:
             asyncio.run(run())
         assert raised.value is errors[0]
@@ -789,8 +799,10 @@ def test_direct_nested_context_caches_share_one_dataset_scope(
 
 
 @pytest.mark.parametrize("async_call", [False, True])
+@pytest.mark.parametrize("override_native", [False, True], ids=["public", "native"])
 def test_custom_cached_function_acquires_the_lock_before_invocation(
     async_call: bool,
+    override_native: bool,
 ) -> None:
     refusal = OSError("cache lock refused")
     lock = RecordingLock([], refusal)
@@ -798,7 +810,21 @@ def test_custom_cached_function_acquires_the_lock_before_invocation(
     def shape(x: int) -> int:
         return x
 
-    class CustomFunction(PythonDataFunction):
+    class NativeFunction(PythonDataFunction):
+        """Override the executor-free invocation methods."""
+
+        @override
+        def direct_call(self, data: DataProtocol, **kwargs: object) -> DataProtocol:
+            lock.events.append("call")
+            return Data({"total": data.as_dict()["x"]})
+
+        @override
+        async def direct_async_call(
+            self, data: DataProtocol, **kwargs: object
+        ) -> DataProtocol:
+            return self.direct_call(data, **kwargs)
+
+    class CustomFunction(NativeFunction):
         """Supply the invocation directly through the data function protocol."""
 
         @override
@@ -809,8 +835,7 @@ def test_custom_cached_function_acquires_the_lock_before_invocation(
             logger: DataExecutionLoggerProtocol | None = None,
             **kwargs: object,
         ) -> DataProtocol:
-            lock.events.append("call")
-            return Data({"total": data.as_dict()["x"]})
+            return self.direct_call(data, **kwargs)
 
         @override
         async def async_call(
@@ -822,7 +847,10 @@ def test_custom_cached_function_acquires_the_lock_before_invocation(
         ) -> DataProtocol:
             return self.call(data, logger=logger, **kwargs)
 
-    function = cast(object, CustomFunction(shape, output_keys="total"))
+    function_class = NativeFunction if override_native else CustomFunction
+    native_function = function_class(shape, output_keys="total")
+    native_function.executor = None
+    function = cast(object, native_function)
     assert isinstance(function, DataFunctionProtocol)
     cached = CachedDataFunction(function, _database(lock=lock), context_parameter="ctx")
 

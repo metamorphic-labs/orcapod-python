@@ -46,8 +46,8 @@ if TYPE_CHECKING:
     from orcapod.databases.spiraldb_connector import SpiralDBConnector
     from orcapod.databases.spiraldb_tables import SpiralDBTables
 
-_open_scopes: set[tuple[str, str]] = set()
-"""The (project, dataset) pairs reserved by open scopes in this process."""
+_open_scopes: dict[tuple[str, str], _DatasetScope] = {}
+"""Open scopes by (project, dataset) in this process."""
 
 _open_scopes_lock = threading.Lock()
 
@@ -226,7 +226,9 @@ def _refusal_behind(
             ):
                 return refusal
             return None
-        cause = current.__cause__ or current.__context__
+        cause = current.__cause__
+        if cause is None and not current.__suppress_context__:
+            cause = current.__context__
         return None if cause is None else find(cause, seen)
 
     if not refusals or not isinstance(error, Exception):
@@ -268,8 +270,8 @@ class _DatasetScope:
                     f"A write scope for SpiralDB dataset "
                     f"{self._project_id}/{self._dataset} is already open in this process"
                 )
-            _open_scopes.add(self._reservation)
             self._registered = True
+            _open_scopes[self._reservation] = self
         for connector in connectors:
             self._attach(_tables(connector))
         self._accepting_joins = True
@@ -355,9 +357,16 @@ class _DatasetScope:
                 handle.release()
             except BaseException as exc:  # noqa: BLE001  # reported with the others
                 failures.append(exc)
-        if self._registered:
-            with _open_scopes_lock:
-                _open_scopes.remove(self._reservation)
+        while self._registered:
+            try:
+                with _open_scopes_lock:
+                    # A retry can follow an interruption after removal and another
+                    # scope may have reserved the dataset in the meantime.
+                    if _open_scopes.get(self._reservation) is self:
+                        del _open_scopes[self._reservation]
+                    self._registered = False
+            except (KeyboardInterrupt, InterruptedError) as exc:
+                failures.append(exc)
         return failures
 
 

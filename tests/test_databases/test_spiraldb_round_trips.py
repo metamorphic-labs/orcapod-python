@@ -368,6 +368,40 @@ def test_key_checks_see_peer_appends_after_a_negative_judgment(
 
 
 @pytest.mark.usefixtures("root")
+def test_key_refresh_after_a_lost_reply_preserves_other_table_judgments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db, peer = _database(), _database()
+    left, right = ("left", "rdb_v1"), ("right", "rdb_v1")
+    tables = db._spiral  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(tables, SpiralDBTables)
+    left_name, right_name = tables.table_name(left), tables.table_name(right)
+    append = fake.FakeKeyedTable.append
+
+    def lose_reply(table: fake.FakeKeyedTable, batch: pa.Table) -> Any:
+        """Lose the reply after the fake service commits the new key."""
+        _ = append(table, batch)
+        raise fake.SpiralError("the reply was lost")
+
+    with database_writes([db, peer]):
+        with tables.operation():
+            assert not tables.has_table(left_name)
+            assert not tables.has_table(right_name)
+            peer.add_records(
+                right, _key_rows("b"), record_id_column="__record_id", flush=True
+            )
+            with monkeypatch.context() as patch:
+                patch.setattr(fake.FakeKeyedTable, "append", lose_reply)
+                with pytest.raises(Exception, match="the reply was lost"):
+                    peer.add_records(
+                        left, _key_rows("a"), record_id_column="__record_id", flush=True
+                    )
+            assert tables.existing_record_ids(left_name, [b"a"]) == {b"a"}
+            assert not tables.has_table(right_name)
+        assert tables.has_table(right_name)
+
+
+@pytest.mark.usefixtures("root")
 @pytest.mark.parametrize("new_table", [False, True])
 def test_the_first_key_lookup_indexes_keys_without_a_second_read(
     new_table: bool, sdk_calls: list[Call]

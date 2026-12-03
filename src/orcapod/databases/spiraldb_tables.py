@@ -639,7 +639,7 @@ class SpiralDBTables:
         judgment = self._judgment(table_name)
         return judgment if isinstance(judgment, _Opened) else None
 
-    def _judgment(self, table_name: str) -> _Judgment:
+    def _judgment(self, table_name: str, *, refresh: bool = False) -> _Judgment:
         """What the name holds now: a table with rows of this path, a table with none
         (``_New``, with what it recorded), or no table (``None``).
 
@@ -648,6 +648,7 @@ class SpiralDBTables:
 
         Args:
             table_name: A name ``table_name`` returned.
+            refresh: Judge the name independently of the current operation's snapshots.
 
         Returns:
             The judgment.
@@ -656,7 +657,7 @@ class SpiralDBTables:
             SpiralTableCollisionError: If the table's key is not the database's, it
                 records another path or format, or it holds rows without a manifest.
         """
-        judged = self._judged_now()
+        judged = None if refresh else self._judged_now()
         if judged is not None and table_name in judged:
             return judged[table_name]
         run = self._run_state
@@ -1083,8 +1084,8 @@ class SpiralDBTables:
                 if not self._snapshot_is_current(table_name):
                     # An append with a lost reply can leave no key index. Recheck
                     # without replacing the operation's snapshot for other readers.
-                    with self.outside_operation():
-                        opened = self._judge(table_name)
+                    judgment = self._judgment(table_name, refresh=True)
+                    opened = judgment if isinstance(judgment, _Opened) else None
                     reused = False
             if opened is None:
                 return set()

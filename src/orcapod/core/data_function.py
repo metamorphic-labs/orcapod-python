@@ -1312,7 +1312,10 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
                 "capture will not occur. Set an executor to enable logging.",
                 stacklevel=2,
             )
-        return self.direct_call(data, **kwargs)
+        direct_call = self.direct_call
+        if getattr(direct_call, "__func__", None) is not PythonDataFunction.direct_call:
+            acquire_invocation_write_locks()
+        return direct_call(data, **kwargs)
 
     async def async_call(
         self,
@@ -1345,7 +1348,13 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
                 "capture will not occur. Set an executor to enable logging.",
                 stacklevel=2,
             )
-        return await self.direct_async_call(data, **kwargs)
+        direct_async_call = self.direct_async_call
+        if (
+            getattr(direct_async_call, "__func__", None)
+            is not PythonDataFunction.direct_async_call
+        ):
+            acquire_invocation_write_locks()
+        return await direct_async_call(data, **kwargs)
 
     def direct_call(self, data: DataProtocol, **kwargs: Any) -> DataProtocol | None:
         """Execute the function on *data* synchronously (no executor path).
