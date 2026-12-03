@@ -1695,9 +1695,9 @@ def test_a_returned_reference_to_a_missing_entry_fails_its_row(
     stored: dict[str, Any], tmp_path: Path, orchestrator: str, error_policy: str
 ):
     """Review B5 of fd64224: a returned reference whose entry is missing fails its
-    row (its result cannot be hashed into the record): the other rows are recorded
-    in order under ``continue``; ``fail_fast`` raises the missing-entry error after
-    the rows before it are recorded."""
+    row because its result cannot be hashed into the record. Under ``continue``,
+    all other rows are recorded. Under ``fail_fast``, sync records the prefix;
+    async raises the same error and may retain any subset of successful rows."""
     from orcapod import PipelineJob
     from orcapod.databases import DeltaTableDatabase
     from orcapod.sources import DictSource
@@ -1731,7 +1731,16 @@ def test_a_returned_reference_to_a_missing_entry_fails_its_row(
             warnings.simplefilter("ignore")
             job.run(load_only=True)
             table = job.nodes["pick"].as_table()
-        assert sorted(table.column("id").to_pylist()) == [0, 1]
+        stored_ids = _values(table, "id")
+        if orchestrator == "sync":
+            assert sorted(stored_ids) == [0, 1]
+        else:
+            # Async records results in arrival order until the missing entry raises.
+            # Successful rows on either side of the failure may have reached it.
+            assert len(set(stored_ids)) == len(stored_ids)
+            assert set(stored_ids) <= {0, 1, 3}
+        assert _values(table, "count") == [10 * i for i in stored_ids]
+        assert _entries(table, "ref") == [returned[i] for i in stored_ids]
         return
     summary = _run(job, orchestrator, error_policy)
     assert summary.nodes["pick"].failed == 1
