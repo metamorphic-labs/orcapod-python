@@ -107,6 +107,13 @@ class ExtensionAwareDatabase:
             return self._db.spiral_completion_lookup(record_path)
         return None
 
+    @property
+    def spiral_writable(self) -> bool:
+        """Whether the wrapped database uses writable SpiralDB scopes."""
+        return (
+            isinstance(self._db, SpiralDBRunLookupProtocol) and self._db.spiral_writable
+        )
+
     def spiral_write_scope(self) -> AbstractContextManager[None]:
         """Delegate the write scope when the wrapped store supports it."""
         if isinstance(self._db, SpiralDBRunLookupProtocol):

@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
+from threading import Event
 from typing import Any, cast
 
 import pyarrow as pa
@@ -17,6 +18,7 @@ from orcapod.channels import Channel
 from orcapod.contexts import get_default_context
 from orcapod.core.data_function import CachedDataFunction, PythonDataFunction
 from orcapod.core.datagrams import Data
+from orcapod.core.executors.local import LocalPythonFunctionExecutor
 from orcapod.core.function_pod import FunctionPod
 from orcapod.core.operators import SelectDataColumns
 from orcapod.databases import (
@@ -1073,6 +1075,75 @@ def test_a_nested_standalone_pod_cannot_share_an_execution_scope(
     assert delivered == []
     assert lock.events == ["acquire", "release"]
     assert len(_versions()) == 1
+
+
+@pytest.mark.parametrize("use_executor", [True, False], ids=["local", "direct"])
+@pytest.mark.parametrize("queued", [False, True], ids=["running", "queued"])
+def test_cancelled_context_call_keeps_its_scope_until_running_work_ends(
+    use_executor: bool, queued: bool
+) -> None:
+    events: list[str] = []
+    lock = RecordingLock(events)
+    finish = Event()
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+
+        def effect(x: int, ctx: InvocationContext) -> int:
+            loop.call_soon_threadsafe(entered.set)
+            assert finish.wait(5)
+            events.append("effect")
+            return x
+
+        native_function = PythonDataFunction(
+            effect, output_keys="total", _ctx_arg_name="ctx"
+        )
+        native_function.executor = (
+            LocalPythonFunctionExecutor() if use_executor else None
+        )
+        function = cast(object, native_function)
+        assert isinstance(function, DataFunctionProtocol)
+        cached = CachedDataFunction(
+            function, _database(lock=lock), context_parameter="ctx"
+        )
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        blocker = loop.run_in_executor(None, finish.wait) if queued else None
+        task = asyncio.create_task(cached.async_call(Data({"x": 1}), ctx=None))
+        successor = _database(lock=lock)
+        try:
+            if queued:
+                await asyncio.sleep(0)
+            else:
+                await asyncio.wait_for(entered.wait(), timeout=5)
+            assert events == ["acquire"]
+            for _ in range(2):
+                _ = task.cancel()
+                await asyncio.sleep(0)
+                if not queued:
+                    assert events == ["acquire"]
+                    with pytest.raises(SpiralDBScopeOpenError):
+                        with database_writes([successor]):
+                            pytest.fail("successor entered before the worker finished")
+            if queued:
+                assert task.done()
+        finally:
+            finish.set()
+            if blocker is not None:
+                _ = await blocker
+            with pytest.raises(asyncio.CancelledError):
+                _ = await task
+
+        assert events == (
+            ["acquire", "release"] if queued else ["acquire", "effect", "release"]
+        )
+        assert not _versions()
+        with database_writes([successor]):
+            successor.spiral_acquire_write_lock()
+        assert events[-2:] == ["acquire", "release"]
+
+    asyncio.run(run())
+    assert ("effect" in events) is not queued
 
 
 def test_empty_standalone_async_cache_makes_no_sdk_calls(

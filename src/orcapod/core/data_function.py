@@ -23,6 +23,7 @@ from orcapod.contexts import DataContext
 from orcapod.contexts.stored import require_same_data_context
 from orcapod.core.base import TraceableBase
 from orcapod.core.data_function_types import DataFunctionTypeDeclaration, StoredColumn
+from orcapod.core.executors.local import run_sync_in_thread
 from orcapod.core.provisional_pods import CONTEXT_FUNCTION_POD, warn_provisional_pod
 from orcapod.core.datagrams import Datagram, Data
 from orcapod.hashing.semantic_hashing.builtin_handlers import (
@@ -1392,8 +1393,6 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
             **kwargs: Extra keyword arguments merged with ``data.as_dict()``
                 before invoking the function.
         """
-        import asyncio
-
         if not self._active:
             return None
 
@@ -1402,19 +1401,7 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
         if self._is_async:
             raw_result = await self._function(**call_dict)
         else:
-            import contextvars
-            import functools
-
-            loop = asyncio.get_running_loop()
-            task_ctx = contextvars.copy_context()
-            raw_result = await loop.run_in_executor(
-                None,
-                functools.partial(
-                    task_ctx.run,
-                    self._function,
-                    **call_dict,
-                ),
-            )
+            raw_result = await run_sync_in_thread(self._function, call_dict)
         return self._build_output_data(raw_result)
 
     def to_config(self) -> dict[str, Any]:

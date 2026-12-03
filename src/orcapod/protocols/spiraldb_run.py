@@ -10,6 +10,11 @@ from typing import Protocol, runtime_checkable
 class SpiralDBRunLookupProtocol(Protocol):
     """Optional metadata and completion lookups for a run."""
 
+    @property
+    def spiral_writable(self) -> bool:
+        """Whether the database has writable SpiralDB scopes."""
+        ...
+
     def spiral_records_match_context(
         self, record_path: tuple[str, ...], current: str
     ) -> bool:
@@ -57,7 +62,10 @@ def invocation_write_scope(database: object) -> AbstractContextManager[None]:
 @contextmanager
 def invocation_write_database(database: object) -> Iterator[None]:
     """Register a store the enclosing invocation may need to write after a call."""
-    if not isinstance(database, SpiralDBRunLookupProtocol):
+    if (
+        not isinstance(database, SpiralDBRunLookupProtocol)
+        or not database.spiral_writable
+    ):
         yield
         return
     with database.spiral_write_scope():
@@ -72,6 +80,11 @@ def acquire_invocation_write_locks() -> None:
     """Acquire the registered stores' write locks before calling the user function."""
     for database in _invocation_databases.get():
         database.spiral_acquire_write_lock()
+
+
+def has_invocation_write_scope() -> bool:
+    """Whether the current invocation has registered a writable SpiralDB store."""
+    return bool(_invocation_databases.get())
 
 
 @runtime_checkable

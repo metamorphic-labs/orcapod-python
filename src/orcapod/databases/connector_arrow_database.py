@@ -1581,6 +1581,11 @@ class ConnectorArrowDatabase:
             pending is None or tables.data_context(pending) == current
         )
 
+    @property
+    def spiral_writable(self) -> bool:
+        """Whether this database uses writable SpiralDB scopes."""
+        return self._spiral_connector is not None
+
     def spiral_write_scope(self) -> AbstractContextManager[None]:
         """Use this writable database's run scope or open a direct one."""
         tables = self._spiral

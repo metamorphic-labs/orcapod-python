@@ -1966,20 +1966,23 @@ def test_a_partly_accepted_result_batch_leaves_no_dangling_pipeline_record(
 
 @pytest.mark.usefixtures("root")
 @pytest.mark.parametrize("order", ORDERS)
-def test_an_ambiguous_batch_reply_publishes_the_accepted_prefix(
-    monkeypatch: pytest.MonkeyPatch, order: str
+@pytest.mark.parametrize("interrupt", [False, True], ids=["error", "interrupt"])
+def test_an_ambiguous_batch_reply_keeps_the_accepted_prefix_recoverable(
+    monkeypatch: pytest.MonkeyPatch, order: str, interrupt: bool
 ) -> None:
     """Delta review of cb56f9f88: the service accepts the first and last rows of a
     batched result append and loses the reply; the row-by-row retry then finds the
     first row stored (no second append), publishes its pipeline record, and fails
     permanently on the middle row. Only the last row, accepted beyond the retried
     prefix, stays without a pipeline record; no record dangles, and a later run
-    reuses it as a cached result, appending only the middle row."""
+    reuses it as a cached result, appending only the middle row. An interrupt
+    leaves publication of the first row's record to that recovery run."""
     from orcapod.errors import OrcapodDatabaseWriteError
 
     append = fake.FakeKeyedTable.append
     attempted: list[list[int]] = []
     batch_order: list[int] = []
+    interruption = KeyboardInterrupt("interrupted on the middle row")
 
     def totals_of(table: fake.FakeKeyedTable, batch: pa.Table) -> list[int] | None:
         record = spiral_database_identity.read_table_identity_metadata(
@@ -2003,6 +2006,8 @@ def test_an_ambiguous_batch_reply_publishes_the_accepted_prefix(
                 _ = append(table, batch.take(pa.array([0, len(totals) - 1])))
                 raise fake.SpiralError("the reply was lost after a partial append")
             if totals == batch_order[1:2]:
+                if interrupt:
+                    raise interruption
                 raise fake.SpiralError("permanent failure on the middle row")
         return append(table, batch)
 
@@ -2036,8 +2041,13 @@ def test_an_ambiguous_batch_reply_publishes_the_accepted_prefix(
     job = _job(_database(), order=order)
     with monkeypatch.context() as patch:
         patch.setattr(fake.FakeKeyedTable, "append", accept_the_edges)
-        with pytest.raises(OrcapodDatabaseWriteError, match="middle row"):
-            _ = job.nodes["combine"].run()
+        if interrupt:
+            with pytest.raises(KeyboardInterrupt) as raised:
+                _ = job.nodes["combine"].run()
+            assert raised.value is interruption
+        else:
+            with pytest.raises(OrcapodDatabaseWriteError, match="middle row"):
+                _ = job.nodes["combine"].run()
     first, middle, last = batch_order
     # The batch, then only the middle row: the accepted first row is not appended again.
     assert attempted == [batch_order, [middle]]
@@ -2045,7 +2055,7 @@ def test_an_ambiguous_batch_reply_publishes_the_accepted_prefix(
     assert sorted(cast("list[int]", tables["rdb_v1"]["total"].to_pylist())) == sorted(
         [first, last]
     )
-    assert referenced_totals(tables) == [first]
+    assert referenced_totals(tables) == ([] if interrupt else [first])
 
     recovery: list[list[int]] = []
 
@@ -2055,10 +2065,12 @@ def test_an_ambiguous_batch_reply_publishes_the_accepted_prefix(
             recovery.append(totals)
         return append(table, batch)
 
+    calls.clear()
     with monkeypatch.context() as patch:
         patch.setattr(fake.FakeKeyedTable, "append", record_appends)
         _ = _job(_database(), order=order).nodes["combine"].run()
     assert recovery == [[middle]]
+    assert [x + y for x, y in calls] == [middle]
     tables = stored()
     assert sorted(cast("list[int]", tables["rdb_v1"]["total"].to_pylist())) == [
         6,
