@@ -450,7 +450,8 @@ class Datagram(ContentIdentifiableBase):
         ITL-1793). Metadata is converted as each row is built. Data values are
         converted only when asked for, from that row alone, through a shared
         converter prepared on first use (``arrow_row_converter``). Rows that read
-        their data context from the table each use their own context's converter.
+        their context from the table or resolve a different default during
+        iteration use their own context's converter.
 
         Args:
             table: The rows, of any Arrow types a datagram accepts.
@@ -501,8 +502,8 @@ class Datagram(ContentIdentifiableBase):
             if beside is not None and beside.num_columns > 0
             else None
         )
-        # Built with the first row, from the converter of the one data context every
-        # row has here (rows with a context of their own convert their own values).
+        # Share prepared values only with rows that resolve the same context.
+        shared_context: contexts.DataContext | None = None
         data_values: Callable[[pa.Table], dict[str, DataValue]] | None = None
         apart_values: _RowValues | None = None
         apart_schema: Schema | None = None
@@ -513,18 +514,6 @@ class Datagram(ContentIdentifiableBase):
                 for t, place in zip(optional, places)
             )
             row = cls.__new__(cls)
-            if row_contexts is None:
-                if i == 0:
-                    converter = contexts.resolve_context(data_context).type_converter
-                    data_values = converter.arrow_row_converter(data_table.schema)
-                    if apart_table is not None:
-                        apart_values = _RowValues(
-                            apart_table, converter.arrow_table_to_python_dicts
-                        )
-                        apart_schema = Schema(
-                            converter.arrow_schema_to_python_schema(apart_table.schema)
-                        )
-                row._row_converter = data_values
             row._init_from_row(
                 parts[0],
                 meta_row,
@@ -532,11 +521,27 @@ class Datagram(ContentIdentifiableBase):
                 data_context if row_contexts is None else row_contexts[i],
                 None,
             )
+            if i == 0 and row_contexts is None:
+                shared_context = row.data_context
+                converter = shared_context.type_converter
+                data_values = converter.arrow_row_converter(data_table.schema)
+                if apart_table is not None:
+                    apart_values = _RowValues(
+                        apart_table, converter.arrow_table_to_python_dicts
+                    )
+                    apart_schema = Schema(
+                        converter.arrow_schema_to_python_schema(apart_table.schema)
+                    )
+            use_shared_values = row.data_context is shared_context
+            if use_shared_values:
+                row._row_converter = data_values
             yield _PreparedRow(
                 row,
                 apart_row,
-                apart_values.row(i) if apart_values is not None else None,
-                apart_schema,
+                apart_values.row(i)
+                if use_shared_values and apart_values is not None
+                else None,
+                apart_schema if use_shared_values else None,
                 beside_row,
                 beside_values.row(i) if beside_values is not None else None,
             )

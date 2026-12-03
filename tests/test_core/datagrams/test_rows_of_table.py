@@ -11,18 +11,21 @@ tests compare every row with the constructor's, in what it holds and in every vi
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
 import pyarrow as pa
 import pytest
+from typing_extensions import override
 
 from orcapod import contexts
 from orcapod.core.datagrams import Data, Tag
 from orcapod.core.datagrams import datagram as datagram_module
 from orcapod.core.datagrams.datagram import ROW_VALUES_WINDOW, Datagram
 from orcapod.core.streams import ArrowTableStream
+from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.sources import ArrowTableSource, DictSource
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig
@@ -792,3 +795,47 @@ def test_rows_with_their_own_contexts_convert_their_own_values() -> None:
     rows = list(Tag.rows_of(table))
     assert all(row._row_converter is None for row in rows)
     assert datagram_module._RowValues is not None
+
+
+def test_rows_use_their_own_converter_when_the_default_context_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A default change between yields applies to the next row and its values."""
+
+    class PrefixConverter(UniversalTypeConverter):
+        @override
+        def get_arrow_to_python_converter(
+            self, arrow_type: pa.DataType
+        ) -> Callable[[object], object]:
+            if pa.types.is_large_string(arrow_type):
+                return lambda value: f"converted:{value}"
+            return super().get_arrow_to_python_converter(arrow_type)
+
+    original = contexts.get_default_context()
+    alternate = replace(
+        original,
+        context_key="std:v1:test-other",
+        type_converter=PrefixConverter(),
+    )
+    current_default = original
+    resolve_context = contexts.resolve_context
+
+    def resolve(
+        context: str | contexts.DataContext | None = None,
+    ) -> contexts.DataContext:
+        return current_default if context is None else resolve_context(context)
+
+    monkeypatch.setattr(contexts, "resolve_context", resolve)
+    system_tag = f"{SYS}record_id:abc"
+    rows = Tag.rows_of(pa.table({"k": ["a", "b"], system_tag: ["first", "second"]}))
+
+    first = next(rows)
+    current_default = alternate
+    second = next(rows)
+
+    assert first.data_context is original
+    assert first.as_dict() == {"k": "a"}
+    assert first.system_tags() == {system_tag: "first"}
+    assert second.data_context is alternate
+    assert second.as_dict() == {"k": "converted:b"}
+    assert second.system_tags() == {system_tag: "converted:second"}
