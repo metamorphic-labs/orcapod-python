@@ -17,7 +17,7 @@ records stay outside the repository.
 - **Machine**: Python 3.14 on an Apple silicon Mac. One heavy process at a time; the
   1-minute load average is given with each number.
 - **Workload**: a workshop-shaped pipeline on a local Delta copy. It has two sources
-  (63,349 and 28,780 rows), eight operator nodes (`GroupBy` ×2, `DropNulls`, `MapData` ×2,
+  (roughly 60,000 and 30,000 rows), eight operator nodes (`GroupBy` ×2, `DropNulls`, `MapData` ×2,
   `SelectDataColumns` ×2, `Join`) and two function nodes. Every edge has one successor.
 
 ## Workshop-shaped job: time
@@ -52,7 +52,7 @@ first count on job-speed missed them, because ITL-1348 builds rows without
 
 The 121,041 edge rows split by producer as follows:
 - the two sources: 92,129 rows;
-- the operator nodes: 28,911 rows, of which 28,780 come from one node (`DropNulls`);
+- the operator nodes: roughly 29,000 rows, most of them from one node (`DropNulls`);
 - the function node feeding the join: 1 row.
 
 On job-speed, `_rows_to_table` still costs about 15.4 s of the 29 s warm run: 11.6 s on

@@ -5,13 +5,12 @@ root, with the ``spiraldb`` extra installed (``uv sync --all-extras``).
 
 Two modes.
 
-**Read-only (default)** -- for an existing project such as the workshop's EDI sample
-(``edi-sample-v1-855632``). Nothing is written to the project: no table creation, no writes,
+**Read-only (default)** -- for an existing project. Nothing is written to the project: no table creation, no writes,
 no maintenance. Results go to a local Delta store in a temporary directory:
 
-    uv run python superpowers/specs/itl-926-live/live_verify.py \
-        --project edi-sample-v1-855632 --tables session,experiment \
-        --value-column total_trials [--report ro.json]
+    uv run python docs/dev/specs/itl-926-live/live_verify.py \
+        --project my-project-123456 --tables session,session_event \
+        --value-column event_count [--report ro.json]
 
 It builds ``SpiralDBTableSource`` on each of ``--tables`` (keep them small: the source reads
 the whole table into memory), records schemas, row counts and hashes, then joins the first
@@ -20,11 +19,11 @@ run must make no function calls), saves the job, and in a fresh process checks t
 sources' ``content_hash`` / ``pipeline_hash`` are unchanged and that the loaded job's
 ``get_all_records()`` returns every row.
 
-**Write mode** -- only for a dedicated test project, never an ``edi-*`` project. It must be
-asked for by repeating the project id:
+**Write mode** -- for a dedicated project whose ID starts with ``test-``.
+Opt in by repeating the project ID:
 
-    uv run python superpowers/specs/itl-926-live/live_verify.py \
-        --project <test-project> --allow-writes <test-project> [--keep]
+    uv run python docs/dev/specs/itl-926-live/live_verify.py \
+        --project test-example --allow-writes test-example [--keep]
 
 It works in scratch tables named ``itl926_<run>_*`` in ``--dataset`` (dropped at the end
 unless ``--keep``):
@@ -490,7 +489,7 @@ def _load_phase(args: argparse.Namespace) -> None:
 
 
 # ---------------------------------------------------------------------------------------
-# Read-only mode: an existing project (the workshop's EDI sample). No writes of any kind.
+# Read-only mode: an existing project. No writes of any kind.
 # ---------------------------------------------------------------------------------------
 
 
@@ -666,7 +665,7 @@ def main() -> int:
         default=None,
         metavar="PROJECT",
         help="write mode: create, write and drop scratch tables in PROJECT, which must "
-        "equal --project and must not be an edi-* project. Without it nothing is written.",
+        "equal --project and start with 'test-'. Without it nothing is written.",
     )
     parser.add_argument(
         "--tables",
@@ -700,8 +699,10 @@ def main() -> int:
     else:
         if args.allow_writes != args.project:
             parser.error("--allow-writes must name the same project as --project")
-        if args.project.startswith("edi-"):
-            parser.error("refusing to write to an edi-* project; they are read-only")
+        if not args.project.startswith("test-"):
+            parser.error(
+                "write mode requires a dedicated project whose ID starts with 'test-'"
+            )
         run = Run(args)
         try:
             with tempfile.TemporaryDirectory() as tmp:

@@ -557,11 +557,11 @@ class TestSaveAndLoad:
         """A datetime value in ``where`` survives the config round trip."""
         keys = pa.schema([pa.field("start", pa.timestamp("us"))])
         start = dt.datetime(2026, 3, 24, 17, 54, 17)
-        project.create_table("default.session", key_schema=keys).write(
+        project.create_table("default.machine_session", key_schema=keys).write(
             pa.table({"start": pa.array([start], pa.timestamp("us")), "n": [1]})
         )
         source = SpiralDBTableSource(
-            _PROJECT, "session", where={"start": start}, tag_only_columns=True
+            _PROJECT, "machine_session", where={"start": start}, tag_only_columns=True
         )
 
         loaded = SpiralDBTableSource.from_config(source.to_config())

@@ -2,9 +2,9 @@
 
 Set ``ORCAPOD_SPIRALDB_TEST_PROJECT``, ``ORCAPOD_SPIRALDB_TEST_DATASET`` and
 ``ORCAPOD_SPIRALDB_TEST_TABLE`` to select a keyed table that spiral-sdk can read.
-The table needs ``sensor_id`` and ``timestamp`` key columns and a floating-point
-``reading_value`` data column. Use a table with more than 1,000 rows across
-multiple sensors for full coverage. Every test is read-only.
+The table needs ``sensor_id`` in its key, with ``timestamp`` as the last key column,
+and a floating-point ``reading_value`` data column. For full coverage, use more than
+1,000 rows and at least eight timestamps for the first key prefix. Every test is read-only.
 
     uv run --extra spiraldb pytest tests/test_core/sources/test_spiraldb_table_source_live.py
 """
@@ -147,17 +147,17 @@ def test_tags_as_data_keeps_grouped_timestamps_in_order():
     """
     _require_a_large_table()
     source = _live_source(tags_as_data={"timestamp": "event_time"}, limit=20_000)
-    unit_key = [c for c in source.keys()[0] if c != "timestamp"]
+    sensor_key = [c for c in source.keys()[0] if c != "timestamp"]
 
     # GroupBy keeps only its keys, so ``timestamp`` is dropped already (ITL-1070).
-    per_unit = source.group_by(unit_key)
+    per_sensor = source.group_by(sensor_key)
 
-    assert "event_time" in per_unit.keys()[1]
-    rows = per_unit.as_table().to_pylist()
+    assert "event_time" in per_sensor.keys()[1]
+    rows = per_sensor.as_table().to_pylist()
     sample = source.as_table()
     expected_keys = {
-        tuple(row[key] for key in unit_key)
-        for row in sample.select(unit_key).to_pylist()
+        tuple(row[key] for key in sensor_key)
+        for row in sample.select(sensor_key).to_pylist()
     }
     assert len(rows) == len(expected_keys)
     assert sum(len(r["event_time"]) for r in rows) == sample.num_rows
@@ -165,32 +165,31 @@ def test_tags_as_data_keeps_grouped_timestamps_in_order():
         assert row["event_time"] == sorted(row["event_time"])
 
 
-def _one_unit() -> tuple[SpiralDBTableSource, list[Any]]:
-    """Return a source on the first sensor's rows, and that unit's sorted timestamps.
+def _one_sensor() -> tuple[SpiralDBTableSource, list[Any]]:
+    """Return a source on the first sensor's rows and its sorted timestamps.
 
-    The unit is every key column of the first row but ``timestamp`` (CodeRabbit on
-    PR 574): ``sensor_id`` alone can name units of several sites, whose
-    timestamps the scan reads one group after another, not in one sorted run.
+    The key prefix includes every key column except ``timestamp``. The same
+    ``sensor_id`` can occur at multiple sites with independent timestamp sequences.
     """
     first = _live_source(limit=1)
     row = first.as_table().to_pylist()[0]
-    unit_key = {c: row[c] for c in first.keys()[0] if c != "timestamp"}
-    unit = _live_source(max_rows=None).where(unit_key)
+    sensor_key = {c: row[c] for c in first.keys()[0] if c != "timestamp"}
+    sensor = _live_source(max_rows=None).where(sensor_key)
     times: list[Any] = sorted(
-        t for t in unit.as_table().column("timestamp").to_pylist() if t is not None
+        t for t in sensor.as_table().column("timestamp").to_pylist() if t is not None
     )
     if len(times) < 8:
         pytest.skip("the first sensor holds too few rows for a window")
-    return unit, times
+    return sensor, times
 
 
 def test_a_window_reads_the_rows_a_local_filter_keeps():
-    """A window of ``timestamp`` (with the unit's equality) reads exactly the rows of
-    the whole unit that pyarrow keeps, with their record ids, in either argument order
+    """A window of ``timestamp`` (with the sensor's equality) reads exactly the rows of
+    the whole sensor that pyarrow keeps, with their record ids, in either argument order
     (ITL-998)."""
-    unit, times = _one_unit()
+    sensor, times = _one_sensor()
     start, stop = times[len(times) // 4], times[len(times) // 2]
-    whole = unit.as_table(all_info=True)
+    whole = sensor.as_table(all_info=True)
     kind = whole.schema.field("timestamp").type
     expected = whole.filter(
         pc.and_(
@@ -203,35 +202,35 @@ def test_a_window_reads_the_rows_a_local_filter_keeps():
         (col("timestamp") >= start, col("timestamp") < stop),
         (col("timestamp") < stop, col("timestamp") >= start),
     ):
-        window = unit.where(*bounds)
+        window = sensor.where(*bounds)
         assert window.as_table(all_info=True).equals(expected)
-        assert window.content_hash() == unit.content_hash()
+        assert window.content_hash() == sensor.content_hash()
     assert expected.num_rows > 0
 
 
 def test_a_window_with_a_limit_and_head_reads_its_first_rows():
-    unit, times = _one_unit()
-    window = unit.where(col("timestamp") >= times[2])
+    sensor, times = _one_sensor()
+    window = sensor.where(col("timestamp") >= times[2])
 
     first = window.as_table()["timestamp"].to_pylist()
     assert first == [t for t in times if t >= times[2]]
     assert (
-        unit.where(col("timestamp") >= times[2])
+        sensor.where(col("timestamp") >= times[2])
         .head(3)
         .as_table()["timestamp"]
         .to_pylist()
         == first[:3]
     )
     limited = _live_source(limit=2, max_rows=None).where(
-        unit.condition, col("timestamp") >= times[2]
+        sensor.condition, col("timestamp") >= times[2]
     )
     assert limited.as_table()["timestamp"].to_pylist() == first[:2]
 
 
 def test_an_empty_window_reads_no_row_with_the_full_schema():
-    unit, times = _one_unit()
-    empty = unit.where(col("timestamp") >= times[3], col("timestamp") < times[3])
+    sensor, times = _one_sensor()
+    empty = sensor.where(col("timestamp") >= times[3], col("timestamp") < times[3])
 
     table = empty.as_table(all_info=True)
     assert table.num_rows == 0
-    assert table.schema == unit.as_table(all_info=True).schema
+    assert table.schema == sensor.as_table(all_info=True).schema

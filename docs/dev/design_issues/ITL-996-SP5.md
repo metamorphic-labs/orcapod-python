@@ -5,7 +5,7 @@
 **Severity:** medium
 **Issue:** ITL-996
 
-In the EDI tables every time series has `timestamp` in its key, so the time of a spike is a
+When a keyed time series includes `timestamp` in its key, the time of a reading is a
 tag, and a function pod never sees tags. Copying it into data took
 `DerivedSource(src, tags_as_data=...)`, which reads the whole origin as soon as its schema or
 rows are asked for, as building a job does (7 to 8 seconds per source, measured), and is no

@@ -39,7 +39,7 @@ def probe(label: str, fn) -> None:
 
 
 def session_table() -> pa.Table:
-    """Return a two-row EDI-shaped ``session`` table."""
+    """Return a two-row synthetic ``session`` table."""
     return pa.table(
         {
             "subject_id": pa.array(["m1", "m2"], pa.large_string()),

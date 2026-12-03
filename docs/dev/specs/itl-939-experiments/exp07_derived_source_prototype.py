@@ -248,7 +248,7 @@ print(
     "\n=== 7. PipelineJob over a file-backed DB table source, both orchestrators, save/load"
 )
 with tempfile.TemporaryDirectory() as tmp:
-    db_path = str(Path(tmp) / "edi.db")
+    db_path = str(Path(tmp) / "example.db")
     with contextlib.closing(sqlite3.connect(db_path)) as conn:
         conn.execute(
             "CREATE TABLE probe (probe_id TEXT NOT NULL, name TEXT NOT NULL, "

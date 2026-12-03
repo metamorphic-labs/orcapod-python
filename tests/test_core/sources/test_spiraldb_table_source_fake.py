@@ -47,7 +47,9 @@ def spiral_root(tmp_path: Path):
     root = tmp_path / "spiral"
     with fake_spiral_sdk.install(root):
         project = fake_spiral_sdk.ExternalProject(_PROJECT)
-        session = project.create_table("default.session", key_schema=_SESSION_KEYS)
+        session = project.create_table(
+            "default.machine_session", key_schema=_SESSION_KEYS
+        )
         session.write(
             _all_nullable(
                 pa.table(
@@ -61,7 +63,7 @@ def spiral_root(tmp_path: Path):
             )
         )
         experiment = project.create_table(
-            "default.experiment", key_schema=_EXPERIMENT_KEYS
+            "default.session_event", key_schema=_EXPERIMENT_KEYS
         )
         experiment.write(
             _all_nullable(
@@ -91,7 +93,7 @@ class TestSchema:
     def test_nullable_spiral_columns_are_optional(self, spiral_root):
         """Nullable Spiral columns arrive as ``T | None`` tags and data."""
         tag, data = SpiralDBTableSource(
-            _PROJECT, "session", tag_only_columns=True
+            _PROJECT, "machine_session", tag_only_columns=True
         ).output_schema()
         assert dict(tag) == {
             "subject_id": str | None,
@@ -102,7 +104,7 @@ class TestSchema:
     def test_arrow_types_are_kept(self, spiral_root):
         """Arrow types are kept, only normalized to their large variants."""
         table = SpiralDBTableSource(
-            _PROJECT, "experiment", tag_only_columns=True
+            _PROJECT, "session_event", tag_only_columns=True
         ).as_table()
         assert {f.name: f.type for f in table.schema} == {
             "subject_id": pa.large_string(),
@@ -116,7 +118,9 @@ class TestSchema:
 
     def test_dataframe_view_has_tags_and_data_only(self, spiral_root):
         """``as_df`` holds the tag and data columns only."""
-        frame = SpiralDBTableSource(_PROJECT, "session", tag_only_columns=True).as_df()
+        frame = SpiralDBTableSource(
+            _PROJECT, "machine_session", tag_only_columns=True
+        ).as_df()
         assert frame.columns == [
             "subject_id",
             "session_start_datetime",
@@ -132,7 +136,7 @@ class TestSchema:
             """Return ``total_trials`` unchanged."""
             return total_trials
 
-        source = SpiralDBTableSource(_PROJECT, "experiment", tag_only_columns=True)
+        source = SpiralDBTableSource(_PROJECT, "session_event", tag_only_columns=True)
         selected = SelectDataColumns(["total_trials"])(source)
         with pytest.raises(ValueError, match="int \\| None"):
             plain.pod(selected)
@@ -153,7 +157,7 @@ class TestErrors:
         assert "default" in message
 
 
-class TestWorkshopPath:
+class TestPipelineRoundTrip:
     """The workshop job runs, reruns from its store, and saves and loads."""
 
     def _job(self, store: Path, calls: list[int]) -> PipelineJob:
@@ -169,11 +173,11 @@ class TestWorkshopPath:
                 return None
             return correct_trials / total_trials
 
-        job = PipelineJob(name="workshop", database=DeltaTableDatabase(store))
+        job = PipelineJob(name="keyed_pipeline", database=DeltaTableDatabase(store))
         with job:
             joined = Join()(
-                SpiralDBTableSource(_PROJECT, "session", tag_only_columns=True),
-                SpiralDBTableSource(_PROJECT, "experiment", tag_only_columns=True),
+                SpiralDBTableSource(_PROJECT, "machine_session", tag_only_columns=True),
+                SpiralDBTableSource(_PROJECT, "session_event", tag_only_columns=True),
                 label="joined",
             )
             trials = SelectDataColumns(["correct_trials", "total_trials"])(
@@ -218,13 +222,13 @@ class TestWorkshopPath:
 
 def test_hashes_are_stable_across_processes(spiral_root):
     """A second Python process computes the same content and pipeline hashes."""
-    source = SpiralDBTableSource(_PROJECT, "experiment", tag_only_columns=True)
+    source = SpiralDBTableSource(_PROJECT, "session_event", tag_only_columns=True)
     script = (
         "import json\n"
         "from tests.test_databases import fake_spiral_sdk\n"
         "from orcapod.sources import SpiralDBTableSource\n"
         f"with fake_spiral_sdk.install({str(spiral_root)!r}):\n"
-        f"    s = SpiralDBTableSource({_PROJECT!r}, 'experiment', tag_only_columns=True)\n"
+        f"    s = SpiralDBTableSource({_PROJECT!r}, 'session_event', tag_only_columns=True)\n"
         "print(json.dumps([s.content_hash().to_string(), s.pipeline_hash().to_string()]))\n"
     )
     result = subprocess.run(
@@ -253,7 +257,7 @@ class TestSourceId:
 
     @pytest.fixture()
     def two_projects(self, tmp_path: Path):
-        """Provide two fake projects holding the same one-row ``subject`` table.
+        """Provide two fake projects holding the same one-row ``item_profile`` table.
 
         Each is written through ``SpiralDBConnector``, which records its non-nullable
         columns (ITL-936); ``default.unrecorded`` holds the same row without a record.
@@ -263,9 +267,9 @@ class TestSourceId:
             keys = pa.schema([pa.field("subject_id", pa.string(), False)])
             for project in ("example-project-a", "example-project-b"):
                 fake = fake_spiral_sdk.ExternalProject(project)
-                fake.create_table("default.subject", key_schema=keys)
-                fake.table("default.subject").write(rows)
-                fake.table("default.subject").record(rows.schema)
+                fake.create_table("default.item_profile", key_schema=keys)
+                fake.table("default.item_profile").write(rows)
+                fake.table("default.item_profile").record(rows.schema)
                 fake.create_table("default.unrecorded", key_schema=keys).write(rows)
             yield
 
@@ -290,18 +294,20 @@ class TestSourceId:
     ):
         """The default source id is the project, dataset, table and table id."""
         source = SpiralDBTableSource(
-            "example-project-a", "subject", tag_only_columns=True
+            "example-project-a", "item_profile", tag_only_columns=True
         )
-        expected = (
-            f"spiraldb_table_v1:example-project-a.default.subject@{source.table_id}"
-        )
+        expected = f"spiraldb_table_v1:example-project-a.default.item_profile@{source.table_id}"
         assert source.source_id == expected
         assert self._identity(source)[2] == f"{expected}::{self._M1}::sex"
 
     def test_same_table_in_two_projects_does_not_collide(self, two_projects):
         """One table in two projects shares the pipeline hash only."""
-        a = SpiralDBTableSource("example-project-a", "subject", tag_only_columns=True)
-        b = SpiralDBTableSource("example-project-b", "subject", tag_only_columns=True)
+        a = SpiralDBTableSource(
+            "example-project-a", "item_profile", tag_only_columns=True
+        )
+        b = SpiralDBTableSource(
+            "example-project-b", "item_profile", tag_only_columns=True
+        )
         assert a.pipeline_hash() == b.pipeline_hash()  # schema only
         (hash_a, rid_a, token_a), (hash_b, rid_b, token_b) = (
             self._identity(a),
@@ -355,7 +361,10 @@ class TestSourceId:
         # hashes are those of the table as written.
         """A recorded table with a given source id keeps its pinned hashes."""
         source = SpiralDBTableSource(
-            "example-project-a", "subject", source_id="subject", tag_only_columns=True
+            "example-project-a",
+            "item_profile",
+            source_id="subject",
+            tag_only_columns=True,
         )
         # The content hash and the token moved once for ITL-1425 (the source id gained
         # its kind part, and the class name left the identity).
@@ -377,13 +386,13 @@ class TestNullabilityErrors:
         with fake_spiral_sdk.install(tmp_path / "spiral"):
             project = fake_spiral_sdk.ExternalProject(_PROJECT)
             keys = pa.schema([pa.field("subject_id", pa.string(), False)])
-            project.create_table("default.subject", key_schema=keys).write(
+            project.create_table("default.item_profile", key_schema=keys).write(
                 pa.table({"subject_id": ["m1"], "sex": ["F"]})
             )
             fake_spiral_sdk.migrate(_PROJECT, {}, complete=False)
             with pytest.raises(TableSchemaError, match="interrupted") as info:
-                SpiralDBTableSource(_PROJECT, "subject", tag_only_columns=True)
-            assert info.value.table == f"{_PROJECT}/default/subject"
+                SpiralDBTableSource(_PROJECT, "item_profile", tag_only_columns=True)
+            assert info.value.table == f"{_PROJECT}/default/item_profile"
 
 
 class TestNonNullableColumns:
@@ -415,7 +424,7 @@ class TestNonNullableColumns:
 
     @pytest.fixture()
     def strict_root(self, tmp_path: Path):
-        """Provide recorded ``session`` and ``unit`` tables and an unrecorded copy of session."""
+        """Provide recorded session and calibration tables plus an unrecorded session table."""
         root = tmp_path / "spiral"
         with fake_spiral_sdk.install(root):
             project = fake_spiral_sdk.ExternalProject(_PROJECT)
@@ -435,14 +444,14 @@ class TestNonNullableColumns:
                 },
                 schema=self._SESSION,
             )
-            project.create_table("default.session", key_schema=self._KEYS)
-            write("session", session_rows)
+            project.create_table("default.machine_session", key_schema=self._KEYS)
+            write("machine_session", session_rows)
             project.create_table(
-                "default.session_unrecorded", key_schema=self._KEYS
+                "default.machine_session_unrecorded", key_schema=self._KEYS
             ).write(session_rows)
-            project.create_table("default.unit", key_schema=self._KEYS)
+            project.create_table("default.sensor_calibration", key_schema=self._KEYS)
             write(
-                "unit",
+                "sensor_calibration",
                 pa.table(
                     {
                         "subject_id": ["m1", "m2"],
@@ -467,7 +476,7 @@ class TestNonNullableColumns:
     def test_schema_keeps_declared_nullability(self, strict_root):
         """A recorded table's non-null columns arrive as T."""
         tag, data = SpiralDBTableSource(
-            _PROJECT, "session", tag_only_columns=True
+            _PROJECT, "machine_session", tag_only_columns=True
         ).output_schema()
         assert dict(tag) == {"subject_id": str, "session_start_datetime": dt.datetime}
         assert dict(data) == {"total_trials": int, "weight": float, "booth": str | None}
@@ -475,7 +484,7 @@ class TestNonNullableColumns:
     def test_unrecorded_table_is_all_optional(self, strict_root):
         """The same rows without a record arrive as T | None."""
         tag, data = SpiralDBTableSource(
-            _PROJECT, "session_unrecorded", tag_only_columns=True
+            _PROJECT, "machine_session_unrecorded", tag_only_columns=True
         ).output_schema()
         assert dict(tag) == {
             "subject_id": str | None,
@@ -490,7 +499,7 @@ class TestNonNullableColumns:
     def test_arrow_fields_keep_nullability_at_every_depth(self, strict_root):
         """Struct fields and list items keep their recorded nullability."""
         schema = (
-            SpiralDBTableSource(_PROJECT, "unit", tag_only_columns=True)
+            SpiralDBTableSource(_PROJECT, "sensor_calibration", tag_only_columns=True)
             .as_table()
             .schema
         )
@@ -512,7 +521,7 @@ class TestNonNullableColumns:
             return weight / 2
 
         source = SpiralDBTableSource(
-            _PROJECT, "session_unrecorded", tag_only_columns=True
+            _PROJECT, "machine_session_unrecorded", tag_only_columns=True
         )
         with pytest.raises(ValueError, match="float \\| None"):
             halve.pod(SelectDataColumns(["weight"])(source))
@@ -526,9 +535,11 @@ class TestNonNullableColumns:
         A null key matches nothing, so no joined row can hold a null there. A
         data-tag key (ITL-1023) is ``T`` in its data role too.
         """
-        unit = SpiralDBTableSource(_PROJECT, "unit", tag_only_columns=tag_only)
+        unit = SpiralDBTableSource(
+            _PROJECT, "sensor_calibration", tag_only_columns=tag_only
+        )
         unrecorded = SpiralDBTableSource(
-            _PROJECT, "session_unrecorded", tag_only_columns=tag_only
+            _PROJECT, "machine_session_unrecorded", tag_only_columns=tag_only
         )
         assert unrecorded.output_schema()[0]["subject_id"] == str | None
         joined = Join()(unit, unrecorded)
@@ -552,8 +563,10 @@ class TestNonNullableColumns:
         job = PipelineJob(name="strict", database=DeltaTableDatabase(store))
         with job:
             joined = Join()(
-                SpiralDBTableSource(_PROJECT, "session", tag_only_columns=True),
-                SpiralDBTableSource(_PROJECT, "unit", tag_only_columns=True),
+                SpiralDBTableSource(_PROJECT, "machine_session", tag_only_columns=True),
+                SpiralDBTableSource(
+                    _PROJECT, "sensor_calibration", tag_only_columns=True
+                ),
                 label="joined",
             )
             trials = SelectDataColumns(["total_trials", "weight"])(
