@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import copy_context
 from threading import Event
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pyarrow as pa
 import pytest
@@ -20,6 +20,7 @@ from orcapod.core.data_function import CachedDataFunction, PythonDataFunction
 from orcapod.core.datagrams import Data
 from orcapod.core.executors.local import LocalPythonFunctionExecutor
 from orcapod.core.function_pod import FunctionPod
+from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.operators import SelectDataColumns
 from orcapod.databases import (
     ConnectorArrowDatabase,
@@ -407,6 +408,41 @@ def test_context_function_acquires_its_nested_store_before_call(entry: str) -> N
         _run(job, entry)
     assert raised.value is refusal
     assert not delivered and not _versions("n")
+
+
+@pytest.mark.parametrize("async_execute", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("error_policy", ["continue", "fail_fast"])
+def test_node_execution_propagates_write_lock_refusal(
+    async_execute: bool, error_policy: Literal["continue", "fail_fast"]
+) -> None:
+    """An acquisition failure is fatal even when execution can skip failed rows."""
+    refusal = OSError("write lock refused")
+    lock = RecordingLock([], refusal)
+    job = _context_job(_database(lock=lock), 3)
+    node = job.nodes["act"]
+    assert isinstance(node, FunctionJobNode)
+    stream = _source().select_data_columns(["x"])
+
+    async def execute() -> None:
+        """Feed and execute the same rows as on the synchronous path."""
+        inputs: Channel[tuple[TagProtocol, DataProtocol]] = Channel(8)
+        outputs: Channel[tuple[TagProtocol, DataProtocol]] = Channel(8)
+        for row in stream.iter_data():
+            await inputs.writer.send(row)
+        await inputs.writer.close()
+        await node.async_execute(
+            inputs.reader, outputs.writer, error_policy=error_policy
+        )
+
+    with pytest.raises(OSError) as raised:
+        if async_execute:
+            asyncio.run(execute())
+        else:
+            _ = node.execute(stream, error_policy=error_policy)
+    assert raised.value is refusal
+    assert lock.events == ["acquire"]
+    assert delivered == []
+    assert _versions() == {}
 
 
 def _queue(database: ConnectorArrowDatabase, path: tuple[str, ...], key: bytes) -> None:
@@ -1080,7 +1116,7 @@ def test_a_nested_standalone_pod_cannot_share_an_execution_scope(
 @pytest.mark.parametrize("use_executor", [True, False], ids=["local", "direct"])
 @pytest.mark.parametrize("queued", [False, True], ids=["running", "queued"])
 def test_cancelled_context_call_keeps_its_scope_until_running_work_ends(
-    use_executor: bool, queued: bool
+    monkeypatch: pytest.MonkeyPatch, use_executor: bool, queued: bool
 ) -> None:
     events: list[str] = []
     lock = RecordingLock(events)
@@ -1089,6 +1125,7 @@ def test_cancelled_context_call_keeps_its_scope_until_running_work_ends(
     async def run() -> None:
         loop = asyncio.get_running_loop()
         entered = asyncio.Event()
+        submitted = asyncio.Event()
 
         def effect(x: int, ctx: InvocationContext) -> int:
             loop.call_soon_threadsafe(entered.set)
@@ -1107,13 +1144,24 @@ def test_cancelled_context_call_keeps_its_scope_until_running_work_ends(
         cached = CachedDataFunction(
             function, _database(lock=lock), context_parameter="ctx"
         )
-        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        executor = ThreadPoolExecutor(max_workers=1)
+        loop.set_default_executor(executor)
         blocker = loop.run_in_executor(None, finish.wait) if queued else None
+        if queued:
+            submit = executor.submit
+
+            def record_submission(fn: Callable[[], object]) -> Future[object]:
+                """Signal once the callable is queued behind the blocked worker."""
+                future = submit(fn)
+                submitted.set()
+                return future
+
+            monkeypatch.setattr(executor, "submit", record_submission)
         task = asyncio.create_task(cached.async_call(Data({"x": 1}), ctx=None))
         successor = _database(lock=lock)
         try:
             if queued:
-                await asyncio.sleep(0)
+                await asyncio.wait_for(submitted.wait(), timeout=5)
             else:
                 await asyncio.wait_for(entered.wait(), timeout=5)
             assert events == ["acquire"]

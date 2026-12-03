@@ -88,15 +88,18 @@ context-taking function node commits each result before starting the next call.
 
 If a batched result append fails, the node retries the rows one at a time in order.
 It stops at the first failing row and raises that row's error. A read or validation
-failure before the append stops the run immediately. After a definite
-append failure, the results and pipeline records for the successful prefix stay
-stored, as they do with per-row commits. After an ambiguous reply (the service may
-have accepted some of the batch's rows), the ordered retry publishes a pipeline record
-for every row before the first failing row, including a row the service had already
-accepted (the retry finds it stored and does not append it again). Only a row the
-service accepted beyond that prefix, from the failing row on, can stay stored with
-no pipeline record pointing to it; a later run finds it by input hash as a cached
-result. No pipeline record ever points to a result that is not stored.
+failure before the append stops the run immediately. If the ordered retry runs
+to completion, including when it stops on an ordinary append error, the results
+and pipeline records for the successful prefix stay stored. After an ambiguous
+reply (the service may have accepted some of the batch's rows), this prefix
+includes results the retry finds already stored. An already accepted result
+beyond the prefix can stay stored without its pipeline record.
+
+If a `KeyboardInterrupt` or another `BaseException` interrupts the ordered
+retry, even a result confirmed earlier in the retry can remain stored without
+its pipeline record. A later run can reuse stored results by input hash and
+write their missing pipeline records. No pipeline record ever points to a
+result that is not stored.
 
 A failed batched pipeline-record append also retries the records in order. The
 records before the first permanent failure stay published. The results were
