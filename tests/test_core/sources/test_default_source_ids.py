@@ -11,6 +11,7 @@ the user is never changed: the kind part is put in front of it.
 from __future__ import annotations
 
 from collections.abc import Callable
+from unittest.mock import MagicMock
 
 import polars as pl
 import pyarrow as pa
@@ -299,29 +300,32 @@ def test_invalid_path_components_cannot_contribute_to_a_default_id(name):
         derived_source_name(name, _function_node().content_hash())
 
 
+def _log_operator_rows(
+    database: InMemoryArrowDatabase, rows: list[dict[str, int]]
+) -> OperatorJobNode:
+    """Append rows to the same operator's history across runs."""
+    source = DictSource(
+        data=rows,
+        tag_columns=["id"],
+        tag_only_columns=True,
+        record_id_columns="id",
+        source_id="inputs",
+    )
+    job = PipelineJob(name="stage", database=database)
+    with job:
+        _ = MapData({"x": "renamed_x"})(source, label="rename")
+    node = job.nodes["rename"]
+    assert isinstance(node, OperatorJobNode)
+    node.attach_databases(database.at(*job.name), cache_mode=CacheMode.LOG)
+    _ = job.run()
+    return node
+
+
 def test_latest_operator_history_keeps_earlier_other_inputs():
     database = InMemoryArrowDatabase()
-
-    def run(rows):
-        source = DictSource(
-            data=rows,
-            tag_columns=["id"],
-            tag_only_columns=True,
-            record_id_columns="id",
-            source_id="inputs",
-        )
-        job = PipelineJob(name="stage", database=database)
-        with job:
-            MapData({"x": "renamed_x"})(source, label="rename")
-        node = job.nodes["rename"]
-        assert isinstance(node, OperatorJobNode)
-        node.attach_databases(database.at(*job.name), cache_mode=CacheMode.LOG)
-        job.run()
-        return node
-
-    first = run([{"id": 1, "x": 10}, {"id": 2, "x": 20}])
+    first = _log_operator_rows(database, [{"id": 1, "x": 10}, {"id": 2, "x": 20}])
     earlier = first.as_source().as_table(all_info=True)
-    second = run([{"id": 1, "x": 100}])
+    second = _log_operator_rows(database, [{"id": 1, "x": 100}])
     records = second.get_all_records()
     assert records is not None and records.num_rows == 3
     preview = second.as_source().head(1, columns={"sort_by_tags": True})
@@ -332,6 +336,59 @@ def test_latest_operator_history_keeps_earlier_other_inputs():
     assert {r["id"]: r["renamed_x"] for r in after.to_pylist()} == {1: 100, 2: 20}
     (record_key,) = [c for c in after.column_names if c.startswith("_tag_record_id")]
     assert earlier.sort_by("id")[record_key].equals(after.sort_by("id")[record_key])
+
+
+@pytest.mark.parametrize("keyed", [False, True], ids=["lineage", "explicit-key"])
+def test_unsorted_derived_preview_only_takes_displayed_winners(
+    monkeypatch: pytest.MonkeyPatch, keyed: bool
+) -> None:
+    """Keep the full-read order and latest values while gathering one payload row."""
+    database = InMemoryArrowDatabase()
+    _ = _log_operator_rows(database, [{"id": 2, "x": 20}, {"id": 1, "x": 10}])
+    node = _log_operator_rows(database, [{"id": 2, "x": 200}])
+    columns = {"system_tags": True, "source": True}
+
+    def source() -> DerivedSource:
+        if keyed:
+            return DerivedSource(
+                node, tags_as_data={"id": "id_copy"}, record_id_columns="id_copy"
+            )
+        return node.as_source()
+
+    expected = source().as_table(columns=columns)
+    assert expected["renamed_x"].to_pylist() == [200, 10]
+    derived = source()
+    records = derived._origin_records()  # pyright: ignore[reportPrivateUsage]  # spy on the Arrow gather
+    assert records is not None and records.num_rows == 3
+    takes: list[tuple[list[str], int]] = []
+
+    def spy(table: pa.Table) -> MagicMock:
+        wrapped = MagicMock(
+            wraps=table, num_rows=table.num_rows, column_names=table.column_names
+        )
+        wrapped.__getitem__.side_effect = table.__getitem__
+        wrapped.schema = table.schema
+        wrapped.column.side_effect = table.column
+        wrapped.select.side_effect = lambda columns: spy(table.select(columns))
+        wrapped.append_column.side_effect = lambda name, column: spy(
+            table.append_column(name, column)
+        )
+
+        def take(indices: list[int]) -> pa.Table:
+            takes.append((table.column_names, len(indices)))
+            return table.take(indices)
+
+        wrapped.take.side_effect = take
+        return wrapped
+
+    monkeypatch.setattr(derived, "_origin_records", lambda: spy(records))
+    preview = derived.head(1, columns=columns)
+    assert preview.total_rows == 2
+    assert preview.table.equals(expected.slice(0, 1))
+    payload_takes = [count for names, count in takes if "renamed_x" in names]
+    assert payload_takes == [1]
+    if keyed:
+        assert (["id_copy"], 2) in takes
 
 
 def test_plain_source_refuses_rows_without_system_lineage():

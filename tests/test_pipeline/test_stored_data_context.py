@@ -39,6 +39,7 @@ from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.operators import SelectDataColumns
 from orcapod.core.sources.cached_source import CachedSource
+from orcapod.core.sources.derived_source import DerivedSource
 from orcapod.core.streams import ArrowTableStream
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.errors import (
@@ -1489,6 +1490,35 @@ class TestInputOfAnotherDataContext:
         assert stored_data_contexts(reopened(store), table_path(store, "sdb_v2")) == {
             OTHER: 2
         }
+
+    @pytest.mark.filterwarnings("ignore::orcapod.errors.ProvisionalHashWarning")
+    @pytest.mark.parametrize(
+        "copies", [None, {"k": "k_copy"}], ids=["plain", "tag-copy"]
+    )
+    def test_direct_derived_source_inherits_its_origins_data_context(
+        self, copies: dict[str, str] | None
+    ) -> None:
+        """Both direct constructor forms keep the stored origin's data context."""
+        store = InMemoryArrowDatabase()
+        origin = FunctionJobNode(
+            function_pod=FunctionPod.from_fn(
+                _triple, output_keys="tripled", data_context=OTHER
+            ),
+            input_stream=DictSource(
+                ROWS, tag_columns=["k"], tag_only_columns=True, data_context=OTHER
+            ),
+            pipeline_database=store,
+            result_database=store,
+        )
+        _ = origin.run()
+
+        source = DerivedSource(origin, source_id="derived", tags_as_data=copies)
+        assert origin.data_context_key == OTHER
+        assert source.data_context_key == OTHER
+        assert [data.data_context_key for _, data in source.iter_data()] == [
+            OTHER,
+            OTHER,
+        ]
 
     def test_cached_source_raises_and_writes_nothing(self, store: Store):
         """A cached source of ``CURRENT`` over a source of ``OTHER`` raises on read."""

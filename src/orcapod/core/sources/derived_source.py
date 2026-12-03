@@ -392,8 +392,8 @@ class DerivedSource(RootSource):
             )
             tag_keys, data_keys = origin.keys()
             validate_tags_as_data(self._tags_as_data, tag_keys, data_keys)
-            kwargs.setdefault("data_context", origin.data_context_key)
 
+        kwargs.setdefault("data_context", origin.data_context_key)
         self._explicit_source_id = source_id
         super().__init__(source_id=source_id, **kwargs)
         if self._tags_as_data:
@@ -903,8 +903,8 @@ class DerivedSource(RootSource):
 
     def _select_origin_rows(
         self, table: pa.Table
-    ) -> tuple[pa.Table, list[tuple[str, ...]]]:
-        """Apply the most-recent policy to stored rows, then validate uniqueness."""
+    ) -> tuple[list[int] | None, list[tuple[str, ...]]]:
+        """Validate lineage and return selected lineages and any gather indices."""
         from orcapod.core.nodes.function_node import PIPELINE_RECORDED_AT_COL
 
         node_origin = not isinstance(self._origin, RootSource)
@@ -921,8 +921,7 @@ class DerivedSource(RootSource):
             indices, ties = _most_recent_rows(lineages, recorded_at, result_ids)
             if ties:
                 raise self._tie_error(ties, recorded_at, result_ids)
-            table = table.take(indices)
-            lineages = [lineages[i] for i in indices]
+            return indices, [lineages[i] for i in indices]
         seen: set[tuple[str, ...]] = set()
         for lineage in lineages:
             if lineage in seen:
@@ -932,7 +931,7 @@ class DerivedSource(RootSource):
                     f"Repeated pair {lineage[:3]!r} in lineage {lineage!r}."
                 )
             seen.add(lineage)
-        return table, lineages
+        return None, lineages
 
     def _tie_error(
         self,
@@ -1007,8 +1006,8 @@ class DerivedSource(RootSource):
         Returns:
             The enriched stream and the total number of selected rows before limiting.
         """
-        table, lineages = self._select_origin_rows(table)
-        total_rows = table.num_rows
+        indices, lineages = self._select_origin_rows(table)
+        total_rows = len(lineages)
         tags, data = self._origin.keys()
         table = table.select(_user_columns_in_table_order(table, (*tags, *data)))
         for tag, name in (self._tags_as_data or {}).items():
@@ -1016,9 +1015,21 @@ class DerivedSource(RootSource):
                 table.schema.field(tag).with_name(name), table.column(tag)
             )
         key_columns = self._record_id_columns
-        # Validate explicit keys over all selected rows, including keys that are tag copies.
-        keyed_ids = row_identifiers(table, key_columns) if key_columns else None
-        if limit is not None:
+        key_table = None
+        if indices is not None:
+            if key_columns and limit is not None and limit < total_rows:
+                # Validate every winner's key, even outside the preview. Leave
+                # missing keys to row_identifiers so it reports the full layout.
+                key_table = table
+                if set(key_columns).issubset(table.column_names):
+                    key_table = table.select(key_columns).take(indices)
+            table = table.take(indices[:limit])
+        keyed_ids = (
+            row_identifiers(table if key_table is None else key_table, key_columns)
+            if key_columns
+            else None
+        )
+        if indices is None and limit is not None:
             table = table.slice(0, limit)
         if keyed_ids is not None:
             identifiers = keyed_ids[:limit]
