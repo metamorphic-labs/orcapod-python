@@ -50,10 +50,39 @@ def _identity_read() -> Iterator[None]:
         _reading_chains.reset(token)
 
 
+_undefined_identity_notes: ContextVar[list[str] | None] = ContextVar(
+    "undefined_identity_notes", default=None
+)
+
+
+@contextmanager
+def noting_undefined_identity() -> Iterator[list[str]]:
+    """Note each undefined-identity refusal raised inside the block.
+
+    The refusal stays main's ``ValueError``; a compiled graph reads the notes to tell
+    a node without a node hash (a custom operator, and below it) from another
+    ``ValueError`` (ITL-1848).
+    """
+    notes: list[str] = []
+    token = _undefined_identity_notes.set(notes)
+    try:
+        yield notes
+    finally:
+        _undefined_identity_notes.reset(token)
+
+
+def _undefined_identity(message: str) -> ValueError:
+    """Main's refusal of an undefined identity, noted for a compiled graph."""
+    notes = _undefined_identity_notes.get()
+    if notes is not None:
+        notes.append(message)
+    return ValueError(message)
+
+
 def refuse_identity_io(reason: str = "this source requires a schema") -> None:
     """Report why an identity read would need rows or a source callback."""
     if reading_identity_chains():
-        raise ValueError(f"Pipeline identity is undefined: {reason}.")
+        raise _undefined_identity(f"Pipeline identity is undefined: {reason}.")
 
 
 def reading_identity_chains() -> bool:
@@ -67,7 +96,7 @@ def require_builtin_operator_identity(operator: object) -> None:
         from orcapod.core.operators import BUILTIN_OPERATOR_TYPES
 
         if type(operator) not in BUILTIN_OPERATOR_TYPES:
-            raise ValueError(
+            raise _undefined_identity(
                 "Pipeline identity is undefined for a custom operator in this step."
             )
 

@@ -32,6 +32,7 @@ from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.operators.column_selection import SelectDataColumns
 from orcapod.databases import DeltaTableDatabase
+from orcapod.errors import InconsistentSourceError
 from orcapod.operators import Join, MergeJoin, SemiJoin
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.sources import ArrowTableSource, CSVSource
@@ -123,6 +124,17 @@ _REFUSALS = [
 ] + [pytest.param("unary", reverse, id=f"unary-{reverse}") for reverse in (False, True)]
 
 
+# Accepted differences from main (ITL-1848): the cases that read one source object
+# through the explicit slot ``a`` and directly (as source ``a``) are refused at the
+# capture that brings the second form, R-53/54 (one name) or R-MIX (``a2``), before
+# their steps could shadow each other. ``unary`` keeps main's compile refusal.
+_CAPTURE_REFUSAL = "One source object on two slots|captured directly and through a slot declared from it"
+
+
+def _refused_at_capture(case: str) -> bool:
+    return case != "unary"
+
+
 def _refusal_message(case: str) -> str:
     first, second = ("first", "second") if case == "unary" else ("direct", "slots")
     labels = rf"(?:'{first}' and '{second}'|'{second}' and '{first}')"
@@ -140,7 +152,11 @@ def test_refuses_shadowed_steps_at_compile(
     database_path = tmp_path / "db"
     database = DeltaTableDatabase(database_path)
     message = _refusal_message(case)
-    if direct_capture:
+    if _refused_at_capture(case):
+        graph = PipelineJob("matrix", database=database) if direct_capture else None
+        with pytest.raises(InconsistentSourceError, match=_CAPTURE_REFUSAL):
+            _ = _capture(graph or Pipeline("matrix"), case, reverse=reverse)
+    elif direct_capture:
         job = PipelineJob("matrix", database=database)
         bindings = _capture(job, case, reverse=reverse)
         job.bind(sources=bindings)
@@ -218,6 +234,10 @@ def test_rechecks_when_later_bindings_make_steps_equal(
     case: str, reverse: bool, asynchronous: bool, tmp_path: Path
 ) -> None:
     pipeline = Pipeline("matrix")
+    if _refused_at_capture(case):
+        with pytest.raises(InconsistentSourceError, match=_CAPTURE_REFUSAL):
+            _ = _capture(pipeline, case, reverse=reverse)
+        return
     bindings = _capture(pipeline, case, reverse=reverse)
     job = cast(
         "PipelineJob",
@@ -237,24 +257,27 @@ def test_rechecks_when_later_bindings_make_steps_equal(
 def test_step_collision_is_independent_of_rows_and_run_state(
     scenario: str, reverse: bool, asynchronous: bool, tmp_path: Path
 ) -> None:
+    # The ``unary`` steps: ``mixed`` is refused at capture since ITL-1848 (R-53/54).
     pipeline = Pipeline("matrix")
     bindings = _capture(
-        pipeline, "mixed", reverse=reverse, null_keys=scenario == "null-keys"
+        pipeline, "unary", reverse=reverse, null_keys=scenario == "null-keys"
     )
     database = DeltaTableDatabase(tmp_path / "db")
     if scenario == "null-keys":
-        with pytest.raises(ValueError, match=_refusal_message("mixed")):
+        with pytest.raises(ValueError, match=_refusal_message("unary")):
             _ = PipelineJob.from_pipeline(pipeline, database=database, sources=bindings)
     job = PipelineJob.from_pipeline(pipeline, database=database)
     job.bind(sources=bindings)
-    expected = 0 if scenario == "null-keys" else 2
-    for label in ("direct_result", "slots_result"):
+    # A function step keeps its rows whatever the keys hold; the refusal does not
+    # depend on them.
+    expected = 2
+    for label in ("first", "second"):
         node = cast("FunctionJobNode", job.nodes[label])
         _ = node.run()
         assert node.as_table().num_rows == expected
         assert node.holds_current_run()
 
-    with pytest.raises(ValueError, match=_refusal_message("mixed")):
+    with pytest.raises(ValueError, match=_refusal_message("unary")):
         _run(job, asynchronous)
 
 
@@ -289,6 +312,10 @@ def test_load_keeps_existing_refusal_of_colliding_stubs(
     case: str, reverse: bool, tmp_path: Path
 ) -> None:
     pipeline = Pipeline("matrix")
+    if _refused_at_capture(case):
+        with pytest.raises(InconsistentSourceError, match=_CAPTURE_REFUSAL):
+            _ = _capture(pipeline, case, reverse=reverse)
+        return
     bindings = _capture(pipeline, case, reverse=reverse)
     job = PipelineJob.from_pipeline(pipeline)
     job.bind(sources=bindings)

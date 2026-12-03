@@ -632,11 +632,13 @@ def test_deferred_capture_refuses_new_source_conflict() -> None:
         OperatorInvocation(other, (first,), "reused")
     )
     record_first()
-    before = pipeline.graph.copy()
+    # The capture graph: the public ``graph`` property is gone (ITL-1848, R-GRAPH).
+    captured = pipeline._hash_graph  # pyright: ignore[reportPrivateUsage]  # the test is about the capture record
+    before = captured.copy()
     with pytest.raises(InconsistentSourceError, match="distinct source objects"):
         record_conflicting()
-    assert set(pipeline.graph.nodes) == set(before.nodes)
-    assert set(pipeline.graph.edges) == set(before.edges)
+    assert set(captured.nodes) == set(before.nodes)
+    assert set(captured.edges) == set(before.edges)
     record_shared()
     pipeline.compile()
     assert set(pipeline.nodes) == {"first", "reused", "shared"}

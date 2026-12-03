@@ -1891,8 +1891,9 @@ def test_transitive_stored_result_capture_leaves_active_graphs_unchanged(
         """Snapshot public topology, compiled nodes and registered sources."""
         invocations = pipeline.to_invocations()
         return (
-            tuple(pipeline.graph.nodes),
-            tuple(pipeline.graph.edges),
+            # The capture graph: the ``graph`` property is gone (ITL-1848, R-GRAPH).
+            tuple(pipeline._hash_graph.nodes),  # pyright: ignore[reportPrivateUsage]  # the capture record
+            tuple(pipeline._hash_graph.edges),  # pyright: ignore[reportPrivateUsage]  # the capture record
             {label: id(node) for label, node in pipeline.nodes.items()},
             tuple(invocations.source_streams),
             tuple(invocation.label for invocation in invocations.invocations),

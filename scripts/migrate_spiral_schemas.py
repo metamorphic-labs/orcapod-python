@@ -27,6 +27,7 @@ import hashlib
 import importlib
 import json
 import os
+import re
 import sys
 import warnings
 from datetime import datetime, timezone
@@ -34,6 +35,9 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_TABLE = "__orcapod_schemas__"
+# The legacy dry-run environment predates the lease name and key helpers.
+LEASE_TABLE_PATTERN = re.compile(r"orcapod_lease_v1_g[1-9][0-9]*")
+LEASE_KEY_PATTERN = re.compile(r"orcapod_lease_v1_[0-9a-f]{32}")
 PLAN_FORMAT = "orcapod.spiral_migration"
 PLAN_VERSION = 1
 ROW_FORMAT = "orcapod.table_schema"
@@ -186,6 +190,30 @@ def first_rows_digest(connector: Any, name: str) -> str | None:
     return get_default_context().arrow_hasher.hash_table(rows).to_string()
 
 
+def table_key_columns(connector: Any, name: str) -> list[str]:
+    """Return a table's key columns as the dry run's connector reads them.
+
+    Args:
+        connector: The connector of the table's dataset.
+        name: The table.
+    """
+    return list(connector.lookup_table(name).key_columns)
+
+
+def is_lease_generation(key_columns: list[str]) -> bool:
+    """Return whether a table under a reserved name is a writer lease generation.
+
+    A generation has exactly one key column, carrying the lease signature.
+
+    Args:
+        key_columns: The table's key columns.
+    """
+    return (
+        len(key_columns) == 1
+        and LEASE_KEY_PATTERN.fullmatch(key_columns[0]) is not None
+    )
+
+
 def describe_table(
     connector: Any, project: str, dataset: str, name: str
 ) -> dict[str, Any]:
@@ -233,24 +261,56 @@ def dry_run(args: argparse.Namespace) -> None:
     )
     project = client.project(args.project)
     tables: dict[str, list[str]] = {}
+    reserved: dict[str, list[str]] = {}
     schema_tables: dict[str, str] = {}
     for found in project.list_tables():
         if found.table == SCHEMA_TABLE:
             schema_tables[found.dataset] = found.id
+        elif LEASE_TABLE_PATTERN.fullmatch(found.table):
+            reserved.setdefault(found.dataset, []).append(found.table)
         else:
             tables.setdefault(found.dataset, []).append(found.table)
     if missing := [d for d in args.dataset if d not in tables]:
         raise MigrationError(
             f"no table in dataset(s) {missing}; the project has {sorted(tables)}"
         )
+    connectors = {
+        dataset: SpiralDBConnector(args.project, dataset)
+        for dataset in sorted(set(args.dataset))
+    }
+    # A reserved name holds a writer lease generation, which is not migrated, or a
+    # table the upgraded connector no longer reads: refuse before planning anything.
+    generations: dict[str, list[str]] = {}
+    collisions: dict[str, list[str]] = {}
+    for dataset, connector in connectors.items():
+        for name in sorted(reserved.get(dataset, [])):
+            if is_lease_generation(table_key_columns(connector, name)):
+                generations.setdefault(dataset, []).append(name)
+            else:
+                collisions.setdefault(dataset, []).append(name)
+    if collisions:
+        named = [
+            f"{args.project}/{d}/{n}" for d, names in collisions.items() for n in names
+        ]
+        message = (
+            f"table(s) {named} have names reserved for writer lease generations but "
+            "are not lease generations; Orcapod on spiral-sdk does not read them. "
+            "Rename them before migrating"
+        )
+        if migrated := [d for d in collisions if d in schema_tables]:
+            message += (
+                f". Dataset(s) {migrated} already have {SCHEMA_TABLE}: renaming does not "
+                "update a row it holds for such a table, and no supported step does "
+                "yet (ITL-1860)"
+            )
+        raise MigrationError(message)
     plan: dict[str, Any] = {
         "format": PLAN_FORMAT,
         "version": PLAN_VERSION,
         "project": args.project,
         "datasets": {},
     }
-    for dataset in sorted(set(args.dataset)):
-        connector = SpiralDBConnector(args.project, dataset)
+    for dataset, connector in connectors.items():
         described = []
         for name in sorted(tables[dataset]):
             described.append(describe_table(connector, args.project, dataset, name))
@@ -259,6 +319,8 @@ def dry_run(args: argparse.Namespace) -> None:
         present = schema_tables.get(dataset)
         plan["datasets"][dataset] = {"schema_table": present, "tables": described}
         print(f"{dataset}: {len(described)} table rows and 1 completion marker")
+        if skipped := generations.get(dataset):
+            print(f"  skipped {len(skipped)} writer lease generation(s): {skipped}")
         print(
             f"  {SCHEMA_TABLE}: "
             + ("absent, as expected" if present is None else f"EXISTS ({present})")

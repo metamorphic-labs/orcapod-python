@@ -1,8 +1,4 @@
-"""The migration tool's write and verify steps, on the fake (ITL-1186).
-
-The dry run needs pyspiral, so its plan is made here from the same functions; all three
-steps were run on throwaway tables of the service.
-"""
+"""Exercise the migration tool with synthetic tables and fake clients."""
 
 from __future__ import annotations
 
@@ -12,7 +8,7 @@ import json
 import warnings
 from collections.abc import Callable
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any, cast
 
 import pyarrow as pa
@@ -20,6 +16,13 @@ import pytest
 
 from orcapod.databases import SpiralDBConnector
 from orcapod.databases import spiraldb_schema_table as st
+from orcapod.databases.store_table_names import (
+    SPIRAL_LEASE_KEY_PREFIX,
+    is_spiral_lease_table_name,
+    spiral_lease_key_column,
+    spiral_lease_table_name,
+    store_table_name,
+)
 from orcapod.errors import TableSchemaError
 from orcapod.sources import SpiralDBTableSource
 from tests.test_databases import fake_spiral_sdk as fake
@@ -149,6 +152,174 @@ def test_write_then_verify(tool: ModuleType, args: argparse.Namespace) -> None:
             assert schema.metadata == {b"who": b"test"}
             assert not schema.field("v").nullable
             assert schema.field("v").metadata == {b"unit": b"mV"}
+
+
+def test_lease_name_recognizers_agree(tool: ModuleType) -> None:
+    """The script's reserved-name and lease-key patterns agree with the library's."""
+    cases = [
+        ("orcapod_lease_v1_g1", True),
+        ("orcapod_lease_v1_g10", True),
+        ("orcapod_lease_v1_g12345", True),
+        ("orcapod_lease_v1_g0", False),
+        ("orcapod_lease_v1_g01", False),
+        ("orcapod_lease_v1_g", False),
+        ("orcapod_lease_v1_g1x", False),
+        ("orcapod_lease_v1_g1\n", False),
+        ("orcapod_lease_v1_g１２", False),
+        ("orcapod_lease_v1_g1２", False),
+        ("ORCAPOD_LEASE_V1_G1", False),
+        (" orcapod_lease_v1_g1", False),
+        ("orcapod_lease_v2_g1", False),
+        ("orcapod_lease_v1_", False),
+        (store_table_name(("example",), hint_length=96, digest_length=64), False),
+    ]
+    for name, expected in cases:
+        assert (tool.LEASE_TABLE_PATTERN.fullmatch(name) is not None) == expected, repr(
+            name
+        )
+        assert is_spiral_lease_table_name(name) == expected, repr(name)
+    keys = [
+        (f"{SPIRAL_LEASE_KEY_PREFIX}{'a' * 32}", True),
+        (f"{SPIRAL_LEASE_KEY_PREFIX}{'A' * 32}", False),
+        (f"{SPIRAL_LEASE_KEY_PREFIX}{'a' * 31}", False),
+        (f"{SPIRAL_LEASE_KEY_PREFIX}{'a' * 33}", False),
+        ("k", False),
+    ]
+    for key, expected in keys:
+        assert tool.is_lease_generation([key]) == expected, repr(key)
+        assert (spiral_lease_key_column([key]) is not None) == expected, repr(key)
+    lease_key = keys[0][0]
+    assert not tool.is_lease_generation([lease_key, "k"])
+    assert spiral_lease_key_column([lease_key, "k"]) is None
+
+
+def _legacy_listing(
+    tool: ModuleType,
+    args: argparse.Namespace,
+    monkeypatch: pytest.MonkeyPatch,
+    reserved: list[tuple[str, str, list[str]]],
+    schema_tables: tuple[str, ...] = (),
+) -> tuple[dict[str, Any], list[str]]:
+    """List the planned tables and ``reserved`` (dataset, name, key columns) as the
+    pyspiral client would, and return the plan and the reserved names opened.
+
+    Each reserved name is used in one dataset only. ``schema_tables`` names the
+    datasets whose listing also holds a schema table.
+
+    The tables under reserved names are made on the fake; the dry run's table
+    descriptions are the plan's, and the key columns it reads are recorded.
+    """
+    plan = tool.read_plan(args.plan)
+    descriptions = {
+        (dataset, table["row"]["table_name"]): table
+        for dataset, planned in plan["datasets"].items()
+        for table in planned["tables"]
+    }
+    listed = [
+        SimpleNamespace(dataset=dataset, table=name, id=table["row"]["table_id"])
+        for (dataset, name), table in descriptions.items()
+    ]
+    project = fake.FakeClient().project(args.project)
+    keys: dict[str, list[str]] = {}
+    for dataset, name, key_columns in reserved:
+        made = project.create_keyed_table(
+            dataset,
+            name,
+            pa.schema([pa.field(k, pa.large_string(), False) for k in key_columns]),
+        )
+        assert name not in keys, "reserved names are distinct across datasets here"
+        keys[name] = key_columns
+        listed.append(SimpleNamespace(dataset=dataset, table=name, id=made.resource_id))
+    listed.extend(
+        SimpleNamespace(dataset=dataset, table=st.SCHEMA_TABLE, id=f"schemas-{dataset}")
+        for dataset in schema_tables
+    )
+    opened: list[str] = []
+
+    def key_columns_of(_connector: Any, name: str) -> list[str]:
+        opened.append(name)
+        return keys[name]
+
+    legacy = SimpleNamespace(
+        authn=SimpleNamespace(token=lambda: None),
+        project=lambda _project: SimpleNamespace(list_tables=lambda: listed),
+    )
+    monkeypatch.setattr(
+        tool, "spiral_module", lambda: SimpleNamespace(Spiral=lambda: legacy)
+    )
+    monkeypatch.setattr(
+        tool,
+        "describe_table",
+        lambda _connector, _project, dataset, name: descriptions[dataset, name],
+    )
+    monkeypatch.setattr(tool, "table_key_columns", key_columns_of)
+    return plan, opened
+
+
+def _lease_key(n: int) -> list[str]:
+    """Return the key columns of a writer lease generation with a synthetic token."""
+    return [f"{SPIRAL_LEASE_KEY_PREFIX}{n:032x}"]
+
+
+def test_dry_run_and_write_skip_lease_generations(
+    tool: ModuleType,
+    args: argparse.Namespace,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Writer lease generations (lease-signature keys) in selected datasets are
+    skipped and reported; the plan, the write and the verify are unchanged."""
+    first, second = args.dataset[:2]
+    plan, opened = _legacy_listing(
+        tool,
+        args,
+        monkeypatch,
+        [
+            (first, spiral_lease_table_name(2), _lease_key(2)),
+            (second, spiral_lease_table_name(3), _lease_key(3)),
+            (first, spiral_lease_table_name(1), _lease_key(1)),
+        ],
+    )
+    tool.dry_run(args)
+    assert tool.read_plan(args.plan) == plan
+    assert sorted(opened) == [spiral_lease_table_name(n) for n in (1, 2, 3)]
+    printed = capsys.readouterr().out
+    assert "skipped 2 writer lease generation(s)" in printed
+    assert "skipped 1 writer lease generation(s)" in printed
+    tool.write(args)
+    tool.verify(args)
+
+
+def test_dry_run_refuses_a_reserved_name_table_without_a_lease_key(
+    tool: ModuleType, args: argparse.Namespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A table under a reserved name whose key is not a lease signature, in a selected
+    dataset, refuses the dry run, naming every such table, and no plan is written;
+    one in a dataset that is not selected is neither opened nor reported."""
+    first, second = args.dataset[:2]
+    before = Path(args.plan).read_text()
+    _, opened = _legacy_listing(
+        tool,
+        args,
+        monkeypatch,
+        [
+            (second, spiral_lease_table_name(3), ["k"]),
+            (first, spiral_lease_table_name(1), _lease_key(1)),
+            (first, spiral_lease_table_name(2), ["k", "j"]),
+            ("unselected", spiral_lease_table_name(4), ["k"]),
+        ],
+    )
+    with pytest.raises(tool.MigrationError, match="Rename them") as refused:
+        tool.dry_run(args)
+    message = str(refused.value)
+    assert "run the dry run again" not in message
+    assert "ITL-1860" not in message
+    assert f"{args.project}/{first}/{spiral_lease_table_name(2)}" in message
+    assert f"{args.project}/{second}/{spiral_lease_table_name(3)}" in message
+    assert spiral_lease_table_name(1) not in message
+    assert spiral_lease_table_name(4) not in opened
+    assert spiral_lease_table_name(4) not in message
+    assert Path(args.plan).read_text() == before
 
 
 def test_the_dry_run_reads_raise_no_keyed_table_deprecation(
@@ -482,3 +653,27 @@ def test_the_principal_is_named_and_the_token_is_not(tool: ModuleType) -> None:
 
     body = base64.urlsafe_b64encode(b'{"sub": "work_1"}').decode().rstrip("=")
     assert tool.principal_of(f"head.{body}.secret") == "work_1"
+
+
+def test_dry_run_refusal_names_the_existing_schema_row_limitation(
+    tool: ModuleType, args: argparse.Namespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When a dataset with a colliding table already has a schema table, the refusal
+    says that a rename does not update a row it holds (ITL-1860), naming only that
+    dataset."""
+    first, second = args.dataset[:2]
+    _ = _legacy_listing(
+        tool,
+        args,
+        monkeypatch,
+        [
+            (first, spiral_lease_table_name(1), ["k"]),
+            (second, spiral_lease_table_name(2), ["k"]),
+        ],
+        schema_tables=(second,),
+    )
+    with pytest.raises(tool.MigrationError, match="ITL-1860") as refused:
+        tool.dry_run(args)
+    message = str(refused.value)
+    assert "Rename them before migrating" in message
+    assert f"Dataset(s) {[second]!r} already have {st.SCHEMA_TABLE}" in message

@@ -18,8 +18,10 @@ Example:
 from __future__ import annotations
 
 import heapq
-from collections.abc import Hashable
+from contextlib import contextmanager
+from collections.abc import Hashable, KeysView
 from graphlib import CycleError, TopologicalSorter
+from inspect import getattr_static
 from typing import (
     Any,
     Generic,
@@ -30,7 +32,10 @@ from typing import (
     runtime_checkable,
 )
 
-__all__ = ["Comparable", "GraphProtocol", "OrcaDAG", "CycleError"]
+from orcapod.errors import UndefinedGraphMembershipError
+from orcapod.pipeline.graph_keys import defined_node_hash, shared_node_hash_error
+
+__all__ = ["Comparable", "CompiledDAG", "GraphProtocol", "OrcaDAG", "CycleError"]
 
 
 class Comparable(Hashable, Protocol):
@@ -134,6 +139,10 @@ class OrcaDAG(Generic[NodeT]):
             node: The node to add.
             **attrs: Attribute key/value pairs to store on the node.
         """
+        self._store_node(node, attrs)
+
+    def _store_node(self, node: NodeT, attrs: dict[str, Any]) -> None:
+        """Store *node* and its attributes; the storage under ``add_node``."""
         if node not in self._attrs:
             self._attrs[node] = {}
             self._successors[node] = {}
@@ -154,6 +163,10 @@ class OrcaDAG(Generic[NodeT]):
         """
         self.add_node(u)
         self.add_node(v)
+        self._store_edge(u, v)
+
+    def _store_edge(self, u: NodeT, v: NodeT) -> None:
+        """Store the edge between two stored nodes; the storage under ``add_edge``."""
         if v not in self._successors[u]:
             self._successors[u][v] = None
             self._predecessors[v][u] = None
@@ -366,3 +379,236 @@ class OrcaDAG(Generic[NodeT]):
                 visited.add(n)
                 queue.extend(self._predecessors[n])
         return frozenset(visited)
+
+
+def _is_graph_object(node: object) -> bool:
+    """Whether *node* is a node, stream or pod invocation (anything with identity chains).
+
+    Read statically, so a stream is never asked to compute anything.
+    """
+    return getattr_static(node, "_identity_chains", None) is not None
+
+
+def _require_held(dag: CompiledDAG[Any], node: object) -> bool:
+    """Answer ``in`` for a compiled DAG: a held object, or refuse any other graph object."""
+    if not _is_graph_object(node):
+        return node in dag._attrs  # pyright: ignore[reportPrivateUsage]  # the DAG's own vertices
+    if any(vertex is node for vertex in dag._attrs):  # pyright: ignore[reportPrivateUsage]  # the DAG's own vertices
+        return True
+    raise UndefinedGraphMembershipError(
+        "Graph object membership is not defined yet (ITL-1559): this object is not "
+        "one of the DAG's own nodes. Access the node by label with job.nodes[label] "
+        "or pipeline.nodes[label]."
+    )
+
+
+class CompiledNodeView(KeysView[NodeT]):
+    """The vertices of a compiled DAG, as ``OrcaDAG.nodes()`` gives them.
+
+    Everything is the plain ``dict_keys`` view's, delegated to it (set operations,
+    comparisons, ``repr``, ``mapping``), except ``in`` with a node, stream or
+    invocation that is not one of the DAG's own objects: that raises
+    ``UndefinedGraphMembershipError``, as ``in`` on the DAG does.
+    """
+
+    def __init__(self, dag: CompiledDAG[NodeT]) -> None:
+        super().__init__(dag._attrs)  # pyright: ignore[reportPrivateUsage]  # the DAG's own vertices
+        self._dag = dag
+        self._keys = dag._attrs.keys()  # pyright: ignore[reportPrivateUsage]  # the DAG's own vertices
+
+    def __contains__(self, node: object) -> bool:
+        return _require_held(self._dag, node)
+
+    def __iter__(self) -> Iterator[NodeT]:
+        return iter(self._keys)
+
+    def __reversed__(self) -> Iterator[NodeT]:
+        return reversed(self._keys)
+
+    def __len__(self) -> int:
+        return len(self._keys)
+
+    def __repr__(self) -> str:
+        return repr(self._keys)
+
+    @property
+    def mapping(self) -> Any:
+        """The attribute mapping behind the view, as ``dict_keys.mapping`` gives it."""
+        return self._keys.mapping
+
+    @staticmethod
+    def _plain(other: object) -> Any:
+        return other._keys if isinstance(other, CompiledNodeView) else other
+
+    def __eq__(self, other: object) -> bool:
+        return self._keys == self._plain(other)
+
+    def __ne__(self, other: object) -> bool:
+        return self._keys != self._plain(other)
+
+    def __le__(self, other: Any) -> bool:
+        return self._keys <= self._plain(other)
+
+    def __lt__(self, other: Any) -> bool:
+        return self._keys < self._plain(other)
+
+    def __ge__(self, other: Any) -> bool:
+        return self._keys >= self._plain(other)
+
+    def __gt__(self, other: Any) -> bool:
+        return self._keys > self._plain(other)
+
+    def __and__(self, other: Any) -> Any:
+        return self._keys & self._plain(other)
+
+    def __rand__(self, other: Any) -> Any:
+        return self._plain(other) & self._keys
+
+    def __or__(self, other: Any) -> Any:
+        return self._keys | self._plain(other)
+
+    def __ror__(self, other: Any) -> Any:
+        return self._plain(other) | self._keys
+
+    def __sub__(self, other: Any) -> Any:
+        return self._keys - self._plain(other)
+
+    def __rsub__(self, other: Any) -> Any:
+        return self._plain(other) - self._keys
+
+    def __xor__(self, other: Any) -> Any:
+        return self._keys ^ self._plain(other)
+
+    def __rxor__(self, other: Any) -> Any:
+        return self._plain(other) ^ self._keys
+
+    def isdisjoint(self, other: Iterable[Any]) -> bool:
+        return self._keys.isdisjoint(other)
+
+    __hash__ = None  # pyright: ignore[reportAssignmentType]  # unhashable, as dict_keys
+
+
+class CompiledDAG(OrcaDAG[NodeT]):
+    """The DAG a pipeline or job publishes as ``dag`` after compiling.
+
+    The same structure and answers as ``OrcaDAG``, except membership (ITL-1559):
+    ``node in dag`` and ``node in dag.nodes()`` answer ``True`` for the DAG's own
+    node objects and raise ``UndefinedGraphMembershipError`` for any other node,
+    stream or pod invocation, even one that compares equal. Other operands (a
+    string, a number) answer as on ``OrcaDAG``.
+    """
+
+    @classmethod
+    def _from_checked(
+        cls, nodes: Iterable[NodeT], edges: Iterable[tuple[NodeT, NodeT]]
+    ) -> CompiledDAG[NodeT]:
+        """Build a compiled DAG from nodes whose node hashes the caller checked.
+
+        For a compile (``_require_one_node_per_graph_key``) and a load (LOAD-DUP),
+        which refuse two nodes with one node hash before they build the DAG. It
+        inserts through the storage without reading node hashes, and takes no edge
+        endpoint that is not among *nodes*.
+
+        Args:
+            nodes: The vertices, in insertion order.
+            edges: The edges, as pairs of vertices among *nodes*.
+
+        Raises:
+            ValueError: If an edge names a vertex that is not among *nodes*.
+        """
+        dag = cls()
+        for node in nodes:
+            dag._store_node(node, {})
+        for up, down in edges:
+            # As the storage finds a vertex (an edge never adds one here).
+            if up not in dag._attrs or down not in dag._attrs:
+                raise ValueError("an edge of a checked DAG names a vertex it lacks")
+            dag._store_edge(up, down)
+        return dag
+
+    def add_node(self, node: NodeT, **attrs: Any) -> None:
+        """Add *node* as ``OrcaDAG.add_node`` does, keeping node hashes unique.
+
+        Raises:
+            InconsistentSourceError: If another vertex already holds the node's node
+                hash: a node hash names one node within a pipeline (ITL-1848).
+            RuntimeError: If called while another change of this DAG is in progress.
+        """
+        with self._mutation("add_node"):
+            self._require_unique_node_hashes(node)
+            self._store_node(node, attrs)
+
+    def add_edge(self, u: NodeT, v: NodeT) -> None:
+        """Add an edge as ``OrcaDAG.add_edge`` does, keeping node hashes unique.
+
+        Both ends are checked before either is inserted, so a refused edge leaves
+        the DAG as it was.
+
+        Raises:
+            InconsistentSourceError: If either end is a new vertex whose node hash
+                another vertex already holds, or the two ends are distinct new
+                vertices with one node hash (ITL-1848).
+            RuntimeError: If called while another change of this DAG is in progress.
+        """
+        with self._mutation("add_edge"):
+            self._require_unique_node_hashes(u, v)
+            self._store_node(u, {})
+            self._store_node(v, {})
+            self._store_edge(u, v)
+
+    _mutating: bool = False
+
+    @contextmanager
+    def _mutation(self, call: str) -> Iterator[None]:
+        """Refuse a change of this DAG made while another is in progress.
+
+        Storing a vertex calls its ``__hash__`` and ``__eq__``; a change of the DAG
+        made from there (re-entrantly) is not supported, like an observer that
+        changes what it observes. It is refused before it writes anything.
+        """
+        if self._mutating:
+            raise RuntimeError(
+                f"CompiledDAG.{call} was called while another change of this DAG was "
+                "in progress (from a vertex's __hash__ or __eq__). A compiled DAG "
+                "cannot be changed re-entrantly."
+            )
+        self._mutating = True
+        try:
+            yield
+        finally:
+            self._mutating = False
+
+    def _require_unique_node_hashes(self, *candidates: NodeT) -> None:
+        """Refuse a candidate whose node hash another vertex holds now.
+
+        The node hashes are read at the call, never remembered: a compiled step's
+        setter can move a vertex's node hash after it was inserted (Q-B). A manual
+        add is rare, so reading every vertex's node hash (O(n)) is accepted.
+        """
+        vertices = tuple(self._attrs)
+        new: list[NodeT] = []
+        for candidate in candidates:
+            # By identity: a vertex's Python hash can move after insertion (ITL-1873).
+            if not any(node is candidate for node in (*vertices, *new)):
+                new.append(candidate)
+        if not new:
+            return
+        holders: dict[str, NodeT] = {}
+        for vertex in vertices:
+            node_hash = defined_node_hash(vertex)
+            if node_hash is not None:
+                holders.setdefault(node_hash, vertex)
+        for candidate in new:
+            node_hash = defined_node_hash(candidate)
+            if node_hash is None:
+                continue
+            held = holders.setdefault(node_hash, candidate)
+            if held is not candidate:
+                raise shared_node_hash_error(held, candidate)
+
+    def __contains__(self, node: object) -> bool:
+        return _require_held(self, node)
+
+    def nodes(self) -> CompiledNodeView[NodeT]:
+        """Return the vertices in insertion order (see the class docstring)."""
+        return CompiledNodeView(self)
