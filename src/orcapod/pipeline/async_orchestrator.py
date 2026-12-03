@@ -232,6 +232,12 @@ class AsyncPipelineOrchestrator:
         database_error: OrcapodDatabaseError | TypeIdentityError | None = None
         # id of each exception a node raised -> that node's label.
         failed_nodes: dict[int, str] = {}
+        # The snapshot batch streams the region's sources were admitted with, by node
+        # id: the orchestrator owns each until its source node's task begins and takes
+        # it (``_start_region_node``); any still here when the run ends (a setup
+        # failure, a partial admission, a cancellation before a task started) are
+        # closed by this method (``_close_owned_snapshots``).
+        snapshots: dict[int, Any] = {}
         try:
             topo_order = list(graph.topological_sort())
             buf = self._buffer_size
@@ -266,7 +272,7 @@ class AsyncPipelineOrchestrator:
             # (each node derived once, not once per channel and per upstream path);
             # the memo ends before any task starts.
             with shared_zero_row_memo():
-                region, snapshots = _batch_region(topo_order, in_edges, held_rows)
+                region = _batch_region(topo_order, in_edges, held_rows, snapshots)
                 for node in topo_order:
                     if node not in region:
                         continue
@@ -378,7 +384,7 @@ class AsyncPipelineOrchestrator:
                             whole_outputs=whole_outputs,
                             load_only=load_only,
                             keep_whole=materialize_results,
-                            snapshot_streams=snapshots.get(id(node)),
+                            snapshots=snapshots,
                         )
                         continue
                     writer = node_output_channels[node].writer
@@ -527,9 +533,13 @@ class AsyncPipelineOrchestrator:
             # raises it: a row's error under fail_fast, a side effect's delivery error.
             raise _single_failure(group, topo_order, failed_nodes)
         finally:
-            # A failing on_run_end must not replace a failed database read or write.
-            with keep_database_error(database_error, "Observer on_run_end"):
-                effective_observer.on_run_end(run_id)
+            try:
+                _close_owned_snapshots(snapshots)
+            finally:
+                # A failing on_run_end must not replace a failed database read or
+                # write.
+                with keep_database_error(database_error, "Observer on_run_end"):
+                    effective_observer.on_run_end(run_id)
 
 
 async def _source_execution(
@@ -823,7 +833,8 @@ def _batch_region(
     topo_order: list[Any],
     in_edges: Mapping[Any, list[Any]],
     held_rows: Mapping[Any, Any] | None,
-) -> tuple[set[Any], dict[int, Any]]:
+    snapshots: dict[int, Any],
+) -> set[Any]:
     """The nodes of a run whose outputs travel as Arrow record batches (ITL-1347,
     stage 5a), and the snapshot batch streams of the region's sources that read
     their rows their own way.
@@ -847,6 +858,10 @@ def _batch_region(
         topo_order: The run's nodes, in topological order.
         in_edges: Each node's inputs, in the operator's order.
         held_rows: The nodes the run holds rather than runs.
+        snapshots: Where the snapshot batch streams asked for are put, by node id,
+            each as soon as it is acquired: the caller owns them from then on, and
+            closes those no source task took (a later admission or setup step that
+            raises leaves none open).
 
     A source with its own ``async_iter_data`` is admitted only when its
     ``snapshot_batch_streams``, asked here, once, before the source is wired into the
@@ -855,7 +870,7 @@ def _batch_region(
     per-batch snapshot read) keeps it on main's row route, its own reader.
 
     Returns:
-        The region's nodes, and the snapshot batch streams asked for, by node id.
+        The region's nodes.
     """
     from orcapod.core.nodes.operator_node import OperatorJobNode
     from orcapod.core.nodes.source_node import SourceJobNode
@@ -864,7 +879,6 @@ def _batch_region(
 
     unary = _library_unary_operators()
     region: set[Any] = set()
-    snapshots: dict[int, Any] = {}
     # Whether each region node declares its Arrow types, asked once per node.
     declared: dict[int, bool] = {}
     for node in topo_order:
@@ -924,7 +938,36 @@ def _batch_region(
             ):
                 region.add(node)
                 declared[id(node)] = operator_node.arrow_types_declared
-    return region, snapshots
+    return region
+
+
+def _close_owned_snapshots(snapshots: dict[int, Any]) -> None:
+    """Close the snapshot batch streams no source node's task took, emptying
+    ``snapshots``.
+
+    Every one is closed, also after another's close failed. When the run is raising,
+    a close failure is noted on that exception; otherwise the first is raised.
+    """
+    failures: list[Exception] = []
+    while snapshots:
+        _, streams = snapshots.popitem()
+        close = getattr(streams, "close", None)
+        if not callable(close):
+            continue
+        try:
+            _ = close()
+        except Exception as failure:  # noqa: BLE001  # every stream is closed first
+            failures.append(failure)
+    if not failures:
+        return
+    raising = sys.exception()
+    if raising is None:
+        raise failures[0]
+    for failure in failures:
+        raising.add_note(
+            "Closing snapshot batch streams no source task took also failed: "
+            + f"{type(failure).__name__}: {failure}"
+        )
 
 
 def _admitted_snapshot_batches(source_node: Any) -> Any:
@@ -988,7 +1031,7 @@ def _start_region_node(
     whole_outputs: dict[int, Any],
     load_only: bool,
     keep_whole: bool,
-    snapshot_streams: Any = None,
+    snapshots: dict[int, Any],
 ) -> None:
     """Start a region node's record-batch form (ITL-1347, stage 5a).
 
@@ -1009,13 +1052,18 @@ def _start_region_node(
         load_only: Whether the run is load-only.
         keep_whole: Whether a source node keeps its whole batches when it sends a
             narrowed form of them (only when the run's results are collected).
-        snapshot_streams: The snapshot batch streams a source node that reads its
-            rows its own way was admitted with (``_batch_region``), or ``None``.
+        snapshots: The snapshot batch streams the region's sources were admitted
+            with, by node id (``_batch_region``), owned by the orchestrator: a source
+            node's task takes its own when it begins, so streams of a task that
+            never began stay with the orchestrator, which closes them.
     """
     if is_source_node(node):
         source_node = cast("SourceJobNode", node)
 
         async def source_work() -> None:
+            # The streams pass to the node here, as its task begins, with no await
+            # point before ``async_execute_batches`` owns them.
+            snapshot_streams = snapshots.pop(id(node), None)
             whole = await source_node.async_execute_batches(
                 output,
                 observer=observer,

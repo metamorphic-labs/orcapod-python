@@ -13,7 +13,8 @@ differential (``dump.py``, ``compare.py``) runs it under both checkouts.
   ``PolarsFilter``, ``AddTags``, ``DropNulls``, ``MapData`` and ``Rejoin`` beside it, and a
   side effect at the end. Every operator of the stage-5 classification appears once.
 - ``wide``: stage 5a's batch region (ITL-1845): the spike table twice, more than one
-  source record batch with the stock dataset, through every kind of unary operator.
+  source record batch with the stock dataset, through several unary operators (not
+  every kind: the public job tests of the batch region cover every unary operator).
 """
 
 from __future__ import annotations
@@ -192,8 +193,9 @@ def wide_table(data_dir: Path) -> pa.Table:
 def build_wide(data_dir: Path, database: Any) -> Any:
     """Stage 5a's batch region (ITL-1845): the spike table twice (``wide_table``),
     above 65,536 rows with the stock dataset so the in-memory source sends several
-    record batches, through every kind of unary operator, two chained, then a select
-    and a function node on several branches."""
+    record batches, through several unary operators (not every kind; the public job
+    tests of the batch region cover every one), two chained, then a select and a
+    function node on several branches."""
     from orcapod import PipelineJob, function_pod
     from orcapod.sources import ArrowTableSource
 

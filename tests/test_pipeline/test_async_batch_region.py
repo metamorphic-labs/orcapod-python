@@ -1021,3 +1021,80 @@ def test_collected_outputs_compare_and_hash_as_the_sync_runs(
         else:
             assert left == right, label
         assert hash(left) == hash(right), label
+
+
+def test_snapshot_streams_of_sources_whose_tasks_never_began_are_closed() -> None:
+    """The snapshot batch streams a source was admitted to the region with belong to
+    the orchestrator until the source node's task begins: when the run's setup fails
+    after the region was decided (a function node given two inputs), so that no
+    source task begins, every stream acquired is closed and none is left open
+    (second delta review of PR #696, finding 1: two acquired, none closed)."""
+    acquired: list[str] = []
+    closed: list[str] = []
+
+    class Streams:
+        def __init__(self, source: ArrowTableSource) -> None:
+            self.source: ArrowTableSource | None = source
+            acquired.append(source.source_id)
+            self.name = source.source_id
+
+        def __iter__(self) -> Iterator[ArrowTableSource]:
+            return self
+
+        def __next__(self) -> ArrowTableSource:
+            if self.source is None:
+                raise StopIteration
+            source, self.source = self.source, None
+            return source
+
+        def close(self) -> None:
+            closed.append(self.name)
+
+    class Pinned(ArrowTableSource):
+        TABLE_IS_ROWS = True
+
+        def pinned_snapshot(self) -> "Pinned":  # pyright: ignore[reportImplicitOverride]  # the snapshot under test
+            return self
+
+        def snapshot_batch_streams(self) -> Streams:  # pyright: ignore[reportImplicitOverride, reportIncompatibleMethodOverride]  # the streams under test
+            return Streams(self)
+
+        async def async_iter_data(  # pyright: ignore[reportImplicitOverride]  # the reader under test
+            self,
+        ) -> AsyncIterator[tuple[Any, Any]]:
+            streams = self.snapshot_batch_streams()
+            try:
+                for stream in streams:
+                    for row in stream.iter_data():
+                        yield row
+            finally:
+                streams.close()
+
+    @function_pod(output_keys="z")
+    def increment(x: int) -> int:
+        return x + 1
+
+    from orcapod.pipeline.dag import OrcaDAG
+
+    table = pa.Table.from_pydict(
+        {"k": [0, 1], "x": [1, 2]},
+        schema=pa.schema([pa.field(c, pa.int64(), False) for c in ("k", "x")]),
+    )
+    job = PipelineJob(name="setup_failure", database=InMemoryArrowDatabase())
+    with job:
+        left = Pinned(table, tag_columns=["k"], tag_only_columns=True, source_id="left")
+        right = Pinned(
+            table, tag_columns=["k"], tag_only_columns=True, source_id="right"
+        )
+        increment.pod(left, label="fn")
+        right.select_data_columns(["x"], label="right_select")
+    graph: OrcaDAG[Any] = OrcaDAG()
+    graph.add_edge(job.nodes["left"], job.nodes["fn"])
+    graph.add_edge(job.nodes["right"], job.nodes["fn"])
+    with warnings.catch_warnings():
+        # The tasks the failed setup created are cancelled before they begin.
+        warnings.simplefilter("ignore", RuntimeWarning)
+        with pytest.raises(ValueError, match="expects exactly 1 upstream, got 2"):
+            asyncio.run(AsyncPipelineOrchestrator().run_async(graph))
+    assert len(acquired) == 2
+    assert sorted(closed) == sorted(acquired)
