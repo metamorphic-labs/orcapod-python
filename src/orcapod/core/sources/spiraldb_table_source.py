@@ -1214,13 +1214,15 @@ class SpiralDBTableSource(RootSource):
         """
         return self._snapshot_streams()
 
-    def _snapshot_streams(self) -> Generator["ArrowTableStream", None, None]:
-        """``snapshot_batch_streams``' generator: the origin's checks, then the scan."""
+    def _snapshot_streams(
+        self, *, table_columns: Sequence[str] | None = None
+    ) -> Generator["ArrowTableStream", None, None]:
+        """Check the origin before scanning this source's pinned handle in batches."""
         origin = self._snapshot_of
         if origin is not None:
             # Closed, another process, or a held refusal: raised as its read would.
             _ = origin._pinned_table()
-        yield from self._batch_streams()
+        yield from self._batch_streams(table_columns=table_columns)
 
     @override
     def pinned_snapshot(self) -> "SpiralDBTableSource":
@@ -1229,8 +1231,8 @@ class SpiralDBTableSource(RootSource):
         Every read scans the pinned table handle, an immutable snapshot of one
         version; a later ``check_for_new_data`` on this source replaces this source's
         handle and pin, never the copy's. The copy has this source's identity, keys,
-        restriction and modified time. Its ``snapshot_batch_streams`` refuse, before
-        their first scan, what a read of this source would refuse then.
+        restriction and modified time. Its full and projected batch readers refuse,
+        before their first scan, what a read of this source would refuse then.
         """
         snapshot = self._copy()
         snapshot._snapshot_of = self
@@ -1320,10 +1322,10 @@ class SpiralDBTableSource(RootSource):
     def _narrowed_streams(
         self, table_columns: list[str], unread: set[str]
     ) -> Generator["ArrowTableStream", None, None]:
-        """``_batch_streams`` over ``table_columns``, each without ``unread``."""
+        """Snapshot batches over ``table_columns``, each without ``unread``."""
         dropped = unread | {f"{constants.SOURCE_PREFIX}{c}" for c in unread}
         enriched = {"source": True, "system_tags": True}
-        for stream in self._batch_streams(table_columns=table_columns):
+        for stream in self._snapshot_streams(table_columns=table_columns):
             table = stream.as_table(columns=enriched)
             yield ArrowTableStream._from_derived_table(
                 table=table.drop_columns(

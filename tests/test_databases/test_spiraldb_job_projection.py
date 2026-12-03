@@ -1033,13 +1033,14 @@ def test_outputs_of_two_routes_compare_and_hash_as_main(
     assert got[0] == expected[0]
     # Both routes now collect one stream form (ITL-1347, stage 5a): a sync and an
     # async output compare equal (main: unequal, ``RowsOnRead`` against a stream).
-    assert got[0][:3] == (True, True, False)
+    assert got[0] == (True, True, False, True)
     # Comparing them compares their identities, which read their rows, as comparing
     # two sync outputs does on main: each projected output takes its one whole read
     # then (a whole output holds its rows already).
     assert got[1] == [_ALL, _ALL]
     assert expected[1] == []
     assert got[2] == expected[2]
+    assert got[2] == (True, True, True, True, True)
 
 
 def test_a_shallow_copy_shares_the_one_whole_read(
@@ -1973,3 +1974,44 @@ def test_a_source_refused_after_admission_is_refused_at_its_first_scan(
         (log.get_all_records(path) or pa.table({})).num_rows
         for path in log.list_table_paths()
     )
+
+
+@pytest.mark.parametrize("event", ["refused", "closed", "advanced"])
+def test_projected_snapshot_checks_origin_before_scanning(
+    project: Any, monkeypatch: pytest.MonkeyPatch, event: str
+) -> None:
+    """Check the origin at the first scan and keep the snapshot's pinned version."""
+    source = SpiralDBTableSource("p", "wide", tag_only_columns=True)
+    streams = source.pinned_snapshot().projected_batch_streams(["x"])
+    assert streams is not None
+
+    if event == "advanced":
+        _write_newer_version(project)
+        assert source.check_for_new_data() is True
+        values = [
+            value
+            for stream in streams
+            for value in cast("list[float]", stream.as_table()["x"].to_pylist())
+        ]
+        assert sorted(values) == [0.5, 0.5, 1.0, 1.0, 1.5, 1.5]
+        return
+
+    if event == "closed":
+        source.close()
+        expected = (RuntimeError, "SpiralDBTableSource is closed")
+    else:
+
+        def refused(self: SpiralDBTableSource) -> bool:
+            raise ValueError("the table is now another table")
+
+        monkeypatch.setattr(SpiralDBTableSource, "_check_table", refused)
+        expected = (ValueError, "now another table")
+        with pytest.raises(expected[0], match=expected[1]):
+            _ = source.check_for_new_data()
+
+    fake.scan_log.clear()
+    fake.count_log.clear()
+    with pytest.raises(expected[0], match=expected[1]):
+        _ = next(streams)
+    assert not fake.scan_log
+    assert not fake.count_log
