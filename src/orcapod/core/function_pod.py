@@ -464,9 +464,10 @@ class _FunctionPodBase(TraceableBase):
     @property
     def _async_row_processor(self) -> AsyncRowInvoker:
         """Use a custom async row processor when the pod overrides the public method."""
-        if type(self).async_process_data is not _FunctionPodBase.async_process_data:
-            return self.async_process_data
-        return self._async_process_data
+        process = self.async_process_data
+        if getattr(process, "__func__", None) is _FunctionPodBase.async_process_data:
+            return self._async_process_data
+        return process
 
     async def _async_process_data(
         self,

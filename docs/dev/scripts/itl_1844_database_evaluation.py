@@ -8,7 +8,8 @@ value for value, apart from the columns a run fills with its own time or a rando
 Scenarios: a first run (sync), a second run with one more input row, a REPLAY run of the
 operator, an async run (``run_async``) and a node run on fresh job names, a separate
 result database on the same dataset, a saved job loaded with the database and read back, a
-load-only run, and a second scope refused while a scope is open.
+load-only run, and a second write scope refused while the same process holds a scope
+for that dataset.
 
     uv run python docs/dev/scripts/itl_1844_database_evaluation.py fake
     uv run python docs/dev/scripts/itl_1844_database_evaluation.py live \\
@@ -16,8 +17,8 @@ load-only run, and a second scope refused while a scope is open.
 
 ``live`` needs a sign-in spiral-sdk finds (the ``SPIRAL_*`` environment variables) and
 writes into the given dataset only: database tables of job names starting with
-``itl1844_eval_<UTC stamp>``. spiral-sdk cannot drop a keyed
-table, so they stay; the report lists every one. Prints a JSON report.
+``itl1844_eval_<UTC stamp>``. spiral-sdk cannot drop a keyed table, so they stay.
+The JSON report includes the scenario outcomes and an inventory of those database tables.
 """
 
 from __future__ import annotations

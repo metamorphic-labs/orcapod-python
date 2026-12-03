@@ -66,7 +66,8 @@ index from the service.
 
 ### Optional write lock
 
-`SpiralDBConnector(..., write_lock=provider)` accepts a `WriteLock` provider.
+`SpiralDBConnector(..., write_lock=provider)` accepts a `WriteLock` provider
+from `orcapod.databases.write_lock`.
 `None` uses `NoWriteLock`, which performs no coordination across processes.
 When several connectors share a scope, give them the same custom provider.
 A scope calls `provider.acquire(project_id, dataset)` before the first table
