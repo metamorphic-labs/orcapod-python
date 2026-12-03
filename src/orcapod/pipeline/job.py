@@ -45,6 +45,7 @@ from orcapod.pipeline.graph_keys import (
     shared_node_hash_error,
 )
 from orcapod.pipeline.node_run import (
+    DEFAULT_COMMIT_EVERY_ROWS,
     RunPlan,
     check_sources,
     clear_run_rows,
@@ -1304,7 +1305,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         orchestrator: "SyncPipelineOrchestrator | AsyncPipelineOrchestrator | None" = None,
         observer: "ExecutionObserverProtocol | None" = None,
         materialize_results: bool = True,
-        commit_every_rows: int = 100,
+        commit_every_rows: int = DEFAULT_COMMIT_EVERY_ROWS,
         *,
         load_only: bool = False,
     ) -> RunSummary:
@@ -1357,8 +1358,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 process) loses at most the rows of the running node since its
                 last commit; re-running the job recomputes only those. A larger
                 value commits less often (faster, fewer files); ``1`` commits
-                after every row. A node run on its own, outside ``run()``,
-                commits after every row. It must be smaller than the database's
+                after every row. A node run on its own commits every 100 rows
+                and at node end when writing to SpiralDB, and otherwise commits
+                after every row. It must be smaller than the database's
                 ``batch_size`` when the database has one (``DeltaTableDatabase``,
                 default 1000): the database commits every pending table by itself
                 once one table's pending rows reach that size, which would
@@ -1494,7 +1496,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         orchestrator: "AsyncPipelineOrchestrator | None" = None,
         observer: "ExecutionObserverProtocol | None" = None,
         materialize_results: bool = True,
-        commit_every_rows: int = 100,
+        commit_every_rows: int = DEFAULT_COMMIT_EVERY_ROWS,
         *,
         load_only: bool = False,
     ) -> RunSummary:

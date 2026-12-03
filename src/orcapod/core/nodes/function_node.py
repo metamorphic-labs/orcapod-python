@@ -2432,8 +2432,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         ``PipelineJob.run`` runs each function node inside this block. Its result
         caches stop committing after every stored result, and the node commits its
         pending writes (ephemeral results, then its result table, then the pipeline
-        records) every ``rows_per_commit`` rows and at its end. Outside the block
-        (a node run on its own) every result is committed as it is stored.
+        records) every ``rows_per_commit`` rows and at its end. A node run writing
+        to SpiralDB uses the same block. Outside it every result is committed as
+        it is stored.
 
         Args:
             rows_per_commit: How many processed rows' writes one commit holds.
@@ -4506,7 +4507,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         """
         from dataclasses import replace
 
-        from orcapod.pipeline.node_run import commit_run
+        from orcapod.pipeline.node_run import batch_spiral_node_commits, commit_run
         from orcapod.pipeline.restrictions import restrictions_in_force
         from orcapod.pipeline.run_summary import RunCountingObserver, RunSummary
         from orcapod.utils.database_errors import flush_best_effort
@@ -4525,7 +4526,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             if database is not None
         ]
         try:
-            _ = self.execute(self._input_stream, observer=counter, load_only=load_only)
+            with batch_spiral_node_commits([self], databases, load_only=load_only):
+                _ = self.execute(
+                    self._input_stream, observer=counter, load_only=load_only
+                )
         except Exception as run_error:
             if not load_only:
                 # Commit what succeeded; a load-only run writes nothing (ITL-1095).

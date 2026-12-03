@@ -38,6 +38,8 @@ from orcapod.utils.database_errors import flush_best_effort
 if TYPE_CHECKING:
     from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 
+DEFAULT_COMMIT_EVERY_ROWS = 100
+
 
 def _is_job_node(stream: Any) -> bool:
     """Whether ``stream`` is a node of a job (as opposed to a stream outside any job)."""
@@ -627,6 +629,29 @@ def commit_run(databases: Sequence[ArrowDatabaseProtocol], ran: Sequence[Any]) -
             raise
 
 
+@contextlib.contextmanager
+def batch_spiral_node_commits(
+    nodes: Sequence[Any], databases: Sequence[ArrowDatabaseProtocol], *, load_only: bool
+) -> Iterator[None]:
+    """Use the job's commit cadence when a node run writes to SpiralDB."""
+    from orcapod.core.nodes.function_node import FunctionJobNode
+    from orcapod.databases.spiraldb_writable_registry import any_writable_connector
+    from orcapod.databases.spiraldb_write_scope import writable_connectors
+
+    with contextlib.ExitStack() as stack:
+        if (
+            not load_only
+            and any_writable_connector()
+            and writable_connectors(databases)
+        ):
+            for node in nodes:
+                if isinstance(node, FunctionJobNode):
+                    stack.enter_context(
+                        node._batched_commits(DEFAULT_COMMIT_EVERY_ROWS)  # pyright: ignore[reportPrivateUsage]  # the run sets the commit cadence
+                    )
+        yield
+
+
 def run_with_dependencies(
     target: Any, *, load_only: bool, unchecked_sources: Sequence[str] = ()
 ) -> RunSummary:
@@ -689,9 +714,10 @@ def run_with_dependencies(
     databases = _databases(plan.to_run)
     counter = RunCountingObserver()
     try:
-        _ = SyncPipelineOrchestrator().run(
-            plan.dag, observer=counter, load_only=load_only, held=plan.held
-        )
+        with batch_spiral_node_commits(plan.to_run, databases, load_only=load_only):
+            _ = SyncPipelineOrchestrator().run(
+                plan.dag, observer=counter, load_only=load_only, held=plan.held
+            )
     except BaseException as run_error:
         if isinstance(run_error, Exception) and not load_only:
             # Commit the writes that succeeded before the failure, as job.run() does;

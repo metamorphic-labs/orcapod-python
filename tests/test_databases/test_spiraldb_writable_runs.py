@@ -42,7 +42,7 @@ from orcapod.databases import (
 from orcapod.databases.extension_aware_database import ExtensionAwareDatabase
 from orcapod.databases.spiraldb_write_scope import database_writes, take_lease
 from orcapod.databases.store_table_names import is_spiral_lease_table_name
-from orcapod.errors import SpiralDBLeaseRequiredError
+from orcapod.errors import RowFailuresWarning, SpiralDBLeaseRequiredError
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.pipeline import node_run
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
@@ -348,6 +348,72 @@ def test_stale_checks_share_the_dataset_listing_during_each_run(
         separate_connector = _database().at(JOB, "results")
         _ = _run(_job(database, result_database=separate_connector, order=order), entry)
         assert listings == [("p", "d")] * LEASES[entry]
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("order", ["as given", "reversed"])
+@pytest.mark.parametrize("target", ["combine", "select"])
+def test_node_run_appends_function_results_as_one_batch(
+    monkeypatch: pytest.MonkeyPatch, order: str, target: str
+) -> None:
+    database = _database()
+    job = _job(database, order=order)
+    append = fake.FakeKeyedTable.append
+    appended: list[int] = []
+
+    def counted(table: fake.FakeKeyedTable, batch: pa.Table) -> fake.FakeKeyedTable:
+        record = spiral_database_identity.read_table_identity_metadata(
+            table.get_metadata()
+        )
+        if record is not None and record.path[-1] == "rdb_v1":
+            appended.append(batch.num_rows)
+        return append(table, batch)
+
+    monkeypatch.setattr(fake.FakeKeyedTable, "append", counted)
+    fake.scan_log.clear()
+    _ = job.nodes[target].run()
+    result_path = next(p for p in database.list_table_paths() if p[-1] == "rdb_v1")
+    result_name = spiral_database_identity.spiral_table_name(result_path)
+    reads = [s for s in fake.scan_log if s.identifier == f"d.{result_name}"]
+    assert (appended, len(reads)) == ([3], 0)
+    assert job.nodes[target].as_table().num_rows == 3
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ["sync", "run_async", "node run"])
+@pytest.mark.parametrize("order", ["as given", "reversed"])
+def test_a_failed_row_keeps_the_same_results_and_run_counts(
+    root: Path, entry: str, order: str
+) -> None:
+    @function_pod(output_keys=("total", "ratio"))
+    def partial_results(x: int, y: int) -> tuple[int, float]:
+        if x == 2:
+            raise ValueError("one row fails")
+        return x + y, x / y
+
+    spiral_db, delta, memory = (
+        _database(),
+        DeltaTableDatabase(root / "delta"),
+        InMemoryArrowDatabase(),
+    )
+    for database in (spiral_db, delta, memory):
+        job = PipelineJob(name=JOB, database=database)
+        with job:
+            cache = _cached(database, _rows(), order=order)
+            result = partial_results.pod(cache, label="compute")
+            SelectDataColumns(["total", "ratio"])(result, label="select")
+        with pytest.warns(RowFailuresWarning):
+            if entry == "node run":
+                _ = job.nodes["select"].run()
+                summary = job.nodes["select"].last_run
+            else:
+                summary = _run(job, entry)
+        assert summary is not None
+        counts = summary.nodes["compute"]
+        assert (counts.computed, counts.reused, counts.failed) == (2, 0, 1)
+        assert sorted(job.nodes["select"].as_table()["total"].to_pylist()) == [6, 10]
+    _same_tables(spiral_db, delta)
+    _same_tables(spiral_db, memory)
 
 
 # ------------------------------------------------------------------ load only
