@@ -22,7 +22,7 @@ from orcapod.core.operators.static_output_pod import (
     finish_operator,
 )
 from orcapod.core.data_tags import stream_data_tags
-from orcapod.core.streams import ArrowTableStream
+from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.protocols.core_protocols import DataProtocol, StreamProtocol, TagProtocol
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, ContentHash
@@ -189,17 +189,20 @@ class Batch(UnaryOperator):
             list_type = arrow_utils.aggregated_list_type(
                 field.type, type_converter, column=field.name
             )
-            fields.append(pa.field(field.name, list_type, nullable=False))
+            fields.append(
+                arrow_utils.source_info_field(field.name, list_type)
+                if field.name.startswith(constants.SOURCE_PREFIX)
+                else pa.field(field.name, list_type, nullable=False)
+            )
             arrays.append(arrow_utils.aggregated_list_array(column, offsets, list_type))
         batched_table = pa.Table.from_arrays(arrays, schema=pa.schema(fields))
 
-        n_char = self.orcapod_config.hashing.system_tag_n_char
         batched_table = arrow_utils.append_to_system_tags(
-            batched_table, stream.pipeline_hash().to_hex(n_char)
+            batched_table, stream.pipeline_hash().to_hex()
         )
 
         # A data-tag stays a data-tag: the same list in both roles.
-        return ArrowTableStream(
+        return ArrowTableStream._from_derived_table(
             batched_table,
             tag_columns=tag_columns,
             data_context=stream.data_context,
@@ -228,8 +231,7 @@ class Batch(UnaryOperator):
             A ``(tag_schema, data_schema)`` tuple.
         """
         tag_types, data_types = stream.output_schema(columns=columns, all_info=all_info)
-        n_char = self.orcapod_config.hashing.system_tag_n_char
-        suffix = stream.pipeline_hash().to_hex(n_char)
+        suffix = stream.pipeline_hash().to_hex()
 
         batched_tag_types: dict[str, Any] = {}
         for name, col_type in tag_types.items():
@@ -280,7 +282,9 @@ class Batch(UnaryOperator):
                 # Must collect all rows — barrier fallback
                 rows = await inputs[0].collect()
                 if rows:
-                    stream = self._materialize_input_stream(rows, pipeline_hash)
+                    stream = self._materialize_input_stream(
+                        rows, pipeline_hash, inputs[0]
+                    )
                     result = self.unary_static_process(stream)
                     for tag, data in result.iter_data():
                         await output.send((tag, data))
@@ -290,7 +294,9 @@ class Batch(UnaryOperator):
             async for tag, data in inputs[0]:
                 batch.append((tag, data))
                 if len(batch) >= self.batch_size:
-                    stream = self._materialize_input_stream(batch, pipeline_hash)
+                    stream = self._materialize_input_stream(
+                        batch, pipeline_hash, inputs[0]
+                    )
                     result = self.unary_static_process(stream)
                     for out_tag, out_data in result.iter_data():
                         await output.send((out_tag, out_data))
@@ -298,7 +304,7 @@ class Batch(UnaryOperator):
 
             # Flush partial batch
             if batch and not self.drop_partial_batch:
-                stream = self._materialize_input_stream(batch, pipeline_hash)
+                stream = self._materialize_input_stream(batch, pipeline_hash, inputs[0])
                 result = self.unary_static_process(stream)
                 for out_tag, out_data in result.iter_data():
                     await output.send((out_tag, out_data))
@@ -336,8 +342,8 @@ class Batch(UnaryOperator):
                 full = rows - rows % self.batch_size
                 if not full:
                     continue
-                # Arrived batches may differ in their provenance fields: put them
-                # under one another as a complete table settles them.
+                # Arrived batches may differ in their provenance fields' flags: put
+                # them under one another, under one schema.
                 arrived = concatenate_batches(waiting)
                 assert arrived is not None  # they hold rows
                 await self._send_processed(

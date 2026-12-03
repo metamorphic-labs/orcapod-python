@@ -39,12 +39,17 @@ from orcapod.channels import Channel
 from orcapod.core.nodes import OperatorJobNode
 from orcapod.core.sources import ArrowTableSource
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
+from orcapod.errors import InputValidationError
 from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
 from orcapod.pipeline.job import PipelineJob
 from orcapod.pipeline.sync_orchestrator import SyncPipelineOrchestrator
 from orcapod.protocols.core_protocols import DataProtocol, StreamProtocol, TagProtocol
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.types import CacheMode
+
+# PolarsFilter is built here on purpose; the warning of every construction is tested in
+# test_polars_filter_warning.py (ITL-1296).
+pytestmark = pytest.mark.filterwarnings("ignore::orcapod.errors.PolarsFilterWarning")
 
 ORCHESTRATORS = {
     "sync": SyncPipelineOrchestrator,
@@ -333,13 +338,13 @@ def test_operator_failure_preserves_exception_type_and_message(
     def make_node() -> OperatorJobNode:
         """Create a fresh Index node with the requested persistence mode."""
         return OperatorJobNode(
-            operator=Index("x", 5, fail_on_miss=True),
+            operator=Index("x", 5),
             input_streams=[source],
             pipeline_database=None if cache_mode is None else InMemoryArrowDatabase(),
             cache_mode=cache_mode or CacheMode.OFF,
         )
 
-    with pytest.raises(RuntimeError) as sync_error:
+    with pytest.raises(InputValidationError) as sync_error:
         _ = make_node().execute(source)
 
     async def run() -> None:
@@ -351,7 +356,7 @@ def test_operator_failure_preserves_exception_type_and_message(
         await inputs.writer.close()
         await make_node().async_execute([inputs.reader], outputs.writer)
 
-    with pytest.raises(RuntimeError) as async_error:
+    with pytest.raises(InputValidationError) as async_error:
         asyncio.run(run())
     assert type(async_error.value) is type(sync_error.value)
     assert str(async_error.value) == str(sync_error.value)
@@ -391,7 +396,7 @@ def test_concurrent_operator_and_forwarding_failures_stay_grouped() -> None:
     with pytest.raises(ExceptionGroup) as info:
         asyncio.run(run())
     assert {type(error) for error in info.value.exceptions} == {
-        RuntimeError,
+        InputValidationError,
         LookupError,
     }
     assert len(info.value.exceptions) == 2

@@ -44,6 +44,10 @@ from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.side_effects import SideEffectPod
 from orcapod.types import ColumnConfig
 
+# PolarsFilter is built here on purpose; the warning of every construction is tested in
+# test_polars_filter_warning.py (ITL-1296).
+pytestmark = pytest.mark.filterwarnings("ignore::orcapod.errors.PolarsFilterWarning")
+
 ORCHESTRATORS = {
     "sync": SyncPipelineOrchestrator,
     "async": AsyncPipelineOrchestrator,
@@ -662,7 +666,7 @@ def test_an_input_with_a_meta_data_column_gives_a_zero_row_table() -> None:
     A raw stream cannot be a job's input (ITL-1126: it has no system-tag pair), so
     the operator is applied to it directly, outside a job.
     """
-    raw = ArrowTableStream(
+    raw = ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "id": pa.array([1, 2], pa.int8()),

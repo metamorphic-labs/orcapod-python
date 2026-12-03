@@ -40,6 +40,8 @@ These exceptions and warnings report problems identifying, binding, or reading s
 
 ::: orcapod.errors.RowIdentifierError
 
+::: orcapod.errors.RepeatedDictKeyError
+
 ::: orcapod.errors.SourceTooLargeError
 
 ::: orcapod.errors.UnboundSourceError
@@ -66,6 +68,8 @@ These exceptions and warnings report problems running pipelines, processing rows
 
 ::: orcapod.errors.PipelineJobRequiredError
 
+::: orcapod.errors.UndefinedGraphMembershipError
+
 ::: orcapod.errors.DataFunctionUnavailableError
 
 ::: orcapod.errors.OutputTypeError
@@ -76,13 +80,19 @@ These exceptions and warnings report problems running pipelines, processing rows
 
 ::: orcapod.errors.RowFailuresWarning
 
+::: orcapod.errors.ObserverEventsLostWarning
+
 ::: orcapod.errors.RestrictedAggregationWarning
 
 ::: orcapod.errors.SemiJoinIgnoredColumnWarning
 
 ::: orcapod.errors.RejoinDifferingColumnWarning
 
+::: orcapod.errors.PolarsFilterWarning
+
 ::: orcapod.errors.UpstreamFailedError
+
+::: orcapod.errors.StaleOutputError
 
 ::: orcapod.errors.EmptyDataAccessError
 
@@ -123,6 +133,8 @@ These exceptions and warnings report storage, schema, and connector problems.
 ::: orcapod.errors.SpiralDBWriteNotSupportedError
 
 ::: orcapod.errors.SpiralDBObserverNotSupportedError
+
+::: orcapod.errors.SpiralDBLeaseRequiredError
 
 ::: orcapod.errors.SpiralDBSignInError
 

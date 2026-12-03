@@ -93,7 +93,7 @@ class TestSourceNodeFromDescriptor:
     def test_from_descriptor_stored_hashes(self):
         """SourceNode produces stable hashes based on name and schemas."""
         node = self._make_source_node()
-        ch = node.content_hash()
+        nh = node.node_hash()
         ph = node.pipeline_hash()
         # Same args → same hashes
         node2 = SourceNode(
@@ -101,8 +101,10 @@ class TestSourceNodeFromDescriptor:
             tag_schema=Schema({"a": int}),
             data_schema=Schema({"b": int}),
         )
-        assert node2.content_hash() == ch
+        assert node2.node_hash() == nh
         assert node2.pipeline_hash() == ph
+        with pytest.raises(UnboundSourceError, match="unbound.*my_source"):
+            node2.content_hash()
 
 
 def _sample_func(b: int) -> dict[str, int]:

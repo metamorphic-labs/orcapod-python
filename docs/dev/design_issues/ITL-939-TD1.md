@@ -5,8 +5,7 @@
 **Severity:** medium
 **Issue:** ITL-939
 
-A name cannot be in both the tag and the data group, so a key that a pod needs as data (EDI
-`session_start_datetime`, for elapsed-time arithmetic) could not reach a pod without a
+A name cannot be in both the tag and the data group, so a key that a pod needs as data (a session start timestamp for elapsed-time arithmetic) could not reach a pod without a
 workaround, and two of the obvious workarounds (keeping the column out of `tag_columns`, or
 reading the table twice and joining) give silently wrong joins. The developer rejected an
 operator for this (an operator must not put new content into the data group) and chose a

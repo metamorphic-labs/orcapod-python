@@ -312,7 +312,7 @@ several data columns):
 
 Opt-in:
 
-- **Read-only**, in `test_spiraldb_table_source_live.py` (`ORCAPOD_SPIRAL_LIVE_PROJECT`): a window and a window
+- **Read-only**, in `test_spiraldb_table_source_live.py` (`ORCAPOD_SPIRALDB_TEST_PROJECT`): a window and a window
   with an equality equal the local filter of the full read; record ids a subset; reversed arguments; `limit`;
   `head`; an empty window.
 - **Conformance** (`SPIRAL_INTEGRATION_TESTS`, which writes to its own dataset): every type of section 2 and

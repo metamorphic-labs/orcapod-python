@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import decimal
+import itertools
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -25,18 +26,24 @@ import pyarrow as pa
 import pytest
 
 from orcapod.channels import Channel
-from orcapod.contexts import get_default_context, get_default_type_converter
+from orcapod.contexts import (
+    get_default_arrow_hasher,
+    get_default_context,
+    get_default_type_converter,
+)
 from orcapod.core.cached_function_pod import CachedFunctionPod
 from orcapod.core.data_function import PythonDataFunction
+from orcapod.core.datagrams import Tag
 from orcapod.core.function_pod import FunctionPod
+from orcapod.core.nodes import OperatorJobNode
 from orcapod.core.operators import (
     AddTags,
     Batch,
     DropColumns,
     DropDataColumns,
     DropNulls,
-    Filter,
     DropTagColumns,
+    Filter,
     GroupBy,
     Index,
     Join,
@@ -44,9 +51,9 @@ from orcapod.core.operators import (
     MapData,
     MapTags,
     MergeJoin,
-    Rejoin,
     Pick,
     PolarsFilter,
+    Rejoin,
     SelectColumns,
     SelectDataColumns,
     SelectTagColumns,
@@ -54,6 +61,8 @@ from orcapod.core.operators import (
     TagBy,
 )
 from orcapod.core.operators.static_output_pod import StaticOutputOperatorPod
+from orcapod.core.operators.streaming_joins import TRANSPORT_COLUMNS, StreamingJoin
+from orcapod.core.row_ids import ENTRY_ID_COL, entry_id
 from orcapod.core.sources import ArrowTableSource
 from orcapod.core.streams import ArrowTableStream
 from orcapod.databases import InMemoryArrowDatabase
@@ -63,7 +72,7 @@ from orcapod.protocols.core_protocols import (
     StreamProtocol,
     TagProtocol,
 )
-from orcapod.types import Condition, col
+from orcapod.types import CacheMode, Condition, col
 from orcapod.utils import arrow_utils
 
 # The ``semijoin_shared_data_column`` case shares a data column name on purpose; SemiJoin
@@ -73,6 +82,9 @@ from orcapod.utils import arrow_utils
 pytestmark = [
     pytest.mark.filterwarnings("ignore::orcapod.errors.SemiJoinIgnoredColumnWarning"),
     pytest.mark.filterwarnings("ignore::orcapod.errors.RejoinDifferingColumnWarning"),
+    # PolarsFilter is built here on purpose; the warning of every construction is tested in
+    # test_polars_filter_warning.py (ITL-1296).
+    pytest.mark.filterwarnings("ignore::orcapod.errors.PolarsFilterWarning"),
 ]
 
 Row: TypeAlias = tuple[TagProtocol, DataProtocol]
@@ -391,7 +403,7 @@ def _row_schema(tag: TagProtocol, data: DataProtocol) -> pa.Schema:
     return arrow_utils.join_arrow_schemas(tag_schema, data_schema)
 
 
-def _paired(expected: list[Row], actual: list[Row]) -> list[tuple[Row, Row]]:
+def _paired(expected: Sequence[Row], actual: Sequence[Row]) -> list[tuple[Row, Row]]:
     """Pair each async row with the sync row that has the same user tags."""
     by_key = {_row_key(tag): (tag, data) for tag, data in expected}
     assert len(by_key) == len(expected), "test inputs must give unique tag rows"
@@ -399,7 +411,7 @@ def _paired(expected: list[Row], actual: list[Row]) -> list[tuple[Row, Row]]:
     return [((tag, data), by_key[_row_key(tag)]) for tag, data in actual]
 
 
-def assert_equivalent(expected: list[Row], actual: list[Row]) -> None:
+def assert_equivalent(expected: Sequence[Row], actual: Sequence[Row]) -> None:
     """Assert the async rows equal the sync rows in types, order, tags and hashes."""
     context = get_default_context()
     for (tag, data), (sync_tag, sync_data) in _paired(expected, actual):
@@ -428,7 +440,7 @@ def assert_equivalent(expected: list[Row], actual: list[Row]) -> None:
         )
 
 
-def assert_same_provenance(expected: list[Row], actual: list[Row]) -> None:
+def assert_same_provenance(expected: Sequence[Row], actual: Sequence[Row]) -> None:
     """Assert the async rows carry the sync rows' source info, column for column."""
     for (_, data), (_, sync_data) in _paired(expected, actual):
         assert data.source_info() == sync_data.source_info()
@@ -477,7 +489,7 @@ def _changed_branches(
             index = table.column_names.index(name)
             table = table.set_column(index, table.schema.field(index), values)
         streams.append(
-            ArrowTableStream(
+            ArrowTableStream._from_derived_table(
                 table.select(["k", "ta", *data, *system_tags]), tag_columns=["k", "ta"]
             )
         )
@@ -491,19 +503,18 @@ def _float_tag_branch(values: Sequence[float], data: str) -> ArrowTableStream:
             "k": pa.array([1, 2, 3], pa.int16()),
             "f": pa.array(values, pa.float64()),
             data: pa.array([10, 20, 30], pa.int32()),
-            "_tag_source_id::x": pa.array(["s", "s", "s"], pa.large_string()),
-            "_tag_record_id::x": pa.array(["r1", "r2", "r3"], pa.large_string()),
+            f"_tag_source_id::{'a' * 64}": pa.array(["s", "s", "s"], pa.large_string()),
+            f"_tag_record_id::{'a' * 64}": pa.array(
+                ["r1", "r2", "r3"], pa.large_string()
+            ),
         }
     )
-    return ArrowTableStream(table, tag_columns=["k", "f"])
+    return ArrowTableStream._from_derived_table(table, tag_columns=["k", "f"])
 
 
 CASES = [
     # Rejoin leaves out rows of one origin row that differ in a shared column; equal
-    # floats of different bits match (ITL-1355). A null system tag is not here: rows
-    # holding one cannot be rebuilt into a table by the barrier of any operator (their
-    # system-tag field is nullable, the other rows' is not), before Rejoin sees them;
-    # the sync path is tested in test_rejoin.
+    # floats of different bits match (ITL-1355).
     Case(
         "rejoin_differing_tag",
         Rejoin,
@@ -920,6 +931,11 @@ CASES = [
         lambda: (source_a(with_data_tags=True),),
     ),
     Case(
+        "ref_pick",
+        lambda: Pick("d", "q", out="picked"),
+        lambda: (source_a(with_data_tags=True),),
+    ),
+    Case(
         "ref_drop_nulls_all",
         lambda: DropNulls(),
         lambda: (source_a(with_data_tags=True),),
@@ -1013,6 +1029,359 @@ def test_async_rows_equal_sync_rows(case: Case) -> None:
     assert_equivalent(
         sync_rows(case.make_op(), *sources), async_rows(case.make_op(), *sources)
     )
+
+
+@pytest.mark.parametrize("operator", ["pick", "index"])
+@pytest.mark.parametrize("reverse_columns", [False, True])
+def test_projection_miss_has_the_same_policy_on_both_paths(
+    operator: str, reverse_columns: bool
+) -> None:
+    """A miss raises by default, and explicit dropping preserves the other rows."""
+    columns = {
+        "k": pa.array([1, 2, 3], pa.int16()),
+        "ta": pa.array([5, 5, 6], pa.int8()),
+        "d": pa.array(
+            [
+                [{"key": "q", "value": 10}, {"key": "r", "value": 11}],
+                [{"key": "r", "value": 20}],
+                [{"key": "r", "value": 31}, {"key": "q", "value": 30}],
+            ],
+            _dict_type(pa.int16()),
+        ),
+        "l8": pa.array([[1, 10], [2], [3, 30]], pa.list_(pa.int8())),
+    }
+    tags = ("k", "ta")
+    if reverse_columns:
+        columns = dict(reversed(columns.items()))
+        tags = tags[::-1]
+    source = _source(columns, tags, "projection-miss")
+    if operator == "pick":
+        default = Pick("d", "q")
+        drop = Pick("d", "q", fail_on_miss=False)
+        target = "d"
+        message = "Pick: key 'q' not found in column 'd'"
+    else:
+        default = Index("l8", 1)
+        drop = Index("l8", 1, fail_on_miss=False)
+        target = "l8"
+        message = "Index: index 1 out of bounds for column 'l8'"
+
+    with pytest.raises(InputValidationError, match=message) as sync_error:
+        _ = sync_rows(default, source)
+    with pytest.raises(InputValidationError, match=message) as async_error:
+        _ = async_rows(default, source)
+    assert str(sync_error.value) == str(async_error.value)
+
+    expected = sync_rows(drop, source)
+    assert [(tag["k"], data[target]) for tag, data in expected] == [(1, 10), (3, 30)]
+    assert_equivalent(expected, async_rows(drop, source))
+
+    empty = no_rows(source)
+    for op in (default, drop):
+        assert sync_rows(op, empty) == async_rows(op, empty) == []
+
+
+def _join_batch_table(join: Join, inputs: Sequence[StreamProtocol]) -> pa.Table:
+    """Run the record-batch kernel to completion, splitting inputs into single rows."""
+    kernel = StreamingJoin(join, inputs)
+    batches = [
+        result
+        for index, stream in enumerate(inputs)
+        for batch in stream.as_table(columns=TRANSPORT_COLUMNS).to_batches(
+            max_chunksize=1
+        )
+        for result in kernel.push(index, batch)
+    ]
+    batches.extend(
+        result for index in range(len(inputs)) for result in kernel.close(index)
+    )
+    if not batches:
+        return kernel.zero_row_result.as_table(columns=TRANSPORT_COLUMNS)
+    return pa.Table.from_batches(batches)
+
+
+@pytest.mark.parametrize("arity", [2, 3, 4])
+@pytest.mark.parametrize("shape", ["source", "diamond", "batch", "group"])
+def test_tied_join_bundles_agree_across_modes(arity: int, shape: str) -> None:
+    """Every permutation emits the same intact joined or folded provenance bundles."""
+
+    def source(name: str) -> ArrowTableSource:
+        keys = [2, 1] if name in ("b", "z", "v") else [1, 2]
+        return _source({"k": pa.array(keys)}, ("k",), name, with_data_tags=True)
+
+    pairs = (("a", "z"), ("b", "w"), ("c", "v"), ("d", "u"))[:arity]
+    branches: list[StreamProtocol]
+    if shape == "source":
+        branches = [source(low) for low, _ in pairs]
+    else:
+        shared = source("0")
+        branches = [Join()(shared, source(low), source(high)) for low, high in pairs]
+        if shape == "batch":
+            branches = [Batch(batch_size=1)(branch) for branch in branches]
+        elif shape == "group":
+            branches = [GroupBy(["k"])(branch) for branch in branches]
+
+    hashes = {branch.pipeline_hash() for branch in branches}
+    assert len(hashes) == 1
+    digest = hashes.pop().to_hex()
+    columns = {"system_tags": True}
+    source_names = sorted(
+        name
+        for name in branches[0].keys(columns=columns)[0]
+        if name.startswith("_tag_source_id::")
+    )
+    names = [
+        name
+        for source_name in source_names
+        for name in (
+            source_name,
+            source_name.replace("_tag_source_id", "_tag_record_id", 1),
+        )
+    ]
+    members = [
+        arrow_utils.sort_by_tag_columns(branch.as_table(columns=columns), ("k",))
+        .select(names)
+        .to_pylist()
+        for branch in branches
+    ]
+    expected = [
+        {
+            f"{name}::{digest}:{position}": value
+            for position, bundle in enumerate(
+                sorted(tuple(row.values()) for row in rows)
+            )
+            for name, value in zip(names, bundle, strict=True)
+        }
+        for rows in zip(*members, strict=True)
+    ]
+
+    baseline = None
+    hasher = get_default_arrow_hasher()
+    for order in itertools.permutations(branches):
+        join = Join()
+        stream = join(*order)
+        table = arrow_utils.sort_by_tag_columns(
+            stream.as_table(columns=TRANSPORT_COLUMNS), ("k",)
+        )
+        sync = list(stream.iter_data())
+        row_channel = async_rows(join, *order)
+        batch_table = arrow_utils.sort_by_tag_columns(
+            _join_batch_table(join, order), ("k",)
+        )
+        assert table.select(list(expected[0])).to_pylist() == expected
+        assert batch_table.schema.equals(table.schema, check_metadata=True)
+        assert batch_table.equals(table)
+        batches = ArrowTableStream._from_derived_table(
+            batch_table, tag_columns=["k"], data_tags=["k"]
+        )
+        for rows in (row_channel, list(batches.iter_data())):
+            assert_equivalent(sync, rows)
+            assert_same_provenance(sync, rows)
+            assert {entry_id(hasher, tag, data) for tag, data in rows} == {
+                entry_id(hasher, tag, data) for tag, data in sync
+            }
+        identity = (stream.pipeline_hash(), stream.content_hash(), table)
+        if baseline is None:
+            baseline = identity
+        else:
+            assert identity == baseline
+
+
+@pytest.mark.parametrize("arity", [2, 3, 4])
+@pytest.mark.parametrize("mode", ["run", "execute", "channel"])
+def test_tied_join_keeps_nullable_record_id_declarations(arity: int, mode: str) -> None:
+    """Table iteration, batches, and direct LOG writes keep the output declaration."""
+    originals = [
+        _source({"k": pa.array([1, 2])}, ("k",), name, with_data_tags=True)
+        for name in ("a", "b", "c", "z")[:arity]
+    ]
+    inputs = []
+    for index, source in enumerate(originals):
+        table = source.as_table(columns=TRANSPORT_COLUMNS)
+        if index == 0:
+            record = next(
+                name
+                for name in table.column_names
+                if name.startswith("_tag_record_id::")
+            )
+            field_index = table.schema.get_field_index(record)
+            field = table.schema.field(field_index).with_nullable(True)
+            table = table.set_column(field_index, field, table[record])
+        inputs.append(
+            ArrowTableStream._from_derived_table(
+                table, tag_columns=["k"], data_tags=["k"]
+            )
+        )
+    assert len({stream.pipeline_hash() for stream in inputs}) == 1
+
+    columns = {"system_tags": True}
+    for ordered in (inputs, inputs[::-1]):
+        join = Join()
+        stream = join(*ordered)
+        table = stream.as_table(columns=columns)
+        records = [
+            field.name
+            for field in table.schema
+            if field.name.startswith("_tag_record_id::")
+        ]
+        assert len(records) == arity
+        tags, _ = join.output_schema(*ordered, columns=columns)
+        assert all(tags[name] == str | None for name in records)
+        assert all(table.schema.field(name).nullable for name in records)
+        batch = _join_batch_table(join, ordered)
+        assert batch.select(table.column_names).schema.equals(
+            table.schema, check_metadata=True
+        )
+        for rows in (stream.iter_data(), async_rows(join, *ordered)):
+            for tag, _ in rows:
+                assert tag.as_table(columns=columns).schema.equals(
+                    table.schema, check_metadata=True
+                )
+
+        store = InMemoryArrowDatabase()
+        node = OperatorJobNode(
+            join, ordered, pipeline_database=store, cache_mode=CacheMode.LOG
+        )
+
+        async def run_channel() -> list[Row]:
+            channels = [Channel[Row](buffer_size=8) for _ in ordered]
+            output = Channel[Row](buffer_size=8)
+            for operand, channel in zip(ordered, channels, strict=True):
+                for row in operand.iter_data():
+                    await channel.writer.send(row)
+                await channel.writer.close()
+            await node.async_execute(
+                [channel.reader for channel in channels], output.writer
+            )
+            return await output.reader.collect()
+
+        if mode == "run":
+            _ = node.run()
+            rows = list(node.iter_data())
+        elif mode == "execute":
+            rows = list(node.execute(*ordered).iter_data())
+        else:
+            rows = asyncio.run(run_channel())
+        store.flush()
+        (path,) = store.list_table_paths()
+        stored = store.get_all_records(path, record_id_column="_record_hash")
+        assert stored is not None
+        assert stored.select(records).schema.equals(
+            table.select(records).schema, check_metadata=True
+        )
+        assert sorted(cast(list[bytes], stored[ENTRY_ID_COL].to_pylist())) == sorted(
+            entry_id(get_default_arrow_hasher(), tag, data).to_prefixed_digest()
+            for tag, data in rows
+        )
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_tied_join_orders_raw_and_sourced_layouts(empty: bool) -> None:
+    """A raw operand naturally has the empty provenance bundle."""
+    table = pa.table({"k": [1]})
+    raw = ArrowTableStream(
+        table.slice(0, 0) if empty else table, tag_columns=["k"], data_tags=["k"]
+    )
+    a, z = [
+        ArrowTableSource(table, tag_columns=["k"], source_id=name)
+        for name in ("a", "z")
+    ]
+    operands: tuple[StreamProtocol, ...] = (raw, a, z)
+    assert len({operand.pipeline_hash() for operand in operands}) == 1
+    columns = {"system_tags": True}
+    expected = Join()(*operands).as_table(columns=TRANSPORT_COLUMNS)
+    for ordered in itertools.permutations(operands):
+        join = Join()
+        stream = join(*ordered)
+        result = stream.as_table(columns=TRANSPORT_COLUMNS)
+        assert result.equals(expected, check_metadata=True)
+        assert _join_batch_table(join, ordered).equals(expected, check_metadata=True)
+        assert_equivalent(list(stream.iter_data()), async_rows(join, *ordered))
+        tags, _ = join.output_schema(*ordered, columns=columns)
+        assert tuple(tags) == stream.keys(columns=columns)[0]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_join_suffixes_distinguish_hashes_with_the_same_prefix(reverse: bool) -> None:
+    """Disambiguate inputs by full pipeline hash in every Join mode."""
+    left, right = [
+        ArrowTableStream._from_derived_table(
+            pa.table(
+                {
+                    "k": [1],
+                    data: [1],
+                    f"_tag_source_id::{'a' * 64}": [owner],
+                    f"_tag_record_id::{'a' * 64}": [f"{owner}-record"],
+                }
+            ),
+            tag_columns=["k"],
+        )
+        for data, owner in (("left_data", "left"), ("right_data_5", "right"))
+    ]
+    left_hash, right_hash = (
+        left.pipeline_hash().to_hex(),
+        right.pipeline_hash().to_hex(),
+    )
+    assert left_hash[0] == right_hash[0]
+    operands = (right, left) if reverse else (left, right)
+    join = Join()
+    columns = {"system_tags": True}
+    [(tag, _)] = async_rows(join, *operands)
+    expected = {
+        f"{name}::{stream.pipeline_hash().to_hex()}:{position}": value
+        for position, stream in enumerate(
+            sorted(operands, key=lambda operand: operand.pipeline_hash().to_hex())
+        )
+        for name, value in next(stream.iter_data())[0].system_tags().items()
+    }
+    for result in (
+        tag.as_table(columns=columns),
+        join(*operands).as_table(columns=columns),
+        _join_batch_table(join, operands),
+    ):
+        assert result.select(list(expected)).to_pylist() == [expected]
+
+
+@pytest.mark.parametrize("reverse_columns", [False, True])
+def test_raw_stream_rows_keep_system_tag_flags_and_metadata(
+    reverse_columns: bool,
+) -> None:
+    """Keep both system tags and their Arrow fields through a cache-free copy."""
+    schema = pa.schema(
+        [
+            pa.field("k", pa.int64(), False),
+            pa.field("g", pa.large_string(), False),
+            pa.field("x", pa.int16(), False),
+            pa.field("y", pa.large_string(), True),
+            pa.field(
+                "_tag_rank", pa.large_string(), False, metadata={b"purpose": b"rank"}
+            ),
+            pa.field("_tag_label", pa.large_string(), True),
+        ]
+    )
+    table = pa.Table.from_pylist(
+        [
+            {"k": 1, "g": "a", "x": 4, "y": "x", "_tag_rank": "7", "_tag_label": "a"},
+            {"k": 2, "g": "b", "x": 5, "y": None, "_tag_rank": "8", "_tag_label": "b"},
+        ],
+        schema=schema,
+    )
+    if reverse_columns:
+        table = table.select(list(reversed(schema.names)))
+    stream = ArrowTableStream._from_derived_table(table, tag_columns=("k", "g"))
+    columns = {"system_tags": True}
+    for tag, data in stream.iter_data():
+        assert isinstance(tag, Tag)
+        for row in (tag, tag.copy(include_cache=False)):
+            got = row.as_table(columns=columns)
+            assert set(got.column_names) == {"k", "g", "_tag_rank", "_tag_label"}
+            assert got.schema.equals(
+                table.select(got.column_names).schema, check_metadata=True
+            )
+        got_data = data.as_table()
+        assert got_data.schema.equals(
+            table.select(got_data.column_names).schema, check_metadata=True
+        )
 
 
 # ── inputs that are not root sources (ITL-906) ──────────────────────────────
@@ -1150,9 +1519,8 @@ def test_reducing_operator_names_system_tags_after_its_input(
     input. The input here is an operator's output, whose pipeline hash is not the
     schema-only hash of its rows.
     """
-    op = make_op()
     stream = after_operator(source_a())
-    suffix = stream.pipeline_hash().to_hex(op.orcapod_config.hashing.system_tag_n_char)
+    suffix = stream.pipeline_hash().to_hex()
     for rows in (sync_rows(make_op(), stream), async_rows(make_op(), stream)):
         for tag, _ in rows:
             names = list(tag.system_tags())
@@ -1434,7 +1802,7 @@ def _meta_table(data: DataProtocol) -> pa.Table:
     return data.as_table(columns={"meta": True}).select(list(data.meta_columns))
 
 
-def assert_same_meta(expected: list[Row], actual: list[Row]) -> None:
+def assert_same_meta(expected: Sequence[Row], actual: Sequence[Row]) -> None:
     """Assert the async rows carry the sync rows' meta columns.
 
     Names, order, Arrow types, nullability and values must all match.
@@ -1455,7 +1823,9 @@ def _with_meta(source: StreamProtocol, meta: dict[str, Column]) -> ArrowTableStr
         table = table.append_column(name, column)
     tags, data = source.keys()
     data_tags = [name for name in tags if name in data]
-    return ArrowTableStream(table, tag_columns=tags, data_tags=data_tags)
+    return ArrowTableStream._from_derived_table(
+        table, tag_columns=tags, data_tags=data_tags
+    )
 
 
 def _meta_columns(prefix: str, n_rows: int) -> dict[str, Column]:
@@ -1586,7 +1956,7 @@ PINNED_ROW_HASHES = {
 # Moved once for ITL-1425 (source ids gained their kind part; the class name left the
 # source identity); the pipeline hash did not move.
 PINNED_STREAM_CONTENT_HASH = (
-    "semantic_v1:b4523fe14f07e020689bd56f149c34e8ad1184e47d67425d47880472c1336862"
+    "content_hash_v1:fdd5edc80e644dde105ebf519e015e8901478edb1fca145bb86a33b3408f4308"
 )
 PINNED_STREAM_PIPELINE_HASH = (
     "semantic_v1:6d8e7c5123d673755b71714a7159774d4c76bad30a6291dc8d3e6051a71dcd39"
@@ -2243,13 +2613,13 @@ def _table_with_meta_named_column() -> pa.Table:
 
 
 def test_a_stream_refuses_a_tag_named_with_the_meta_prefix() -> None:
-    with pytest.raises(InputValidationError, match="'__g'.*reserved for meta"):
+    with pytest.raises(InputValidationError, match="'__g'.*reserved for Orcapod"):
         _ = ArrowTableStream(_table_with_meta_named_column(), tag_columns=["k", "__g"])
 
 
 def test_a_source_refuses_a_tag_named_with_the_meta_prefix() -> None:
-    """Not "tag column not found": the source would drop the meta column first."""
-    with pytest.raises(InputValidationError, match="'__g'.*reserved for meta"):
+    """The source reports the reserved name even when it was requested as a tag."""
+    with pytest.raises(InputValidationError, match="'__g'.*drop them first"):
         _ = ArrowTableSource(
             _table_with_meta_named_column(),
             tag_columns=["k", "__g"],
@@ -2260,7 +2630,7 @@ def test_a_source_refuses_a_tag_named_with_the_meta_prefix() -> None:
 
 def test_map_tags_refuses_a_meta_named_target() -> None:
     """Refused when built, so neither path nor the prediction can produce one."""
-    with pytest.raises(InputValidationError, match="'__t'.*reserved for meta"):
+    with pytest.raises(InputValidationError, match="'__t'.*reserved for Orcapod"):
         _ = MapTags({"ta": "__t"})
 
 
@@ -2355,7 +2725,7 @@ def test_map_tags_dropping_every_tag_agrees_on_both_paths() -> None:
 
 def test_map_data_refuses_a_meta_named_target() -> None:
     """A data column never gets a meta column's name: refused when built."""
-    with pytest.raises(InputValidationError, match="'__x'.*reserved for meta"):
+    with pytest.raises(InputValidationError, match="'__x'.*reserved for Orcapod"):
         _ = MapData({"i8": "__x"})
 
 
@@ -2414,3 +2784,202 @@ def test_strict_selection_naming_a_meta_column_raises_alike(
     ) as async_error:
         _ = async_rows(make_op(), source)
     assert str(async_error.value) == str(sync_error.value)
+
+
+# ── source-info token columns keep the pipeline's type (ITL-1491) ───────────
+
+_TOKENS = pa.large_list(pa.large_string())
+_TOKEN_LISTS = pa.large_list(_TOKENS)
+_FIXED_TOKENS = pa.list_(pa.large_string(), 2)
+# Per layout: the token column of ``a`` and of ``b``, each with values that show
+# fewer list levels than the column has, a null inside a list, or a type no value
+# gives. A token with a list layer is never null itself, and its data column has
+# the same list layers (the token-shape rule): ``_token_stream`` shapes the data.
+_TOKEN_LAYOUTS: dict[str, dict[str, tuple[list[Any], pa.DataType]]] = {
+    "one_level": {
+        "a": ([[None], [], ["s::0::a", None]], _TOKENS),
+        "b": ([[], ["u", "v"], [None, None]], _TOKENS),
+    },
+    "two_levels": {
+        "a": ([[[None]], [[]], [["a"], []]], _TOKEN_LISTS),
+        "b": ([[[]], [[None], []], [[None, "c"]]], _TOKEN_LISTS),
+    },
+    "fixed_size_and_strings": {
+        "a": ([["p", "q"], ["r", "s"], ["t", "u"]], _FIXED_TOKENS),
+        "b": (["s::0::b", None, "s::2::b"], pa.large_string()),
+    },
+}
+_TOKEN_TAG_ORDERS = {"g_then_k": ("g", "k"), "k_then_g": ("k", "g")}
+_MERGE_RIGHT_FIRST_TOKENS: dict[str, list[Any]] = {
+    "one_level": ["right"],
+    "two_levels": [["right"]],
+    "fixed_size_and_strings": ["right", "right"],
+}
+
+
+def _token_stream(
+    layout: str,
+    tags: Sequence[str],
+    data: Sequence[str] = ("a", "b"),
+    source_id: str = "t",
+    *,
+    first_token: list[Any] | None = None,
+) -> ArrowTableStream:
+    """Three rows, two tags and two data columns, with the layout's token columns.
+
+    The stream is a source's table (so it has the source's system tags) whose
+    ``_source_*`` columns are replaced; ``data`` renames the two data columns.
+    ``first_token`` overrides the first row's token in the first data column.
+    """
+    from tests.token_shapes import with_token_column
+
+    first, second = data
+    columns = {
+        "g": pa.array(["m", "m", "n"], pa.large_string()),
+        "k": pa.array([1, 2, 1], pa.int64()),
+        first: pa.array([10, 20, 30], pa.int64()),
+        second: pa.array([0.5, 1.5, 2.5], pa.float64()),
+    }
+    names = [*tags, first, second]
+    source = ArrowTableSource(
+        pa.table({name: columns[name] for name in names}),
+        tag_columns=list(tags),
+        tag_only_columns=True,
+        source_id=source_id,
+    )
+    table = source.as_table(columns={"source": True, "system_tags": True})
+    for name, (values, kind) in zip(data, _TOKEN_LAYOUTS[layout].values()):
+        if name == first and first_token is not None:
+            values = [first_token, *values[1:]]
+        table = with_token_column(table, name, values, kind)
+    return ArrowTableStream._from_derived_table(table, tag_columns=list(tags))
+
+
+def _listed(kind: pa.DataType, levels: int) -> pa.DataType:
+    """``kind`` under ``levels`` more list levels."""
+    for _ in range(levels):
+        kind = pa.large_list(kind)
+    return kind
+
+
+# The operator, its inputs' data names, and the list levels it adds to a token column.
+_TOKEN_OPERATORS: dict[
+    str, tuple[Callable[[], StaticOutputOperatorPod], tuple[tuple[str, str], ...], int]
+] = {
+    "select": (lambda: SelectDataColumns(["a"]), (("a", "b"),), 0),
+    "map_data": (lambda: MapData({"a": "a", "b": "b"}), (("a", "b"),), 0),
+    "join": (Join, (("a", "b"), ("c", "d")), 0),
+    "semi_join": (SemiJoin, (("a", "b"), ("c", "d")), 0),
+    "batch": (lambda: Batch(batch_size=2), (("a", "b"),), 1),
+    "group_by": (lambda: GroupBy(by=["g"]), (("a", "b"),), 1),
+    "merge_join": (MergeJoin, (("a", "b"), ("a", "b")), 1),
+}
+
+
+@pytest.mark.parametrize("tags", list(_TOKEN_TAG_ORDERS))
+@pytest.mark.parametrize("layout", list(_TOKEN_LAYOUTS))
+@pytest.mark.parametrize("operator", list(_TOKEN_OPERATORS))
+def test_token_columns_keep_the_pipelines_type_on_both_paths(
+    operator: str, layout: str, tags: str
+) -> None:
+    """A token column's type is the pipeline's on the sync and on the async path.
+
+    The inputs' token columns are lists whose values show fewer levels than the
+    column has, hold nulls, or are fixed-size lists: no value gives their type. Each
+    operator here determines the output's token type from its input's: unchanged
+    (select, map, ``Join`` and ``SemiJoin`` over plain tags) or one list level more
+    (``Batch``, a non-key column under ``GroupBy``, a colliding column under
+    ``MergeJoin``). The async path yields the sync path's rows, types, hashes and
+    source info (ITL-1491: the async ``Join`` and the table built from rows typed
+    each token again from its value, so a null token lost its column's type).
+    """
+    make_op, inputs, levels = _TOKEN_OPERATORS[operator]
+    order = _TOKEN_TAG_ORDERS[tags]
+
+    def sources() -> tuple[StreamProtocol, ...]:
+        """Give the right MergeJoin operand a different token at (m, 1)."""
+        return tuple(
+            _token_stream(
+                layout,
+                order,
+                data,
+                source_id=f"t{index}",
+                first_token=_MERGE_RIGHT_FIRST_TOKENS[layout]
+                if operator == "merge_join" and index == 1
+                else None,
+            )
+            for index, data in enumerate(inputs)
+        )
+
+    expected = sync_rows(make_op(), *sources())
+    actual = async_rows(make_op(), *sources())
+    assert expected
+    assert_equivalent(expected, actual)
+    assert_same_provenance(expected, actual)
+    declared = {
+        name: kind
+        for data in inputs[: 1 if operator == "semi_join" else None]
+        for name, (_, kind) in zip(data, _TOKEN_LAYOUTS[layout].values())
+        if operator != "select" or name == "a"
+    }
+    input_tokens = dict(
+        zip((("m", 1), ("m", 2), ("n", 1)), _TOKEN_LAYOUTS[layout]["a"][0], strict=True)
+    )
+    for rows in (expected, actual):
+        for tag, data in rows:
+            in_transit = data.as_table(columns={"source": True})
+            if operator in ("select", "merge_join"):
+                tags_by_name = tag.as_dict()
+                key = (cast(str, tags_by_name["g"]), cast(int, tags_by_name["k"]))
+                if operator == "select":
+                    assert in_transit.column_names == ["a", "_source_a"]
+                    assert in_transit["_source_a"].to_pylist() == [input_tokens[key]]
+                elif key == ("m", 1):
+                    assert in_transit["_source_a"].to_pylist() == [
+                        [input_tokens[key], _MERGE_RIGHT_FIRST_TOKENS[layout]]
+                    ]
+            for_the_id = data.source_info_table()
+            for name, kind in declared.items():
+                column = f"_source_{name}"
+                wanted = _listed(kind, levels)
+                # In transit a token keeps its column's type, a null token too.
+                assert in_transit.schema.field(column).type == wanted
+                # For the instance id a null token is a ``large_string`` null.
+                token = for_the_id.column(column)
+                assert token.type == (pa.large_string() if token.null_count else wanted)
+                assert token.to_pylist() == in_transit.column(column).to_pylist()
+
+
+@pytest.mark.parametrize("layout", list(_TOKEN_LAYOUTS))
+@pytest.mark.parametrize("operator", list(_TOKEN_OPERATORS))
+def test_tag_order_changes_no_token_of_a_row(operator: str, layout: str) -> None:
+    """The two tag orders give the same tokens and token types, row for row."""
+    make_op, inputs, _ = _TOKEN_OPERATORS[operator]
+    seen = []
+    for order in _TOKEN_TAG_ORDERS.values():
+        rows = async_rows(
+            make_op(),
+            *(
+                _token_stream(layout, order, data, source_id=f"t{index}")
+                for index, data in enumerate(inputs)
+            ),
+        )
+        seen.append(
+            sorted(
+                (
+                    repr(sorted(tag.as_dict().items(), key=repr)),
+                    repr(
+                        sorted(
+                            (f.name, str(f.type), repr(c.to_pylist()))
+                            for f, c in zip(
+                                data.as_table(columns={"source": True}).schema,
+                                data.as_table(columns={"source": True}).columns,
+                            )
+                            if f.name.startswith("_source_")
+                        )
+                    ),
+                )
+                for tag, data in rows
+            )
+        )
+    assert seen[0] == seen[1]

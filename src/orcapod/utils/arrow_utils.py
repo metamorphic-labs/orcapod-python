@@ -33,7 +33,9 @@ def make_empty_table(
     Returns:
         A zero-row ``pa.Table`` with the correct Arrow schema.
     """
-    arrow_schema = type_converter.python_schema_to_arrow_schema(python_schema)
+    from orcapod.semantic_types._schema_conversion import arrow_schema_for_types
+
+    arrow_schema = arrow_schema_for_types(type_converter, python_schema)
     return pa.Table.from_batches([], schema=arrow_schema)
 
 
@@ -384,6 +386,83 @@ def shared_arrow_type(
     ):
         return normalized_left
     return None
+
+
+def nested_nullability_differences(
+    left_type: pa.DataType, right_type: pa.DataType
+) -> tuple[str, ...]:
+    """Find relative child paths when nested nullability is the only difference.
+
+    Compare large-normalized containers. Type widths, struct field names and
+    order, list length, map ordering, and logical identifiers still distinguish
+    types. For matching logical identifiers, compare the declared storage types
+    recursively.
+
+    Args:
+        left_type: The first declared Arrow type.
+        right_type: The second declared Arrow type.
+
+    Returns:
+        Paths to the differing fields, or an empty tuple if the types agree or
+        have any difference beyond nested nullability.
+    """
+    from orcapod.logical_types.canonical_form import (
+        EXTENSION_METADATA_KEY,
+        EXTENSION_NAME_KEY,
+    )
+    from orcapod.logical_types.identifier import arrow_type_identifier
+
+    paths: list[str] = []
+
+    def compare(left: pa.DataType, right: pa.DataType, prefix: str) -> bool:
+        if isinstance(left, pa.ExtensionType) and isinstance(right, pa.ExtensionType):
+            if arrow_type_identifier(left) != arrow_type_identifier(right):
+                return False
+            return compare(left.storage_type, right.storage_type, prefix)
+        if left.id != right.id or left.num_fields != right.num_fields:
+            return False
+        if (
+            isinstance(left, pa.FixedSizeListType)
+            and isinstance(right, pa.FixedSizeListType)
+            and left.list_size != right.list_size
+        ):
+            return False
+        if (
+            isinstance(left, pa.MapType)
+            and isinstance(right, pa.MapType)
+            and left.keys_sorted != right.keys_sorted
+        ):
+            return False
+        if not isinstance(
+            left,
+            (
+                pa.StructType,
+                pa.ListType,
+                pa.LargeListType,
+                pa.FixedSizeListType,
+                pa.MapType,
+            ),
+        ):
+            return shared_arrow_type(left, right) is not None
+        for index in range(left.num_fields):
+            a, b = left.field(index), right.field(index)
+            if isinstance(left, pa.StructType) and a.name != b.name:
+                return False
+            if any(
+                (a.metadata or {}).get(key) != (b.metadata or {}).get(key)
+                for key in (EXTENSION_NAME_KEY, EXTENSION_METADATA_KEY)
+            ):
+                return False
+            path = f"{prefix}{a.name}"
+            if not compare(a.type, b.type, f"{path}."):
+                return False
+            if a.nullable != b.nullable:
+                paths.append(path)
+        return True
+
+    left = normalize_to_large_types(left_type, keep_null=True)
+    right = normalize_to_large_types(right_type, keep_null=True)
+    return tuple(paths) if compare(left, right, "") else ()
 
 
 def normalize_table_to_large_types(
@@ -976,6 +1055,64 @@ def _source_info_arrow_type_and_depth_known(
     return pa.large_list(fallback), False
 
 
+def source_info_field(name: str, kind: "pa.DataType") -> "pa.Field[Any]":
+    """Declare a nullable Arrow field for a source-info token.
+
+    Stream construction separately validates token values. Only string leaves
+    may be null. Every list layer of a list-valued token must be present.
+
+    Args:
+        name: The prefixed column name.
+        kind: The token's Arrow type, including any list item fields.
+
+    Returns:
+        A field whose top-level nullability is always true.
+    """
+    return pa.field(name, kind, nullable=True)
+
+
+def source_info_replacement(
+    token: SourceInfoValue, kind: "pa.DataType", num_rows: int = 1
+) -> "pa.Array[Any]":
+    """Write a Python replacement under an existing token type.
+
+    Args:
+        token: The replacement token.
+        kind: The declared Arrow type, including any list item fields.
+        num_rows: The number of rows to fill with the replacement.
+
+    Returns:
+        An array of the declared type.
+
+    Raises:
+        pa.ArrowTypeError: If a token cannot fit the declaration, also a null
+            given for a list type: a list token is never null.
+    """
+
+    def require_fit(value: SourceInfoValue, data_type: "pa.DataType") -> None:
+        """Check nested nullability and reject strings that Arrow would split."""
+        if not isinstance(
+            data_type, (pa.ListType, pa.LargeListType, pa.FixedSizeListType)
+        ):
+            return
+        if value is None:
+            raise pa.ArrowTypeError(
+                f"A list token is never null: no null replacement for type {data_type}"
+            )
+        if not isinstance(value, list):
+            raise pa.ArrowTypeError(f"Expected a list token for type {data_type}")
+        child = data_type.value_field
+        for item in value:
+            if item is None and not child.nullable:
+                raise pa.ArrowTypeError(
+                    f"Token item {child.name!r} does not allow nulls"
+                )
+            require_fit(item, child.type)
+
+    require_fit(token, kind)
+    return pa.array([token] * num_rows, type=kind)
+
+
 def prepare_prefixed_columns(
     table: "pa.Table | pa.RecordBatch",
     prefix_info: Collection[str]
@@ -1016,8 +1153,7 @@ def prepare_prefixed_columns(
         assigned to any prefix group, and ``prefixed_tables`` is a dictionary
         mapping each recognized prefix to its constructed ``pyarrow.Table``.
 
-        Nullability is preserved from the source columns for columns copied
-        directly from ``table``.
+        Ordinary fields keep their nullability. Source-info fields are always nullable.
     """
     all_prefix_info = {}
     if isinstance(prefix_info, Mapping):
@@ -1057,7 +1193,6 @@ def prepare_prefixed_columns(
 
     prefixed_column_names = defaultdict(list)
     prefixed_columns = defaultdict(list)
-    prefixed_column_nullables: dict[str, list[bool]] = defaultdict(list)
 
     target_column_names = [
         c
@@ -1069,7 +1204,6 @@ def prepare_prefixed_columns(
     for prefix, value_lut in all_prefix_info.items():
         target_prefixed_column_names = prefixed_column_names[prefix]
         target_prefixed_columns = prefixed_columns[prefix]
-        target_nullables = prefixed_column_nullables[prefix]
 
         for col_name in target_column_names:
             prefixed_col_name = f"{prefix}{col_name}"
@@ -1081,35 +1215,25 @@ def prepare_prefixed_columns(
                 value = value_lut
 
             if value is not None:
-                # Concrete token supplied as a Python value — column is never
-                # null. No Arrow type is attached, so the source-info rule
+                # No Arrow type is attached, so the source-info rule
                 # types it (a list token, nested or not, keeps its depth).
                 # Every caller passes source-info tokens here.
                 token = cast(SourceInfoValue, value)
                 column_values = pa.array(
                     [token] * num_rows, type=source_info_arrow_type(token)
                 )
-                col_nullable = False
             elif col_name in existing_columns:
-                # Pass-through from the source table — inherit its nullable flag.
                 existing_col = table[prefixed_col_name]
                 if existing_col.type == pa.string():
                     # Convert to large_string
                     column_values = pa.compute.cast(existing_col, pa.large_string())  # type: ignore
                 else:
                     column_values = existing_col
-                col_nullable = table.schema.field(prefixed_col_name).nullable
             else:
                 # No value available — column is genuinely all-null.
                 column_values = pa.array([None] * num_rows, type=pa.large_string())
-                col_nullable = True
-            # Safety: never declare non-nullable when the data actually has nulls
-            # (e.g. a pass-through column from a source that was non-nullable can
-            # gain nulls after a join populates only one side of the result).
-            col_nullable = col_nullable or bool(column_values.null_count > 0)
             target_prefixed_column_names.append(prefixed_col_name)
             target_prefixed_columns.append(column_values)
-            target_nullables.append(col_nullable)
 
     # Step 3: Create the final table, preserving nullable flags from the source table
     data_fields = [table.schema.field(name) for name in data_column_names]
@@ -1119,11 +1243,9 @@ def prepare_prefixed_columns(
     for prefix in all_prefix_info:
         schema = pa.schema(
             [
-                pa.field(name, col.type, nullable=nullable)
-                for name, col, nullable in zip(
-                    prefixed_column_names[prefix],
-                    prefixed_columns[prefix],
-                    prefixed_column_nullables[prefix],
+                source_info_field(name, col.type)
+                for name, col in zip(
+                    prefixed_column_names[prefix], prefixed_columns[prefix], strict=True
                 )
             ]
         )
@@ -1245,6 +1367,18 @@ def make_schema_non_nullable(schema: "pa.Schema") -> "pa.Schema":
     return pa.schema(
         [pa.field(f.name, f.type, nullable=False, metadata=f.metadata) for f in schema],
         metadata=schema.metadata,
+    )
+
+
+def contains_null_type(arrow_type: "pa.DataType") -> bool:
+    """Return whether an Arrow type contains the Null type at any depth."""
+    if isinstance(arrow_type, pa.BaseExtensionType):
+        return contains_null_type(arrow_type.storage_type)
+    if pa.types.is_dictionary(arrow_type):
+        return contains_null_type(arrow_type.value_type)
+    return pa.types.is_null(arrow_type) or any(
+        contains_null_type(arrow_type.field(i).type)
+        for i in range(arrow_type.num_fields)
     )
 
 
@@ -1628,177 +1762,6 @@ def aggregated_list_array(
     return pa.LargeListArray.from_arrays(offsets, values, type=list_type)
 
 
-def _parse_system_tag_column(
-    col_name: str,
-) -> tuple[str, str, str] | None:
-    """Parse a system tag column name into (field_type, provenance_path, position).
-
-    For example:
-        _tag_source_id::abc123::def456:0
-        → field_type="source_id", provenance_path="abc123::def456", position="0"
-
-        _tag_record_id::abc123::def456:0
-        → field_type="record_id", provenance_path="abc123::def456", position="0"
-
-    Returns None if the column doesn't end with a :position suffix.
-    """
-    # Strip the trailing :position
-    base, sep, position = col_name.rpartition(constants.FIELD_SEPARATOR)
-    if not sep or not position.isdigit():
-        return None
-
-    # Determine field type by checking known prefixes
-    prefix = constants.SYSTEM_TAG_PREFIX
-    if not base.startswith(prefix):
-        return None
-
-    after_prefix = base[len(prefix) :]  # e.g. "source_id::abc123::def456"
-
-    # Extract field_type and provenance_path
-    # field_type is everything before the first BLOCK_SEPARATOR
-    field_type, block_sep, provenance_path = after_prefix.partition(
-        constants.BLOCK_SEPARATOR
-    )
-    if not block_sep:
-        return None
-
-    return field_type, provenance_path, position
-
-
-def _system_tag_position_groups(
-    names: Collection[str],
-) -> dict[str, dict[str, dict[str, str]]]:
-    """Group system-tag columns by provenance path, position, and field kind."""
-    groups: dict[str, dict[str, dict[str, str]]] = {}
-    for name in names:
-        if (parsed := _parse_system_tag_column(name)) is not None:
-            field_type, provenance_path, position = parsed
-            groups.setdefault(provenance_path, {}).setdefault(position, {})[
-                field_type
-            ] = name
-    return groups
-
-
-def sorted_system_tag_nullability(
-    nullable_by_name: Mapping[str, bool],
-) -> dict[str, bool]:
-    """Give each movable system-tag field the nullability of all its inputs."""
-    nullable = dict(nullable_by_name)
-    for positions in _system_tag_position_groups(nullable).values():
-        if len(positions) <= 1:
-            continue
-        for prefix in (
-            constants.SYSTEM_TAG_SOURCE_ID_PREFIX,
-            constants.SYSTEM_TAG_RECORD_ID_PREFIX,
-        ):
-            kind = prefix.removeprefix(constants.SYSTEM_TAG_PREFIX)
-            names = [fields[kind] for fields in positions.values() if kind in fields]
-            can_hold_null = len(names) != len(positions) or any(
-                nullable_by_name[name] for name in names
-            )
-            nullable.update(dict.fromkeys(names, can_hold_null))
-    return nullable
-
-
-def sort_system_tag_values(table: "pa.Table") -> "pa.Table":
-    """Sort paired system tag values for columns that share the same provenance path.
-
-    System tag columns come in (source_id, record_id) pairs. Columns that differ
-    only by their canonical position (the final :N) represent streams with the same
-    pipeline_hash that were joined. For commutativity, paired (source_id, record_id)
-    tuples must be sorted together per row so that the result is independent of
-    input order.
-
-    Algorithm:
-    1. Parse each system tag column into (field_type, provenance_path, position)
-    2. Group by provenance_path — source_id and record_id at the same path+position
-       are paired
-    3. For each group with >1 position, sort per-row by (source_id, record_id) tuples
-    4. Assign sorted values back to both columns at each position
-    """
-    sys_tag_cols = [
-        c for c in table.column_names if c.startswith(constants.SYSTEM_TAG_PREFIX)
-    ]
-
-    if not sys_tag_cols:
-        return table
-
-    groups = _system_tag_position_groups(sys_tag_cols)
-    nullable = sorted_system_tag_nullability(
-        {name: table.schema.field(name).nullable for name in sys_tag_cols}
-    )
-
-    source_id_field = constants.SYSTEM_TAG_SOURCE_ID_PREFIX[
-        len(constants.SYSTEM_TAG_PREFIX) :
-    ]
-    record_id_field = constants.SYSTEM_TAG_RECORD_ID_PREFIX[
-        len(constants.SYSTEM_TAG_PREFIX) :
-    ]
-
-    # For each provenance_path group with >1 position, sort paired tuples per row
-    for positions in groups.values():
-        if len(positions) <= 1:
-            continue
-
-        # Sort positions numerically
-        sorted_positions = sorted(positions.keys(), key=int)
-
-        # Collect paired column names for each position
-        paired_cols: list[tuple[str | None, str | None]] = []
-        for pos in sorted_positions:
-            field_map = positions[pos]
-            sid_col = field_map.get(source_id_field)
-            rid_col = field_map.get(record_id_field)
-            paired_cols.append((sid_col, rid_col))
-
-        # Get values for all paired columns
-        sid_values = []
-        rid_values = []
-        for sid_col, rid_col in paired_cols:
-            sid_values.append(
-                table.column(sid_col).to_pylist()
-                if sid_col
-                else [None] * table.num_rows
-            )
-            rid_values.append(
-                table.column(rid_col).to_pylist()
-                if rid_col
-                else [None] * table.num_rows
-            )
-
-        # Sort per row by (source_id, record_id) tuples
-        n_positions = len(sorted_positions)
-        sorted_sid: list[list] = [[] for _ in range(n_positions)]
-        sorted_rid: list[list] = [[] for _ in range(n_positions)]
-
-        for row_idx in range(table.num_rows):
-            row_tuples = [
-                (sid_values[pos_idx][row_idx], rid_values[pos_idx][row_idx])
-                for pos_idx in range(n_positions)
-            ]
-            row_tuples.sort()
-            for pos_idx, (sid_val, rid_val) in enumerate(row_tuples):
-                sorted_sid[pos_idx].append(sid_val)
-                sorted_rid[pos_idx].append(rid_val)
-
-        # Replace columns with sorted values
-        for pos_idx, (sid_col, rid_col) in enumerate(paired_cols):
-            for name, values in (
-                (sid_col, sorted_sid[pos_idx]),
-                (rid_col, sorted_rid[pos_idx]),
-            ):
-                if name is not None:
-                    index = table.schema.get_field_index(name)
-                    field = pa.field(
-                        name, table.schema.field(index).type, nullable=nullable[name]
-                    )
-                    table = table.set_column(
-                        index, field, pa.array(values, type=field.type)
-                    )
-
-    return table
-
-
 def add_source_info(
     table: "pa.Table",
     source_info: str | Collection[str] | None,
@@ -1835,11 +1798,8 @@ def add_source_info(
             [f"{source_val}::{col}" for source_val in base_source],
             type=pa.large_string(),
         )
-        # Source info columns are always computed strings, never null.
         table = table.append_column(
-            pa.field(
-                f"{constants.SOURCE_PREFIX}{col}", pa.large_string(), nullable=False
-            ),
+            source_info_field(f"{constants.SOURCE_PREFIX}{col}", col_source.type),
             col_source,
         )
 

@@ -3,15 +3,12 @@ import inspect
 import logging
 import types as _types
 import typing
-import zlib
 from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import xxhash
 from upath import UPath
 
-from orcapod.logical_types.identifier import logical_type_identifier
 from orcapod.types import ContentHash, PathLike
 from orcapod.utils.canonical_type_names import stabilize_type_names
 
@@ -47,7 +44,7 @@ def canonical_annotation_str(
     Resolves a type that has a logical type in *type_converter* (e.g.
     ``orcapod.File``) to its logical type identifier text
     (``LogicalTypeIdentifier.text``: the Arrow extension name, ``;``, then the
-    extension metadata in hex, e.g. ``"orcapod.file;7b2276657273696f6e223a317d"``)
+    extension metadata in hex, e.g. ``"orcapod.file;7b2276616c75655f68617368223a22736861323536222c2276657273696f6e223a317d"``)
     via ``type_converter.get_logical_type_for_python_type()``, which registers a
     class a factory covers (a dataclass, an ``orcapod.dataclass``, a pydantic
     model) that nothing has registered yet. So an annotation gives the same string
@@ -83,6 +80,8 @@ def canonical_annotation_str(
     if type_converter is not None and isinstance(annotation, type):
         lt = type_converter.get_logical_type_for_python_type(annotation)
         if lt is not None:
+            from orcapod.logical_types.identifier import logical_type_identifier
+
             return logical_type_identifier(lt).text
 
     # Union types (PEP 604 X | Y and typing.Union): sort members for order-independence
@@ -123,102 +122,55 @@ def _to_path(file_path: PathLike) -> Path | UPath:
 
 
 SHA256_ALGORITHM = "sha256"
-_PATH_HASH_ALGORITHM = "hash_path"
-_XXH64_ALGORITHM = "xxh64"
-_CRC32_ALGORITHM = "crc32"
-
-_FIXED_DIGEST_SIZES = {
-    _PATH_HASH_ALGORITHM: 32,
-    _XXH64_ALGORITHM: 8,
-    _CRC32_ALGORITHM: 4,
-}
+SHA256_DIGEST_SIZE = 32
 
 
-def file_hash_digest_size(algorithm: str) -> int:
-    """Return the digest length in bytes of a ``hash_file`` hash made with ``algorithm``.
+def require_file_hash_algorithm(algorithm: object) -> None:
+    """Require the one file hash algorithm, ``sha256``.
+
+    The file content hash carries the label ``sha256``, the name of the digest
+    function applied to the file's bytes. No other algorithm has a defined label,
+    so no other one is accepted (ITL-1155), as the directory hasher accepts none.
 
     Args:
-        algorithm: An algorithm ``hash_file`` accepts (its hashes' label).
-
-    Returns:
-        The exact length of every digest ``hash_file`` returns for ``algorithm``.
+        algorithm: The algorithm name given.
 
     Raises:
-        ValueError: If the algorithm name is unsupported or its digest has no
-            fixed length.
+        ValueError: If ``algorithm`` is not exactly ``"sha256"``; the message names
+            the algorithm given.
     """
-    if algorithm in _FIXED_DIGEST_SIZES:
-        return _FIXED_DIGEST_SIZES[algorithm]
-    try:
-        size = hashlib.new(algorithm).digest_size
-    except (ValueError, TypeError):  # hashlib may use TypeError for an embedded NUL
-        raise ValueError(f"No file hash algorithm named {algorithm!r}") from None
-    if size == 0:  # an extendable-output function (shake_*): no fixed length
+    if (
+        not isinstance(algorithm, str)
+        or str.__eq__(algorithm, SHA256_ALGORITHM) is not True
+    ):
         raise ValueError(
-            f"File hash algorithm {algorithm!r} has no fixed digest length"
+            f"Unsupported file hash algorithm {algorithm!r}: "
+            f"{SHA256_ALGORITHM} is the only file hash algorithm"
         )
-    return size
 
 
-def hash_file(
-    file_path: PathLike, algorithm=SHA256_ALGORITHM, buffer_size=65536
-) -> ContentHash:
-    """Calculate the hash of a file using the specified algorithm.
+def hash_file(file_path: PathLike, *, buffer_size: int = 65536) -> ContentHash:
+    """Calculate the SHA-256 hash of a file's content.
 
     Supports both local ``pathlib.Path`` and remote ``UPath`` objects.
 
     Args:
         file_path: Path to the file to hash.
-        algorithm: Hash algorithm to use — options include:
-            'md5', 'sha1', 'sha256', 'sha512', 'xxh64', 'crc32', 'hash_path'.
         buffer_size: Size of chunks to read from the file at a time.
 
     Returns:
-        A ContentHash with method set to the algorithm name and digest
-        containing the raw hash bytes.
+        A ContentHash with method ``"sha256"`` and digest containing the raw
+        hash bytes.
+
+    Raises:
+        FileNotFoundError: If ``file_path`` is not a file.
     """
     path = _to_path(file_path)
 
     if not path.is_file():
         raise FileNotFoundError(f"The file {file_path} does not exist")
 
-    # Hash the path string itself rather than file content
-    if algorithm == _PATH_HASH_ALGORITHM:
-        hasher = hashlib.sha256()
-        hasher.update(str(file_path).encode("utf-8"))
-        return ContentHash(method=algorithm, digest=hasher.digest())
-
-    if algorithm == _XXH64_ALGORITHM:
-        hasher = xxhash.xxh64()
-        with path.open("rb") as file:
-            while True:
-                data = file.read(buffer_size)
-                if not data:
-                    break
-                hasher.update(data)
-        return ContentHash(method=algorithm, digest=hasher.digest())
-
-    if algorithm == _CRC32_ALGORITHM:
-        crc = 0
-        with path.open("rb") as file:
-            while True:
-                data = file.read(buffer_size)
-                if not data:
-                    break
-                crc = zlib.crc32(data, crc)
-        return ContentHash(
-            method=algorithm,
-            digest=(crc & 0xFFFFFFFF).to_bytes(4, byteorder="big"),
-        )
-
-    try:
-        hasher = hashlib.new(algorithm)
-    except ValueError:
-        valid_algorithms = ", ".join(sorted(hashlib.algorithms_available))
-        raise ValueError(
-            f"Invalid algorithm: {algorithm}. Available algorithms: {valid_algorithms}, xxh64, crc32"
-        )
-
+    hasher = hashlib.sha256()
     with path.open("rb") as file:
         while True:
             data = file.read(buffer_size)
@@ -226,7 +178,7 @@ def hash_file(
                 break
             hasher.update(data)
 
-    return ContentHash(method=algorithm, digest=hasher.digest())
+    return ContentHash(method=SHA256_ALGORITHM, digest=hasher.digest())
 
 
 def _is_in_string(line: str, pos: int) -> bool:

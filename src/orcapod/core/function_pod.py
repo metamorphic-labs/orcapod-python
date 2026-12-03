@@ -5,7 +5,14 @@ import itertools
 import dataclasses
 import logging
 from abc import abstractmethod
-from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Sequence,
+)
 from functools import update_wrapper, wraps
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
@@ -23,6 +30,14 @@ from orcapod.core.data_tags import (
     data_tag_names,
     stream_data_tags,
 )
+from orcapod.core.output_bindings import (
+    OutputBindings,
+    bindings_changed,
+    capture_output_bindings,
+    require_current_bindings,
+    require_current_outputs,
+)
+from orcapod.core.provisional_pods import CONTEXT_FUNCTION_POD, warn_provisional_pod
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
     StreamBase,
@@ -37,7 +52,12 @@ from orcapod.core.streams.view import (
     StreamView,
 )
 from orcapod.core.tracker import DEFAULT_TRACKER_MANAGER
-from orcapod.errors import OrcapodDatabaseError, TypeIdentityError
+from orcapod.errors import (
+    InconsistentSourceError,
+    InputValidationError,
+    OrcapodDatabaseError,
+    TypeIdentityError,
+)
 from orcapod.utils.database_errors import keep_database_error, note_callback_failure
 from orcapod.protocols.core_protocols import (
     ArgumentGroup,
@@ -62,6 +82,7 @@ from orcapod.types import (
     resolve_concurrency,
 )
 from orcapod.utils import arrow_utils, schema_utils
+from orcapod.utils.provisional import note_provisional_use
 
 from datetime import datetime, timezone
 
@@ -74,10 +95,25 @@ from orcapod.hooks import (
     RunStats,
 )
 
+from orcapod.semantic_types._schema_conversion import struct_dicts_for_rows
+
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
+
+
+class AsyncRowInvoker(Protocol):
+    """Call a pod for one row of a streaming async execution."""
+
+    def __call__(
+        self,
+        tag: TagProtocol,
+        data: DataProtocol,
+        *,
+        logger: DataExecutionLoggerProtocol | None,
+        run_id: str | None,
+    ) -> Awaitable[tuple[TagProtocol, DataProtocol | None]]: ...
 
 
 def _executor_supports_concurrent(
@@ -100,6 +136,9 @@ class _FunctionPodBase(TraceableBase):
         config: OrcapodConfig | None = None,
         ctx_arg_name: str | None = None,
     ) -> None:
+        output_schema = data_function.output_data_schema
+        schema_utils.require_names_not_system(output_schema.keys())
+
         super().__init__(
             label=label,
             data_context=data_context,
@@ -122,8 +161,10 @@ class _FunctionPodBase(TraceableBase):
         # Register types for schema validation, excluding ctx (not a data column).
         self.data_context.type_converter.ensure_types_registered_for_schemas(
             self.input_data_schema,
-            data_function.output_data_schema,
+            output_schema,
         )
+        if self._ctx_arg_name is not None:
+            warn_provisional_pod(CONTEXT_FUNCTION_POD)
 
     def computed_label(self) -> str | None:
         """Use the data function's canonical name as the default label."""
@@ -177,10 +218,15 @@ class _FunctionPodBase(TraceableBase):
 
     def identity_structure(self) -> Any:
         if self._ctx_arg_name is not None:
+            note_provisional_use(CONTEXT_FUNCTION_POD)
             return (self.data_function, self._ctx_arg_name)
         return self.data_function
 
     def pipeline_identity_structure(self) -> Any:
+        """Include the parameter that receives the invocation context, when set."""
+        if self._ctx_arg_name is not None:
+            note_provisional_use(CONTEXT_FUNCTION_POD)
+            return (self.data_function, self._ctx_arg_name)
         return self.data_function
 
     def _build_invocation_context(
@@ -358,13 +404,19 @@ class _FunctionPodBase(TraceableBase):
         Returns:
             A ``(tag, output_data)`` tuple; ``output_data`` is ``None`` if
             the function filters the data out.
+
+        Raises:
+            InputValidationError: If a returned data column uses a reserved name.
         """
         extra: dict[str, Any] = {}
         if self._ctx_arg_name is not None:
             extra[self._ctx_arg_name] = self._build_invocation_context(
                 tag, data, run_id=run_id
             )
-        return tag, self.data_function.call(data, logger=logger, **extra)
+        output = self.data_function.call(data, logger=logger, **extra)
+        if output is not None:
+            schema_utils.require_names_not_system(output.keys())
+        return tag, output
 
     async def async_process_data(
         self,
@@ -389,13 +441,19 @@ class _FunctionPodBase(TraceableBase):
         Returns:
             A ``(tag, output_data)`` tuple; ``output_data`` is ``None`` if
             the function filters the data out.
+
+        Raises:
+            InputValidationError: If a returned data column uses a reserved name.
         """
         extra: dict[str, Any] = {}
         if self._ctx_arg_name is not None:
             extra[self._ctx_arg_name] = self._build_invocation_context(
                 tag, data, run_id=run_id
             )
-        return tag, await self.data_function.async_call(data, logger=logger, **extra)
+        output = await self.data_function.async_call(data, logger=logger, **extra)
+        if output is not None:
+            schema_utils.require_names_not_system(output.keys())
+        return tag, output
 
     def add_post_run_hook(self, hook: PostRunHook) -> None:
         """Register a post-run hook on this pod.
@@ -640,6 +698,7 @@ class _FunctionPodBase(TraceableBase):
             *streams: Input streams to handle.
         """
         # handle multiple input streams
+        require_current_outputs(*streams)
         if len(streams) == 0:
             raise ValueError("At least one input stream is required")
         elif len(streams) > 1:
@@ -648,6 +707,10 @@ class _FunctionPodBase(TraceableBase):
             joined_stream = multi_stream_handler.process(*streams)
             return joined_stream
         return streams[0]
+
+    def _async_row_invoker(self) -> AsyncRowInvoker:
+        """Create the per-row invoker for one streaming async execution."""
+        return self._async_invoke_with_hooks
 
     async def async_execute(
         self,
@@ -690,6 +753,7 @@ class _FunctionPodBase(TraceableBase):
             max_concurrency = resolve_concurrency(self.pod_config, pipeline_config)
             obs = observer if observer is not None else NoOpObserver()
             pod_label = self.label
+            invoke = self._async_row_invoker()
 
             sem = (
                 asyncio.Semaphore(max_concurrency)
@@ -701,7 +765,7 @@ class _FunctionPodBase(TraceableBase):
                 obs.on_data_start(pod_label, tag, data)
                 pkt_logger = obs.create_data_logger(tag, data)
                 try:
-                    out_tag, result_data = await self._async_invoke_with_hooks(
+                    out_tag, result_data = await invoke(
                         tag, data, logger=pkt_logger, run_id=run_id
                     )
                 except OrcapodDatabaseError as exc:
@@ -851,7 +915,12 @@ class _FunctionPodBase(TraceableBase):
             # The select is Orcapod's own step: the data-tags it turns into
             # plain tags are not reported (ITL-1023).
             with materialization_diagnostic_off():
-                input_stream = SelectDataColumns(columns=kept)(input_stream)
+                try:
+                    input_stream = SelectDataColumns(columns=kept)(input_stream)
+                except InconsistentSourceError as exc:
+                    raise InconsistentSourceError(
+                        f"While capturing step {label or self.label!r}: {exc}"
+                    ) from exc
         if fall_through_pod is not None and data_tags:
             return FallThroughPod(fall_through_pod, data_tags).process(
                 input_stream, label=label
@@ -906,6 +975,7 @@ class FunctionPod(_FunctionPodBase):
         version: str = "v0.0",
         pod_config: PodConfig | None = None,
         label: str | None = None,
+        data_context: str | contexts.DataContext | None = None,
         **kwargs: Any,
     ) -> "FunctionPod":
         """Construct a ``FunctionPod`` directly from a callable.
@@ -925,6 +995,7 @@ class FunctionPod(_FunctionPodBase):
             version: Version string (default ``"v0.0"``, as for every entry point).
             pod_config: Optional per-pod config.
             label: Optional display label.
+            data_context: Context for both the pod and its data function.
             **kwargs: Forwarded to ``_FunctionPodBase.__init__``.
 
         Returns:
@@ -936,12 +1007,15 @@ class FunctionPod(_FunctionPodBase):
             function_name=name or getattr(fn, "__name__", "unknown"),
             version=version,
             label=label,
+            data_context=data_context,
+            _ctx_arg_name=ctx_arg_name,
         )
         return cls(
             data_function=data_function,
             pod_config=pod_config,
             ctx_arg_name=ctx_arg_name,
             label=label,
+            data_context=data_context,
             **kwargs,
         )
 
@@ -962,6 +1036,8 @@ class FunctionPod(_FunctionPodBase):
         Returns:
             A ``FunctionPodStream`` wrapping the computation.
         """
+        if self._ctx_arg_name is not None:
+            note_provisional_use(CONTEXT_FUNCTION_POD)
         logger.debug("Invoking kernel %s on streams: %s", self, streams)
 
         input_stream = self.handle_input_streams(*streams)
@@ -976,7 +1052,7 @@ class FunctionPod(_FunctionPodBase):
             input_stream=input_stream,
             label=label,
         )
-        return output_stream
+        return output_stream._mark_recorded(self.tracker_manager)
 
     def __call__(
         self,
@@ -1132,6 +1208,55 @@ def _no_content_hashes() -> pa.Array[Any]:
     return pa.array([], type=pa.large_string())
 
 
+def _token_rows(rows: "Sequence[pa.Table]") -> pa.Table:
+    """Put the one-row source-info tables of a stream's rows under one another.
+
+    Every column keeps the Arrow type its rows carry. A row that has no column for
+    a token another row has (a row built from values without that token) gets a
+    null there.
+
+    Args:
+        rows: One table of ``_source_*`` columns per row, in row order.
+
+    Returns:
+        The table of every row's source-info columns, in first-seen column order,
+        every field nullable.
+
+    Raises:
+        InputValidationError: If any two rows declare different types for a token,
+            including the metadata or nullability of any nested item field.
+    """
+    types: dict[str, pa.DataType] = {}
+    for row in rows:
+        for field in row.schema:
+            expected = types.setdefault(field.name, field.type)
+            if not expected.equals(field.type, check_metadata=True):
+                raise InputValidationError(
+                    f"Function output rows disagree on token {field.name!r}: "
+                    f"{arrow_utils.describe_arrow_type(expected)} vs "
+                    f"{arrow_utils.describe_arrow_type(field.type)}."
+                )
+    schema = pa.schema(
+        [arrow_utils.source_info_field(name, kind) for name, kind in types.items()]
+    )
+    tables = []
+    for row in rows:
+        if row.schema.equals(schema, check_metadata=True):
+            tables.append(row)
+            continue
+        columns = dict(zip(row.column_names, row.columns, strict=True))
+        tables.append(
+            pa.Table.from_arrays(
+                [
+                    columns[name] if name in columns else pa.nulls(row.num_rows, kind)  # pyright: ignore[reportCallIssue, reportArgumentType]  # pyarrow takes any type; the stubs say an extension type
+                    for name, kind in types.items()
+                ],
+                schema=schema,
+            )
+        )
+    return pa.concat_tables(tables)
+
+
 class FunctionPodStream(StreamBase):
     """Recomputable stream wrapping a data function."""
 
@@ -1168,6 +1293,7 @@ class FunctionPodStream(StreamBase):
         # arrived is compared at the end.
         self._reset_generation = 0
         self._input_state: tuple[object, ...] | None = None
+        self._input_bindings: OutputBindings = ()
 
     @property
     def producer(self) -> PodProtocol:
@@ -1188,6 +1314,7 @@ class FunctionPodStream(StreamBase):
         return (self._input_stream,)
 
     def identity_structure(self) -> Any:
+        require_current_outputs(self._input_stream)
         return (
             self._function_pod,
             self._function_pod.argument_symmetry((self._input_stream,)),
@@ -1231,6 +1358,7 @@ class FunctionPodStream(StreamBase):
         is not a change of this stream's content, so its modified time stays.
         """
         if self._needs_iterator:
+            self._input_bindings = capture_output_bindings(self._input_stream)
             self._cached_input_iterator = enumerate(self._input_stream.iter_data())
             self._needs_iterator = False
         elif self._input_interrupted:
@@ -1251,8 +1379,9 @@ class FunctionPodStream(StreamBase):
         may mix two states of its input. A stream reading this one then sees an unknown
         time and is stale as well, however far down the chain it is.
         """
+        require_current_outputs(self._input_stream)
         own_time = self._modified_time
-        if own_time is None:
+        if own_time is None or bindings_changed(self._input_bindings):
             return None
         for upstream_time in (
             self._input_stream.last_modified,
@@ -1311,6 +1440,8 @@ class FunctionPodStream(StreamBase):
         stale when it, an upstream or its pod has no modified time or an upstream or its
         pod is newer (``StreamBase.is_stale``).
         """
+        if bindings_changed(self._input_bindings):
+            return True
         if self._input_state is None:
             return super().is_stale
         current = self._current_input_state()
@@ -1326,6 +1457,7 @@ class FunctionPodStream(StreamBase):
     def clear_cache(self) -> None:
         """Discard all in-memory cached state."""
         self._reset_generation += 1
+        self._input_bindings = ()
         self._input_state = None
         self._cached_input_iterator = None
         self._needs_iterator = True
@@ -1339,9 +1471,22 @@ class FunctionPodStream(StreamBase):
         return self.iter_data()
 
     def iter_data(self) -> Iterator[tuple[TagProtocol, DataProtocol]]:
+        require_current_outputs(self._input_stream)
         if self.is_stale:
             self.clear_cache()
         self._ensure_iterator()
+        bindings = self._input_bindings
+        rows = self._iter_cached_and_pending()
+        if not bindings:
+            yield from rows
+            return
+        for row in rows:
+            require_current_bindings(bindings)
+            yield row
+        require_current_bindings(bindings)
+
+    def _iter_cached_and_pending(self) -> Iterator[tuple[TagProtocol, DataProtocol]]:
+        """Compute any pending input or read the complete cache."""
         if self._cached_input_iterator is not None:
             if _executor_supports_concurrent(self._function_pod.data_function):
                 yield from self._iter_data_concurrent()
@@ -1545,22 +1690,43 @@ class FunctionPodStream(StreamBase):
                 {**tag_schema, **data_schema}, self.data_context.type_converter
             )
         tag_tables: list[pa.Table] = []
+        token_tables: list[pa.Table] = []
         all_data = []
         data_schema = None
         # A data-tag that falls through the pod is one column: it is laid
         # out from the tags, with its exact Arrow type, never converted from its
         # Python value (ITL-1023).
         shared: set[str] = set()
+        source_prefix = constants.SOURCE_PREFIX
         for tag, data in pairs:
             if data_schema is None:
                 shared = set(tag.keys()) & set(data.keys())
                 data_schema = data.arrow_schema(all_info=True)
-                data_schema = pa.schema(f for f in data_schema if f.name not in shared)
+                data_schema = pa.schema(
+                    f
+                    for f in data_schema
+                    if f.name not in shared and not f.name.startswith(source_prefix)
+                )
             # Tags are passed through untouched: each row's own Arrow table keeps
             # the input's tag types, a logical type included (ITL-928).
             tag_tables.append(tag.as_table(columns={"system_tags": True}))
+            # So are the source-info tokens: each row's own token columns, with
+            # the types the row carries, never converted from their Python
+            # values (ITL-1491).
+            row_table = data.as_table(columns={"source": True})
+            token_tables.append(
+                row_table.select(
+                    [n for n in row_table.column_names if n.startswith(source_prefix)]
+                )
+            )
             row = data.as_dict(all_info=True)
-            all_data.append({k: v for k, v in row.items() if k not in shared})
+            all_data.append(
+                {
+                    k: v
+                    for k, v in row.items()
+                    if k not in shared and not k.startswith(source_prefix)
+                }
+            )
 
         # TODO: re-verify the implemetation of this conversion
         converter = self.data_context.type_converter
@@ -1568,18 +1734,20 @@ class FunctionPodStream(StreamBase):
         # The data columns have declared types: convert each value as its column's
         # type, never as the type the value happens to have. A subclass instance
         # returned for a base-class column is then refused instead of being stored
-        # as the base without its own fields (ITL-972). Only the remaining columns
-        # (meta, source info) are typed from their values.
+        # as the base without its own fields (ITL-972). Only the meta columns are
+        # typed from their values.
         python_schema = dict(infer_python_schema_from_pylist_data(all_data))
         python_schema.update(self.output_schema()[1])
-        struct_data = converter.python_dicts_to_struct_dicts(
-            all_data, python_schema=python_schema
+        struct_data = struct_dicts_for_rows(
+            converter, all_data, python_schema=python_schema
         )
         all_tags_as_tables = arrow_utils.concat_tables_by_name(tag_tables)
         all_data_as_tables: pa.Table = pa.Table.from_pylist(
             struct_data, schema=data_schema
         )
-        return arrow_utils.hstack_tables(all_tags_as_tables, all_data_as_tables)
+        return arrow_utils.hstack_tables(
+            all_tags_as_tables, all_data_as_tables, _token_rows(token_tables)
+        )
 
     def as_table(
         self,
@@ -1587,6 +1755,7 @@ class FunctionPodStream(StreamBase):
         columns: ColumnConfig | dict[str, Any] | None = None,
         all_info: bool = False,
     ) -> pa.Table:
+        require_current_outputs(self._input_stream)
         # A stale cache is cleared before any of it is used: the table and the content
         # hashes are then built from the same rows, and they are the current ones
         # (ITL-1045). ``iter_data`` clears a stale cache too, but only after the
@@ -1634,6 +1803,7 @@ class FunctionPodStream(StreamBase):
         tag order ("the rows it has", not the first ``n`` of the whole result in tag
         order). See ``StreamBase.head``.
         """
+        require_current_outputs(self._input_stream)
         check_head_size(n)
         config = ColumnConfig.handle_config(columns, all_info=all_info)
         # Sorting needs every row held, not only the first n: read them all (in memory).
@@ -1836,6 +2006,8 @@ def function_pod(
         function_name: Name of the function pod; defaults to ``func.__name__``.
         version: Version string for the data function.
         label: Optional label for tracking.
+        ctx_arg: Name of the invocation context parameter. The pod uses this
+            name for injection and the decorator cache uses it to scope results.
         result_database: Optional database for data-level caching
             (wraps the data function in ``CachedDataFunction``).
         pod_cache_database: Optional database for pod-level caching
@@ -1852,6 +2024,7 @@ def function_pod(
     """
 
     def decorator(func: Callable) -> CallableWithPodProtocol:
+        """Build the pod and give its decorator cache the same context parameter."""
         if func.__name__ == "<lambda>":
             raise ValueError("Lambda functions cannot be used with function_pod")
 
@@ -1862,6 +2035,7 @@ def function_pod(
             version=version,
             label=label,
             executor=executor,
+            _ctx_arg_name=ctx_arg,
             **kwargs,
         )
 
@@ -1870,6 +2044,7 @@ def function_pod(
             data_function = CachedDataFunction(
                 data_function,
                 result_database=result_database,
+                context_parameter=ctx_arg,
             )
 
         # Create a simple typed function pod
@@ -2190,7 +2365,7 @@ class FallThroughPod(WrappedFunctionPod):
         )
         return FunctionPodStream(
             function_pod=self, input_stream=input_stream, label=label
-        )
+        )._mark_recorded(self.tracker_manager)
 
     def process_data(
         self,

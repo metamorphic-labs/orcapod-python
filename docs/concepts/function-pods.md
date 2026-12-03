@@ -36,7 +36,7 @@ Key points:
   `OutputTypeError`): to keep the value, declare an output key with its type (a return
   annotation or `output_schema`), or return nothing. Such a pod is
   limited for now: in a job its rows fail, over data-tags and before an operator it
-  raises (ITL-1260); for a function run for its effect, use a `SideEffectPod`. An
+  raises (ITL-1260). For a function run for its effect, use a provisional `SideEffectPod`. An
   output that may be
   missing is not "no outputs": it is one output key typed `T | None`, and a returned
   `None` is stored as a null.
@@ -209,10 +209,11 @@ untouched.
 ## Return values must match the declared type
 
 Each value the function returns is checked against its declared output type before it is
-stored or hashed. A `float` returned for an output declared `int` is rejected; it is not
-truncated. The `OutputTypeError` names the function, the output, the declared type and the
-type of the value (never the value itself, which stays on the error's `value` attribute),
-and says what to return instead:
+stored or hashed. An explicit `output_schema` supplies the type for each output it declares.
+For any other output, the type comes from the return annotation. Returning a `float`
+for an output declared `int` raises `OutputTypeError`. The error names the function,
+the output, the declared type and the type of the value. The value itself stays on the
+error's `value` attribute. The error also says what to return instead.
 
 ```python
 from orcapod.errors import OutputTypeError
@@ -283,6 +284,22 @@ typed `dict[str, set[int]]`), raises `NestedTypeNotStorableError` naming the par
 output (ITL-1150). The same types are faithful as a column, inside a list, and as a field of a
 dataclass, an `orcapod.dataclass` or a pydantic model: hold such a value in a dataclass
 field, or declare the plain type (`dict[str, list[int]]`).
+
+A Python declaration of a dictionary key or set element as `np.float32` or
+`np.float16` raises `NarrowFloatKeyError` when the pod is defined (ITL-1591).
+The check follows nested Python types, including the stored fields of user classes.
+Two distinct values can narrow to the same stored value and lose an entry. Declare
+the key or element as `float` to retain double precision. Narrow floats are supported
+as plain values, list elements and dictionary values.
+
+The same check applies when a source, stream input slot or `Data` declares a Python
+schema. Arrow tables and Arrow schemas use the existing Arrow conversion path.
+A narrow-float key or set element arriving as Arrow data can still lose an entry.
+
+A pod definition can declare a set of user classes stored as structs. When the first
+returned value is converted to native set storage, Orcapod 0.4.0 reports an
+`OutputTypeError` for that output. Use `list[T]` to return these values, including inside
+other types.
 
 Outputs are validated against the declared storage schema immediately, and accepted numeric
 exceptions are normalized so downstream pods, hashes and stored rows see the same value.
@@ -383,7 +400,7 @@ try:
     list(end_naive.pod(sessions).iter_data())
 except OutputTypeError as err:
     print(err)
-# Function 'end_naive' returned datetime.datetime for output 'ended', which is declared datetime.datetime: Naive datetime (no timezone info) is not supported under the current 'strict' timezone policy: a datetime is stored as an instant, in UTC, and a value without a time zone names no instant. The output does not conform. Use a timezone-aware datetime: attach the time zone its wall time is in, e.g. value.replace(tzinfo=timezone.utc) when it is UTC or value.replace(tzinfo=ZoneInfo("Europe/Berlin")) for another zone (value.astimezone() takes this machine's local time zone).
+# Function 'end_naive' returned datetime.datetime for output 'ended', which is declared datetime.datetime: Naive datetimes are refused because storing an instant in UTC requires a time zone. The output does not conform. Attach the time zone of the wall time. Use value.replace(tzinfo=timezone.utc) when it is UTC or value.replace(tzinfo=ZoneInfo("Europe/Berlin")) for another zone (value.astimezone() takes this machine's local time zone).
 
 @function_pod(output_keys="ended")
 def end(started: datetime) -> datetime:
@@ -655,9 +672,11 @@ of a notebook cell it is shown as a table; `print` shows the same as text. The j
 `job.last_run`. The results themselves are read from `job.nodes`, as above.
 
 The computed and from-store counts describe the work each node actually did in that run.
-In an async run, equal inputs can arrive from different sources before a result is
-available. Several rows may compute it concurrently, while later arrivals can reuse it.
-Scheduling can change which nodes get credit for computing or reusing a result.
+In an async run, equal inputs arriving during a call wait for it to finish. After a
+successful call, each waiting row looks up the input in the result store, as it would
+in a sync run. If the lookup misses or the call fails or is cancelled, the row makes
+its own attempt. Scheduling can change which result a lookup finds when several
+callers write to a shared result table.
 
 Running the same job again computes nothing new, and the summary says so:
 
@@ -1016,7 +1035,39 @@ re-run would fail at the same row. Both orchestrators handle these rows the same
 This is the contract for now. An opt-in mode that tolerates database failures may be added
 later.
 
+### Functions that take the invocation context
+
+!!! warning "Provisional"
+    In 0.4.0, function pods that take the invocation context (`ctx_arg`) are provisional.
+    Their identity, when they are called, and where their results are stored may change
+    in a later version. Stored tables at the pod and downstream may move, and a side
+    effect may be repeated once after an upgrade.
+
+Set `ctx_arg` to the parameter that receives the invocation context. The parameter
+is supplied by Orcapod and needs no input column.
+
+```python
+from orcapod import InvocationContext, function_pod
+
+reports = []
+
+@function_pod(output_keys="rounded_weight", ctx_arg="ctx")
+def report_weight(weight: float, ctx: InvocationContext) -> int:
+    rounded = round(weight)
+    reports.append((ctx.invocation_hash, rounded))  # stands for sending a report
+    return rounded
+```
+
+See [Sharing function results between jobs](pipeline-job.md#sharing-function-results-between-jobs) for when a job
+calls the function.
+
 ### Side effects in a job: delivered by a run, never by a read
+
+!!! warning "Provisional"
+    In 0.4.0, `SideEffectPod` and its decorators are provisional: the pod's identity,
+    when it delivers, and the layout of its delivery log may change in a later version.
+    Stored tables at the pod and downstream may move, and a delivery may be repeated once
+    after an upgrade.
 
 A `SideEffectPod` (or `side_effect_pod`, `sink_pod`, `tap_pod`) calls its function for every
 row for what the call does outside Orcapod (send an email, write a file) and passes the row
@@ -1133,7 +1184,7 @@ from that database, and no rows under that key is an empty result, not an error.
   returns them; sort them if order matters. `as_source()` selects the most recent
   readable version per lineage. The node itself (`as_table()`, `iter_data()`,
   `head()`) is empty: it has not run in this process.
-- Operators (a join, a filter) store outputs only when caching is enabled, under `odb_v2`.
+- Operators (a join, a filter) store outputs only when caching is enabled, under `odb_v3`.
   The saved file does not record an operator's cache mode (follow-up ITL-977), so attach a
   loaded operator node in `CacheMode.REPLAY` to read the rows its run stored:
   `loaded.nodes["joined"].attach_databases(pipeline_database=store.at("<job name>"),
@@ -1323,7 +1374,22 @@ for tag, data in count_rows.pod(readings):
 
 ### A `None` inside a container
 
-A `None` inside a list, a set, a dict value or a class field is accepted where its type is
+In data context v1, top-level `T` and `T | None` are distinct. Inside a column, Python
+declarations produce nullable Arrow fields. For example, `list[int]` and
+`list[int | None]` produce the same Arrow type. A function with a `list[int]` parameter
+can receive a list containing `None` from a source or datagram. An explicit Arrow
+non-null item flag is preserved by the source.
+
+The declared output type constrains values at every depth. For example, a pod with
+`-> list[int]` that returns `[1, None]` raises `OutputTypeError` naming the nested
+position. If its explicit `output_schema` declares that output as `list[int | None]`,
+the pod stores the list with the missing item. A declared `set[int]` similarly rejects
+`{None}`, while `set[int | None]` accepts it. Fixed and heterogeneous tuples are
+unsupported as a single pod output. A tuple annotation can describe several separate
+outputs.
+
+When the position admits `None`, it can be stored and read in a list, a set, a dict
+value or a class field where its type is
 a scalar (`int`, `float`, `str`, `bool`, `bytes`, `datetime`, ...) or a class of your own
 (a dataclass, an `orcapod.dataclass` or a pydantic model): `list[int | None]`,
 `dict[str, float | None]`, `list[MyData | None]` and a field `x: int | None` store and read

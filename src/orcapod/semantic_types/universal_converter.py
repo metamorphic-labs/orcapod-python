@@ -17,12 +17,15 @@ import logging
 import types
 import typing
 from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
+from functools import cache
 
 # Handle generic types
-from typing import TYPE_CHECKING, Any, TypedDict, get_args, get_origin
+from typing import TYPE_CHECKING, Any, TypedDict, cast, get_args, get_origin
 
 import pyarrow as pa
+from typing_extensions import TypeAliasType
 
 from orcapod.contexts import DataContext, resolve_context
 from orcapod.errors import (
@@ -30,6 +33,7 @@ from orcapod.errors import (
     InstantOutOfRangeError,
     NaiveDatetimeError,
     NotADatetimeError,
+    RepeatedDictKeyError,
     SubMicrosecondDatetimeError,
     UnsupportedValueError,
 )
@@ -44,20 +48,28 @@ from orcapod.semantic_types.nested_none import (
     unrestorable_none_error,
     with_context,
 )
+from orcapod.semantic_types.narrow_float_keys import (
+    require_python_schema_without_narrow_float_keys,
+)
 from orcapod.semantic_types.nested_storage import (
     NestedTypeNotStorableError,
+    UserClassSetNotStorableError,
     require_storable_in_struct_field,
 )
 from orcapod.semantic_types.type_inference import infer_python_schema_from_pylist_data
 from orcapod.types import DataType, Schema, SchemaLike
 from orcapod.utils import arrow_utils
+from orcapod.utils.deferred_types import qualified_name
 
 if TYPE_CHECKING:
-    from orcapod.logical_types.registry import LogicalTypeRegistry
+    from orcapod.hashing.semantic_hashing.type_handler_registry import (
+        PythonTypeHandlerRegistry,
+    )
     from orcapod.logical_types.protocols import (
         LogicalTypeFactoryProtocol,
         LogicalTypeProtocol,
     )
+    from orcapod.logical_types.registry import LogicalTypeRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -172,6 +184,89 @@ def _is_optional_type(python_type: DataType) -> bool:
     return False
 
 
+def _unwrapped_set_element(annotation: DataType) -> type | None:
+    """Find the concrete class behind a set element's transparent wrappers."""
+    if get_origin(annotation) is not set or len(args := get_args(annotation)) != 1:
+        return None
+
+    element = args[0]
+    seen: set[int] = set()
+    while not isinstance(element, type):
+        if id(element) in seen:
+            return None
+        seen.add(id(element))
+        origin = get_origin(element)
+        if origin is typing.Annotated:
+            element = get_args(element)[0]
+        elif isinstance(element, typing.NewType):
+            element = element.__supertype__
+        elif isinstance(
+            element, (TypeAliasType, getattr(typing, "TypeAliasType", TypeAliasType))
+        ):
+            try:
+                element = element.__value__
+            except NameError:
+                return None
+        elif origin in (typing.Union, types.UnionType):
+            args = get_args(element)
+            if len(args) != 2 or type(None) not in args:
+                return None
+            element = args[1] if args[0] is type(None) else args[0]
+        else:
+            return None
+    return element
+
+
+def _has_struct_list_storage(arrow_type: pa.DataType) -> bool:
+    storage = (
+        arrow_type.storage_type
+        if isinstance(arrow_type, pa.ExtensionType)
+        else arrow_type
+    )
+    return isinstance(storage, (pa.ListType, pa.LargeListType)) and pa.types.is_struct(
+        cast(pa.DataType, storage.value_type)
+    )
+
+
+def _is_native_struct_set(arrow_type: pa.DataType) -> bool:
+    return (
+        isinstance(arrow_type, pa.ExtensionType)
+        and arrow_type.extension_name.startswith("set[")
+        and _has_struct_list_storage(arrow_type)
+    )
+
+
+@dataclass(frozen=True)
+class _NativeSetWriter:
+    """Keep the original encoder for destinations that store a different type."""
+
+    encode: Callable[[Any], Any]
+    refusal: Callable[[], str | None]
+
+    def __call__(self, value: Any) -> Any:
+        encoded = self.encode(value)
+        if (
+            isinstance(value, set)
+            and value
+            and (message := self.refusal()) is not None
+            and any(item is not None for item in encoded)
+        ):
+            raise UserClassSetNotStorableError(message) from None
+        return encoded
+
+
+def _converter_for_arrow_field(
+    converter: Callable[[Any], Any], schema: pa.Schema, name: str
+) -> Callable[[Any], Any]:
+    """Select the native set guard using the destination, preserving the Python plan."""
+    if isinstance(converter, _NativeSetWriter) and (
+        schema.get_field_index(name) < 0
+        or not _is_native_struct_set(schema.field(name).type)
+    ):
+        return converter.encode
+    return converter
+
+
 def storable_instant(value: object, timezone_policy: str) -> datetime:
     """Return ``value`` as a ``datetime`` column holds it, or refuse it (ITL-1268).
 
@@ -278,6 +373,13 @@ class UniversalTypeConverter:
         # Cache for type mappings
         self._python_to_arrow_types: dict[DataType, pa.DataType] = {}
         self._arrow_to_python_types: dict[pa.DataType, DataType] = {}
+
+    def validate_configured_value_handlers(
+        self, handlers: PythonTypeHandlerRegistry
+    ) -> None:
+        """Check this converter's configured logical types against the handlers."""
+        if self._logical_type_registry is not None:
+            self._logical_type_registry.validate_configured_value_handlers(handlers)
 
     @classmethod
     def get_native_python_types(cls) -> frozenset[type]:
@@ -541,7 +643,7 @@ class UniversalTypeConverter:
                 )
 
             # Factory dispatch via MRO walk
-            factory = self._find_factory_for_class(annotation)
+            factory = self.get_logical_type_factory_for_python_class(annotation)
             if factory is None:
                 raise TypeError(
                     f"No LogicalType or LogicalTypeFactory registered for {annotation!r}. "
@@ -635,14 +737,14 @@ class UniversalTypeConverter:
             existing = lt
         return existing.get_arrow_extension_type()
 
-    def _find_factory_for_class(
+    def get_logical_type_factory_for_python_class(
         self,
         python_type: type,
     ) -> "LogicalTypeFactoryProtocol | None":
-        """Find the most-specific registered factory for ``python_type``.
+        """Find the write-side factory for ``python_type`` without building its codec.
 
-        Walks ``python_type.__mro__`` and returns the first factory in
-        ``_python_class_factories`` whose ``supports_class(python_type)`` returns True.
+        Used when there is no registered logical type for the class. Walks the
+        class MRO and uses the first factory that supports the class.
         Falls back to an ``issubclass`` scan for ABC-registered factories.
 
         Args:
@@ -651,6 +753,8 @@ class UniversalTypeConverter:
         Returns:
             The matching ``LogicalTypeFactoryProtocol``, or ``None`` if none found.
         """
+        if self._logical_type_registry is None:
+            return None
         factories = self._logical_type_registry._python_class_factories
 
         # MRO walk — most-specific base first
@@ -1078,6 +1182,11 @@ class UniversalTypeConverter:
         (Optional[T]) maps to ``nullable=True``; plain ``T`` maps to
         ``nullable=False``.  This uses caches for type conversion.
         """
+        require_python_schema_without_narrow_float_keys(python_schema, self)
+        return self._python_schema_to_arrow_schema(python_schema)
+
+    def _python_schema_to_arrow_schema(self, python_schema: SchemaLike) -> pa.Schema:
+        """Convert types already known to the caller."""
         fields = []
         for field_name, python_type in python_schema.items():
             try:
@@ -1272,20 +1381,76 @@ class UniversalTypeConverter:
         self,
         python_dicts: list[dict[str, Any]],
         python_schema: SchemaLike | None = None,
+        *,
+        _explicit_arrow_schema: pa.Schema | None = None,
     ) -> list[dict[str, Any]]:
         """
         Convert a list of Python dictionaries to Arrow compatible list of structural dicts.
 
         This uses the main conversion logic and caches results for performance.
         """
+        if python_schema is not None:
+            require_python_schema_without_narrow_float_keys(python_schema, self)
+        return self._python_dicts_to_struct_dicts(
+            python_dicts, python_schema, _explicit_arrow_schema=_explicit_arrow_schema
+        )
+
+    def _python_dicts_to_struct_dicts(
+        self,
+        python_dicts: list[dict[str, Any]],
+        python_schema: SchemaLike | None = None,
+        *,
+        _explicit_arrow_schema: pa.Schema | None = None,
+    ) -> list[dict[str, Any]]:
+        """Convert rows under an existing or inferred schema."""
         if python_schema is None:
             python_schema = infer_python_schema_from_pylist_data(python_dicts)
 
         # prepare a LUT of converters from Python to Arrow-compatible data type
-        converters = {
-            field_name: self.get_python_to_arrow_converter(python_type)
-            for field_name, python_type in python_schema.items()
-        }
+        converters = {}
+        for field_name, python_type in python_schema.items():
+            try:
+                converter = self.get_python_to_arrow_converter(python_type)
+            except ValueError:
+                # A supplied schema can identify native set storage when normal
+                # resolution rejects an unregistered or wrapped annotation.
+                if (
+                    self._logical_type_registry is None
+                    or _explicit_arrow_schema is None
+                    or get_origin(python_type) is not set
+                ):
+                    raise
+                if _explicit_arrow_schema.get_field_index(
+                    field_name
+                ) < 0 or not _is_native_struct_set(
+                    arrow_type := _explicit_arrow_schema.field(field_name).type
+                ):
+                    raise
+                for record in python_dicts:
+                    value = record.get(field_name)
+                    if isinstance(value, set) and any(
+                        item is not None for item in value
+                    ):
+                        element = _unwrapped_set_element(python_type)
+                        if element is None or any(
+                            item is not None and not isinstance(item, element)
+                            for item in value
+                        ):
+                            break
+                        writer = self._native_set_writer(
+                            python_type, arrow_type, lambda item: item
+                        )
+                        try:
+                            _ = writer(value)
+                        except UserClassSetNotStorableError as exc:
+                            raise with_context(f"Column {field_name!r}", exc) from exc
+                        break
+                raise
+            if _explicit_arrow_schema is not None:
+                converter = _converter_for_arrow_field(
+                    converter, _explicit_arrow_schema, field_name
+                )
+            converters[field_name] = converter
 
         converted_data = []
         for record in python_dicts:
@@ -1299,6 +1464,8 @@ class UniversalTypeConverter:
                         raise CanonicalOrderError(
                             f"Column {field_name!r}: {exc}"
                         ) from exc
+                    except UserClassSetNotStorableError as exc:
+                        raise with_context(f"Column {field_name!r}", exc) from exc
                     except UnsupportedValueError as exc:
                         # The value's own type cannot say which column it was in.
                         raise UnsupportedValueError(
@@ -1370,7 +1537,22 @@ class UniversalTypeConverter:
         Returns:
             A PyArrow ``Table`` containing the converted data.
         """
+        if python_schema is not None:
+            require_python_schema_without_narrow_float_keys(python_schema, self)
+        return self._python_dicts_to_arrow_table(
+            python_dicts, python_schema, arrow_schema
+        )
+
+    def _python_dicts_to_arrow_table(
+        self,
+        python_dicts: list[dict[str, Any]],
+        python_schema: SchemaLike | None = None,
+        arrow_schema: pa.Schema | None = None,
+    ) -> pa.Table:
+        """Materialize rows under an existing or inferred schema."""
+        explicit_arrow_schema = None
         if python_schema is not None and arrow_schema is not None:
+            explicit_arrow_schema = arrow_schema
             logger.warning(
                 "Both Python and Arrow schemas are provided. If they are not compatible, this may lead to unexpected behavior."
             )
@@ -1387,7 +1569,7 @@ class UniversalTypeConverter:
             # a no-op for primitives and already-registered types.
             assert python_schema is not None, "Python schema should not be None here"
             self.ensure_types_registered_for_schemas(python_schema)
-            arrow_schema = self.python_schema_to_arrow_schema(python_schema)
+            arrow_schema = self._python_schema_to_arrow_schema(python_schema)
 
         if python_schema is None:
             assert arrow_schema is not None, (
@@ -1395,8 +1577,10 @@ class UniversalTypeConverter:
             )
             python_schema = self.arrow_schema_to_python_schema(arrow_schema)
 
-        struct_dicts = self.python_dicts_to_struct_dicts(
-            python_dicts, python_schema=python_schema
+        struct_dicts = self._python_dicts_to_struct_dicts(
+            python_dicts,
+            python_schema=python_schema,
+            _explicit_arrow_schema=explicit_arrow_schema,
         )
 
         # TODO: add more helpful message here
@@ -1410,26 +1594,48 @@ class UniversalTypeConverter:
 
         This uses the main conversion logic and caches results for performance.
         """
-        # Prepare converters for each field
-        converters = {
+        converters = self._arrow_to_python_converters_of(arrow_table.schema)
+        return [
+            _python_values(row.items(), converters) for row in arrow_table.to_pylist()
+        ]
+
+    def arrow_row_converter(
+        self, arrow_schema: pa.Schema
+    ) -> Callable[[pa.Table], dict[str, Any]]:
+        """Return a function giving the Python values of a one-row table.
+
+        The function takes a one-row table with schema ``arrow_schema`` and gives what
+        ``arrow_table_to_python_dicts(row)[0]`` gives, raising what it raises. The
+        converters are looked up on first use and reused by subsequent calls.
+        Preparation errors surface when the caller asks for a row's Python
+        values (ITL-1793). The function retains the schema and the converters,
+        so a row converted with it keeps only its own one-row table alive.
+
+        Args:
+            arrow_schema: The schema of the rows to convert.
+
+        Returns:
+            The function of a one-row table giving that row's values by column name.
+        """
+        converters: dict[str, Callable[[Any], Any]] | None = None
+
+        def row(table: pa.Table) -> dict[str, Any]:
+            nonlocal converters
+            if converters is None:
+                converters = self._arrow_to_python_converters_of(arrow_schema)
+            # Read all Arrow scalars before running any semantic converter.
+            return _python_values(table.to_pylist()[0].items(), converters)
+
+        return row
+
+    def _arrow_to_python_converters_of(
+        self, schema: pa.Schema
+    ) -> dict[str, Callable[[Any], Any]]:
+        """The Arrow-to-Python converter of each field of ``schema``, by name."""
+        return {
             field.name: self.get_arrow_to_python_converter(field.type)
-            for field in arrow_table.schema
+            for field in schema
         }
-
-        python_dicts = []
-        for row in arrow_table.to_pylist():
-            python_dict = {}
-            for field_name, value in row.items():
-                if value is not None:
-                    try:
-                        python_dict[field_name] = converters[field_name](value)
-                    except NestedNoneNotRestorableError as exc:
-                        raise with_context(f"Column {field_name!r}", exc) from exc
-                else:
-                    python_dict[field_name] = None
-            python_dicts.append(python_dict)
-
-        return python_dicts
 
     def get_python_to_arrow_converter(
         self, python_type: DataType
@@ -1701,18 +1907,14 @@ class UniversalTypeConverter:
         ):
             element_type = arrow_type.value_type
 
-            # Check if this is a dict representation: list<struct<key, value>>
-            if pa.types.is_struct(element_type):
-                field_names = [field.name for field in element_type]
-                if set(field_names) == {"key", "value"}:
-                    # This is a dict
-                    key_field = next(f for f in element_type if f.name == "key")
-                    value_field = next(f for f in element_type if f.name == "value")
+            # A dict representation: list<struct<key, value>>
+            entry_fields = self.dict_entry_fields(arrow_type)
+            if entry_fields is not None:
+                key_field, value_field = entry_fields
+                key_python_type = self.arrow_type_to_python_type(key_field.type)
+                value_python_type = self.arrow_type_to_python_type(value_field.type)
 
-                    key_python_type = self.arrow_type_to_python_type(key_field.type)
-                    value_python_type = self.arrow_type_to_python_type(value_field.type)
-
-                    return dict[key_python_type, value_python_type]
+                return dict[key_python_type, value_python_type]
 
             # Regular list
             element_python_type = self.arrow_type_to_python_type(element_type)
@@ -1847,6 +2049,42 @@ class UniversalTypeConverter:
         self._created_type_names.add(base_name)
         return base_name
 
+    @staticmethod
+    def _check_set_write(python_type: DataType, arrow_type: pa.DataType) -> str | None:
+        """Return the write refusal for a native set over a user struct."""
+        from orcapod.logical_types.user_class_identity import class_kind, class_name
+
+        element = _unwrapped_set_element(python_type)
+        if element is None or class_kind(element) is None:
+            return None
+
+        if isinstance(arrow_type, pa.ExtensionType) and not (
+            # An explicit schema is the evidence for storage when the Python
+            # annotation cannot be resolved. Require its native class-set identity.
+            arrow_type.extension_name.startswith(f"set[{class_name(element)}@")
+        ):
+            return None
+        return (
+            f"a set of {qualified_name(element)} values cannot be stored in this "
+            f"version; use list[{element.__name__}]."
+        )
+
+    def _native_set_writer(
+        self,
+        python_type: DataType,
+        arrow_type: pa.DataType,
+        encode: Callable[[Any], Any],
+    ) -> Callable[[Any], Any]:
+        """Keep the original encoder and check class sets at write time."""
+        if not _has_struct_list_storage(arrow_type):
+            return encode
+
+        @cache
+        def refusal() -> str | None:
+            return self._check_set_write(python_type, arrow_type)
+
+        return _NativeSetWriter(encode, refusal)
+
     def _create_python_to_arrow_converter(
         self, python_type: DataType
     ) -> Callable[[Any], Any]:
@@ -1869,11 +2107,21 @@ class UniversalTypeConverter:
                         raise _none_not_admitted(python_type)
                     return _lt.python_to_storage(value, _self)
 
+                if get_origin(python_type) is set:
+                    from orcapod.logical_types.list_logical_type_factory import (
+                        ListLogicalType,
+                    )
+
+                    if type(lt) is ListLogicalType:
+                        return self._native_set_writer(
+                            python_type, lt._storage_type, convert_logical
+                        )
+
                 return convert_logical
 
         # Get the Arrow type for this Python type
         # TODO: check if this step is necessary
-        _ = self.python_type_to_arrow_type(python_type)
+        arrow_type = self.python_type_to_arrow_type(python_type)
 
         # Create conversion function based on type
 
@@ -1948,7 +2196,12 @@ class UniversalTypeConverter:
                     raise _none_not_admitted(python_type)
                 return sort_set_elements([element_converter(item) for item in value])
 
-            return convert_set
+            storage_type = (
+                arrow_type.storage_type
+                if isinstance(arrow_type, pa.ExtensionType)
+                else arrow_type
+            )
+            return self._native_set_writer(python_type, storage_type, convert_set)
 
         elif origin is tuple:
             if len(set(args)) == 1:
@@ -1968,9 +2221,18 @@ class UniversalTypeConverter:
             if len(non_none_types) == 1:
                 # Optional[T] - use converter for T, pass through None
                 inner_converter = self.get_python_to_arrow_converter(non_none_types[0])
-                return lambda value: (
-                    inner_converter(value) if value is not None else None
+                encode = (
+                    inner_converter.encode
+                    if isinstance(inner_converter, _NativeSetWriter)
+                    else inner_converter
                 )
+
+                def convert_optional(value: Any) -> Any:
+                    return encode(value) if value is not None else None
+
+                if isinstance(inner_converter, _NativeSetWriter):
+                    return replace(inner_converter, encode=convert_optional)
+                return convert_optional
             else:
                 raise ValueError(
                     f"Complex unions with multiple non-None types are not supported: {python_type}. "
@@ -2028,31 +2290,31 @@ class UniversalTypeConverter:
         ):
             element_type = arrow_type.value_type
 
-            # Check if this is a dict representation
-            if pa.types.is_struct(element_type):
-                field_names = [field.name for field in element_type]
-                if set(field_names) == {"key", "value"}:
-                    # Dict representation
-                    key_field = next(f for f in element_type if f.name == "key")
-                    value_field = next(f for f in element_type if f.name == "value")
+            # A dict representation
+            entry_fields = self.dict_entry_fields(arrow_type)
+            if entry_fields is not None:
+                key_field, value_field = entry_fields
+                key_converter = self.get_arrow_to_python_converter(key_field.type)
+                value_converter = self._nested_value_converter(value_field.type)
 
-                    key_converter = self.get_arrow_to_python_converter(key_field.type)
-                    value_converter = self._nested_value_converter(value_field.type)
+                def convert_entries(value: Any) -> dict[Any, Any]:
+                    if not value:
+                        return {}
+                    converted = {}
+                    for item in value:
+                        # A null entry is not a key/value pair: never drop it.
+                        if item is None:
+                            raise unrestorable_none_error(element_type)
+                        key = key_converter(item["key"])
+                        # A dict holds a key once: a stored repeat is never read as
+                        # a dict that lost an entry (ITL-907). The caller names the
+                        # column.
+                        if key in converted:
+                            raise RepeatedDictKeyError(key)
+                        converted[key] = value_converter(item["value"])
+                    return converted
 
-                    def convert_entries(value: Any) -> dict[Any, Any]:
-                        if not value:
-                            return {}
-                        converted = {}
-                        for item in value:
-                            # A null entry is not a key/value pair: never drop it.
-                            if item is None:
-                                raise unrestorable_none_error(element_type)
-                            converted[key_converter(item["key"])] = value_converter(
-                                item["value"]
-                            )
-                        return converted
-
-                    return convert_entries
+                return convert_entries
 
             # Regular list
             element_converter = self._nested_value_converter(element_type)
@@ -2107,6 +2369,80 @@ class UniversalTypeConverter:
         else:
             # Default passthrough
             return lambda value: value
+
+    @staticmethod
+    def dict_entry_fields(
+        arrow_type: pa.DataType,
+    ) -> tuple[pa.Field[Any], pa.Field[Any]] | None:
+        """Return the key and value fields of a dict type, or ``None`` for any other type.
+
+        A bare list, large list or fixed-size list whose element is a struct with
+        exactly the two fields ``key`` and ``value``, in either order, is the stored
+        form of a ``dict[K, V]`` (ITL-907). A logical type defines how its own
+        storage is read.
+
+        Args:
+            arrow_type: An Arrow type, not looked into: a type that only holds a dict
+                type (a list of dicts) gives ``None``.
+
+        Returns:
+            ``(key field, value field)`` for a dict type, else ``None``.
+        """
+        if not (
+            pa.types.is_list(arrow_type)
+            or pa.types.is_large_list(arrow_type)
+            or pa.types.is_fixed_size_list(arrow_type)
+        ):
+            return None
+        element_type = arrow_type.value_type
+        if not pa.types.is_struct(element_type):
+            return None
+        if {field.name for field in element_type} != {"key", "value"}:
+            return None
+        key_field = next(f for f in element_type if f.name == "key")
+        value_field = next(f for f in element_type if f.name == "value")
+        return key_field, value_field
+
+    def logical_storage_fields(
+        self, arrow_type: pa.BaseExtensionType
+    ) -> tuple[pa.Field[Any], ...]:
+        """Return the logical types of a native container's or user class's children.
+
+        Arrow storage omits the nested extensions. Recover them from the same
+        registered types the reader uses, keeping the stored Arrow types for bare
+        children. A logical type that decodes its own storage exposes no children.
+
+        Args:
+            arrow_type: The Arrow extension type of a column.
+
+        Returns:
+            Storage fields in Arrow order with their logical types restored, or the
+            empty tuple for an opaque or unregistered logical type.
+        """
+        from orcapod.logical_types.list_logical_type_factory import ListLogicalType
+        from orcapod.logical_types.user_class_logical_type import UserClassLogicalType
+
+        logical_type = self.get_logical_type_by_arrow_extension_name(
+            arrow_type.extension_name
+        )
+        if isinstance(logical_type, ListLogicalType):
+            storage = cast("pa.LargeListType[Any]", arrow_type.storage_type)
+            field = storage.value_field
+            element = logical_type.element_logical_type
+            if element is not None:
+                field = field.with_type(element.get_arrow_extension_type())
+            return (field,)
+        if isinstance(logical_type, UserClassLogicalType):
+            annotations = dict(logical_type.field_annotations)
+            storage = cast("pa.StructType", arrow_type.storage_type)
+            fields = []
+            for field in storage:
+                declared = self.python_type_to_arrow_type(annotations[field.name])
+                if isinstance(declared, pa.BaseExtensionType):
+                    field = field.with_type(declared)
+                fields.append(field)
+            return tuple(fields)
+        return ()
 
     def _is_user_class_extension(self, extension_name: str) -> bool:
         """Whether *extension_name* is the logical type of a user class (ITL-1144).
@@ -2230,3 +2566,30 @@ def get_conversion_functions(
     arrow_to_python = converter.get_arrow_to_python_converter(arrow_type)
 
     return python_to_arrow, arrow_to_python
+
+
+def _python_values(
+    items: Iterable[tuple[str, Any]], converters: Mapping[str, Callable[[Any], Any]]
+) -> dict[str, Any]:
+    """Convert one row's Arrow Python values (``as_py``) by their columns' converters.
+
+    Args:
+        items: The row's ``(column name, value)`` pairs, as ``to_pylist`` gives them.
+        converters: The converter of each column, by name.
+
+    Returns:
+        The row's Python values by column name; a null stays ``None``.
+    """
+    python_dict: dict[str, Any] = {}
+    for field_name, value in items:
+        if value is not None:
+            try:
+                python_dict[field_name] = converters[field_name](value)
+            except NestedNoneNotRestorableError as exc:
+                raise with_context(f"Column {field_name!r}", exc) from exc
+            except RepeatedDictKeyError as exc:
+                # The dict's own conversion cannot say which column it was in.
+                raise exc.in_column(field_name) from exc
+        else:
+            python_dict[field_name] = None
+    return python_dict

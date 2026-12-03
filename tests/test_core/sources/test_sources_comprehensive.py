@@ -16,7 +16,7 @@ Coverage added here:
   TagProtocol.as_dict() protocol, identity_structure stability
 - ArrowTableSource: table property, source_id controls provenance tokens,
   negative row index raises, duplicate record_id takes first match,
-  system_tag_columns forwarded, integer record_id_column values
+  integer record_id_column values
 - SourceRegistry: replace() returns None when no prior entry, replace() with
   empty source_id raises, register() with None raises, __repr__
 """
@@ -28,6 +28,8 @@ from pathlib import Path
 import pyarrow as pa
 import polars as pl
 import pytest
+
+from orcapod.errors import InputValidationError
 
 from orcapod.core.sources import (
     ArrowTableSource,
@@ -293,18 +295,15 @@ class TestDataFrameSourceAdditional:
         assert "id" in tag_keys
         assert "value" in data_keys
 
-    def test_system_columns_stripped_from_polars_input(self):
-        """Polars DataFrames with system-prefix columns have those columns dropped."""
+    def test_system_columns_refused_in_polars_input(self):
         df = pl.DataFrame(
             {
                 "x": [1, 2],
-                "_tag_something": ["a", "b"],
+                "_source_x": ["a", "b"],
             }
         )
-        src = DataFrameSource(data=df)
-        tag_keys, data_keys = src.keys()
-        assert "_tag_something" not in tag_keys
-        assert "_tag_something" not in data_keys
+        with pytest.raises(InputValidationError, match="'_source_x'.*drop them first"):
+            DataFrameSource(data=df)
 
     def test_source_id_in_provenance_tokens(self):
         df = pl.DataFrame({"id": [1, 2, 3], "value": ["a", "b", "c"]})
@@ -483,16 +482,6 @@ class TestArrowTableSourceAdditional:
         source_cols = [c for c in t.column_names if c.startswith("_source_")]
         token = t.column(source_cols[0])[0].as_py()
         assert token.startswith("arrow_table_v1:my_source::")
-
-    def test_system_tag_columns_forwarded_to_stream(self):
-        """system_tag_columns passed at construction are preserved."""
-        table = pa.table({"x": [1, 2], "sys_col": ["a", "b"]})
-        src = ArrowTableSource(
-            table=table, system_tag_columns=["sys_col"], infer_nullable=True
-        )
-        assert src.as_table(columns={"system_tags": True}).column(
-            "_tag_sys_col"
-        ).to_pylist() == ["a", "b"]
 
     def test_as_table_all_info_includes_system_tag_columns(self):
         """as_table(all_info=True) exposes paired _tag_source_id and _tag_record_id columns."""

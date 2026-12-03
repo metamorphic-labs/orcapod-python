@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from types import MappingProxyType
+from typing import Literal, TypeAlias
 
 from orcapod.utils.provisional import warn_provisional_use
 
@@ -53,4 +54,20 @@ def warn_provisional_source(name: str) -> None:
         "input data is unchanged. See 'Provisional sources' in "
         "docs/concepts/sources.md. To silence: warnings.filterwarnings('ignore', "
         "category=orcapod.errors.ProvisionalHashWarning).",
+    )
+
+
+TagsAsDataRoute: TypeAlias = Literal[
+    "DerivedSource", "node.as_source()", "SpiralDBTableSource"
+]
+
+
+def warn_provisional_tags_as_data(route: TagsAsDataRoute) -> None:
+    """Warn once per route for the tag-copy argument, separately from identity."""
+    warn_provisional_use(
+        f"tags_as_data:{route}",
+        "tags_as_data is provisional and may change or be removed in a later version. "
+        "When in doubt, declare the column as a data-tag (or at least as data) at the "
+        f"source. Used via {route}.",
+        record_identity=False,
     )

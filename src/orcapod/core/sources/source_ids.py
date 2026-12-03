@@ -253,6 +253,12 @@ def derived_source_name(
         ValueError: If the job name is missing or a component is empty or contains
             a separator. Give the source a ``source_id`` in these cases.
     """
+    job_path = derived_source_job_path(job_name)
+    return location_source_name(f"{job_path}:{hash_source_name(node_hash)}")
+
+
+def derived_source_job_path(job_name: tuple[str, ...] | None) -> str:
+    """Return the job name in the grammar of a default derived source ID."""
     if not job_name:
         raise ValueError(
             "the node has no job name for the default derived source id; "
@@ -265,4 +271,4 @@ def derived_source_name(
             f"the job path {job_path!r} contains ':', the separator of the "
             "default derived source id; give the source a source_id"
         )
-    return location_source_name(f"{job_path}:{hash_source_name(node_hash)}")
+    return job_path

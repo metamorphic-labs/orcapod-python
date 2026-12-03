@@ -16,9 +16,13 @@ Covers:
 
 from __future__ import annotations
 
+import builtins
 import hashlib
 import json
 from collections import OrderedDict, namedtuple
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from types import ModuleType
 from typing import Any
 from uuid import UUID
 
@@ -34,6 +38,7 @@ from orcapod.hashing.semantic_hashing.builtin_handlers import (
 from orcapod.hashing.semantic_hashing.content_identifiable_mixin import (
     ContentIdentifiableMixin,
 )
+from orcapod.hashing.semantic_hashing.encoded import Encoded
 from orcapod.hashing.semantic_hashing.semantic_hasher import (
     SemanticAwarePythonHasher,
     _is_namedtuple,
@@ -42,6 +47,8 @@ from orcapod.hashing.semantic_hashing.type_handler_registry import (
     PythonTypeHandlerRegistry,
     get_default_python_type_handler_registry,
 )
+from orcapod.logical_types.directory_type import Directory
+from orcapod.logical_types.file_type import File
 from orcapod.types import ContentHash
 
 # ---------------------------------------------------------------------------
@@ -66,6 +73,84 @@ def hasher() -> SemanticAwarePythonHasher:
 @pytest.fixture
 def lenient_hasher() -> SemanticAwarePythonHasher:
     return make_hasher(strict=False)
+
+
+class CustomFile(File):
+    """A file with a custom registered identity."""
+
+
+class CustomDirectory(Directory):
+    """A directory with a custom registered identity."""
+
+
+@pytest.mark.parametrize("path_type", [CustomFile, CustomDirectory])
+@pytest.mark.parametrize("produces_content_hash", [False, True])
+def test_registered_path_subclass_can_encode_metadata_but_cannot_supply_a_raw_hash(
+    path_type: type[CustomFile] | type[CustomDirectory],
+    produces_content_hash: bool,
+    tmp_path: Path,
+) -> None:
+    """Only the verified content handlers may return a terminal path hash."""
+    calls: list[File | Directory] = []
+
+    class CustomHandler:
+        """Use a path name as metadata or attempt to return an unverified hash."""
+
+        def handle(
+            self, obj: File | Directory, hasher: object
+        ) -> Encoded | ContentHash:
+            calls.append(obj)
+            if produces_content_hash:
+                return ContentHash("md5", b"\0" * 16)
+            return Encoded("custom_path", {"name": obj.name})
+
+    path = tmp_path / "example"
+    if path_type is CustomFile:
+        _ = path.write_bytes(b"content")
+    else:
+        path.mkdir()
+    obj = path_type(path)
+    registry = PythonTypeHandlerRegistry()
+    registry.register(path_type, CustomHandler())
+    hasher = SemanticAwarePythonHasher(type_handler_registry=registry)
+
+    if produces_content_hash:
+        with pytest.raises(TypeError, match="must supply a .* hasher"):
+            _ = hasher.hash_object(obj)
+    else:
+        expected_digest = hashlib.sha256(
+            b'{"__type__":"custom_path","name":"example"}'
+        ).digest()
+        assert hasher.hash_object(obj) == ContentHash("semantic_v1", expected_digest)
+    assert calls == [obj]
+
+
+@pytest.mark.parametrize("value", [UUID(int=1), b"registered value"])
+def test_registered_value_dispatch_does_not_import_path_hashing_dependencies(
+    hasher: SemanticAwarePythonHasher,
+    monkeypatch: pytest.MonkeyPatch,
+    value: UUID | bytes,
+) -> None:
+    """Repeated UUID and bytes hashing does no import work in the semantic hasher."""
+    expected = hasher.hash_object(value)
+    original_import = builtins.__import__
+
+    def track_import(
+        name: str,
+        globals: Mapping[str, object] | None = None,
+        locals: Mapping[str, object] | None = None,
+        fromlist: Sequence[str] | None = (),
+        level: int = 0,
+    ) -> ModuleType:
+        """Fail on synchronous imports from the semantic hasher."""
+        assert (globals or {}).get(
+            "__name__"
+        ) != SemanticAwarePythonHasher.__module__, name
+        return original_import(name, globals, locals, fromlist, level)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "__import__", track_import)
+        assert hasher.hash_object(value) == expected
 
 
 # ---------------------------------------------------------------------------
@@ -370,6 +455,25 @@ class TestUUIDHandler:
 # ---------------------------------------------------------------------------
 # 9. ContentHash as terminal
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("char_count", "expected"),
+    [
+        (None, "deadbeef"),
+        (0, "deadbeef"),
+        (4, "dead"),
+        (20, "deadbeef"),
+        (-1, "deadbee"),
+    ],
+)
+def test_content_hash_to_hex_display_length(
+    char_count: int | None, expected: str
+) -> None:
+    content_hash = ContentHash("test_v1", bytes.fromhex("deadbeef"))
+
+    assert content_hash.to_hex() == "deadbeef"
+    assert content_hash.to_hex(char_count=char_count) == expected
 
 
 class TestContentHashTerminal:
@@ -1073,8 +1177,8 @@ class TestGlobalSingletons:
         assert isinstance(ch.to_hex(), str)
         assert len(ch.to_hex()) == 64
         assert isinstance(ch.to_int(), int)
-        assert isinstance(ch.to_hex(16), str)
-        assert len(ch.to_hex(16)) == 16
+        assert ch.to_int(hexdigits=16) == int(ch.to_hex()[:16], 16)
+        assert ch.to_string(prefix_method=False, hexdigits=16) == ch.to_hex()[:16]
 
     def test_get_default_arrow_hasher_returns_protocol_instance(self):
         """get_default_arrow_hasher() returns the arrow hasher from the default context."""
@@ -1563,27 +1667,39 @@ class TestTypeObjectHandlerWithRegistry:
         import orcapod as op
 
         result = handler.handle(op.File, hasher)
-        assert result == "type:orcapod.file;7b2276657273696f6e223a317d"
+        assert (
+            result
+            == "type:orcapod.file;7b2276616c75655f68617368223a22736861323536222c2276657273696f6e223a317d"
+        )
 
     def test_registered_directory_returns_canonical_name(self, handler, hasher):
         import orcapod as op
 
         result = handler.handle(op.Directory, hasher)
-        assert result == "type:orcapod.directory;7b2276657273696f6e223a317d"
+        assert (
+            result
+            == "type:orcapod.directory;7b2276616c75655f68617368223a226469726563746f72795f7631222c2276657273696f6e223a317d"
+        )
 
     def test_registered_path_returns_canonical_name(self, handler, hasher):
         """pathlib.Path (op.Path) resolves to 'type:orcapod.path', not 'type:pathlib.Path'."""
         from pathlib import Path
 
         result = handler.handle(Path, hasher)
-        assert result == "type:orcapod.path;7b2276657273696f6e223a317d"
+        assert (
+            result
+            == "type:orcapod.path;7b2276616c75655f68617368223a2273746f726564222c2276657273696f6e223a317d"
+        )
 
     def test_registered_uuid_returns_canonical_name(self, handler, hasher):
         """uuid.UUID (op.UUID) resolves to 'type:orcapod.uuid', not 'type:uuid.UUID'."""
         import uuid
 
         result = handler.handle(uuid.UUID, hasher)
-        assert result == "type:orcapod.uuid;7b2276657273696f6e223a317d"
+        assert (
+            result
+            == "type:orcapod.uuid;7b2276616c75655f68617368223a2273746f726564222c2276657273696f6e223a317d"
+        )
 
     def test_unregistered_type_falls_back_to_module_qualname(self, handler, hasher):
         result = handler.handle(int, hasher)

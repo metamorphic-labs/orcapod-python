@@ -19,6 +19,7 @@ import pytest
 
 from orcapod import FunctionPod, function_pod, side_effect_function_pod
 from orcapod.contexts import resolve_context
+from orcapod.errors import InputValidationError
 from orcapod.operators import (
     Batch,
     DropDataColumns,
@@ -73,12 +74,12 @@ def _stream_with_source_ids(source_ids: list[str | None]) -> ArrowTableStream:
             "x": pa.array(list(range(len(source_ids))), type=pa.int64()),
             SOURCE_ID_COL: pa.array(source_ids, type=pa.large_string()),
             RECORD_ID_COL: pa.array(
-                [uuid.UUID(int=i + 1).bytes for i in range(len(source_ids))],
-                type=pa.large_binary(),
+                [f"record-{i}" for i in range(len(source_ids))],
+                type=pa.large_string(),
             ),
         }
     )
-    return ArrowTableStream(table, tag_columns=["g", "k"])
+    return ArrowTableStream._from_derived_table(table, tag_columns=["g", "k"])
 
 
 def _folded_source_id(stream: Any) -> str:
@@ -101,15 +102,12 @@ class TestFoldSeparatesMembers:
         right = _folded_source_id(make_op()(_stream_with_source_ids(["a", "bc"])))
         assert left != right
 
-    def test_null_member_differs_from_empty_member(self) -> None:
-        """A null member folds unlike an empty-string member."""
-        left = _folded_source_id(
-            Batch(batch_size=2)(_stream_with_source_ids([None, "x"]))
-        )
-        right = _folded_source_id(
-            Batch(batch_size=2)(_stream_with_source_ids(["", "x"]))
-        )
-        assert left != right
+    def test_null_source_id_is_refused_before_folding(self) -> None:
+        """Refuse a null source ID at the stream boundary."""
+        with pytest.raises(
+            InputValidationError, match=rf"{SOURCE_ID_COL}.*null values"
+        ):
+            _ = _stream_with_source_ids([None, "x"])
 
     def test_source_info_stays_the_list_of_member_tokens(self) -> None:
         """Only the scalar system-tag fold changed, not source info."""
@@ -698,7 +696,7 @@ class TestRecordIdType:
             """Return the sorted stored operator-cache keys of a node."""
             # The cache table is the node's path plus its layout component (ITL-944).
             (path,) = db.list_sources()
-            assert path == node.node_identity_path + ("odb_v2",)
+            assert path == node.node_identity_path + ("odb_v3",)
             table = db.get_all_records(path, record_id_column="_record_hash")
             return sorted(table.column("_record_hash").to_pylist())
 

@@ -17,14 +17,29 @@ from collections.abc import (
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Self, cast
+from weakref import ReferenceType, ref
 
 import pandas as pd
 import polars as pl
 import pyarrow as pa
 
+from orcapod.core.output_bindings import (
+    OutputBindings,
+    capture_output_bindings,
+    require_current_bindings,
+    require_current_outputs,
+)
 from orcapod.core.base import TraceableBase
 from orcapod.core.data_tags import data_tag_names
+from orcapod.core.identity_chains import (
+    pipeline_argument_group,
+    structural_argument_symmetry,
+    IdentityChainsMixin,
+    graph_hash,
+    reading_identity_chains,
+    require_builtin_operator_identity,
+)
 from orcapod.core.streams.record_batch_input import SOURCE_BATCH_ROWS, InputChannel
 from orcapod.core.streams.view import (
     SCHEMA_NEEDS_POLL_NOTE,
@@ -34,6 +49,7 @@ from orcapod.core.streams.view import (
     preview_html,
 )
 from orcapod.protocols.core_protocols import (
+    ArgumentGroup,
     DataProtocol,
     PodProtocol,
     StreamProtocol,
@@ -41,10 +57,15 @@ from orcapod.protocols.core_protocols import (
 )
 from orcapod.protocols.core_protocols.streams import RecordBatchInput
 from orcapod.system_constants import constants
-from orcapod.types import ColumnConfig, Condition, Schema
+from orcapod.types import ColumnConfig, ColumnRef, Condition, ContentHash, Schema
 from orcapod.utils import arrow_utils
 
 if TYPE_CHECKING:
+    from orcapod.protocols.core_protocols import TrackerManagerProtocol, TrackerProtocol
+    from orcapod.protocols.hashing_protocols import (
+        IdentityWalkProtocol,
+        SemanticHasherProtocol,
+    )
     from orcapod.types.explanation import Explanation
 
 # TODO: consider using this instead of making copy of dicts
@@ -85,14 +106,10 @@ def reads_as_its_class(obj: object, cls: type) -> bool:
 
 
 def system_tags_as_rows_give(table: pa.Table) -> bool:
-    """Whether every system-tag column is what the row rebuild gives: non-null text.
+    """Whether the optimized row-building path may use these system tags.
 
-    ``main`` rebuilt a node's table from its rows, whose system tags are typed from
-    their values: a ``large_string`` field, non-nullable, with no field metadata (the
-    only kind library code makes). A whole table is its rows only when its system tags
-    are already so, in their values as in their fields: a narrow integer, a nullable
-    field, a null value (also in a field declared non-nullable) or field metadata (an
-    Arrow extension's, which a tag drops) is decided by the rows (ITL-1347).
+    The optimized path still uses the ITL-1347 gate for non-nullable text
+    without field metadata. The row path now carries declared system-tag fields.
 
     Args:
         table: The table.
@@ -272,13 +289,8 @@ def row_built_columns(
        column of ``table``.
     3. Normalized to the large types without keeping ``null``: each row's datagram
        stores a ``null`` column as ``large_string`` (``Datagram._init_from_table``).
-    4. The system-tag and source-info fields as a row builds them from its values
-       (``row_built_provenance``): no field metadata, and a source-info list of the
-       form its tokens give.
-
-    Whether a system-tag or source-info field is nullable depends on its values over
-    the complete table (``StaticOutputOperatorPod._flag_by_values``), so it is not
-    decided here.
+    4. Keep the declared system-tag fields. Strip top-level metadata from
+       source-info fields while preserving their types (``row_built_provenance``).
 
     Args:
         table: A table of user tags, system tags, data and source info.
@@ -288,73 +300,41 @@ def row_built_columns(
     Returns:
         The same values, selected and ordered, in their large types.
     """
-    return row_built_provenance(
-        arrow_utils.normalize_table_to_large_types(
-            table.select(row_built_names(table.column_names, keys))
-        )
-    )
-
-
-def _source_info_value_type(kind: pa.DataType) -> pa.DataType:
-    """The Arrow type a row gives a source-info column of type ``kind``.
-
-    A row's ``Data`` types its tokens from their Python values
-    (``arrow_utils.source_info_arrow_type``): a string as ``large_string``, a list as
-    ``large_list`` of its element's type, with the item field named ``item`` and
-    nullable. A type of any other kind is left as it is.
-    """
-    if (
-        pa.types.is_list(kind)
-        or pa.types.is_large_list(kind)
-        or pa.types.is_fixed_size_list(kind)
-    ):
-        return pa.large_list(_source_info_value_type(kind.value_type))  # pyright: ignore[reportAttributeAccessIssue, reportUnknownArgumentType, reportUnknownMemberType]  # a list type has a value type
-    if (
-        pa.types.is_string(kind)
-        or pa.types.is_large_string(kind)
-        or pa.types.is_null(kind)
-    ):
-        return pa.large_string()
-    return kind
+    selected = table.select(row_built_names(table.column_names, keys))
+    normalized = arrow_utils.normalize_table_to_large_types(selected)
+    for index, field in enumerate(selected.schema):
+        if field.name.startswith(constants.SYSTEM_TAG_PREFIX) and (
+            field.type != normalized.schema.field(index).type
+        ):
+            normalized = normalized.set_column(index, field, selected.column(index))
+    return row_built_provenance(normalized)
 
 
 def row_built_provenance(table: pa.Table) -> pa.Table:
-    """Give ``table``'s system-tag and source-info fields the form a row builds.
+    """Give ``table``'s source-info fields the form a row builds.
 
-    A row rebuilds its system tags and its source info from their values, so their
-    fields carry no field metadata, and a source-info column has the type its tokens
-    give (``_source_info_value_type``): a list's item field named ``item`` and
-    nullable at every depth. The values are unchanged: a type that differs only in
-    its item fields is cast. The fields' nullability is left as it is
-    (``StaticOutputOperatorPod._flag_by_values`` decides it). Other fields are not
-    touched.
+    Rows keep the declared token types, including nested field metadata.
+    The top-level source-info fields are nullable and carry no field metadata.
 
     Args:
         table: A table of user tags, system tags, data and source info.
 
     Returns:
-        The same values under the rebuilt fields.
+        The same columns under the rebuilt fields.
     """
-    fields: list[pa.Field[pa.DataType]] = []
-    columns: list[Any] = []
-    changed = False
-    for field, column in zip(table.schema, table.columns, strict=True):
-        if field.name.startswith(constants.SOURCE_PREFIX):
-            kind = _source_info_value_type(field.type)
-            if kind != field.type:
-                column = column.cast(kind)
-            new_field = pa.field(field.name, kind, nullable=field.nullable)
-        elif field.name.startswith(constants.SYSTEM_TAG_PREFIX):
-            new_field = field.remove_metadata()
-        else:
-            new_field = field
-        changed = changed or not new_field.equals(field, check_metadata=True)
-        fields.append(new_field)
-        columns.append(column)
-    if not changed:
+    fields = [
+        arrow_utils.source_info_field(field.name, field.type)
+        if field.name.startswith(constants.SOURCE_PREFIX)
+        else field
+        for field in table.schema
+    ]
+    if all(
+        new.equals(old, check_metadata=True)
+        for new, old in zip(fields, table.schema, strict=True)
+    ):
         return table
     return pa.Table.from_arrays(
-        columns,
+        table.columns,
         schema=pa.schema(
             fields, cast("dict[bytes | str, bytes | str] | None", table.schema.metadata)
         ),
@@ -442,12 +422,9 @@ def stream_arrow_schema(
     stream that cannot type itself without rows answers with its Python schema
     converted by its data context (``arrow_types_declared`` is then false), and one
     whose schema is known only by polling (nothing declared, nothing polled:
-    ``schema_requires_io``) answers with no column. Each
-    system-tag and source-info field is stated nullable: a table decides its flag from
-    its values (F's last step). A source-info field's type is stated as the declared
-    token type; a complete table decides it from its tokens
-    (``StaticOutputOperatorPod._type_source_info_by_values``), so consumers must not
-    rely on it. A ``null`` column keeps the zero-row ``null`` type; rows
+    ``schema_requires_io``) answers with no column. Source-info fields are nullable
+    and keep their declared token type. System-tag fields keep their flags and
+    metadata. A ``null`` column keeps the zero-row ``null`` type; rows
     carry ``large_string`` (ITL-1319). ITL-1307 later reads it from ``Schema`` instead,
     here.
 
@@ -500,19 +477,16 @@ def stream_arrow_schema(
             )
         for name in data_schema:
             table = table.append_column(
-                pa.field(f"{constants.SOURCE_PREFIX}{name}", pa.large_string()),
+                arrow_utils.source_info_field(
+                    f"{constants.SOURCE_PREFIX}{name}", pa.large_string()
+                ),
                 pa.array([], pa.large_string()),
             )
     # The rows' keys: the data in the order of the stream's table (a poller that
     # fetched its columns in another order than it declares lists them so).
     keys = given_keys if given_keys is not None else keys_of_rows(table, typed.keys())
     names = row_built_names(table.column_names, keys)
-    schema = row_built_provenance(table.select(names)).schema
-    prefixes = (constants.SYSTEM_TAG_PREFIX, constants.SOURCE_PREFIX)
-    for index, field in enumerate(schema):
-        if field.name.startswith(prefixes):
-            schema = schema.set(index, field.with_nullable(True))  # pyright: ignore[reportUnknownMemberType]  # stubs leave Field unparametrized
-    return schema
+    return row_built_provenance(table.select(names)).schema
 
 
 class CompleteStreamFeed:
@@ -534,6 +508,7 @@ class CompleteStreamFeed:
         """
         self._stream = stream
         self._batches: deque[pa.RecordBatch] | None = None
+        self._bindings: OutputBindings | None = None
         self._failure: BaseException | None = None
 
     async def next(self) -> pa.RecordBatch | None:
@@ -542,34 +517,37 @@ class CompleteStreamFeed:
         The stream's table is read on the first call, not when the channel is opened;
         batches with no rows are skipped.
         """
+        if self._bindings is None:
+            self._bindings = capture_output_bindings(self._stream)
+        else:
+            require_current_bindings(self._bindings)
         if self._failure is not None:
             # The stream was read once and preparing its batches failed: the same
             # error again, never a second read of the stream.
             raise self._failure
         if self._batches is None:
             try:
-                self._batches = deque(
+                batches = deque(
                     batch
                     for batch in self._row_built_table().to_batches(
                         max_chunksize=SOURCE_BATCH_ROWS
                     )
                     if batch.num_rows
                 )
+                require_current_bindings(self._bindings)
             except BaseException as failure:
                 self._failure = failure
                 raise
+            self._batches = batches
         return self._batches.popleft() if self._batches else None
 
     def _row_built_table(self) -> pa.Table:
         """The stream's table in the row-built form: its one read.
 
-        The table first: reading it is the stream's one read (an unpolled source polls
-        here), and its keys are then known without another. Its system tags must be
-        what rows give (``system_tags_as_rows_give``: non-null text, no field
-        metadata); otherwise, as on the eager routes of a job, the table is the one
-        its rows build (``main``'s row path), so a narrow or nullable system tag is
-        retyped as a row retypes it. Only a stream that holds such a column (a raw
-        ``ArrowTableStream``) is read that way, and its reads have no effect.
+        The table first: reading it is the stream's one read (an unpolled source
+        polls here), and its keys are then known without another. The existing
+        system-tag gate sends other fields through the row path, which carries
+        their declared system-tag fields.
         """
         table = self._stream.as_table(columns=ZERO_ROW_INPUT_COLUMNS)
         if not system_tags_as_rows_give(table):
@@ -750,7 +728,128 @@ def _rename_map(
     return {str(old): str(new) for old, new in pairs.items()}
 
 
-class StreamBase(TraceableBase):
+class StreamBase(TraceableBase, IdentityChainsMixin):
+    _recording_trackers: tuple[ReferenceType[TrackerProtocol], ...] = ()
+
+    def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
+        """Return the pipeline's identity with its current sources."""
+        return IdentityChainsMixin.content_hash(self, hasher)
+
+    def pipeline_hash(
+        self, hasher: SemanticHasherProtocol | None = None
+    ) -> ContentHash:
+        """Return the structure hash after checking for stale materialized inputs."""
+        require_current_outputs(self)
+        return super().pipeline_hash(hasher)
+
+    def _object_hash(self) -> ContentHash:
+        """Keep unbound stream declarations usable in graph sets and dictionaries."""
+        return graph_hash(self)
+
+    def _mark_recorded(self, manager: TrackerManagerProtocol) -> Self:
+        """Remember recording provenance where a tracker supports weak references."""
+        recordings: list[ReferenceType[TrackerProtocol]] = []
+        for tracker in manager.get_active_trackers():
+            try:
+                recordings.append(ref(tracker))
+            except TypeError:
+                # Trackers implementing only the public protocol can use slots
+                # without weak-reference support. Their callbacks still run.
+                continue
+        self._recording_trackers = tuple(recordings)
+        return self
+
+    def _was_recorded_by(self, tracker: TrackerProtocol) -> bool:
+        """Check recording provenance without comparing stream hashes."""
+        return any(recording() is tracker for recording in self._recording_trackers)
+
+    # The pipelines and jobs that captured this stream as an input, or a stream
+    # above it (ITL-1848). Their compiled graphs hold the slot this stream names.
+    _capturing_graphs: tuple[ReferenceType[TrackerProtocol], ...] = ()
+
+    def _hold_for_capture(self, graph: TrackerProtocol) -> None:
+        """Keep this stream's inputs as they are while *graph* holds the capture."""
+        held = tuple(entry for entry in self._capturing_graphs if entry() is not None)
+        if not any(entry() is graph for entry in held):
+            self._capturing_graphs = (*held, ref(graph))
+
+    def _captured_rewire_is_noop(self, inputs: tuple[StreamProtocol, ...]) -> bool:
+        """Refuse new inputs for a stream a live pipeline or job captured (ITL-1848).
+
+        A captured stream names its slot by its content, so new inputs would rename
+        a slot a compiled graph already holds. Following such a change is ITL-1847.
+
+        Args:
+            inputs: The proposed inputs.
+
+        Returns:
+            ``True`` when the stream is held and *inputs* are its current inputs, in
+            the same positions: assigning them again changes nothing. ``False`` when
+            no live pipeline or job holds the stream.
+
+        Raises:
+            InconsistentSourceError: If a live pipeline or job holds the stream and
+                *inputs* differ from its current inputs.
+        """
+        if not any(entry() is not None for entry in self._capturing_graphs):
+            return False
+        current = self.upstreams
+        if len(inputs) == len(current) and all(
+            new is old for new, old in zip(inputs, current, strict=True)
+        ):
+            return True
+        from orcapod.errors import InconsistentSourceError
+
+        raise InconsistentSourceError(
+            f"Cannot rewire {self.label!r} because a pipeline or job captured it as "
+            "an input (ITL-1559). Create a new descriptor for the new inputs; "
+            "rewiring a captured input is ITL-1847."
+        )
+
+    @property
+    def _identity_hasher(self) -> SemanticHasherProtocol:
+        """Use the stream's structural hasher for the walk."""
+        return self.data_context.semantic_hasher
+
+    def _identity_inputs(self) -> tuple[StreamProtocol, ...]:
+        """Return the stream's upstreams in argument order."""
+        return self.upstreams
+
+    def _identity_symmetry(self, inputs: tuple[StreamProtocol, ...]) -> ArgumentGroup:
+        """Respect the producer's symmetry, or the input order with no producer."""
+        producer = self.producer
+        return (
+            inputs
+            if producer is None
+            else structural_argument_symmetry(producer, inputs)
+        )
+
+    def _identity_leaf(
+        self, walk: IdentityWalkProtocol
+    ) -> tuple[str | None, ContentHash | None] | None:
+        """A named source stands for its slot; a raw input has no slot name."""
+        producer = self.producer
+        if producer is not None:
+            from orcapod.core.operators.static_output_pod import StaticOutputOperatorPod
+
+            if isinstance(producer, StaticOutputOperatorPod):
+                require_builtin_operator_identity(producer)
+            return None
+        if self._identity_inputs():
+            return None
+        from orcapod.core.sources.base import RootSource
+
+        name = None
+        if isinstance(self, RootSource):
+            try:
+                name = self.source_name
+            except ValueError:
+                # The saved-source fallback already names an anonymous source.
+                if self.source_id != "unknown":
+                    raise
+                name = "unknown"
+        return name, walk.binding_hash(self) if walk.include_sources else None
+
     @property
     @abstractmethod
     def producer(self) -> PodProtocol | None: ...
@@ -760,13 +859,29 @@ class StreamBase(TraceableBase):
     def upstreams(self) -> tuple[StreamProtocol, ...]: ...
 
     def identity_structure(self) -> Any:
-        if self.producer is not None:
-            return (self.producer, self.producer.argument_symmetry(self.upstreams))
+        producer = self._identity_producer()
+        if producer is None:
+            raise NotImplementedError("StreamBase.identity_structure")
+        return producer, producer.argument_symmetry(self.upstreams)
 
-        raise NotImplementedError("StreamBase.identity_structure")
+    def _identity_producer(self) -> PodProtocol | None:
+        """Return the producer when its identity is available."""
+        require_current_outputs(self)
+        producer = self.producer
+        if producer is not None and reading_identity_chains():
+            from orcapod.core.operators.static_output_pod import (
+                StaticOutputOperatorPod,
+            )
+
+            if isinstance(producer, StaticOutputOperatorPod):
+                require_builtin_operator_identity(producer)
+        return producer
 
     def pipeline_identity_structure(self) -> Any:
-        return self.identity_structure()
+        producer = self._identity_producer()
+        if producer is None:
+            return self.identity_structure()
+        return producer, pipeline_argument_group(producer, self.upstreams)
 
     @property
     def is_stale(self) -> bool:
@@ -1051,7 +1166,7 @@ class StreamBase(TraceableBase):
 
     def filter(
         self,
-        *conditions: Condition | Mapping[str, object],
+        *conditions: Condition | ColumnRef | Mapping[str, object],
         label: str | None = None,
         **columns: object,
     ) -> StreamBase:
@@ -1065,7 +1180,9 @@ class StreamBase(TraceableBase):
         ``orcapod.core.operators.Filter``.
 
         Args:
-            *conditions: Conditions (built with ``col`` or ``Condition.of``) and
+            *conditions: Conditions (built with ``col`` or ``Condition.of``; a bare
+                ``col(c)`` of a boolean column keeps its true rows, ``~col(c)`` its
+                false rows) and
                 mappings of column name to value.
             label: Optional node label for the pipeline graph. A column named
                 ``label`` is written ``filter({"label": ...})`` or with ``col``.
@@ -1332,21 +1449,20 @@ class StreamBase(TraceableBase):
         column: str,
         key: str,
         out: str | None = None,
-        fail_on_miss: bool = False,
+        fail_on_miss: bool = True,
         label: str | None = None,
     ) -> StreamBase:
         """Extract a value from a struct- or dict-typed data column by key.
 
-        For ``dict[K, V]`` columns the lookup is per-packet; if the key is absent
-        the packet is skipped (or an error is raised when ``fail_on_miss=True``).
+        For ``dict[K, V]`` columns the lookup is per row.
 
         Args:
             column: Name of the data column to project into.
             key: Dict key or struct field name to extract.
             out: Output column name. ``None`` (default) replaces ``column``
                 in-place; a string adds a new column alongside the original.
-            fail_on_miss: If ``True``, raise ``RuntimeError`` when the key is
-                absent in a packet instead of skipping.
+            fail_on_miss: Raise ``InputValidationError`` on a missing key (default).
+                ``False`` drops the row.
             label: Optional label for the operator node.
 
         Returns:
@@ -1361,22 +1477,20 @@ class StreamBase(TraceableBase):
         column: str,
         i: int,
         out: str | None = None,
-        fail_on_miss: bool = False,
+        fail_on_miss: bool = True,
         label: str | None = None,
     ) -> StreamBase:
         """Extract an element from a list-typed data column by position.
 
-        Out-of-bounds access causes the packet to be skipped (or an error
-        when ``fail_on_miss=True``). Negative indices follow Python semantics
-        (``-1`` is the last element).
+        Negative indices follow Python semantics (``-1`` is the last element).
 
         Args:
             column: Name of the data column to project into.
             i: Position to extract. Negative indices follow Python semantics.
             out: Output column name. ``None`` (default) replaces ``column``
                 in-place; a string adds a new column alongside the original.
-            fail_on_miss: If ``True``, raise ``RuntimeError`` on out-of-bounds
-                instead of skipping.
+            fail_on_miss: Raise ``InputValidationError`` on an out-of-bounds index
+                (default). ``False`` drops the row.
             label: Optional label for the operator node.
 
         Returns:
@@ -1487,6 +1601,7 @@ class StreamBase(TraceableBase):
         Returns:
             The input channel.
         """
+        require_current_outputs(self)
         return InputChannel(self, CompleteStreamFeed(self))
 
     async def async_iter_data(
@@ -1760,7 +1875,7 @@ class StreamBase(TraceableBase):
         typed = typed_zero_row_table(self)
         if typed is None:
             return None
-        return ArrowTableStream(
+        return ArrowTableStream._from_derived_table(
             typed,
             tag_columns=self.keys()[0],
             data_tags=stream_data_tags(self),

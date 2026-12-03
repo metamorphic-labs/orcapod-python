@@ -46,6 +46,10 @@ from orcapod.utils.arrow_utils import (
 
 from .several_items import async_rows
 
+# PolarsFilter is built here on purpose; the warning of every construction is tested in
+# test_polars_filter_warning.py (ITL-1296).
+pytestmark = pytest.mark.filterwarnings("ignore::orcapod.errors.PolarsFilterWarning")
+
 SCHEMA_CONFIGS: tuple[dict[str, bool], ...] = ({}, {"system_tags": True})
 STRUCT = pa.struct([("a", pa.int8()), ("b", pa.string())])
 LARGE_STRUCT = pa.struct([("a", pa.int8()), ("b", pa.large_string())])
@@ -815,13 +819,19 @@ def _relayout(
     an override changes.
     """
     tag_columns, _ = stream.keys()
-    return ArrowTableStream(_relayout_table(stream, overrides), tag_columns=tag_columns)
+    return ArrowTableStream._from_derived_table(
+        _relayout_table(stream, overrides), tag_columns=tag_columns
+    )
 
 
 def _stream_hash(stream: StreamProtocol) -> str:
     """Return the content hash of ``stream``'s full table."""
     table = stream.as_table(columns={"source": True, "system_tags": True})
-    return ArrowTableStream(table, tag_columns=stream.keys()[0]).content_hash().to_hex()
+    return (
+        ArrowTableStream._from_derived_table(table, tag_columns=stream.keys()[0])
+        .content_hash()
+        .to_hex()
+    )
 
 
 class TestContentHashes:

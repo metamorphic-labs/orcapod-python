@@ -1,17 +1,22 @@
 # Identity & Hashing
 
 Every pipeline element in Orcapod -- [sources](sources.md), [streams](streams.md),
-[operators](operators.md), and [function pods](function-pods.md) -- carries two parallel
-identity hashes. These hashes enable Orcapod to deduplicate computations, scope database
+[operators](operators.md), and [function pods](function-pods.md) -- has identities for its structure, source bindings and slot names. These hashes enable Orcapod to deduplicate computations, scope database
 storage, and detect when a pipeline's structure or data has changed.
 
-## Two identity chains
+## Three identity chains
 
-### `content_hash()` -- recursive source-inclusive identity
+### `content_hash()` — source-inclusive identity
 
 The content hash captures schema, topology, and the **identity of the sources** feeding the
-pipeline. It is computed recursively: each element's content hash depends on its own identity
-plus the content hashes of all its upstream elements, all the way back to the sources.
+pipeline. A stream, invocation, or node combines its pipeline hash with its source chain.
+The source chain follows the input tree and includes each bound source’s address. An unbound
+slot leaves the content hash undefined.
+
+When a job captures a prebuilt stream without a root source name as an implicit input
+slot, the slot name is `<label>:<content hash hex>`, so a rebind of the upgraded job
+needs the new name after the content-hash switch (ITL-1700 tracks content-independent
+slot names).
 
 A root source's base identity is `(full source id, Arrow schema identity, key columns)`.
 The full ID includes the source kind and implementation version. The key columns are the
@@ -28,10 +33,13 @@ name:
 - If you pass `source_id` yourself, you are naming the source: two sources with the same
   full ID, Arrow schema identity, key columns and any source-specific identity options have
   the same content hash even when their rows differ.
+  A pipeline or job registers one source object per content hash at capture, binding,
+  loading and execution.
+  See [source consistency](sources.md#source-ids-name-the-kind-that-reads-the-data).
 
 Two sources that differ only in their key columns name the same rows differently, so they
-are two sources: different content hashes (each gets its own cache), the same pipeline hash
-and the same `source_id`.
+have different content hashes and the same pipeline hash and `source_id`. A pipeline or
+job currently refuses to use both readings under that shared ID (ITL-1506).
 
 Rows are still identified individually. Each row carries its own content hash, and that
 per-row hash is what caching uses.
@@ -40,6 +48,10 @@ per-row hash is what caching uses.
 [`PipelineJob`](function-pods.md#pipelinejob-database-backed-cached-execution), each input
 row's content hash is checked against the database. If the hash already exists, the cached
 result is returned without recomputation.
+
+!!! warning "Provisional"
+    The [`tags_as_data` argument](sources.md#provisional-sources) may change or
+    be removed in a later version.
 
 ### `pipeline_hash()` -- schema and topology only
 
@@ -56,6 +68,11 @@ column is `int32` and one whose `x` is `int64` both read as `int` in `output_sch
 they are two schemas, with two pipeline hashes and two tables.
 This is a powerful feature: it means that running the same function on new data automatically
 benefits from results already cached for previous data with the same schema.
+
+### `node_hash()` — structure and slot names
+
+This hash combines the pipeline hash and name chain. It is available for an unbound
+slot and stays the same when a source is replaced.
 
 ## How it works in practice
 
@@ -276,7 +293,7 @@ hashes:
 - the order of the names, mapping entries or keywords of an argument that names several:
   the columns of `select_columns`, `drop_columns`, `drop_nulls` and the other selections,
   the entries of `map_tags`, `map_data` and `map_columns`, the constraints of
-  `polars_filter`, the conditions and keywords of `filter` (and the operands of its `&` and
+  `polars_filter` (not recommended: see [PolarsFilter](operators.md#polarsfilter)), the conditions and keywords of `filter` (and the operands of its `&` and
   `|` and the values of its `is_in`), `tag_only_columns`, `tags_as_data`;
 - the order of the inputs of an operator that declares itself commutative (`Join`), and of
   the inputs of a function pod (for the ordered operators, see the table of orders that
@@ -352,7 +369,8 @@ source and stream kind, the function pod forms and a job. Today these cases stil
 (the test marks each as an expected failure naming its issue); they are being fixed before
 data context v1 is frozen:
 
-- the order of `polars_filter`'s predicates is in its identity (ITL-1247, undecided);
+- the order of `polars_filter`'s predicates is in its identity (ITL-1247, undecided;
+  `polars_filter` is not recommended: see [PolarsFilter](operators.md#polarsfilter));
 - a function pod over data-tags: its content and pipeline hash and its node's stored paths
   depend on the input's tag order and table layout (ITL-1246);
 - a stream built directly from a table (`ArrowTableStream`): its content hash depends on

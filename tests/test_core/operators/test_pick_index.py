@@ -3,14 +3,39 @@
 from __future__ import annotations
 
 import pytest
+from re import escape
 
 from orcapod.logical_types.base_logical_type import BaseLogicalType
 import dataclasses
-from orcapod.core.operators import Pick
+from orcapod.core.operators import AddTags, MapColumns, MapData, MapTags, Pick, TagBy
 from orcapod.core.sources import DictSource
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.errors import InputValidationError
 from orcapod.core.operators import Index
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda name: Index("items", 0, out=name),
+        lambda name: Pick("scores", "speed", out=name),
+        lambda name: MapColumns({"x": name}),
+        lambda name: MapData({"x": name}),
+        lambda name: MapTags({"x": name}),
+        lambda name: AddTags({name: "value"}),
+        lambda name: TagBy(name),
+    ],
+    ids=["index", "pick", "map-columns", "map-data", "map-tags", "add-tags", "tag-by"],
+)
+@pytest.mark.parametrize(
+    "name",
+    ["_", "_foo", "_tag_y", "_tag::y", "_source_y", "_content_hash", "_context_key"],
+)
+def test_operators_refuse_reserved_column_names(build, name: str) -> None:
+    with pytest.raises(
+        InputValidationError, match=rf"{escape(repr(name))}.*reserved for Orcapod"
+    ):
+        build(name)
 
 
 class ConcreteLogicalType(BaseLogicalType):
@@ -69,9 +94,9 @@ def test_pick_out_collision_raises(dict_stream):
 
 
 def test_pick_out_with_the_meta_prefix_raises():
-    """``__`` is reserved for meta columns, which no operator carries (ITL-1080): an
+    """``__`` is reserved for Orcapod, which no operator carries (ITL-1080): an
     ``out`` named with it would be dropped on every path, so it is refused at once."""
-    with pytest.raises(InputValidationError, match="reserved for meta columns"):
+    with pytest.raises(InputValidationError, match="reserved for Orcapod"):
         Pick("scores", "speed", out="__speed")
 
 
@@ -177,7 +202,7 @@ def test_pick_dict_missing_key_skip():
 
 
 def test_pick_dict_missing_key_fail():
-    """fail_on_miss=True raises RuntimeError when key is absent."""
+    """The stream method raises on a missing key by default."""
     from orcapod.contexts import get_default_type_converter
 
     converter = get_default_type_converter()
@@ -190,8 +215,11 @@ def test_pick_dict_missing_key_fail():
     )
     stream = ArrowTableStream(table, tag_columns=["id"])
 
-    with pytest.raises(RuntimeError, match="fail_on_miss=True"):
-        list(Pick("data", "x", fail_on_miss=True)(stream).iter_data())
+    with pytest.raises(
+        InputValidationError, match="Pick: key 'x' not found in column 'data'"
+    ):
+        _ = list(stream.pick("data", "x").iter_data())
+    assert len(list(stream.pick("data", "x", fail_on_miss=False).iter_data())) == 1
 
 
 def test_pick_extension_type_not_implemented():
@@ -241,9 +269,9 @@ def test_index_out_collision_raises():
 
 
 def test_index_out_with_the_meta_prefix_raises():
-    """``__`` is reserved for meta columns, which no operator carries (ITL-1080): an
+    """``__`` is reserved for Orcapod, which no operator carries (ITL-1080): an
     ``out`` named with it would be dropped on every path, so it is refused at once."""
-    with pytest.raises(InputValidationError, match="reserved for meta columns"):
+    with pytest.raises(InputValidationError, match="reserved for Orcapod"):
         Index("items", 0, out="__first")
 
 
@@ -332,15 +360,18 @@ def test_index_oob_skip():
 
 
 def test_index_oob_fail():
-    """fail_on_miss=True raises RuntimeError on out-of-bounds."""
+    """The stream method raises on an out-of-bounds index by default."""
     stream = _make_list_stream(
         [
             {"id": 1, "items": [10, 20, 30]},
             {"id": 2, "items": [40]},
         ]
     )
-    with pytest.raises(RuntimeError, match="fail_on_miss=True"):
-        list(Index("items", 2, fail_on_miss=True)(stream).iter_data())
+    with pytest.raises(
+        InputValidationError, match="Index: index 2 out of bounds for column 'items'"
+    ):
+        _ = list(stream.index("items", 2).iter_data())
+    assert len(list(stream.index("items", 2, fail_on_miss=False).iter_data())) == 1
 
 
 # ── integration tests ──────────────────────────────────────────────────────────

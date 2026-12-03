@@ -13,8 +13,11 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from orcapod.protocols.core_protocols.datagrams import DataProtocol, TagProtocol
 from orcapod.protocols.core_protocols.traceable import TraceableProtocol
-from orcapod.protocols.hashing_protocols import PipelineElementProtocol
-from orcapod.types import ColumnConfig, Condition, Schema
+from orcapod.protocols.hashing_protocols import (
+    IdentityChainProtocol,
+    PipelineElementProtocol,
+)
+from orcapod.types import ColumnConfig, ColumnRef, Condition, Schema
 
 if TYPE_CHECKING:
     from orcapod.types.explanation import Explanation
@@ -80,7 +83,9 @@ class StreamViewProtocol(Protocol):
 
 
 @runtime_checkable
-class StreamProtocol(TraceableProtocol, PipelineElementProtocol, Protocol):
+class StreamProtocol(
+    TraceableProtocol, PipelineElementProtocol, IdentityChainProtocol, Protocol
+):
     """
     Base protocol for all streams in Orcapod.
 
@@ -187,12 +192,10 @@ class StreamProtocol(TraceableProtocol, PipelineElementProtocol, Protocol):
         tags, system tags, data, source info; data and source info in data-key order),
         with the Arrow types, nullability and field metadata of the rows; no context and
         no meta column (ITL-1347). Known without reading, computing or polling a row.
-        Three properties are decided by the values of a complete table, not by the
-        description: whether a system-tag or source-info field is nullable (stated
-        nullable here), and a source-info field's type (stated as the declared token
-        type; a list of ``None`` or of empty lists shows fewer levels, so consumers must
-        not rely on it). And a ``null`` column keeps the ``null`` type a zero-row table
-        has (rows carry ``large_string``; ITL-1319).
+        System-tag fields keep their declared flags and metadata. Source-info fields
+        are nullable and keep their declared token types, including list layers and
+        nested field declarations. A ``null`` column keeps the ``null`` type a
+        zero-row table has (rows carry ``large_string``, ITL-1319).
 
         Returns:
             The declared Arrow schema.
@@ -493,7 +496,7 @@ class StreamWithOperationsProtocol(StreamProtocol, Protocol):
 
     def filter(
         self,
-        *conditions: Condition | Mapping[str, object],
+        *conditions: Condition | ColumnRef | Mapping[str, object],
         label: str | None = None,
         **columns: object,
     ) -> "StreamProtocol":

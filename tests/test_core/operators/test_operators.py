@@ -19,6 +19,11 @@ from orcapod.core.operators import (
 )
 from orcapod.core.streams import ArrowTableStream
 from orcapod.protocols.core_protocols import PodProtocol, StreamProtocol
+from orcapod.types.argument_groups import SymmetricGroup
+
+# PolarsFilter is built here on purpose; the warning of every construction is tested in
+# test_polars_filter_warning.py (ITL-1296).
+pytestmark = pytest.mark.filterwarnings("ignore::orcapod.errors.PolarsFilterWarning")
 
 
 # ---------------------------------------------------------------------------
@@ -508,7 +513,7 @@ class TestJoinBehavior:
     def test_join_is_commutative(self, simple_stream, disjoint_stream):
         op = Join()
         sym = op.argument_symmetry([simple_stream, disjoint_stream])
-        assert isinstance(sym, frozenset)
+        assert isinstance(sym, SymmetricGroup)
 
 
 class TestJoinWithListExtensionColumn:
@@ -585,7 +590,7 @@ class TestJoinMetaColumnCollision:
                 "__computed": pa.array([meta_val] * len(id_vals), type=pa.bool_()),
             }
         )
-        return ArrowTableStream(table, tag_columns=["id"])
+        return ArrowTableStream._from_derived_table(table, tag_columns=["id"])
 
     def test_three_way_join_with_shared_meta_column_succeeds(self):
         """Three streams each carrying ``__computed`` should join without DuplicateError."""
@@ -1062,11 +1067,13 @@ class TestArgumentSymmetryType:
 
     # --- Join: commutative → frozenset ---
 
-    def test_join_argument_symmetry_is_frozenset(self, simple_stream, disjoint_stream):
+    def test_join_argument_symmetry_is_symmetric_group(
+        self, simple_stream, disjoint_stream
+    ):
         op = Join()
         sym = op.argument_symmetry([simple_stream, disjoint_stream])
-        assert isinstance(sym, frozenset)
-        assert sym == frozenset([simple_stream, disjoint_stream])
+        assert isinstance(sym, SymmetricGroup)
+        assert sym.members == (simple_stream, disjoint_stream)
 
     def test_join_argument_symmetry_order_invariant(
         self, simple_stream, disjoint_stream
@@ -1389,7 +1396,7 @@ class TestSourceSystemTagSchemaHash:
             table, tag_columns=["id"], tag_only_columns=True, infer_nullable=True
         )
         schema_hash = source._schema_hash
-        pipeline_hash_hex = source.pipeline_hash().to_hex(char_count=len(schema_hash))
+        pipeline_hash_hex = source.pipeline_hash().to_hex()
         assert schema_hash == pipeline_hash_hex
 
 
@@ -1484,11 +1491,9 @@ class TestJoinSystemTagCanonicalOrdering:
         - schema_hash matching the original source's schema_hash
         - stream_hash matching the input stream's pipeline_hash
         - canonical index matching the position"""
-        from orcapod.config import OrcapodConfig
         from orcapod.system_constants import constants
 
         src_a, src_b, src_c = three_sources
-        n_char = OrcapodConfig().hashing.system_tag_n_char
 
         # Independently determine expected position → source mapping
         sources = [src_a, src_b, src_c]
@@ -1515,7 +1520,7 @@ class TestJoinSystemTagCanonicalOrdering:
                 f"{expected_source._schema_hash!r}, got {schema_hash!r}"
             )
             # For direct source→join, stream_hash == source's pipeline_hash
-            expected_stream_hash = expected_source.pipeline_hash().to_hex(n_char)
+            expected_stream_hash = expected_source.pipeline_hash().to_hex()
             assert stream_hash == expected_stream_hash, (
                 f"Position {expected_idx}: expected stream_hash "
                 f"{expected_stream_hash!r}, got {stream_hash!r}"
@@ -1591,11 +1596,8 @@ class TestJoinSystemTagCanonicalOrdering:
         With an intermediate MapData, stream_hash comes from the
         DynamicPodStream which has a different pipeline_hash than the
         original source."""
-        from orcapod.config import OrcapodConfig
         from orcapod.core.sources.arrow_table_source import ArrowTableSource
         from orcapod.system_constants import constants
-
-        n_char = OrcapodConfig().hashing.system_tag_n_char
 
         src_a = ArrowTableSource(
             pa.table(
@@ -1682,7 +1684,7 @@ class TestJoinSystemTagCanonicalOrdering:
 
             # stream_hash should match the intermediate stream's pipeline_hash
             # (different from schema_hash due to the MapData operator)
-            expected_stream_hash = expected_stream.pipeline_hash().to_hex(n_char)
+            expected_stream_hash = expected_stream.pipeline_hash().to_hex()
             assert stream_hash == expected_stream_hash, (
                 f"Position {expected_idx}: expected stream_hash "
                 f"{expected_stream_hash!r}, got {stream_hash!r}"
@@ -1698,152 +1700,31 @@ class TestJoinSystemTagCanonicalOrdering:
             assert index_str == str(expected_idx)
 
 
-class TestSortSystemTagValues:
-    """Tests for the sort_system_tag_values utility that ensures commutativity
-    by sorting paired (source_id, record_id) system tag values per row."""
+@pytest.mark.parametrize("kind", ["custom", "unpaired", "bad_path"])
+def test_join_refuses_unrecognized_system_tag_layout(kind: str) -> None:
+    """A tied Join cannot order corrupt library-owned provenance."""
+    from orcapod.errors import InputValidationError
+    from orcapod.utils.arrow_utils import system_tag_column_names
 
-    @staticmethod
-    def _make_paired_cols(constants, provenance_path, position):
-        """Build paired source_id/record_id column names for a given provenance path and position."""
-        sid = f"{constants.SYSTEM_TAG_SOURCE_ID_PREFIX}{constants.BLOCK_SEPARATOR}{provenance_path}{constants.FIELD_SEPARATOR}{position}"
-        rid = f"{constants.SYSTEM_TAG_RECORD_ID_PREFIX}{constants.BLOCK_SEPARATOR}{provenance_path}{constants.FIELD_SEPARATOR}{position}"
-        return sid, rid
-
-    def test_sorts_paired_values_across_same_provenance_path(self):
-        """Paired (source_id, record_id) columns sharing a provenance path
-        should have their values sorted per row by (source_id, record_id) tuples."""
-        from orcapod.system_constants import constants
-        from orcapod.utils.arrow_utils import sort_system_tag_values
-
-        sid_0, rid_0 = self._make_paired_cols(constants, "abc::ph123", "0")
-        sid_1, rid_1 = self._make_paired_cols(constants, "abc::ph123", "1")
-
+    def operand(path: str, names: tuple[str, ...]) -> ArrowTableStream:
         table = pa.table(
-            {
-                "id": [1, 2],
-                sid_0: pa.array(["zzz_source", "aaa_source"], type=pa.large_string()),
-                rid_0: pa.array(["row_0", "row_0"], type=pa.large_string()),
-                sid_1: pa.array(["aaa_source", "zzz_source"], type=pa.large_string()),
-                rid_1: pa.array(["row_1", "row_1"], type=pa.large_string()),
-            }
+            {"k": [1], **{name: pa.array([path], pa.large_string()) for name in names}}
+        )
+        return ArrowTableStream._from_derived_table(
+            table, tag_columns=["k"], data_tags=["k"]
         )
 
-        result = sort_system_tag_values(table)
-
-        # After sorting by (source_id, record_id), position :0 should have the smaller tuple
-        # Row 0: ("zzz_source", "row_0") vs ("aaa_source", "row_1") → sorted: aaa first
-        assert result.column(sid_0).to_pylist()[0] == "aaa_source"
-        assert result.column(rid_0).to_pylist()[0] == "row_1"
-        assert result.column(sid_1).to_pylist()[0] == "zzz_source"
-        assert result.column(rid_1).to_pylist()[0] == "row_0"
-
-        # Row 1: ("aaa_source", "row_0") vs ("zzz_source", "row_1") → already sorted
-        assert result.column(sid_0).to_pylist()[1] == "aaa_source"
-        assert result.column(rid_0).to_pylist()[1] == "row_0"
-        assert result.column(sid_1).to_pylist()[1] == "zzz_source"
-        assert result.column(rid_1).to_pylist()[1] == "row_1"
-
-    def test_does_not_sort_different_provenance_paths(self):
-        """Columns with different provenance paths should NOT have their values sorted."""
-        from orcapod.system_constants import constants
-        from orcapod.utils.arrow_utils import sort_system_tag_values
-
-        # Two different provenance paths (different pipeline hashes)
-        sid_a, rid_a = self._make_paired_cols(constants, "abc::ph_AAA", "0")
-        sid_b, rid_b = self._make_paired_cols(constants, "abc::ph_BBB", "0")
-
-        table = pa.table(
-            {
-                "id": [1],
-                sid_a: pa.array(["zzz"], type=pa.large_string()),
-                rid_a: pa.array(["row_0"], type=pa.large_string()),
-                sid_b: pa.array(["aaa"], type=pa.large_string()),
-                rid_b: pa.array(["row_1"], type=pa.large_string()),
-            }
-        )
-
-        result = sort_system_tag_values(table)
-
-        # Values should be untouched since provenance paths differ
-        assert result.column(sid_a).to_pylist() == ["zzz"]
-        assert result.column(sid_b).to_pylist() == ["aaa"]
-
-    def test_no_op_for_single_position_groups(self):
-        """Groups with only one position should be left untouched."""
-        from orcapod.system_constants import constants
-        from orcapod.utils.arrow_utils import sort_system_tag_values
-
-        sid, rid = self._make_paired_cols(constants, "abc::ph123", "0")
-
-        table = pa.table(
-            {
-                "id": [1, 2],
-                sid: pa.array(["hello", "world"], type=pa.large_string()),
-                rid: pa.array(["row_0", "row_1"], type=pa.large_string()),
-            }
-        )
-
-        result = sort_system_tag_values(table)
-        assert result.column(sid).to_pylist() == ["hello", "world"]
-        assert result.column(rid).to_pylist() == ["row_0", "row_1"]
-
-    def test_preserves_non_system_tag_columns(self):
-        """Non-system-tag columns should be completely unaffected."""
-        from orcapod.system_constants import constants
-        from orcapod.utils.arrow_utils import sort_system_tag_values
-
-        sid_0, rid_0 = self._make_paired_cols(constants, "abc::ph123", "0")
-        sid_1, rid_1 = self._make_paired_cols(constants, "abc::ph123", "1")
-
-        table = pa.table(
-            {
-                "id": [1, 2],
-                "data": ["foo", "bar"],
-                sid_0: pa.array(["zzz", "aaa"], type=pa.large_string()),
-                rid_0: pa.array(["r0", "r0"], type=pa.large_string()),
-                sid_1: pa.array(["aaa", "zzz"], type=pa.large_string()),
-                rid_1: pa.array(["r1", "r1"], type=pa.large_string()),
-            }
-        )
-
-        result = sort_system_tag_values(table)
-        assert result.column("id").to_pylist() == [1, 2]
-        assert result.column("data").to_pylist() == ["foo", "bar"]
-
-    def test_three_way_group_sorts_correctly(self):
-        """Three positions sharing the same provenance path should all be sorted together."""
-        from orcapod.system_constants import constants
-        from orcapod.utils.arrow_utils import sort_system_tag_values
-
-        sid_0, rid_0 = self._make_paired_cols(constants, "abc::ph123", "0")
-        sid_1, rid_1 = self._make_paired_cols(constants, "abc::ph123", "1")
-        sid_2, rid_2 = self._make_paired_cols(constants, "abc::ph123", "2")
-
-        table = pa.table(
-            {
-                sid_0: pa.array(["cherry", "banana"], type=pa.large_string()),
-                rid_0: pa.array(["r0", "r0"], type=pa.large_string()),
-                sid_1: pa.array(["apple", "cherry"], type=pa.large_string()),
-                rid_1: pa.array(["r1", "r1"], type=pa.large_string()),
-                sid_2: pa.array(["banana", "apple"], type=pa.large_string()),
-                rid_2: pa.array(["r2", "r2"], type=pa.large_string()),
-            }
-        )
-
-        result = sort_system_tag_values(table)
-
-        # Row 0: tuples are (cherry,r0), (apple,r1), (banana,r2) → sorted: (apple,r1), (banana,r2), (cherry,r0)
-        assert result.column(sid_0).to_pylist()[0] == "apple"
-        assert result.column(rid_0).to_pylist()[0] == "r1"
-        assert result.column(sid_1).to_pylist()[0] == "banana"
-        assert result.column(rid_1).to_pylist()[0] == "r2"
-        assert result.column(sid_2).to_pylist()[0] == "cherry"
-        assert result.column(rid_2).to_pylist()[0] == "r0"
-
-        # Row 1: tuples are (banana,r0), (cherry,r1), (apple,r2) → sorted: (apple,r2), (banana,r0), (cherry,r1)
-        assert result.column(sid_0).to_pylist()[1] == "apple"
-        assert result.column(rid_0).to_pylist()[1] == "r2"
-        assert result.column(sid_1).to_pylist()[1] == "banana"
-        assert result.column(rid_1).to_pylist()[1] == "r0"
-        assert result.column(sid_2).to_pylist()[1] == "cherry"
-        assert result.column(rid_2).to_pylist()[1] == "r1"
+    digest = "a" * 64
+    pair = system_tag_column_names(digest)
+    names, message = {
+        "custom": ((*pair, "_tag_extra"), "unrecognized system-tag column"),
+        "unpaired": (pair[:1], "has no matching identifier"),
+        "bad_path": (
+            system_tag_column_names("unrecognized"),
+            "unrecognized system-tag column",
+        ),
+    }[kind]
+    left, right = operand("left", pair), operand("right", names)
+    assert left.pipeline_hash() == right.pipeline_hash()
+    with pytest.raises(InputValidationError, match=message):
+        _ = Join().static_process(left, right)

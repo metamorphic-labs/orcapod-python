@@ -1,7 +1,7 @@
 # What a pipeline job keeps in memory (finding from ITL-186, input to ITL-858)
 
 November 12, 2026. Read from the code on `main` at 25650c42 and measured on synthetic
-spike_event-shaped rows (7 tag columns, 1 data column). Not a proposal.
+sensor_reading-shaped rows (7 tag columns, 1 data column). Not a proposal.
 
 ## Measured
 
@@ -27,7 +27,7 @@ above.
 ## Consequence
 
 On either orchestrator a job over N rows holds roughly N × 5 KB for each node that keeps its
-output. 100,000 rows: about 0.5 GB per node. The 8,087,906-row `spike_event`: about 43 GB per
+output. 100,000 rows: about 0.5 GB per node. A keyed table with roughly 8 million rows needs about 43 GB per
 node, and 15 minutes of row iteration before any pod runs. A source that streams in bounded
 memory (ITL-186) does not change this.
 

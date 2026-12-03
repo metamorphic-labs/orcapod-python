@@ -26,10 +26,11 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Any
+from typing import Any, final
 
 import pyarrow as pa
 import pytest
+from typing_extensions import override
 
 from orcapod.channels import Channel
 from orcapod.core.cached_function_pod import CachedFunctionPod
@@ -37,7 +38,13 @@ from orcapod.core.function_pod import FunctionPod
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
-from orcapod.errors import OrcapodDatabaseReadError, TypeIdentityError
+from orcapod.errors import (
+    InputValidationError,
+    OrcapodDatabaseReadError,
+    TypeIdentityError,
+)
+from orcapod.pipeline.observer import NoOpObserver
+from orcapod.protocols.core_protocols import DataProtocol, TagProtocol
 from orcapod.system_constants import constants
 from orcapod.types import NodeConfig, PodConfig
 
@@ -117,7 +124,11 @@ class _Counted:
         self.pod = FunctionPod.from_fn(scale, output_keys=["doubled", "heavier"])
 
 
-async def _run_async(node: FunctionJobNode, source: ArrowTableStream) -> list[Any]:
+async def _run_async(
+    node: FunctionJobNode,
+    source: ArrowTableStream,
+    observer: NoOpObserver | None = None,
+) -> list[Any]:
     input_ch: Channel[Any] = Channel(buffer_size=32)
     output_ch: Channel[Any] = Channel(buffer_size=32)
 
@@ -126,7 +137,9 @@ async def _run_async(node: FunctionJobNode, source: ArrowTableStream) -> list[An
             await input_ch.writer.send(pair)
         await input_ch.writer.close()
 
-    await asyncio.gather(feed(), node.async_execute(input_ch.reader, output_ch.writer))
+    await asyncio.gather(
+        feed(), node.async_execute(input_ch.reader, output_ch.writer, observer=observer)
+    )
     return await output_ch.reader.collect()
 
 
@@ -232,7 +245,16 @@ def test_persistent_hit_in_ephemeral_mode(
 ) -> None:
     """The persistent result is used: no call, no write, recorded as persistent."""
     counted = _Counted()
-    source = _input({"a": 1, "b": 2, "c": 3}, marker=marker, arrangement=arrangement)
+    inputs = {"a": 1, "b": 2, "c": 3}
+    if marker:
+        # The raw stream refuses the column before either execution path can run.
+        with pytest.raises(
+            InputValidationError, match=rf"{OLD_MARKER!r}.*reserved for Orcapod"
+        ):
+            _input(inputs, marker=True, arrangement=arrangement)
+        return
+
+    source = _input(inputs, arrangement=arrangement)
     persistent, ephemeral = InMemoryArrowDatabase(), InMemoryArrowDatabase()
     stored = _seed(persistent, counted, source, {"a", "b", "c"})
 
@@ -257,10 +279,6 @@ def test_persistent_hit_in_ephemeral_mode(
         key: {"result_id": stored[key], "is_ephemeral": False, "computed": False}
         for key in "abc"
     }
-    if marker:
-        # A user tag with the old marker's name is an ordinary tag.
-        assert all(tag.as_dict()[OLD_MARKER] is True for tag, _ in rows)
-        assert set(node.keys()[0]) == {"key", "group", OLD_MARKER}
 
 
 @PATHS
@@ -538,36 +556,61 @@ class _Gated:
         )
 
 
-@pytest.mark.parametrize("release_order", [[1, 2, 3], [3, 1, 2], [2, 3, 1]])
+@final
+class _RowStarts(NoOpObserver):
+    """Signal when a node starts handling the expected number of rows."""
+
+    def __init__(self, expected: int) -> None:
+        self.remaining = expected
+        self.ready = asyncio.Event()
+
+    @override
+    def on_data_start(
+        self, node_label: str, tag: TagProtocol, data: DataProtocol
+    ) -> None:
+        self.remaining -= 1
+        if self.remaining == 0:
+            self.ready.set()
+
+
 @pytest.mark.parametrize("ephemeral_mode", [False, True], ids=["persistent", "eph"])
-def test_equal_inputs_computed_together_store_one_result(
-    release_order: list[int], ephemeral_mode: bool
-) -> None:
+def test_equal_inputs_started_together_store_one_result(ephemeral_mode: bool) -> None:
     """Three rows of one input (two of one instance, one of another) in flight
-    together: every call runs, ONE result is stored, every row delivers it, the
+    together: one call runs, one result is stored, every row delivers it, the
     pipeline records name it, and a read gives what was delivered."""
-    gated = _Gated(3, release_order)
+    observer = _RowStarts(3)
+    calls: list[int] = []
+
+    async def scale(value: int, weight: float) -> tuple[int, float]:
+        calls.append(value)
+        _ = await asyncio.wait_for(observer.ready.wait(), timeout=5)
+        return value + 1, weight
+
+    pod = FunctionPod.from_fn(
+        scale,
+        output_keys=["doubled", "heavier"],
+        pod_config=PodConfig(max_concurrency=3),
+    )
     source = _repeated_input(["a", "a", "b"], 10)
     pipeline, persistent, ephemeral = (InMemoryArrowDatabase() for _ in range(3))
     node = FunctionJobNode(
-        gated.pod, source, pipeline_database=pipeline, result_database=persistent
+        pod, source, pipeline_database=pipeline, result_database=persistent
     )
     if ephemeral_mode:
         node.node_config = NodeConfig(is_result_ephemeral=True)
         node.set_ephemeral_database(ephemeral)
     assert len({node.compute_instance_id(*pair) for pair in source.iter_data()}) == 2
 
-    rows = asyncio.run(_run_async(node, source))
+    rows = asyncio.run(_run_async(node, source, observer))
 
-    assert gated.calls == 3
+    assert calls == [10]
     written, untouched = (
         (ephemeral, persistent) if ephemeral_mode else (persistent, ephemeral)
     )
     stored_ids = _result_ids(written)
     assert len(stored_ids) == 1
     assert _result_ids(untouched) == []
-    # The first call to return made the stored result.
-    expected = (stored_ids[0], 10 + release_order[0], 1.5)
+    expected = (stored_ids[0], 11, 1.5)
 
     def as_delivered(pairs: list[Any]) -> list[tuple[Any, ...]]:
         return [
@@ -710,15 +753,16 @@ def test_async_readback_is_what_each_occurrence_delivered(
     result id, and a read gives that id for both.
 
     ``after``: the first occurrence was delivered before the result is published.
-    ``during``: it is still computing, so both compute and one result is kept.
+    ``during``: it is still computing, so the second occurrence waits for its result.
     """
     release = asyncio.Event()
-    started = [asyncio.Event(), asyncio.Event()]
+    started = asyncio.Event()
+    observer = _RowStarts(2)
     calls: list[int] = []
 
     async def scale(value: int, weight: float) -> tuple[int, float]:
         calls.append(value)
-        started[len(calls) - 1].set()
+        started.set()
         if first_in_flight:
             _ = await asyncio.wait_for(release.wait(), timeout=5)
         return value * 2, weight * 2
@@ -746,18 +790,20 @@ def test_async_readback_is_what_each_occurrence_delivered(
         input_ch: Channel[Any] = Channel(buffer_size=3)
         output_ch: Channel[Any] = Channel(buffer_size=3)
         outputs = output_ch.reader.__aiter__()
-        run = asyncio.create_task(node.async_execute(input_ch.reader, output_ch.writer))
+        run = asyncio.create_task(
+            node.async_execute(input_ch.reader, output_ch.writer, observer=observer)
+        )
         await input_ch.writer.send(row)
         delivered = []
         if first_in_flight:
-            _ = await asyncio.wait_for(started[0].wait(), timeout=5)
+            _ = await asyncio.wait_for(started.wait(), timeout=5)
         else:
             delivered.append(await anext(outputs))
         published.append(_seed(persistent, seeding, source, {"a"})["a"])
         await input_ch.writer.send(row)
         await input_ch.writer.close()
         if first_in_flight:
-            _ = await asyncio.wait_for(started[1].wait(), timeout=5)
+            _ = await asyncio.wait_for(observer.ready.wait(), timeout=5)
             release.set()
             delivered.append(await anext(outputs))
         delivered.append(await anext(outputs))
@@ -765,7 +811,7 @@ def test_async_readback_is_what_each_occurrence_delivered(
         return delivered
 
     delivered = asyncio.run(go())
-    assert calls == ([2, 2] if first_in_flight else [2])
+    assert calls == [2]
     (result_id,) = set(_ids(delivered))
     assert result_id != published[0]
     assert _result_ids(ephemeral) == [result_id]

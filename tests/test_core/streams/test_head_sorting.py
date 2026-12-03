@@ -22,6 +22,10 @@ from orcapod.core.sources.polling_source import PollingSource
 from orcapod.streams import ViewStatus
 from orcapod.types import ColumnConfig, Cursor, Schema
 
+# PolarsFilter is built here on purpose; the warning of every construction is tested in
+# test_polars_filter_warning.py (ITL-1296).
+pytestmark = pytest.mark.filterwarnings("ignore::orcapod.errors.PolarsFilterWarning")
+
 ROWS = 8
 # Not in tag order, with the tag order's first rows last.
 ORDER = [5, 2, 7, 0, 6, 1, 4, 3]
@@ -346,8 +350,8 @@ def test_a_tagless_stream_with_system_tags_keeps_its_canonical_identity_order() 
     """
     from orcapod.core.streams import ArrowTableStream
 
-    table = pa.table({"record_id": ["b", "c", "a"], "x": [1, 2, 3]})
-    stream = ArrowTableStream(table, tag_columns=[], system_tag_columns=["record_id"])
+    table = pa.table({"_tag_record_id": ["b", "c", "a"], "x": [1, 2, 3]})
+    stream = ArrowTableStream._from_derived_table(table, tag_columns=[])
     ordered = stream.as_table(columns={"system_tags": True, "sort_by_tags": True})
     shown = next(c for c in ordered.column_names if c.endswith("record_id"))
     assert ordered.column(shown).to_pylist() == ["a", "b", "c"]
@@ -447,3 +451,31 @@ def test_a_hash_column_named_like_a_system_tag_does_not_reorder_tied_rows() -> N
         assert shown.column("x").to_pylist() == [3, 1, 2]
         assert shown.column_names[-1] == ("_content_hash" if name is True else name)
         assert stream.head(2, columns=config).table.equals(shown.slice(0, 2))
+
+
+_MAP_TYPE = pa.map_(pa.int32(), pa.int32())
+
+
+@pytest.mark.parametrize("n", [0, 1])
+def test_sorted_head_with_a_row_hash_hashes_the_rows_of_a_held_stream(n: int) -> None:
+    """A stream holding its rows hashes every row for a sorted head, ``head(0)`` too.
+
+    A map value cannot be hashed, so ``as_table`` and the sorted head refuse it with
+    ``ValueError``, whatever ``n`` is; an unsorted ``head(0)`` assembles no row and
+    hashes none (review of PR 687 at 267a5edc, finding 2).
+    """
+    from orcapod.core.streams import ArrowTableStream
+
+    table = pa.table(
+        {"id": [2, 1], "x": pa.array([[(1, 2)], [(1, 2)]], type=_MAP_TYPE)}
+    )
+    stream = ArrowTableStream(table, tag_columns=["id"])
+    config = {"sort_by_tags": True, "content_hash": True}
+    with pytest.raises(ValueError, match="map"):
+        stream.as_table(columns=config)
+    with pytest.raises(ValueError, match="map"):
+        stream.head(n, columns=config)
+    shown = stream.head(0, columns={"sort_by_tags": True})
+    assert shown.table.num_rows == 0
+    assert shown.total_rows == 2
+    assert stream.head(0, columns={"content_hash": True}).table.num_rows == 0

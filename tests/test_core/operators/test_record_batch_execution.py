@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import math
+import warnings
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -43,7 +44,7 @@ from orcapod.pipeline import SyncPipelineOrchestrator
 from orcapod.pipeline.job import PipelineJob
 from orcapod.system_constants import constants
 from tests.test_core.operators.test_rejoin import other_context  # noqa: F401  # the fixture
-from orcapod.errors import UpstreamFailedError
+from orcapod.errors import PolarsFilterWarning, UpstreamFailedError
 from orcapod.protocols.core_protocols import StreamProtocol
 from tests.test_core.operators.test_async_sync_equivalence import (
     AFTER_OPERATOR_CASES,
@@ -56,6 +57,9 @@ from tests.test_core.operators.test_async_sync_equivalence import (
 pytestmark = [
     pytest.mark.filterwarnings("ignore::orcapod.errors.SemiJoinIgnoredColumnWarning"),
     pytest.mark.filterwarnings("ignore::orcapod.errors.ProvisionalHashWarning"),
+    # PolarsFilter is built here on purpose; the warning of every construction is tested in
+    # test_polars_filter_warning.py (ITL-1296).
+    pytest.mark.filterwarnings("ignore::orcapod.errors.PolarsFilterWarning"),
 ]
 
 ALL = {"system_tags": True, "source": True}
@@ -276,11 +280,16 @@ def test_the_row_by_row_operators_are_exactly_these() -> None:
     assert declared == ROW_BY_ROW
 
 
-@pytest.mark.parametrize(
-    "case",
-    [case for case in CASES if type(case.make_op()).__name__ in ROW_BY_ROW],
-    ids=lambda case: case.label,
-)
+def _row_by_row_cases() -> list[Case]:
+    """The cases of the row-by-row operators. Each case's operator is built here, when
+    the tests are collected, where no mark applies: the ``PolarsFilter`` case's warning
+    (ITL-1296, tested in test_polars_filter_warning.py) is ignored for this block."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", PolarsFilterWarning)
+        return [case for case in CASES if type(case.make_op()).__name__ in ROW_BY_ROW]
+
+
+@pytest.mark.parametrize("case", _row_by_row_cases(), ids=lambda case: case.label)
 def test_a_row_by_row_operator_sends_each_batch_as_it_arrives(case: Case) -> None:
     """One result per input record batch, sent before the next input is read. Each
     one-row input is sent and its result (the sync body over that row alone) is
@@ -454,11 +463,9 @@ def test_a_barrier_operator_sees_its_input_as_a_job_gives_it(label: str) -> None
 # --- Arrivals from another producer -------------------------------------------------------
 
 
-def test_batch_takes_arrivals_whose_provenance_flags_differ() -> None:
-    """``AddTags`` feeding ``Batch(2)`` row by row: each arriving batch is built from its
-    own rows, so a source-info field is nullable in one (a null token) and not in the
-    next. ``Batch`` puts them together and gives the sync result."""
-    raw = ArrowTableStream(
+def test_batch_takes_nullable_token_fields_across_arrivals() -> None:
+    """``AddTags`` sends nullable token fields in batches with and without nulls."""
+    raw = ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "k": pa.array([1, 2, 3, 4], pa.int64()),
@@ -493,7 +500,7 @@ def test_batch_takes_arrivals_whose_provenance_flags_differ() -> None:
         return output.result(), flags
 
     result, flags = asyncio.run(go())
-    assert flags == {True, False}  # the arrivals did differ
+    assert flags == {True}
     assert_same_table(result.as_table(columns=ALL), expected)
     assert result.as_table(columns=ALL).to_pylist() == expected.to_pylist()
 
@@ -501,6 +508,7 @@ def test_batch_takes_arrivals_whose_provenance_flags_differ() -> None:
 # --- The row-built form, F (stage 2, ITL-1360) ---------------------------------------------
 
 SYSTEM_TAG = "_tag_source_id::abc"
+RECORD_ID_TAG = "_tag_record_id::abc"
 
 
 def test_the_provenance_columns_have_the_row_built_schema() -> None:
@@ -511,7 +519,9 @@ def test_the_provenance_columns_have_the_row_built_schema() -> None:
         [
             pa.field("k", pa.int64()),
             pa.field(SYSTEM_TAG, pa.large_string(), metadata={"m": "1"}),
-            pa.field("x", pa.int64()),
+            pa.field(RECORD_ID_TAG, pa.large_string(), nullable=False),
+            # A list token needs list data (the token-shape rule, ITL-1491).
+            pa.field("x", pa.large_list(pa.int64())),
             pa.field("z", pa.int64()),
             pa.field("y", pa.int64()),
             pa.field(
@@ -520,12 +530,13 @@ def test_the_provenance_columns_have_the_row_built_schema() -> None:
             ),
         ]
     )
-    raw = ArrowTableStream(
+    raw = ArrowTableStream._from_derived_table(
         pa.table(
             [
                 pa.array([1, 2], pa.int64()),
                 pa.array(["s", "s"], pa.large_string()),
-                pa.array([1, 2], pa.int64()),
+                pa.array(["r1", "r2"], pa.large_string()),
+                pa.array([[1], [2]], pa.large_list(pa.int64())),
                 pa.array([3, 4], pa.int64()),
                 pa.array([5, 6], pa.int64()),
                 pa.array([["a"], ["b"]], schema.field("_source_x").type),
@@ -545,7 +556,7 @@ def test_a_meta_column_does_not_travel() -> None:
     """A raw stream with a meta column: neither it nor a source-info column of it is
     in the record batches or in the stream rebuilt from them, as in the table built
     from the stream's rows."""
-    raw = ArrowTableStream(
+    raw = ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "k": pa.array([1, 2], pa.int64()),
@@ -633,16 +644,17 @@ def _schema_outcome(make: Callable[[], StreamProtocol]) -> tuple[str, Any]:
 
 
 @pytest.mark.parametrize("layout", ["one_batch", "one_row_per_batch"])
-def test_empty_source_info_lists_are_typed_from_their_tokens(layout: str) -> None:
+def test_empty_source_info_lists_keep_their_columns_type(layout: str) -> None:
     """A raw stream whose source-info column is a nested list type holding only empty
-    lists: the channel's result equals the job's sync path, both typing the tokens from
-    their values over the complete table (``_type_source_info_by_values``), as the rows
-    do: one list level, not the column's two."""
-    raw = ArrowTableStream(
+    lists: the channel's result equals the job's sync path, and both keep the column's
+    two list levels. The pipeline determines a token column's type; it is never taken
+    from the tokens, which here show one level only (ITL-1491)."""
+    raw = ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "k": pa.array([1, 2], pa.int64()),
-                "x": pa.array([1, 2], pa.int64()),
+                # ``x`` has its token's two list layers (the token-shape rule).
+                "x": pa.array([[], []], pa.large_list(pa.large_list(pa.int64()))),
                 "z": pa.array([3, 4], pa.int64()),
                 "_source_x": pa.array(
                     [[], []], pa.large_list(pa.large_list(pa.large_string()))
@@ -657,33 +669,30 @@ def test_empty_source_info_lists_are_typed_from_their_tokens(layout: str) -> Non
     rebuilt = job_sync.as_table(columns=ALL)
     assert got.to_pylist() == rebuilt.to_pylist()
     assert got.schema.equals(rebuilt.schema)
-    assert got.schema.field("_source_x").type == pa.large_list(pa.large_string())
+    assert got.schema.field("_source_x").type == pa.large_list(
+        pa.large_list(pa.large_string())
+    )
 
 
-def test_a_system_tag_with_a_null_is_refused_by_the_job_sync_path() -> None:
-    """Pins a stream no job can run: a raw stream whose system-tag column holds a string
-    and a null. The job's sync path refuses it (the rows' system-tag fields differ in
-    their flags), and so does the channel, which builds such a stream from
-    its rows (CodeRabbit on PR #510); a job never sees such a stream,
-    because a source with a nullable system tag cannot be bound to a slot
-    (``SourceSpecMismatchError``)."""
-    raw = ArrowTableStream(
+def test_a_raw_nullable_system_tag_keeps_its_field_in_a_job_and_channel() -> None:
+    """The stream keeps its nullable string field when both rows have a value."""
+    raw = ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "k": pa.array([1, 2], pa.int64()),
-                SYSTEM_TAG: pa.array(["s", None], pa.large_string()),
+                SYSTEM_TAG: pa.array(["s", "t"], pa.large_string()),
+                RECORD_ID_TAG: pa.array(["r1", "r2"], pa.large_string()),
                 "x": pa.array([1, 2], pa.int64()),
                 "z": pa.array([3, 4], pa.int64()),
             }
         ),
         tag_columns=["k"],
     )
-    assert _schema_outcome(lambda: _job_sync(SelectDataColumns(["x"]), raw)) == (
-        "refused",
-        "ArrowInvalid",
-    )
-    with pytest.raises(pa.ArrowInvalid):
-        run_on_channels(SelectDataColumns(["x"]), [raw], None)
+    expected = raw.as_table(columns=ALL).select([SYSTEM_TAG])
+    sync = _job_sync(SelectDataColumns(["x"]), raw)
+    channel = run_on_channels(SelectDataColumns(["x"]), [raw], None)
+    for result in (sync, channel):
+        assert_same_table(result.as_table(columns=ALL).select([SYSTEM_TAG]), expected)
 
 
 # --- Ending the output and closing the inputs ------------------------------------------------
@@ -793,8 +802,8 @@ def test_rejoin_over_job_nodes_with_rows_of_two_data_contexts(
             "k": pa.array([1, 2], pa.int64()),
             "x": pa.array([1.0, 2.0], pa.float64()),
             "y": pa.array([3, 4], pa.int64()),
-            "source_id::a": pa.array(["s", "s"], pa.large_string()),
-            "record_id::a": pa.array(["r0", "r1"], pa.large_string()),
+            "_tag_source_id::a": pa.array(["s", "s"], pa.large_string()),
+            "_tag_record_id::a": pa.array(["r0", "r1"], pa.large_string()),
             constants.CONTEXT_KEY: pa.array(
                 [contexts.get_default_context().context_key, other_context.context_key],
                 pa.large_string(),
@@ -809,9 +818,7 @@ def test_rejoin_over_job_nodes_with_rows_of_two_data_contexts(
             ]
         )
     )
-    raw = ArrowTableStream(
-        table, tag_columns=["k"], system_tag_columns=["source_id::a", "record_id::a"]
-    )
+    raw = ArrowTableStream._from_derived_table(table, tag_columns=["k"])
     job = PipelineJob(name="rejoin-contexts", database=InMemoryArrowDatabase())
     with job:
         branch = operators.MapData({"x": "u", "y": "v"})(raw, label="branch")

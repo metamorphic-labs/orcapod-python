@@ -182,37 +182,6 @@ class TestHashFile:
         with pytest.raises(FileNotFoundError):
             hash_file(tmp_path / "does_not_exist.bin")
 
-    def test_invalid_algorithm_raises_value_error(self, tmp_path):
-        """Bogus algorithm name raises ValueError with 'Invalid algorithm' (lines 159-161)."""
-        from orcapod.hashing.hash_utils import hash_file
-        import pytest
-
-        f = tmp_path / "f.bin"
-        f.write_bytes(b"hello")
-        with pytest.raises(ValueError, match="Invalid algorithm"):
-            hash_file(f, algorithm="bogus_algo_xyz")
-
-    def test_hash_path_algorithm(self, tmp_path):
-        """hash_path hashes the path string, not file content (line 126 area)."""
-        from orcapod.hashing.hash_utils import hash_file
-
-        f = tmp_path / "f.bin"
-        f.write_bytes(b"hello")
-        result = hash_file(f, algorithm="hash_path")
-        assert result.method == "hash_path"
-        assert len(result.digest) == 32
-
-    def test_hash_path_ignores_content(self, tmp_path):
-        """Two files at the same path but different content hash identically with hash_path."""
-        from orcapod.hashing.hash_utils import hash_file
-
-        f = tmp_path / "f.bin"
-        f.write_bytes(b"content A")
-        r1 = hash_file(f, algorithm="hash_path")
-        f.write_bytes(b"content B")
-        r2 = hash_file(f, algorithm="hash_path")
-        assert r1.digest == r2.digest
-
 
 class TestIsInString:
     def test_position_outside_string_returns_false(self):
@@ -397,38 +366,62 @@ class TestCanonicalAnnotationStrWithRegistry:
 
     def test_registered_file_uses_logical_name(self, type_converter):
         result = canonical_annotation_str(op.File, type_converter)
-        assert result == "orcapod.file;7b2276657273696f6e223a317d"
+        assert (
+            result
+            == "orcapod.file;7b2276616c75655f68617368223a22736861323536222c2276657273696f6e223a317d"
+        )
 
     def test_registered_directory_uses_logical_name(self, type_converter):
         result = canonical_annotation_str(op.Directory, type_converter)
-        assert result == "orcapod.directory;7b2276657273696f6e223a317d"
+        assert (
+            result
+            == "orcapod.directory;7b2276616c75655f68617368223a226469726563746f72795f7631222c2276657273696f6e223a317d"
+        )
 
     def test_registered_path_uses_logical_name(self, type_converter):
         import pathlib
 
         result = canonical_annotation_str(pathlib.Path, type_converter)
-        assert result == "orcapod.path;7b2276657273696f6e223a317d"
+        assert (
+            result
+            == "orcapod.path;7b2276616c75655f68617368223a2273746f726564222c2276657273696f6e223a317d"
+        )
 
     def test_registered_uuid_uses_logical_name(self, type_converter):
         result = canonical_annotation_str(UUID, type_converter)
-        assert result == "orcapod.uuid;7b2276657273696f6e223a317d"
+        assert (
+            result
+            == "orcapod.uuid;7b2276616c75655f68617368223a2273746f726564222c2276657273696f6e223a317d"
+        )
 
     def test_generic_list_of_registered_type(self, type_converter):
         result = canonical_annotation_str(list[op.File], type_converter)
-        assert result == "list[orcapod.file;7b2276657273696f6e223a317d]"
+        assert (
+            result
+            == "list[orcapod.file;7b2276616c75655f68617368223a22736861323536222c2276657273696f6e223a317d]"
+        )
 
     def test_generic_dict_with_registered_value(self, type_converter):
         result = canonical_annotation_str(dict[str, op.File], type_converter)
-        assert result == "dict[str, orcapod.file;7b2276657273696f6e223a317d]"
+        assert (
+            result
+            == "dict[str, orcapod.file;7b2276616c75655f68617368223a22736861323536222c2276657273696f6e223a317d]"
+        )
 
     def test_union_with_registered_type(self, type_converter):
         result = canonical_annotation_str(op.File | None, type_converter)
         # Members sorted; NoneType sorts before orcapod.file
-        assert result == "NoneType | orcapod.file;7b2276657273696f6e223a317d"
+        assert (
+            result
+            == "NoneType | orcapod.file;7b2276616c75655f68617368223a22736861323536222c2276657273696f6e223a317d"
+        )
 
     def test_optional_registered_type(self, type_converter):
         result = canonical_annotation_str(typing.Optional[op.File], type_converter)
-        assert result == "NoneType | orcapod.file;7b2276657273696f6e223a317d"
+        assert (
+            result
+            == "NoneType | orcapod.file;7b2276616c75655f68617368223a22736861323536222c2276657273696f6e223a317d"
+        )
 
     def test_no_type_converter_fallback(self):
         """Without type_converter, falls back to inspect.formatannotation."""

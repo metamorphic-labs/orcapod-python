@@ -85,7 +85,7 @@ origin is a `RootSource`), plus `_identity_config()`. `from_config` rebuilds the
 
 **Files:** Create `tests/test_core/sources/test_derived_source_tags_as_data.py`
 
-- [x] Fixtures: EDI-shaped `session` and `experiment` Arrow tables (`session_start_datetime`
+- [x] Fixtures: synthetic `session` and `experiment` Arrow tables (`session_start_datetime`
       `timestamp[us, tz=UTC]`, not null; `experiment_index` `uint32`), `ArrowTableSource`s.
 - [x] Tests: columns and schema; copy equals tag; exact Arrow field (type, not-null, nullable,
       logical type `Path`, field metadata); fresh provenance (system-tag names differ from the

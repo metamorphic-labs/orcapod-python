@@ -123,7 +123,7 @@ class TestStoredPathsAndKeys:
         _ = _operator_job(store).run()
 
         paths = sorted(store.list_sources())
-        assert sorted(path[-1] for path in paths) == ["odb_v2", "pdb_v2", "rdb_v1"]
+        assert sorted(path[-1] for path in paths) == ["odb_v3", "pdb_v2", "rdb_v1"]
         for path in paths:
             for component in path:
                 assert "semantic_v" not in component, path
@@ -139,7 +139,7 @@ class TestStoredPathsAndKeys:
         store = InMemoryArrowDatabase()
         _ = _operator_job(store).run()
 
-        (path,) = [p for p in store.list_sources() if p[-1] == "odb_v2"]
+        (path,) = [p for p in store.list_sources() if p[-1] == "odb_v3"]
         table = store.get_all_records(path, record_id_column="_record_hash")
         assert table is not None
         keys = cast(list[bytes], table.column("_record_hash").to_pylist())
@@ -165,12 +165,12 @@ class TestReadOnlyOperatorNode:
         nodes = json.loads(saved.read_text())["pipeline"]["nodes"]
         (descriptor,) = [d for d in nodes.values() if d.get("label") == "sel"]
         # A read-only node finds its rows through the descriptor's "pipeline_path" and
-        # "content_hash". A saved job file carries no "pipeline_path" today and a
-        # content hash that differs from the one the run stored (ITL-904), so both
-        # are taken from the node that ran.
+        # its run's content hash. A saved job file carries no "pipeline_path" today, so
+        # it is taken from the node that ran. The run hash is the one the saved job
+        # records (``run.node_job_content_hashes``): the descriptor's "content_hash" is
+        # the graph key and never stands in for it (ITL-1559).
         ran = job.nodes["sel"]
         descriptor["pipeline_path"] = list(ran.node_identity_path)
-        descriptor["content_hash"] = ran.content_hash().to_string()
         # from_descriptor with no operator is how a job file whose operator cannot be
         # rebuilt gives a read-only node.
         return OperatorJobNode.from_descriptor(
@@ -178,6 +178,7 @@ class TestReadOnlyOperatorNode:
             operator=None,
             input_streams=(),
             databases={"pipeline": store.at(JOB_NAME)},
+            job_content_hash=ran.content_hash().to_string(),
         )
 
     def test_it_names_the_data_context_saved_with_it(self, tmp_path: pathlib.Path):

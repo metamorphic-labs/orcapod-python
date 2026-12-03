@@ -2,30 +2,127 @@ from __future__ import annotations
 
 import itertools
 import logging
-from collections.abc import Collection, Iterator
-from typing import Any
+import threading
+from collections.abc import Callable, Collection, Iterator
+from datetime import datetime
+from typing import Any, Self
 
 import pyarrow as pa
 
-from orcapod.hashing.orcapod_table import OrcapodTable
 from orcapod import contexts
+from orcapod.core.base import ContentIdentifiableBase
 from orcapod.core.datagrams import Data, Tag
+from orcapod.core.identity_chains import refuse_identity_io
+from orcapod.core.output_bindings import MaterializedOutput, capture_output_bindings
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
     StreamBase,
     check_head_size,
 )
 from orcapod.core.streams.view import StreamView
+from orcapod.errors import InputValidationError
+from orcapod.hashing.orcapod_table import OrcapodTable
 from orcapod.protocols.core_protocols import PodProtocol, StreamProtocol, TagProtocol
-from orcapod.protocols.hashing_protocols import PipelineElementProtocol
+from orcapod.protocols.hashing_protocols import (
+    IdentityChains,
+    IdentityWalkProtocol,
+    PipelineElementProtocol,
+    SemanticHasherProtocol,
+)
 from orcapod.system_constants import constants
-from orcapod.types import ColumnConfig, Schema, SourceInfoValue
+from orcapod.types import ColumnConfig, ContentHash, Schema, SourceInfoValue
 from orcapod.utils import arrow_utils, schema_utils
 
 logger = logging.getLogger(__name__)
 
 
-class ArrowTableStream(StreamBase):
+class WholeRead:
+    """A projected source node's whole read, made once, when its rows are first read.
+
+    A job reads a source node with only the data columns its successors keep
+    (ITL-1798). The node's output is still main's own class (``ArrowTableStream``, or
+    ``RowsOnRead`` on the async route), holding its zero-row table, and this object:
+    the first access to its rows reads the source whole, from the snapshot pinned at
+    production, and every later one (also by a shallow copy, which holds this same
+    object) takes that read. It also holds the narrowed read, which a column
+    selection on the output takes in place of the whole table (``projected_table``).
+    An execution detail: no hash, schema, record id or stored row depends on it.
+    """
+
+    def __init__(
+        self,
+        read: Callable[[], ArrowTableStream],
+        narrow: ArrowTableStream | None,
+        keys: tuple[tuple[str, ...], tuple[str, ...]],
+        num_rows: int,
+    ) -> None:
+        """Hold the narrowed read and the way to the whole one.
+
+        Args:
+            read: Returns the node's whole output, built from its table, reading the
+                source whole at the version the narrowed rows were read at.
+            narrow: The node's output over the narrowed read, or ``None`` when it was
+                not kept (the async route sends it batch by batch): a column
+                selection on the output then reads the whole output.
+            keys: The tag and data keys of the whole output.
+            num_rows: The whole output's row count: the narrowed read's, which holds
+                the same rows.
+        """
+        self._read = read
+        self._narrow = narrow
+        self._keys = keys
+        self._whole: ArrowTableStream | None = None
+        self._lock = threading.Lock()
+        self.num_rows: int = num_rows
+        """The whole output's row count: the narrowed read's, which holds the same rows."""
+
+    @property
+    def keys(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """The tag and data keys of the whole output."""
+        return self._keys
+
+    def __call__(self) -> ArrowTableStream:
+        """The whole output, read on the first call only."""
+        with self._lock:
+            if self._whole is None:
+                self._whole = self._read()
+            return self._whole
+
+    def projected_table(
+        self,
+        data_columns: Collection[str],
+        *,
+        columns: ColumnConfig | dict[str, Any] | None = None,
+    ) -> pa.Table | None:
+        """The whole output's table without the data columns not in ``data_columns``.
+
+        As ``SourceProtocol.projected_table`` (ITL-1776): the data columns not in
+        ``data_columns`` (never a tag, also a data-tag) and their source-info columns
+        are left out; every other column is the whole output's.
+
+        Returns:
+            The table, or ``None`` when it would not be the whole output's table
+            without those columns (a row hash, meta columns, a column not read), or
+            the narrowed read was not kept: the caller then reads the whole output.
+        """
+        config = ColumnConfig.handle_config(columns)
+        tag_keys, data_keys = self._keys
+        wanted = set(data_columns)
+        narrow = self._narrow
+        if (
+            narrow is None
+            or config.content_hash
+            or config.meta
+            or not wanted <= set(narrow.keys()[1])
+        ):
+            return None
+        table = narrow.as_table(columns=config)
+        unread = {c for c in data_keys if c not in wanted and c not in tag_keys}
+        dropped = unread | {f"{constants.SOURCE_PREFIX}{c}" for c in unread}
+        return table.drop_columns([c for c in table.column_names if c in dropped])
+
+
+class ArrowTableStream(MaterializedOutput, StreamBase):
     """
     An immutable stream based on a PyArrow Table.
     This stream is designed to be used with data that is already in a tabular format,
@@ -42,17 +139,22 @@ class ArrowTableStream(StreamBase):
     stream, so every source (each builds its stream here, from a user's Arrow table
     too) and every operator result presents large types. Width, nullability, field
     metadata and logical types are kept; large and non-large variants hash identically.
+
+    System columns are reserved for Orcapod.
     """
 
     # The table's rows are held, not computed: a run() view says "all N rows", as
     # head() does.
     _RUN_ORIGIN: str = "held"
 
+    # A projected source node's output in a job (ITL-1798): it holds its zero-row
+    # table until its rows are first read, then the whole read's (``WholeRead``).
+    _row_loader: WholeRead | None = None
+
     def __init__(
         self,
         table: "pa.Table",
         tag_columns: Collection[str] = (),
-        system_tag_columns: Collection[str] = (),
         source_info: dict[str, SourceInfoValue] | None = None,
         producer: PodProtocol | None = None,
         upstreams: tuple[StreamProtocol, ...] = (),
@@ -62,9 +164,8 @@ class ArrowTableStream(StreamBase):
         """Wrap ``table`` as a stream.
 
         Args:
-            table: The rows: tag, data, system-tag and source-info columns.
+            table: The user tag and data columns.
             tag_columns: The user tag columns.
-            system_tag_columns: Columns to rename into system tags.
             source_info: Source-info tokens to add, by column.
             producer: The pod that produced the stream, if any.
             upstreams: The streams the producer read.
@@ -79,28 +180,68 @@ class ArrowTableStream(StreamBase):
             InputValidationError: If a column's type is, or contains, a
                 dictionary: dictionary-encoded columns are not currently supported
                 (ITL-1264, ITL-1277).
+                Also if a source-info token column does not have the shape of its
+                data column, or a token with a list layer is null
+                (``schema_utils.token_layers_fit``, ITL-1491).
+                Also if a user column name begins with an underscore.
         """
+        schema_utils.require_names_not_system(
+            (*table.column_names, *tag_columns, *data_tags, *(source_info or ()))
+        )
         super().__init__(**kwargs)
+        self._initialize(
+            table, tag_columns, source_info, producer, upstreams, data_tags
+        )
 
+    @classmethod
+    def _from_derived_table(
+        cls,
+        table: pa.Table,
+        *,
+        tag_columns: Collection[str] = (),
+        data_tags: Collection[str] = (),
+        producer: PodProtocol | None = None,
+        upstreams: tuple[StreamProtocol, ...] = (),
+        data_context: str | contexts.DataContext | None = None,
+        label: str | None = None,
+    ) -> Self:
+        """Wrap a table whose system columns were built by Orcapod."""
+        stream = cls.__new__(cls)
+        super(ArrowTableStream, stream).__init__(data_context=data_context, label=label)
+        stream._initialize(table, tag_columns, None, producer, upstreams, data_tags)
+        return stream
+
+    def _initialize(
+        self,
+        table: pa.Table,
+        tag_columns: Collection[str],
+        source_info: dict[str, SourceInfoValue] | None,
+        producer: PodProtocol | None,
+        upstreams: tuple[StreamProtocol, ...],
+        data_tags: Collection[str],
+    ) -> None:
         self._producer = producer
         self._upstreams = upstreams
+        if upstreams:
+            self._output_bindings = capture_output_bindings(*upstreams)
 
-        # Every table Orcapod presents is in its large variants (ITL-1122).
-        table = arrow_utils.normalize_table_to_large_types(table, keep_null=True)
         # Dictionary-encoded columns are not currently supported (ITL-1264,
         # ITL-1277): every source and operator result becomes a stream here, so this
         # refuses them all, tags and data alike.
         if found := schema_utils.dictionary_columns(table.schema):
-            raise schema_utils.dictionary_columns_error(
-                found, tag_columns, data_tags, system_tag_columns
-            )
+            raise schema_utils.dictionary_columns_error(found, tag_columns, data_tags)
         # Nor are columns of a type the schema hash rejects (a union, a list view, a
         # run-end-encoded type; developer, November 21, 2026, ITL-640): a stream's
         # identity is its Arrow schema hash, which cannot hold them.
         if found := schema_utils.schema_hash_rejected_columns(table.schema):
             raise schema_utils.schema_hash_rejected_columns_error(
-                found, tag_columns, data_tags, system_tag_columns
+                found, tag_columns, data_tags
             )
+
+        # Check before normalization so an invalid value is reported with its column.
+        self._require_valid_system_tags(table)
+        # Every table Orcapod presents is in its large variants (ITL-1122).
+        table = arrow_utils.normalize_table_to_large_types(table, keep_null=True)
 
         data_table, data_context_table = arrow_utils.split_by_column_groups(
             table, [constants.CONTEXT_KEY]
@@ -127,26 +268,11 @@ class ArrowTableStream(StreamBase):
 
         prefix_info = {constants.SOURCE_PREFIX: source_info}
 
-        # A tag never has a meta column's name (ITL-1080).
-        schema_utils.require_names_not_meta(tag_columns)
         # determine tag columns first and then exclude any source info
         self._tag_columns = tuple(c for c in tag_columns if c in table.column_names)
         self._system_tag_columns = tuple(
             c for c in table.column_names if c.startswith(constants.SYSTEM_TAG_PREFIX)
         )
-        if len(system_tag_columns) > 0:
-            # rename system_tag_columns
-            column_name_map = {
-                c: f"{constants.SYSTEM_TAG_PREFIX}{c}" for c in system_tag_columns
-            }
-            table = table.rename_columns(
-                [column_name_map.get(c, c) for c in table.column_names]
-            )
-
-            self._system_tag_columns += tuple(
-                f"{constants.SYSTEM_TAG_PREFIX}{c}" for c in system_tag_columns
-            )
-
         self._all_tag_columns = self._tag_columns + self._system_tag_columns
         if delta := set(tag_columns) - set(self._tag_columns):
             raise ValueError(
@@ -184,6 +310,14 @@ class ArrowTableStream(StreamBase):
         self._table = table
         self._source_info_table = prefix_tables[constants.SOURCE_PREFIX]
         self._data_context_table = data_context_table
+        # A token's list layers are its data's outer list layers, and a token with
+        # a layer is never null (developer, November 27, 2026, ITL-1491). Every
+        # source, operator result and table built from rows becomes a stream here,
+        # so this is the one check: types and validity only, no value read.
+        if found := schema_utils.token_shape_violations(
+            self._table, self._source_info_table, self._data_columns
+        ):
+            raise schema_utils.token_shape_error(found)
 
         if len(self._data_columns) == 0:
             raise ValueError(
@@ -194,8 +328,6 @@ class ArrowTableStream(StreamBase):
         # nullable=True → T | None, nullable=False → T.
         # The tag schema lists the tags in tag order, as ``keys()`` does and as the
         # data schema follows ``_data_columns``; never in table layout (ITL-1365).
-        # A declared name the table does not hold (renamed into a system tag, or a
-        # system tag that is not there) is left out, as before.
         names = set(self._table.column_names)
         tag_schema = pa.schema(
             self._table.schema.field(name)
@@ -220,13 +352,52 @@ class ArrowTableStream(StreamBase):
         self._cached_elements: list[tuple[TagProtocol, Data]] | None = None
         self._update_modified_time()  # set modified time to now
 
+    def _load_rows(self) -> None:
+        """Take the whole read's rows, when this stream holds only its zero-row table."""
+        loader = self._row_loader
+        if loader is None:
+            return
+        whole = loader()
+        self._table = whole._table
+        self._source_info_table = whole._source_info_table
+        self._data_context_table = whole._data_context_table
+        # Cleared last: a reader that finds no loader finds the whole rows.
+        self._row_loader = None
+
+    @staticmethod
+    def _require_valid_system_tags(table: pa.Table) -> None:
+        """Require non-null string values in every system-tag column."""
+        for index, field in enumerate(table.schema):
+            name = field.name
+            if not name.startswith(constants.SYSTEM_TAG_PREFIX):
+                continue
+            if not (
+                pa.types.is_string(field.type)
+                or pa.types.is_large_string(field.type)
+                or pa.types.is_string_view(field.type)
+            ):
+                raise InputValidationError(
+                    f"System-tag column {name!r} must be a string, got {field.type}."
+                )
+            if table.column(index).null_count:
+                raise InputValidationError(
+                    f"System-tag column {name!r} contains null values."
+                )
+
+    @property
+    def _content_hash_depends_on_bindings(self) -> bool:
+        """Raw tables have no producer or upstream bindings in their legacy hash."""
+        return self._producer is not None
+
     def identity_structure(self) -> Any:
+        self._require_current_output()
         if self._producer is not None:
             return super().identity_structure()
         # A raw stream (no producer) is its table, its tag columns and its data-tags,
         # none of them in an order the input chose (developer, November 18 and 19,
         # 2026, ITL-1227): the table in its canonical row order (``_identity_table``),
         # hashed whole by the Arrow table handler, and the names as sorted tuples.
+        refuse_identity_io("this stream requires hashing Arrow rows")
         return (
             self.__class__.__name__,
             # A table Orcapod built: hashed by ``hash_table`` (Orcapod's float rule),
@@ -273,7 +444,42 @@ class ArrowTableStream(StreamBase):
             table, self._tag_columns, self.data_context.arrow_hasher
         )
 
+    _identity_origin: StreamProtocol | None = None
+
+    def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
+        """Keep the original stream's attribution when materializing its rows."""
+        with self._identity_lock:
+            self._require_current_output()
+            if self._identity_origin is not None:
+                return self._identity_origin.content_hash(hasher)
+            return super().content_hash(hasher)
+
+    def _identity_chains(self, walk: IdentityWalkProtocol) -> IdentityChains:
+        """A row build represents the original stream for the new chains."""
+        self._require_current_output()
+        if self._identity_origin is not None:
+            return walk.visit(self._identity_origin)
+        return super()._identity_chains(walk)
+
+    def _identity_inputs(self) -> tuple[StreamProtocol, ...]:
+        """A table without a producer hashes as a root."""
+        return self.upstreams if self.producer is not None else ()
+
+    def _identity_leaf(
+        self, walk: IdentityWalkProtocol
+    ) -> tuple[str | None, ContentHash | None] | None:
+        """Use the canonical table digest as the source entry of a raw stream."""
+        if self.producer is None:
+            digest = (
+                ContentIdentifiableBase.content_hash(self, walk.hasher)
+                if walk.include_sources
+                else None
+            )
+            return None, digest
+        return super()._identity_leaf(walk)
+
     def pipeline_identity_structure(self) -> Any:
+        self._require_current_output()
         if self._producer is None or not isinstance(
             self._producer, PipelineElementProtocol
         ):
@@ -291,11 +497,18 @@ class ArrowTableStream(StreamBase):
         return super().pipeline_identity_structure()
 
     @property
+    def last_modified(self) -> datetime | None:
+        """Return the materialized output's timestamp while its bindings are current."""
+        self._require_current_output()
+        return super().last_modified
+
+    @property
     def producer(self) -> PodProtocol | None:
         return self._producer
 
     @property
     def upstreams(self) -> tuple[StreamProtocol, ...]:
+        self._require_current_output()
         return self._upstreams
 
     def keys(
@@ -309,6 +522,7 @@ class ArrowTableStream(StreamBase):
         This is useful for accessing the columns in the stream.
         """
         tag_columns = self._tag_columns
+        self._require_current_output()
         columns_config = ColumnConfig.handle_config(columns, all_info=all_info)
         # TODO: add standard parsing of columns
         if columns_config.system_tags:
@@ -326,6 +540,7 @@ class ArrowTableStream(StreamBase):
         This is useful for accessing the types of the columns in the stream.
         """
         # normalize column config
+        self._require_current_output()
         columns_config = ColumnConfig.handle_config(columns, all_info=all_info)
         # TODO: consider using MappingProxyType to avoid copying the dicts
         converter = self.data_context.type_converter
@@ -368,7 +583,16 @@ class ArrowTableStream(StreamBase):
         """
         check_head_size(n)
         config = ColumnConfig.handle_config(columns, all_info=all_info)
-        if config.sort_by_tags:
+        # Read once: a concurrent full read of this stream clears it after taking the
+        # whole rows (``_load_rows``), and its count is then the table's.
+        loader = self._row_loader
+        if config.sort_by_tags and (n or loader is None or config.content_hash):
+            # A stream that holds its rows always sorts them all, as main does. Only a
+            # projected output with its whole read pending (ITL-1798) asked for no row
+            # and no row hash reads no row: its zero-row table is sorted instead, which
+            # refuses exactly what sorting its rows would (the refusal is the tag
+            # type's). A row hash is computed from the rows, so asking for one reads
+            # them whole and hashes them all, raising what main raises.
             table = self._assemble_table(config, limit=None).slice(0, n)
         else:
             table = self._assemble_table(config, limit=n)
@@ -376,7 +600,7 @@ class ArrowTableStream(StreamBase):
             self,
             table,
             tag_columns=self.keys(columns=config)[0],
-            total_rows=self._table.num_rows,
+            total_rows=self._table.num_rows if loader is None else loader.num_rows,
         )
 
     def _typed_zero_row_table(self) -> "pa.Table":
@@ -392,6 +616,9 @@ class ArrowTableStream(StreamBase):
             columns_config: The column groups to include, and whether to sort by tags.
             limit: Assemble only the first ``limit`` rows; ``None`` for all of them.
         """
+        self._require_current_output()
+        if limit != 0:
+            self._load_rows()
         output_table = self._table
         data_context_table = self._data_context_table
         source_info_table = self._source_info_table
@@ -442,6 +669,10 @@ class ArrowTableStream(StreamBase):
         """
         self._cached_elements = None
 
+    def _iter_tags(self, table: pa.Table) -> Iterator[Tag]:
+        """Build this stream's tags in table order."""
+        return Tag.rows_of(table, self.data_context)
+
     def iter_data(self) -> Iterator[tuple[TagProtocol, Data]]:
         """Iterates over the rows of the stream as ``(Tag, Data)`` pairs.
 
@@ -451,6 +682,8 @@ class ArrowTableStream(StreamBase):
         Yields:
             A ``(Tag, Data)`` tuple for each row.
         """
+        self._require_current_output()
+        self._load_rows()
         # TODO: make it work with table batch stream
         if self._cached_elements is None:
             cached_elements = []
@@ -474,21 +707,25 @@ class ArrowTableStream(StreamBase):
             # The table is prepared once for all of its rows (ITL-1348): building
             # ``Tag(row)`` and ``Data(row)`` from one-row slices normalized every row
             # three times and split its columns again.
-            tags = (
-                Tag.rows_of(rows.select(tag_columns), self.data_context)
-                if tag_columns
-                else None
-            )
+            tags = self._iter_tags(rows.select(tag_columns)) if tag_columns else None
             for data in Data.rows_of(rows.select(data_columns), self.data_context):
                 # A fresh empty tag per row, so rows never share one object.
                 tag = next(tags) if tags is not None else Tag({})
 
+                self._require_current_output()
                 yield tag, data
 
                 cached_elements.append((tag, data))
             self._cached_elements = cached_elements
         else:
-            yield from self._cached_elements
+            if self._output_bindings:
+                for row in self._cached_elements:
+                    self._require_current_output()
+                    yield row
+            else:
+                yield from self._cached_elements
+        if self._output_bindings:
+            self._require_current_output()
 
     def __repr__(self) -> str:
         refs = f", data_tags={self._data_tags}" if self._data_tags else ""
@@ -496,3 +733,14 @@ class ArrowTableStream(StreamBase):
             f"{self.__class__.__name__}(table={self._table.column_names}, "
             f"tag_columns={self._tag_columns}{refs})"
         )
+
+
+def pending_whole_read(stream: object) -> WholeRead | None:
+    """The whole read ``stream`` has yet to make, or ``None`` (ITL-1798).
+
+    Only a projected source node's output whose rows were not read yet has one: a
+    column selection on it then takes the narrowed read (``WholeRead.projected_table``).
+    """
+    if isinstance(stream, ArrowTableStream):
+        return stream._row_loader  # pyright: ignore[reportPrivateUsage]  # this module's class
+    return None

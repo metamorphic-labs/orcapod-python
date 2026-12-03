@@ -2,12 +2,53 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
+from collections.abc import Iterable, Mapping
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Any, Self
 
 logger = logging.getLogger(__name__)
+
+_REMOVED_HASHING_SETTINGS = frozenset(
+    {"system_tag_n_char", "schema_n_char", "path_n_char"}
+)
+
+
+def _reject_removed_hashing_keys(keys: Iterable[str]) -> None:
+    removed = sorted(_REMOVED_HASHING_SETTINGS.intersection(keys))
+    if removed:
+        settings = ", ".join(f"hashing.{key}" for key in removed)
+        raise ValueError(f"Removed hash-length settings: {settings}. Use full digests.")
+
+
+def _hashing_setting_keys(section: object, *, allow_null: bool) -> Iterable[str]:
+    """Read setting names from a table or an array of tables."""
+    if isinstance(section, Mapping):
+        yield from (
+            key for key, value in section.items() if value is not None or not allow_null
+        )
+    elif isinstance(section, (list, tuple)):
+        for table in section:
+            yield from _hashing_setting_keys(table, allow_null=allow_null)
+
+
+def validate_descriptor_config(config: object) -> None:
+    """Refuse non-null removed hash-length settings in a saved descriptor.
+
+    Older saved descriptors included null for each unset setting whenever
+    another section was customized.
+
+    Args:
+        config: Parsed configuration, possibly absent or malformed.
+
+    Raises:
+        ValueError: If a removed setting has a non-null value.
+    """
+    if not isinstance(config, Mapping):
+        return
+    _reject_removed_hashing_keys(
+        _hashing_setting_keys(config.get("hashing"), allow_null=True)
+    )
 
 
 @dataclass(frozen=True)
@@ -48,39 +89,8 @@ class _SectionConfig:
 
 
 @dataclass(frozen=True)
-class DatetimeConfig(_SectionConfig):
-    """Datetime handling policy settings.
-
-    Controls how ``UniversalTypeConverter`` treats Python ``datetime`` values
-    when converting to Arrow.
-
-    Attributes:
-        timezone_policy: How to handle naive (timezone-less) ``datetime`` values.
-
-            ``"strict"`` (default) — raise ``ValueError`` immediately when a naive
-            datetime is passed to the converter.  Forces callers to be explicit
-            about timezone semantics before data reaches Arrow.
-
-            ``"coerce_utc"`` — silently attach ``timezone.utc`` to naive datetimes
-            before writing to Arrow.  Convenient when the caller knows that all
-            naive datetimes in their data represent UTC.
-    """
-
-    timezone_policy: Literal["strict", "coerce_utc"] = "strict"
-
-
-@dataclass(frozen=True)
 class HashingConfig(_SectionConfig):
-    """Hash length settings for system-tag column names, schema hashes, and path scoping.
-
-    All fields default to ``None``, which means full-length hashes are used everywhere.
-    Set a field to a positive integer to truncate hashes to that many hex characters
-    (e.g. for backwards compatibility with existing stored data).
-    """
-
-    system_tag_n_char: int | None = None
-    schema_n_char: int | None = None
-    path_n_char: int | None = None
+    """Hashing configuration. System-tag names and logical paths use full digests."""
 
 
 @dataclass(frozen=True)
@@ -109,7 +119,15 @@ class OrcapodConfig:
 
     hashing: HashingConfig = field(default_factory=HashingConfig)
     display: DisplayConfig = field(default_factory=DisplayConfig)
-    datetime: DatetimeConfig = field(default_factory=DatetimeConfig)
+
+    def __post_init__(self) -> None:
+        """Refuse removed settings supplied through a programmatic hashing section."""
+        _reject_removed_hashing_keys(
+            _hashing_setting_keys(self.hashing, allow_null=False)
+        )
+        _reject_removed_hashing_keys(
+            key for key in _REMOVED_HASHING_SETTINGS if hasattr(self.hashing, key)
+        )
 
     def with_updates(self, **kwargs: Any) -> Self:
         """Create a new ``OrcapodConfig`` with updated section values.
@@ -144,7 +162,6 @@ class OrcapodConfig:
         return OrcapodConfig(
             hashing=self.hashing.merge(other.hashing),
             display=self.display.merge(other.display),
-            datetime=self.datetime.merge(other.datetime),
         )
 
     @classmethod
@@ -168,8 +185,36 @@ class OrcapodConfig:
         Returns:
             ``OrcapodConfig`` populated from ``data``; missing sections and fields
             fall back to built-in defaults.
+
+        Raises:
+            ValueError: If a removed hash-length setting is present.
         """
-        known_sections = {"hashing", "display", "datetime"}
+        try:
+            _reject_removed_hashing_keys(
+                _hashing_setting_keys(data.get("hashing"), allow_null=False)
+            )
+        except ValueError as exc:
+            if source_path is not None:
+                exc.add_note(f"Loading configuration from {source_path}")
+            raise
+
+        return cls._parse_dict(data, source_path)
+
+    @staticmethod
+    def from_node_descriptor(descriptor: Mapping[str, Any]) -> OrcapodConfig:
+        """Restore a saved node's config, accepting old null hash-length defaults."""
+        data = descriptor.get("config")
+        if data is None:
+            return DEFAULT_CONFIG
+        validate_descriptor_config(data)
+        return OrcapodConfig._parse_dict(data)
+
+    @classmethod
+    def _parse_dict(
+        cls, data: Mapping[str, Any], source_path: Path | str | None = None
+    ) -> OrcapodConfig:
+        """Parse a configuration after checking for removed hash-length settings."""
+        known_sections = {"hashing", "display"}
         path_str = f" in {source_path}" if source_path is not None else ""
 
         for key in data:
@@ -177,20 +222,16 @@ class OrcapodConfig:
                 logger.warning("Unknown config section %r%s — ignored", key, path_str)
 
         hashing_dict = data.get("hashing", {})
-        known_hashing = set(HashingConfig.__dataclass_fields__)
         if not isinstance(hashing_dict, Mapping):
             logger.warning(
                 "Config section [hashing]%s is not a table — ignored", path_str
             )
             hashing_dict = {}
         for key in hashing_dict:
-            if key not in known_hashing:
+            if key not in _REMOVED_HASHING_SETTINGS:
                 logger.warning(
                     "Unknown field %r in [hashing]%s — ignored", key, path_str
                 )
-        hashing = HashingConfig(
-            **{k: v for k, v in hashing_dict.items() if k in known_hashing}
-        )
 
         display_dict = data.get("display", {})
         known_display = set(DisplayConfig.__dataclass_fields__)
@@ -208,27 +249,25 @@ class OrcapodConfig:
             **{k: v for k, v in display_dict.items() if k in known_display}
         )
 
-        datetime_dict = data.get("datetime", {})
-        known_datetime = set(DatetimeConfig.__dataclass_fields__)
-        if not isinstance(datetime_dict, Mapping):
-            logger.warning(
-                "Config section [datetime]%s is not a table — ignored", path_str
-            )
-            datetime_dict = {}
-        for key in datetime_dict:
-            if key not in known_datetime:
-                logger.warning(
-                    "Unknown field %r in [datetime]%s — ignored", key, path_str
-                )
-        datetime_config = DatetimeConfig(
-            **{k: v for k, v in datetime_dict.items() if k in known_datetime}
-        )
-
-        return cls(hashing=hashing, display=display, datetime=datetime_config)
+        return cls(display=display)
 
 
 # Module-level default config — created at import time.
 DEFAULT_CONFIG = OrcapodConfig()
+
+
+def config_for_save(config: OrcapodConfig) -> dict[str, Any] | None:
+    """Serialize a node's config without removed hashing settings.
+
+    Return ``None`` for the default config so loading uses the current defaults.
+    """
+    if config == DEFAULT_CONFIG:
+        return None
+
+    saved = asdict(config)
+    for key in _REMOVED_HASHING_SETTINGS:
+        saved["hashing"].pop(key, None)
+    return saved
 
 
 def load_config(
@@ -255,7 +294,8 @@ def load_config(
         Merged ``OrcapodConfig`` with all applicable overrides applied.
 
     Raises:
-        ValueError: If a config file exists but contains invalid TOML.
+        ValueError: If a config file contains invalid TOML or a removed hash-length
+            setting.
     """
     import tomllib
 
@@ -270,9 +310,7 @@ def load_config(
         else Path.cwd() / "orcapod_config.toml"
     )
 
-    known_hashing = set(HashingConfig.__dataclass_fields__)
     known_display = set(DisplayConfig.__dataclass_fields__)
-    known_datetime = set(DatetimeConfig.__dataclass_fields__)
 
     config = DEFAULT_CONFIG
 
@@ -284,10 +322,16 @@ def load_config(
                 data = tomllib.load(f)
         except tomllib.TOMLDecodeError as e:
             raise ValueError(f"Malformed TOML in {path}: {e}") from e
+        try:
+            _reject_removed_hashing_keys(
+                _hashing_setting_keys(data.get("hashing"), allow_null=False)
+            )
+        except ValueError as exc:
+            raise ValueError(f"{path}: {exc}") from exc
 
         # Warn on unknown top-level sections.
         for key in data:
-            if key not in {"hashing", "display", "datetime"}:
+            if key not in {"hashing", "display"}:
                 logger.warning("Unknown config section %r in %s — ignored", key, path)
 
         # Apply only the keys explicitly present in this file so that a
@@ -298,14 +342,11 @@ def load_config(
             logger.warning(
                 "Config section [hashing] in %s is not a table — ignored", path
             )
-            hashing_data = {}
         else:
             for key in hashing_data:
-                if key not in known_hashing:
-                    logger.warning(
-                        "Unknown field %r in [hashing] in %s — ignored", key, path
-                    )
-        hashing_updates = {k: v for k, v in hashing_data.items() if k in known_hashing}
+                logger.warning(
+                    "Unknown field %r in [hashing] in %s — ignored", key, path
+                )
 
         display_data = data.get("display", {})
         if not isinstance(display_data, dict):
@@ -321,33 +362,9 @@ def load_config(
                     )
         display_updates = {k: v for k, v in display_data.items() if k in known_display}
 
-        datetime_data = data.get("datetime", {})
-        if not isinstance(datetime_data, dict):
-            logger.warning(
-                "Config section [datetime] in %s is not a table — ignored", path
-            )
-            datetime_data = {}
-        else:
-            for key in datetime_data:
-                if key not in known_datetime:
-                    logger.warning(
-                        "Unknown field %r in [datetime] in %s — ignored", key, path
-                    )
-        datetime_updates = {
-            k: v for k, v in datetime_data.items() if k in known_datetime
-        }
-
-        if hashing_updates:
-            config = config.with_updates(
-                hashing=replace(config.hashing, **hashing_updates)
-            )
         if display_updates:
             config = config.with_updates(
                 display=replace(config.display, **display_updates)
-            )
-        if datetime_updates:
-            config = config.with_updates(
-                datetime=replace(config.datetime, **datetime_updates)
             )
 
     return config

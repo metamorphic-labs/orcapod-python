@@ -3,12 +3,72 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, runtime_checkable
 
 from orcapod.types import ContentHash, PathLike, Schema
 
 if TYPE_CHECKING:
     import pyarrow as pa
+
+
+@dataclass(frozen=True, slots=True)
+class IdentityChains:
+    """The three chains of one element.
+
+    An unbound slot leaves sources absent. A source leaf also holds its binding
+    digest before chain hashing.
+    """
+
+    pipeline_hash: Callable[[SemanticHasherProtocol], ContentHash]
+    sources: ContentHash | None
+    names: ContentHash
+    unbound_slots: frozenset[str] = frozenset()
+    node_pipeline_hash: Callable[[SemanticHasherProtocol], ContentHash] | None = None
+    leaf_source: ContentHash | None = None
+
+
+class IdentityWalkProtocol(Protocol):
+    """One traversal with a common structural hasher and live slot bindings."""
+
+    hasher: SemanticHasherProtocol
+    include_sources: bool
+
+    def visit(self, element: IdentityChainProtocol) -> IdentityChains:
+        """Compute the element's chains or reuse them from this walk."""
+        ...
+
+    def binding_hash(self, stream: ContentIdentifiableProtocol) -> ContentHash | None:
+        """Read a binding's live content identity, or None for an unbound origin."""
+        ...
+
+
+class IdentityChainProtocol(Protocol):
+    """Identity accessors shared by streams, nodes and recorded invocations."""
+
+    def source_chain(self) -> ContentHash:
+        """Return the source chain or raise if a contributing slot is unbound."""
+        ...
+
+    def name_chain(self) -> ContentHash:
+        """Return the chain of source-slot names."""
+        ...
+
+    def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
+        """Combine structure and sources.
+
+        Raises:
+            UnboundSourceError: If any contributing source slot is unbound.
+        """
+        ...
+
+    def node_hash(self) -> ContentHash:
+        """Combine structure and slot names."""
+        ...
+
+    def _identity_chains(self, walk: IdentityWalkProtocol) -> IdentityChains:
+        """Compute the three chains together in an existing walk."""
+        ...
 
 
 @runtime_checkable
@@ -70,6 +130,10 @@ class PythonTypeHandlerProtocol(Protocol):
         a ``ContentHash`` short-circuits the process: the caller returns it as-is
         without re-hashing.  This is useful for handlers that compute content-based
         hashes from external data (e.g. file content, Arrow tables).
+
+        A handler used for a logical type's column exposes ``HASH_LABEL`` and
+        returns a ``ContentHash`` with that label. The column's ``value_hash``
+        declaration selects the algorithm.
 
         Args:
             obj:    The object to hash. Always matches the registered type.
@@ -137,6 +201,7 @@ class SemanticHasherProtocol(Protocol):
         ...
 
 
+@runtime_checkable
 class FileContentHasherProtocol(Protocol):
     """Protocol for file-related hashing."""
 
@@ -144,24 +209,29 @@ class FileContentHasherProtocol(Protocol):
     def hash_algorithm(self) -> str:
         """The label of every hash ``hash_file`` returns (its ``ContentHash.method``).
 
-        A file hash cache uses it to return an entry only to a hasher of the same
-        algorithm (ITL-1488). To be cached (``CachedFileHasher``), the label must
-        name a ``hashlib`` algorithm with a fixed digest length, or ``hash_path``,
-        ``xxh64`` or ``crc32``.
+        The label must be ``sha256``, the only file hash algorithm (ITL-1155).
         """
         ...
 
     def hash_file(self, file_path: PathLike) -> ContentHash: ...
 
 
+@runtime_checkable
 class DirectoryHasherProtocol(Protocol):
     """Protocol for directory tree hashing."""
+
+    @property
+    def algorithm(self) -> str:
+        """Return the digest algorithm for entries and nodes, which must be SHA-256."""
+        ...
 
     def hash_directory(
         self,
         directory_path: PathLike,
         ignore: "Callable | list[str] | None" = None,
-    ) -> ContentHash: ...
+    ) -> ContentHash:
+        """Return the directory tree's ``directory_v1`` hash."""
+        ...
 
 
 @runtime_checkable

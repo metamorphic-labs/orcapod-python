@@ -5,8 +5,7 @@
 **Severity:** high
 **Issue:** ITL-926 (follow-ups: ITL-186 streaming source)
 
-Re-verified against the EDI sample project (`edi-sample-v1-855632`, read-only) and a
-disk-backed pyspiral fake (`tests/test_databases/fake_pyspiral.py`). The workshop path works:
+Re-verified against a live project (read-only) and a disk-backed pyspiral fake (`tests/test_databases/fake_pyspiral.py`). The workshop path works:
 a `SpiralDBTableSource` with a composite key, a `Join` of two Spiral sources, a function pod,
 a Delta database, a re-run with no function calls, save and load, and the same hashes in a fresh
 process. Findings, with repro scripts, are in `docs/dev/specs/itl-926-live/FINDINGS.md`.
@@ -25,13 +24,13 @@ process. Findings, with repro scripts, are in `docs/dev/specs/itl-926-live/FINDI
 
 **Open (developer decisions pending):**
 
-* Every column of the EDI sample tables is nullable, so a function pod over them must
+* Every column of the tables examined is nullable, so a function pod over them must
   annotate `T | None`; recorded columns arrive as `T` (SP3, ITL-936).
 * `fixed_size_list` columns could not be hashed with starfix 0.4.0; they are hashed since
   Orcapod adopted starfix 0.5.0 (ITL-910, ITL-927). `map` columns are still refused: the
-  source raises `ValueError` naming every refused column (none in the EDI tables).
-* The whole table is read at construction, which rules out tables such as `spike_event`
-  (8.1M rows); the streaming design is in
+  source raises `ValueError` naming every refused column (none in the tables examined).
+* The whole table is read at construction, which rules out tables with millions of rows.
+  The streaming design is in
   `docs/dev/specs/2026-11-11-itl-186-spiral-streaming-source-design.md`.
 * Record IDs are positional; key-based IDs are approved for the streaming source work
   (ITL-186).

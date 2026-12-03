@@ -4,15 +4,18 @@ import logging
 from collections.abc import Collection
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from orcapod.core.sources.base import RootSource
 from orcapod.core.data_tags import TagOnlyColumns, source_data_tags
-from orcapod.core.sources.stream_builder import SourceStreamBuilder
+from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.stream_builder import (
+    SourceStreamBuilder,
     normalize_record_id_columns,
+    require_source_column_names,
     require_supported_nullable_types,
 )
 from orcapod.utils import arrow_utils
-from orcapod.utils.schema_utils import _normalize_column_list
+from orcapod.utils.schema_utils import (
+    _normalize_column_list,
+)
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -23,9 +26,11 @@ logger = logging.getLogger(__name__)
 class ArrowTableSource(RootSource):
     """A source backed by an in-memory PyArrow Table.
 
-    Uses ``SourceStreamBuilder`` to strip system columns, add per-row
-    source-info provenance columns and a system tag column encoding the
-    schema hash, then wraps the result in an ``ArrowTableStream``.
+    ``SourceStreamBuilder`` refuses reserved column names beginning with ``_``.
+    Rename your own columns or drop system columns before building the source.
+    The builder adds per-row source-info provenance columns and a system tag
+    column encoding the schema hash, then wraps the result in an
+    ``ArrowTableStream``.
 
     Nullable handling
     -----------------
@@ -98,7 +103,6 @@ class ArrowTableSource(RootSource):
         self,
         table: "pa.Table",
         tag_columns: str | Collection[str] = (),
-        system_tag_columns: Collection[str] = (),
         record_id_columns: str | Collection[str] | None = None,
         infer_nullable: bool = False,
         *,
@@ -109,6 +113,7 @@ class ArrowTableSource(RootSource):
         super().__init__(**kwargs)
         tag_columns = _normalize_column_list(tag_columns)
 
+        require_source_column_names(table.column_names)
         if infer_nullable:
             require_supported_nullable_types(table.schema)
             logger.debug(
@@ -118,7 +123,7 @@ class ArrowTableSource(RootSource):
             table = table.cast(arrow_utils.infer_schema_nullable(table))
         # else: schema is trusted as-is.
 
-        builder = SourceStreamBuilder(self.data_context, self.orcapod_config)
+        builder = SourceStreamBuilder(self.data_context)
         result = builder.build(
             table,
             tag_columns=tag_columns,
@@ -126,7 +131,6 @@ class ArrowTableSource(RootSource):
             source_name=self._source_name,
             kind_part=self.kind_part(),
             record_id_columns=normalize_record_id_columns(record_id_columns) or (),
-            system_tag_columns=system_tag_columns,
             hash_in_key_order=hash_in_key_order,
         )
 
@@ -137,7 +141,6 @@ class ArrowTableSource(RootSource):
         self._tag_only_columns = tuple(
             c for c in result.tag_columns if c not in result.data_tags
         )
-        self._system_tag_columns = result.system_tag_columns
         self._record_id_columns = normalize_record_id_columns(record_id_columns)
         self._key_columns = self._record_id_columns or ()
 
@@ -164,6 +167,7 @@ class ArrowTableSource(RootSource):
         Raises:
             NotImplementedError: Always.
         """
+        cls._require_no_saved_system_tags(config)
         raise NotImplementedError(
             "ArrowTableSource cannot be reconstructed from config — "
             "the in-memory Arrow table is not serializable."

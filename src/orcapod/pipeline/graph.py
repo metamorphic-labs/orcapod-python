@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import orcapod
+from orcapod.config import config_for_save, validate_descriptor_config
 from orcapod.contexts import resolve_saved_context
 from orcapod.core.nodes import (
     FunctionNode,
@@ -16,9 +17,11 @@ from orcapod.core.nodes import (
 from orcapod.side_effects import SideEffectNode
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
 from orcapod.pipeline.base import AbstractPipelineBase
-from orcapod.pipeline.dag import OrcaDAG
+from orcapod.pipeline.dag import CompiledDAG
+from orcapod.pipeline.graph_keys import legacy_graph_key, defined_node_hash
 from orcapod.protocols import core_protocols as cp
 from orcapod.utils.lazy_module import LazyModule
+from orcapod.utils.schema_utils import ReservedColumnNameError
 
 if TYPE_CHECKING:
     import networkx as nx
@@ -151,8 +154,11 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
         # A slot's column types, from the one writer (``saved_type_texts``): its
         # output_schema and its source_config are both this entry (ITL-640).
         slot_types: dict[str, dict[str, Any]] = {}
+        # A file names each node by its capture key, as before ITL-1848; saved
+        # files record node hashes in step 4 (ITL-1864).
+        node_map = self._capture_keyed(self._persistent_node_map)
         with shared_zero_row_memo():
-            for key, node in self._persistent_node_map.items():
+            for key, node in node_map.items():
                 if isinstance(node, SourceNodeClass):
                     try:
                         slot_types[key] = node.saved_type_texts()
@@ -171,8 +177,8 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                         raise
                     retained[key] = stored
         nodes: dict[str, Any] = {}
-        key_of = {id(node): key for key, node in self._persistent_node_map.items()}
-        for content_hash_str, node in self._persistent_node_map.items():
+        key_of = {id(node): key for key, node in node_map.items()}
+        for content_hash_str, node in node_map.items():
             try:
                 type_converter = node.data_context.type_converter
             except (AttributeError, TypeError):
@@ -188,16 +194,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                 _dc = getattr(node, "_data_context", None)
                 data_context_key = _dc.context_key if _dc is not None else None
 
-            import dataclasses
-
-            from orcapod.config import DEFAULT_CONFIG as _DEFAULT_CONFIG
-
-            # Save None when the config matches DEFAULT_CONFIG so that future
-            # changes to the default are picked up on load (forward-compatible).
-            # See ENG-544 for the tradeoff discussion (reproducibility vs.
-            # forward-compatibility).
-            _cfg = node.orcapod_config
-            config_val = None if _cfg == _DEFAULT_CONFIG else dataclasses.asdict(_cfg)
+            config_val = config_for_save(node.orcapod_config)
 
             try:
                 output_schema: dict[str, Any] = (
@@ -223,7 +220,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
             descriptor: dict[str, Any] = {
                 "node_type": node.node_type,
                 "label": node.label,
-                "content_hash": node.content_hash().to_string(),
+                "content_hash": content_hash_str,
                 "pipeline_hash": node.pipeline_hash().to_string(),
                 # A node's own Arrow types are the saved authority (ITL-640): the
                 # types its rows have, from its typed zero-row table, never types
@@ -254,12 +251,28 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                 case FunctionNode():
                     if node._function_pod is not None:
                         descriptor["function_config"] = node._function_pod.to_config()
+                        if node._function_pod.ctx_arg_name is not None:
+                            from orcapod.core.result_cache import context_result_path
+
+                            descriptor["result_record_path"] = list(
+                                context_result_path(
+                                    node._function_pod.uri,
+                                    node._function_pod.ctx_arg_name,
+                                )
+                            )
                     elif "function_config" in node._descriptor:
                         # A loaded read-only node (its pod not rebuilt, e.g. an output
                         # of an unregistered class) writes its saved config back as it
                         # is, so saving again keeps the file's entry (PR 454).
                         descriptor["function_config"] = copy.deepcopy(
                             node._descriptor["function_config"]
+                        )
+                    if (
+                        node._function_pod is None
+                        and "result_record_path" in node._descriptor
+                    ):
+                        descriptor["result_record_path"] = copy.deepcopy(
+                            node._descriptor["result_record_path"]
                         )
                     descriptor["table_scope"] = node._table_scope
                     # Written for every function node, also a plain one (ITL-1019).
@@ -297,7 +310,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
             "orcapod_version": orcapod.__version__,
             "pipeline": {"name": list(self._name)},
             "nodes": nodes,
-            "edges": [list(edge) for edge in self._graph_edges],
+            "edges": [list(edge) for edge in self._capture_keyed_edges()],
         }
 
         path = Path(path)
@@ -321,7 +334,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
 
         Raises:
             ValueError: If the file's format version is not the one this Orcapod
-                writes (an earlier format is refused, never migrated).
+                writes or a node specifies a removed hash-length setting.
         """
         import json as _json
         from orcapod.pipeline.serialization import (
@@ -384,11 +397,13 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                 deserialize_output_schema,
             )
 
+            node_type = descriptor.get("node_type")
             # Every node records its nullability (ITL-1043), and every function node
             # names its data-tags (ITL-1019).
             try:
+                validate_descriptor_config(descriptor.get("config"))
                 require_nullability_records(descriptor)
-                if descriptor.get("node_type") == "function":
+                if node_type in ("function", "side_effect_function"):
                     descriptor[FALL_THROUGH_TAGS_KEY] = list(
                         saved_fall_through_tags(descriptor)
                     )
@@ -416,7 +431,6 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                     exc,
                 )
 
-            node_type = descriptor.get("node_type")
             source_config = descriptor.get("source_config") or {}
 
             if node_type == "source":
@@ -475,12 +489,12 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                         data_schema=data_schema,
                         data_context=saved_context,
                         arrow_schemas=arrow_schemas,
+                        _inherited_types=True,
                     )
                     # The saved hashes, and the saved type text of a column whose
                     # class this process has not registered yet (ITL-1138).
                     node._keep_saved(  # pyright: ignore[reportPrivateUsage]  # the loader is the one caller
                         pipeline_hash=descriptor.get("pipeline_hash"),
-                        content_hash=descriptor.get("content_hash"),
                         saved_types={"tag": saved_tag, "data": saved_data},
                         nullable=saved_nullable,
                     )
@@ -494,7 +508,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                     )
                 reconstructed[node_hash] = node
 
-            elif node_type == "function":
+            elif node_type in ("function", "side_effect_function"):
                 up_hashes = upstream_map.get(node_hash, [])
                 upstream_node = reconstructed.get(up_hashes[0]) if up_hashes else None
                 node = FunctionNode.from_descriptor(
@@ -529,7 +543,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                         )
 
                         operator = resolve_operator_from_config(op_config)
-                    except Warning:
+                    except (ReservedColumnNameError, Warning):
                         # A warning turned into an error (a ProvisionalHashWarning
                         # under an error filter) propagates (ITL-1331).
                         raise
@@ -552,6 +566,14 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                     saved_name = op_config.get("class_name")
                     if saved_name in PROVISIONAL_OPERATORS:
                         warn_provisional_operator(saved_name)
+                    if saved_name == "PolarsFilter":
+                        # Every load of a saved PolarsFilter warns, also one kept
+                        # read-only, whose constructor never runs (ITL-1296).
+                        from orcapod.core.operators.filters import (
+                            warn_polars_filter_values,
+                        )
+
+                        warn_polars_filter_values()
                 if operator is not None:
                     from orcapod.logical_types.identifier import (
                         LogicalTypeIdentifierError,
@@ -632,14 +654,22 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                     nodes_by_label[node.label] = node
         pipeline._nodes = nodes_by_label
 
-        node_dag: OrcaDAG[GraphNode] = OrcaDAG()
-        for node in reconstructed.values():
-            node_dag.add_node(node)
-        for up_hash, down_hash in edges:
-            up_node = reconstructed.get(up_hash)
-            down_node = reconstructed.get(down_hash)
-            if up_node is not None and down_node is not None:
-                node_dag.add_edge(up_node, down_node)
+        # A file in which two distinct nodes share one node hash is refused before
+        # anything is built from it (LOAD-DUP, ITL-1848). A loaded node is held under
+        # ``legacy:`` and its saved key until saved files record node hashes
+        # (ITL-1864).
+        pipeline._require_one_node_per_graph_key(
+            reconstructed,
+            {key: defined_node_hash(node) for key, node in reconstructed.items()},
+        )
+        node_dag: CompiledDAG[GraphNode] = CompiledDAG._from_checked(  # pyright: ignore[reportPrivateUsage]  # node hashes checked just above
+            reconstructed.values(),
+            (
+                (reconstructed[up_hash], reconstructed[down_hash])
+                for up_hash, down_hash in edges
+                if up_hash in reconstructed and down_hash in reconstructed
+            ),
+        )
         pipeline._node_graph = node_dag
 
         pipeline._graph_edges = edges
@@ -664,6 +694,10 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
         pipeline._upstreams = {
             h: n for h, n in reconstructed.items() if n.node_type == "source"
         }
+
+        pipeline._publish_graph_keys(
+            {key: legacy_graph_key(key) for key in reconstructed}
+        )
 
         pipeline._compiled = True
         return pipeline
@@ -690,12 +724,19 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
         # Shared read-only structural state (recording + compiled)
         clone._name = self._name
         clone._invocation_lut = self._invocation_lut
+        clone._capture_key_generation = self._capture_key_generation
+        clone._capture_stream_keys = {}
+        clone._invocation_input_keys = self._invocation_input_keys
         clone._source_streams = self._source_streams
         clone._node_lut = self._node_lut
         clone._upstreams = self._upstreams
         clone._graph_edges = self._graph_edges
         clone._hash_graph = self._hash_graph
         clone._persistent_node_map = self._persistent_node_map
+        clone._graph_key_of = self._graph_key_of
+        clone._capture_key_of = self._capture_key_of
+        clone._pinned_slot_names = self._pinned_slot_names
+        clone._capture_leaves = self._capture_leaves
         clone._node_graph = self._node_graph
         clone._auto_compile = self._auto_compile
         clone._compiled = self._compiled

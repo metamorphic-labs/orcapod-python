@@ -40,7 +40,7 @@ if TYPE_CHECKING:
     from orcapod.logical_types.protocols import TypeConverterProtocol
 
 
-_IDENTIFIER_METADATA = version_metadata(1)
+_IDENTIFIER_METADATA = version_metadata(1, "stored")
 """Extension metadata of the types in this module: version 1 of their stored layout."""
 
 _LEGACY_METADATA = (b"",)

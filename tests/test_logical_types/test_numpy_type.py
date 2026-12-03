@@ -53,10 +53,13 @@ class TestLogicalNumpyArrayProtocol:
         lenient = LogicalNumpyArray(
             ["memory_order", "byte_order"]
         ).get_arrow_extension_type()
-        assert strict.__arrow_ext_serialize__() == b'{"ignore":[],"version":1}'
+        assert (
+            strict.__arrow_ext_serialize__()
+            == b'{"ignore":[],"value_hash":"ndarray_v1","version":1}'
+        )
         assert (
             lenient.__arrow_ext_serialize__()
-            == b'{"ignore":["byte_order","memory_order"],"version":1}'
+            == b'{"ignore":["byte_order","memory_order"],"value_hash":"ndarray_v1","version":1}'
         )
         assert strict != lenient
 

@@ -9,16 +9,16 @@ from typing import Any, ClassVar, cast
 
 import pyarrow as pa
 
-from orcapod.types.explanation import plain_repr
-from orcapod.core.data_tags import stream_data_tags
-from orcapod.core.operators.meta_columns import WithoutMetaWriter
 from orcapod.channels import ReadableChannel, WritableChannel
+from orcapod.core.data_tags import stream_data_tags
 from orcapod.core.operators.base import ProjectionType, UnaryOperator
+from orcapod.core.operators.meta_columns import WithoutMetaWriter
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.errors import InputValidationError
-from orcapod.system_constants import constants
 from orcapod.protocols.core_protocols import DataProtocol, StreamProtocol, TagProtocol
+from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, ContentHash, DataType, Schema
+from orcapod.types.explanation import plain_repr
 from orcapod.utils import arrow_utils, schema_utils
 
 logger = logging.getLogger(__name__)
@@ -27,8 +27,8 @@ logger = logging.getLogger(__name__)
 class Pick(UnaryOperator):
     """Extract a value from a struct- or dict-typed data column by key.
 
-    For ``dict[K, V]`` columns the lookup is per-packet; if the key is absent
-    the packet is skipped (or an error is raised when ``fail_on_miss=True``).
+    For ``dict[K, V]`` columns the lookup is per row. A missing key raises
+    ``InputValidationError`` by default. Set ``fail_on_miss=False`` to drop the row.
 
     For extension-type struct columns (Pydantic, dataclass) the field
     existence is validated at build time and guaranteed at runtime.
@@ -44,10 +44,8 @@ class Pick(UnaryOperator):
         key: Dict key or struct field name to extract.
         out: Output column name.  ``None`` (default) replaces ``column``
             in-place; a string adds a new column alongside the original.
-        fail_on_miss: If ``True``, raise ``RuntimeError`` when the key is
-            absent in a packet instead of skipping.  Excluded from
-            ``identity_structure`` — miss-handling does not affect
-            functional output semantics.  See ITL-439.
+        fail_on_miss: Raise on a missing key (default). ``False`` drops the row
+            and gives the operator a distinct identity.
     """
 
     # Provisional: its identity is not frozen with data context v1 (ITL-1279).
@@ -63,15 +61,13 @@ class Pick(UnaryOperator):
         column: str,
         key: str,
         out: str | None = None,
-        fail_on_miss: bool = False,
+        fail_on_miss: bool = True,
         **kwargs: Any,
     ) -> None:
         self.column = column
         self.key = key
-        # A data column never gets a meta column's name (ITL-1080): refused here,
-        # as ``MapData`` refuses it, so no path can produce one and drop it.
         if out is not None:
-            schema_utils.require_names_not_meta([out])
+            schema_utils.require_names_not_system([out])
             schema_utils.require_names_without_separator([out])
         self.out = out
         self.fail_on_miss = fail_on_miss
@@ -99,9 +95,9 @@ class Pick(UnaryOperator):
 
     def identity_structure(self) -> Any:
         self._note_provisional_identity_use()  # a direct read is a use (ITL-1279)
-        # fail_on_miss intentionally excluded — it controls error behaviour,
-        # not the functional transformation.
-        return (self.__class__.__name__, self.column, self.key, self.out)
+        # Preserve the existing identity for the default policy (ITL-439).
+        identity = (self.__class__.__name__, self.column, self.key, self.out)
+        return identity if self.fail_on_miss else (*identity, ("fail_on_miss", False))
 
     def _value_arrow_type(
         self, column_type: pa.DataType, projection: ProjectionType
@@ -300,7 +296,7 @@ class Pick(UnaryOperator):
             if the packet was skipped.
 
         Raises:
-            RuntimeError: If the key is absent and ``fail_on_miss=True``.
+            InputValidationError: If the key is absent and ``fail_on_miss=True``.
             ValueError: If the extracted value is ``None`` but the predicted
                 output type is not Optional.
         """
@@ -318,9 +314,8 @@ class Pick(UnaryOperator):
         else:  # map
             if self.key not in col_val:
                 if self.fail_on_miss:
-                    raise RuntimeError(
-                        f"Pick: key {self.key!r} not found in column "
-                        f"{self.column!r} (fail_on_miss=True). See ITL-439."
+                    raise InputValidationError(
+                        f"Pick: key {self.key!r} not found in column {self.column!r}."
                     )
                 logger.warning(
                     "Pick: skipping packet — key %r not found in column %r.",
@@ -378,7 +373,7 @@ class Pick(UnaryOperator):
 
         Iterates ``stream.iter_data()``, applies ``_process_one`` per packet,
         and packs surviving packets back into a stream.  Skipped packets
-        (key absent, ``fail_on_miss=False``) are silently dropped.
+        (key absent, ``fail_on_miss=False``) are dropped.
 
         Args:
             stream: The upstream stream.
@@ -388,7 +383,7 @@ class Pick(UnaryOperator):
             skipped, an empty stream with the correct output schema is returned.
 
         Raises:
-            RuntimeError: If ``fail_on_miss=True`` and any packet's dict
+            InputValidationError: If ``fail_on_miss=True`` and any packet's dict
                 lacks ``self.key``.
         """
         projection = self._resolve_projection(stream)
@@ -419,7 +414,7 @@ class Pick(UnaryOperator):
             # A picked value's token is a string (``_process_one``), typed by the
             # source-info type rule.
             token_name = f"{constants.SOURCE_PREFIX}{self.out or self.column}"
-            token_field = pa.field(
+            token_field = arrow_utils.source_info_field(
                 token_name, arrow_utils.source_info_arrow_type(token_name)
             )
             if self.out is None:
@@ -431,8 +426,8 @@ class Pick(UnaryOperator):
             else:
                 output_schema = input_schema.append(value_field)  # pyright: ignore[reportUnknownMemberType]  # stubs leave Field unparametrized
                 output_schema = output_schema.append(token_field)  # pyright: ignore[reportUnknownMemberType]  # stubs leave Field unparametrized
-            return ArrowTableStream(
-                self._as_row_built_table(output_schema.empty_table(), tag_columns),
+            return ArrowTableStream._from_derived_table(
+                self._in_row_order(output_schema.empty_table(), tag_columns),
                 tag_columns=tag_columns,
                 data_context=stream.data_context,
                 data_tags=stream_data_tags(stream),
@@ -464,6 +459,7 @@ class Pick(UnaryOperator):
             input_pipeline_hashes: One pipeline hash for the input.
 
         Raises:
+            InputValidationError: If the key is absent and ``fail_on_miss=True``.
             ValueError: If the hash count is wrong or a direct call needs a
                 logical projection type that has not been validated.
         """

@@ -290,6 +290,16 @@ def test_stored_records_with_a_swapped_output_id_are_named(tmp_path: Path) -> No
         assert_records_aligned(run.job, run.sources, swapped)
 
 
+def test_stored_records_with_swapped_input_tokens_are_named(tmp_path: Path) -> None:
+    """A joined input token names the same source row as its record."""
+    run = make_run("unique", "shuffled", "sync", None, "in_memory", tmp_path)
+    records = run.job.nodes["scaled"].get_all_records(all_info=True)
+    assert records is not None
+    input_token = constants.INPUT_SOURCE_PREFIX + "x"
+    with pytest.raises(AssertionError, match=f"column '{input_token}': joined token"):
+        assert_records_aligned(run.job, run.sources, rotated(records, input_token))
+
+
 def test_stored_records_with_a_wrong_function_uri_are_named(tmp_path: Path) -> None:
     """A ``_source_y`` token whose uuid is right but whose function uri is not fails."""
     run = make_run("unique", "shuffled", "sync", None, "in_memory", tmp_path)

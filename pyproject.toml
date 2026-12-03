@@ -7,11 +7,10 @@ name = "orcapod"
 description = "Intuitive and powerful library for highly reproducible scientific data pipeline"
 dynamic = ["version"]
 dependencies = [
-    "xxhash",
-    "networkx",
+    "networkx>=2.6.3",
     "pandas>=2.2.3,<3",
     "pyarrow>=22.0.0",
-    "polars>=1.36.0",
+    "polars>=1.40.0",
     "numpy>=1.26.4",
     "beartype>=0.21.0",
     "deltalake>=1.6.6",
@@ -22,7 +21,7 @@ dependencies = [
     "uuid-utils>=0.11.1",
     "s3fs>=2025.12.0",
     "pydantic>=2.0",
-    "typer>=0.12",
+    "typer>=0.15.4",
 ]
 readme = "README.md"
 requires-python = ">=3.11.0"
@@ -48,7 +47,7 @@ postgresql = ["psycopg[binary]>=3.1.17"]
 spiraldb = [
     # Exact: a pre-alpha that releases daily, and Orcapod reads two attributes that are
     # not its public API (ITL-1186). How to move it: RELEASING.md.
-    "spiral-sdk==0.16.74",
+    "spiral-sdk==0.16.80",
 ]
 # Convenience extra that installs PyTorch. Orcapod's torch.Tensor support depends only on
 # torch being importable, however it was installed (ITL-871). 2.6 is the first version whose

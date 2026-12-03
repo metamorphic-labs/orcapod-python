@@ -18,11 +18,13 @@ import pytest
 
 from orcapod import PipelineJob, function_pod
 from orcapod.core.data_function import PythonDataFunction
+from orcapod.core.function_pod import FunctionPod
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.errors import OrcapodDatabaseWriteError
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.core.streams import ViewStatus
 from orcapod.sources import DictSource
+from orcapod.types import PodConfig
 
 
 @function_pod(output_keys="y")
@@ -86,10 +88,11 @@ def _source(data: list[dict[str, int]]) -> DictSource:
 def _build(data: list[dict[str, int]], db: Any) -> PipelineJob:
     """Return a job over ``db``: ``rowwise``, ``downstream`` of it, and ``grouped``."""
     job = PipelineJob(name="itl1093", database=db)
+    source = _source(data)
     with job:
-        rowwise = inc.pod(_source(data), label="rowwise")
+        rowwise = inc.pod(source, label="rowwise")
         dbl.pod(rowwise, label="downstream")
-        total.pod(_source(data).group_by("g"), label="grouped")
+        total.pod(source.group_by("g"), label="grouped")
     return job
 
 
@@ -362,7 +365,6 @@ class TestDuplicateInputs:
         """Return a pod computing ``x + 1`` whose first call for ``x == 5`` raises."""
         calls: list[int] = []
 
-        @function_pod(output_keys="y")
         def flaky_inc(x: int) -> int:
             """Return ``x + 1``; raise on the first call for ``x == 5``."""
             calls.append(x)
@@ -370,7 +372,9 @@ class TestDuplicateInputs:
                 raise ValueError("transient failure")
             return x + 1
 
-        return flaky_inc.pod
+        return FunctionPod.from_fn(
+            flaky_inc, output_keys="y", pod_config=PodConfig(max_concurrency=1)
+        )
 
     @staticmethod
     def _run_async(node: Any) -> list[tuple[int, int]]:
@@ -427,8 +431,8 @@ class TestDuplicateInputs:
         assert received == [(0, 6), (2, 8)]
         assert self._held(node) == received
 
-    def test_async_one_of_two_equal_inputs_fails(self) -> None:
-        """Async: an equal input that failed is not held; the one that succeeded is."""
+    def test_async_retries_a_failed_input_when_no_call_is_in_flight(self) -> None:
+        """With serial dispatch, the second occurrence retries the failed input."""
         node = self._node(self._flaky_pod())
         received = self._run_async(node)
         assert received == [(0, 6), (2, 8)]

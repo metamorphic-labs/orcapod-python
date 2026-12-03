@@ -1,66 +1,102 @@
-"""Source boundaries validate Arrow Null and explicitly nominated system tags."""
+"""Source boundaries validate Arrow fields and reserve the system-tag namespace."""
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import sqlite3
-from collections.abc import Collection
+from array import array
+from collections import UserList, deque
+from re import escape
+from collections.abc import Collection, Iterator
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, TypedDict
+from uuid import UUID
 
 import deltalake
+import numpy as np
+import pandas as pd
 import polars as pl
 import pyarrow as pa
 import pyarrow.csv as pa_csv
 import pytest
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    computed_field,
+    model_serializer,
+)
+from arro3.core import Table as ArroTable
 
-from orcapod import PipelineJob
+import orcapod.sources as public_sources
+from orcapod import PipelineJob, function_pod
+from orcapod.contexts import get_default_context
 from orcapod.contexts.stored import with_data_context
+from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.sources import (
     ArrowTableSource,
     CachedSource,
     CSVSource,
-    DBTableSource,
     DataFrameSource,
+    DBTableSource,
     DeltaTableSource,
+    DerivedSource,
     DictSource,
     ListSource,
     PollingSource,
     PostgreSQLTableSource,
     SpiralDBTableSource,
     SQLiteTableSource,
+    stream_builder,
 )
 from orcapod.core.sources.source_proxy import SourceProxy
 from orcapod.core.streams import ArrowTableStream
-from orcapod.databases import InMemoryArrowDatabase
+from orcapod.databases import (
+    DeltaTableDatabase,
+    ExtensionAwareDatabase,
+    InMemoryArrowDatabase,
+)
 from orcapod.errors import InputValidationError
 from orcapod.operators import DropNulls
-from orcapod.protocols.core_protocols import StreamProtocol
-from orcapod.types import CacheMode, ColumnInfo, Cursor
+from orcapod.protocols.core_protocols import DataProtocol, StreamProtocol, TagProtocol
+from orcapod.semantic_types.universal_converter import UniversalTypeConverter
+from orcapod.sources import RootSource
+from orcapod.system_constants import constants
+from orcapod.types import CacheMode, ColumnInfo, Cursor, DataValue, Schema
+from orcapod.utils.arrow_utils import (
+    normalize_extension_columns,
+    normalize_to_large_types,
+)
 from tests.test_core.sources.test_db_table_source import MockDBConnector
 from tests.test_databases import fake_spiral_sdk
 
+if TYPE_CHECKING:
+    from polars._typing import FrameInitTypes
+
 TAGS = ("g", "k")
-SOURCE_KINDS = (
-    "arrow",
-    "dict",
-    "dataframe",
-    "csv",
-    "delta",
-    "db",
-    "postgres",
-    "spiral",
-    "sqlite",
-)
+SOURCE_KINDS = {
+    "arrow": ArrowTableSource,
+    "dict": DictSource,
+    "dataframe": DataFrameSource,
+    "csv": CSVSource,
+    "delta": DeltaTableSource,
+    "db": DBTableSource,
+    "postgres": PostgreSQLTableSource,
+    "spiral": SpiralDBTableSource,
+    "sqlite": SQLiteTableSource,
+}
 
 
 class _SourceOptions(TypedDict):
     """Keyword arguments supported by the sources in the validation matrix."""
 
     tag_columns: Collection[str]
-    tag_only_columns: bool
+    tag_only_columns: bool | Collection[str]
     source_id: str
-    system_tag_columns: Collection[str]
 
 
 class _Connector(MockDBConnector):
@@ -81,6 +117,14 @@ class _Connector(MockDBConnector):
             )
         ]
 
+
+class _PostgreSQLConnector(_Connector):
+    """Mock the PostgreSQL connector's location and saved connection settings."""
+
+    def __init__(self, table: pa.Table, dsn: str) -> None:
+        super().__init__(table)
+        self.dsn = dsn
+
     def current_location(self) -> tuple[str, int, str, str]:
         """Return the connected server's canonical location."""
         return "localhost", 5432, "test", "public"
@@ -89,6 +133,10 @@ class _Connector(MockDBConnector):
         """Return the server specified in the connection string."""
         return "localhost", ""
 
+    def to_config(self) -> dict[str, Any]:
+        """Return the connection settings read by PostgreSQLTableSource."""
+        return {"dsn": self.dsn}
+
 
 def _source(
     kind: str,
@@ -96,33 +144,53 @@ def _source(
     path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    system_tag_columns: Collection[str] = (),
-) -> StreamProtocol:
+    tag_columns: Collection[str] = TAGS,
+    tag_only_columns: bool | Collection[str] = True,
+    **kwargs: Any,
+) -> (
+    ArrowTableSource
+    | DictSource
+    | DataFrameSource
+    | CSVSource
+    | DeltaTableSource
+    | DBTableSource
+    | SpiralDBTableSource
+):
     """Build the named source over the same columns using its regular reader."""
     options: _SourceOptions = {
-        "tag_columns": TAGS,
-        "tag_only_columns": True,
+        "tag_columns": tag_columns,
+        "tag_only_columns": tag_only_columns,
         "source_id": "rows",
-        "system_tag_columns": system_tag_columns,
     }
     if kind == "arrow":
-        return ArrowTableSource(table, **options)
+        return ArrowTableSource(table, **options, **kwargs)
     if kind == "dict":
-        return DictSource(table.to_pylist(), data_schema=table.schema, **options)
+        return DictSource(
+            table.to_pylist(), data_schema=table.schema, **options, **kwargs
+        )
     if kind == "dataframe":
-        return DataFrameSource(pl.from_arrow(table), schema=table.schema, **options)
+        return DataFrameSource(
+            pl.from_arrow(table), schema=table.schema, **options, **kwargs
+        )
     if kind == "csv":
         file = path / "rows.csv"
         pa_csv.write_csv(table, file)
-        return CSVSource(str(file), schema=table.schema, **options)
+        return CSVSource(str(file), schema=table.schema, **options, **kwargs)
     if kind == "delta":
         deltalake.write_deltalake(path / "delta", table)
-        return DeltaTableSource(path / "delta", **options)
+        return DeltaTableSource(path / "delta", **options, **kwargs)
     if kind == "sqlite":
+        if any(field.metadata for field in table.schema):
+            # SQLite cannot store Arrow field metadata. Supply it at the reader boundary.
+            monkeypatch.setattr(
+                "orcapod.core.sources.sqlite_table_source.SQLiteConnector",
+                lambda *_: _Connector(table),
+            )
+            return SQLiteTableSource(path / "rows.db", "rows", **options, **kwargs)
         file = path / "rows.db"
         types = {pa.string(): "TEXT", pa.int64(): "INTEGER"}
         cols = ", ".join(
-            f"{f.name} {types[f.type]}" + ("" if f.nullable else " NOT NULL")
+            f'"{f.name}" {types[f.type]}' + ("" if f.nullable else " NOT NULL")
             for f in table.schema
         )
         with sqlite3.connect(file) as conn:
@@ -132,7 +200,7 @@ def _source(
                 f"INSERT INTO rows VALUES ({placeholders})",
                 [tuple(row.values()) for row in table.to_pylist()],
             )
-        return SQLiteTableSource(file, "rows", **options)
+        return SQLiteTableSource(file, "rows", **options, **kwargs)
     if kind == "spiral":
         with fake_spiral_sdk.install(path / "spiral"):
             project = fake_spiral_sdk.ExternalProject("project")
@@ -140,16 +208,633 @@ def _source(
                 "default.rows", key_schema=pa.schema([table.schema.field("k")])
             ).write(table)
             project.table("default.rows").record(table.schema)
-            return SpiralDBTableSource("project", "rows", **options)
-    connector = _Connector(table)
+            return SpiralDBTableSource("project", "rows", **options, **kwargs)
     if kind == "postgres":
         monkeypatch.setattr(
             "orcapod.core.sources.postgresql_table_source.PostgreSQLConnector",
-            lambda *args, **kwargs: connector,
+            lambda dsn: _PostgreSQLConnector(table, dsn),
         )
-        return PostgreSQLTableSource("postgresql://localhost/test", "rows", **options)
+        return PostgreSQLTableSource(
+            "postgresql://localhost/test", "rows", **options, **kwargs
+        )
     assert kind == "db"
-    return DBTableSource(connector, "rows", **options)
+    return DBTableSource(_Connector(table), "rows", **options, **kwargs)
+
+
+@pytest.mark.parametrize("kind", SOURCE_KINDS)
+@pytest.mark.parametrize("role", ["data", "tag", "data-tag"])
+@pytest.mark.parametrize("first", [False, True])
+def test_raw_sources_refuse_all_reserved_columns(
+    kind: str, role: str, first: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table = pa.table(
+        {
+            "g": ["a", "b"],
+            "k": [1, 2],
+            "x": [3, 4],
+            "y": [5, 6],
+            "_foo": ["a", "b"],
+            "_content_hash": ["c", "d"],
+        }
+    )
+    if first:
+        table = table.select(["_content_hash", "g", "_foo", "k", "y", "x"])
+    tags = TAGS if role == "data" else (*TAGS, "_foo")
+    with pytest.raises(InputValidationError, match="drop them first") as info:
+        _source(
+            kind,
+            table,
+            tmp_path,
+            monkeypatch,
+            tag_columns=tags,
+            tag_only_columns=TAGS if role == "data-tag" else True,
+        )
+    assert "'_foo'" in str(info.value)
+    assert "'_content_hash'" in str(info.value)
+
+
+@pytest.mark.parametrize("arrow_schema", [False, True], ids=["python", "arrow"])
+def test_dict_source_refuses_reserved_fields_omitted_from_schema(
+    arrow_schema: bool,
+) -> None:
+    schema = (
+        pa.schema(
+            [
+                ("g", pa.string()),
+                ("k", pa.int64()),
+                ("x", pa.int64()),
+                ("y", pa.int64()),
+            ]
+        )
+        if arrow_schema
+        else {"g": str, "k": int, "x": int, "y": int}
+    )
+    rows = [
+        {"g": "a", "k": 1, "x": 2, "y": 3, "_foo": 4},
+        {"g": "b", "k": 2, "x": 3, "y": 4, "_source_x": 5},
+    ]
+    with pytest.raises(
+        InputValidationError, match="'_foo'.*'_source_x'.*drop them first"
+    ):
+        DictSource(rows, tag_columns=TAGS, tag_only_columns=True, data_schema=schema)
+
+
+class _UnreadableRows(Collection[dict[str, int]]):
+    """Fail if the source reads past the row that exposes a reserved name."""
+
+    def __init__(self, first: dict[str, int] | None = None) -> None:
+        """Keep an optional first row for the source to inspect."""
+        self.first = first
+
+    def __contains__(self, value: object) -> bool:
+        """Check membership without advancing the iterator."""
+        return value == self.first
+
+    def __len__(self) -> int:
+        """Count the optional first row and the unreadable row."""
+        return 2 if self.first is not None else 1
+
+    def __iter__(self) -> Iterator[dict[str, int]]:
+        """Yield the known row, then fail on the next read."""
+        if self.first is not None:
+            yield self.first
+        raise AssertionError("the source read past a reserved name")
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        None,
+        {"_raw": int, "_also_raw": int},
+        pa.schema([("_raw", pa.int64()), ("_also_raw", pa.int64())]),
+    ],
+    ids=["row", "python-schema", "arrow-schema"],
+)
+def test_dict_source_reports_known_reserved_names_before_reading_further(
+    schema: dict[str, type] | pa.Schema | None,
+) -> None:
+    first = {"x": 1, "_raw": 2, "_also_raw": 3} if schema is None else None
+    with pytest.raises(
+        InputValidationError, match="'_also_raw'.*'_raw'.*rename.*drop them first"
+    ):
+        DictSource(_UnreadableRows(first), data_schema=schema)
+
+
+def test_csv_refuses_reserved_declared_columns_before_parsing_values(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "rows.csv"
+    path.write_text("g,k,x,y,_foo,_source_x\na,1,2,3,invalid,token\n")
+    schema = pa.schema(
+        [
+            ("g", pa.string()),
+            ("k", pa.int64()),
+            ("x", pa.int64()),
+            ("y", pa.int64()),
+            ("_foo", pa.int64()),
+            ("_source_x", pa.string()),
+        ]
+    )
+    with pytest.raises(
+        InputValidationError, match="'_foo'.*'_source_x'.*drop them first"
+    ):
+        CSVSource(str(path), tag_columns=TAGS, tag_only_columns=True, schema=schema)
+
+
+@pytest.mark.parametrize("declared", [True, False], ids=["declared", "inferred"])
+@pytest.mark.parametrize("header_kind", ["short", "long-quoted", "long-unquoted"])
+@pytest.mark.parametrize("refresh", [False, True], ids=["construction", "refresh"])
+def test_csv_refuses_reserved_header_before_parsing_bad_rows(
+    tmp_path: Path, declared: bool, header_kind: str, refresh: bool
+) -> None:
+    path = tmp_path / "rows.csv"
+    schema = pa.schema([("k", pa.int64()), ("x", pa.int64())]) if declared else None
+
+    def build() -> CSVSource:
+        return CSVSource(
+            str(path), tag_columns=["k"], tag_only_columns=True, schema=schema
+        )
+
+    source = None
+    if refresh:
+        path.write_text("k,x\n1,2\n3,4\n")
+        source = build()
+    # Cross the csv module's default size limit with a quoted field and an escaped quote.
+    first = (
+        '"' + "x" * 131073 + '\r\n,""name"'
+        if header_kind == "long-quoted"
+        else "x" * 131073
+        if header_kind == "long-unquoted"
+        else "k"
+    )
+    path.write_text(
+        f'\ufeff\r\n{first},x,"_foo","_source_x"\r\n1,invalid,token,source,extra\r\n'
+    )
+    with pytest.raises(
+        InputValidationError, match="'_foo'.*'_source_x'.*drop them first"
+    ):
+        if source is not None:
+            source.check_for_new_data()
+        else:
+            build()
+
+
+@pytest.mark.parametrize("as_iterator", [False, True], ids=["sequence", "iterator"])
+def test_dataframe_source_uses_inferred_positional_column_names(
+    as_iterator: bool,
+) -> None:
+    from collections import namedtuple
+
+    row = namedtuple("ReservedRecord", ["k", "_hidden"], rename=True)
+    rows: list[Any] = [(1, 2), row(3, 4)]
+    expected = pl.DataFrame(iter(rows) if as_iterator else rows)
+    source = DataFrameSource(iter(rows) if as_iterator else rows)
+    assert source.as_table().to_pylist() == expected.to_dicts()
+
+
+def _late_reserved_rows(reverse: bool) -> list[dict[str, int]]:
+    rows = [{"g": 0, "k": i, "x": i + 1, "y": i + 2} for i in range(1002)]
+    names = ("_foo", "_source_x")
+    if reverse:
+        names = names[::-1]
+    rows[-2][names[0]] = 3
+    rows[-1][names[1]] = 4
+    return rows
+
+
+@pytest.mark.parametrize("iterable", [list, iter], ids=["sequence", "iterator"])
+def test_dataframe_source_checks_inferred_column_names(iterable) -> None:
+    rows = [{"k": 1, "x": 2, "_foo": 3, "_source_x": 4}]
+    with pytest.raises(
+        InputValidationError, match="'_foo'.*'_source_x'.*drop them first"
+    ):
+        DataFrameSource(iterable(rows), tag_columns=["k"], tag_only_columns=True)
+
+
+@pytest.mark.parametrize("iterable", [list, iter], ids=["sequence", "iterator"])
+def test_dataframe_source_preserves_polars_inference_window(iterable) -> None:
+    rows = _late_reserved_rows(False)
+    expected = pl.DataFrame(iterable(rows))
+    source = DataFrameSource(iterable(rows), tag_columns=TAGS, tag_only_columns=True)
+    assert source.as_table().to_pylist() == expected.select(*TAGS, "x", "y").to_dicts()
+
+
+def test_dataframe_source_preserves_inference_for_single_pass_rows() -> None:
+    def rows() -> Iterator[dict[str, int]]:
+        row = {"g": 0, "k": 0, "x": 1, "y": 2}
+        for i in range(1002):
+            row["k"] = i
+            yield row
+
+    expected = DataFrameSource(
+        pl.DataFrame(rows()), tag_columns=TAGS, tag_only_columns=True
+    )
+    source = DataFrameSource(rows(), tag_columns=TAGS, tag_only_columns=True)
+    assert source.as_table().equals(expected.as_table())
+    assert source.source_id == expected.source_id
+
+
+@dataclass
+class _FrameRow:
+    k: int
+    x: int
+
+
+@dataclass
+class _EquivalentFrameRow:
+    k: int
+    x: int
+
+
+@dataclass
+class _NestedFrameValue:
+    value: int
+
+
+@dataclass
+class _NestedFrameRow:
+    k: int
+    g: int
+    x: _NestedFrameValue
+    y: int
+
+
+@dataclass
+class _ReorderedNestedFrameRow:
+    y: int
+    x: _NestedFrameValue
+    g: int
+    k: int
+
+
+@dataclass
+class _TypedFrameRow:
+    k: int
+    g: str
+    x: float
+    y: int
+
+
+@dataclass
+class _ReorderedTypedFrameRow:
+    y: int
+    g: str
+    x: float
+    k: int
+
+
+class _TypedFrameModel(BaseModel):
+    k: int
+    g: str
+    x: list[int]
+    y: int
+
+
+class _ReorderedTypedFrameModel(BaseModel):
+    y: int
+    g: str
+    x: list[int]
+    k: int
+
+
+class _PlainFrameModel(BaseModel):
+    k: int
+    x: int
+
+
+class _EquivalentFrameModel(_PlainFrameModel):
+    pass
+
+
+class _AliasedFrameModel(_PlainFrameModel):
+    model_config = ConfigDict(serialize_by_alias=True)
+    x: int = Field(serialization_alias="value")
+
+
+class _ComputedFrameModel(_PlainFrameModel):
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def total(self) -> int:
+        raise AssertionError(
+            "checking the row layout must not evaluate computed fields"
+        )
+
+
+class _SerializedFrameModel(BaseModel):
+    k: int
+    x: _PlainFrameModel
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        fields = handler(self)
+        if self.k > 100:
+            fields["_foo"] = 12345
+        return fields
+
+
+class _NestedComputedFrameModel(_SerializedFrameModel):
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def total(self) -> int:
+        return self.k + self.x.x
+
+
+@pytest.mark.parametrize(
+    ("row_type", "x_values", "arrow_type"),
+    [
+        (_TypedFrameRow, (2, 4.5), pa.float64()),
+        (_ReorderedTypedFrameRow, (2, 4.5), pa.float64()),
+        (_TypedFrameModel, ([], [4, 5]), pa.large_list(pa.int64())),
+        (_ReorderedTypedFrameModel, ([], [4, 5]), pa.large_list(pa.int64())),
+    ],
+    ids=["dataclass", "dataclass-reordered", "pydantic", "pydantic-reordered"],
+)
+@pytest.mark.parametrize("use_iterator", [False, True], ids=["sequence", "iterator"])
+@pytest.mark.parametrize("tag_order", [TAGS, TAGS[::-1]], ids=["g-k", "k-g"])
+def test_homogeneous_typed_rows_keep_schema_and_identity(
+    row_type: type,
+    x_values: tuple[Any, Any],
+    arrow_type: pa.DataType,
+    use_iterator: bool,
+    tag_order: tuple[str, ...],
+) -> None:
+    rows = [
+        row_type(k=1, g="a", x=x_values[0], y=3),
+        row_type(k=2, g="b", x=x_values[1], y=5),
+    ]
+    frame = pl.DataFrame(rows)
+    expected = DataFrameSource(frame, tag_columns=tag_order, tag_only_columns=True)
+    canonical = DataFrameSource(
+        frame.select("k", "g", "x", "y"), tag_columns=TAGS, tag_only_columns=True
+    )
+    source = DataFrameSource(
+        iter(rows) if use_iterator else rows,
+        tag_columns=tag_order,
+        tag_only_columns=True,
+    )
+    assert source.as_table().schema.field("x").type == arrow_type
+    assert source.as_table().schema == expected.as_table().schema
+    assert source.as_table().equals(expected.as_table())
+    assert (
+        source.as_table()
+        .select(["k", "g", "x", "y"])
+        .equals(canonical.as_table().select(["k", "g", "x", "y"]))
+    )
+    assert source.source_id == expected.source_id == canonical.source_id
+    assert source.content_hash() == expected.content_hash() == canonical.content_hash()
+    assert (
+        source.pipeline_hash() == expected.pipeline_hash() == canonical.pipeline_hash()
+    )
+
+
+@pytest.mark.parametrize("use_iterator", [False, True], ids=["sequence", "iterator"])
+def test_frame_rows_keep_null_positions_and_match_mapping_fields_by_name(
+    use_iterator: bool,
+) -> None:
+    rows = [None, {"k": 1, "x": 2}, None, {"x": 4, "k": 3}]
+    source = DataFrameSource(
+        iter(rows) if use_iterator else rows, tag_columns=["k"], tag_only_columns=True
+    )
+    assert source.as_table().to_pylist() == [
+        {"k": None, "x": None},
+        {"k": 1, "x": 2},
+        {"k": None, "x": None},
+        {"k": 3, "x": 4},
+    ]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "_",
+        "_foo",
+        "_tag_y",
+        "_tag::y",
+        "_source_y",
+        "_content_hash",
+        "_context_key",
+        "__meta",
+    ],
+)
+def test_list_source_refuses_reserved_value_column(name: str) -> None:
+    with pytest.raises(InputValidationError, match=escape(repr(name))):
+        ListSource(name, [10, 20])
+
+
+@pytest.mark.parametrize("data", [[], [10, 20]], ids=["empty", "projected"])
+def test_list_source_refuses_reserved_value_name_even_without_arrow_field(
+    data: list[int],
+) -> None:
+    schema = {"element_index": int} if data else None
+    with pytest.raises(InputValidationError, match="'_foo'.*drop them first"):
+        ListSource("_foo", data, data_schema=schema)
+
+
+def test_list_source_refuses_reserved_tags_omitted_from_schema() -> None:
+    def tags(value: int, index: int) -> dict[str, int]:
+        return {"k": index, "g": value, "_foo": value, "_source_x": value}
+
+    with pytest.raises(
+        InputValidationError, match="'_foo'.*'_source_x'.*drop them first"
+    ):
+        ListSource(
+            "x",
+            [10, 20],
+            tag_function=tags,
+            expected_tag_keys=TAGS,
+            data_schema={"k": int, "g": int, "x": int},
+        )
+
+
+def test_list_source_refuses_reserved_tags() -> None:
+    def tags(value: int, index: int) -> dict[str, int]:
+        return {"k": index, "g": value, "_foo": value, "_content_hash": index}
+
+    with pytest.raises(
+        InputValidationError, match="'_content_hash'.*'_foo'.*drop them first"
+    ):
+        ListSource("value", [10, 20], tag_function=tags)
+
+
+def test_list_source_reports_reserved_dict_tags_before_next_callback() -> None:
+    def tags(value: int, index: int) -> dict[str, int]:
+        assert index == 0, "the source called another callback after a reserved name"
+        return {"_raw": value, "_also_raw": value}
+
+    with pytest.raises(
+        InputValidationError, match="'_also_raw'.*'_raw'.*rename.*drop them first"
+    ):
+        ListSource("value", [10, 20], tag_function=tags)
+
+
+def test_list_source_accepts_a_tag_from_a_source() -> None:
+    origin = ArrowTableSource(
+        pa.table({"k": [1], "g": [2], "x": [3], "y": [4]}),
+        tag_columns=TAGS,
+        tag_only_columns=True,
+    )
+    tag = next(iter(origin.iter_data()))[0]
+    source = ListSource("value", [10], tag_function=lambda *_: tag)
+    assert source.as_table().to_pylist() == [{"g": 2, "k": 1, "value": 10}]
+
+
+def test_rereading_an_orcapod_table_requires_dropping_system_columns() -> None:
+    source = DictSource(
+        [
+            {"g": "a", "k": 1, "x": 3, "y": 4},
+            {"g": "b", "k": 2, "x": 5, "y": 6},
+        ],
+        tag_columns=TAGS,
+        tag_only_columns=True,
+    )
+    raw = source.as_table(all_info=True)
+    system_columns = [name for name in raw.column_names if name.startswith("_")]
+    with pytest.raises(InputValidationError, match="drop them first") as info:
+        ArrowTableSource(raw, tag_columns=TAGS, tag_only_columns=True)
+    assert system_columns
+    assert all(repr(name) in str(info.value) for name in system_columns)
+    rebuilt = ArrowTableSource(
+        raw.drop(system_columns), tag_columns=TAGS, tag_only_columns=True
+    )
+    assert rebuilt.as_table().equals(source.as_table())
+
+
+def test_arrow_source_documents_reserved_column_refusal() -> None:
+    table = pa.table({"k": [1, 2], "g": ["a", "b"], "x": [3, 4], "_foo": [5, 6]})
+    with pytest.raises(InputValidationError, match="'_foo'.*drop them first"):
+        _ = ArrowTableSource(table, tag_columns=TAGS, tag_only_columns=True)
+    assert "refuses reserved column names" in (ArrowTableSource.__doc__ or "")
+
+
+def test_database_refuses_reserved_columns_before_reading_rows() -> None:
+    class SchemaOnlyConnector(_Connector):
+        def iter_batches(self, query, params=None, batch_size=1000):
+            pytest.fail("a reserved database column must prevent reading rows")
+
+    table = _table(pa.field("_foo", pa.string()), ["a", "b"])
+    with pytest.raises(InputValidationError, match="'_foo'.*drop them first"):
+        DBTableSource(
+            SchemaOnlyConnector(table),
+            "rows",
+            tag_columns=TAGS,
+            tag_only_columns=True,
+            source_id="rows",
+        )
+
+
+def test_database_reads_column_metadata_once_per_scan() -> None:
+    class Connector(_Connector):
+        metadata_reads = 0
+
+        def get_column_info(self, table_name: str) -> list[ColumnInfo]:
+            self.metadata_reads += 1
+            return [
+                ColumnInfo(info.name, info.arrow_type, nullable=False)
+                if info.name == "extra"
+                else info
+                for info in super().get_column_info(table_name)
+            ]
+
+    connector = Connector(_table(pa.field("extra", pa.int64()), [3, 4]))
+    source = DBTableSource(
+        connector, "rows", tag_columns=TAGS, tag_only_columns=True, source_id="rows"
+    )
+    assert connector.metadata_reads == 1
+    assert not source.as_table().schema.field("extra").nullable
+    assert not source.check_for_new_data()
+    assert connector.metadata_reads == 2
+    assert not source.as_table().schema.field("extra").nullable
+
+
+@pytest.mark.parametrize("metadata", ["absent", "partial"])
+@pytest.mark.parametrize("refresh", [False, True], ids=["construction", "refresh"])
+def test_database_refuses_reserved_batch_names_with_incomplete_metadata(
+    metadata: str, refresh: bool
+) -> None:
+    class Connector(_Connector):
+        def get_column_info(self, table_name: str) -> list[ColumnInfo]:
+            if metadata == "absent":
+                return []
+            return [
+                ColumnInfo(field.name, field.type, field.nullable)
+                for field in list(self.table.schema)[:2]
+            ]
+
+        def iter_batches(
+            self, query: str, params: Any = None, batch_size: int = 1000
+        ) -> Iterator[pa.RecordBatch]:
+            yield from self.table.to_batches(max_chunksize=1)
+            if "_foo" in self.table.column_names:
+                pytest.fail("a reserved name in a batch must prevent further fetches")
+
+    reserved = _table(pa.field("_foo", pa.string()), ["a", "b"]).append_column(
+        "_source_x", pa.array(["c", "d"])
+    )
+    connector = Connector(reserved.drop(["_foo", "_source_x"]) if refresh else reserved)
+
+    def build() -> DBTableSource:
+        return DBTableSource(
+            connector, "rows", tag_columns=TAGS, tag_only_columns=True, source_id="rows"
+        )
+
+    if refresh:
+        source = build()
+        old = source.as_table()
+        connector.table = reserved
+        with pytest.raises(
+            InputValidationError, match="'_foo'.*'_source_x'.*drop them first"
+        ):
+            source.check_for_new_data()
+        assert source.as_table().equals(old)
+    else:
+        with pytest.raises(
+            InputValidationError, match="'_foo'.*'_source_x'.*drop them first"
+        ):
+            build()
+
+
+@pytest.mark.parametrize("refresh", [False, True], ids=["construction", "refresh"])
+def test_delta_refuses_reserved_names_before_scanning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refresh: bool
+) -> None:
+    path = tmp_path / "delta"
+    reserved = _table(pa.field("_foo", pa.string()), ["a", "b"]).append_column(
+        "_source_x", pa.array(["c", "d"])
+    )
+
+    def fail_scan(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("the Delta log already declares the reserved columns")
+
+    def build() -> DeltaTableSource:
+        return DeltaTableSource(path, tag_columns=TAGS, tag_only_columns=True)
+
+    if refresh:
+        deltalake.write_deltalake(path, reserved.drop(["_foo", "_source_x"]))
+        source = build()
+        old = source.as_table()
+        deltalake.write_deltalake(path, reserved, mode="append", schema_mode="merge")
+        monkeypatch.setattr(deltalake.DeltaTable, "to_pyarrow_dataset", fail_scan)
+        with pytest.raises(
+            InputValidationError, match="'_foo'.*'_source_x'.*drop them first"
+        ):
+            source.check_for_new_data()
+        assert source.as_table().equals(old)
+    else:
+        deltalake.write_deltalake(path, reserved)
+        monkeypatch.setattr(deltalake.DeltaTable, "to_pyarrow_dataset", fail_scan)
+        with pytest.raises(
+            InputValidationError, match="'_foo'.*'_source_x'.*drop them first"
+        ):
+            build()
+
+
+def test_source_accepts_underscores_after_the_first_character() -> None:
+    source = DictSource(
+        [{"foo_": "a", "a_b": 1, "tag_x": 2, "other": 3}],
+        tag_columns=["foo_", "a_b"],
+        tag_only_columns=True,
+    )
+    assert source.keys() == (("foo_", "a_b"), ("tag_x", "other"))
 
 
 def _table(field: pa.Field[Any], values: list[Any]) -> pa.Table:
@@ -173,59 +858,356 @@ def _table(field: pa.Field[Any], values: list[Any]) -> pa.Table:
     )
 
 
-@pytest.mark.parametrize("kind", SOURCE_KINDS)
-@pytest.mark.parametrize(
-    ("arrow_type", "nullable", "values"),
-    [
-        (pa.int64(), False, [7, 8]),
-        (pa.string(), True, ["a", "b"]),
-        (pa.string(), True, ["a", None]),
-    ],
-)
-def test_rejects_invalid_custom_system_tag_columns(
-    kind: str,
-    arrow_type: pa.DataType,
-    nullable: bool,
-    values: list[Any],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+def test_exported_sources_reach_stored_form_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    table = _table(pa.field("extra", arrow_type, nullable=nullable), values)
-    with pytest.raises(InputValidationError, match=r"'extra'.*non-null.*text"):
-        _source(kind, table, tmp_path, monkeypatch, system_tag_columns=["rev", "extra"])
+    """Exercise the validation walker through each public external source."""
+    checked: set[str] = set()
+    walk = stream_builder._stored_logical_fields  # pyright: ignore[reportPrivateUsage]
+
+    def record(field: pa.Field[Any]) -> Iterator[tuple[str, str]]:
+        checked.add(field.name)
+        yield from walk(field)
+
+    monkeypatch.setattr(stream_builder, "_stored_logical_fields", record)
+    # These have no external Arrow intake. They delegate to a bound source or
+    # decode Orcapod's own records (covered by the stored-record round-trip test).
+    internal_sources = {RootSource, CachedSource, DerivedSource, SourceProxy}
+    kinds = {source: kind for kind, source in SOURCE_KINDS.items()}
+    for name in public_sources.__all__:
+        source_type: object = getattr(public_sources, name)
+        if not isinstance(source_type, type) or not issubclass(source_type, RootSource):
+            continue
+        if source_type in internal_sources:
+            continue
+        checked.clear()
+        table = pa.table({"k": [1, 2], "g": ["a", "b"], "payload": ["c", "d"]})
+        if source_type is ListSource:
+            source = ListSource("payload", ["c", "d"])
+        elif source_type is PollingSource:
+            source = PollingSource(
+                _Poll(None, pl.DataFrame(table)),
+                ["k"],
+                source_id="poll",
+                record_id_columns="k",
+            )
+            assert source.check_for_new_data()
+        else:
+            assert source_type in kinds, f"Add an intake case for {name}"
+            path = tmp_path / name
+            path.mkdir()
+            with monkeypatch.context() as patches:
+                built = _source(kinds[source_type], table, path, patches)
+                # Sources may defer validation until they start reading rows.
+                _ = built.as_table()
+            source = built
+        assert type(source) is source_type
+        assert "payload" in checked, f"{name} skipped stored-form validation"
 
 
-@pytest.mark.parametrize("kind", SOURCE_KINDS)
-@pytest.mark.parametrize(
-    "names",
-    [("missing",), ("extra", "missing", "rev"), ("rev", "missing", "extra")],
-)
-def test_refuses_missing_custom_system_tag_columns(
-    kind: str,
-    names: tuple[str, ...],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    table = _table(pa.field("extra", pa.string(), nullable=False), ["a", "b"])
-    with pytest.raises(ValueError, match=r"system_tag_columns not found.*'missing'"):
-        _source(kind, table, tmp_path, monkeypatch, system_tag_columns=names)
-
-
-@pytest.mark.parametrize("kind", SOURCE_KINDS)
-def test_accepts_two_non_nullable_string_system_tags(
-    kind: str,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    table = _table(pa.field("extra", pa.string(), nullable=False), ["a", "b"])
-    source = _source(
-        kind, table, tmp_path, monkeypatch, system_tag_columns=["extra", "rev"]
+def _live_paths() -> pa.Table:
+    converter = get_default_context().type_converter
+    return converter.python_dicts_to_arrow_table(
+        [
+            {"path": Path("a"), "other": Path("b")},
+            {"path": Path("c"), "other": Path("d")},
+        ]
     )
-    tags, _ = source.output_schema(columns={"system_tags": True})
-    assert {name: tags[name] for name in ("_tag_extra", "_tag_rev")} == {
-        "_tag_extra": str,
-        "_tag_rev": str,
-    }
+
+
+def _stored_paths() -> pa.Table:
+    return normalize_extension_columns(_live_paths())
+
+
+@pytest.mark.parametrize("kind", SOURCE_KINDS)
+@pytest.mark.parametrize("name", ["_tag_application", "_tag::application"])
+def test_source_refuses_reserved_system_tag_columns(
+    kind: str, name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table = _table(pa.field(name, pa.string(), nullable=False), ["a", "b"])
+    with pytest.raises(InputValidationError, match=rf"{name!r}.*reserved"):
+        _source(kind, table, tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("kind", SOURCE_KINDS)
+def test_source_constructor_has_no_system_tag_columns_argument(
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table = _table(pa.field("extra", pa.string(), nullable=False), ["a", "b"])
+    with pytest.raises(TypeError, match="system_tag_columns"):
+        _source(kind, table, tmp_path, monkeypatch, system_tag_columns=["extra"])
+
+
+@pytest.mark.parametrize("kind", SOURCE_KINDS)
+@pytest.mark.asyncio
+async def test_source_builds_its_provenance_pair(
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table = _table(pa.field("extra", pa.string(), nullable=False), ["a", "b"])
+    source = _source(kind, table, tmp_path, monkeypatch)
+    sync = source.as_table(columns={"system_tags": True})
+    batches = pa.Table.from_batches(await source.open_channel().collect())
+    names = [
+        name
+        for name in sync.column_names
+        if name.startswith(constants.SYSTEM_TAG_PREFIX)
+    ]
+    assert len(names) == 2
+    source_id = next(
+        name for name in names if name.startswith(constants.SYSTEM_TAG_SOURCE_ID_PREFIX)
+    )
+    record_id = next(
+        name for name in names if name.startswith(constants.SYSTEM_TAG_RECORD_ID_PREFIX)
+    )
+    assert source_id.split("::", 1)[1] == record_id.split("::", 1)[1]
+    assert sync[source_id].to_pylist() == [source.source_id] * 2
+    assert len(set(sync[record_id].to_pylist())) == 2
+    assert batches.select(names).equals(sync.select(names))
+    assert "system_tag_columns" not in source.to_config()
+
+
+@pytest.mark.parametrize("kind", SOURCE_KINDS)
+def test_saved_nonempty_system_tag_columns_are_refused(kind: str) -> None:
+    with pytest.raises(ValueError, match="system_tag_columns.*extra"):
+        SOURCE_KINDS[kind].from_config({"system_tag_columns": ["extra"]})
+
+
+@pytest.mark.parametrize("kind", ["csv", "delta", "sqlite", "postgres", "spiral"])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_saved_config_loads_without_system_tags(
+    kind: str, legacy: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table = _table(pa.field("extra", pa.string(), nullable=False), ["a", "b"])
+    source = _source(kind, table, tmp_path, monkeypatch)
+    config = source.to_config()
+    if legacy:
+        config["system_tag_columns"] = []
+    sdk = (
+        fake_spiral_sdk.install(tmp_path / "spiral")
+        if kind == "spiral"
+        else contextlib.nullcontext()
+    )
+    with sdk:
+        restored = SOURCE_KINDS[kind].from_config(config)
+        assert restored.to_config() == source.to_config()
+        assert restored.as_table(all_info=True).equals(source.as_table(all_info=True))
+
+
+@pytest.mark.parametrize("kind", SOURCE_KINDS)
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("role", ["tag", "data", "data-tag"])
+def test_sources_refuse_stored_logical_columns(
+    kind: str, reverse: bool, role: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = _stored_paths()
+    extension_name = "orcapod.path"
+    if kind == "delta":
+        # Delta's Arrow reader already restores registered extensions.
+        extension_name = "test.unregistered.path"
+        for index, field in enumerate(paths.schema):
+            paths = paths.set_column(
+                index,
+                field.with_metadata(
+                    {
+                        b"ARROW:extension:name": extension_name.encode(),
+                        b"ARROW:extension:metadata": b'{"version":1}',
+                    }
+                ),
+                paths.column(index),
+            )
+    table = _table(pa.field("extra", pa.string(), False), ["a", "b"])
+    for field in paths.schema:
+        table = table.append_column(field, paths[field.name])
+    tags = TAGS if role == "data" else (*TAGS, "path", "other")
+    if reverse:
+        table = table.select(table.column_names[::-1])
+        tags = tags[::-1]
+    with pytest.raises(InputValidationError) as error:
+        _ = _source(
+            kind,
+            table,
+            tmp_path,
+            monkeypatch,
+            tag_columns=tags,
+            tag_only_columns=TAGS if role == "data-tag" else True,
+        )
+    message = str(error.value)
+    assert "'path'" in message and "'other'" in message
+    assert extension_name in message
+    assert "extension type" in message and "drop the annotation" in message
+
+
+@dataclass
+class StoredPoint:
+    x: int
+
+
+@pytest.mark.parametrize(
+    "value",
+    [UUID(int=1), StoredPoint(1), {1, 2}, np.array([1, 2])],
+    ids=["uuid", "user-class", "native-set", "numpy-array"],
+)
+def test_arrow_source_refuses_other_stored_logical_types(value: Any) -> None:
+    converter = get_default_context().type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    converter.register_python_class(StoredPoint)
+    live = converter.python_dicts_to_arrow_table([{"value": value}])
+    stored = normalize_extension_columns(live)
+    extension = live.schema.field("value").type
+    assert isinstance(extension, pa.ExtensionType)
+    with pytest.raises(InputValidationError) as error:
+        ArrowTableSource(stored)
+    assert "'value'" in str(error.value)
+    assert extension.extension_name in str(error.value)
+
+
+@pytest.mark.parametrize("container", ["list", "struct", "map"])
+def test_arrow_source_refuses_nested_stored_logical_types(container: str) -> None:
+    path = _stored_paths().schema.field("path")
+    if container == "list":
+        nested = pa.list_(path)
+        value = ["a"]
+    elif container == "struct":
+        nested = pa.struct([pa.field("items", pa.list_(path))])
+        value = {"items": ["a"]}
+    else:
+        key = path.with_name("key").with_nullable(False)
+        item = path.with_name("value")
+        nested = pa.map_(key, item)  # pyright: ignore[reportArgumentType]  # PyArrow accepts fields.
+        value = [("a", "b")]
+    table = pa.Table.from_arrays(
+        [pa.array([value], nested)], schema=pa.schema([pa.field("nested", nested)])
+    )
+    with pytest.raises(InputValidationError) as error:
+        ArrowTableSource(table)
+    message = str(error.value)
+    assert "'nested'" in message and "orcapod.path" in message
+    if container == "map":
+        assert ".'key'" in message and ".'value'" in message
+
+
+@pytest.mark.parametrize("declare_schema", [False, True])
+def test_dataframe_refuses_stored_form_before_conversion(declare_schema: bool) -> None:
+    stored = _stored_paths()
+    plain_schema = pa.schema([field.remove_metadata() for field in stored.schema])
+    with pytest.raises(InputValidationError, match="orcapod.path"):
+        DataFrameSource(stored, schema=plain_schema if declare_schema else None)
+
+
+@pytest.mark.parametrize("role", ["tag", "data", "data-tag"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_live_logical_types_with_annotations_keep_table_hashes_and_rows(
+    role: str, reverse: bool
+) -> None:
+    live = _live_paths()
+    stored = normalize_extension_columns(live)
+    plain = _table(pa.field("extra", pa.large_string(), False), ["a", "b"])
+    plain = plain.cast(
+        pa.schema(
+            [
+                field.with_type(normalize_to_large_types(field.type))
+                for field in plain.schema
+            ]
+        )
+    )
+    annotated = plain
+    for field in live.schema:
+        annotated = annotated.append_column(
+            stored.schema.field(field.name).with_type(field.type), live[field.name]
+        )
+        plain = plain.append_column(field, live[field.name])
+    tags = TAGS if role == "data" else (*TAGS, "path", "other")
+    if reverse:
+        annotated = annotated.select(annotated.column_names[::-1])
+        plain = plain.select(plain.column_names[::-1])
+        tags = tags[::-1]
+    tag_only = TAGS if role == "data-tag" else tags
+    actual = ArrowTableSource(annotated, tag_columns=tags, tag_only_columns=tag_only)
+    expected = ArrowTableSource(plain, tag_columns=tags, tag_only_columns=tag_only)
+    assert actual.as_table().equals(annotated, check_metadata=True)
+    assert actual.content_hash() == expected.content_hash()
+    assert actual.pipeline_hash() == expected.pipeline_hash()
+
+    def paths(tag: TagProtocol, data: DataProtocol) -> tuple[DataValue, DataValue]:
+        row = tag if role == "tag" else data
+        return row["path"], row["other"]
+
+    async def read() -> list[tuple[DataValue, DataValue]]:
+        return [paths(t, d) async for t, d in actual.async_iter_data()]
+
+    assert [paths(t, d) for t, d in actual.iter_data()] == [
+        (Path("a"), Path("b")),
+        (Path("c"), Path("d")),
+    ]
+    assert asyncio.run(read()) == [(Path("a"), Path("b")), (Path("c"), Path("d"))]
+
+
+def test_raw_stream_still_reads_stored_logical_columns_as_storage() -> None:
+    stored = _stored_paths()
+    stream = ArrowTableStream(stored)
+    assert stream.as_table().equals(stored, check_metadata=True)
+    assert [(data["path"], data["other"]) for _, data in stream.iter_data()] == [
+        ("a", "b"),
+        ("c", "d"),
+    ]
+
+
+@function_pod(output_keys=("path", "other"))
+def _copy_paths(path: Path, other: Path) -> tuple[Path, Path]:
+    """Return both logical columns unchanged."""
+    return path, other
+
+
+@pytest.mark.parametrize("origin", ["cache", "operator", "function"])
+def test_library_stored_logical_columns_are_still_decoded(
+    origin: str, tmp_path: Path
+) -> None:
+    live = _live_paths().append_column("g", pa.array(["a", "b"]))
+    live = live.append_column("k", pa.array([1, 2]))
+    source = ArrowTableSource(live, tag_columns=TAGS, tag_only_columns=True)
+    converter = get_default_context().type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    database = ExtensionAwareDatabase(DeltaTableDatabase(tmp_path), converter)
+    if origin == "cache":
+        cache = source.cached(database)
+        cache.as_table()
+        reader = CachedSource.from_config(cache.to_config())
+    else:
+        job = PipelineJob(name="paths", database=database)
+        with job:
+            if origin == "operator":
+                DropNulls(["other", "path"])(source, label="copy")
+            else:
+                _copy_paths.pod(source, label="copy")
+        node = job.nodes["copy"]
+        if origin == "operator":
+            assert isinstance(node, OperatorJobNode)
+            node.attach_databases(pipeline_database=database, cache_mode=CacheMode.LOG)
+        else:
+            assert isinstance(node, FunctionJobNode)
+        job.run()
+        records = node.get_all_records()
+        assert records is not None
+        assert (
+            records.select(["path", "other"]).to_pylist()
+            == live.select(["path", "other"]).to_pylist()
+        )
+        reader = node.as_source(
+            tags_as_data={"g": "group", "k": "key"}, source_id="copy"
+        )
+    assert (
+        reader.as_table().select(["path", "other"]).to_pylist()
+        == live.select(["path", "other"]).to_pylist()
+    )
+
+    async def read() -> list[tuple[DataValue, DataValue]]:
+        return [
+            (data["path"], data["other"]) async for _, data in reader.async_iter_data()
+        ]
+
+    expected = [(Path("a"), Path("b")), (Path("c"), Path("d"))]
+    assert [(data["path"], data["other"]) for _, data in reader.iter_data()] == expected
+    assert asyncio.run(read()) == expected
 
 
 @pytest.mark.parametrize("kind", [kind for kind in SOURCE_KINDS if kind != "sqlite"])
@@ -234,7 +1216,7 @@ def test_refuses_arrow_null_from_readers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    column = "unused" if kind == "spiral" else "__unused"
+    column = "unused"
     table = _table(pa.field(column, pa.null()), [None, None])
     with pytest.raises(
         InputValidationError, match=rf"{column!r}.*declare a supported nullable type"
@@ -253,17 +1235,6 @@ def test_dataframe_schema_can_type_null_values() -> None:
     assert source.as_table().schema.field("extra") == pa.field(
         "extra", pa.large_string()
     )
-
-
-@pytest.mark.parametrize(
-    "kind", ["arrow", "dict", "dataframe", "csv", "db", "postgres"]
-)
-def test_rejects_null_value_even_under_a_non_nullable_system_tag_field(
-    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    table = _table(pa.field("extra", pa.string(), nullable=False), ["a", None])
-    with pytest.raises(InputValidationError, match=r"'extra'.*contains null values"):
-        _source(kind, table, tmp_path, monkeypatch, system_tag_columns=["extra", "rev"])
 
 
 def test_sqlite_sql_null_is_a_value_in_a_typed_column(
@@ -298,12 +1269,14 @@ def test_no_declared_type_for_python_none_still_infers_a_string() -> None:
 class _Poll:
     """Minimal impl for testing schema validation before the first fetch."""
 
-    def __init__(self, schema: pa.Schema | None, batch: pl.DataFrame) -> None:
+    def __init__(
+        self, schema: Schema | pa.Schema | None, batch: FrameInitTypes
+    ) -> None:
         self._schema = schema
         self._batch = batch
 
-    def schema(self) -> pa.Schema | None:
-        """Return the optional Arrow schema."""
+    def schema(self) -> Schema | pa.Schema | None:
+        """Return the optional schema declaration."""
         return self._schema
 
     def identity(self) -> str:
@@ -320,16 +1293,77 @@ class _Poll:
 
     async def fetch(
         self, cursor: Cursor[int] | None = None
-    ) -> tuple[Cursor[int], pl.DataFrame]:
+    ) -> tuple[Cursor[int], FrameInitTypes]:
         """Return the prepared batch on the initial fetch."""
         return Cursor(value=0), self._batch
 
     async def poll(self, cursor: Cursor[int] | None = None) -> bool:
         """There are no rows after the initial fetch."""
-        return False
+        return cursor is None
 
     async def close(self) -> None:
         """There is no connection to close."""
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("as_frame", [False, True], ids=["rows", "frame"])
+def test_polling_refuses_reserved_frame_names_before_preprocessing(
+    use_async: bool, as_frame: bool
+) -> None:
+    rows = [{"k": 1, "x": None, "_foo": 3}, {"k": 2, "x": None, "_foo": 4}]
+    batch = pl.DataFrame(rows) if as_frame else rows
+    source = PollingSource(
+        _Poll(None, batch), ["k"], source_id="poll", record_id_columns="k"
+    )
+
+    async def read_first() -> None:
+        async with contextlib.aclosing(source.async_iter_data()) as rows:
+            await anext(rows)
+
+    with pytest.raises(InputValidationError, match="'_foo'.*drop them first"):
+        if use_async:
+            asyncio.run(read_first())
+        else:
+            source.as_table()
+
+
+@pytest.mark.parametrize("declare", [True, False], ids=["schema", "batch"])
+@pytest.mark.parametrize("as_tag", [True, False], ids=["tag", "data"])
+def test_polling_refuses_reserved_schema_and_batch_columns(
+    declare: bool, as_tag: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table = _table(pa.field("_foo", pa.string()), ["a", "b"])
+    table = table.append_column("_source_x", pa.array(["p", "q"]))
+    batch = pl.from_arrow(table)
+    assert isinstance(batch, pl.DataFrame)
+    tags = (*TAGS, "_foo") if as_tag else TAGS
+    if declare:
+
+        async def unexpected_fetch(*args: Any, **kwargs: Any) -> None:
+            pytest.fail("a reserved declared column must prevent polling")
+
+        monkeypatch.setattr(_Poll, "fetch", unexpected_fetch)
+    with pytest.raises(InputValidationError, match="drop them first") as info:
+        source = PollingSource(
+            _Poll(table.schema if declare else None, batch),
+            tags,
+            source_id="poll",
+            record_id_columns="k",
+        )
+        source.check_for_new_data()
+    assert "'_foo'" in str(info.value)
+    assert "'_source_x'" in str(info.value)
+
+
+@pytest.mark.parametrize("name", ["_tag_application", "_tag::application"])
+@pytest.mark.parametrize("arrow", [False, True], ids=["python", "arrow"])
+def test_polling_refuses_system_tags_in_the_declared_schema(
+    name: str, arrow: bool
+) -> None:
+    table = pa.table({"k": [1], name: ["a"]})
+    schema = table.schema if arrow else Schema({"k": int, name: str})
+    with pytest.raises(InputValidationError, match=rf"{name!r}.*reserved"):
+        PollingSource(_Poll(schema, table), ["k"], record_id_columns="k")
 
 
 @pytest.mark.parametrize("values", [[], [[None], []]])
@@ -337,19 +1371,314 @@ def test_polling_refuses_null_in_declaration_and_batch(values: list[Any]) -> Non
     table = _table(pa.field("__unused", pa.large_list(pa.null())), values)
     batch = pl.from_arrow(table)
     assert isinstance(batch, pl.DataFrame)
-    with pytest.raises(
-        InputValidationError, match=r"'__unused'.*declare a supported nullable type"
-    ):
+    with pytest.raises(InputValidationError, match=r"'__unused'.*drop them first"):
         PollingSource(
             _Poll(table.schema, batch), TAGS, source_id="poll", record_id_columns="k"
         )
+    # A polled batch checks names first, as DataFrameSource does.
     poll = PollingSource(
         _Poll(None, batch), TAGS, source_id="poll", record_id_columns="k"
     )
+    with pytest.raises(InputValidationError, match=r"'__unused'.*drop them first"):
+        poll.check_for_new_data()
+    legal = pl.from_arrow(_table(pa.field("unused", pa.large_list(pa.null())), values))
+    assert isinstance(legal, pl.DataFrame)
+    poll = PollingSource(
+        _Poll(None, legal), TAGS, source_id="poll", record_id_columns="k"
+    )
     with pytest.raises(
-        InputValidationError, match=r"'__unused'.*declare a supported nullable type"
+        InputValidationError, match=r"'unused'.*declare a supported nullable type"
     ):
         poll.check_for_new_data()
+
+
+@pytest.mark.parametrize("declare_schema", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_polling_refuses_stored_logical_types(
+    declare_schema: bool, reverse: bool
+) -> None:
+    table = _stored_paths().append_column("k", pa.array([1, 2]))
+    if reverse:
+        table = table.select(table.column_names[::-1])
+
+    def build() -> None:
+        poll = PollingSource(
+            _Poll(table.schema if declare_schema else None, table),
+            ["k"],
+            source_id="poll",
+            record_id_columns="k",
+        )
+        poll.check_for_new_data()
+
+    with pytest.raises(InputValidationError) as error:
+        build()
+    assert "'path'" in str(error.value) and "'other'" in str(error.value)
+    assert "orcapod.path" in str(error.value)
+
+
+@pytest.mark.parametrize("route", ["dataframe", "polling-sync", "polling-async"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_plain_schema_cannot_hide_stored_polars_fields(
+    route: str, reverse: bool
+) -> None:
+    """Validate the data's annotations even when the declaration has none."""
+    extension_name = "test.polars.stored"
+    frame = pl.DataFrame(
+        {"k": [1, 2], "path": ["a", "b"], "other": ["c", "d"]}
+    ).with_columns(
+        pl.col("path", "other").ext.to(pl.Extension(extension_name, pl.String, "{}"))
+    )
+    if reverse:
+        frame = frame.select(frame.columns[::-1])
+    incoming = frame.to_arrow().schema
+    for name in ("path", "other"):
+        field = incoming.field(name)
+        assert field.type == pa.large_string()
+        assert field.metadata == {
+            b"ARROW:extension:name": extension_name.encode(),
+            b"ARROW:extension:metadata": b"{}",
+        }
+    plain_schema = pa.schema([field.remove_metadata() for field in incoming])
+
+    async def read_async(poll: PollingSource[int]) -> None:
+        async with contextlib.aclosing(poll.async_iter_data()) as rows:
+            _ = await anext(rows)
+
+    with pytest.raises(InputValidationError) as error:
+        if route == "dataframe":
+            _ = DataFrameSource(frame, schema=plain_schema, tag_columns=["k"])
+        else:
+            poll = PollingSource(
+                _Poll(plain_schema, frame),
+                ["k"],
+                source_id="poll",
+                record_id_columns="k",
+            )
+            if route == "polling-sync":
+                _ = poll.check_for_new_data()
+            else:
+                asyncio.run(read_async(poll))
+    message = str(error.value)
+    assert "'other'" in message and "'path'" in message
+    assert message.count(extension_name) == 2
+    assert "stored form" in message and "drop the annotation" in message
+
+
+class _UnregisteredExtension(pa.ExtensionType):
+    """A live PyArrow extension that has never been registered."""
+
+    def __init__(self) -> None:
+        super().__init__(pa.large_string(), "test.source.live")
+
+    def __arrow_ext_serialize__(self) -> bytes:
+        return b"{}"
+
+    @classmethod
+    def __arrow_ext_deserialize__(
+        cls, storage_type: pa.DataType, serialized: bytes
+    ) -> _UnregisteredExtension:
+        return cls()
+
+
+def _frame_source(kind: str, data: FrameInitTypes) -> StreamProtocol:
+    """Read a frame through the source constructor or a public poll."""
+    if kind == "dataframe":
+        return DataFrameSource(data, tag_columns=["k"], tag_only_columns=True)
+    poll = PollingSource(
+        _Poll(None, data), ["k"], source_id="poll", record_id_columns="k"
+    )
+    poll.check_for_new_data()
+    return poll
+
+
+@pytest.mark.parametrize("kind", ["dataframe", "polling"])
+@pytest.mark.parametrize("container", ["table", "batch", "reader"])
+def test_frame_sources_accept_live_unregistered_extensions(
+    kind: str, container: str
+) -> None:
+    storage = pa.array(["a", "b"], type=pa.large_string())
+    plain = pa.table({"k": [1, 2], "value": storage})
+    live = plain.set_column(
+        1, "value", pa.ExtensionArray.from_storage(_UnregisteredExtension(), storage)
+    )
+    assert isinstance(live.schema.field("value").type, pa.BaseExtensionType)
+    if container == "table":
+        data = live
+    elif container == "batch":
+        data = live.to_batches()[0]
+    else:
+        data = live.to_reader()
+    actual = _frame_source(kind, data)
+    expected = _frame_source(kind, plain)
+    actual_table = actual.as_table()
+    assert actual_table.equals(expected.as_table())
+    assert actual_table.schema.field("value").metadata == (
+        {
+            b"ARROW:extension:name": b"test.source.live",
+            b"ARROW:extension:metadata": b"{}",
+        }
+        if kind == "dataframe"
+        else None
+    )
+    assert [row["value"] for _, row in actual.iter_data()] == ["a", "b"]
+
+
+@pytest.mark.parametrize(
+    "route", ["arrow", "dataframe", "polling-sync", "polling-async"]
+)
+@pytest.mark.parametrize("layout", ["top-level", "struct", "list", "map"])
+@pytest.mark.parametrize("registered", [False, True], ids=["unregistered", "path"])
+@pytest.mark.parametrize("stored", [False, True], ids=["live", "stored"])
+def test_native_arrow_logical_fields(
+    route: str, layout: str, registered: bool, stored: bool
+) -> None:
+    """Validate the original field types before any Arrow C import."""
+    if registered:
+        leaves = _live_paths()
+    else:
+        ext = _UnregisteredExtension()
+        leaves = pa.table(
+            {
+                name: pa.ExtensionArray.from_storage(
+                    ext, pa.array(values, type=pa.large_string())
+                )
+                for name, values in (("path", ["a", "c"]), ("other", ["b", "d"]))
+            }
+        )
+    if stored:
+        leaves = normalize_extension_columns(leaves)
+    path, other = leaves.schema
+    paths, others = (column.combine_chunks() for column in leaves.columns)
+    offsets = pa.array([0, 1, 2], type=pa.int32())
+    nested_name = "logical"
+    if layout == "struct":
+        array = pa.StructArray.from_arrays([paths, others], fields=[path, other])
+        table = pa.table({nested_name: array})
+    elif layout == "list":
+        array = pa.ListArray.from_arrays(offsets, paths, type=pa.list_(path))
+        table = pa.table({nested_name: array})
+    elif layout == "map":
+        key = path.with_name("key").with_nullable(False)
+        item = other.with_name("value")
+        map_type = pa.map_(key, item)  # pyright: ignore[reportArgumentType]  # PyArrow accepts fields.
+        # PyArrow accepts int32 offsets and an explicit map type.
+        array = pa.MapArray.from_arrays(
+            offsets,  # pyright: ignore[reportArgumentType]
+            paths,
+            others,
+            type=map_type,  # pyright: ignore[reportArgumentType]
+        )
+        table = pa.table({nested_name: array})
+    else:
+        table = leaves
+    table = table.append_column("k", pa.array([1, 2]))
+
+    async def read_async(poll: PollingSource[int]) -> object:
+        async with contextlib.aclosing(poll.async_iter_data()) as rows:
+            _, data = await anext(rows)
+            return data["path"]
+
+    def read(data: FrameInitTypes) -> object:
+        if route == "arrow":
+            return next(ArrowTableSource(table).iter_data())[1]["path"]
+        if route == "dataframe":
+            return next(DataFrameSource(data).iter_data())[1]["path"]
+        poll = PollingSource(
+            _Poll(None, data), ["k"], source_id="poll", record_id_columns="k"
+        )
+        if route == "polling-async":
+            return asyncio.run(read_async(poll))
+        assert poll.check_for_new_data()
+        return next(poll.iter_data())[1]["path"]
+
+    # A struct exported as an array or a stream can change the field types when
+    # imported through the Arrow C interface. Cover both native representations.
+    native_inputs: list[FrameInitTypes] = [table]
+    if route != "arrow":
+        struct = table.to_struct_array()
+        native_inputs.extend([struct, struct.chunk(0)])
+    for data in native_inputs:
+        if stored:
+            with pytest.raises(InputValidationError, match="stored form") as error:
+                _ = read(data)
+            message = str(error.value)
+            assert ("orcapod.path" if registered else "test.source.live") in message
+            if layout in ("top-level", "struct"):
+                assert "'path'" in message and "'other'" in message
+            elif layout == "list":
+                assert f"{nested_name!r}.'path'" in message
+            else:
+                assert ".'key'" in message and ".'value'" in message
+        elif layout == "top-level":
+            expected = Path("a") if registered else "a"
+            assert read(data) == expected
+        elif route == "arrow":
+            # Check the guard independently of nested logical-value hashing.
+            stream_builder.require_live_logical_types(table.schema)
+        else:
+            # Frame sources share this guard before converting to Polars.
+            frame = stream_builder.read_arrow_frame_input(data)
+            assert frame is not None
+            assert frame[1].equals(table.schema, check_metadata=True)
+
+
+@pytest.mark.parametrize(
+    "list_kind",
+    ["list", "large-list", "fixed-size-list", "list-view", "large-list-view"],
+)
+def test_stored_field_in_dictionary_value_list(list_kind: str) -> None:
+    child = _stored_paths().schema.field("path")
+    list_type = {
+        "list": pa.list_(child),
+        "large-list": pa.large_list(child),
+        "fixed-size-list": pa.list_(child, 1),
+        "list-view": pa.list_view(child),
+        "large-list-view": pa.large_list_view(child),
+    }[list_kind]
+    # PyArrow permits a nested dictionary value type.
+    encoded = pa.dictionary(pa.int8(), list_type)  # pyright: ignore[reportArgumentType]
+    schema = pa.schema([pa.field("encoded", encoded)])
+    with pytest.raises(InputValidationError, match=r"'encoded'\.'path'.*orcapod.path"):
+        stream_builder.require_live_logical_types(schema)
+
+
+@pytest.mark.parametrize("kind", ["dataframe", "polling"])
+def test_frame_sources_refuse_nested_stored_pandas_arrow_fields(kind: str) -> None:
+    child = pa.field(
+        "item",
+        pa.large_string(),
+        metadata={b"ARROW:extension:name": b"test.source.stored"},
+    )
+    nested = pa.array([{"item": "a"}, {"item": "b"}], type=pa.struct([child]))
+    table = pa.table({"k": [1, 2], "value": nested})
+    frame = table.to_pandas(types_mapper=pd.ArrowDtype)
+    with pytest.raises(
+        InputValidationError, match=r"'value'\.'item'.*test\.source\.stored"
+    ):
+        _frame_source(kind, frame)
+
+
+@pytest.mark.parametrize("kind", ["dataframe", "polling"])
+def test_frame_sources_validate_the_arrow_import_of_an_arro3_export(kind: str) -> None:
+    stored = _stored_paths().append_column("k", pa.array([1, 2]))
+    assert not isinstance(stored.schema.field("path").type, pa.BaseExtensionType)
+    exported = ArroTable.from_arrow(stored)
+    assert isinstance(
+        pa.table(exported).schema.field("path").type, pa.BaseExtensionType
+    )
+    assert [row["path"] for _, row in _frame_source(kind, exported).iter_data()] == [
+        Path("a"),
+        Path("c"),
+    ]
+
+    field = stored.schema.field("path").with_metadata(
+        {b"ARROW:extension:name": b"test.source.stored"}
+    )
+    exported = ArroTable.from_arrow(stored.set_column(0, field, stored.column("path")))
+    imported_field = pa.table(exported).schema.field("path")
+    assert imported_field.equals(field, check_metadata=True)
+    with pytest.raises(InputValidationError, match=r"'path'.*test\.source\.stored"):
+        _frame_source(kind, exported)
 
 
 def test_a_raw_arrow_table_stream_preserves_nested_null() -> None:
@@ -377,7 +1706,7 @@ def test_cached_source_refuses_an_existing_stored_null_column() -> None:
     database = InMemoryArrowDatabase()
     cached = CachedSource(proxy, cache_database=database)
     raw = source.as_table(columns={"source": True, "system_tags": True})
-    raw = raw.append_column("__unused", pa.nulls(2))
+    raw = raw.append_column("unused", pa.nulls(2))
     raw = raw.append_column(CachedSource.HASH_COLUMN_NAME, pa.array([b"a", b"b"]))
     database.add_records(
         cached.cache_path,
@@ -386,9 +1715,203 @@ def test_cached_source_refuses_an_existing_stored_null_column() -> None:
         flush=True,
     )
     with pytest.raises(
-        InputValidationError, match=r"'__unused'.*declare a supported nullable type"
+        InputValidationError, match=r"'unused'.*declare a supported nullable type"
     ):
         cached.as_table()
+
+
+@pytest.mark.parametrize("route", ["table", "rows", "async_rows", "stored"])
+def test_reopened_cache_refuses_legacy_system_tag_metadata(
+    route: str,
+    tmp_path: Path,
+) -> None:
+    source = ArrowTableSource(
+        _table(pa.field("extra", pa.string(), False), ["a", "b"]),
+        tag_columns=TAGS,
+        tag_only_columns=True,
+        source_id="rows",
+    )
+    cache = source.cached(DeltaTableDatabase(tmp_path))
+    columns = {"source": True, "system_tags": True}
+    records = source.as_table(columns=columns)
+    name = next(
+        name
+        for name in records.column_names
+        if name.startswith(constants.SYSTEM_TAG_SOURCE_ID_PREFIX)
+    )
+    pos = records.schema.get_field_index(name)
+    field = records.schema.field(pos).with_metadata(
+        {b"ARROW:extension:name": b"user.opaque"}
+    )
+    records = records.set_column(pos, field, records.column(pos))
+    records = records.append_column(
+        CachedSource.HASH_COLUMN_NAME, pa.array([b"a", b"b"])
+    )
+    DeltaTableDatabase(tmp_path).add_records(
+        cache.cache_path,
+        with_data_context(records, source.data_context_key),
+        record_id_column=CachedSource.HASH_COLUMN_NAME,
+        flush=True,
+    )
+    reopened = CachedSource.from_config(cache.to_config())
+
+    async def consume() -> None:
+        _ = [row async for row in reopened.async_iter_data()]
+
+    with pytest.raises(
+        InputValidationError,
+        match=r"_tag_source_id.*cache.*written.*field metadata.*[Rr]ebuild",
+    ):
+        if route == "table":
+            reopened.as_table(columns=columns)
+        elif route == "rows":
+            list(reopened.iter_data())
+        elif route == "async_rows":
+            asyncio.run(consume())
+        else:
+            reopened.get_all_records()
+
+
+class _ArrowStreamExporter:
+    def __init__(self, table: pa.Table) -> None:
+        self.table = table
+        self.exports = 0
+
+    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
+        self.exports += 1
+        return self.table.__arrow_c_stream__(requested_schema)
+
+
+class _ArrowArrayExporter:
+    def __init__(self, batch: pa.RecordBatch) -> None:
+        self.batch = batch
+        self.exports = 0
+
+    def __arrow_c_array__(self, requested_schema: Any = None) -> Any:
+        self.exports += 1
+        return self.batch.__arrow_c_array__(requested_schema)
+
+
+class _DualArrowExporter(_ArrowArrayExporter):
+    def __init__(self, batch: pa.RecordBatch, stream: pa.Table) -> None:
+        super().__init__(batch)
+        self.stream = stream
+        self.stream_exports = 0
+
+    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
+        self.stream_exports += 1
+        return self.stream.__arrow_c_stream__(requested_schema)
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        "bind",
+        "table",
+        "table_with_tags",
+        "rows",
+        "async_rows",
+        "head",
+        "head_with_tags",
+    ],
+)
+def test_bound_proxy_refuses_delegated_system_tag_metadata(
+    route: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = ArrowTableSource(
+        _table(pa.field("extra", pa.string(), False), ["a", "b"]),
+        tag_columns=TAGS,
+        tag_only_columns=True,
+        source_id="rows",
+    )
+    tags, data = source.output_schema()
+    proxy = SourceProxy(
+        source.source_id,
+        source.content_hash().to_string(),
+        source.pipeline_hash().to_string(),
+        tags,
+        data,
+    )
+    if route != "bind":
+        proxy.bind(source)
+    columns = {"system_tags": True}
+    table = source.as_table(columns=columns)
+    name = next(
+        name
+        for name in table.column_names
+        if name.startswith(constants.SYSTEM_TAG_SOURCE_ID_PREFIX)
+    )
+    pos = table.schema.get_field_index(name)
+    field = table.schema.field(pos).with_metadata({b"owner": b"research"})
+    raw = ArrowTableStream._from_derived_table(
+        table.set_column(pos, field, table.column(pos)),
+        tag_columns=TAGS,
+    )
+    monkeypatch.setattr(source, "as_table", raw.as_table)
+    monkeypatch.setattr(source, "iter_data", raw.iter_data)
+    monkeypatch.setattr(source, "head", raw.head)
+
+    async def consume() -> None:
+        _ = [row async for row in proxy.async_iter_data()]
+
+    with pytest.raises(
+        InputValidationError, match=r"_tag_source_id.*[Rr]emove.*field metadata"
+    ):
+        if route == "bind":
+            proxy.bind(source)
+        elif route in ("table", "table_with_tags"):
+            proxy.as_table(columns=columns if route == "table_with_tags" else None)
+        elif route == "rows":
+            list(proxy.iter_data())
+        elif route == "async_rows":
+            asyncio.run(consume())
+        else:
+            proxy.head(columns=columns if route == "head_with_tags" else None)
+
+
+@pytest.mark.parametrize("stored_flag", [False, True])
+def test_cached_source_presents_stored_token_fields_as_nullable(
+    stored_flag: bool,
+) -> None:
+    """A cache read presents nullable token fields when its source is unavailable."""
+    source = ArrowTableSource(
+        _table(pa.field("extra", pa.string(), False), ["a", "b"]),
+        tag_columns=TAGS,
+        tag_only_columns=True,
+        source_id="rows",
+    )
+    tags, data = source.output_schema()
+    proxy = SourceProxy(
+        source_id=source.source_id,
+        content_hash_str=source.content_hash().to_string(),
+        pipeline_hash_str=source.pipeline_hash().to_string(),
+        tag_schema=tags,
+        data_schema=data,
+    )
+    database = InMemoryArrowDatabase()
+    cache = CachedSource(proxy, cache_database=database)
+    columns = {"source": True, "system_tags": True}
+    table = source.as_table(columns=columns)
+    token = "_source_extra"
+    position = table.schema.get_field_index(token)
+    table = table.set_column(
+        position,
+        table.schema.field(position).with_nullable(stored_flag),
+        table.column(position),
+    )
+    table = table.append_column(CachedSource.HASH_COLUMN_NAME, pa.array([b"a", b"b"]))
+    database.add_records(
+        cache.cache_path,
+        with_data_context(table, source.data_context_key),
+        record_id_column=CachedSource.HASH_COLUMN_NAME,
+        flush=True,
+    )
+    assert cache.as_table(columns=columns).schema.field(token).nullable
+    assert all(
+        data.source_info_table().schema.field(token).nullable
+        for _, data in cache.iter_data()
+    )
 
 
 @pytest.mark.parametrize("row_count", [0, 2])
@@ -428,7 +1951,7 @@ def test_derived_source_checks_reserved_columns_before_filtering_storage(
         ) -> pa.Table | None:
             """Add a reserved column to the stored operator table."""
             table = super().get_all_records(record_path, *args, **kwargs)
-            if table is not None and record_path[-1] == "odb_v2":
+            if table is not None and record_path[-1] == "odb_v3":
                 return table.append_column("__raw_missing", pa.nulls(table.num_rows))
             return table
 
@@ -453,41 +1976,9 @@ def test_derived_source_checks_reserved_columns_before_filtering_storage(
     )
     with pytest.raises(
         InputValidationError,
-        match=r"'__raw_missing'.*declare a supported nullable type",
+        match=r"'__raw_missing'.*reserved.*odb_v3",
     ):
         derived.as_table()
-
-
-def test_spiral_can_nominate_a_tag_copy_as_a_custom_system_tag(
-    tmp_path: Path,
-) -> None:
-    schema = pa.schema(
-        [pa.field("k", pa.string(), False), pa.field("x", pa.int8(), False)]
-    )
-    table = pa.Table.from_pylist([{"k": "a", "x": 1}, {"k": "b", "x": 2}], schema)
-    with fake_spiral_sdk.install(tmp_path):
-        external = fake_spiral_sdk.ExternalProject("project").create_table(
-            "default.rows", key_schema=pa.schema([schema.field("k")])
-        )
-        external.write(table)
-        external.record(schema)
-        source = SpiralDBTableSource(
-            "project",
-            "rows",
-            tag_columns=["k"],
-            tag_only_columns=True,
-            tags_as_data={"k": "copy"},
-            system_tag_columns=["copy"],
-        )
-        columns = {"system_tags": True}
-        assert source.as_table(columns=columns).column("_tag_copy").to_pylist() == [
-            "a",
-            "b",
-        ]
-        assert [tag.system_tags()["_tag_copy"] for tag, _ in source.iter_data()] == [
-            "a",
-            "b",
-        ]
 
 
 def test_spiral_validates_reserved_null_in_an_empty_scan_batch(
@@ -504,14 +1995,538 @@ def test_spiral_validates_reserved_null_in_an_empty_scan_batch(
         external.write(table)
         external.record(schema)
         source = SpiralDBTableSource("project", "rows", tag_only_columns=True)
-        handle = source._lookup_table()  # pyright: ignore[reportPrivateUsage]  # intercept the scan boundary
+        handle = source._pinned_table()  # pyright: ignore[reportPrivateUsage]  # intercept the scan boundary
         invalid = schema.append(pa.field("__unused", pa.null()))
         batch = pa.RecordBatch.from_arrays(
             [pa.array([], f.type) for f in invalid], schema=invalid
         )
-        monkeypatch.setattr(source, "_lookup_table", lambda: handle)
         monkeypatch.setattr(handle, "scan_batches", lambda **kwargs: iter([batch]))
-        with pytest.raises(
-            InputValidationError, match=r"'__unused'.*declare a supported nullable type"
-        ):
+        with pytest.raises(InputValidationError, match=r"'__unused'.*drop them first"):
             source.as_table()
+
+
+def test_spiral_validates_reserved_names_at_the_pinned_version(tmp_path: Path) -> None:
+    """Build validates the pinned schema, regardless of the current schema."""
+    rows = pa.table({"k": ["a"], "x": [1]})
+    with fake_spiral_sdk.install(tmp_path):
+        project = fake_spiral_sdk.ExternalProject("project")
+        external = project.create_table(
+            "default.rows", key_schema=pa.schema([rows.schema.field("k")])
+        )
+        external.write(rows)
+        before = external.last_modified_at()
+        external.write(pa.table({"k": ["b"], "x": [2], "_extra": [3]}))
+        after = external.last_modified_at()
+
+        historical = SpiralDBTableSource(
+            "project", "rows", asof=before, tag_only_columns=True
+        )
+        assert historical.as_table().to_pylist() == [{"k": "a", "x": 1}]
+        for version in (None, after):
+            with pytest.raises(InputValidationError, match="'_extra'.*drop them first"):
+                SpiralDBTableSource(
+                    "project", "rows", asof=version, tag_only_columns=True
+                )
+
+
+@pytest.mark.parametrize(
+    "kind", ["arrow", "arrow-infer", "dict-schema", "frame-schema", "poll-declaration"]
+)
+def test_raw_reserved_names_precede_arrow_type_validation(kind: str) -> None:
+    table = pa.table({"k": [1, 2], "x": [3, 4], "_one": [None, None], "_two": [4, 5]})
+    with pytest.raises(
+        InputValidationError, match="'_one'.*'_two'.*rename.*drop them first"
+    ):
+        if kind == "poll-declaration":
+            PollingSource(
+                _Poll(table.schema, []), ["k"], source_id="poll", record_id_columns="k"
+            )
+        elif kind == "dict-schema":
+            DictSource(
+                table.select(["k", "x"]).to_pylist(),
+                tag_columns=["k"],
+                data_schema=table.schema,
+            )
+        elif kind == "frame-schema":
+            DataFrameSource(
+                pl.from_arrow(table.select(["k", "x"])), ["k"], schema=table.schema
+            )
+        else:
+            ArrowTableSource(table, ["k"], infer_nullable=kind == "arrow-infer")
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "pandas-series",
+        "pandas-index",
+        "namedtuple",
+        "namedtuple-iterator",
+        "numpy",
+        "positional",
+        "positional-iterator",
+        "scalar",
+        "scalar-iterator",
+        "series-iterator",
+        "mixed-dataclasses",
+        "mixed-models",
+        "model-serializer",
+        "model-dump-override",
+        "model-computed-column",
+    ],
+)
+@pytest.mark.parametrize("path", ["frame", "poll-sync", "poll-async"])
+def test_named_frame_inputs_keep_polars_conversion(kind: str, path: str) -> None:
+    from collections import namedtuple
+
+    import numpy as np
+    import pandas as pd
+
+    class DumpOverride(_SerializedFrameModel):
+        calls: ClassVar[list[int]] = []
+
+        def model_dump(self, **kwargs: Any) -> dict[str, Any]:
+            """Record each serialization while preserving the declared fields."""
+            self.calls.append(self.k)
+            return {**super().model_dump(**kwargs), "k": self.k + 10}
+
+    batch: list[Any]
+    if kind == "pandas-series":
+        batch = [pd.Series([1, 2], name="k"), pd.Series([3, 4], name="x")]
+    elif kind == "pandas-index":
+        batch = [pd.Index([1, 2], name="k"), pd.Index([3, 4], name="x")]
+    elif kind.startswith("namedtuple"):
+        row = namedtuple("FrameRecord", ["k", "x"])
+        batch = [row(1, 3), row(2, 4)]
+    elif kind.startswith("positional"):
+        batch = [(1, 3), (2, 4)]
+    elif kind.startswith("scalar"):
+        batch = [1, 2]
+    elif kind == "series-iterator":
+        batch = [pl.Series("k", [1, 2]), pl.Series("x", [3, 4])]
+    elif kind == "mixed-dataclasses":
+        batch = [_FrameRow(1, 3), _EquivalentFrameRow(2, 4)]
+    elif kind == "mixed-models":
+        batch = [_PlainFrameModel(k=1, x=3), _EquivalentFrameModel(k=2, x=4)]
+    elif kind in {"model-serializer", "model-dump-override", "model-computed-column"}:
+        model = {
+            "model-serializer": _SerializedFrameModel,
+            "model-dump-override": DumpOverride,
+            "model-computed-column": _NestedComputedFrameModel,
+        }[kind]
+        batch = [model(k=i, x=_PlainFrameModel(k=i, x=i + 2)) for i in (1, 2)]
+    else:
+        batch = [np.array([1, 2]), np.array([3, 4])]
+
+    use_iterator = kind.endswith("-iterator")
+    data = iter(batch) if use_iterator else batch
+    # Both sources passed the original input straight to Polars on main.
+    frame = pl.DataFrame(iter(batch) if use_iterator else batch)
+    key = frame.columns[0]
+    tags = [key] if frame.width > 1 else []
+    expected = frame.to_dicts()
+    expected_dump_calls = DumpOverride.calls.copy()
+    DumpOverride.calls.clear()
+    if path == "frame":
+        source = DataFrameSource(data, tags, tag_only_columns=True)
+        control = DataFrameSource(frame, tags, tag_only_columns=True)
+        assert source.as_table().equals(control.as_table(), check_metadata=True)
+        assert source.source_id == control.source_id
+        assert source.content_hash() == control.content_hash()
+        assert source.pipeline_hash() == control.pipeline_hash()
+    else:
+        source = PollingSource(
+            _Poll(None, data), tags, source_id="poll", record_id_columns=key
+        )
+        assert _read_frame_poll(source, path, len(expected)) == expected
+    assert DumpOverride.calls == expected_dump_calls
+
+
+@pytest.mark.parametrize("iterator", [False, True], ids=["sequence", "iterator"])
+@pytest.mark.parametrize("path", ["frame", "poll-sync", "poll-async"])
+@pytest.mark.parametrize(
+    "tail",
+    [
+        range(3, 5),
+        deque([3, 4]),
+        array("q", [3, 4]),
+        UserList([3, 4]),
+        memoryview(bytes([3, 4])),
+        bytes([3, 4]),
+        bytearray([3, 4]),
+    ],
+    ids=lambda tail: type(tail).__name__,
+)
+def test_frame_sources_accept_polars_positional_tails(
+    tail: object, iterator: bool, path: str
+) -> None:
+    """A namedtuple supplies column names for a compatible positional row."""
+
+    class Reading(NamedTuple):
+        k: int
+        x: int
+
+    rows: list[Any] = [Reading(1, 2), tail]
+    batch = iter(rows) if iterator else rows
+    if path == "frame":
+        source = DataFrameSource(batch, ["k"], tag_only_columns=True)
+        actual = source.as_table().to_pylist()
+    else:
+        poll = PollingSource(
+            _Poll(None, batch), ["k"], source_id="poll", record_id_columns="k"
+        )
+        actual = _read_frame_poll(poll, path, 2)
+    assert actual == [{"k": 1, "x": 2}, {"k": 3, "x": 4}]
+
+
+@pytest.mark.parametrize("iterator", [False, True], ids=["sequence", "iterator"])
+@pytest.mark.parametrize("alias", ["k", "other"], ids=["overlapping", "distinct"])
+def test_dataframe_source_preserves_flat_model_columns(
+    alias: str, iterator: bool
+) -> None:
+    class Reading(_PlainFrameModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+        x: int = Field(serialization_alias=alias)
+
+    rows = [Reading(k=1, x=2), Reading(k=3, x=4)]
+    source = DataFrameSource(
+        iter(rows) if iterator else rows, ["k"], tag_only_columns=True
+    )
+    assert source.as_table().to_pylist() == [{"k": 1, "x": 2}, {"k": 3, "x": 4}]
+
+
+@pytest.mark.parametrize("iterator", [False, True], ids=["sequence", "iterator"])
+@pytest.mark.parametrize(
+    "mixed_classes", [False, True], ids=["same-class", "mixed-class"]
+)
+def test_dataframe_source_preserves_polars_numeric_inference(
+    mixed_classes: bool, iterator: bool
+) -> None:
+    class Reading(NamedTuple):
+        k: int
+        x: int | float
+
+    class OtherReading(NamedTuple):
+        k: int
+        x: int | float
+
+    second = OtherReading if mixed_classes else Reading
+    rows = [Reading(1, 9_007_199_254_740_993), second(2, 1.5)]
+    source = DataFrameSource(
+        iter(rows) if iterator else rows, ["k"], tag_only_columns=True
+    )
+    table = source.as_table()
+    assert table.schema.field("x").type == pa.float64()
+    assert table.to_pylist() == [
+        {"k": 1, "x": 9_007_199_254_740_992.0},
+        {"k": 2, "x": 1.5},
+    ]
+
+
+@pytest.mark.parametrize(
+    "kind,reverse",
+    [
+        ("tuple", False),
+        ("list", False),
+        ("numpy", False),
+        ("model", False),
+        ("model", True),
+        ("nested-dataclass", False),
+        ("nested-dataclass", True),
+    ],
+)
+@pytest.mark.parametrize("iterator", [False, True], ids=["sequence", "iterator"])
+@pytest.mark.parametrize("path", ["frame", "poll-sync", "poll-async"])
+def test_frame_preserves_mixed_rows_with_the_same_columns(
+    kind: str, reverse: bool, iterator: bool, path: str
+) -> None:
+    from collections import namedtuple
+
+    import numpy as np
+
+    class Model(BaseModel):
+        k: int
+        g: int
+        x: int
+        y: int
+
+    class ReverseModel(BaseModel):
+        y: int
+        x: int
+        g: int
+        k: int
+
+    rows: list[Any]
+    tags = ["k", "g"]
+    if kind == "model":
+        rows = [Model(k=1, g=2, x=3, y=4), ReverseModel(k=5, g=6, x=7, y=8)]
+        expected = [{"k": 1, "g": 2, "x": 3, "y": 4}, {"k": 5, "g": 6, "x": 7, "y": 8}]
+    elif kind == "nested-dataclass":
+        rows = [
+            _NestedFrameRow(1, 2, _NestedFrameValue(3), 4),
+            _ReorderedNestedFrameRow(8, _NestedFrameValue(7), 6, 5),
+        ]
+        expected = [
+            {"k": 1, "g": 2, "x": {"value": 3}, "y": 4},
+            {"k": 5, "g": 6, "x": {"value": 7}, "y": 8},
+        ]
+    else:
+        tags = ["k"]
+        record = namedtuple("Record", ["k", "x"])
+        rows = [
+            record(1, 2),
+            {"tuple": tuple, "list": list, "numpy": np.array}[kind]((3, 4)),
+        ]
+        expected = [{"k": 1, "x": 2}, {"k": 3, "x": 4}]
+    if reverse:
+        rows.reverse()
+        expected.reverse()
+        tags.reverse()
+    frame = pl.DataFrame(iter(rows) if iterator else rows)
+    assert frame.to_dicts() == expected
+    data = iter(rows) if iterator else rows
+    if path == "frame":
+        source = DataFrameSource(data, tags, tag_only_columns=True)
+        control = DataFrameSource(frame, tags, tag_only_columns=True)
+        table = source.as_table()
+        assert table.to_pylist() == expected
+        assert table.equals(control.as_table(), check_metadata=True)
+        assert source.source_id == control.source_id
+        assert source.content_hash() == control.content_hash()
+        assert source.pipeline_hash() == control.pipeline_hash()
+    else:
+        poll = PollingSource(
+            _Poll(None, data), tags, source_id="poll", record_id_columns="k"
+        )
+        assert _read_frame_poll(poll, path, 2) == expected
+
+
+def _read_frame_poll(
+    poll: PollingSource[int], path: str, count: int
+) -> list[dict[str, Any]]:
+    """Read a sync snapshot or collect and close a bounded async poll."""
+    if path == "poll-sync":
+        return poll.as_table().to_pylist()
+
+    async def read() -> list[dict[str, Any]]:
+        """Close the stream after collecting the expected rows or timing out."""
+        async with contextlib.aclosing(poll.async_iter_data()) as rows:
+            async with asyncio.timeout(5):
+                return [
+                    {**tag.as_dict(), **data.as_dict()}
+                    for tag, data in [await anext(rows) for _ in range(count)]
+                ]
+
+    return asyncio.run(read())
+
+
+@pytest.mark.parametrize("path", ["poll-sync", "poll-async"])
+@pytest.mark.parametrize("kind", ["sparse", "computed", "aliased"])
+def test_polling_keeps_polars_column_layout(kind: str, path: str) -> None:
+    if kind == "sparse":
+        batch = [{"k": 1, "x": 3}, {"k": 2}]
+        expected = [{"k": 1, "x": 3}, {"k": 2, "x": None}]
+    else:
+        model = _ComputedFrameModel if kind == "computed" else _AliasedFrameModel
+        batch = [model(k=1, x=3), model(k=2, x=4)]
+        expected = [{"k": 1, "x": 3}, {"k": 2, "x": 4}]
+    source = PollingSource(
+        _Poll(None, batch), ["k"], source_id="poll", record_id_columns="k"
+    )
+    assert _read_frame_poll(source, path, 2) == expected
+
+
+@pytest.mark.parametrize("view", ["operator-replay", "operator-records", "derived"])
+def test_operator_storage_refuses_reserved_user_columns(
+    view: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = ArrowTableSource(
+        _table(pa.field("extra", pa.string(), nullable=False), ["a", "b"]),
+        tag_columns=TAGS,
+        tag_only_columns=True,
+        source_id="rows",
+    )
+    store = InMemoryArrowDatabase()
+    job = PipelineJob(name="stored", database=store)
+    with job:
+        DropNulls(["x", "y"])(source, label="origin")
+    node = job.nodes["origin"]
+    assert isinstance(node, OperatorJobNode)
+    node.attach_databases(pipeline_database=store, cache_mode=CacheMode.LOG)
+    job.run()
+    read = store.get_all_records
+
+    def read_legacy_rows(path: tuple[str, ...], *args: Any, **kwargs: Any):
+        table = read(path, *args, **kwargs)
+        if table is not None and path[-1] == "odb_v3":
+            return table.append_column("_foo", pa.array([4] * table.num_rows))
+        return table
+
+    monkeypatch.setattr(store, "get_all_records", read_legacy_rows)
+    with pytest.raises(InputValidationError, match="'_foo'.*reserved.*odb_v3"):
+        if view == "operator-records":
+            node.get_all_records()
+        elif view == "derived":
+            node.as_source().as_table()
+        else:
+            node.attach_databases(pipeline_database=store, cache_mode=CacheMode.REPLAY)
+            node.run(load_only=True)
+
+
+def test_cached_source_refuses_reserved_stored_user_columns() -> None:
+    source = ArrowTableSource(
+        _table(pa.field("extra", pa.string(), nullable=False), ["a", "b"]),
+        tag_columns=TAGS,
+        tag_only_columns=True,
+        source_id="rows",
+    )
+    tag_schema, data_schema = source.output_schema()
+    proxy = SourceProxy(
+        source_id=source.source_id,
+        content_hash_str=source.content_hash().to_string(),
+        pipeline_hash_str=source.pipeline_hash().to_string(),
+        tag_schema=tag_schema,
+        data_schema=data_schema,
+    )
+    store = InMemoryArrowDatabase()
+    cached = CachedSource(proxy, cache_database=store)
+    raw = source.as_table(columns={"source": True, "system_tags": True})
+    raw = raw.append_column("_foo", pa.array([4, 5]))
+    raw = raw.append_column(CachedSource.HASH_COLUMN_NAME, pa.array([b"a", b"b"]))
+    store.add_records(
+        cached.cache_path,
+        with_data_context(raw, source.data_context_key),
+        record_id_column=CachedSource.HASH_COLUMN_NAME,
+        flush=True,
+    )
+    with pytest.raises(InputValidationError, match="'_foo'.*reserved.*sdb_v2"):
+        cached.as_table()
+
+
+def test_dataframe_source_checks_declared_names_before_reading_input() -> None:
+    def unreadable() -> Iterator[dict[str, int]]:
+        yield from ()
+        raise AssertionError("should reject the declared name before reading rows")
+
+    with pytest.raises(InputValidationError, match="'_schema'.*drop them first"):
+        DataFrameSource(unreadable(), schema=pa.schema([("_schema", pa.int64())]))
+
+
+@pytest.mark.parametrize("kind", ["pandas", "arrow"])
+@pytest.mark.parametrize("path", ["frame", "poll-sync"])
+def test_frame_checks_raw_names_before_duplicate_column_error(
+    kind: str, path: str
+) -> None:
+    import pandas as pd
+
+    names = ["x", "x", "_one", "_two"]
+    batch = (
+        pd.DataFrame([[1, 2, 3, 4]], columns=pd.Index(names))
+        if kind == "pandas"
+        else pa.Table.from_arrays([pa.array([i]) for i in range(4)], names=names)
+    )
+    with pytest.raises(InputValidationError, match="'_one'.*'_two'.*drop them first"):
+        if path == "frame":
+            DataFrameSource(batch)
+        else:
+            PollingSource(
+                _Poll(None, batch), ["x"], source_id="poll", record_id_columns="x"
+            ).as_table()
+
+
+def test_stored_column_validators_use_only_column_roles() -> None:
+    from orcapod.core.result_cache import _check_result_table
+    from orcapod.utils.schema_utils import require_stored_stream_column_names
+
+    with pytest.raises(InputValidationError, match="'_tag_fake'.*reserved"):
+        _check_result_table(pa.table({"_tag_fake": [1]}), None)
+    with pytest.raises(InputValidationError, match="'_foo'.*reserved"):
+        require_stored_stream_column_names(["_foo"], ())
+
+
+def test_stored_operator_checks_user_names_from_descriptor() -> None:
+    source = ArrowTableSource(
+        pa.table({"k": [1, 2], "x": [3, 4]}), tag_columns=["k"], tag_only_columns=True
+    )
+    store = InMemoryArrowDatabase()
+    job = PipelineJob(name="stored", database=store)
+    with job:
+        DropNulls(["x"])(source, label="origin")
+    node = job.nodes["origin"]
+    assert isinstance(node, OperatorJobNode)
+    node.attach_databases(pipeline_database=store, cache_mode=CacheMode.LOG)
+    job.run()
+
+    legacy_name = "_tag_legacy"
+    path = (*node.node_identity_path, "odb_v3")
+    records = store.get_all_records(path, record_id_column=node.HASH_COLUMN_NAME)
+    assert records is not None
+    legacy_records = records.append_column(legacy_name, pa.array([4, 5]))
+    legacy_store = InMemoryArrowDatabase()
+    legacy_store.add_records(
+        path, legacy_records, record_id_column=node.HASH_COLUMN_NAME, flush=True
+    )
+    loaded = OperatorJobNode.from_descriptor(
+        {
+            "label": "origin",
+            "output_schema": {"data": {legacy_name: "int"}},
+            "table_scope": "pipeline_hash",
+            "cache_mode": "log",
+            "pipeline_path": node.node_identity_path,
+        },
+        operator=None,
+        input_streams=(),
+        databases={"pipeline": legacy_store},
+        job_content_hash=node.content_hash().to_string(),
+    )
+    with pytest.raises(InputValidationError, match="'_tag_legacy'.*reserved.*odb_v3"):
+        loaded.get_all_records(all_info=True)
+
+
+def test_bound_proxy_keeps_projections_row_order() -> None:
+    """Hidden tags used for validation do not become sort keys for the table."""
+    source = ArrowTableSource(
+        pa.table({"x": [9, 1, 4]}), tag_columns=[], record_id_columns=["x"]
+    )
+    proxy = SourceProxy(
+        source.source_id,
+        source.content_hash().to_string(),
+        source.pipeline_hash().to_string(),
+        *source.output_schema(),
+    )
+    proxy.bind(source)
+    config = {"sort_by_tags": True}
+    table = proxy.as_table(columns=config)
+    assert table.equals(source.as_table(columns=config), check_metadata=True)
+    assert proxy.head(2, columns=config).table.equals(
+        table.slice(0, 2), check_metadata=True
+    )
+
+
+def test_dataframe_source_preserves_declared_arrow_data_field() -> None:
+    field = pa.field("x", pa.int64(), nullable=True, metadata={b"unit": b"kg"})
+    table = pa.Table.from_arrays(
+        [pa.array([1], type=pa.int64())], schema=pa.schema([field])
+    )
+    source = DataFrameSource(table, source_id="declared")
+    assert source.as_table().schema.field("x").equals(field, check_metadata=True)
+
+
+@pytest.mark.parametrize("source_type", [ListSource, SourceProxy])
+def test_non_reconstructible_source_refuses_saved_system_tags(
+    source_type: type[ListSource] | type[SourceProxy],
+) -> None:
+    with pytest.raises(ValueError, match=r"system_tag_columns.*rev"):
+        source_type.from_config({"system_tag_columns": ["rev"]})
+
+
+def test_polling_source_refuses_saved_system_tags_before_loading_impl() -> None:
+    with pytest.raises(ValueError, match=r"system_tag_columns.*rev"):
+        PollingSource.from_config(
+            {"system_tag_columns": ["rev"], "impl_module": "nonexistent_poll_impl"}
+        )
+
+
+def test_derived_source_refuses_saved_system_tags_before_loading_origin() -> None:
+    with pytest.raises(ValueError, match=r"system_tag_columns.*rev"):
+        DerivedSource.from_config({"system_tag_columns": ["rev"], "origin": {}})

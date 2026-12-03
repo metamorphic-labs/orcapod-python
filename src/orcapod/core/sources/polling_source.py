@@ -16,27 +16,32 @@ import logging
 import threading
 from collections.abc import Collection
 from math import floor
-from typing import Any, ClassVar, Generic, TYPE_CHECKING, TypeVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast
 
 import polars as pl
 import pyarrow as pa
 from typing_extensions import override
 
+from orcapod.core.identity_chains import refuse_identity_io
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.source_ids import hash_source_name
-from orcapod.logical_types.canonical_form import declaration_form_schema
 from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
     normalize_record_id_columns,
+    require_source_column_names,
+    read_arrow_frame_input,
+    require_live_logical_types,
     require_supported_nullable_types,
+    validate_source_table,
 )
-from orcapod.core.streams.view import (
-    ViewStatus,
-    StreamView,
-)
+from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.core.streams.base import (
     check_head_size,
     typed_zero_row_table,
+)
+from orcapod.core.streams.view import (
+    StreamView,
+    ViewStatus,
 )
 from orcapod.errors import (
     CursorInvalidatedError,
@@ -44,21 +49,27 @@ from orcapod.errors import (
     RowIdentifierError,
     SchemaInconsistencyError,
 )
+from orcapod.logical_types.canonical_form import declaration_form_schema
 from orcapod.system_constants import constants
-from orcapod.types import ColumnConfig, Cursor, PollingConfig, Schema
+from orcapod.types import ColumnConfig, ContentHash, Cursor, PollingConfig, Schema
 from orcapod.utils import arrow_utils
 from orcapod.utils.arrow_utils import system_tag_column_names
+from orcapod.semantic_types.narrow_float_keys import (
+    require_python_schema_without_narrow_float_keys,
+)
 from orcapod.utils.schema_utils import (
     _normalize_column_list,
-    compute_source_schema_hash,
+    compute_schema_hash,
     declared_arrow_schema,
 )
+
+from orcapod.semantic_types._schema_conversion import arrow_table_for_rows
 
 if TYPE_CHECKING:
     from polars._typing import FrameInitTypes
 
-    from orcapod.core.streams.arrow_table_stream import ArrowTableStream
     from orcapod.protocols.core_protocols.sources import DynamicSourceProtocol
+    from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
     from orcapod.types import Schema
 
 T = TypeVar("T")
@@ -329,10 +340,17 @@ class PollingSource(RootSource, Generic[T]):
         # schema of the declared Python types; it fixes the source's identity.
         self._declared_arrow: pa.Schema | None = None
         unified_schema = self._impl.schema()
+        if unified_schema is not None:
+            names = (
+                unified_schema.names
+                if isinstance(unified_schema, pa.Schema)
+                else tuple(unified_schema.keys())
+            )
+            require_source_column_names(names)
         if isinstance(unified_schema, pa.Schema):
             require_supported_nullable_types(unified_schema)
-            # Logical types in one form first: a field declared with its identifier
-            # in ARROW:extension:* metadata is that logical type (ITL-640).
+            require_live_logical_types(unified_schema)
+            # Canonicalize the declaration for comparison to batch schemas (ITL-640).
             self._declared_arrow = declaration_form_schema(
                 pa.schema(
                     [
@@ -365,6 +383,9 @@ class PollingSource(RootSource, Generic[T]):
                 {k: v for k, v in unified_schema.items() if k not in tag_cols_set}
             )
             if self._declared_arrow is None:
+                require_python_schema_without_narrow_float_keys(
+                    unified_schema, self.data_context.type_converter
+                )
                 self._declared_arrow = declared_arrow_schema(
                     unified_schema, self.data_context.type_converter
                 )
@@ -384,14 +405,14 @@ class PollingSource(RootSource, Generic[T]):
             _tag_source_id::<HASH>  →  source-ID column (large_string)
             _tag_record_id::<HASH>  →  record-ID column (large_string)
 
-        where ``<HASH>`` is produced by ``compute_source_schema_hash(tag_schema,
-        data_schema, data_context, config)``.
+        where ``<HASH>`` is produced by ``compute_schema_hash(tag_schema,
+        data_schema, data_context)``.
 
         Callers such as ``FunctionJobNode.async_execute`` ask for these column
         names up-front (via ``output_schema(columns={"system_tags": True})`` /
         ``keys(columns={"system_tags": True})``) before any data has been
         fetched.  ``_declared_schema_hash`` computes this hash from the schemas
-        declared by ``impl.schema()`` via the shared ``compute_source_schema_hash``
+        declared by ``impl.schema()`` via the shared ``compute_schema_hash``
         helper, so those callers can get the correct column names and Arrow types
         without triggering a poll+fetch cycle.
 
@@ -402,9 +423,7 @@ class PollingSource(RootSource, Generic[T]):
         declared = self._declared_arrow_pair()
         if declared is None:
             return None
-        return compute_source_schema_hash(
-            *declared, self.data_context, self.orcapod_config
-        )
+        return compute_schema_hash(*declared, self.data_context)
 
     def _declared_arrow_pair(self) -> "tuple[pa.Schema, pa.Schema] | None":
         """The declared tag and data Arrow schemas, or ``None`` with none declared."""
@@ -427,6 +446,29 @@ class PollingSource(RootSource, Generic[T]):
     # Identity
     # -------------------------------------------------------------------------
 
+    def _identity_pipeline_hash(self, hasher: SemanticHasherProtocol) -> ContentHash:
+        """The source combination requires a declared schema or a committed batch."""
+        if self._declared_arrow is None and not self._batches:
+            raise ValueError(
+                "Polling source pipeline identity is undefined: it requires a schema."
+            )
+        return super()._identity_pipeline_hash(hasher)
+
+    def _identity_node_pipeline_hash(
+        self, hasher: SemanticHasherProtocol
+    ) -> ContentHash:
+        """Use a pending-schema structure term until the first batch commits."""
+        if self._declared_arrow is None and not self._batches:
+            self._note_provisional_identity_use()
+            return hasher.hash_object(("polling_source", None))
+        return super()._identity_node_pipeline_hash(hasher)
+
+    @property
+    @override
+    def _content_hash_depends_on_bindings(self) -> bool:
+        """A polling implementation's identity has no upstream slot bindings."""
+        return False
+
     def identity_structure(self) -> Any:
         """Identity from the source id, the impl's own identity, tags and key columns.
 
@@ -441,6 +483,7 @@ class PollingSource(RootSource, Generic[T]):
         known only after a poll (ITL-1316 decides this source's identity).
         """
         self._note_provisional_identity_use()  # a direct read is a use (ITL-1331)
+        refuse_identity_io("this polling source requires calling its identity callback")
         return (
             self.source_id,
             self._impl.identity(),
@@ -502,6 +545,7 @@ class PollingSource(RootSource, Generic[T]):
                 return tag_schema, self._data_schema
         if self._batches:
             return self._batches[0].output_schema(columns=columns, all_info=all_info)
+        refuse_identity_io()
         _ = self._sync_poll_and_commit()
         return self._get_combined_stream().output_schema(
             columns=columns, all_info=all_info
@@ -539,6 +583,7 @@ class PollingSource(RootSource, Generic[T]):
                 return tag_keys, tuple(self._data_schema.keys())
         if self._batches:
             return self._batches[0].keys(columns=columns, all_info=all_info)
+        refuse_identity_io()
         _ = self._sync_poll_and_commit()
         return self._get_combined_stream().keys(columns=columns, all_info=all_info)
 
@@ -549,8 +594,6 @@ class PollingSource(RootSource, Generic[T]):
         knows only the Python schema ``impl.schema()`` declares, which cannot say an
         Arrow type such as ``int8`` (a known limitation, ITL-912).
         """
-        from orcapod.core.streams.arrow_table_stream import ArrowTableStream
-
         batches = list(self._batches)  # snapshot, as in ``_get_combined_stream``
         if not batches:
             return None
@@ -561,8 +604,9 @@ class PollingSource(RootSource, Generic[T]):
             table = typed_zero_row_table(batch)
             if table is None:
                 return None
-            require_supported_nullable_types(table.schema)
-            zero_rows = ArrowTableStream(table=table, tag_columns=self._tag_columns)
+            zero_rows = ArrowTableStream._from_derived_table(
+                table=validate_source_table(table), tag_columns=self._tag_columns
+            )
             result = zero_rows if result is None else self._combine(result, zero_rows)
         return typed_zero_row_table(result)
 
@@ -724,6 +768,7 @@ class PollingSource(RootSource, Generic[T]):
         """
         import importlib
 
+        cls._require_no_saved_system_tags(config)
         module = importlib.import_module(config["impl_module"])
         # Walk dotted qualname to support nested classes (e.g. "Outer.Inner")
         impl_class: Any = module
@@ -767,6 +812,7 @@ class PollingSource(RootSource, Generic[T]):
 
         Safe to call concurrently with ``async_iter_data``.
         """
+        refuse_identity_io()
         with self._state_lock:
             cursor_snapshot = self._cursor
 
@@ -874,6 +920,10 @@ class PollingSource(RootSource, Generic[T]):
         Returns:
             ``ArrowTableStream`` if data has rows and columns, ``None`` otherwise.
         """
+        arrow_frame = read_arrow_frame_input(data)
+        input_schema = None
+        if arrow_frame is not None:
+            data, input_schema = arrow_frame
         df = pl.DataFrame(data)
         if len(df.columns) == 0:
             logger.debug(
@@ -881,9 +931,11 @@ class PollingSource(RootSource, Generic[T]):
                 self.source_id,
             )
             return None
-        return self._build_stream_from_df(df)
+        return self._build_stream_from_df(df, input_schema=input_schema)
 
-    def _build_stream_from_df(self, df: pl.DataFrame) -> ArrowTableStream | None:
+    def _build_stream_from_df(
+        self, df: pl.DataFrame, *, input_schema: pa.Schema | None
+    ) -> ArrowTableStream | None:
         """Build an ``ArrowTableStream`` from a Polars DataFrame.
 
         Returns ``None`` on the infer-once path when the batch has zero rows and
@@ -891,17 +943,23 @@ class PollingSource(RootSource, Generic[T]):
         skipped so that a spurious all-non-nullable schema is never recorded.
         """
 
+        require_source_column_names(df.columns)
+
         # Handle Object-dtype columns (same pattern as DataFrameSource)
         object_columns = [c for c in df.columns if df[c].dtype == pl.Object]
         if object_columns:
-            sub_table = self.data_context.type_converter.python_dicts_to_arrow_table(
-                df.select(object_columns).to_dicts()
+            sub_table = arrow_table_for_rows(
+                self.data_context.type_converter, df.select(object_columns).to_dicts()
             )
             df = df.with_columns([pl.from_arrow(c) for c in sub_table])
 
-        raw = df.to_arrow()
-        require_supported_nullable_types(raw.schema)
-        arrow_table = arrow_utils.drop_system_columns(raw)
+        arrow_table = df.to_arrow()
+        require_supported_nullable_types(arrow_table.schema)
+        # An Arrow input has already been checked against its authoritative schema.
+        # Polars conversion can export a live, unregistered extension as storage.
+        if input_schema is None:
+            input_schema = arrow_table.schema
+            require_live_logical_types(input_schema)
 
         # Establish canonical schema on first call; apply it on every call.
         if self._canonical_arrow_schema is None:
@@ -943,13 +1001,14 @@ class PollingSource(RootSource, Generic[T]):
         arrow_table = arrow_table.cast(target_schema)
         self._require_declared_types(arrow_table)
 
-        builder = SourceStreamBuilder(self.data_context, self.orcapod_config)
+        builder = SourceStreamBuilder(self.data_context)
         result = builder.build(
             arrow_table,
             tag_columns=self._tag_columns,
             source_name=self._source_name,
             kind_part=self.kind_part(),
             record_id_columns=self._record_id_columns,
+            input_schema=input_schema,
         )
         return result.stream
 
@@ -1073,8 +1132,6 @@ class PollingSource(RootSource, Generic[T]):
             SchemaInconsistencyError: If the schemas are incompatible (see
                 ``_validate_combining_schemas``).
         """
-        from orcapod.core.streams.arrow_table_stream import ArrowTableStream
-
         self._validate_combining_schemas(existing, new_stream)
 
         combined = pa.concat_tables(
@@ -1084,8 +1141,9 @@ class PollingSource(RootSource, Generic[T]):
             ],
             promote_options="default",
         )
-        require_supported_nullable_types(combined.schema)
-        return ArrowTableStream(table=combined, tag_columns=self._tag_columns)
+        return ArrowTableStream._from_derived_table(
+            table=validate_source_table(combined), tag_columns=self._tag_columns
+        )
 
     def _mark_new_rows(self, committed: ArrowTableStream | None) -> bool:
         """Move the modified time to now if the batch just committed holds rows.

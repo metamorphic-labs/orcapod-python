@@ -24,6 +24,8 @@ from orcapod.errors import (
     OrcapodDatabaseWriteError,
     TypeIdentityError,
 )
+from orcapod.core.output_bindings import capture_output_bindings
+from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.pipeline.result import OrchestratorResult, StreamsOnRead
 from orcapod.utils.database_errors import keep_database_error
 from orcapod.protocols.node_protocols import (
@@ -209,9 +211,11 @@ class AsyncPipelineOrchestrator:
         held_rows: Mapping[Any, list[tuple[TagProtocol, DataProtocol]]] | None = None,
     ) -> OrchestratorResult:
         """Core async logic: wire channels, launch tasks, collect results."""
+        from orcapod.core.nodes.operator_node import ordered_operator_inputs
         from orcapod.core.operators.static_output_pod import (
             rows_on_read,
         )
+        from orcapod.pipeline.column_demand import read_columns
         from orcapod.pipeline.observer import NoOpObserver
 
         run_id = run_id or str(uuid.uuid4())
@@ -227,26 +231,32 @@ class AsyncPipelineOrchestrator:
             buf = self._buffer_size
 
             # Build edge maps
-            out_edges: dict[Any, list[Any]] = defaultdict(list)
             in_edges: dict[Any, list[Any]] = defaultdict(list)
             for upstream_node, downstream_node in graph.edges():
-                out_edges[upstream_node].append(downstream_node)
                 in_edges[downstream_node].append(upstream_node)
+            out_edges: dict[Any, list[tuple[Any, int]]] = defaultdict(list)
+            for node, predecessors in in_edges.items():
+                if is_operator_node(node):
+                    predecessors = in_edges[node] = ordered_operator_inputs(
+                        node, predecessors
+                    )
+                for position, upstream in enumerate(predecessors):
+                    out_edges[upstream].append((node, position))
 
             # Create channels for each edge
             node_output_channels: dict[Any, Channel | BroadcastChannel] = {}
-            edge_readers: dict[tuple[Any, Any], Any] = {}
+            edge_readers: dict[tuple[Any, int], Any] = {}
 
             for node, downstreams in out_edges.items():
                 if len(downstreams) == 1:
                     ch = Channel(buffer_size=buf)
                     node_output_channels[node] = ch
-                    edge_readers[(node, downstreams[0])] = ch.reader
+                    edge_readers[downstreams[0]] = ch.reader
                 else:
                     bch = BroadcastChannel(buffer_size=buf)
                     node_output_channels[node] = bch
                     for ds in downstreams:
-                        edge_readers[(node, ds)] = bch.add_reader()
+                        edge_readers[ds] = bch.add_reader()
 
             # Terminal nodes need sink channels
             terminal_channels: list[Channel] = []
@@ -258,9 +268,25 @@ class AsyncPipelineOrchestrator:
 
             # Result collection
             collectors: dict[Any, list[tuple[TagProtocol, DataProtocol]]] = {}
+            bindings_at_collection = {}
             if materialize_results:
                 for node in topo_order:
                     collectors[node] = []
+                    bindings_at_collection[id(node)] = capture_output_bindings(node)
+
+            # A source node that sent a narrowed read's rows (ITL-1798): its output is
+            # the whole one it returned, never the narrowed rows collected.
+            whole_outputs: dict[int, StreamProtocol] = {}
+
+            def collected_output(
+                rows: list[tuple[TagProtocol, DataProtocol]], node: StreamProtocol
+            ) -> StreamProtocol:
+                whole = whole_outputs.get(id(node))
+                if whole is not None:
+                    return whole
+                return rows_on_read(
+                    rows, node, bindings=bindings_at_collection[id(node)]
+                )
 
             # Launch all nodes concurrently
             async with asyncio.TaskGroup() as tg:
@@ -275,8 +301,8 @@ class AsyncPipelineOrchestrator:
                         # Not run: the rows of its current run feed its successors. Its
                         # own inputs are read and discarded, so no producer blocks on
                         # a channel nobody reads.
-                        for upstream in in_edges.get(node, []):
-                            tg.create_task(_drain(edge_readers[(upstream, node)]))
+                        for position in range(len(in_edges.get(node, []))):
+                            tg.create_task(_drain(edge_readers[(node, position)]))
                         _start_node(
                             tg,
                             failed_nodes,
@@ -289,7 +315,14 @@ class AsyncPipelineOrchestrator:
                             tg,
                             failed_nodes,
                             node,
-                            node.async_execute(writer, observer=effective_observer),
+                            _source_execution(
+                                node,
+                                writer,
+                                effective_observer,
+                                graph,
+                                read_columns,
+                                whole_outputs,
+                            ),
                         )
                     elif is_function_node(node) or is_side_effect_function_node(node):
                         predecessors = in_edges.get(node, [])
@@ -297,7 +330,7 @@ class AsyncPipelineOrchestrator:
                             raise ValueError(
                                 f"FunctionNode expects exactly 1 upstream, got {len(predecessors)}"
                             )
-                        input_reader = edge_readers[(predecessors[0], node)]
+                        input_reader = edge_readers[(node, 0)]
                         _start_node(
                             tg,
                             failed_nodes,
@@ -313,16 +346,9 @@ class AsyncPipelineOrchestrator:
                         )
                     elif is_operator_node(node):
                         predecessors = in_edges.get(node, [])
-                        # Sort by node.upstreams order for non-commutative operators
-                        upstream_order = {
-                            id(s): i for i, s in enumerate(node.upstreams)
-                        }
-                        sorted_preds = sorted(
-                            predecessors,
-                            key=lambda p: upstream_order.get(id(p), 0),
-                        )
                         input_readers = [
-                            edge_readers[(upstream, node)] for upstream in sorted_preds
+                            edge_readers[(node, position)]
+                            for position in range(len(predecessors))
                         ]
                         _start_node(
                             tg,
@@ -341,7 +367,7 @@ class AsyncPipelineOrchestrator:
                             raise ValueError(
                                 "SideEffectNode expects exactly 1 upstream, got 0"
                             )
-                        input_reader = edge_readers[(predecessors[0], node)]
+                        input_reader = edge_readers[(node, 0)]
                         # In a load-only run the node passes its rows on and delivers
                         # nothing.
                         _start_node(
@@ -367,7 +393,7 @@ class AsyncPipelineOrchestrator:
 
             return OrchestratorResult(
                 node_outputs=(
-                    StreamsOnRead(collectors, rows_on_read)
+                    StreamsOnRead(collectors, collected_output)
                     if materialize_results
                     else {}
                 )
@@ -394,6 +420,32 @@ class AsyncPipelineOrchestrator:
             # A failing on_run_end must not replace a failed database read or write.
             with keep_database_error(database_error, "Observer on_run_end"):
                 effective_observer.on_run_end(run_id)
+
+
+async def _source_execution(
+    node: Any,
+    writer: Any,
+    observer: Any,
+    graph: Any,
+    read_columns: Callable[[Any, Any], frozenset[str] | None],
+    whole_outputs: dict[int, Any],
+) -> None:
+    """A source node's ``async_execute``, given its successors' columns when known
+    (ITL-1798); without them, called exactly as before.
+
+    When the node sends a narrowed read's rows, it returns its whole output, recorded
+    in ``whole_outputs`` (by the node's id): the run's collected output for the node
+    is that, never the narrowed rows its successors received.
+    """
+    demand = read_columns(node, graph)
+    if demand is None:
+        await node.async_execute(writer, observer=observer)
+        return
+    whole = await node.async_execute(writer, observer=observer, read_columns=demand)
+    if whole is not None:
+        whole_outputs[id(node)] = whole
+        if isinstance(writer, _CollectingWriter):
+            writer.discard_collected()
 
 
 def _run_on_own_thread(
@@ -824,6 +876,10 @@ class _CollectingWriter:
 
     async def close(self) -> None:
         await self._writer.close()
+
+    def discard_collected(self) -> None:
+        """Forget the items collected: the node's output is held elsewhere."""
+        self._collector.clear()
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._writer, name)

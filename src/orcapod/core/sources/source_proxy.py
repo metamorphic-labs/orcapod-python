@@ -10,32 +10,44 @@ unless a live source has been bound via `bind`.
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from typing_extensions import override
 
+from orcapod.core.output_bindings import identity_lock, invalidate_output_lineage
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.source_ids import parse_source_id
-from orcapod.core.streams.view import (
-    ViewStatus,
-    StreamView,
-    head_of,
-)
-from orcapod.types import ColumnConfig
+from orcapod.core.sources.stream_builder import validate_source_table
 from orcapod.core.streams.base import (
     check_head_size,
     typed_zero_row_table,
 )
+from orcapod.core.streams.view import (
+    StreamView,
+    ViewStatus,
+    head_of,
+)
+from orcapod.errors import live_input_cycle_error
 from orcapod.protocols.core_protocols import SourceProtocol
-from orcapod.types import ContentHash, Schema
+from orcapod.types import ColumnConfig, ContentHash, Schema
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
     import pyarrow as pa
 
-    from orcapod.protocols.core_protocols import DataProtocol, TagProtocol
+    from orcapod.protocols.core_protocols import (
+        DataProtocol,
+        StreamProtocol,
+        TagProtocol,
+    )
+
+
+_modification_path: ContextVar[frozenset[int]] = ContextVar(
+    "source_proxy_modification_path", default=frozenset()
+)
 
 
 class SourceProxy(RootSource):
@@ -96,6 +108,19 @@ class SourceProxy(RootSource):
         return self._delegate
 
     @property
+    def live_source_inputs(self) -> tuple[StreamProtocol, ...]:
+        """A bound proxy reads its delegate live."""
+        return () if self._delegate is None else (self._delegate,)
+
+    @property
+    @override
+    def _resolved_key_columns(self) -> tuple[str, ...] | None:
+        """The bound source's key columns, or ``None`` while unbound."""
+        if isinstance(self._delegate, RootSource):
+            return self._delegate._resolved_key_columns
+        return None
+
+    @property
     def is_bound(self) -> bool:
         """``True`` if a live source has been bound via `bind`."""
         return self._delegate is not None
@@ -146,9 +171,12 @@ class SourceProxy(RootSource):
         if errors:
             raise ValueError(f"Cannot bind source to SourceProxy: {'; '.join(errors)}")
 
-        self._delegate = source
-        # Another source's data now stands behind the proxy (ITL-1102).
-        self._update_modified_time()
+        self._validate_delegate_schema(source)
+        with identity_lock:
+            self._delegate = source
+            invalidate_output_lineage()
+            # Another source's data now stands behind the proxy (ITL-1102).
+            self._update_modified_time()
 
     def unbind(self) -> SourceProtocol | None:
         """Remove and return the bound source, reverting to proxy behavior.
@@ -156,10 +184,12 @@ class SourceProxy(RootSource):
         Returns:
             The previously bound source, or ``None`` if none was bound.
         """
-        delegate = self._delegate
-        self._delegate = None
-        self._update_modified_time()
-        return delegate
+        with identity_lock:
+            delegate = self._delegate
+            self._delegate = None
+            invalidate_output_lineage()
+            self._update_modified_time()
+            return delegate
 
     @property
     @override
@@ -174,7 +204,15 @@ class SourceProxy(RootSource):
         own = self._modified_time
         if self._delegate is None:
             return own
-        bound = self._delegate.last_modified
+        path = _modification_path.get()
+        key = id(self)
+        if key in path:
+            raise live_input_cycle_error()
+        token = _modification_path.set(path | {key})
+        try:
+            bound = self._delegate.last_modified
+        finally:
+            _modification_path.reset(token)
         if bound is None or own is None:
             return bound
         return max(own, bound)
@@ -242,6 +280,11 @@ class SourceProxy(RootSource):
     # Data access — delegate if bound, raise otherwise
     # -------------------------------------------------------------------------
 
+    @staticmethod
+    def _validate_delegate_schema(delegate: SourceProtocol) -> None:
+        """Validate hidden system-tag fields without fetching the delegate's rows."""
+        validate_source_table(delegate.head(0, columns={"system_tags": True}).table)
+
     def _require_delegate(self) -> SourceProtocol:
         """Return the delegate or raise if not bound."""
         if self._delegate is None:
@@ -259,10 +302,19 @@ class SourceProxy(RootSource):
         See ``typed_zero_row_table``. An unbound proxy knows only its stored Python
         schema (a known limitation, ITL-912).
         """
-        return typed_zero_row_table(self._delegate)
+        table = typed_zero_row_table(self._delegate)
+        return None if table is None else validate_source_table(table)
 
     def iter_data(self) -> Iterator[tuple[TagProtocol, DataProtocol]]:
-        return self._require_delegate().iter_data()
+        delegate = self._require_delegate()
+        self._validate_delegate_schema(delegate)
+
+        def checked_rows() -> Iterator[tuple[TagProtocol, DataProtocol]]:
+            for tag, data in delegate.iter_data():
+                validate_source_table(tag.as_table(columns={"system_tags": True}))
+                yield tag, data
+
+        return checked_rows()
 
     def as_table(
         self,
@@ -270,7 +322,10 @@ class SourceProxy(RootSource):
         columns: ColumnConfig | dict[str, Any] | None = None,
         all_info: bool = False,
     ) -> pa.Table:
-        return self._require_delegate().as_table(columns=columns, all_info=all_info)
+        delegate = self._require_delegate()
+        table = delegate.as_table(columns=columns, all_info=all_info)
+        self._validate_delegate_schema(delegate)
+        return validate_source_table(table)
 
     def head(
         self,
@@ -281,9 +336,10 @@ class SourceProxy(RootSource):
     ) -> StreamView:
         """Return the bound source's head, or no rows when no live source is bound."""
         if self._delegate is not None:
-            return head_of(
-                self._delegate.head(n, columns=columns, all_info=all_info), self
-            )
+            self._validate_delegate_schema(self._delegate)
+            view = self._delegate.head(n, columns=columns, all_info=all_info)
+            validate_source_table(view.table)
+            return head_of(view, self)
         check_head_size(n)
         config = ColumnConfig.handle_config(columns, all_info=all_info)
         return self._head_without_rows(
@@ -297,12 +353,17 @@ class SourceProxy(RootSource):
     # -------------------------------------------------------------------------
 
     def to_config(self, db_registry=None) -> dict[str, Any]:
-        """Return the original source's config (preserves source_type)."""
-        return dict(self._source_config)
+        """Return the original source's config with its save policy applied."""
+        from orcapod.pipeline.serialization import source_config_for_resave
+
+        return source_config_for_resave(
+            dict(self._source_config), block=f"source proxy {self.source_id!r}"
+        )
 
     @classmethod
     def from_config(cls, config: dict[str, Any], db_registry=None) -> SourceProxy:
         """Not supported — SourceProxy is created by the deserialization pipeline."""
+        cls._require_no_saved_system_tags(config)
         raise NotImplementedError(
             "SourceProxy cannot be reconstructed via from_config. "
             "It is created automatically when a source cannot be loaded."

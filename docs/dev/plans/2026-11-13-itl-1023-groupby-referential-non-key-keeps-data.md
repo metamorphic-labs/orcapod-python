@@ -43,7 +43,7 @@ referential tag did not participate in the 'by' key for groupby".
   column are member columns (aggregated by `build_aggregated_table`); members still sorted
   by every non-key tag, then record ids; `reference_tags` = referential keys only; schema
   prediction `list[T]` for every non-key data column.
-- EDI test restored: timestamp referential at the source, `map_tags` before `group_by`
+- Time-series regression test restored: timestamp referential at the source, `map_tags` before `group_by`
   (renames both roles; after grouping it is data only, so the rename must come first),
   no `map_data`, no sort in the function; timestamp lists asserted in time order.
 - Docs (operators.md GroupBy bullet + warning, referential-tags.md table row), changelog.

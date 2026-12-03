@@ -12,6 +12,7 @@ import pytest
 
 from orcapod.core.streams import ArrowTableStream
 from orcapod.core.streams.base import StreamBase
+from orcapod.errors import InputValidationError
 from orcapod.protocols.core_protocols.pod import PodProtocol
 from orcapod.protocols.core_protocols.streams import StreamProtocol
 from orcapod.types import Schema
@@ -19,6 +20,22 @@ from orcapod.types import Schema
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_raw_stream_refuses_all_reserved_columns(reverse: bool) -> None:
+    fields = [
+        ("tag", [1]),
+        ("_private", [2]),
+        ("_source_value", ["token"]),
+        ("value", [3]),
+    ]
+    if reverse:
+        fields.reverse()
+    with pytest.raises(
+        InputValidationError, match="'_private'.*'_source_value'.*reserved for Orcapod"
+    ):
+        ArrowTableStream(pa.table(dict(fields)), tag_columns=["tag"])
 
 
 def make_table_stream(
@@ -404,16 +421,19 @@ class TestArrowTableStreamIdentityStructure:
     # -- with-source branch (source is not None) -----------------------------
 
     def _make_named_producer(self, name: str) -> PodProtocol:
-        """Return a minimal ContentIdentifiableBase with a fixed identity."""
-        from orcapod.core.base import ContentIdentifiableBase
+        """Return a producer with both a content and pipeline identity."""
+        from orcapod.core.base import TraceableBase
 
-        class NamedProducer(ContentIdentifiableBase):
+        class NamedProducer(TraceableBase):
             def __init__(self, n: str) -> None:
                 super().__init__()
                 self._name = n
 
             def identity_structure(self):
                 return (self._name,)
+
+            def pipeline_identity_structure(self):
+                return self.identity_structure()
 
             def argument_symmetry(self, streams):
                 return tuple(streams)
@@ -515,13 +535,12 @@ class TestArrowTableStreamNullablePreservation:
 
     def test_infer_schema_nullable_before_build_produces_plain_type(self):
         """Applying infer_schema_nullable() before build() gives plain T for null-free columns."""
-        from orcapod.config import DEFAULT_CONFIG
         from orcapod.contexts import resolve_context
         from orcapod.core.sources.stream_builder import SourceStreamBuilder
         from orcapod.utils import arrow_utils
 
         ctx = resolve_context(None)
-        builder = SourceStreamBuilder(data_context=ctx, config=DEFAULT_CONFIG)
+        builder = SourceStreamBuilder(data_context=ctx)
 
         # Raw Arrow table with nullable=True (the default)
         table = pa.table(

@@ -381,14 +381,6 @@ def test_an_absent_cache_table_gives_an_empty_result(
         )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "ITL-1089: a loaded node over an unbound input slot has only a Python schema, "
-        "so its zero-row table cannot have the types a running node's has (ITL-912)"
-    ),
-)
 def test_an_absent_cache_table_gives_the_running_nodes_types(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -685,3 +677,158 @@ def test_get_all_records_of_a_loaded_operator_runs_the_advisory_check(
         assert node.get_all_records() is None
         assert node.get_all_records() is None
     assert len([w for w in record if w.category is OrcapodDatabaseContentWarning]) == 1
+
+
+@pytest.mark.parametrize("kind", STORES)
+def test_saved_replay_reports_the_older_operator_cache_layout(
+    kind: str,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Replay reports its older table and leaves the store unchanged."""
+    from orcapod.core.nodes import operator_node
+
+    store = _store(kind, tmp_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(operator_node, "OPERATOR_DB_SCHEMA_VERSION", "odb_v2")
+        saved = _save(_run(store, "non_null"), tmp_path)
+    (old_path,) = [path for path in store.list_table_paths() if path[-1] == "odb_v2"]
+    old = store.get_all_records(old_path)
+    assert old is not None and old.num_rows == 2
+
+    node = _load_replaying(saved, store).nodes["joined"]
+    with pytest.warns(OrcapodDatabaseContentWarning, match="records 2 rows .* holds 0"):
+        assert node.get_all_records() is None
+    assert any(
+        "older table layout" in message and "odb_v2" in message
+        for message in caplog.messages
+    )
+    after = store.get_all_records(old_path)
+    assert after is not None and after.equals(old, check_metadata=True)
+
+
+def test_source_fed_job_pins_its_pipeline_record_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pin record keys with the combined node content hash and fixed result IDs."""
+    import uuid
+    from itertools import count
+
+    ids = count(1)
+    monkeypatch.setattr(
+        "orcapod.core.data_function.uuid7", lambda: uuid.UUID(int=next(ids))
+    )
+    store = InMemoryArrowDatabase()
+    _run(store, "non_null")
+    store.flush()
+    (path,) = [path for path in store.list_table_paths() if path[-1] == "pdb_v2"]
+    records = store.get_all_records(path, record_id_column="key")
+    assert records is not None
+    keys = records["key"].to_pylist()
+    assert all(isinstance(value, bytes) for value in keys)
+    assert sorted(bytes(value).hex() for value in keys if value is not None) == [
+        "6172726f775f76313a0000022da9383a2854ddc3e905325c7cd38c20fe7941a73ba7ee59ebf44d5c6d30f7b3",
+        "6172726f775f76313a0000027d049f09e43207b1e2fb1562a19222a031d3ccabe2c1be1b45cfd65d9a5af9f5",
+    ]
+
+
+@function_pod(output_keys="y")
+def dataframe_nullable_input(x: int | None) -> int:
+    """Return the value, with a sentinel for a missing input."""
+    return x if x is not None else -1
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("source_name", [None, "declared"])
+@pytest.mark.parametrize("data_tag", [False, True])
+def test_arrow_dataframe_job_pins_ids_for_nullable_input(
+    asynchronous: bool,
+    source_name: str | None,
+    data_tag: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The null-free nullable Arrow field participates in stored job identities."""
+    import asyncio
+    from uuid import UUID
+
+    from orcapod.core import row_ids
+    from orcapod.sources import DataFrameSource
+
+    result_id = UUID(int=41)
+    monkeypatch.setattr("orcapod.core.data_function.uuid7", lambda: result_id)
+    table = pa.table({"x": [7]}, schema=pa.schema([pa.field("x", pa.int64())]))
+    source = DataFrameSource(
+        table, source_id=source_name, tag_columns=["x"] if data_tag else []
+    )
+    tag, data = next(source.iter_data())
+    entry = row_ids.entry_id(source.data_context.arrow_hasher, tag, data)
+    store = InMemoryArrowDatabase()
+    job = PipelineJob(name="df", database=store)
+    with job:
+        _ = dataframe_nullable_input.pod(source, label="f")
+    if asynchronous:
+        asyncio.run(job.run_async())
+    else:
+        job.run()
+    store.flush()
+
+    (pipeline_path,) = [p for p in store.list_table_paths() if p[-1] == "pdb_v2"]
+    (result_path,) = [p for p in store.list_table_paths() if p[-1] == "rdb_v1"]
+    records = store.get_all_records(pipeline_path, record_id_column="key")
+    results = store.get_all_records(result_path, record_id_column="key")
+    assert records is not None and results is not None
+    instance, record, key = (
+        records[name][0].as_py()
+        for name in (row_ids.INSTANCE_ID_COL, row_ids.RECORD_ID_COL, "key")
+    )
+    assert key == record
+    assert results["key"].to_pylist() == [result_id.bytes]
+    expected_ids = {
+        (False, False): (
+            "00000229127efd218e1c4d9b1e8059f1bb89a6402189b5af3289a346d3afc088d28924",
+            "0000022d5d60e9b7af6a249a28089c0f868ee17e89c2d2586c02a2e1c149e848192c2f",
+            "000002d0114337c2a5f1c2c4d0c0df1b4a1932b1eab88cb7151aa43cb2af84c2eef641",
+        ),
+        (False, True): (
+            "0000023351fc9a0df93ca8ab202dff6db47d9baaf18a12ff46a80b7939a97afe31adf9",
+            "00000266a27429e3e8a93a953828067cde789b6a9bd6821ad414f3d6fa10ad2286e5d8",
+            "000002b57168f6708a225edfdc71499da9fb74d19f2e3af9ba67aa227a5e22843cf3cd",
+        ),
+        (True, False): (
+            "00000280719058733166e7e3090cabd1b0268ca8a4a411f587537b5527f6765db921fa",
+            "000002b188e9a7937f76b9d7b8cd270300d966b40f75b1b877f44cf5e75ce6d7119618",
+            "00000299f823cca54389c3286b527d972dd91a2c42bd77f138aff830c69b2c37006ad9",
+        ),
+        (True, True): (
+            "0000024b66a701276fafd90f9da4b27e7a7878324384d720885a3a23c090ff5093e43c",
+            "000002a87ecd62bdab371bc753347423b358ad1d479c1ee43b096c6b21819b4389d3f6",
+            "0000025d6c300b2aa4a5790ed572496f40a3be9e500aaeedfb01bf9647e3e27b2e4e91",
+        ),
+    }
+    wanted_entry, wanted_instance, wanted_record = expected_ids[
+        data_tag, source_name is not None
+    ]
+    assert entry.to_hex() == wanted_entry
+    assert instance == b"arrow_v1:" + bytes.fromhex(wanted_instance)
+    assert record == b"arrow_v1:" + bytes.fromhex(wanted_record)
+    if source_name is None:
+        assert str(source.source_id) == (
+            "data_frame_v1:arrow_v1:00000221a2a3744d58085c92a5fb2d48d36245319a62789c53ef60ed33920872ce60f0"
+        )
+    else:
+        assert str(source.source_id) == "data_frame_v1:declared"
+
+    common = (
+        "dataframe_nullable_input",
+        "beddbfabf860d21b91bd79dd1a1db3da75ee7ba0c51063a5adef429a0366c4c7",
+        "v0",
+        "python.function.v1",
+    )
+    schema = (
+        "schema:162348112645239872f8583c240b28598c8ed3216ad3593cc2e72c2256a8d371"
+        if data_tag
+        else "schema:c176c6181dd962538daa5559149fecd0ef6c858cb8b455154e16cfaf14cb0ea2"
+    )
+    assert pipeline_path == ("df", *common, schema, "pdb_v2")
+    assert result_path == ("df", "_result", *common, "rev1", "rdb_v1")

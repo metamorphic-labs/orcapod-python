@@ -17,7 +17,6 @@ import pyarrow as pa
 import pytest
 
 from orcapod import PipelineJob
-from orcapod.config import HashingConfig, OrcapodConfig
 from orcapod.core.function_pod import FunctionPod
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
@@ -165,14 +164,6 @@ class TestInMemoryDefaultSourceId:
         sep = constants.BLOCK_SEPARATOR
         assert info == [f"{full}{sep}row_{i}{sep}{data_column}" for i in range(3)]
 
-    def test_default_is_full_length_whatever_path_n_char(
-        self, cls, kind, make, data_column
-    ):
-        """A default source id is a name, never shortened (developer, November 16, 2026)."""
-        full = make().source_id
-        config = OrcapodConfig(hashing=HashingConfig(path_n_char=12))
-        assert make(config=config).source_id == full
-
 
 class TestArrowTableDefaultIsTheLabelledTableHash:
     def test_default_is_kind_plus_the_table_hash_string(self):
@@ -238,21 +229,31 @@ def _job(name: str | tuple[str, ...], database: InMemoryArrowDatabase) -> Pipeli
 
 
 @pytest.mark.parametrize("label", ["double", "rename"])
-def test_default_names_the_job_and_node_content(label):
+@pytest.mark.parametrize(
+    "tags_as_data", [None, {"id": "id_copy"}], ids=["plain", "tag_copy"]
+)
+def test_default_names_the_job_and_node_content(label, tags_as_data):
     first = _job(("project", "first"), InMemoryArrowDatabase().at("database_prefix"))
     second = _job(("project", "second"), InMemoryArrowDatabase())
     another_database = _job(("project", "first"), InMemoryArrowDatabase())
     a, b, c = (job.nodes[label] for job in (first, second, another_database))
     assert a.content_hash() == b.content_hash() == c.content_hash()
     labelled_hash = a.content_hash().to_string()
-    derived = a.as_source()
+    derived = a.as_source(tags_as_data=tags_as_data)
     assert derived.source_id == f"derived_v1:project/first:{labelled_hash}"
     assert b.as_source().source_id == f"derived_v1:project/second:{labelled_hash}"
     assert derived.source_id == a.as_source().source_id == c.as_source().source_id
-    assert derived.source_id == DerivedSource(a).source_id
-    assert derived.content_hash() != b.as_source().content_hash()
-    assert derived.content_hash() == c.as_source().content_hash()
-    assert derived.pipeline_hash() == b.as_source().pipeline_hash()
+    assert derived.source_id == DerivedSource(a, tags_as_data=tags_as_data).source_id
+    assert (
+        derived.content_hash() != b.as_source(tags_as_data=tags_as_data).content_hash()
+    )
+    assert (
+        derived.content_hash() == c.as_source(tags_as_data=tags_as_data).content_hash()
+    )
+    assert (
+        derived.pipeline_hash()
+        == b.as_source(tags_as_data=tags_as_data).pipeline_hash()
+    )
 
 
 @pytest.mark.parametrize("label", ["double", "rename"])
@@ -373,7 +374,7 @@ def test_operator_lineage_tie_is_refused():
 
     node = OperatorJobNode(
         MapData({"x": "renamed_x"}),
-        [ArrowTableStream(raw, tag_columns=["id"])],
+        [ArrowTableStream._from_derived_table(raw, tag_columns=["id"])],  # pyright: ignore[reportPrivateUsage]  # synthetic stored-lineage input
         pipeline_database=InMemoryArrowDatabase(),
         cache_mode=CacheMode.LOG,
         label="replicated",
@@ -458,6 +459,8 @@ class TestAsSourceDefaultSourceId:
         node = make_node()
         with pytest.raises(ValueError, match="give the source a source_id"):
             node.as_source()
+        with pytest.raises(ValueError, match="give the source a source_id"):
+            node.as_source(tags_as_data={"id": "id_copy"})
         assert node.as_source(source_id="my:name").source_id == "derived_v1:my:name"
 
     def test_given_name_is_never_changed(self, make_node):

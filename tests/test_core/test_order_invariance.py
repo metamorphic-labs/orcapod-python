@@ -47,6 +47,7 @@ import subprocess
 import sys
 import warnings
 from collections.abc import Callable, Sequence
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -67,13 +68,15 @@ from orcapod import (
     streams,
 )
 from orcapod.channels import Channel
-from orcapod.core.nodes import SourceJobNode
+from orcapod.types.argument_groups import SymmetricGroup
+from orcapod.core.nodes import OperatorJobNode, SourceJobNode
 from orcapod.core.nodes.function_node import (
     PIPELINE_RECORDED_AT_COL,
     PIPELINE_RUN_ID_COL,
 )
 from orcapod.core.nodes.operator_node import OPERATOR_RECORDED_AT_COL
 from orcapod.core.operators.static_output_pod import StaticOutputOperatorPod
+from orcapod.core.sources.source_proxy import SourceProxy
 from orcapod.core.streams import ArrowTableStream
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.errors import RestrictedAggregationWarning
@@ -81,6 +84,7 @@ from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.system_constants import (
     OPERATOR_DB_SCHEMA_VERSION,
     PIPELINE_DB_SCHEMA_VERSION,
+    constants,
 )
 from orcapod.types import Condition
 from orcapod.operators import (
@@ -112,12 +116,14 @@ from orcapod.sources import (
     ArrowTableSource,
     CachedSource,
     CSVSource,
+    DBTableSource,
     DataFrameSource,
     DeltaTableSource,
     DerivedSource,
     DictSource,
     ListSource,
     PollingSource,
+    PostgreSQLTableSource,
     SQLiteTableSource,
     SpiralDBTableSource,
 )
@@ -140,12 +146,17 @@ from .operators.several_items import (
     make_source,
 )
 from .order_rules import KNOWN_VIOLATIONS, ORDER_EXCEPTIONS
+from .sources.test_source_arrow_validation import _Connector, _PostgreSQLConnector
+from tests.test_databases import fake_spiral_sdk
 
 pytestmark = [
     pytest.mark.filterwarnings(
         "ignore::orcapod.core.data_tags.DataTagMaterializationWarning"
     ),
     pytest.mark.filterwarnings("ignore::orcapod.errors.ProvisionalHashWarning"),
+    # PolarsFilter is built here on purpose; the warning of every construction is tested in
+    # test_polars_filter_warning.py (ITL-1296).
+    pytest.mark.filterwarnings("ignore::orcapod.errors.PolarsFilterWarning"),
 ]
 
 # (tag order index, layout): the three tag orders (declared, reversed, a rotation) with the
@@ -276,6 +287,7 @@ def identity(stream: Any) -> dict[str, Any]:
     return {
         "content_hash": stream.content_hash().to_string(),
         "pipeline_hash": stream.pipeline_hash().to_string(),
+        "node_hash": stream.node_hash().to_string(),
         "system_tag_names": sorted(k for k in all_tags if k not in tag_keys),
         "output_schema": (
             sorted((k, repr(t)) for k, t in tag_schema.items()),
@@ -375,12 +387,13 @@ def _rejoin_branches(_items: Any) -> Any:
     """Rejoin two branches of one source (ITL-1336): ``d1`` and ``d3`` in one, ``d2`` in
     the other, its data-tags in both."""
 
-    def apply(source: Any) -> Any:
+    def apply(source: Any, *, label: str | None = None) -> Any:
         tags, data = source.keys()
         data_tags = [name for name in data if name in tags]
         return Rejoin()(
             source.select_data_columns([*data_tags, "d1", "d3"]),
             source.select_data_columns([*data_tags, "d2"]),
+            label=label,
         )
 
     return apply
@@ -512,6 +525,69 @@ def test_every_exported_operator_has_a_case() -> None:
     assert _operator_names() == set(OPERATOR_CASES)
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(case, id=case.label)
+        for cases in OPERATOR_CASES.values()
+        for case in cases
+    ]
+    + [
+        pytest.param(
+            OperatorCase(
+                "polars_filter_true", _plain(lambda: PolarsFilter(predicates=[True]))
+            ),
+            id="polars_filter_true",
+        ),
+    ],
+)
+def test_every_operator_keeps_its_identity_chains_after_job_load(
+    case: OperatorCase, tmp_path: Path
+) -> None:
+    """Run, save, and load each operator over sources the job can restore."""
+    from deltalake import write_deltalake
+
+    inputs: list[StreamProtocol] = []
+    for spec in case.inputs:
+        rows = table(spec, 0, TAGS_FIRST)
+        if case.rows is not None:
+            rows = rows.take(case.rows)
+        if spec is NESTED:
+            # Pick and Index need nested columns, which CSV cannot represent.
+            path = tmp_path / spec.source_id
+            write_deltalake(str(path), rows)
+            source_type = DeltaTableSource
+        else:
+            path = tmp_path / f"{spec.source_id}.csv"
+            pa_csv.write_csv(rows, path)
+            source_type = CSVSource
+        inputs.append(
+            source_type(
+                str(path),
+                tag_columns=list(spec.tags),
+                tag_only_columns=True,
+                source_id=spec.source_id,
+            )
+        )
+
+    job = PipelineJob(name="operator_identity", database=InMemoryArrowDatabase())
+    with job:
+        _ = case.build()(*inputs, label="step")
+    _ = job.run()
+    path = tmp_path / "job.json"
+    job.save(path)
+    loaded = PipelineJob.load(path, database=job.database)
+    original, restored = job.nodes["step"], loaded.nodes["step"]
+
+    assert isinstance(original, OperatorJobNode)
+    assert isinstance(restored, OperatorJobNode)
+    assert restored.pipeline_hash() == original.pipeline_hash()
+    assert restored.content_hash() == original.content_hash()
+    assert restored.source_chain() == original.source_chain()
+    assert restored.name_chain() == original.name_chain()
+    assert restored.node_hash() == original.node_hash()
+
+
 def _operator_params(issue_of: Callable[[OperatorCase], str | None]) -> list[Any]:
     return [
         pytest.param(
@@ -585,7 +661,7 @@ def _commutative_cases() -> list[Any]:
         for case in cases
         for role in case.roles
         if len(case.inputs) > 1
-        and isinstance(case.build().argument_symmetry([]), frozenset)
+        and isinstance(case.build().argument_symmetry([]), (frozenset, SymmetricGroup))
     ]
 
 
@@ -600,6 +676,46 @@ def test_the_order_of_the_inputs_of_a_commutative_operator_changes_nothing(
             for order in itertools.permutations(inputs)
         }
     )
+
+
+def test_tied_join_diamond_keeps_each_branch_together() -> None:
+    """The outer Join keeps (0, a, z) and (0, b, c) as intact cohorts."""
+    table = pa.table({"k": [1, 2]})
+    shared, a, b, c, z = [
+        ArrowTableSource(table, tag_columns=["k"], source_id=name)
+        for name in ("0", "a", "b", "c", "z")
+    ]
+    results = {}
+    for left in itertools.permutations((shared, a, z)):
+        for right in itertools.permutations((shared, b, c)):
+            branches = (Join()(*left), Join()(*right))
+            assert branches[0].pipeline_hash() == branches[1].pipeline_hash()
+            digest = branches[0].pipeline_hash().to_hex()
+            branch_values = [
+                sorted(
+                    str(value)
+                    for name, value in tag.system_tags().items()
+                    if name.startswith("_tag_source_id::")
+                )
+                for branch in branches
+                for tag, _ in itertools.islice(branch.iter_data(), 1)
+            ]
+            for reverse in (False, True):
+                joined = Join()(*(branches[::-1] if reverse else branches))
+                for tag, _ in joined.iter_data():
+                    cohorts = [
+                        sorted(
+                            str(value)
+                            for name, value in tag.system_tags().items()
+                            if name.startswith("_tag_source_id::")
+                            and name.endswith(f"::{digest}:{i}")
+                        )
+                        for i in range(2)
+                    ]
+                    assert cohorts == branch_values
+                results[str(len(results))] = with_async(joined)
+    assert len(results) == 72
+    assert_all_equal(results)
 
 
 def test_the_commutative_case_is_the_join() -> None:
@@ -784,6 +900,20 @@ def _cached_source(role: str, order: int, layout: str, _tmp: Path) -> Any:
     )
 
 
+def _bound_source_proxy(role: str, order: int, layout: str, _tmp: Path) -> Any:
+    delegate = source(MAIN, role, order, layout)
+    tags, data = delegate.output_schema()
+    proxy = SourceProxy(
+        delegate.source_id,
+        delegate.content_hash().to_string(),
+        delegate.pipeline_hash().to_string(),
+        tags,
+        data,
+    )
+    proxy.bind(delegate)
+    return proxy
+
+
 def _derived_source(role: str, order: int, layout: str, _tmp: Path) -> Any:
     return DerivedSource(
         source(MAIN, role, order, layout),
@@ -836,6 +966,7 @@ STREAM_CASES: tuple[StreamCase, ...] = (
     # PollingSource takes no tag_only_columns: its tags are plain.
     StreamCase("polling_source", _polling_source, roles=(PLAIN,)),
     StreamCase("cached_source", _cached_source),
+    StreamCase("bound_source_proxy", _bound_source_proxy),
     StreamCase("derived_source_tags_as_data", _derived_source),
     StreamCase("raw_arrow_table_stream", _raw_stream),
     StreamCase("function_pod_call", _pod_call, with_async=True),
@@ -857,18 +988,16 @@ KIND_CASES: dict[str, str] = {
     "SQLiteTableSource": "sqlite_table_source",
     "PollingSource": "polling_source",
     "CachedSource": "cached_source",
-    "DerivedSource": "derived_source_tags_as_data",  # plain: test_a_job_...
+    "SourceProxy": "bound_source_proxy",
+    "DerivedSource": "derived_source_tags_as_data",  # plain: test_plain_derived_source_...
     "ArrowTableStream": "raw_arrow_table_stream",
 }
 NOT_APPLICABLE: dict[str, str] = {
     "RootSource": "the abstract base of every source",
     "StreamBase": "the abstract base of every stream",
-    "StreamView": "a view of rows a stream already has; it orders nothing",
-    "SourceProxy": "stands in for a source a loaded job cannot rebuild; it reads nothing",
-    "DBTableSource": "the base of the database sources; SQLiteTableSource is its case",
-    "PostgreSQLTableSource": "needs a PostgreSQL server; a DBTableSource like SQLite",
-    "SpiralDBTableSource": "needs a SpiralDB project; reads through the same builder",
+    "StreamView": "exposes its table and has no sync or async datagram iterator",
 }
+CONNECTOR_KINDS = (DBTableSource, PostgreSQLTableSource, SpiralDBTableSource)
 
 
 def _kind_names() -> set[str]:
@@ -889,8 +1018,9 @@ def _kind_names() -> set[str]:
 
 def test_every_exported_source_and_stream_kind_has_a_case() -> None:
     """A new source or stream kind fails here until it has a case (or a reason)."""
-    assert _kind_names() == set(KIND_CASES) | set(NOT_APPLICABLE)
-    assert not set(KIND_CASES) & set(NOT_APPLICABLE)
+    tested = set(KIND_CASES) | {kind.__name__ for kind in CONNECTOR_KINDS}
+    assert _kind_names() == tested | set(NOT_APPLICABLE)
+    assert not tested & set(NOT_APPLICABLE)
     labels = {case.label for case in STREAM_CASES}
     assert set(KIND_CASES.values()) <= labels
 
@@ -921,6 +1051,162 @@ def test_a_source_stream_or_pod_does_not_depend_on_the_arrangement_of_its_input(
             result["source_id"] = stream.source_id
         results[f"{order}/{layout}"] = result
     assert_all_equal(results)
+
+
+async def _iter_async_rows(stream: Any, count: int) -> list[Any]:
+    async with aclosing(stream.async_iter_data()) as rows:
+        if isinstance(stream, PollingSource):
+            # Polling subscriptions are live. Read the rows of the finite snapshot.
+            async with asyncio.timeout(5):
+                return [await anext(rows) for _ in range(count)]
+        return [row async for row in rows]
+
+
+def _assert_stream_and_row_fields(stream: Any, *, native_async: bool) -> None:
+    columns = {"system_tags": True, "source": True}
+    table = stream.as_table(columns=columns)
+    user_tags, data_names = stream.keys()
+    tag_names = set(user_tags) | {
+        name
+        for name in table.column_names
+        if name.startswith(constants.SYSTEM_TAG_PREFIX)
+    }
+    token_fields = {
+        field.name: field
+        for field in table.schema
+        if field.name.startswith(constants.SOURCE_PREFIX)
+    }
+    assert all(field.nullable for field in token_fields.values())
+    assert all(
+        field.nullable
+        for field in stream.arrow_schema()
+        if field.name.startswith(constants.SOURCE_PREFIX)
+    )
+    sync_rows = list(stream.iter_data())
+    async_rows = asyncio.run(
+        _run_async(stream.producer, list(stream.upstreams))
+        if native_async
+        else _iter_async_rows(stream, table.num_rows)
+    )
+    for path, rows in (("sync", sync_rows), ("async", async_rows)):
+        assert len(rows) == table.num_rows, path
+        for tag, data in rows:
+            tag_table, data_table = tag.as_table(columns=columns), data.as_table()
+            assert set(tag_table.column_names) == tag_names, path
+            assert set(data_table.column_names) == set(data_names), path
+            tokens = data.source_info_table().schema
+            assert set(tokens.names) == token_fields.keys(), path
+            assert all(
+                field.equals(token_fields[field.name], check_metadata=True)
+                for field in tokens
+            ), path
+            for row_table in (tag_table, data_table):
+                expected = table.select(row_table.column_names).schema
+                assert row_table.schema.equals(expected, check_metadata=True), (
+                    path,
+                    row_table.schema,
+                    expected,
+                )
+
+
+@pytest.mark.parametrize(
+    "case", [*STREAM_CASES], ids=[case.label for case in STREAM_CASES]
+)
+def test_stream_and_rows_agree_on_tag_data_and_token_fields(
+    case: StreamCase, tmp_path: Path
+) -> None:
+    """Compare row fields to the table in both modes across tag orders and layouts.
+
+    Connector-backed kinds have their own fixture below. The only exclusions
+    are the abstract RootSource and StreamBase, StreamView (table only), and
+    the unbound form of SourceProxy (cannot read rows).
+    The standalone SideEffectPod exposes the stream iterator. Async delivery
+    through the job executor is exercised by the job tests below.
+    """
+    for order, layout in ARRANGEMENTS:
+        stream = case.build(case.roles[0], order, layout, tmp_path)
+        _assert_stream_and_row_fields(stream, native_async=case.with_async)
+
+
+@pytest.mark.parametrize("kind", CONNECTOR_KINDS, ids=lambda kind: kind.__name__)
+def test_database_stream_and_rows_agree_on_tag_data_and_token_fields(
+    kind: type[DBTableSource] | type[SpiralDBTableSource],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """DB and PostgreSQL use a connector double. SpiralDB scans a local SDK fake."""
+    for i, (order, layout) in enumerate(ARRANGEMENTS):
+        raw = table(MAIN, order, layout)
+        tags = MAIN.tag_orders()[order]
+        if kind is SpiralDBTableSource:
+            with fake_spiral_sdk.install(tmp_path / str(i)):
+                external = fake_spiral_sdk.ExternalProject("project").create_table(
+                    "default.rows",
+                    key_schema=raw.select(MAIN.tags).schema,
+                )
+                external.write(raw)
+                external.record(raw.schema)
+                stream = SpiralDBTableSource(
+                    "project",
+                    "rows",
+                    tag_columns=tags,
+                    tag_only_columns=True,
+                )
+                _assert_stream_and_row_fields(stream, native_async=False)
+        else:
+            # The shared fixture defaults to a different key; use this table's key.
+            if kind is PostgreSQLTableSource:
+                monkeypatch.setattr(
+                    "orcapod.core.sources.postgresql_table_source.PostgreSQLConnector",
+                    lambda dsn: _PostgreSQLConnector(raw, dsn),
+                )
+                stream = PostgreSQLTableSource(
+                    "postgresql://localhost/test",
+                    "rows",
+                    tag_columns=tags,
+                    tag_only_columns=True,
+                    record_id_columns=MAIN.tags,
+                )
+            else:
+                stream = DBTableSource(
+                    _Connector(raw),
+                    "rows",
+                    tag_columns=tags,
+                    source_id="rows",
+                    tag_only_columns=True,
+                    record_id_columns=MAIN.tags,
+                )
+            _assert_stream_and_row_fields(stream, native_async=False)
+
+
+def test_plain_derived_source_and_rows_agree_on_data_and_token_fields() -> None:
+    for order, layout in ARRANGEMENTS:
+        job = PipelineJob(name="fields", database=InMemoryArrowDatabase())
+        with job:
+            SelectDataColumns(["d1", "d2", "d3"])(
+                source(MAIN, PLAIN, order, layout), label="selected"
+            )
+        node = job.nodes["selected"]
+        node.attach_databases(pipeline_database=job.database, cache_mode=CacheMode.LOG)
+        job.run()
+        _assert_stream_and_row_fields(node.as_source(), native_async=False)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(case, id=case.label)
+        for cases in OPERATOR_CASES.values()
+        for case in cases
+    ],
+)
+def test_operator_stream_and_rows_agree_on_tag_data_and_token_fields(
+    case: OperatorCase,
+) -> None:
+    """Exercise every exported operator's native sync and async row paths."""
+    for order, layout in ARRANGEMENTS:
+        stream = case.build()(*case.sources(case.roles[0], order, layout))
+        _assert_stream_and_row_fields(stream, native_async=True)
 
 
 @pytest.mark.parametrize("role", ROLES)
@@ -1122,6 +1408,7 @@ def _job(
         out[f"{label}.hashes"] = (
             node.content_hash().to_string(),
             node.pipeline_hash().to_string(),
+            node.node_hash().to_string(),
         )
         out[f"{label}.rows"] = row_identity(list(node.iter_data()))
     derived = job.nodes["pod" if pod else "join"].as_source()
@@ -1153,7 +1440,12 @@ def _job(
     job.save(saved)
     loaded = PipelineJob.load(saved, database=database)
     out["loaded"] = {
-        label: (node.content_hash().to_string(), node.pipeline_hash().to_string())
+        label: (
+            None
+            if isinstance(node, SourceJobNode)
+            else node.content_hash().to_string(),
+            node.pipeline_hash().to_string(),
+        )
         for label, node in sorted(loaded.nodes.items())
     }
     # The loaded job is the job that was saved, not only equal across arrangements:
@@ -1189,7 +1481,7 @@ def test_a_jobs_operators_and_side_effect_do_not_depend_on_the_arrangement(
 
     The loaded job must have the saved job's pipeline hash at every node and content
     hash at every node but the source slots, which are left out because an in-memory
-    table is not saved, so a loaded source slot is unbound and has another content hash.
+    table is not saved, so a loaded source slot has no content hash.
     """
     assert_all_equal(_jobs_by_arrangement(role, tmp_path, pod=False))
 

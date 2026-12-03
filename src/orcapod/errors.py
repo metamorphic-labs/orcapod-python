@@ -18,6 +18,59 @@ class RowIdentifierError(InputValidationError, ValueError):
     """
 
 
+class RepeatedDictKeyError(InputValidationError, ValueError):
+    """A stored dict holds one key more than once (ITL-907).
+
+    To Orcapod a bare list of key/value structs is a ``dict[K, V]``, and a dict holds each
+    key once. A table built outside Orcapod can hold a cell with a repeated key;
+    reading it as a Python ``dict`` would silently drop an entry. A source refuses
+    such a column when it is built, and the read of such a cell as a ``dict`` raises.
+    Two keys are repeated when the Python ``dict`` would keep only one of them
+    (``0.0`` and ``-0.0``, two nulls; two NaN keys are two keys).
+
+    Attributes:
+        key: The repeated key, as the Python value it is read as.
+        column: The column holding the dict, when the raiser knows it.
+    """
+
+    key: Any
+    column: str | None
+
+    def __init__(self, key: Any, column: str | None = None) -> None:
+        """Build the error.
+
+        Args:
+            key: The repeated key, as the Python value it is read as.
+            column: The column holding the dict, or ``None`` when not known.
+        """
+        self.key = key
+        self.column = column
+        where = "" if column is None else f"Column {column!r}: "
+        super().__init__(
+            f"{where}a stored dict holds the key {key!r} more than once. To Orcapod "
+            f"a bare list of key/value structs is a dict (dict[K, V]) and a dict holds "
+            f"each key once: read as a dict it would lose an entry. Remove the "
+            f"repeated entries before the table is given to Orcapod, or, if the "
+            f"column is meant as a list of pairs, rename the struct's fields "
+            f"(anything but exactly 'key' and 'value')."
+        )
+
+    def __reduce__(self) -> tuple[object, ...]:
+        """Rebuild from the key and column when sent across processes."""
+        return (type(self), (self.key, self.column), self.__dict__)
+
+    def in_column(self, column: str) -> "RepeatedDictKeyError":
+        """Return the same refusal naming the column the dict is in.
+
+        Args:
+            column: The column the caller knows the dict was read from.
+
+        Returns:
+            A new error with the same key and ``column``.
+        """
+        return type(self)(self.key, column)
+
+
 class SchemaInconsistencyError(InputValidationError):
     """Raised when a data batch has a schema that is incompatible with the expected schema.
 
@@ -41,6 +94,16 @@ class TypeIdentityError(ValueError):
     different identity or a different Arrow storage type, or when the column was
     written by an Orcapod version that did not record the identity. The message names
     the column where it is known, the class, and both shapes.
+    """
+
+
+class UndefinedGraphMembershipError(TypeError):
+    """Raised when ``in`` asks a compiled pipeline DAG about an object it does not hold.
+
+    A compiled DAG (``pipeline.dag``, ``job.dag``) answers ``in`` for the node objects
+    it holds. Asking about any other node, stream or pod invocation, even one that
+    compares equal, has no defined answer yet (ITL-1559): access a node by label with
+    ``pipeline.nodes[label]`` or ``job.nodes[label]``.
     """
 
 
@@ -130,14 +193,10 @@ class NaiveDatetimeError(UnstorableDatetimeError):
     UTC instead.
     """
 
-    reason = (
-        "Naive datetime (no timezone info) is not supported under the current "
-        "'strict' timezone policy: a datetime is stored as an instant, in UTC, and a "
-        "value without a time zone names no instant"
-    )
+    reason = "Naive datetimes are refused because storing an instant in UTC requires a time zone"
     hint = (
-        "Use a timezone-aware datetime: attach the time zone its wall time is in, "
-        "e.g. value.replace(tzinfo=timezone.utc) when it is UTC or "
+        "Attach the time zone of the wall time. "
+        "Use value.replace(tzinfo=timezone.utc) when it is UTC or "
         'value.replace(tzinfo=ZoneInfo("Europe/Berlin")) for another zone '
         "(value.astimezone() takes this machine's local time zone)"
     )
@@ -379,16 +438,17 @@ class DataFunctionUnavailableError(RuntimeError):
 class ValueConversionWarning(UserWarning):
     """Orcapod accepted a value and stored a converted form of it.
 
-    Example: a torch tensor on a GPU or with autograd history (a ``grad_fn``), which
-    is stored as a CPU tensor without that history. The message names who gave the value (a function pod's output, a source's
-    column), what was converted and how to avoid the conversion. A value passed in by
-    the caller is never modified. The code that issues the warning issues it once per
-    (function or source, output or column, conversion), however many rows a run has,
-    and does not rely on Python's warning registry to do so. To make it an error, call
-    ``warnings.simplefilter("error", ValueConversionWarning)``: every conversion then
-    raises, on every row, and in a pipeline that row fails. Python's ``-W`` option
-    and ``PYTHONWARNINGS`` cannot name this class: they are read before installed
-    packages can be imported.
+    Python-schema float32 warnings use Python's warning registry and appear once
+    per user call site under the default filter.
+
+    Tensor conversion warnings name the function output or source column and the
+    conversion, such as moving a GPU tensor to the CPU. They are issued once per
+    function or source, output or column, and conversion. With the error filter,
+    each affected tensor conversion raises, and in a pipeline that row fails.
+
+    Use ``warnings.simplefilter("error", ValueConversionWarning)`` to turn these
+    warnings into errors. Python reads ``-W`` and ``PYTHONWARNINGS`` before it can
+    import this class.
     """
 
 
@@ -611,29 +671,46 @@ class UnboundSourceError(RuntimeError):
     """
 
 
+class StaleOutputError(InputValidationError):
+    """A materialized output was produced under an earlier source-slot binding."""
+
+
 class SourceSpecMismatchError(InputValidationError, ValueError):
-    """Raised when a concrete source's schema differs from a source slot's declared schema.
+    """Raised for an incompatible source binding or a cycle in live inputs.
 
     A source fits a slot when its tag and data columns have the slot's names, roles and
     Python types (ITL-1112): those are what every downstream pipeline hash, and so every
     stored path, is built from. The message names the slot and the column, and for a type
-    difference both types. Raised by ``PipelineJob.bind(sources=...)`` and by assigning a
-    source node's ``bound_source``, before anything is bound.
+    difference both types. For a slot-dependent source, the message names the
+    dependency and any known receiving slot (ITL-1559). The error is raised before
+    installing, reading or running with an invalid binding.
     """
 
 
+def live_input_cycle_error(
+    label: str | None = None, *, slots: tuple[str, ...] = ()
+) -> SourceSpecMismatchError:
+    """Report a cycle found while following live and stored-result inputs."""
+    if slots:
+        location = " through source slots " + ", ".join(map(repr, slots))
+    else:
+        location = "" if label is None else f" at {label!r}"
+    return SourceSpecMismatchError(
+        f"A cycle in the live input graph{location} is not supported (ITL-1559). "
+        "Remove the circular input or replace it with an independent source."
+    )
+
+
 class InconsistentSourceError(ValueError):
-    """Raised when two source nodes in the same pipeline share a name but differ in schema.
+    """Raised when sources conflict in a pipeline or job.
 
-    Source node names are identity-forming: the same name in a given pipeline
-    must always refer to the same input slot (same schema).  If ``compile()``
-    finds two source nodes with identical names but different schemas — which
-    can happen when two ``RootSource`` objects share the same ``source_id`` but
-    produce different column sets — it raises this error rather than silently
-    renaming one of them.
+    Each content hash can be registered by one source object. Sources
+    sharing a ``source_id`` must have the same schema and key columns
+    (ITL-1506). Two different schemas competing for one input slot also
+    raise this error.
 
-    Resolution: assign distinct ``source_id`` values to the conflicting sources
-    so each slot has a unique, stable identity.
+    Build a source once and reuse that object. Distinct ``source_id`` values
+    give sources distinct hashes only when the ID contributes to the hash.
     """
 
 
@@ -663,16 +740,31 @@ class TableSchemaError(ValueError):
 
 
 class SpiralDBWriteNotSupportedError(NotImplementedError):
-    """Orcapod does not write SpiralDB through spiral-sdk yet (ITL-1186): it reads it.
+    """A plain SpiralDB connector was asked to write: it only reads (ITL-1186).
 
-    Raised by every write of ``SpiralDBConnector`` (creating or deleting a table, storing
-    rows), so also by a job whose database is a ``ConnectorArrowDatabase`` on one. Nothing
-    is written. Writing is a follow-up of ITL-1186.
+    Raised by every write of a plain ``SpiralDBConnector`` (creating or deleting a table,
+    storing rows), so also by a job whose database is a ``ConnectorArrowDatabase`` on one.
+    Nothing is written. A job keeps its tables in SpiralDB through a writable SpiralDB
+    database, ``SpiralDBConnector(..., writable=True)`` (ITL-1844).
+    """
+
+
+class SpiralDBLeaseRequiredError(RuntimeError):
+    """A writable SpiralDB database was written outside a job run (ITL-1844).
+
+    A writable SpiralDB database (``SpiralDBConnector(..., writable=True)``) is written
+    only while a job run (``job.run()``, ``job.run_async()`` or a job node's ``run()``)
+    holds the dataset's writer lease. A write anywhere else (a ``CachedSource`` read
+    outside a run, a ``ConnectorArrowDatabase`` flushed directly) is refused before
+    anything is written.
     """
 
 
 class SpiralDBObserverNotSupportedError(SpiralDBWriteNotSupportedError):
-    """A status or logging observer was given a SpiralDB store at setup (ITL-1540)."""
+    """A status or logging observer was given a SpiralDB database at setup.
+
+    Any SpiralDB connector is refused (ITL-1540).
+    """
 
 
 class SpiralDBSignInError(RuntimeError):
@@ -782,6 +874,20 @@ class RowFailuresWarning(UserWarning):
     """
 
 
+class ObserverEventsLostWarning(UserWarning):
+    """Issued once at the end of a job run whose observers lost events (ITL-1556).
+
+    A ``StatusObserver`` and a ``LoggingObserver`` record run events as rows in a
+    database. A write that fails does not stop the run, whose results do not depend on
+    those rows: the failure is logged with its traceback when it happens, and the run
+    goes on. At the end of the run (``job.run()``, ``job.run_async()``) this warning
+    says how many events of each observer kind were not recorded and gives each kind's
+    first error. The run's ``RunSummary`` (returned by the run, kept as
+    ``job.last_run``) holds the same counts in ``lost_observer_events``. The run's
+    result and summary are complete and kept before the warning is issued.
+    """
+
+
 class SourceCheckFailedWarning(UserWarning):
     """A source could not be checked for new data at the start of a run (ITL-1102).
 
@@ -866,7 +972,7 @@ class OrcapodDatabaseContentWarning(UserWarning):
 
 
 class ProvisionalHashWarning(UserWarning):
-    """A value type or an operator was used whose identity is provisional.
+    """A provisional identity or feature was used.
 
     The library value types (``numpy.ndarray``, ``torch.Tensor``, pandas and polars
     ``DataFrame`` and ``Series``) are hashed and stored with formats that may still
@@ -883,15 +989,27 @@ class ProvisionalHashWarning(UserWarning):
     downstream of it, which are then computed again. The warning is issued once per
     operator per process, when the operator is constructed.
 
-    A provisional source (``orcapod.sources.PROVISIONAL_SOURCES``, ITL-1314; today
-    ``PollingSource``) has a default source id and a content hash that are not frozen
+    A provisional source (``orcapod.sources.PROVISIONAL_SOURCES``, ITL-1314)
+    has a default source id and a content hash that are not frozen
     with data context v1. The warning is issued once per source kind per process, when
     the source is constructed (also from a saved config).
+
+    A provisional side-effect pod (ITL-555) may change its identity, delivery rules,
+    and log layout in a later version. Stored tables at the pod and downstream may
+    move, and a delivery may be repeated once after an upgrade. Function pods configured
+    to take the invocation context (ITL-947) are also provisional, including their identity,
+    when they are called, and where their results are stored. Building a provisional pod or
+    loading a saved job or blueprint containing it warns once per pod kind per process.
 
     To silence it, call ``warnings.filterwarnings("ignore",
     category=ProvisionalHashWarning)`` after importing Orcapod. Python's ``-W`` option
     and ``PYTHONWARNINGS`` cannot name this class: they are read before installed
     packages can be imported.
+
+    Warning:
+        ``tags_as_data`` may change or be removed in a later version (ITL-1020).
+        A non-empty mapping warns once per route per process. Prefer a data-tag
+        at the source, or start with data and promote it to a data-tag if needed.
     """
 
 
@@ -927,6 +1045,28 @@ class SemiJoinIgnoredColumnWarning(UserWarning):
     (``map_data``, ``drop_data_columns``, ``select_data_columns``, or ``map_tags``
     for a tag), or call ``warnings.filterwarnings("ignore",
     category=SemiJoinIgnoredColumnWarning)``.
+    """
+
+
+class PolarsFilterWarning(UserWarning):
+    """A ``PolarsFilter`` was built: it can change the values it passes through.
+
+    ``PolarsFilter`` passes every column of its input through Polars, also the columns
+    its predicates do not read, and Polars does not hold every Arrow type exactly. The
+    known case: a ``date64`` value that is not at midnight comes back at midnight, with
+    no error (ITL-1296). A ``decimal256`` column, read by a predicate or not, makes
+    Polars panic: the filter raises ``pyo3_runtime.PanicException``, a
+    ``BaseException`` that ``except Exception`` does not catch, and returns no row.
+    ``PolarsFilter`` is not recommended. ``Filter``
+    (``stream.filter(...)``) is the operator to use: it chooses rows with an Arrow mask
+    and passes every value through as it is.
+
+    The warning is issued every time a ``PolarsFilter`` is built (the class, or
+    ``stream.polars_filter(...)``), not once per process, in addition to the
+    ``ProvisionalHashWarning`` of a provisional operator.
+
+    To silence it, call ``warnings.filterwarnings("ignore",
+    category=PolarsFilterWarning)`` after importing Orcapod.
     """
 
 

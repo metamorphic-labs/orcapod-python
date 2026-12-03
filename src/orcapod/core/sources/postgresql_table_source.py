@@ -18,12 +18,12 @@ from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-from orcapod.core.data_tags import TagOnlyColumns
 from typing_extensions import override
 
+from orcapod.core.data_tags import TagOnlyColumns
+from orcapod.core.sources.base import saved_tag_only_columns
 from orcapod.core.sources.db_table_source import DBTableSource
 from orcapod.core.sources.source_ids import joined_location
-from orcapod.core.sources.base import saved_tag_only_columns
 from orcapod.databases.postgresql_connector import PostgreSQLConnector
 from orcapod.protocols.db_connector_protocol import DBConnectorProtocol
 
@@ -150,7 +150,6 @@ class PostgreSQLTableSource(DBTableSource):
             accepted as a single column name. If ``None`` (default),
             the table's primary-key columns are used. Raises ``ValueError``
             if the table has no primary key and no explicit columns are given.
-        system_tag_columns: Additional system-level tag columns.
         record_id_columns: The key columns that identify a row; ``None``: the
             primary key (a table without one is refused); ``()``: the position.
         source_id: The source's name; its id is ``postgresql_table_v1:<name>``
@@ -182,7 +181,6 @@ class PostgreSQLTableSource(DBTableSource):
         dsn: str,
         table_name: str,
         tag_columns: str | Collection[str] | None = None,
-        system_tag_columns: Collection[str] = (),
         record_id_columns: str | Collection[str] | None = None,
         source_id: str | None = None,
         label: str | None = None,
@@ -191,7 +189,7 @@ class PostgreSQLTableSource(DBTableSource):
         *,
         tag_only_columns: TagOnlyColumns = (),
     ) -> None:
-        self._dsn = dsn  # store before try — needed by to_config even if super() raises
+        self._dsn = dsn
         connector = PostgreSQLConnector(
             dsn
         )  # outside try — if this raises, finally never runs
@@ -200,7 +198,6 @@ class PostgreSQLTableSource(DBTableSource):
                 connector,
                 table_name,
                 tag_columns=tag_columns,
-                system_tag_columns=system_tag_columns,
                 record_id_columns=record_id_columns,
                 source_id=source_id,
                 label=label,
@@ -273,13 +270,15 @@ class PostgreSQLTableSource(DBTableSource):
             connector.close()
 
     def to_config(self, db_registry=None) -> dict[str, Any]:
-        """Serialize source configuration to a JSON-compatible dict."""
-        # super().to_config() calls self._connector.to_config(), which reads only
-        # self._connector._dsn (a stored string) — safe even though the connector
-        # was closed after construction.
+        """Serialize the source using the connector's saved connection settings."""
         base = super().to_config()
-        base.pop("connector", None)
-        return {**base, "source_type": self.SOURCE_KIND, "dsn": self._dsn}
+        connector = base.pop("connector")
+        return {**base, "dsn": connector["dsn"]}
+
+    @classmethod
+    def config_for_resave(cls, config: dict[str, Any]) -> dict[str, Any]:
+        """Apply the connector's policy to the DSN stored directly on this source."""
+        return PostgreSQLConnector.config_for_resave(config)
 
     @classmethod
     def from_config(
@@ -300,7 +299,6 @@ class PostgreSQLTableSource(DBTableSource):
                 table_name=config["table_name"],
                 tag_columns=config.get("tag_columns"),
                 tag_only_columns=saved_tag_only_columns(config),
-                system_tag_columns=config.get("system_tag_columns", ()),
                 record_id_columns=config.get("record_id_columns"),
                 source_id=name,
                 label=config.get("label"),

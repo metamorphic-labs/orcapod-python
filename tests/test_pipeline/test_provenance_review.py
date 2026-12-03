@@ -19,15 +19,19 @@ together they also cover the review's list of missing coverage. The rules they h
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pyarrow as pa
 import pytest
+from typing_extensions import override
 
-from orcapod import PipelineJob, function_pod
+from orcapod import FunctionPod, PipelineJob, function_pod
+from orcapod.core.data_function import PythonDataFunction
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
-from orcapod.errors import ProvenanceInconsistencyError
+from orcapod.errors import InputValidationError, ProvenanceInconsistencyError
+from orcapod.protocols.core_protocols import DataFunctionProtocol
+from orcapod.types import Schema
 from orcapod.operators import (
     Batch,
     DropTagColumns,
@@ -194,7 +198,7 @@ def test_a_value_the_held_rows_do_not_hold_is_refused() -> None:
     changed = table.set_column(
         table.schema.get_field_index("x"), "x", pa.array([101, 104], pa.int64())
     )
-    vars(source)["_stream"] = ArrowTableStream(
+    vars(source)["_stream"] = ArrowTableStream._from_derived_table(
         changed, tag_columns=["k", "g"], data_context=stream.data_context
     )
     with pytest.raises(ProvenanceInconsistencyError):
@@ -432,7 +436,7 @@ def test_a_function_reading_a_source_refuses_a_changed_snapshot() -> None:
     changed = table.set_column(
         table.schema.get_field_index("x"), "x", pa.array([101], pa.int64())
     )
-    vars(source)["_stream"] = ArrowTableStream(
+    vars(source)["_stream"] = ArrowTableStream._from_derived_table(
         changed, tag_columns=["k", "g"], data_context=stream.data_context
     )
     with pytest.raises(ProvenanceInconsistencyError, match="not the input"):
@@ -1005,18 +1009,76 @@ def test_an_inner_list_of_nested_folds_traces_its_members() -> None:
     ]
 
 
-@function_pod(output_keys="_total")
-def underscored(x: int, y: int) -> int:
+@function_pod(output_keys="total")
+def total(x: int, y: int) -> int:
     return x + y
 
 
-def test_an_underscore_data_column_of_an_empty_run_is_a_data_column() -> None:
+@pytest.mark.parametrize("name", ["_total", "_content_hash", "__delta_rs_source"])
+def test_a_function_refuses_a_reserved_output_name_at_definition(name: str) -> None:
+    with pytest.raises(InputValidationError, match=repr(name)):
+        function_pod(output_keys=name)(total_for_reserved_output)
+
+
+def total_for_reserved_output(x: int, y: int) -> int:
+    return x + y
+
+
+def _pair_for_reserved_outputs(x: int, y: int) -> tuple[int, int]:
+    return x, y
+
+
+@pytest.mark.parametrize(
+    "outputs", [("_foo", "_content_hash"), ("_content_hash", "_foo")]
+)
+def test_public_function_pod_validates_custom_declared_outputs(
+    outputs: tuple[str, str],
+) -> None:
+    class CustomFunction(PythonDataFunction):
+        @property
+        @override
+        def output_data_schema(self) -> Schema:
+            return Schema(dict.fromkeys(outputs, int))
+
+    custom = cast(
+        object,
+        CustomFunction(_pair_for_reserved_outputs, output_keys=["left", "right"]),
+    )
+    assert isinstance(custom, DataFunctionProtocol)
+    with pytest.raises(InputValidationError, match="'_content_hash'.*'_foo'"):
+        _ = FunctionPod(data_function=custom)
+
+
+@pytest.mark.parametrize("missing_callable", [False, True], ids=["importable", "proxy"])
+@pytest.mark.parametrize("saved_form", ["keys", "schema", "both"])
+def test_saved_function_pod_refuses_reserved_outputs(
+    missing_callable: bool, saved_form: str
+) -> None:
+    config = FunctionPod.from_fn(
+        _pair_for_reserved_outputs, ["left", "right"]
+    ).to_config()
+    function_config = config["data_function"]["config"]
+    if saved_form in ("keys", "both"):
+        function_config["output_keys"] = ["_foo", "_content_hash"]
+    if saved_form in ("schema", "both"):
+        output_schema = function_config["output_data_schema"]
+        function_config["output_data_schema"] = {
+            "_foo": output_schema["left"],
+            "_content_hash": output_schema["right"],
+        }
+    if missing_callable:
+        function_config["callable_name"] = "unavailable_function"
+    with pytest.raises(InputValidationError, match="'_content_hash'.*'_foo'"):
+        FunctionPod.from_config(config, fallback_to_proxy=missing_callable)
+
+
+def test_a_data_column_of_an_empty_run_is_a_data_column() -> None:
     source = table_source(rows_kgxy(("a", "1", 1, 2)), TWO_BY_TWO, ["k", "g"], "src")
     job = PipelineJob(name="under", database=InMemoryArrowDatabase())
     with job:
-        underscored.pod(Filter({"x": 999})(source), label="sums")
+        total.pod(Filter({"x": 999})(source), label="sums")
     job.run()
-    empty = job.nodes["sums"].trace({"k": "a", "g": "1"}, "_total")
+    empty = job.nodes["sums"].trace({"k": "a", "g": "1"}, "total")
     assert (empty.status, empty.matched) == ("no_match", 0)
     with pytest.raises(ValueError, match="not a data column"):
         job.nodes["sums"].trace({"k": "a", "g": "1"}, "k")
@@ -1200,7 +1262,7 @@ def test_a_held_token_that_contradicts_the_mapping_raises() -> None:
         "_source_x",
         pa.array(["s::row_0::y"], pa.large_string()),
     )
-    vars(node)["_cached_output_stream"] = ArrowTableStream(
+    vars(node)["_cached_output_stream"] = ArrowTableStream._from_derived_table(
         changed, tag_columns=["k", "g"]
     )
     with pytest.raises(ProvenanceInconsistencyError, match="another column"):
@@ -1358,7 +1420,7 @@ def test_a_selection_token_that_contradicts_the_operator_raises(
         table.schema.field(at),
         pa.array(["a::row_0::y[0]"], table.schema.field(at).type),
     )
-    vars(node)["_cached_output_stream"] = ArrowTableStream(
+    vars(node)["_cached_output_stream"] = ArrowTableStream._from_derived_table(
         changed, tag_columns=["k", "i"], data_context=held.data_context
     )
     with pytest.raises(ProvenanceInconsistencyError):
@@ -1595,7 +1657,7 @@ def test_a_merged_key_token_is_verified() -> None:
         table.schema.field(at),
         pa.array(["a::row_0::k"], table.schema.field(at).type),
     )
-    vars(node)["_cached_output_stream"] = ArrowTableStream(
+    vars(node)["_cached_output_stream"] = ArrowTableStream._from_derived_table(
         changed,
         tag_columns=["k", "i"],
         data_tags=["k", "i"],
@@ -2185,8 +2247,8 @@ EXPECTED_MARKS = {
 
 def _run_after_a1(database: Any, mode: str) -> PipelineJob:
     """A first run stores a1's scores; the job over every trial then runs in ``mode``,
-    so a2 trial 1 (a1 trial 1's input) reuses a stored result on either orchestrator
-    (the async one runs equal inputs of one run concurrently: both compute)."""
+    so a2 trial 1 (a1 trial 1's input) reuses an earlier run's result on either
+    orchestrator."""
     _ = _trials_job(database, TRIALS[:2]).run()
     job = _trials_job(database)
     run(job, mode)
@@ -2202,9 +2264,8 @@ def test_marks_of_equal_inputs_in_one_async_run_follow_their_records() -> None:
     """In one async run, a1 trial 1 and a2 trial 1 have equal inputs. Which of them
     computes and which reuses follows arrival order (ITL-1437), so it is not asserted.
     What is guaranteed: each row's mark is what its own stored record says
-    (FunctionRun.computed_here), at least one of them computed (both may: async
-    execution can record the two copies separately, ITL-1433), and a trace of several
-    rows merges their marks per node."""
+    (FunctionRun.computed_here), one computed and the other reused, and a trace of
+    several rows merges their marks per node."""
     job = _trials_job(InMemoryArrowDatabase())
     run(job, "async")
     scores = job.nodes["scores"]
@@ -2230,7 +2291,7 @@ def test_marks_of_equal_inputs_in_one_async_run_follow_their_records() -> None:
         assert run_.computed_here is stored[(animal, 1)]
         assert dict(trace.highlight().marks) == {"scores": mark({stored[(animal, 1)]})}
         runs[animal] = run_
-    assert True in {runs["a1"].computed_here, runs["a2"].computed_here}
+    assert {runs["a1"].computed_here, runs["a2"].computed_here} == {True, False}
     # The union over both rows merges their marks.
     both = scores.trace({"trial": 1}, "score")
     assert both.matched == 2
@@ -2705,7 +2766,7 @@ def test_a_full_id_asks_about_that_id_only_in_a_slot_of_several(
 
     a, b = feed("tenant:a", 1, 10), feed("tenant:b", 2, 20)
     tables = [s.as_table(columns={"source": True, "system_tags": True}) for s in (a, b)]
-    mixed = ArrowTableStream(
+    mixed = ArrowTableStream._from_derived_table(
         pa.concat_tables(tables), tag_columns=["rid"], label="mixed"
     )
     store = DeltaTableDatabase(tmp_path / "db")
@@ -2759,7 +2820,7 @@ def test_a_label_that_is_one_of_its_slots_ids_is_refused(
     a, b = feed("tenant:a", 1, 10), feed("tenant:b", 2, 20)
     slot = a.source_id if overlap else "slot"
     tables = [s.as_table(columns={"source": True, "system_tags": True}) for s in (a, b)]
-    mixed = ArrowTableStream(
+    mixed = ArrowTableStream._from_derived_table(
         pa.concat_tables(tables), tag_columns=["rid"], label="mixed"
     )
     store = DeltaTableDatabase(tmp_path / "db")
@@ -2893,7 +2954,11 @@ def test_repeated_identical_inputs_before_a_batch_never_trace_wrongly(
                 label="f",
             )
         )
-    job.bind(sources={"slot": ArrowTableStream(repeated, tag_columns=["k"])})
+    job.bind(
+        sources={
+            "slot": ArrowTableStream._from_derived_table(repeated, tag_columns=["k"])
+        }
+    )
     run(job, mode)
     batches = job.nodes["Batch"].as_table().to_pylist()
     assert sorted(k for b in batches for k in b["k"]) == sorted(order)
@@ -3111,7 +3176,7 @@ def test_a_folded_list_needs_one_element_per_member() -> None:
     longer = pa.array(
         [v + [0.5] for v in table.column(at).to_pylist()], table.schema.field(at).type
     )
-    vars(node)["_cached_output_stream"] = ArrowTableStream(
+    vars(node)["_cached_output_stream"] = ArrowTableStream._from_derived_table(
         table.set_column(at, table.schema.field(at), longer),
         tag_columns=["animal"],
         data_context=held.data_context,
@@ -3453,7 +3518,8 @@ def test_a_direct_source_entry_token_must_name_its_own_record(
         return [
             {
                 name: value.replace("::row_0::", "::row_9::")
-                if name.startswith(constants.SOURCE_PREFIX) and isinstance(value, str)
+                if name.startswith(constants.INPUT_SOURCE_PREFIX)
+                and isinstance(value, str)
                 else value
                 for name, value in entry.items()
             }
@@ -3577,7 +3643,8 @@ def test_a_stored_token_naming_an_absent_column_is_refused(
         return [
             {
                 name: value.replace("::x", "::ghost")
-                if name.startswith(constants.SOURCE_PREFIX) and isinstance(value, str)
+                if name.startswith(constants.INPUT_SOURCE_PREFIX)
+                and isinstance(value, str)
                 else value
                 for name, value in entry.items()
             }
@@ -3600,7 +3667,7 @@ def test_a_stored_token_must_be_the_source_rows_own_token_for_its_column(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A function over a source with two inputs, x=10 and z=20 in one record: a
-    stored _source_x token changed to name z in that same record (record, input
+    stored _input_source_x token changed to name z in that same record (record, input
     hash and column all exist) is refused, never traced as x's input; a record whose
     x is null still traces both inputs, x to its null cell."""
     from orcapod.pipeline import provenance
@@ -3625,7 +3692,7 @@ def test_a_stored_token_must_be_the_source_rows_own_token_for_its_column(
     real = provenance._entries_for
 
     def swapped(*args: Any, **kwargs: Any) -> Any:
-        x_token = constants.SOURCE_PREFIX + "x"
+        x_token = constants.INPUT_SOURCE_PREFIX + "x"
         return [
             {
                 **entry,

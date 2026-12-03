@@ -116,7 +116,7 @@ def without_input_meta(
         columns={"source": True, "system_tags": True, "context": True}
     )
     tag_columns = stream.keys()[0]
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         without_meta_columns(table, tag_columns),
         tag_columns=tag_columns,
         # A data-tag (ITL-1023) keeps its data role.

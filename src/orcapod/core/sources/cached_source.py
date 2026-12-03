@@ -4,23 +4,33 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 from collections.abc import Iterator
-from typing import Any, ClassVar, TYPE_CHECKING
+from typing import Any, ClassVar, TYPE_CHECKING, cast
 
 import pyarrow as pa
 from typing_extensions import override
 
 from orcapod import contexts
 from orcapod.core.data_tags import stream_data_tags
+from orcapod.core.output_bindings import (
+    binding_checked_rows,
+    bindings_changed,
+    capture_output_bindings,
+    identity_lock,
+    require_current_bindings,
+)
 from orcapod.config import OrcapodConfig
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.source_ids import parse_source_id
-from orcapod.core.sources.stream_builder import require_supported_nullable_types
+from orcapod.core.sources.stream_builder import (
+    require_supported_nullable_types,
+    _source_stream,
+    validate_source_table,
+)
 from orcapod.errors import (
     CachedSourceIdMismatchError,
     InputValidationError,
     UnstorableColumnError,
 )
-from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.core.streams.base import (
     typed_arrow_schemas,
     check_head_size,
@@ -42,14 +52,24 @@ from orcapod.contexts.stored import (
     report_rows_of_other_data_contexts,
     with_data_context,
 )
-from orcapod.protocols.core_protocols import DataProtocol, SourceProtocol, TagProtocol
+from orcapod.protocols.core_protocols import (
+    DataProtocol,
+    SourceProtocol,
+    StreamProtocol,
+    TagProtocol,
+)
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.system_constants import SOURCE_DB_SCHEMA_VERSION, constants
 from orcapod.types import ColumnConfig, Schema
 from orcapod.utils import schema_utils
 
+from orcapod.semantic_types._schema_conversion import arrow_schema_for_types
+
 if TYPE_CHECKING:
+    from orcapod.core.streams.arrow_table_stream import ArrowTableStream
     from orcapod.protocols.database_protocols import DatabaseRegistryProtocol
+    from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
+    from orcapod.types import ContentHash
 
 logger = logging.getLogger(__name__)
 
@@ -152,6 +172,9 @@ class CachedSource(RootSource):
         # built; ``None`` before a build. A cache shared with another source can hold
         # rows this source has not presented yet (ITL-1102).
         self._presented_hashes: set[bytes] | None = None
+        self._source_bindings = capture_output_bindings(source)
+        self._active_cache_path: tuple[str, ...] | None = None
+        self._previous_cache_paths: set[tuple[str, ...]] = set()
 
     # -------------------------------------------------------------------------
     # Serialization
@@ -195,6 +218,27 @@ class CachedSource(RootSource):
         }
 
     @classmethod
+    def config_for_resave(cls, config: dict[str, Any]) -> dict[str, Any]:
+        """Apply the save policies of the retained source and cache database."""
+        from orcapod.pipeline.serialization import (
+            database_config_for_resave,
+            source_config_for_resave,
+        )
+
+        saved = dict(config)
+        inner = config.get("inner_source")
+        if isinstance(inner, dict):
+            saved["inner_source"] = source_config_for_resave(
+                cast("dict[str, Any]", inner), block="inner_source"
+            )
+        cache = config.get("cache_database")
+        if isinstance(cache, dict):
+            saved["cache_database"] = database_config_for_resave(
+                cast("dict[str, Any]", cache), block="cache_database"
+            )
+        return saved
+
+    @classmethod
     def from_config(
         cls,
         config: dict[str, Any],
@@ -222,6 +266,8 @@ class CachedSource(RootSource):
             resolve_source_from_config,
         )
 
+        # An invalid saved config cannot fall back to a proxy that replays its cache.
+        cls._require_no_saved_system_tags(config)
         cache_db_ref = config["cache_database"]
         if isinstance(cache_db_ref, str):
             if db_registry is None:
@@ -255,8 +301,29 @@ class CachedSource(RootSource):
     # Identity — delegate to wrapped source
     # -------------------------------------------------------------------------
 
+    @property
+    @override
+    def _content_hash_depends_on_bindings(self) -> bool:
+        """Use the live memo whenever the wrapped preimage may follow a binding."""
+        if isinstance(self._source, RootSource):
+            return self._source._content_hash_depends_on_bindings
+        return True
+
     def identity_structure(self) -> Any:
         return self._source.identity_structure()
+
+    @override
+    def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
+        """Reuse a polling delegate's preimage digest during a chain read."""
+        if type(self) is CachedSource:
+            if hasher is None:
+                hasher = self.data_context.semantic_hasher
+            cached = memoized_polling_content_hash(self, hasher)
+            if cached is not None:
+                return cached
+        with identity_lock:
+            self._refresh_source_bindings()
+            return super().content_hash(hasher)
 
     @property
     def source_id(self) -> str:
@@ -267,6 +334,34 @@ class CachedSource(RootSource):
     def source_name(self) -> str:
         """The name part of the wrapped source's source id."""
         return parse_source_id(self._source.source_id).name
+
+    @property
+    @override
+    def _resolved_key_columns(self) -> tuple[str, ...] | None:
+        """The wrapped source's key columns, or ``None`` when it is not a root source."""
+        if isinstance(self._source, RootSource):
+            return self._source._resolved_key_columns
+        return None
+
+    @override
+    def _identity_pipeline_hash(self, hasher: SemanticHasherProtocol) -> ContentHash:
+        """Use the wrapped source's schema guard before inspecting cached structure."""
+        if isinstance(self._source, RootSource) and schema_requires_io(
+            self._source, ColumnConfig()
+        ):
+            return self._source._identity_pipeline_hash(hasher)
+        return super()._identity_pipeline_hash(hasher)
+
+    @override
+    def _identity_node_pipeline_hash(
+        self, hasher: SemanticHasherProtocol
+    ) -> ContentHash:
+        """Use the wrapped source's pending structure until its schema is known."""
+        if isinstance(self._source, RootSource) and schema_requires_io(
+            self._source, ColumnConfig()
+        ):
+            return self._source._identity_node_pipeline_hash(hasher)
+        return super()._identity_node_pipeline_hash(hasher)
 
     def _compute_arrow_schemas(self) -> "tuple[pa.Schema, pa.Schema]":
         """The wrapped source's Arrow schemas: the cache stores that source's rows."""
@@ -296,7 +391,7 @@ class CachedSource(RootSource):
     def cache_path(self) -> tuple[str, ...]:
         """Cache table path: scoped to the source's content hash, then the layout version.
 
-        The layout version (``sdb_v1``) is always the last component, also when an
+        The layout version (``sdb_v2``) is always the last component, also when an
         explicit ``cache_path`` was given.
         """
         return self._unversioned_cache_path + (SOURCE_DB_SCHEMA_VERSION,)
@@ -307,8 +402,8 @@ class CachedSource(RootSource):
         Without an explicit ``cache_path`` the path holds a hash that can differ between
         builds, so caches of another layout are looked for anywhere under
         ``<cache_path_prefix>/source`` (ITL-954): those are caches of any source stored
-        there, and they are reported without a number of rows. They are not read and
-        are left unchanged.
+        there, and they are reported without a number of rows. With an explicit path,
+        list the layouts under that path. Older layouts are left untouched.
         """
         if self._stale_tables_checked:
             return
@@ -316,7 +411,7 @@ class CachedSource(RootSource):
         account_for_stale_tables(
             find_stale_tables(
                 self._cache_database,
-                name_path=None
+                name_path=self._unversioned_cache_path
                 if self._explicit_cache_path is not None
                 else self._cache_path_prefix + ("source",),
             ),
@@ -349,6 +444,11 @@ class CachedSource(RootSource):
         """The source this cache reads and keeps the rows of."""
         return self._source
 
+    @property
+    def live_source_inputs(self) -> tuple[StreamProtocol, ...]:
+        """A cache can read its wrapped source live."""
+        return (self._source,)
+
     def _live_records(self) -> pa.Table:
         """Read the wrapped source's rows, each with its record hash in front.
 
@@ -363,7 +463,7 @@ class CachedSource(RootSource):
         live_table = self._source.as_table(
             columns={"source": True, "system_tags": True, "meta": True}
         )
-        require_supported_nullable_types(live_table.schema)
+        validate_source_table(live_table)
         live_table = live_table.drop(
             [
                 name
@@ -392,29 +492,56 @@ class CachedSource(RootSource):
             pa.array(record_hashes, type=pa.large_binary()),
         )
 
-    def _ingest_live_data(self) -> None:
-        """Fetch live data from the source and store new rows in the cache.
-
-        Raises if the source cannot provide data (e.g. an unbound
-        ``SourceProxy``).
-        """
+    def _ingest_live_data(self) -> pa.Table | None:
+        """Store the live rows, or return them directly if an old binding owns the path."""
+        self._refresh_source_bindings()
+        bindings = self._source_bindings
         seen = self._source_modified_time()
-        # Before the wrapped source's rows are read: a cache of another source id is
-        # refused without reading or writing any row (ITL-1425).
+        # A cache of another source id is refused before reading the source.
         self._require_rows_of_this_source()
         live_with_hash = self._live_records()
-        # Store in DB with hash as record ID (skip_duplicates deduplicates).
-        # The data context column is appended after the record hashes are computed:
-        # it names the generation of hashing that produced them and is not hashed.
-        self._account_for_stale_tables()
-        self._cache_database.add_records(
-            self.cache_path,
-            with_data_context(live_with_hash, self.data_context_key),
-            record_id_column=self.HASH_COLUMN_NAME,
-            skip_duplicates=True,
-        )
-        self._cache_database.flush()
-        self._source_seen = seen
+        # The context names the hashing generation and is added after row hashing.
+        records = with_data_context(live_with_hash, self.data_context_key)
+        with identity_lock:
+            require_current_bindings(bindings)
+            path = self._cache_path_for_io()
+            if path is not None:
+                self._account_for_stale_tables()
+                self._cache_database.add_records(
+                    path,
+                    records,
+                    record_id_column=self.HASH_COLUMN_NAME,
+                    skip_duplicates=True,
+                )
+                self._cache_database.flush()
+            self._source_seen = seen
+        return records if path is None else None
+
+    def _refresh_source_bindings(self) -> bool:
+        """Forget the cached view when the wrapped source's binding changes."""
+        if not bindings_changed(self._source_bindings):
+            return False
+        with identity_lock:
+            if not bindings_changed(self._source_bindings):
+                return False
+            self._source_bindings = capture_output_bindings(self._source)
+            if self._active_cache_path is not None:
+                self._previous_cache_paths.add(self._active_cache_path)
+                self._active_cache_path = None
+            self._cached_stream = None
+            self._presented_hashes = None
+            self._source_seen = None
+            self._source_ids_checked = False
+            self._invalidate_content_hash_cache()
+            self._update_modified_time()
+            return True
+
+    @property
+    @override
+    def last_modified(self) -> datetime | None:
+        """When the cached view or its binding last changed."""
+        self._refresh_source_bindings()
+        return super().last_modified
 
     def _source_modified_time(self) -> datetime | None:
         """The wrapped source's modified time, or ``None`` if it has none."""
@@ -423,9 +550,7 @@ class CachedSource(RootSource):
     def _cached_record_hashes(self) -> set[bytes]:
         """The record hashes of the rows cached under the current data context."""
         self._account_for_stale_tables()
-        records = self._cache_database.get_all_records(
-            self.cache_path, record_id_column=self.HASH_COLUMN_NAME
-        )
+        records = self._read_cache_table()
         if records is None:
             return set()
         records = keep_rows_of_data_context(records, self.data_context_key)
@@ -471,15 +596,16 @@ class CachedSource(RootSource):
             CachedSourceIdMismatchError: If the cache holds rows of another source
                 id; raised before the wrapped source is checked (ITL-1425).
         """
+        rebound = self._refresh_source_bindings()
         if not isinstance(self._source, RootSource):
-            return False
+            return rebound
         # The cache first: a cache of another source id is refused before the
         # wrapped source is checked or read (ITL-1425).
         self._require_rows_of_this_source()
         _ = self._source.check_for_new_data()
         seen = self._source_modified_time()
         if seen == self._source_seen:
-            return False
+            return rebound
         live = self._live_records().column(self.HASH_COLUMN_NAME).to_pylist()
         # The next read presents the cache's rows and the live rows together (the
         # cache keeps every row any source sharing it wrote).
@@ -490,10 +616,34 @@ class CachedSource(RootSource):
         gains = not ({h for h in live if h is not None} | cached) <= presented
         self._source_seen = seen
         if not gains:
-            return False
+            return rebound
         self._cached_stream = None
         self._update_modified_time()
         return True
+
+    def _cache_path_for_io(self) -> tuple[str, ...] | None:
+        """Use live rows when a fixed path would mix two bindings in storage."""
+        path = self.cache_path
+        if path in self._previous_cache_paths:
+            return None
+        if self._source_bindings:
+            self._active_cache_path = path
+        return path
+
+    def _read_cache_table(self) -> pa.Table | None:
+        """Read and validate the physical cache before using any of its columns."""
+        self._refresh_source_bindings()
+        path = self._cache_path_for_io()
+        if path is None:
+            return None
+        records = self._cache_database.get_all_records(
+            path, record_id_column=self.HASH_COLUMN_NAME
+        )
+        return (
+            None
+            if records is None
+            else validate_source_table(records, stored_cache=True)
+        )
 
     def _read_cached_records(self) -> "pa.Table | None":
         """Read the cached rows written under the current data context.
@@ -526,12 +676,19 @@ class CachedSource(RootSource):
             InputValidationError: If a cached column reads back as another Arrow type.
         """
         self._account_for_stale_tables()
-        records = self._cache_database.get_all_records(
-            self.cache_path, record_id_column=self.HASH_COLUMN_NAME
-        )
+        records = self._read_cache_table()
         if records is None:
             return None
-        require_supported_nullable_types(records.schema)
+        try:
+            schema_utils.require_stored_stream_column_names(
+                records.column_names,
+                (self.HASH_COLUMN_NAME, constants.DATA_CONTEXT_COL),
+            )
+        except InputValidationError as exc:
+            location = "/".join(self._cache_database.base_path + self.cache_path)
+            raise InputValidationError(
+                f"{exc} Stored stream table: {location}"
+            ) from exc
         stored_rows = records.num_rows
         records = keep_rows_of_data_context(records, self.data_context_key)
         if records.num_rows < stored_rows and not self._skipped_rows_reported:
@@ -559,9 +716,7 @@ class CachedSource(RootSource):
         """
         if self._source_ids_checked:
             return
-        records = self._cache_database.get_all_records(
-            self.cache_path, record_id_column=self.HASH_COLUMN_NAME
-        )
+        records = self._read_cache_table()
         if records is None:
             return
         self._require_source_ids(
@@ -609,15 +764,17 @@ class CachedSource(RootSource):
         already stored in the cache database.  If the cache is empty, an
         empty stream is returned.
         """
+        stored = None
         try:
-            self._ingest_live_data()
+            stored = self._ingest_live_data()
         except NotImplementedError:
             logger.info(
                 "Inner source %r cannot provide data; serving from cache only.",
                 self._source.source_id,
             )
 
-        stored = self._read_cached_records_with_hashes()
+        if stored is None:
+            stored = self._read_cached_records_with_hashes()
         if stored is None:
             self._presented_hashes = set()
             all_records = self._empty_table()
@@ -633,8 +790,9 @@ class CachedSource(RootSource):
 
         tag_keys = self._source.keys()[0]
         # Cached rows are this source's: give them its data context, not the default.
-        return ArrowTableStream(
+        return _source_stream(
             all_records,
+            self.data_context.type_converter,
             tag_columns=tag_keys,
             data_context=self.data_context,
             data_tags=stream_data_tags(self._source),
@@ -681,7 +839,7 @@ class CachedSource(RootSource):
         merged = dict(tag_schema)
         merged.update(data_schema)
         type_converter = self.data_context.type_converter
-        arrow_schema = type_converter.python_schema_to_arrow_schema(merged)
+        arrow_schema = arrow_schema_for_types(type_converter, merged)
         require_supported_nullable_types(arrow_schema)
         return pa.Table.from_pylist([], schema=arrow_schema)
 
@@ -700,10 +858,14 @@ class CachedSource(RootSource):
 
     def _ensure_stream(self) -> None:
         """Build the merged stream on first access, or rebuild if source is stale."""
+        self._refresh_source_bindings()
         if self._cached_stream is not None and self.is_stale:
             self._cached_stream = None
         if self._cached_stream is None:
-            self._cached_stream = self._build_merged_stream()
+            bindings = self._source_bindings
+            stream = self._build_merged_stream()
+            require_current_bindings(bindings)
+            self._cached_stream = stream
             self._update_modified_time()
 
     def clear_cache(self) -> None:
@@ -713,7 +875,9 @@ class CachedSource(RootSource):
     def iter_data(self) -> Iterator[tuple[TagProtocol, DataProtocol]]:
         self._ensure_stream()
         assert self._cached_stream is not None
-        return self._cached_stream.iter_data()
+        return binding_checked_rows(
+            self._cached_stream.iter_data(), self._source_bindings
+        )
 
     def as_table(
         self,
@@ -731,9 +895,7 @@ class CachedSource(RootSource):
         See ``typed_zero_row_table``; neither the cache nor the source is read.
         """
         table = typed_zero_row_table(self._source)
-        if table is not None:
-            require_supported_nullable_types(table.schema)
-        return table
+        return None if table is None else validate_source_table(table)
 
     def _schema_requires_io(self, config: ColumnConfig) -> bool:
         """Whether reading the schema with ``config`` would poll: as for the wrapped source."""
@@ -755,10 +917,13 @@ class CachedSource(RootSource):
         wrapped source's own reason when it has none to give).
         """
         check_head_size(n)
-        if self._cached_stream is not None and not self.is_stale:
-            return head_of(
-                self._cached_stream.head(n, columns=columns, all_info=all_info), self
-            )
+        # is_stale can discard the cached stream while refreshing its binding.
+        if (
+            self._cached_stream is not None
+            and not self.is_stale
+            and (stream := self._cached_stream) is not None
+        ):
+            return head_of(stream.head(n, columns=columns, all_info=all_info), self)
         wrapped = head_of(
             self._source.head(0, columns=columns, all_info=all_info), self
         )
@@ -779,3 +944,24 @@ class CachedSource(RootSource):
     ) -> "pa.Table | None":
         """Retrieve the cached records that the current Arrow hasher wrote."""
         return self._read_cached_records()
+
+
+def memoized_polling_content_hash(
+    stream: StreamProtocol,
+    hasher: SemanticHasherProtocol,
+    wrapper_digest: ContentHash | None = None,
+) -> ContentHash | None:
+    """Read a digest from transparent wrappers around a built-in polling source."""
+    from orcapod.core.sources.polling_source import PollingSource
+
+    digest = wrapper_digest
+    while type(stream) is CachedSource:
+        if digest is None:
+            digest = stream._content_hash_cache.get(hasher.hasher_id)
+        stream = stream._source
+    if type(stream) is not PollingSource:
+        return None
+    stream._note_provisional_identity_use()
+    if digest is None:
+        digest = stream._content_hash_cache.get(hasher.hasher_id)
+    return digest

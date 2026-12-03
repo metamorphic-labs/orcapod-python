@@ -1,7 +1,7 @@
 """SpiralDBTableSource copies named key columns into data as rows are read (ITL-996).
 
 Runs against the disk-backed pyspiral fake, whose ``scan_log`` records every scan a source
-opens. The ``spike`` table mirrors the EDI ``spike_event`` table: its key holds
+opens. The synthetic ``spike`` table has a composite key with
 ``timestamp`` before ``unit_id``, and it is read 2 rows per batch.
 """
 
@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import warnings
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast
 
@@ -17,13 +19,26 @@ import pytest
 
 from orcapod import PipelineJob, function_pod
 from orcapod.databases import DeltaTableDatabase
-from orcapod.errors import InputValidationError, SourceTooLargeError
+from orcapod.errors import (
+    InputValidationError,
+    ProvisionalHashWarning,
+    SourceTooLargeError,
+)
 from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
 from orcapod.pipeline.serialization import resolve_source_from_config
-from orcapod.sources import SpiralDBTableSource
+from orcapod.sources import DerivedSource, SpiralDBTableSource
+from orcapod.utils.provisional import (
+    recording_provisional_uses,
+    reset_provisional_use_warnings,
+)
+from tests.test_core.sources.test_provisional_sources import AS_DATA, _ran_job
 from tests.test_databases import fake_spiral_sdk
 
-_PROJECT = "edi-sample"
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:tags_as_data is provisional:orcapod.errors.ProvisionalHashWarning"
+)
+
+_PROJECT = "example-project"
 _KEYS = pa.schema(
     [
         pa.field("subject_id", pa.string()),
@@ -75,6 +90,43 @@ def _source(**kwargs: Any) -> SpiralDBTableSource:
     """Return a source over the ``spike`` table, its tags plain as in v0.3 (ITL-1023)."""
     kwargs.setdefault("tag_only_columns", True)
     return SpiralDBTableSource(_PROJECT, "spike", **kwargs)
+
+
+@pytest.fixture()
+def fresh_process() -> Iterator[None]:
+    """Start with the once-per-process warnings unused."""
+    reset_provisional_use_warnings()
+    yield
+    reset_provisional_use_warnings()
+
+
+def test_only_nonempty_mappings_warn_once_per_route(
+    project, fresh_process: None
+) -> None:
+    job = _ran_job()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ProvisionalHashWarning)
+        origin = _source()
+        _ = _source(tags_as_data={})
+        assert not any(w.category is ProvisionalHashWarning for w in caught)
+        with recording_provisional_uses() as used:
+            _ = _source(tags_as_data=_COPY)
+            _ = _source(tags_as_data={"unit_id": "unit"})
+        assert used == set()
+        _ = DerivedSource(origin, tags_as_data=_COPY, source_id="derived")
+        _ = job.nodes["total"].as_source(tags_as_data=AS_DATA, source_id="total")
+        _ = job.nodes["picked"].as_source(tags_as_data=AS_DATA, source_id="picked")
+
+    spiral_feature, identity, derived_feature, node_feature = [
+        str(w.message) for w in caught if w.category is ProvisionalHashWarning
+    ]
+    assert spiral_feature.startswith("tags_as_data is provisional")
+    assert spiral_feature.endswith("Used via SpiralDBTableSource.")
+    assert identity.startswith("DerivedSource is provisional")
+    assert derived_feature.startswith("tags_as_data is provisional")
+    assert derived_feature.endswith("Used via DerivedSource.")
+    assert node_feature.startswith("tags_as_data is provisional")
+    assert node_feature.endswith("Used via node.as_source().")
 
 
 def _column(name: str, table: pa.Table) -> list[Any]:

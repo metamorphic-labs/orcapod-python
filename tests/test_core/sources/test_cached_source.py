@@ -14,11 +14,14 @@ Tests for CachedSource covering:
 
 from __future__ import annotations
 
+from pathlib import Path
+
+
 import pyarrow as pa
 import pytest
 
-from orcapod.core.sources import ArrowTableSource, CachedSource
-from orcapod.databases import InMemoryArrowDatabase
+from orcapod.core.sources import ArrowTableSource, CachedSource, CSVSource
+from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.protocols.hashing_protocols import PipelineElementProtocol
 from orcapod.system_constants import constants
@@ -98,7 +101,7 @@ class TestCachedSourceCachePath:
         # The whole component: a labelled hash ("node:semantic_v1:...") must fail.
         assert path[-2] == f"node:{simple_source.content_hash().to_hex()}"
         # The layout version is always the last component (ITL-944).
-        assert path[-1] == "sdb_v1"
+        assert path[-1] == "sdb_v2"
 
     def test_cache_path_prefix(self, simple_source, db):
         prefix = ("my_project", "v1")
@@ -503,7 +506,7 @@ class TestCachedSourceWithSourceProxy:
         loaded = CachedSource(
             source=proxy,
             cache_database=db,
-            # An explicit cache_path excludes the layout component (sdb_v1).
+            # An explicit cache_path excludes the layout component (sdb_v2).
             cache_path=cached.cache_path[:-1],
         )
         # A cache presents its wrapped source's id (ITL-1425).
@@ -562,7 +565,7 @@ class TestCachedSourceWithSourceProxy:
         loaded = CachedSource(
             source=proxy,
             cache_database=db,
-            # An explicit cache_path excludes the layout component (sdb_v1).
+            # An explicit cache_path excludes the layout component (sdb_v2).
             cache_path=cached.cache_path[:-1],
         )
         assert loaded.source_id == cached.source_id == source.source_id
@@ -619,3 +622,28 @@ class TestCachedConvenienceMethod:
         # Same column names and row count
         assert set(original_table.column_names) == set(cached_table.column_names)
         assert original_table.num_rows == cached_table.num_rows
+
+
+@pytest.mark.parametrize("location", ["wrapper", "inner"])
+def test_cached_source_refuses_saved_system_tags_before_replaying_old_rows(
+    tmp_path: Path, location: str
+) -> None:
+    csv_path = tmp_path / "data.csv"
+    csv_path.write_text("k,x,rev\n1,10,old\n")
+    source = CSVSource(
+        str(csv_path),
+        tag_columns=["k"],
+        tag_only_columns=True,
+        source_id="stable",
+    )
+    database = DeltaTableDatabase(tmp_path / "cache")
+    cache = CachedSource(source, database)
+    assert cache.as_table()["x"].to_pylist() == [10]
+    config = cache.to_config()
+    legacy_config = config if location == "wrapper" else config["inner_source"]
+    legacy_config["system_tag_columns"] = ["rev"]
+    csv_path.write_text("k,x,rev\n1,99,current\n")
+
+    with pytest.raises(ValueError, match=r"system_tag_columns.*rev"):
+        reopened = CachedSource.from_config(config)
+        assert reopened.as_table()["x"].to_pylist() != [10], "replayed the old cache"

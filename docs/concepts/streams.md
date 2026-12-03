@@ -66,6 +66,12 @@ print(dict(tag_schema))   # {'subject_id': <class 'str'>}
 print(dict(data_schema))  # {'age': <class 'int'>, 'weight': <class 'float'>}
 ```
 
+The Python schema distinguishes a nullable whole column as `T | None`. A Python
+container annotation leaves nested fields nullable in the Arrow schema in data
+context v1. For example, `list[int]` can describe a column whose items include
+`None`. Inspect `as_table().schema` for explicit nested Arrow flags, which streams
+preserve and include in their Arrow identity.
+
 ### `keys()`
 
 Returns column names as `(tag_keys, data_keys)`:
@@ -218,6 +224,12 @@ side-effect stream outside a job delivers its side effects again (its `head()` s
 a polling source polls again and a `SpiralDBTableSource` reads its whole table again. A view never asks its stream for more columns, because for those
 streams asking again is not a read.
 
+!!! warning "Provisional"
+    In 0.4.0, `SideEffectPod` and its decorators are provisional: the pod's identity,
+    when it delivers, and the layout of its delivery log may change in a later version.
+    Stored tables at the pod and downstream may move, and a delivery may be repeated once
+    after an upgrade.
+
 What `run()` does on each kind of object:
 
 | Object | `run()` |
@@ -270,7 +282,7 @@ whatever order the rows were computed in. A stream that has only some of its row
 those: a source that reads a bounded number of rows (such as a `SpiralDBTableSource`) shows
 the rows it read, in tag order, and a stream computed only in part shows the rows computed so
 far in tag order. It is not "the first `n` rows in tag order" of rows it never read, and the
-preview's header line says so ("10 rows read, sorted by tags, of about 63,349"). A stream
+preview's header line says so ("10 rows read, sorted by tags, of about 25,000"). A stream
 with no tag columns previews its rows in stream order.
 
 A head of an operator is never the operator applied to the heads of its inputs: a group over
@@ -319,9 +331,17 @@ shortcut) to control which column groups are included.
 | `meta` | System metadata columns, when the stream has any | `__` |
 | `system_tags` | System tag columns (provenance tracking) | `_tag_source_id::`, `_tag_record_id::` |
 | `source` | Source-info columns (per-data provenance tokens) | `_source_` |
+| `source` | Stored input data provenance in a function node's joined records, for example `_input_source_age` | `_input_source_` |
 | `context` | Data context column | `_context_key` |
 | `content_hash` | Content hash column | `_content_hash` |
 | `sort_by_tags` | Sort rows by tag columns | (ordering only) |
+
+Every column name beginning with `_` is reserved for Orcapod. Use another name for
+user tags, data columns, operator outputs and function pod output keys. Underscores
+after the first character are allowed.
+
+When reading a table back as a source, drop its system columns first. If you still
+have the original stream, `stream.as_table()` gives you its user-facing columns.
 
 Pass config as a dict or a `ColumnConfig` object:
 

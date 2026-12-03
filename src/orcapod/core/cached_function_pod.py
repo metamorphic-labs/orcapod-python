@@ -2,28 +2,36 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import logging
 from datetime import datetime, timezone
 from collections.abc import Iterator
-from typing import TYPE_CHECKING, Any
+from functools import partial
+from typing import TYPE_CHECKING, Any, TypeAlias
+from typing_extensions import override
 
 from orcapod.core.data_function import CachedDataFunction
 from orcapod.core.datagrams import Datagram
 from orcapod.core.function_pod import (
+    AsyncRowInvoker,
     FunctionPodStream,
     WrappedFunctionPod,
     function_zero_row_table,
 )
 from orcapod.core.streams.view import StreamView
 from orcapod.system_constants import constants
-from orcapod.types import ColumnConfig, Schema
+from orcapod.types import ColumnConfig, ContentHash, Schema
 from orcapod.contexts.stored import (
     StaleTables,
     data_context_field,
     require_storable,
 )
-from orcapod.core.result_cache import ResultCache, pod_timestamp_type
+from orcapod.core.result_cache import (
+    ResultCache,
+    context_result_path,
+    pod_timestamp_type,
+)
 from orcapod.hooks import InvocationStatus
 from orcapod.protocols.core_protocols import (
     FunctionPodProtocol,
@@ -33,19 +41,24 @@ from orcapod.protocols.core_protocols import (
 )
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.protocols.observability_protocols import DataExecutionLoggerProtocol
+from orcapod.utils.schema_utils import require_names_not_system
+
+from orcapod.semantic_types._schema_conversion import arrow_schema_for_types
 
 if TYPE_CHECKING:
     import pyarrow as pa
 
 module_logger = logging.getLogger(__name__)
 
+_InFlight: TypeAlias = dict[tuple[str, ContentHash], asyncio.Future[bool]]
+
 
 class CachedFunctionPod(WrappedFunctionPod):
     """Pod-level caching wrapper that intercepts ``process_data()``.
 
-    Caches at the ``process_data(tag, data)`` level using only the
-    **input data content hash** as the cache key — the output of a
-    data function depends solely on the data, not the tag.
+    Caches at the ``process_data(tag, data)`` level using the input data
+    content hash. Pods that take an invocation context use a result table
+    scoped by the configured context parameter.
 
     Tag-level provenance tracking (tag + system tags + data hash) is
     handled separately by ``FunctionNode.add_pipeline_record``.
@@ -65,10 +78,12 @@ class CachedFunctionPod(WrappedFunctionPod):
         **kwargs,
     ) -> None:
         super().__init__(function_pod, **kwargs)
+        declaration = function_pod.data_function.declaration
         self._cache = ResultCache(
             result_database=result_database,
-            record_path=self.uri,  # no prefix; db is pre-scoped
-            revision=function_pod.data_function.declaration.revision_component,
+            record_path=context_result_path(self.uri, self.ctx_arg_name),
+            revision=declaration.revision_component,
+            variation_columns=declaration.variation,
             auto_flush=auto_flush,
             # A pod that takes the invocation context performs an external action.
             delivers_side_effects=function_pod.ctx_arg_name is not None,
@@ -104,8 +119,8 @@ class CachedFunctionPod(WrappedFunctionPod):
             },
             **pf.output_data_schema,
         }
-        declared = self.data_context.type_converter.python_schema_to_arrow_schema(
-            python_schema
+        declared = arrow_schema_for_types(
+            self.data_context.type_converter, python_schema
         )
         schema = pa.schema(
             [
@@ -191,6 +206,11 @@ class CachedFunctionPod(WrappedFunctionPod):
         cached = self._cache.lookup(data, data_context_key=self.data_context_key)
         if cached is None:
             return None
+        return self._cache_hit_output(cached)
+
+    def _cache_hit_output(self, cached: DataProtocol) -> DataProtocol:
+        """Validate a stored output before passing it to the caller."""
+        require_names_not_system(cached.keys())
         return cached.with_meta_columns(**{self.RESULT_COMPUTED_FLAG: False})
 
     def process_data(
@@ -220,10 +240,9 @@ class CachedFunctionPod(WrappedFunctionPod):
             A ``(tag, output_data)`` tuple; output_data is ``None``
             if the inner function filters the data out.
         """
-        cached = self._cache.lookup(data, data_context_key=self.data_context_key)
+        cached = self.lookup_cached_data(data)
         if cached is not None:
             module_logger.info("Pod-level cache hit")
-            cached = cached.with_meta_columns(**{self.RESULT_COMPUTED_FLAG: False})
             return tag, cached
 
         tag, output = self._function_pod.process_data(
@@ -234,11 +253,13 @@ class CachedFunctionPod(WrappedFunctionPod):
             var_dg = Datagram(
                 pf.get_function_variation_data(),
                 python_schema=pf.get_function_variation_data_schema(),
+                _inherited_schema=True,
                 data_context=pf.data_context,
             )
             exec_dg = Datagram(
                 pf.get_execution_data(),
                 python_schema=pf.get_execution_data_schema(),
+                _inherited_schema=True,
                 data_context=pf.data_context,
             )
             # Write if missing (ITL-1503): a result stored for this input since the
@@ -251,7 +272,7 @@ class CachedFunctionPod(WrappedFunctionPod):
                 module_logger.info(
                     "A result for this input was stored meanwhile; using it"
                 )
-                output = stored.with_meta_columns(**{self.RESULT_COMPUTED_FLAG: False})
+                output = self._cache_hit_output(stored)
             else:
                 output = output.with_meta_columns(**{self.RESULT_COMPUTED_FLAG: True})
         return tag, output
@@ -282,12 +303,19 @@ class CachedFunctionPod(WrappedFunctionPod):
             A ``(tag, output_data)`` tuple; output_data is ``None``
             if the inner function filters the data out.
         """
-        cached = self._cache.lookup(data, data_context_key=self.data_context_key)
-        if cached is not None:
-            module_logger.info("Pod-level cache hit")
-            cached = cached.with_meta_columns(**{self.RESULT_COMPUTED_FLAG: False})
-            return tag, cached
+        return await self._async_process_once(
+            None, tag, data, logger=logger, run_id=run_id
+        )
 
+    async def _async_compute_and_store(
+        self,
+        tag: TagProtocol,
+        data: DataProtocol,
+        *,
+        logger: DataExecutionLoggerProtocol | None,
+        run_id: str | None,
+    ) -> tuple[TagProtocol, DataProtocol | None]:
+        """Run one invocation after a cache miss and conditionally store its result."""
         tag, output = await self._function_pod.async_process_data(
             tag, data, logger=logger, run_id=run_id
         )
@@ -296,11 +324,13 @@ class CachedFunctionPod(WrappedFunctionPod):
             var_dg = Datagram(
                 pf.get_function_variation_data(),
                 python_schema=pf.get_function_variation_data_schema(),
+                _inherited_schema=True,
                 data_context=pf.data_context,
             )
             exec_dg = Datagram(
                 pf.get_execution_data(),
                 python_schema=pf.get_execution_data_schema(),
+                _inherited_schema=True,
                 data_context=pf.data_context,
             )
             # Write if missing (ITL-1503): a result stored for this input since the
@@ -313,7 +343,7 @@ class CachedFunctionPod(WrappedFunctionPod):
                 module_logger.info(
                     "A result for this input was stored meanwhile; using it"
                 )
-                output = stored.with_meta_columns(**{self.RESULT_COMPUTED_FLAG: False})
+                output = self._cache_hit_output(stored)
             else:
                 output = output.with_meta_columns(**{self.RESULT_COMPUTED_FLAG: True})
         return tag, output
@@ -395,6 +425,62 @@ class CachedFunctionPod(WrappedFunctionPod):
         )
         return out_tag, output_data
 
+    @override
+    def _async_row_invoker(self) -> AsyncRowInvoker:
+        """Share in-flight calls within one execution of this cached pod."""
+        in_flight: _InFlight = {}
+        return partial(
+            self._async_invoke_with_hooks,
+            process=partial(self._async_process_once, in_flight),
+        )
+
+    async def _async_process_once(
+        self,
+        in_flight: _InFlight | None,
+        tag: TagProtocol,
+        data: DataProtocol,
+        *,
+        logger: DataExecutionLoggerProtocol | None = None,
+        run_id: str | None = None,
+    ) -> tuple[TagProtocol, DataProtocol | None]:
+        """Let equal inputs wait for a pending call before checking for a result."""
+        cached = self.lookup_cached_data(data)
+        if cached is not None:
+            module_logger.info("Pod-level cache hit")
+            return tag, cached
+        if in_flight is None:
+            return await self._async_compute_and_store(
+                tag, data, logger=logger, run_id=run_id
+            )
+
+        key = (data.data_context_key, data.content_hash())
+        pending = in_flight.get(key)
+        if pending is not None:
+            if await asyncio.shield(pending):
+                # Use the same lookup as a later sync row, including when the
+                # store discarded the result or another writer stored a newer one.
+                cached = self.lookup_cached_data(data)
+                if cached is not None:
+                    module_logger.info("Pod-level cache hit")
+                    return tag, cached
+            # A failed call or a result the store cannot return leaves this
+            # row to make its own attempt.
+            return await self._async_compute_and_store(
+                tag, data, logger=logger, run_id=run_id
+            )
+
+        completion: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        in_flight[key] = completion
+        result = None
+        try:
+            out_tag, result = await self._async_compute_and_store(
+                tag, data, logger=logger, run_id=run_id
+            )
+            return out_tag, result
+        finally:
+            completion.set_result(result is not None)
+            del in_flight[key]
+
     async def _async_invoke_with_hooks(
         self,
         tag: TagProtocol,
@@ -402,11 +488,9 @@ class CachedFunctionPod(WrappedFunctionPod):
         *,
         logger: DataExecutionLoggerProtocol | None = None,
         run_id: str | None = None,
+        process: AsyncRowInvoker | None = None,
     ) -> tuple[TagProtocol, DataProtocol | None]:
         """Async counterpart of ``_invoke_with_hooks`` for ``CachedFunctionPod``.
-
-        When ``_post_run_hooks`` is empty, delegates directly to
-        ``async_process_data`` with zero overhead.
 
         Args:
             tag: The tag associated with the data.
@@ -414,21 +498,21 @@ class CachedFunctionPod(WrappedFunctionPod):
             logger: Optional data execution logger.
             run_id: Pipeline run identifier forwarded to
                 ``PostRunPayload.invocation_context``.
+            process: The row processor supplied by the streaming execution.
 
         Returns:
             A ``(tag, output_data)`` tuple.
         """
+        process = self.async_process_data if process is None else process
         if not self._post_run_hooks:
-            return await self.async_process_data(
-                tag, data, logger=logger, run_id=run_id
-            )
+            return await process(tag, data, logger=logger, run_id=run_id)
 
         started_at = datetime.now(timezone.utc)
         out_tag = tag
         output_data: DataProtocol | None = None
 
         try:
-            out_tag, output_data = await self.async_process_data(
+            out_tag, output_data = await process(
                 tag, data, logger=logger, run_id=run_id
             )
             if output_data is not None:

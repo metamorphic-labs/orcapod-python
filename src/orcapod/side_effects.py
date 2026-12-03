@@ -13,7 +13,7 @@ import dataclasses
 import datetime
 import logging
 from collections.abc import Callable, Collection, Iterator, Sequence
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 import pyarrow as pa
 from typing_extensions import override
@@ -37,7 +37,10 @@ from orcapod.core.streams.view import (
     ViewStatus,
     StreamView,
 )
+from orcapod.core.provisional_pods import warn_provisional_pod
 from orcapod.core.tracker import DEFAULT_TRACKER_MANAGER
+from orcapod.core.database_writes import track_completion_lookup, track_database_write
+from orcapod.databases._pending_commits import record_completion_receipt
 from orcapod.errors import (
     OrcapodDatabaseError,
     OrcapodDatabaseReadError,
@@ -64,6 +67,10 @@ from orcapod.system_constants import (
 from orcapod.types import ColumnConfig
 from orcapod.utils import arrow_utils
 from orcapod.utils.database_errors import flush_best_effort
+from orcapod.utils.provisional import (
+    note_provisional_use,
+    provisional_class_name,
+)
 
 if TYPE_CHECKING:
     from orcapod.channels import ReadableChannel, WritableChannel
@@ -82,7 +89,6 @@ logger = logging.getLogger(__name__)
 
 # The invocation log's column holding the row's entry id, which is also its key.
 INVOCATION_LOG_ENTRY_ID_COL = "entry_id"
-
 
 # ---------------------------------------------------------------------------
 # SideEffectPodConfig
@@ -330,12 +336,12 @@ def _table_of_rows(
         )
         if column_config.context:
             parts.append(pa.schema([context_key_field()]).empty_table())
-        # A row's data table declares every source-info field nullable
-        # (``Data.as_table``), and the rows' table is those tables concatenated.
         source_table = typed.select(source_info)
-        nullable = pa.schema([f.with_nullable(True) for f in source_table.schema])
-        # Same arrays, new field flags: no cast.
-        parts.append(pa.Table.from_arrays(source_table.columns, schema=nullable))
+        source_schema = pa.schema(
+            arrow_utils.source_info_field(field.name, field.type)
+            for field in source_table.schema
+        )
+        parts.append(pa.Table.from_arrays(source_table.columns, schema=source_schema))
         full = arrow_utils.hstack_tables(*parts)
     else:
         # No rows and no Arrow types without them: the declared columns, with the
@@ -457,7 +463,8 @@ def _execute_side_effect_row(
         and table_path is not None
     ):
         try:
-            prior = pipeline_database.get_record_by_id(table_path, entry_id)
+            with track_completion_lookup(pipeline_database, table_path):
+                prior = pipeline_database.get_record_by_id(table_path, entry_id)
         except OrcapodDatabaseError as exc:
             # A failed lookup fails the run like a failed write: name pod and row.
             exc.add_context(node_label=pod_name, tag=tag.as_dict())
@@ -485,13 +492,14 @@ def _execute_side_effect_row(
     try:
         fn(**{ctx_arg_name: ctx, **data_dict})
         if pipeline_database is not None and table_path is not None:
-            _write_invocation_row(
-                pipeline_database=pipeline_database,
-                table_path=table_path,
-                entry_id=entry_id,
-                run_id=run_id,
-                data_context_key=data_context_key,
-            )
+            with record_completion_receipt(pod_config.track_completion):
+                _write_invocation_row(
+                    pipeline_database=pipeline_database,
+                    table_path=table_path,
+                    entry_id=entry_id,
+                    run_id=run_id,
+                    data_context_key=data_context_key,
+                )
         return (tag, data)
     except OrcapodDatabaseError as exc:
         # A failed database read or write fails the run, even under on_error="log".
@@ -560,12 +568,13 @@ def _write_invocation_row(
         schema=_invocation_log_schema(),
     )
     try:
-        pipeline_database.add_record(
-            table_path,
-            entry_id,
-            with_data_context(record, data_context_key),
-            skip_duplicates=True,
-        )
+        with track_database_write(pipeline_database, table_path):
+            pipeline_database.add_record(
+                table_path,
+                entry_id,
+                with_data_context(record, data_context_key),
+                skip_duplicates=True,
+            )
     except OrcapodDatabaseReadError:
         # The stored table could not be read: report the read failure itself.
         raise
@@ -580,6 +589,8 @@ def _write_invocation_row(
 
 class SideEffectPod(TraceableBase):
     """A pipeline node whose primary purpose is a side effect.
+
+    Provisional in 0.4.0: its identity, delivery rules and log layout may change.
 
     Wraps a ``(data: T, ctx: InvocationContext) -> None`` callable.
     ``InvocationContext`` is always constructed and passed — it is part of
@@ -608,6 +619,8 @@ class SideEffectPod(TraceableBase):
         data_context: Optional data context override.
     """
 
+    PROVISIONAL: ClassVar[bool] = True
+
     def __init__(
         self,
         fn: Callable,
@@ -618,6 +631,7 @@ class SideEffectPod(TraceableBase):
         data_context: Any = None,
         ctx_arg_name: str = "ctx",
     ) -> None:
+        warn_provisional_pod(provisional_class_name(type(self)))
         super().__init__(label=label, data_context=data_context)
         self._fn = fn
         self._name: str = (
@@ -646,7 +660,13 @@ class SideEffectPod(TraceableBase):
         """Use the callable's ``__name__`` as the default label."""
         return getattr(self._fn, "__name__", None)
 
+    def _note_provisional_use(self) -> None:
+        provisional = provisional_class_name(type(self))
+        if provisional is not None:
+            note_provisional_use(provisional)
+
     def identity_structure(self) -> Any:
+        self._note_provisional_use()
         return (
             self.uri,
             self._ctx_arg_name,
@@ -708,6 +728,7 @@ class SideEffectPod(TraceableBase):
             raise ValueError(
                 f"SideEffectPod.process() expects exactly 1 stream; got {len(streams)}."
             )
+        self._note_provisional_use()
         input_stream = streams[0]
         self.tracker_manager.record_side_effect_pod_invocation(
             self, input_stream, label=label
@@ -716,7 +737,7 @@ class SideEffectPod(TraceableBase):
             side_effect_pod=self,
             input_stream=input_stream,
             label=label,
-        )
+        )._mark_recorded(self.tracker_manager)
 
     def __call__(
         self, *streams: StreamProtocol, label: str | None = None
@@ -1240,38 +1261,25 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
             SideEffectLogDataContextError: If the invocation log holds deliveries
                 logged under another data context; nothing is delivered then.
         """
+        from orcapod.core.output_bindings import capture_output_bindings
+
+        # The checker cannot match the side-effect node's mixin against the protocol.
+        node = cast("StreamProtocol", cast(object, self))
         self._held_rows = None
-        if load_only:
-            try:
-                rows = list(input_stream.iter_data())
-            except BaseException:
-                # A run that raised defines no rows, as on the async path (ITL-1121).
-                self.clear_cache()
-                raise
-            self._hold(rows, load_only=True)
-            return self._output_stream(rows)
         try:
-            results = self._deliver_rows(input_stream, run_id=run_id)
+            bindings = capture_output_bindings(node, input_stream)
+            results = (
+                list(input_stream.iter_data())
+                if load_only
+                else self._deliver_rows(input_stream, run_id=run_id)
+            )
+            self._hold(results, load_only=load_only)
+            return rows_as_output_stream(results, node, bindings=bindings)
         except BaseException:
             # A run that raised defines no rows: the node is stale, and so is every
             # node below it (ITL-1095).
             self.clear_cache()
             raise
-        self._hold(results)
-        return self._output_stream(results)
-
-    def _output_stream(
-        self, rows: list[tuple[TagProtocol, DataProtocol]]
-    ) -> StreamProtocol:
-        """The output stream of a run that passed ``rows`` on.
-
-        What the sync orchestrator built from a node's rows for its successors
-        (``StaticOutputOperatorPod._materialize_upstream``, through
-        ``rows_as_output_stream``).
-        """
-        # A side-effect job node is a ``StreamBase``; the checker cannot match its
-        # mixin members against ``StreamProtocol``, so the cast goes through object.
-        return rows_as_output_stream(rows, cast("StreamProtocol", cast(object, self)))
 
     def _deliver_rows(
         self, input_stream: StreamProtocol, *, run_id: str | None
@@ -1320,7 +1328,9 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
         Held rows go stale, and are dropped, when an upstream changed after the run: the
         judgement ``FunctionJobNode`` uses for the rows it holds.
         """
-        if self._held_rows is not None and self.is_stale:
+        if self._held_rows is None:
+            self._require_live_bindings()
+        elif self.is_stale:
             self._held_rows = None
         return self._held_rows
 
@@ -1422,6 +1432,10 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
         Raises:
             SideEffectLogDataContextError: As for ``execute``.
             OrcapodDatabaseWriteError: If committing the invocation log fails.
+            InconsistentSourceError: If distinct source objects share a content
+                hash, or sources with one ID differ in schema or key columns.
+            SourceSpecMismatchError: If a bound source now depends on a bindable slot
+                or the live inputs contain a cycle (ITL-1559).
         """
         import sys
 

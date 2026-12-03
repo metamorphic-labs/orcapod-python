@@ -63,8 +63,11 @@ Among `job.run()`'s optional arguments, the tutorial
 `SyncPipelineOrchestrator(error_policy="fail_fast")` to stop at the first failing row; the
 default policy skips failed rows and continues) and `observer=` (`StatusObserver`,
 `LoggingObserver`) to record what happened during the run. Both observers raise
-`SpiralDBObserverNotSupportedError` at setup if given a SpiralDB store, so give them
-another database such as Delta (ITL-1540). An observer only watches: one
+`SpiralDBObserverNotSupportedError` at setup if given a SpiralDB database, so give them
+another database such as Delta (ITL-1540). If a built-in observer cannot encode or write
+an event, the failure is logged, the run continues, the summary counts the lost events
+per observer kind in `lost_observer_events`, and one `ObserverEventsLostWarning` is
+issued at the end of the run (ITL-1556). An observer only watches: one
 that changes the job, its nodes or its bound sources during a run is unsupported, and what
 the run then does is undefined (ITL-1369). `load_only=True` fills the nodes
 from what is already stored and computes nothing; see
@@ -111,6 +114,17 @@ Three more things a job node offers:
   stored record per input lineage. You can use it as the input of another pipeline
   even before the node has run in this process.
 - **`upstreams`** and **`label`** let you walk the pipeline backwards.
+
+As a stopgap pending ITL-1559, a job cannot absorb steps from another job by
+capturing compiled nodes or other streams that depend on the other job's
+bindable source slots (`SourceJobNode`). The same restriction applies to
+standalone `SourceJobNode` objects, even when unbound. Pass the source itself to
+record a new chain, or use `node.as_source()` to read the stored results of an
+earlier job. A job can pass its own slots directly into new steps while their
+original bindings are in place. The ITL-1559 stopgap refuses streams built
+outside the job over one of its own slots. Build the step from the slot inside
+the job, or pass the source itself. A schema-only `SourceNode` declares an
+independent slot for each job.
 
 ## The database
 
@@ -190,6 +204,18 @@ A `CachedSource` is not a node of the job: its cache is kept in the cache databa
 the path it was created with, whatever job reads it, so two jobs given one `CachedSource`
 (or one cache database and path) share its cache.
 
+!!! warning "Provisional"
+    In 0.4.0, `SideEffectPod` and its decorators are provisional: the pod's identity,
+    when it delivers, and the layout of its delivery log may change in a later version.
+    Stored tables at the pod and downstream may move, and a delivery may be repeated once
+    after an upgrade.
+
+!!! warning "Provisional"
+    In 0.4.0, function pods that take the invocation context (`ctx_arg`) are provisional.
+    Their identity, when they are called, and where their results are stored may change
+    in a later version. Stored tables at the pod and downstream may move, and a side
+    effect may be repeated once after an upgrade.
+
 Every run reads a function node's stored tables (its result table and its pipeline
 records) as they are when the node starts: results that another job, or another handle on
 the same database (a second `DeltaTableDatabase` over the same directory, another
@@ -213,10 +239,14 @@ recreated at the same path that happens to have the same version number: a handl
 had loaded the old table keeps reading it (ITL-1413). Open a new database object after
 replacing a table.
 
-A function that takes the invocation context (`ctx_arg`) performs an external action, and
-its result table records which inputs it was performed for. Jobs that share a result
-database share that record too: a job performs the action only for inputs no job sharing
-the database has performed it for.
+A function that takes the invocation context (`ctx_arg`) can perform an external action.
+A job calls the function once per distinct input, even when rows have different tags.
+This rule is provisional. In an async
+run, overlapping rows at one node give the first call time to store its result before
+checking for it again. Jobs that share a result database share stored results. A row can
+call the function again if the result was discarded or deleted. To perform an action for
+each row, use a
+[`SideEffectPod`](function-pods.md#side-effects-in-a-job-delivered-by-a-run-never-by-a-read).
 
 ### Result commit ordering
 
@@ -244,14 +274,17 @@ A non-null column is created `NOT NULL` and reads back non-null. SQLite refuses 
 `double` column holding a NaN or `-0.0`, which it would read back as NULL and `0.0`. Any
 other type (lists,
 structs, dates or timestamps on SQLite, narrower integers and floats, logical types) is
-refused. PostgreSQL also refuses a column name or a table name longer than
-63 bytes, which it would truncate (`UnstorableTableNameError` for a table). A database on
-`SpiralDBConnector` refuses every write for now (`SpiralDBWriteNotSupportedError`): Orcapod
-reads SpiralDB only. The full list,
+refused. PostgreSQL also refuses column names and explicit table identifiers longer than
+63 bytes, which it would truncate (`UnstorableTableNameError` for a table).
+SQLite and PostgreSQL stores generate table names within 63 bytes from the node's
+path, using a readable hint and a digest of the full path. A database on
+`SpiralDBConnector` refuses every write (`SpiralDBWriteNotSupportedError`) unless it is opened
+writable, `SpiralDBConnector(..., writable=True)`: see
+[SpiralDB as a Job's Database](spiraldb-database.md). The full list,
 type by type, is [Data types per database](../reference/database-types.md).
 
 Orcapod's own stored tables hold such columns. A function node's result table holds
-list-valued executor columns and `__`-prefixed columns. A side-effect node's log holds a UTC
+list-valued columns for the declared output names and executor details. A side-effect node's log holds a UTC
 timestamp and `__data_context`. An operator cache holds `__data_context`, the row's entry id
 and a UTC timestamp, the time the row was first stored (`__recorded_at`). A cached source
 holds `__data_context` too. So a job refuses these nodes when it is built, or when a database
@@ -261,16 +294,16 @@ is attached to them, before anything runs:
 - every side-effect node, on SQLite;
 - every operator node with caching on (`CacheMode.LOG` or `REPLAY`), on SQLite: the SQLite
   connector has no column type for a timestamp (adding one is ITL-1482);
-- every node that stores anything, on SpiralDB.
+- every node that stores anything, on a plain SpiralDB connector (a writable SpiralDB database
+  keeps them all).
 
 An operator cache or cached source on a SQL connector is also refused when it is written, before
 anything is stored, if one of its own columns has a type or name the connector does not store. On
 PostgreSQL that is every operator cache with caching on: its system-tag column names
-(`_tag_source_id::` and a 64-character hash) are longer than 63 bytes.
-A table's name is its Orcapod path joined by `__`, and every node table and cached source path
-holds a 64-character hash, so on PostgreSQL only tables you write through `ConnectorArrowDatabase`
-yourself under short paths fit; reading an existing table with `PostgreSQLTableSource` is
-unaffected. Use
+(`_tag_source_id::` and a 64-character hash) are longer than 63 bytes. Connector store table names
+use a readable path hint and a digest of the full path, so long paths fit the SQLite and PostgreSQL
+table-name limits. These generated names do not change the separate column-name restrictions.
+Reading an existing table with `PostgreSQLTableSource` is unaffected. Use
 `InMemoryArrowDatabase` or `DeltaTableDatabase` for such jobs. Storing these columns on
 connector databases is planned for a later release.
 
@@ -285,7 +318,7 @@ try:
         compute_bmi.pod(mice(cohort_a), label="bmi")
 except UnstorableColumnError as exc:
     print(exc)
-# node 'bmi': a SQLiteConnector database cannot store column '__pf_exec_executor_info' of Arrow type large_list<...>: SQLite has no column type for it. Use an InMemoryArrowDatabase instead; docs/reference/database-types.md lists what each database keeps.
+# node 'bmi': a SQLiteConnector database cannot store column '__pf_var_output_keys' of Arrow type large_list<...>: SQLite has no column type for it. Use an InMemoryArrowDatabase instead; docs/reference/database-types.md lists what each database keeps.
 ```
 
 ## What a re-run computes
@@ -338,6 +371,17 @@ it with `job.bind(sources=...)`. See
 [Running again: what a run runs](function-pods.md#running-again-what-a-run-runs) and
 [What a source does at a run](sources.md#what-a-source-does-at-a-run).
 
+After committing its own databases, the job flushes each supported attachment that
+received a new row from a node during the run. A successful side-effect delivery can
+enroll its receipt attachment even when completion tracking is disabled and the same
+receipt already exists. The flush publishes anything else pending in that database
+object. Scoped views sharing pending writes share one flush. A transaction
+failure leaves a tracked delivery receipt in the queue, so the next run can
+retry its commit without performing the delivery again.
+Automatic attachment flushing covers the built-in Delta, connector, and in-memory
+databases and their library-provided views. With a separate opaque third-party
+attachment, flush any remaining buffered writes explicitly.
+
 ## `Pipeline`: a blueprint without data
 
 A `Pipeline` records steps the same way, but has no database and never runs. It is a
@@ -372,6 +416,31 @@ tag_schema=Schema({...}), data_schema=Schema({...}))`) means one Arrow type per 
 zones, declare the slot with Arrow schemas (`tag_schema=pa.schema([...])`). Binding a source
 never changes a node's schema or where its results are stored.
 
+A binding must be independent of every bindable source slot and every node
+of its own job, including dependencies reached through operators,
+`node.as_source()`, or other source wrappers. As a stopgap pending ITL-1559,
+Orcapod checks this when binding, when reading the slot directly, and before
+each job or node run, including a load-only run. This also protects the schema
+and hash lookups needed to construct an `as_source()` result. Pass the
+underlying source, or use another job's `node.as_source()` to read stored results.
+The stored-result source still uses its origin's schema and keys, so Orcapod
+checks the origin's inputs across jobs. If those inputs reach another node in
+the receiving job, the error names that node and the receiving slot. If those
+inputs form a cycle, the error names the slots in the cycle. A side-effect node
+also checks its bindings when read before its first run.
+
+```python
+from orcapod.errors import SourceSpecMismatchError
+from orcapod.operators import SelectDataColumns
+
+projection = SelectDataColumns(["weight", "height"])(job_b.nodes["mice"])
+try:
+    job_a.bind(sources={"mice": projection})
+except SourceSpecMismatchError as error:
+    print(error)
+# Binding source slot 'mice' to a source that depends on source slot 'mice' is not supported yet (ITL-1559). Pass the underlying source, or use a non-slot node's as_source() to read stored results.
+```
+
 A job made without sources has **unbound** slots. It can still be run: nodes that depend on
 an unbound source are skipped, and `job.unbound_sources` lists what is missing. Bind later
 with `job.bind(...)`:
@@ -390,6 +459,31 @@ print(job_c.nodes["bmi"].as_table().num_rows)
 ```
 
 Every job also carries its blueprint as `job.pipeline`.
+
+## Job graph limitations
+
+Orcapod refuses to build a job graph when distinct steps would share an execution vertex (ITL-1767).
+This includes a direct self-join alongside a join of two slots bound to the same source, or the
+same function pod applied to both slots. Put the conflicting steps in separate jobs or use just
+one form in the job.
+
+Within one pipeline or job, a node hash names one node: two distinct nodes with one node
+hash are refused, never told apart. A step's inputs are fixed while a live pipeline or job
+holds it as a captured input, or as an upstream of one: setting its `upstreams` to other
+streams raises `InconsistentSourceError` (following such a change is ITL-1847); build a new
+step for the new inputs. The setter of a pipeline's or job's own compiled step
+(`job.nodes[label].upstreams`) still works as before. The same rule holds wherever nodes reach a compiled graph: adding to `job.dag` a node
+whose node hash another of its nodes holds, `job.as_pipeline()` of a job whose steps would
+give two nodes one node hash, and loading a saved file in which two distinct nodes share one
+node hash all raise `InconsistentSourceError`.
+
+The compiled graph is `job.dag` (or `pipeline.dag`), a `CompiledDAG`, which is an `OrcaDAG`;
+`job.dag.nodes()` is a `CompiledNodeView`. `job.nodes[label]` gives a node by its label. A
+pipeline or job has no `graph` attribute. `node in job.dag` answers for the
+DAG's own nodes; for any other node, stream or invocation object it raises
+`UndefinedGraphMembershipError`, since membership of a node object is not defined yet
+(ITL-1559): look the node up by label instead.
+
 
 ## Seeing the graph
 
@@ -490,16 +584,38 @@ the **Nodes** table below the picture for each node's columns and status.
 
 ## Saving and loading
 
-`job.save(path)` writes the job to a JSON file: the graph, the database's location (and the
-result database's, when one was given) and how each source was configured. `PipelineJob.load(path)` reads it back, for example in a later
-Python session. An `InMemoryArrowDatabase` has no location to record, so here the database
-is passed again; `PipelineJob.load(path, database=...)` is also how you point a loaded job
-at a database that has moved, and `PipelineJob.load(path, result_database=...)` at a result
-database. A connector database (SQLite, PostgreSQL, SpiralDB) is never rebuilt from the
-file: pass it, built over your connector, or the load raises an error that names what to
-pass. Saving a loaded job writes the database actually bound, the one you passed, in place of
-the recorded one. The recorded one is kept only while nothing is bound in its slot, which
-happens when a database of another kind could not be rebuilt and none was passed. The file records each node's own Arrow types, so saving types
+`job.save(path)` writes the graph, database locations and source settings to a JSON file.
+For an access-key pair, Delta saves the access-key ID and omits the secret access key.
+It also omits the other secret values listed in
+[Delta storage options omitted on save](#delta-storage-options-omitted-on-save).
+It saves all other values verbatim, including account names, client and tenant IDs,
+usernames, credential-file paths, role ARNs, and AWS external IDs.
+For PostgreSQL, when psycopg parses the connection string and finds `password`,
+`sslpassword`, or `oauth_client_secret`, it serializes the remaining settings. This
+includes omitting a URI password that psycopg returns as the `password` keyword.
+If psycopg is unavailable, cannot parse the string, or finds no secret keywords,
+the connection string is saved as given. A user-written `PollingSource` implementer
+is responsible for keeping credentials out of its `to_config()` return value.
+
+**Known limitation (ITL-1708).** A credential embedded in a URL or path value is saved
+as given. Pass credentials through the dedicated options or the environment.
+Save a job backed by `DeltaTableDatabase("az://fixtures/data?sig=example")` to see
+`?sig=example` in the saved `root_uri`.
+
+`PipelineJob.load(path)` reads the job back, for example in a later Python session.
+Supply omitted credentials again through the backend's environment or its usual
+credential provider, such as a PostgreSQL password file. Supply a
+database explicitly with `PipelineJob.load(path, database=...)` or
+`PipelineJob.load(path, result_database=...)` when it needs explicit credentials or has
+moved. When a reloaded S3 Delta database has a saved access-key ID and no matching secret
+in its storage options, `list_table_paths()` raises `TableListingNotSupportedError` with
+a missing-secret cause, so pass a database configured with both credential options to
+`PipelineJob.load()`. For a connector database (SQLite, PostgreSQL, SpiralDB), always
+pass the database built over your connector. If a source cannot be rebuilt, bind it after loading with
+`job.bind(sources={...})`. Saving a loaded job writes the bound database's settings when
+available and otherwise keeps the recorded settings.
+
+The file records each node's own Arrow types, so saving types
 every node from its inputs' types, as previewing an empty job does, and costs what that
 preview costs: a pipeline whose joins keep many system-tag columns saves as slowly as it
 previews.
@@ -551,6 +667,22 @@ comes first, so loading it raises `ValueError` when it holds an operator over tw
 inputs that is not known to be commutative (`MergeJoin`, `SemiJoin`, or an operator that
 cannot be rebuilt in this process); build the job from its code and save it again. A file
 whose multi-input operators are all commutative (`Join`, `Rejoin`) loads as before.
+
+### Delta storage options omitted on save
+
+Delta matches these option names case-insensitively.
+
+| Options | Names omitted |
+| --- | --- |
+| AWS | `aws_secret_access_key`, `aws_secret_access_key_dynamodb`, `aws_session_token`, `aws_session_token_dynamodb`, `aws_sse_customer_key_base64`, `aws_token` |
+| Azure | `azure_client_secret`, `azure_fabric_session_token`, `azure_storage_access_key`, `azure_storage_account_key`, `azure_storage_client_secret`, `azure_storage_master_key`, `azure_storage_sas_key`, `azure_storage_sas_token`, `azure_storage_token` |
+| Google Cloud | `google_bearer_token`, `google_service_account_key` |
+| Databricks and Unity Catalog | `databricks_access_token`, `databricks_client_secret`, `databricks_token`, `unity_access_token`, `unity_client_secret` |
+| Unprefixed names | `access_key`, `access_token`, `account_key`, `bearer_token`, `certificate_password`, `client_secret`, `fabric_session_token`, `master_key`, `sas_key`, `sas_token`, `secret_access_key`, `service_account_key`, `session_token`, `sse_customer_key_base64`, `token` |
+| OpenDAL AWS and S3 options | `opendal.aws_secret_access_key`, `opendal.aws_session_token`, `opendal.aws_sse_customer_key_base64`, `opendal.aws_token`, `opendal.server_side_encryption_customer_key` |
+| OpenDAL Azure options | `opendal.azure_storage_access_key`, `opendal.azure_storage_account_key`, `opendal.azure_storage_master_key`, `opendal.azure_storage_sas_key`, `opendal.azure_storage_sas_token` |
+| OpenDAL Google Cloud and TOS options | `opendal.google_service_account_key`, `opendal.tos_secret_access_key`, `opendal.tos_security_token`, `opendal.volcengine_secret_access_key`, `opendal.volcengine_session_token` |
+| Other OpenDAL names | `opendal.access_key`, `opendal.access_key_secret`, `opendal.account_key`, `opendal.application_key`, `opendal.client_secret`, `opendal.credential`, `opendal.delegation`, `opendal.encryption_key`, `opendal.master_key`, `opendal.password`, `opendal.sas_key`, `opendal.sas_token`, `opendal.secret_access_key`, `opendal.secret_key`, `opendal.security_token`, `opendal.service_account_key`, `opendal.session_token`, `opendal.temp_url_key`, `opendal.token` |
 
 ## How it connects to other concepts
 

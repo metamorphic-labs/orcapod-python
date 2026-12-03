@@ -13,7 +13,14 @@ from orcapod.errors import InputValidationError
 from orcapod.types import ContentHash, Schema, SchemaLike
 from orcapod.utils.output_containers import EXCLUDED_OUTPUT_CONTAINERS
 
+from orcapod.semantic_types._schema_conversion import arrow_schema_for_types
+
 logger = logging.getLogger(__name__)
+
+TokenShapeViolation = tuple[str, str, pa.DataType, pa.DataType, int | None]
+"""A token column that breaks the token-shape rule: the token column, its data
+column, both types as the rule reads them, and the list level of a null list
+(0 is the token itself), or ``None`` when the token's type does not fit the data's."""
 
 
 def verify_data_schema(data: dict, schema: SchemaLike) -> bool:
@@ -205,7 +212,9 @@ def extract_function_schemas_with_container(
         output_typespec: Optional type specification for return values. Can be either:
             - A dict mapping output keys to types (TypeSpec)
             - A sequence of types that will be mapped to output_keys in order
-            These types override any inferred types from the function's return annotation.
+            For each specified output, this is the declared type used for validation,
+            including nested values. Otherwise the declared type comes from the return
+            annotation.
 
     Returns:
         A tuple containing:
@@ -615,7 +624,7 @@ def declared_arrow_schema(schema: SchemaLike, converter: Any) -> "pa.Schema":
         TypeError, ValueError: If a field has no Arrow type even after registration.
     """
     try:
-        return converter.python_schema_to_arrow_schema(schema)
+        return arrow_schema_for_types(converter, schema)
     except (TypeError, ValueError):
         pass
     optional = getattr(schema, "optional_fields", frozenset())
@@ -625,10 +634,10 @@ def declared_arrow_schema(schema: SchemaLike, converter: Any) -> "pa.Schema":
             {name: python_type}, optional_fields=[name] if name in optional else None
         )
         try:
-            converted = converter.python_schema_to_arrow_schema(single)
+            converted = arrow_schema_for_types(converter, single)
         except (TypeError, ValueError):
             converter.ensure_types_registered_for_schemas(single)
-            converted = converter.python_schema_to_arrow_schema(single)
+            converted = arrow_schema_for_types(converter, single)
         fields.append(converted.field(name))
     return pa.schema(fields)
 
@@ -637,7 +646,6 @@ def compute_schema_hash(
     tag_schema: "pa.Schema",
     data_schema: "pa.Schema",
     data_context: Any,
-    char_count: int | None,
 ) -> str:
     """Compute the schema hash used for system-tag column naming.
 
@@ -651,45 +659,12 @@ def compute_schema_hash(
         tag_schema: The Arrow schema of the tag columns.
         data_schema: The Arrow schema of the data columns (data-tags included).
         data_context: The active ``DataContext``.
-        char_count: Number of hex characters to include. ``None`` returns the full
-            hex digest.
 
     Returns:
-        Hex string: the full digest when ``char_count`` is ``None``, otherwise
-        truncated to ``char_count`` characters.
+        The full hex digest of the schema hash.
     """
     identity = arrow_schema_identity(tag_schema, data_schema, data_context)
-    return data_context.semantic_hasher.hash_object(identity).to_hex(
-        char_count=char_count
-    )
-
-
-def compute_source_schema_hash(
-    tag_schema: "pa.Schema",
-    data_schema: "pa.Schema",
-    data_context: Any,
-    config: Any,
-) -> str:
-    """Compute the schema hash for system-tag column naming from a ``DataContext`` and config.
-
-    This is the canonical single entry-point used by ``SourceStreamBuilder``,
-    ``SourceNodeBase``, and ``PollingSource`` so the truncation by
-    ``config.hashing.schema_n_char`` is not replicated at every call site.
-
-    Args:
-        tag_schema: The Arrow schema of the tag columns.
-        data_schema: The Arrow schema of the data columns (data-tags included).
-        data_context: The active ``DataContext``.
-        config: Active ``OrcapodConfig`` — ``config.hashing.schema_n_char``
-            controls hash truncation.
-
-    Returns:
-        Hex string schema hash, truncated to ``config.hashing.schema_n_char``
-        characters.
-    """
-    return compute_schema_hash(
-        tag_schema, data_schema, data_context, config.hashing.schema_n_char
-    )
+    return data_context.semantic_hasher.hash_object(identity).to_hex()
 
 
 def column_names(columns: str | Iterable[str]) -> tuple[str, ...]:
@@ -805,32 +780,6 @@ def require_names_without_separator(names: Collection[str]) -> None:
             )
 
 
-def require_names_not_meta(names: Collection[str]) -> None:
-    """Raise if a tag or data column name starts with the reserved meta prefix.
-
-    Names starting with the meta prefix (``__``) are meta columns: a datagram
-    keeps them apart from its tags and data, and no operator carries them
-    (ITL-1080). A tag or data column given such a name would silently stop being
-    one on every path that rebuilds rows, so no stream, source or operator may
-    produce one.
-
-    Args:
-        names: Tag or data column names.
-
-    Raises:
-        InputValidationError: If a name starts with the meta prefix. The message
-            names the column.
-    """
-    from orcapod.system_constants import constants
-
-    for name in sorted(names):
-        if name.startswith(constants.META_PREFIX):
-            raise InputValidationError(
-                f"column name {name!r} starts with {constants.META_PREFIX!r}, which is "
-                "reserved for meta columns; a tag or data column needs another name."
-            )
-
-
 DICTIONARY_COLUMNS_NOT_SUPPORTED = (
     "dictionary-encoded columns are not currently supported in Orcapod"
 )
@@ -870,11 +819,184 @@ def dictionary_columns(
     return found
 
 
+def _list_layer(arrow_type: "pa.DataType") -> "tuple[str, int] | None":
+    """Return the list layer ``arrow_type`` has on the outside, or ``None``.
+
+    A plain and a large list are one kind (the large variant: every stream is in
+    its large variants); a fixed-size list is another kind for each size.
+
+    Args:
+        arrow_type: An Arrow type.
+
+    Returns:
+        ``("large_list", 0)``, ``("fixed_size_list", <size>)``, or ``None`` when
+        the type is not a list.
+    """
+    if pa.types.is_large_list(arrow_type) or pa.types.is_list(arrow_type):
+        return ("large_list", 0)
+    if pa.types.is_fixed_size_list(arrow_type):
+        return ("fixed_size_list", arrow_type.list_size)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # a fixed-size list type has a size
+    return None
+
+
+def token_layers_fit(token_type: "pa.DataType", data_type: "pa.DataType") -> bool:
+    """Whether a source-info token type's layers are its data type's outer layers.
+
+    The token-shape rule (developer, November 27, 2026, ITL-1491). A token
+    column's type is some list layers on top of a plain token. Those layers must
+    match exactly the outer list layers of the data column's type: a large list
+    needs a large list, a fixed-size list a fixed-size list of the same size
+    (a plain ``list`` counts as a large list). The data may be deeper than its
+    token, and a token with no layer fits any data. A data type that is a
+    logical type is read as its storage, so the logical list built for a list of
+    a logical element counts as one large-list layer per list level.
+
+    Only lists are layers today, and under its layers a token is a string: a
+    token type with a layer of another kind (a struct, a map, a union, a list
+    view) or with another leaf (an integer, a binary) is refused whatever the
+    data. A layer's item field (its name, nullability and metadata) is not
+    compared.
+
+    Args:
+        token_type: The Arrow type of the ``_source_<name>`` column.
+        data_type: The Arrow type of the data column ``<name>``.
+
+    Returns:
+        Whether the token type fits the data type.
+    """
+    token, data = token_type, data_type
+    while True:
+        layer = _list_layer(token)
+        if layer is None:
+            # The leaf: a string. A stream's token columns are large-normalized;
+            # the other spellings are the same token.
+            return (
+                pa.types.is_large_string(token)
+                or pa.types.is_string(token)
+                or pa.types.is_string_view(token)
+            )
+        while isinstance(data, pa.ExtensionType):
+            data = data.storage_type
+        if _list_layer(data) != layer:
+            return False
+        token, data = token.value_type, data.value_type  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # a list type has a value type
+
+
+TOKEN_SHAPE_RULE = (
+    "A source-info token column must have the shape of its data column: its type is "
+    "list layers over a string (large_string), each list layer needs the same list "
+    "layer in the data's type (a large list, or a fixed-size list of the same size), "
+    "and a token's list is never null at any level: a null is allowed only at the "
+    "innermost level, where the element is a string"
+)
+"""The token-shape rule, as the refusal of a stream that breaks it begins."""
+
+
+def null_list_level(column: "pa.ChunkedArray[Any] | pa.Array[Any]") -> int | None:
+    """Return the outermost list level at which a token column holds a null list.
+
+    A token's list is never null at any level (developer, November 27, 2026,
+    ITL-1491): a null is allowed only at the innermost level, where the element is
+    a string. Level 0 is the token itself, level 1 the lists inside it, and so on.
+    Only validity is read, level by level (the null count of each level's arrays);
+    no value is read. A column with no rows, and a plain string column, have none.
+
+    Args:
+        column: A ``_source_<name>`` column.
+
+    Returns:
+        The level, or ``None`` when no list of the column is null.
+    """
+    arrays: "list[pa.Array[Any]]" = (
+        list(column.chunks) if isinstance(column, pa.ChunkedArray) else [column]
+    )
+    level = 0
+    while arrays and _list_layer(arrays[0].type) is not None:
+        if any(array.null_count for array in arrays):
+            return level
+        arrays = [array.flatten() for array in arrays]  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # a list array
+        level += 1
+    return None
+
+
+def token_shape_violations(
+    data: "pa.Table", tokens: "pa.Table", data_columns: Collection[str]
+) -> "list[TokenShapeViolation]":
+    """Return the source-info columns of a table that break the token-shape rule.
+
+    The shape is read from the columns' types and the nulls from the validity of
+    every list level of a list-typed token column (``null_list_level``); no value
+    is read. A plain string token column is never looked at further,
+    and a data column with no token column is skipped.
+
+    Args:
+        data: The table of tag and data columns.
+        tokens: The table of ``_source_<name>`` columns (it may be ``data``).
+        data_columns: The data columns (data-tags included).
+
+    Returns:
+        One entry per violating column, in the order of ``data_columns``
+        (``TokenShapeViolation``).
+    """
+    from orcapod.system_constants import constants
+
+    found: "list[TokenShapeViolation]" = []
+    token_names = set(tokens.column_names)
+    for name in data_columns:
+        token_name = f"{constants.SOURCE_PREFIX}{name}"
+        if token_name not in token_names:
+            continue
+        token_type = tokens.schema.field(token_name).type
+        if pa.types.is_large_string(token_type):
+            continue
+        data_type = data.schema.field(name).type
+        if not token_layers_fit(token_type, data_type):
+            found.append((token_name, name, token_type, data_type, None))
+        elif (level := null_list_level(tokens.column(token_name))) is not None:
+            found.append((token_name, name, token_type, data_type, level))
+    return found
+
+
+def token_shape_error(
+    found: "Sequence[TokenShapeViolation]",
+) -> InputValidationError:
+    """Return the error refusing the source-info columns ``found``.
+
+    Args:
+        found: The columns, as ``token_shape_violations`` returns them.
+
+    Returns:
+        An ``InputValidationError`` naming each token column, its data column and
+        both types, and what is wrong with it, in the order of the token columns'
+        names (a set of names is held sorted).
+    """
+    lines = [
+        f"  - token column {token_name!r} has type {token_type} and its data column "
+        f"{name!r} has type {data_type}: "
+        + (
+            "the token's type is not list layers over a string that are the "
+            "data's outer list layers"
+            if level is None
+            else "it holds a null token"
+            if level == 0
+            else f"it holds a null list of tokens at list level {level} (level 0 "
+            "is the token itself)"
+        )
+        for token_name, name, token_type, data_type, level in sorted(
+            found, key=lambda entry: entry[0]
+        )
+    ]
+    return InputValidationError(
+        f"{TOKEN_SHAPE_RULE}:\n"
+        + "\n".join(lines)
+        + "\nA plain string token (large_string) fits any data and may be null."
+    )
+
+
 def dictionary_columns_error(
     found: "Sequence[tuple[str, pa.DataType, pa.DataType]]",
     tag_columns: Collection[str],
     data_tags: Collection[str],
-    system_tag_columns: Collection[str] = (),
 ) -> InputValidationError:
     """Return the error refusing the dictionary-encoded columns ``found``.
 
@@ -887,8 +1009,6 @@ def dictionary_columns_error(
         found: The columns, as ``dictionary_columns`` returns them.
         tag_columns: The stream's tag columns, in tag order.
         data_tags: The tags that are data-tags.
-        system_tag_columns: Names the stream will read as system tags beside those with
-            the system-tag prefix.
 
     Returns:
         An ``InputValidationError`` naming each column (tags first, in tag order, then
@@ -901,7 +1021,7 @@ def dictionary_columns_error(
         key=lambda item: (0, tags.index(item[0])) if item[0] in tags else (1, 0),
     )
     lines = [
-        f"  - {_column_role(name, tag_columns, data_tags, system_tag_columns)} column "
+        f"  - {_column_role(name, tag_columns, data_tags)} column "
         f"{name!r} has type {arrow_type} (decoded: {decoded})"
         for name, arrow_type, decoded in ordered
     ]
@@ -926,7 +1046,6 @@ def _column_role(
     name: str,
     tag_columns: Collection[str],
     data_tags: Collection[str],
-    system_tag_columns: Collection[str],
 ) -> str:
     """The role a stream gives the column ``name``, for an error that names it."""
     from orcapod.system_constants import constants
@@ -935,8 +1054,10 @@ def _column_role(
         return "data-tag"
     if name in tag_columns:
         return "tag"
-    if name in system_tag_columns or name.startswith(constants.SYSTEM_TAG_PREFIX):
+    if name.startswith(constants.SYSTEM_TAG_PREFIX):
         return "system-tag"
+    if name.startswith(constants.INPUT_SOURCE_PREFIX):
+        return "input source-info"
     if name.startswith(constants.SOURCE_PREFIX):
         return "source-info"
     if name == constants.CONTEXT_KEY:
@@ -1034,7 +1155,6 @@ def schema_hash_rejected_columns_error(
     found: "Sequence[tuple[str, pa.DataType]]",
     tag_columns: Collection[str],
     data_tags: Collection[str],
-    system_tag_columns: Collection[str] = (),
 ) -> InputValidationError:
     """Return the error refusing the columns ``found`` whose types the schema hash rejects.
 
@@ -1044,8 +1164,6 @@ def schema_hash_rejected_columns_error(
         found: The columns, as ``schema_hash_rejected_columns`` returns them.
         tag_columns: The stream's tag columns, in tag order.
         data_tags: The tags that are data-tags.
-        system_tag_columns: Names the stream will read as system tags beside those with
-            the system-tag prefix.
 
     Returns:
         An ``InputValidationError`` naming each column (tags first, in tag order, then
@@ -1057,7 +1175,7 @@ def schema_hash_rejected_columns_error(
         key=lambda item: (0, tags.index(item[0])) if item[0] in tags else (1, 0),
     )
     lines = [
-        f"  - {_column_role(name, tag_columns, data_tags, system_tag_columns)} column "
+        f"  - {_column_role(name, tag_columns, data_tags)} column "
         f"{name!r} has type {arrow_type}"
         for name, arrow_type in ordered
     ]
@@ -1072,39 +1190,56 @@ def schema_hash_rejected_columns_error(
     )
 
 
-def require_names_not_system(names: Collection[str]) -> None:
-    """Raise if a tag or data column name is one a stream reads as a system column.
+class ReservedColumnNameError(InputValidationError):
+    """A user column is named in Orcapod's reserved namespace."""
 
-    A stream reads a column whose name starts with the system-tag prefix
-    (``_tag_``) as a system tag, one that starts with the source-info prefix
-    (``_source_``) as source info, and the context key column (``_context_key``)
-    as the data context, so a tag or data column renamed to such a name stops
-    being one (ITL-1160). The meta prefix has its own check,
-    ``require_names_not_meta``.
+
+def reserved_system_names(names: Iterable[str]) -> set[str]:
+    """Return the names in Orcapod's reserved column namespace."""
+    from orcapod.system_constants import constants
+
+    return {name for name in names if name.startswith(constants.DATAGRAM_PREFIX)}
+
+
+def require_names_not_system(names: Collection[str]) -> None:
+    """Raise if any user column name begins with the reserved underscore.
 
     Args:
         names: Tag or data column names.
 
     Raises:
-        InputValidationError: If a name starts with the system-tag or the
-            source-info prefix, or is the context key column. The message names
-            the column.
+        InputValidationError: If any name starts with the reserved prefix. The
+            message names every offending column.
     """
     from orcapod.system_constants import constants
 
-    reserved_prefixes = {
-        constants.SYSTEM_TAG_PREFIX: "system tags",
-        constants.SOURCE_PREFIX: "source info",
+    prefix = constants.DATAGRAM_PREFIX
+    reserved = sorted(reserved_system_names(names))
+    if reserved:
+        columns = ", ".join(repr(name) for name in reserved)
+        raise ReservedColumnNameError(
+            f"Column names {columns} start with {prefix!r}. Names beginning with "
+            f"{prefix!r} are reserved for Orcapod. Use another column name."
+        )
+
+
+def require_stored_stream_column_names(
+    names: Collection[str], bookkeeping: Collection[str]
+) -> None:
+    """Validate the user columns of a stored stream.
+
+    Stored streams carry system tags and source info alongside the user columns.
+    System tags have their own prefix. Source info names the column it describes.
+    """
+    from orcapod.system_constants import constants
+
+    system_columns = {
+        name
+        for name in names
+        if name.startswith(constants.SYSTEM_TAG_PREFIX)
+        or (
+            name.startswith(constants.SOURCE_PREFIX)
+            and name.removeprefix(constants.SOURCE_PREFIX) in names
+        )
     }
-    for name in sorted(names):
-        for prefix, kind in reserved_prefixes.items():
-            if name.startswith(prefix):
-                raise InputValidationError(
-                    f"column name {name!r} starts with {prefix!r}, which is reserved "
-                    f"for {kind}; a tag or data column needs another name."
-                )
-        if name == constants.CONTEXT_KEY:
-            raise InputValidationError(
-                f"column name {name!r} is reserved for the data context; a tag or "
-                "data column needs another name."
-            )
+    require_names_not_system(set(names) - set(bookkeeping) - system_columns)

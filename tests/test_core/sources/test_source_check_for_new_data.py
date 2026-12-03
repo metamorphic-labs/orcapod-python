@@ -602,14 +602,7 @@ def _rev_rows(rev: str) -> pa.Table:
     )
 
 
-def _system_tag_values(source: Any) -> list[Any]:
-    table = source.as_table(columns={"system_tags": True})
-    names = [n for n in table.column_names if "rev" in n and n != "rev"]
-    names = names or ["rev"]
-    return sorted(str(v) for n in names for v in table.column(n).to_pylist())
-
-
-def test_delta_a_change_in_a_system_tag_column_only_is_taken_in(
+def test_delta_a_change_in_a_regular_column_only_is_taken_in(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "rev"
@@ -618,30 +611,28 @@ def test_delta_a_change_in_a_system_tag_column_only_is_taken_in(
         path,
         tag_columns="k",
         record_id_columns="k",
-        system_tag_columns=["rev"],
         tag_only_columns=True,
     )
     deltalake.write_deltalake(str(path), _rev_rows("b"), mode="overwrite")
     assert source.check_for_new_data() is True
-    assert "a" not in _system_tag_values(source)
+    assert source.as_table()["rev"].to_pylist() == ["b", "b"]
 
 
-def test_csv_a_change_in_a_system_tag_column_only_is_taken_in(tmp_path: Path) -> None:
+def test_csv_a_change_in_a_regular_column_only_is_taken_in(tmp_path: Path) -> None:
     path = tmp_path / "rev.csv"
     path.write_text("k,x,rev\n0,0,a\n1,10,a\n")
     source = CSVSource(
         str(path),
         tag_columns="k",
         record_id_columns="k",
-        system_tag_columns=["rev"],
         tag_only_columns=True,
     )
     path.write_text("k,x,rev\n0,0,b\n1,10,b\n")
     assert source.check_for_new_data() is True
-    assert "a" not in _system_tag_values(source)
+    assert source.as_table()["rev"].to_pylist() == ["b", "b"]
 
 
-def test_sqlite_a_change_in_a_system_tag_column_only_is_taken_in(
+def test_sqlite_a_change_in_a_regular_column_only_is_taken_in(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "rev.db"
@@ -655,13 +646,12 @@ def test_sqlite_a_change_in_a_system_tag_column_only_is_taken_in(
         path,
         "t",
         record_id_columns="k",
-        system_tag_columns=["rev"],
         tag_only_columns=True,
     )
     with sqlite3.connect(path) as conn:
         conn.execute("UPDATE t SET rev = 'b'")
     assert source.check_for_new_data() is True
-    assert "a" not in _system_tag_values(source)
+    assert source.as_table()["rev"].to_pylist() == ["b", "b"]
 
 
 def test_two_derived_sources_over_one_source_both_take_in_its_change(

@@ -41,12 +41,14 @@ from orcapod.hashing import directory_hashers, pandas_value_hash
 from orcapod.hashing.file_hashers import FileHasher
 from orcapod.hashing.semantic_hashing import polars_expr
 from orcapod.hashing.semantic_hashing.builtin_handlers import (
+    DirectoryHandler,
     NumpyArrayHandler,
     PandasDataFrameHandler,
     PandasSeriesHandler,
     PolarsDataFrameHandler,
     PolarsSeriesHandler,
 )
+from orcapod.logical_types import ValueHashMismatchError
 from orcapod.operators import Batch, GroupBy, Join
 from orcapod.pipeline.observer import NoOpObserver
 from orcapod.sources import DictSource
@@ -187,6 +189,12 @@ class TestLabelFormat:
                 file_hasher=FileHasher(), algorithm="md5"
             )
 
+    def test_directory_algorithm_cannot_be_reassigned_to_md5(self) -> None:
+        hasher = directory_hashers.BasicDirectoryHasher(file_hasher=FileHasher())
+        with pytest.raises(AttributeError):
+            object.__setattr__(hasher, "algorithm", "md5")
+        assert hasher.algorithm == "sha256"
+
 
 # ---------------------------------------------------------------------------
 # Rule 1 (ITL-1154): a hash fed into another hash carries its label
@@ -238,12 +246,14 @@ def renamed_labels() -> Iterator[dict[str, str]]:
     ``label_feeds.rename_labels`` sets the non-public definitions (there is no public way
     to rename a label); the fixture restores them afterwards.
     """
+    from orcapod.core import identity_chains
     from orcapod.hashing import arrow_hashers
 
     context = get_default_context()
     saved: list[tuple[object, str, object]] = [
         (context.semantic_hasher, "_hasher_id", context.semantic_hasher.hasher_id),
         (context.arrow_hasher, "_hasher_id", context.arrow_hasher.hasher_id),
+        (DirectoryHandler, "HASH_LABEL", DirectoryHandler.HASH_LABEL),
         (NumpyArrayHandler, "HASH_LABEL", NumpyArrayHandler.HASH_LABEL),
         (PandasDataFrameHandler, "HASH_LABEL", PandasDataFrameHandler.HASH_LABEL),
         (PandasSeriesHandler, "HASH_LABEL", PandasSeriesHandler.HASH_LABEL),
@@ -265,6 +275,8 @@ def renamed_labels() -> Iterator[dict[str, str]]:
         (arrow_hashers, "ARROW_ORDERED_HASH_LABEL"),
         (arrow_hashers, "ARROW_STRICT_HASH_LABEL"),
         (arrow_hashers, "ARROW_SCHEMA_HASH_LABEL"),
+        (identity_chains, "SOURCE_CHAIN_HASH_LABEL"),
+        (identity_chains, "CONTENT_HASH_LABEL"),
     ):
         if hasattr(module, name):
             saved.append((module, name, getattr(module, name)))
@@ -449,10 +461,10 @@ class TestRenamingALabelMovesEveryHashItFeeds:
         hasher = get_default_context().semantic_hasher
         assert hasher.hash_object(op.Directory(tmp_path)).digest == expected
 
-    def test_logical_type_cell_moves_with_the_value_label(
+    def test_renaming_only_the_handler_refuses_the_column(
         self, request: pytest.FixtureRequest
     ) -> None:
-        """A table with an array column moves when ``ndarray_v1`` is renamed."""
+        """The algorithm and the identifier must agree on the label."""
         context = get_default_context()
         stream = DictSource(
             data=[{"id": "a", "arr": np.arange(3)}],
@@ -461,10 +473,9 @@ class TestRenamingALabelMovesEveryHashItFeeds:
             tag_only_columns=True,
         )
         table = stream.as_table()
-        before = context.arrow_hasher.hash_table(table)
         _ = request.getfixturevalue("renamed_labels")
-        after = context.arrow_hasher.hash_table(table)
-        assert after.digest != before.digest
+        with pytest.raises(ValueHashMismatchError, match="renamedndarray_v9"):
+            context.arrow_hasher.hash_table(table)
 
     @pytest.mark.parametrize(
         "value",
@@ -472,12 +483,18 @@ class TestRenamingALabelMovesEveryHashItFeeds:
         ids=["dataframe", "series"],
     )
     def test_pandas_value_moves_with_the_ordered_arrow_label(
-        self, value: Any, request: pytest.FixtureRequest
+        self, value: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A pandas value hash takes the ordered Arrow digest with its label (D1)."""
+        from orcapod.hashing import arrow_hashers
+
         hasher = get_default_context().semantic_hasher
         before = hasher.hash_object(value)
-        _ = request.getfixturevalue("renamed_labels")
+        monkeypatch.setattr(
+            arrow_hashers,
+            "ARROW_ORDERED_HASH_LABEL",
+            label_feeds.RENAMED["arrow_ordered_v1"],
+        )
         assert hasher.hash_object(value).digest != before.digest
 
     def test_plain_table_keeps_its_digest(self, request: pytest.FixtureRequest) -> None:
@@ -619,10 +636,10 @@ class TestNamesHoldBareDigests:
         assert BARE_SHA256.fullmatch(schema_component.removeprefix("schema:"))
 
     def test_operator_table_path_holds_bare_digests(self) -> None:
-        """An operator-cache table path holds bare digests, then the layout (``odb_v2``)."""
+        """An operator-cache table path holds bare digests, then the layout (``odb_v3``)."""
         node, store = _run_cached_join()
         (path,) = store.list_sources()
-        assert path == node.node_identity_path + ("odb_v2",)
+        assert path == node.node_identity_path + ("odb_v3",)
         assert path[0] == "Join"
         assert BARE_SHA256.fullmatch(path[1]), path
         assert path[2].startswith("schema:")
@@ -639,7 +656,7 @@ class TestNamesHoldBareDigests:
     def test_cached_source_path_holds_the_bare_content_digest(self) -> None:
         """The cached-source path is ``node:<bare content digest>``, then the layout."""
         cached = CachedSource(_source(), cache_database=InMemoryArrowDatabase())
-        assert cached.cache_path[-1] == "sdb_v1"
+        assert cached.cache_path[-1] == "sdb_v2"
         component = cached.cache_path[-2]
         assert component.startswith("node:")
         assert BARE_SHA256.fullmatch(component.removeprefix("node:")), component
@@ -654,7 +671,9 @@ class TestNamesHoldBareDigests:
         job, _ = _run_job()
         node = job.nodes["double"]
         labelled = node.content_hash().to_string()
-        assert labelled.startswith("semantic_v1:")
+        from orcapod.core.identity_chains import CONTENT_HASH_LABEL
+
+        assert labelled.startswith(f"{CONTENT_HASH_LABEL}:")
 
         from_node = node.as_source()
         assert from_node.source_id == f"derived_v1:label_rule_job:{labelled}"
@@ -747,7 +766,7 @@ class TestStoredHashValuesCarryTheirLabel:
 
     def test_function_tables_keep_labelled_hash_columns(self) -> None:
         """The hash columns of a function pipeline table stay labelled."""
-        _, store = _run_job()
+        job, store = _run_job()
         path = next(
             p
             for p in store.list_sources()
@@ -763,7 +782,9 @@ class TestStoredHashValuesCarryTheirLabel:
         )
         assert input_hashes and node_hashes
         assert all(value.startswith(b"arrow_v1:") for value in input_hashes)
-        assert all(value.startswith(b"semantic_v1:") for value in node_hashes)
+        assert set(node_hashes) == {
+            job.nodes["double"].content_hash().to_prefixed_digest()
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -782,20 +803,20 @@ def _bare_stream(
     context_key: str | None = None,
 ) -> ArrowTableStream:
     """Build a one-row stream with no producer; each argument sets one value."""
-    names = ["id", "x", "__note", "_tag_origin"]
+    names = ["id", "x", "__note", "_tag_origin", "_source_x"]
     arrays: list[pa.Array[Any]] = [
         pa.array([tag], pa.large_string()),
         pa.array([data], pa.int64()),
         pa.array([meta], pa.large_string()),
         pa.array([system_tag], pa.large_string()),
+        pa.array([source_info], pa.large_string()),
     ]
     if context_key is not None:
         names.append("_context_key")
         arrays.append(pa.array([context_key], pa.large_string()))
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         pa.Table.from_arrays(arrays, names=names),
         tag_columns=["id"],
-        source_info={"x": source_info},
     )
 
 
@@ -847,21 +868,26 @@ class TestProducerlessStreamIdentity:
 SOURCE_ROOT = Path(orcapod.__file__).parent
 LABEL_DEFINITIONS = {
     "sha256": "hashing/hash_utils.py",
-    "hash_path": "hashing/hash_utils.py",
-    "xxh64": "hashing/hash_utils.py",
-    "crc32": "hashing/hash_utils.py",
     "semantic_v1": "hashing/semantic_hashing/semantic_hasher.py",
     "arrow_v1": "hashing/arrow_hashers.py",
     "arrow_ordered_v1": "hashing/arrow_hashers.py",
     "arrow_strict_v1": "hashing/arrow_hashers.py",
     "directory_v1": "hashing/directory_hashers.py",
-    "ndarray_v1": "hashing/semantic_hashing/builtin_handlers.py",
+    "ndarray_v1": "logical_types/array_format.py",
+    "pandas_dataframe_v1": "hashing/pandas_value_hash.py",
+    "pandas_series_v1": "hashing/pandas_value_hash.py",
     "polars_expr_v1": "hashing/semantic_hashing/polars_expr.py",
-    "polars_dataframe_v1": "hashing/semantic_hashing/builtin_handlers.py",
-    "polars_series_v1": "hashing/semantic_hashing/builtin_handlers.py",
+    "polars_dataframe_v1": "logical_types/polars_type.py",
+    "polars_series_v1": "logical_types/polars_type.py",
+    "torch_tensor_v1": "logical_types/torch_type.py",
     "group_v1": "core/operators/group_by.py",
     "batch_v1": "core/operators/batch.py",
     "derived_row_v1": "core/sources/derived_source.py",
+    "source_chain_v1": "core/identity_chains.py",
+    "name_chain_v1": "core/identity_chains.py",
+    "content_hash_v1": "core/identity_chains.py",
+    "node_hash_v1": "core/identity_chains.py",
+    "spiral_table_name_v1": "databases/store_table_names.py",
 }
 
 

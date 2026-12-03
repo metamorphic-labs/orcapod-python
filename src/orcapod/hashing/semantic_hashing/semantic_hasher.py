@@ -70,12 +70,33 @@ import json
 import logging
 import re
 from collections.abc import Callable, Mapping
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
+import pyarrow as pa
+
+from orcapod.hashing.semantic_hashing.builtin_handlers import (
+    DirectoryHandler,
+    FileHandler,
+)
 from orcapod.hashing.semantic_hashing.encoded import TYPE_KEY, Encoded
+from orcapod.logical_types.directory_type import Directory
+from orcapod.logical_types.file_type import File
+from orcapod.logical_types.identifier import (
+    LogicalTypeIdentifier,
+    declared_value_hash,
+    logical_type_identifier,
+    require_value_hash_result,
+)
 from orcapod.protocols import hashing_protocols as hp
 from orcapod.types import ContentHash
-from orcapod.utils.canonical_type_names import canonical_module_name
+from orcapod.types.argument_groups import SymmetricGroup
+from orcapod.utils.canonical_type_names import (
+    canonical_module_name,
+    canonical_type_name,
+)
+
+if TYPE_CHECKING:
+    from orcapod.protocols.semantic_types_protocols import TypeConverterProtocol
 
 logger = logging.getLogger(__name__)
 
@@ -92,7 +113,7 @@ the label.
 """
 
 
-def _nested_hash(content_hash: ContentHash) -> dict[str, str]:
+def nested_hash(content_hash: ContentHash) -> dict[str, str]:
     """Return the form in which a hash enters the structure that contains it.
 
     A hash fed into another hash carries its label (ITL-1154): the label names the
@@ -142,6 +163,7 @@ class SemanticAwarePythonHasher:
     ) -> None:
         self._hasher_id = hasher_id
         self._strict = strict
+        self._type_converter: TypeConverterProtocol | None = None
 
         if type_handler_registry is None:
             from orcapod.hashing.defaults import (
@@ -168,6 +190,10 @@ class SemanticAwarePythonHasher:
     def type_handler_registry(self) -> "hp.HandlerRegistryProtocol":
         """Return the ``HandlerRegistryProtocol`` used by this hasher."""
         return self._registry
+
+    def bind_type_converter(self, type_converter: TypeConverterProtocol) -> None:
+        """Use the owning context's logical declarations for bare Python values."""
+        self._type_converter = type_converter
 
     def hash_object(
         self,
@@ -212,12 +238,18 @@ class SemanticAwarePythonHasher:
         # takes priority over _expand_mapping for Schema objects, which are Mappings).
         handler = self._registry.get_handler(obj)
         if handler is not None:
-            logger.debug(
-                "hash_object: dispatching %s to handler %s",
-                type(obj).__name__,
-                type(handler).__name__,
-            )
-            result = handler.handle(obj, self)
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "hash_object: dispatching %s to handler %s",
+                    type(obj).__name__,
+                    type(handler).__name__,
+                )
+            if isinstance(obj, (File, Directory)):
+                result = self._handle_path(obj, handler)
+            else:
+                result = handler.handle(obj, self)
+                if isinstance(result, ContentHash):
+                    self._require_value_hash_result(obj, handler, result)
             if isinstance(result, Encoded):
                 # The only route to a trusted tagged object: a handler's own result.
                 return self._hash_to_content_hash(
@@ -250,6 +282,61 @@ class SemanticAwarePythonHasher:
         # Fallback for unhandled types.
         fallback = self._handle_unknown(obj)
         return self._hash_to_content_hash(fallback)
+
+    def _require_value_hash_result(
+        self, obj: object, handler: hp.PythonTypeHandlerProtocol, result: ContentHash
+    ) -> None:
+        """Check bare library values against their logical or native declaration."""
+        value_type = type(obj)
+        if isinstance(obj, (pa.Table, pa.RecordBatch)):
+            from orcapod.hashing.arrow_hashers import ARROW_STRICT_HASH_LABEL
+
+            require_value_hash_result(
+                lambda: LogicalTypeIdentifier(canonical_type_name(value_type), b""),
+                ARROW_STRICT_HASH_LABEL,
+                result.method,
+            )
+            return
+        converter = self._type_converter
+        logical_type = (
+            None if converter is None else converter.get_logical_type(value_type)
+        )
+        if logical_type is not None:
+            identifier = logical_type_identifier(logical_type)
+            declaration = declared_value_hash(identifier)
+            if declaration not in (None, "stored"):
+                require_value_hash_result(identifier, declaration, result.method)
+        elif isinstance(label := getattr(handler, "HASH_LABEL", None), str):
+            require_value_hash_result(
+                lambda: LogicalTypeIdentifier(canonical_type_name(value_type), b""),
+                label,
+                result.method,
+            )
+
+    def _handle_path(
+        self, obj: File | Directory, handler: hp.PythonTypeHandlerProtocol
+    ) -> ContentHash | Encoded:
+        """Verify path content hashes and allow subclasses to describe their identity."""
+        if isinstance(obj, File):
+            if isinstance(handler, FileHandler):
+                return FileHandler.handle(handler, obj, self)
+            if isinstance(handler, hp.FileContentHasherProtocol):
+                return FileHandler(handler).handle(obj, self)
+            base = File
+            error = "A File handler must supply a file content hasher"
+        else:
+            if isinstance(handler, DirectoryHandler):
+                return DirectoryHandler.handle(handler, obj, self)
+            if isinstance(handler, hp.DirectoryHasherProtocol):
+                return DirectoryHandler(handler).handle(obj, self)
+            base = Directory
+            error = "A Directory handler must supply a directory tree hasher"
+
+        if type(obj) is not base:
+            result = handler.handle(obj, self)
+            if isinstance(result, Encoded):
+                return result
+        raise TypeError(error)
 
     # ------------------------------------------------------------------
     # Private: structural expansion
@@ -287,7 +374,7 @@ class SemanticAwarePythonHasher:
 
         # ContentHash is a terminal leaf -- embed its label and digest.
         if isinstance(obj, ContentHash):
-            return _nested_hash(obj)
+            return nested_hash(obj)
 
         # Circular-reference guard for containers.
         obj_id = id(obj)
@@ -319,17 +406,20 @@ class SemanticAwarePythonHasher:
                 ],
             }
 
-        if isinstance(obj, (set, frozenset)):
+        if isinstance(obj, (set, frozenset, SymmetricGroup)):
+            members = obj.members if isinstance(obj, SymmetricGroup) else obj
             expanded_items = [
-                self._expand_element(item, _visited, resolver=resolver) for item in obj
+                self._expand_element(item, _visited, resolver=resolver)
+                for item in members
             ]
             # Sort by each item's canonical JSON text: a total order that never
             # ties two distinct items ({1, "1"} sorts as [1, "1"]), so the order,
             # and the hash, never depend on set iteration order (PYTHONHASHSEED).
             # A frozenset is a type of its own (ITL-1154): tagged apart from set.
             return {
-                "__type__": "frozenset" if isinstance(obj, frozenset) else "set",
-                "items": sorted(expanded_items, key=_canonical_json),
+                # Preserve the historical group encoding, including repeated items.
+                "__type__": "set" if isinstance(obj, set) else "frozenset",
+                "items": sorted(expanded_items, key=canonical_json),
             }
 
         # Should not be reached if _is_structure() is consistent.
@@ -355,7 +445,7 @@ class SemanticAwarePythonHasher:
             return self._expand_structure(obj, _visited, resolver=resolver)
 
         # Non-structure, non-primitive: hash independently and embed the hash.
-        return _nested_hash(self.hash_object(obj, resolver=resolver))
+        return nested_hash(self.hash_object(obj, resolver=resolver))
 
     def _expand_mapping(
         self,
@@ -383,7 +473,7 @@ class SemanticAwarePythonHasher:
         ]
         if all(isinstance(k, str) and k != TYPE_KEY for k in obj):
             return dict(expanded)
-        pairs = sorted(([k, v] for k, v in expanded), key=_canonical_json)
+        pairs = sorted(([k, v] for k, v in expanded), key=canonical_json)
         return {"__type__": "dict", "items": pairs}
 
     def _expand_encoded(
@@ -436,7 +526,7 @@ class SemanticAwarePythonHasher:
         (the output of _expand_structure or a raw primitive).
         """
         try:
-            json_bytes = _canonical_json(obj).encode("utf-8")
+            json_bytes = canonical_json(obj).encode("utf-8")
         except (TypeError, ValueError) as exc:
             raise TypeError(
                 f"SemanticAwarePythonHasher: failed to JSON-serialise object of type "
@@ -498,14 +588,14 @@ class SemanticAwarePythonHasher:
 # ---------------------------------------------------------------------------
 
 
-def _canonical_json(obj: Any) -> str:
+def canonical_json(obj: Any) -> str:
     """Return the canonical JSON text of an expanded tree: the hashed preimage."""
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 def _is_structure(obj: Any) -> bool:
     """Return True if *obj* is a container type handled by _expand_structure."""
-    return isinstance(obj, (list, tuple, dict, set, frozenset, Mapping))
+    return isinstance(obj, (list, tuple, dict, set, frozenset, Mapping, SymmetricGroup))
 
 
 def _is_namedtuple(obj: Any) -> bool:

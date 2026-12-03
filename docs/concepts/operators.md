@@ -39,8 +39,8 @@ An operator may add a tag, never data. A tag labels rows; it is not a data value
 [`AddTags`](#addtags) can add tags with constant values while every data column passes through
 unchanged.
 
-The filters are the operators that read data columns: `Filter` and `PolarsFilter` evaluate
-their conditions on values, and `DropNulls` reads only whether a value is present (its
+The filters are the operators that read data columns: `Filter` evaluates its condition on
+values (as does `PolarsFilter`, which is not recommended: see [PolarsFilter](#polarsfilter)), and `DropNulls` reads only whether a value is present (its
 validity), never the value. They decide which rows exist; none synthesizes a value.
 
 No operator carries its inputs' meta columns: the `__`-prefixed columns, such as a cached
@@ -249,7 +249,8 @@ The rules:
   result's table. A stream reports one data context, and so do the rows it yields one by
   one (`iter_data`), as for any stream whose table holds rows of several (ITL-1359). Only the default
   data context ships, so this matters only for a stream built in another one. A known limitation
-  (ITL-1339): some operators (`PolarsFilter` and `MergeJoin`, likely `Join` and
+  (ITL-1339): some operators (`MergeJoin` and `PolarsFilter`, which is not recommended
+  for another reason, see [PolarsFilter](#polarsfilter); likely `Join` and
   `SemiJoin` too) return their rows in the default data context whatever their input's,
   so in another data context the rows of a branch through one of them match nothing
   beside a branch that kept its context.
@@ -473,6 +474,11 @@ The output schema follows three rules:
     *before* grouping: keep the tag a data-tag at the source (the default without
     `tag_only_columns`), declare it as data at the source, or derive a source that offers the
     tag as data with `DerivedSource(origin, tags_as_data={...})`.
+
+!!! warning "Provisional"
+    `tags_as_data` may change or be removed in a later version. When in doubt, start
+    with a data-tag at the source, or start with data and promote it to a data-tag
+    if needed. How to promote a plain tag to a data-tag is still being designed.
 
 ```python
 from orcapod.sources import DerivedSource
@@ -766,6 +772,7 @@ The conditions are:
 | comparison | `col(c) < v`, `<=`, `>`, `>=` | integers, floats, strings, binary, dates, timestamps |
 | range | `col(c).between(low, high)`, both ends included | the same |
 | null test | `col(c).is_null()`, `col(c).is_not_null()` | every type |
+| boolean column | `col(c)` (true rows, `col(c) == True`), `~col(c)` (false rows, `col(c) == False`) | bool |
 | struct field | `col(c).field("f")`, then any condition above | a struct column |
 | two columns | `col(a) < col(b)` and the other comparisons | two columns of one Arrow type |
 | combined | several arguments and keywords (all hold), `a & b`, `a \| b`, `~a` | |
@@ -799,6 +806,50 @@ assert (False or bounds) is bounds
 ```
 
 Use `col(c).is_in([...])` to test membership in a list.
+
+A boolean column is a condition on its own: `col("c")` keeps the rows where it is true and
+`~col("c")` the rows where it is false. They are the conditions `col("c") == True` and
+`col("c") == False`, with the same identity. A null is neither true nor false, so a row
+with a null is kept by neither. A column that is not boolean is refused when the filter
+meets the stream:
+
+```python
+from orcapod.errors import InputValidationError
+
+checked = ArrowTableSource(
+    pa.table(
+        {
+            "unit": [3, 7, 9, 11],
+            "noisy": [False, True, None, False],
+            "sorted": [True, True, False, None],
+        }
+    ),
+    tag_columns=["unit"],
+    tag_only_columns=True,
+    source_id="checked",
+)
+
+
+def units(stream):
+    return sorted(stream.as_table()["unit"].to_pylist())
+
+
+print(units(checked.filter(col("noisy"))))
+# [7]
+print(units(checked.filter(~col("noisy"))))
+# [3, 11]
+print(units(checked.filter(~col("noisy") & col("sorted"))))
+# [3]
+print(units(checked.filter(col("noisy") | ~col("sorted"))))
+# [7, 9]
+assert checked.filter(~col("noisy")).content_hash() == checked.filter(noisy=False).content_hash()
+
+try:
+    checked.filter(col("unit"))
+except InputValidationError as error:
+    print(str(error).split(";")[0])
+# Filter: column 'unit' holds int, but the value True is a bool
+```
 
 A condition that no row can satisfy is kept as written and keeps zero rows: Orcapod does not
 try to tell a contradiction (there is no general way). Naming one column twice in one call
@@ -900,50 +951,52 @@ print(recorded.filter(col("t") >= 1.0, label="late").drop_nulls(["rate"]).explai
 
 Every source gets one block, in source-name order, and the steps are listed from the source
 upward. A join's unmatched rows are listed too (`rows without a match in 'probes' are
-dropped (Join)`), as are `SemiJoin`, `MergeJoin`, `Rejoin`, `DropNulls`, `PolarsFilter`,
-`Batch(drop_partial_batch=True)` and `Pick` or `Index` when a miss drops the row. A derived or
+dropped (Join)`), as are `SemiJoin`, `MergeJoin`, `Rejoin`, `DropNulls`,
+`PolarsFilter` (not recommended: see [PolarsFilter](#polarsfilter)),
+`Batch(drop_partial_batch=True)` and `Pick` or `Index` with `fail_on_miss=False`. A derived or
 cached source cannot say what it reads (it reads rows stored earlier): its block says "not
 known for this source kind". The result is an `Explanation` (`orcapod.types`), plain data
 whose `text()` is what it prints. The preview of a `Filter` directly over a source shows the
 same split in one line of its header.
 
-When `filter` cannot say what you need (arithmetic between columns, a string function), use
+When `filter` cannot say what you need (arithmetic between columns, a string function),
+compute the test as a column in a function pod and filter on that column. `PolarsFilter`
+takes such an expression directly, but it is not recommended: see the warning in
 [PolarsFilter](#polarsfilter).
 
 ### PolarsFilter
+
+!!! warning "Not recommended: it can change the values it passes through"
+    `PolarsFilter` passes every column of its input through Polars, also the columns its
+    predicates do not read, and Polars does not hold every Arrow type exactly. The known
+    case: a `date64` value that is not at midnight comes back at midnight, with no error
+    (ITL-1296, not fixed). A `decimal256` column, read by a predicate or not, makes Polars
+    panic: the filter raises `pyo3_runtime.PanicException`, which is a `BaseException` and not
+    an `Exception`, so `except Exception` does not catch it (`except BaseException` does),
+    and no row is returned. Use [`Filter`](#filter), which passes every value through as it
+    is. Building a `PolarsFilter` (the class, or `stream.polars_filter(...)`) issues
+    `PolarsFilterWarning` (`orcapod.errors`) every time, and loading a saved job issues it
+    once for each `PolarsFilter` the job holds. The samples below issue it when they run.
 
 !!! warning "Provisional"
     `PolarsFilter` is a [provisional operator](#provisional-operators): its identity is not
     frozen with data context v1 and may change in a later release (ITL-1247). Building one
     issues `ProvisionalHashWarning` once per process.
 
-Filter rows using Polars expressions:
-
-```python
-import polars as pl
-from orcapod.operators import PolarsFilter
-
-filt = PolarsFilter(predicates=[pl.col("age") > 10])
-filtered = filt.process(source)
-for tag, pkt in filtered:
-    print(f"{tag.as_dict()} -> {pkt.as_dict()}")
-# {'subject_id': 'mouse_01'} -> {'age': 12, 'weight': 25.3}
-# {'subject_id': 'mouse_03'} -> {'age': 15, 'weight': 27.8}
-```
-
-You can also filter by exact values using `constraints`:
-
-```python
-filt = PolarsFilter(constraints={"subject_id": "mouse_01"})
-print(filt(source).as_table().to_pylist())
-# [{'subject_id': 'mouse_01', 'age': 12, 'weight': 25.3}]
-```
+`PolarsFilter(predicates=[...], constraints={...})`, or `stream.polars_filter(*predicates,
+**constraints)`, keeps the rows that satisfy every Polars expression in `predicates` and
+equal every value in `constraints`. An equality or a comparison of a column with a value is
+written with [`Filter`](#filter) instead: `stream.filter(col("age") > 10)`,
+`stream.filter(subject_id="mouse_01")`.
 
 An expression predicate is part of the filter's identity, so a filtered stream can feed a
 join, a function pod or a `PipelineJob`. Two filters written with the same expression share
 their hashes, even when the expression is spelled differently:
 
 ```python
+import polars as pl
+from orcapod.operators import PolarsFilter
+
 by_operator = PolarsFilter(predicates=[pl.col("age") > 10])(source)
 by_method = source.polars_filter(pl.col("age").gt(10))
 print(by_operator.pipeline_hash() == by_method.pipeline_hash())
@@ -985,7 +1038,7 @@ except ValueError as exc:
 each named column from `T | None` to `T`. `DropNulls()`, with no names, does this for every
 tag and data column (see [Every column](#every-column) below). Use it when a column is nullable by specification
 but a function needs a value: a pod whose parameter is a plain `int` refuses an `int | None`
-column, and `Filter` or `PolarsFilter` can drop the null rows but leave the type as it was.
+column, and `Filter` can drop the null rows but leaves the type as it was.
 
 ```python
 import pyarrow as pa
@@ -1179,9 +1232,32 @@ plain: a constant tag is never a data value.
 `Index(column, i)` extracts one element from a list-typed data column (for example, a column
 produced by `Batch` or `GroupBy`). See the [API reference](../api/operators.md).
 
-With `out=None` the extracted value replaces the column in place; with `out="name"` it is added
-as a new column and the original is kept. A row whose list is too short, or whose dict lacks the
-key, is skipped (or raises `RuntimeError` with `fail_on_miss=True`).
+With `out=None` the extracted value replaces the column in place. With `out="name"` it is added
+as a new column and the original is kept. By default, a missing dict key or an out-of-bounds
+list index raises `InputValidationError` naming the operator, column and key or index. Set
+`fail_on_miss=False` to drop such rows. `stream.pick(...)` and `stream.index(...)` follow the
+same rule. Explicit dropping gives the operator a distinct identity.
+
+```python
+from orcapod.sources import DictSource
+
+readings = DictSource(
+    [
+        {"sensor": "a", "run": 1, "meta": {"level": 10}, "samples": [1, 2]},
+        {"sensor": "b", "run": 1, "meta": {"level": 20}, "samples": [3]},
+        {"sensor": "c", "run": 1, "meta": {"other": 30}, "samples": [4, 5]},
+    ],
+    tag_columns=["sensor", "run"],
+    tag_only_columns=True,
+    data_schema={"sensor": str, "run": int, "meta": dict[str, int], "samples": list[int]},
+)
+levels = readings.pick("meta", "level", out="level", fail_on_miss=False)
+seconds = readings.index("samples", 1, out="second", fail_on_miss=False)
+print(sorted((tag["sensor"], data["level"]) for tag, data in levels.iter_data()))
+# [('a', 10), ('b', 20)]
+print(sorted((tag["sensor"], data["second"]) for tag, data in seconds.iter_data()))
+# [('a', 2), ('c', 5)]
+```
 
 Every other column keeps its input Arrow type, and the extracted column takes the input's
 element or value Arrow type (a `list<int8>` column yields `int8`), both normalized to their
@@ -1200,7 +1276,8 @@ release may change it, and with it the content and pipeline hashes, stored paths
 ids of its results and of every step downstream of it. A pipeline that contains one keeps its
 hashes across releases only until such a change: after it, those steps compute their results
 again instead of reusing them. Nothing stored is lost or wrong; the earlier rows stay where
-they are.
+they are. A provisional operator's behaviour and arguments may change in a later version,
+not only its identity and hashes.
 
 The provisional operators are listed in one place:
 
@@ -1214,14 +1291,14 @@ print(sorted(PROVISIONAL_OPERATORS))
 They are the operators whose identity choice is not yet obvious and solid (developer,
 November 19, 2026). Each name maps to the issue that decides its identity or output:
 
-| Operator | What is still open |
+| Operator | Why it is provisional |
 |---|---|
 | `GroupBy`, `Batch` | their output for a data-tag and its data column (ITL-1017) |
 | `MergeJoin` | its rules for data-tags (ITL-1018); it became ordered in this release |
 | `MapTags` | its rename rules for data-tags (ITL-1018) |
 | `MapColumns` | its behaviour with data-tags (ITL-1022) |
-| `Pick`, `Index` | the policy for a miss, which changes the output (ITL-439) |
-| `PolarsFilter` | whether the order of its predicates belongs to its identity (ITL-1247) |
+| `Pick`, `Index` | their miss policy changed in this release (ITL-439) |
+| `PolarsFilter` (not recommended: see [PolarsFilter](#polarsfilter)) | whether the order of its predicates belongs to its identity (ITL-1247) |
 | `TagBy`, `AddTags` | days old, their identities just changed: the review of the tag operators (ITL-1290) |
 | `Filter` | new: a row filter over a condition, provisional until its first use has shown what the canonical form of a condition must hold; its spelling and literal rule await the developer's decision (ITL-1374) |
 | `Rejoin` | new: puts the branches of one stream back together by matching system tags (ITL-1336); its matching rule changed in this release (ITL-1355) |
@@ -1233,7 +1310,10 @@ column selections (`SelectTagColumns`, `SelectDataColumns`, `DropTagColumns`,
 What you get with a provisional operator: the same results as with any other operator, a
 warning, and, should a later release change the operator's identity, a recomputation of its
 steps (and of every step downstream) instead of reuse; nothing stored is lost or wrong.
-Building one, directly, through a stream method such as `group_by` or `polars_filter`, or by
+One provisional operator has a fault of its own, apart from being provisional:
+`PolarsFilter` is not recommended, because it can change the values it passes through (see
+[PolarsFilter](#polarsfilter)).
+Building one, directly, through a stream method such as `group_by` or `filter`, or by
 loading a saved job that holds one, issues `orcapod.errors.ProvisionalHashWarning` once per
 operator per process. It reads, for example, `GroupBy is provisional: its identity is not
 frozen with data context v1 and may change in a later release. ...` and points to this
@@ -1321,6 +1401,18 @@ print(merged.as_table().schema.field("subject_id").type)
 # large_string
 ```
 
+### Writing your own operator
+
+For a given set of input schemas, your operator's result must always have the same columns,
+Arrow types and nullability, including for nested fields. This applies regardless of the
+input rows and when `static_process` runs on zero-row inputs. The schema predicted by
+`output_schema()` must agree with the result.
+
+For example, an operator must give a list column the same item nullability whether or not
+the current rows contain null items. Operators whose result schema depends on the data are
+unsupported. Orcapod does not check this today. A later version will reject results that
+violate this rule.
+
 ## Using operators
 
 All operators follow the same interface. Call `.process()` with one or more input streams:
@@ -1345,7 +1437,9 @@ operators or function pods.
 Every stream also exposes the operators as methods, which reads well when chaining:
 `join`, `semi_join`, `batch`, `group_by`, `select_tag_columns`, `select_data_columns`,
 `drop_tag_columns`, `drop_data_columns`, `select_columns`, `drop_columns`, `map_tags`,
-`map_data`, `map_columns`, `add_tags`, `filter`, `polars_filter`, `drop_nulls`, `pick` and `index`.
+`map_data`, `map_columns`, `add_tags`, `filter`, `drop_nulls`, `pick` and `index`. There is a `polars_filter`
+method too; it is not recommended, because it can change the values it passes through, and it
+warns at every call: see [PolarsFilter](#polarsfilter).
 
 ```python
 adults = subjects.join(measurements).filter(col("age") > 10)

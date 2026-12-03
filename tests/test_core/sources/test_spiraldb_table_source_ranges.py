@@ -25,7 +25,7 @@ import pytest
 
 from orcapod import PipelineJob, function_pod
 from orcapod.databases import DeltaTableDatabase
-from orcapod.errors import SourceTooLargeError
+from orcapod.errors import InconsistentSourceError, SourceTooLargeError
 from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
 from orcapod.sources import SpiralDBTableSource
 from orcapod.types import Condition, col
@@ -247,27 +247,29 @@ class TestRows:
         (sample,) = (
             block.source
             for block in extract_blocks(page.read_text(encoding="utf-8"))
-            if "first_hour = events.where(" in block.source
+            if "first_hour = " in block.source
         )
         hour = 3_600_000_000
         project.create_table(
-            "default.events", key_schema=[("timestamp", pa.uint64())]
+            "default.sensor_reading", key_schema=[("timestamp", pa.uint64())]
         ).write(
             pa.table(
                 {
                     "timestamp": pa.array([0, hour - 1, hour, 2 * hour], pa.uint64()),
-                    "unit_id": [106, 107, 106, 106],
+                    "sensor_id": [106, 107, 106, 106],
                 }
             )
         )
         scope: dict[str, Any] = {
-            "events": SpiralDBTableSource(_PROJECT, "events", tag_only_columns=True)
+            "readings": SpiralDBTableSource(
+                _PROJECT, "sensor_reading", tag_only_columns=True
+            )
         }
         exec(sample, scope)
 
         assert scope["first_hour"].as_table()["timestamp"].to_pylist() == [0, hour - 1]
         assert scope["second_hour"].as_table()["timestamp"].to_pylist() == [hour]
-        assert scope["one_unit"].as_table()["timestamp"].to_pylist() == [0]
+        assert scope["one_sensor"].as_table()["timestamp"].to_pylist() == [0]
 
     def test_both_ends_of_an_integer_type(self, project):
         assert _keys(_source().where(col("n") >= 0, col("n") <= 255)) == _keys(
@@ -749,14 +751,15 @@ class TestJobs:
             return n
 
         job = PipelineJob(name="two", database=DeltaTableDatabase(tmp_path / "s"))
-        with pytest.raises(ValueError, match="different rows in one pipeline"):
-            with job:
-                same.pod(
-                    events.where(col("unit") < 2).select_data_columns(["n"]), label="a"
-                )
-                same.pod(
-                    events.where(col("unit") >= 2).select_data_columns(["n"]), label="b"
-                )
+        with job:
+            same.pod(
+                events.where(col("unit") < 2).select_data_columns(["n"]), label="a"
+            )
+            with pytest.raises(
+                InconsistentSourceError, match="distinct source objects"
+            ):
+                events.where(col("unit") >= 2).select_data_columns(["n"], label="b")
+        assert {"a", "b"} & job.nodes.keys() == {"a"}
 
     def test_a_saved_job_keeps_the_window_in_canonical_order(self, project, tmp_path):
         store = tmp_path / "store"

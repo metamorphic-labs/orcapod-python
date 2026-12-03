@@ -85,6 +85,7 @@ class SyncPipelineOrchestrator:
         Returns:
             OrchestratorResult with each node's output stream.
         """
+        from orcapod.pipeline.column_demand import read_columns
         from orcapod.pipeline.observer import NoOpObserver
 
         run_id = run_id or str(uuid.uuid4())
@@ -114,7 +115,14 @@ class SyncPipelineOrchestrator:
                 if node in held_streams:
                     outputs[node] = held_streams[node]
                 elif is_source_node(node):
-                    outputs[node] = node.execute(observer=effective_observer)
+                    # The data columns its successors read, when known (ITL-1798).
+                    demand = read_columns(node, graph)
+                    if demand is None:
+                        outputs[node] = node.execute(observer=effective_observer)
+                    else:
+                        outputs[node] = node.execute(
+                            observer=effective_observer, read_columns=demand
+                        )
                 elif is_function_node(node) or is_side_effect_function_node(node):
                     input_stream = self._single_input(node, graph, outputs)
                     outputs[node] = node.execute(
@@ -193,15 +201,11 @@ class SyncPipelineOrchestrator:
         outputs: dict[Any, StreamProtocol],
     ) -> list[StreamProtocol]:
         """The output streams of an operator node's predecessors, in ``node.upstreams`` order."""
-        predecessors = list(graph.predecessors(node))
-        upstream_order = {id(upstream): i for i, upstream in enumerate(node.upstreams)}
-        sorted_preds = sorted(
-            predecessors,
-            key=lambda p: upstream_order.get(id(p), 0),
-        )
+        from orcapod.core.nodes.operator_node import ordered_operator_inputs
         from orcapod.core.operators.static_output_pod import at_edge
 
-        return [at_edge(outputs[p]) for p in sorted_preds]
+        predecessors = ordered_operator_inputs(node, graph.predecessors(node))
+        return [at_edge(outputs[p]) for p in predecessors]
 
     @staticmethod
     def _release_built_inputs(

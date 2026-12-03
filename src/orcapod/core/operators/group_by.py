@@ -9,6 +9,7 @@ import numpy as np
 import polars as pl
 import pyarrow as pa
 
+from orcapod.core.data_tags import stream_data_tags
 from orcapod.core.operators.arrow_keys import (
     is_list_kind,
     part_without_rule,
@@ -17,8 +18,7 @@ from orcapod.core.operators.arrow_keys import (
     values_of,
 )
 from orcapod.core.operators.base import UnaryOperator
-from orcapod.core.data_tags import stream_data_tags
-from orcapod.core.streams import ArrowTableStream
+from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.core.streams.base import typed_zero_row_table
 from orcapod.errors import InputValidationError
 from orcapod.protocols.core_protocols import StreamProtocol
@@ -233,8 +233,7 @@ class GroupBy(UnaryOperator):
     the input.  The members' values of a dropped plain tag are not carried
     anywhere.  If a downstream step needs to know which member each element
     came from, make that value a data column before grouping: declare the tag
-    a data-tag at the source (the default), declare it as data, or use
-    ``DerivedSource(origin, tags_as_data={...})``.
+    a data-tag at the source (the default), or declare it as data.
 
     Members are sorted by the input's non-group-key tags in name order, each
     ascending with nulls last, then by the ``record_id`` columns and then the
@@ -289,6 +288,12 @@ class GroupBy(UnaryOperator):
     Contrast with ``Batch``, which partitions by row count for throughput.  It
     has no key, so it keeps every tag column, list-valued: those lists are
     what tells a batch's members apart.
+
+    Warning:
+        ``DerivedSource(origin, tags_as_data={...})`` can copy an existing
+        plain tag into data before grouping, but ``tags_as_data`` may change or be
+        removed in a later version. Prefer a data-tag at the source, or start
+        with data and promote it to a data-tag if needed.
 
     Args:
         by: Tag column names to group on, in any order (a set too), or one
@@ -539,7 +544,11 @@ class GroupBy(UnaryOperator):
                 list_type = arrow_utils.aggregated_list_type(
                     field.type, type_converter, column=c
                 )
-                fields.append(pa.field(c, list_type, nullable=False))
+                fields.append(
+                    arrow_utils.source_info_field(c, list_type)
+                    if c.startswith(constants.SOURCE_PREFIX)
+                    else pa.field(c, list_type, nullable=False)
+                )
                 arrays.append(
                     arrow_utils.aggregated_list_array(
                         table.column(c).take(order), offsets, list_type
@@ -550,9 +559,8 @@ class GroupBy(UnaryOperator):
                 arrays.append(emitted(c) if c in self.by else folded(c))
         grouped_table = pa.Table.from_arrays(arrays, schema=pa.schema(fields))
 
-        n_char = self.orcapod_config.hashing.system_tag_n_char
         grouped_table = arrow_utils.append_to_system_tags(
-            grouped_table, stream.pipeline_hash().to_hex(n_char)
+            grouped_table, stream.pipeline_hash().to_hex()
         )
 
         # The keys, in the input's tag order rather than the order of `by`.  A
@@ -565,7 +573,7 @@ class GroupBy(UnaryOperator):
         grouped_table = grouped_table.select(
             [*keys, *(c for c in grouped_table.column_names if c not in keys)]
         )
-        return ArrowTableStream(
+        return ArrowTableStream._from_derived_table(
             grouped_table,
             tag_columns=keys,
             data_context=stream.data_context,
@@ -727,8 +735,7 @@ class GroupBy(UnaryOperator):
             data-tag key stays scalar.
         """
         tag_types, data_types = stream.output_schema(columns=columns, all_info=all_info)
-        n_char = self.orcapod_config.hashing.system_tag_n_char
-        suffix = stream.pipeline_hash().to_hex(n_char)
+        suffix = stream.pipeline_hash().to_hex()
 
         out_tag_types: dict[str, Any] = {}
         for name, col_type in tag_types.items():

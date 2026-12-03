@@ -365,6 +365,9 @@ What runs where (developer, November 16, 2026; ITL-1181):
 A logical type's identifier is its Arrow extension name plus its Arrow extension metadata
 (developer, November 11, 2026, ITL-935/ITL-938); see `docs/concepts/logical-type-identifiers.md`.
 
+- Each non-container logical type declares value_hash in its extension metadata. Use
+  the algorithm's label constant or stored for a type hashed as stored. Native
+  containers embed the innermost element's declaration and carry no key of their own.
 - The identifier is declared in one place, the extension type returned by
   `get_arrow_extension_type()`, and read through `logical_types/identifier.py`
   (`logical_type_identifier`, `LogicalTypeIdentifier.text`). Never put a logical type's bare
@@ -374,8 +377,8 @@ A logical type's identifier is its Arrow extension name plus its Arrow extension
   not enter the value's preimage; the full identifier (name plus metadata) still enters every
   type, schema and cell hash.
 - Change a type's identifier when, and only when, an existing value would be stored or hashed
-  differently. It is not a package version. Built-in types use `version_metadata(N)`
-  (`{"version":N}`); a new built-in type must write one, never empty metadata.
+  differently. It is not a package version. Built-in types use `version_metadata(N, value_hash)`
+  (`{"value_hash":"stored","version":N}`); a new built-in type must write one, never empty metadata.
 - A changed identifier is a schema change: it moves stored paths and golden values of that
   type. Treat it like any other hash change (developer approval, migration assessment). There
   is no exemption for a logical type's own change (developer, November 15, 2026, ITL-946): if
@@ -413,6 +416,8 @@ A logical type's identifier is its Arrow extension name plus its Arrow extension
 Developer, November 12, 2026 (ITL-981); see `docs/concepts/arrays.md` and
 `docs/reference/hashing.md` section 8.
 
+- The type passes its algorithm's label constant to ignore_metadata, which writes
+  value_hash beside ignore and version.
 - Storage and hashing are decided separately. A value of a library type (`numpy.ndarray`,
   later tensors and data frames) is stored with the library's own serialization and reads
   back as given. Its hash is defined by Orcapod on the content: never hash the stored bytes.
@@ -425,7 +430,7 @@ Developer, November 12, 2026 (ITL-981); see `docs/concepts/arrays.md` and
   a data context ignores are declared once, in `hash_ignore` of
   `contexts/logical_types.json`, and referred to as `hash_ignore:<extension name>` by the
   logical type entry and the value handler entry.
-- The list is in the extension metadata, `{"ignore":[...],"version":N}` (sorted names,
+- The list is in the extension metadata, `{"ignore":[...],"value_hash":"<label>","version":N}` (sorted names,
   sorted keys, `ignore` always present), written only by `ignore_list.ignore_metadata`. Two
   lists are two logical types. Never put the list into a hash preimage: an ignored property's
   field is always written, with its canonical value.
@@ -453,6 +458,8 @@ Developer, November 12, 2026 (ITL-981); see `docs/concepts/arrays.md` and
 A class a user defines is one of two kinds (developer, November 12, 2026, ITL-972; see
 `docs/concepts/your-own-data-types.md`).
 
+- The user class metadata writer declares value_hash as stored at the top level,
+  beside category and the identity record.
 - An ordinary `@dataclass` or a pydantic model is an **exact** class: named by module path
   and qualified name, and one type only with itself. Never make two different exact classes
   equivalent (no declared names, no equivalence by description). Python subclassing still
@@ -470,9 +477,15 @@ A class a user defines is one of two kinds (developer, November 12, 2026, ITL-97
   only conversion, and Orcapod never calls it.
 - A declared class stores its own instances and subclasses (`UserClassLogicalType.accepts_instance`);
   only the declared class fields enter storage. Unrelated look-alike classes are refused.
+- For 0.4.0, build a refusing Python-to-Arrow converter for native `set[T]` storage
+  when the element is a struct-stored user class (developer decision D47, ITL-922).
+  Use the converter's normal resolution and caching, including deferred types.
+  A logical type selected for the whole set owns its storage.
+  The refusal surfaces on a Python value write. Declarations and Arrow reads use
+  their existing paths. Direct writers to `list[T]`. ITL-1691 tracks canonical ordering.
 - The identity record (`logical_types/user_class_identity.py`) is `{kind, name, fields}`
   with JSON type tokens. The Arrow extension name is `name@<SHA-256 of the record>` and the
-  record is the extension metadata; together they are the logical type identifier. A nested
+  record is part of the extension metadata; together they are the logical type identifier. A nested
   class embeds its whole record and a logical-type field the whole identifier text, so a
   structural class can be rebuilt from metadata alone. A change to the record or token
   format moves every user-class identifier: treat it as a hash change.
@@ -497,9 +510,9 @@ as a bare `pa.Table` (which the semantic hasher hashes as a value).
 
 ## Golden hash values
 
-Hash values must stay identical across releases (developer, November 10, 2026). Not covered:
-a provisional operator's identity and every hash downstream of it (ITL-1266, below). Every hash
-Orcapod stores or embeds in a name is pinned in the golden folder of the current data context,
+Frozen hash values must stay identical across releases (developer, November 10, 2026).
+Provisional features and their downstream hashes are outside the freeze as described below.
+Orcapod pins the hashes it stores or embeds in names in the golden folder of the current data context,
 `tests/test_hashing/golden/data/<folder>/<group>-NN.json`, and checked by
 `tests/test_hashing/golden/test_golden_hashes.py`. The mechanism is
 `docs/reference/golden-hashes.md` (developer, November 15, 2026, ITL-946).
@@ -524,6 +537,8 @@ Orcapod stores or embeds in a name is pinned in the golden folder of the current
   candidate is not guaranteed valid under the final release. A version withdrawn in any
   data context is never released again.
 - Provisional operators are outside the freeze (developer, November 18, 2026, ITL-1266):
+  a provisional operator's behaviour and arguments may change in a later version, not only
+  its identity and hashes.
   `orcapod.operators.PROVISIONAL_OPERATORS` (`core/operators/provisional.py`) is the one
   list (name to the issue deciding its identity), and each listed class sets
   `PROVISIONAL = True` (a test checks they agree, and that every exported operator is either
@@ -550,6 +565,16 @@ Orcapod stores or embeds in a name is pinned in the golden folder of the current
   The refusal sees a direct use only: a user class with a field of such a type embeds its
   identifier in an identity built once and cached, so golden items are split by
   `cases.provisional_types_of` (checked against every fixture class's identity record).
+- `SideEffectPod` and its decorators (`@side_effect_pod`, `@sink_pod`, `@tap_pod`) are
+  provisional as a whole in 0.4.0 (developer, November 28, 2026, ITL-555). The pod's
+  identity, firing rule, `tdb` log layout and all hashes downstream are outside the freeze.
+  `core/provisional_pods.py` lists provisional pod kinds by issue. Building the pod or restoring
+  its node from a saved job or blueprint uses the shared `warn_provisional_use` helper.
+  Golden cases that do either declare `provisional=("SideEffectPod",)`.
+  A function pod configured with a context argument is also provisional in 0.4.0 (ITL-947):
+  its identity, firing rule, stored tables, and downstream hashes are outside the freeze.
+  Golden cases declare provisional=("FunctionPod with a context argument",).
+  Ordinary function pods retain their 0.4.0 freeze.
 - Provisional sources are outside the freeze too (developer, November 21, 2026, ITL-1314:
   "make polling source provisional"; ITL-1331: "Let's also make DerivedSource as
   provisional?", both forms): `orcapod.sources.PROVISIONAL_SOURCES`
@@ -606,6 +631,9 @@ stated with examples in `docs/reference/hashing.md`, "The hash label rule"): **a
 carries its label, except where it is written into a name, whose grammar fixes which
 algorithm produced it.**
 
+- A logical type imports the label constant from beside the algorithm and writes it
+  as value_hash in its extension metadata. A renamed label moves every hash the type's
+  identifier feeds.
 - A label names the algorithm that produced a digest (the whole procedure: canonical form,
   preparation, encoding, digest function) and nothing else. Format `<algorithm>_v<N>`,
   integer `N`: `semantic_v1`, `arrow_v1`, `arrow_ordered_v1`, `directory_v1`, `ndarray_v1`,
@@ -626,17 +654,20 @@ algorithm produced it.**
   identity, system-tag column names in an entry-id table) is still a name.
 - Source ids: every source id is `<kind>_v<N>:<name>` (ITL-1425). A default name built from
   a hash is `<label>:<hex>` (via `to_string()`, never a label literal; built by
-  `hash_source_name`). A plain derived source prefixes the labelled node hash with the
+  `hash_source_name`). A job-backed derived source prefixes the labelled node hash with the
   job path, giving `derived_v1:<job path>:<label>:<hex>` (`derived_source_name`, ITL-1564).
   A value folded by an operation is
   `<operation label>:<hex>` (`batch_v1:` / `group_v1:`, for the folded source id and record id
   alike).
 - Record ids (developer, November 16, 2026, ITL-1154): the record-id system tag holds the row
   identifier itself, as text (`large_string`): `row_<n>`, or the canonical JSON of the key
-  columns in key order (`{"unit":"u1","time":1700000000}`, built only by
-  `stream_builder.key_row_identifier`). It is not a hash, holds no source id and carries no
-  label; never build it with `uuid5`. Derived sources also use the labelled lineage fold
-  (ITL-1564). A source-info token is `<source id>::<record id>::<column>`.
+  columns in key order (`{"unit":"u1","time":1700000000}`). Build these identifiers only in
+  `stream_builder`. `key_row_identifier` defines the canonical key text row by row.
+  `row_identifiers` writes the same text for whole columns, and a property test in CI checks
+  that the two agree byte for byte over generated keys. Never format a record id by hand
+  or build it with `uuid5`. It is not a hash, holds no source id and carries no label.
+  Derived sources also use the labelled lineage fold (ITL-1564).
+  A source-info token is `<source id>::<record id>::<column>`.
 - A hash stored as a value in its own column or field carries its label: `to_string()` as
   text, `to_prefixed_digest()` in a binary column.
 - A random identifier (`uuid7`, `uuid4`) is not a hash and carries no label.
@@ -646,9 +677,13 @@ algorithm produced it.**
   identity needs a dedicated algorithm: external content (`File`, `Directory`) or a library
   value's canonical form (arrays, tensors, pandas, Polars, Arrow tables, Polars
   expressions). `frozenset` is its own type (`{"__type__": "frozenset", ...}`), never `set`.
-- Column value handlers: a logical type's column is hashed through a value handler only when
-  its stored form is not its identity. A handler that hashes bare values only declares
-  `COLUMN_VALUE_HANDLER = False` (`UUIDHandler`: a UUID column is hashed as stored).
+- Column value handlers: the column identifier's `value_hash` selects the algorithm.
+  `stored` hashes the stored representation, and native containers follow their innermost
+  element. A column handler exposes `HASH_LABEL` and returns a `ContentHash` with that label.
+  Configured handlers are checked when the context or deferred type loads, and runtime
+  registrations are checked when the column is hashed. A missing or mismatched handler,
+  a column handler registered for a `stored` type, or a labelled column in Arrow storage
+  form raises `ValueHashMismatchError`. The bare UUID handler has no column hash label.
 - Grammar restrictions the encodings rest on: no label contains `:`; the registry refuses `;`
   in an extension name; extension metadata enters the identifier text as hex
   (`tests/test_hashing/test_hash_grammar.py`).
@@ -896,11 +931,10 @@ element come from a tag value, or from anywhere other than the input's data elem
 the step is not an operator: it is a derived source. So a tag's value is offered as data only
 by a source, DerivedSource(origin, tags_as_data={tag: data_name}) (ITL-939), never by an
 operator. That form is a new root: fresh provenance through SourceStreamBuilder, schema-only
-pipeline_hash, and a source_id the user must give (developer, November 21, 2026, ITL-1313:
-"simply make them throw an error if source id is not provided"): it has no default, and
-DerivedSource(..., tags_as_data=...) and node.as_source(tags_as_data=...) raise
-ValueError without one, before the origin is read; a saved config without one is refused
-too. The given string is its name (derived_v1:<name> in system-tag values and source-info
+pipeline_hash, and a full source id. A derivation over another root source requires an explicit
+source_id and refuses its absence before reading the origin, including when loaded
+from a saved config (ITL-1313). A job-backed derivation uses the same default id with
+or without tag copies (ITL-1564). The given string is its name (derived_v1:<name> in system-tag values and source-info
 tokens, ITL-1425), and with the sorted mapping the source id is the source's identity (the
 origin enters only through the schema). The
 config type key stays derived. DerivedSource without tags_as_data (a job node's stored records)
@@ -917,9 +951,12 @@ most recent readable stored record per lineage, breaking a function recording-ti
 the greater result UUIDv7. Other selection rules are planned. The source refuses missing
 or incomplete pairs and repeated lineages that survive selection.
 
-### Two identity chains
+The tags_as_data argument is provisional and may be removed (ITL-1020), so when in
+doubt start with a data-tag, or start with data and promote it to a data-tag if needed.
 
-Every pipeline element has two parallel hashes:
+### Three identity chains
+
+Pipeline structure, bound sources, and slot names contribute to three hashes:
 
 1. content_hash() — the pipeline bound to its named sources: schema, topology and source
    identity. For a source it is a stable address, not a digest of its rows (developer,
@@ -936,9 +973,9 @@ Every pipeline element has two parallel hashes:
    in the order given, or sorted by the key columns with hash_in_key_order=True, ITL-1272). A
    ListSource has no rule of its own (developer, November 21, 2026, ITL-1272): its elements
    and tag function enter only through that default and its output schema (their types), and
-   with a given source_id it is an address like every other source (the review of every source's identity is ITL-1311). A downstream stream or node hashes its
-   pod's identity plus its upstreams' content hashes; a function pod's identity is its uri,
-   not its body. The uri holds the hash of the output schema, a set of named, typed outputs
+   with a given source_id it is an address like every other source (the review of every source's identity is ITL-1311). A downstream stream or node hashes the pair of its pipeline hash and
+   source chain under the label defined in `core/identity_chains.py`. A function pod's
+   identity is its uri, not its body. The uri holds the hash of the output schema, a set of named, typed outputs
    in no order (developer, November 17, 2026, ITL-1244): reordering output_keys changes it
    only when a key's type changes; when a name now receives another value (same-typed keys
    reordered without the returned values, or the reverse), what the function computes
@@ -950,6 +987,9 @@ Every pipeline element has two parallel hashes:
    pipelines bound to different sources (__node_content_hash).
 2. pipeline_hash() — schema + topology only. Ignores data content. Used for DB path scoping
    so that different sources with identical Arrow schemas share database tables.
+3. node_hash() — the pipeline hash with its name chain. The name chain still exists
+   when a contributing slot is unbound. Bound graph keys use content identity while
+   unbound graph declarations use name-based identity.
 
 Base case: RootSource.pipeline_identity_structure() returns the Arrow schema identity of
 its tag and data schemas (below, "Schemas are hashed as Arrow schemas").
@@ -976,10 +1016,17 @@ of its identity (GroupBy's member_order), never the input's column order.
 
 ### Column naming conventions
 
-  __ prefix       — System metadata (ColumnConfig meta)
-  _source_ prefix — Source info provenance (ColumnConfig source)
-  _tag:: prefix   — System tag (ColumnConfig system_tags)
-  _context_key    — Data context (ColumnConfig context)
+All column names beginning with `_` are reserved for Orcapod (ITL-1165). Sources refuse
+raw input with these names and tell callers to rename the columns or drop them first.
+Sources, raw Arrow streams, operators and function pods validate user column names
+with `schema_utils.require_names_not_system`.
+
+  __ prefix            — System metadata (ColumnConfig meta)
+  _source_ prefix      — Source info provenance (ColumnConfig source)
+  _input_source_ prefix — Source-info provenance of an input data column as stored by a
+                         function node, e.g. _input_source_age (ColumnConfig(source=True))
+  _tag_ prefix         — System tag (ColumnConfig system_tags)
+  _context_key          — Data context (ColumnConfig context)
 
 Prefixes are computed from SystemConstant in system_constants.py.
 
@@ -992,16 +1039,23 @@ generation of hashing; rows of the current data context are the current entries.
   Function pipeline — pdb_v2 (PIPELINE_DB_SCHEMA_VERSION)
   Function result   — rdb_v1, after the type's revision rev1 (RESULT_DB_SCHEMA_VERSION)
   Side-effect log   — tdb_v2 (TRACKING_DB_SCHEMA_VERSION)
-  Operator cache    — odb_v2 (OPERATOR_DB_SCHEMA_VERSION)
-  Cached source     — sdb_v1 (SOURCE_DB_SCHEMA_VERSION)
+  Operator cache    — odb_v3 (OPERATOR_DB_SCHEMA_VERSION)
+  Cached source     — sdb_v2 (SOURCE_DB_SCHEMA_VERSION)
+
+The tdb layout and the SideEffectPod identity are outside the 0.4.0 freeze while the
+pod is provisional. The stored tables for a function pod that takes the invocation context
+are also provisional and will be designed alongside the side-effect log (ITL-947).
 
 - The layout version is the last component of a table path. Every layout marker started at v1
   for the first release, 0.4.0 (developer, November 18, 2026, ITL-1259; 0.3.0 was withdrawn).
   The pipeline, side-effect log and operator cache layouts moved to v2 before that release,
-  with the three row ids (developer, November 25, 2026, ITL-1471; below, "Row ids"). A change to the common bookkeeping columns of a table kind
-  moves its layout version, so the table gets a new path. Never add, rename or retype a stored
-  column without it.
-- A function result table is at
+  with the three row ids (developer, November 25, 2026, ITL-1471; below, "Row ids").
+  Before the first release, changes to stored columns may keep the layout marker
+  (decision D33, November 29, 2026). Function pipeline tables keep `pdb_v2` when
+  their input-token columns become `_input_source_<column>` (ITL-1524). Once
+  released, a change to the common bookkeeping columns moves the layout version,
+  so the table gets a new path.
+- A plain function's result table is at
   <function>/<output schema hash>/v<function major>/python.function.v1/rev1/rdb_v1, three
   components with three owners (docs/reference/data-function-types.md):
   - python.function.v1, the data function type and its MAJOR (what a function means and how it
@@ -1018,6 +1072,10 @@ generation of hashing; rows of the current data context are the current entries.
   - Pipeline tables carry no revision (.../python.function.v1/schema:<pipeline hash>/pdb_v2). A
     saved job names the type and major only (data_function_type_id); the revision comes from
     the installed library's declaration (declaration_for(type id)).
+- Context-taking result tables start with side_effect_function. They group the output
+  schema hash, function major and ctx:<parameter> in one component to preserve the
+  path depth available to callers (ITL-1559). Live jobs can repeat actions recorded
+  at the previous paths. Saved jobs can read their original results.
 - A data function type's declaration (PYTHON_FUNCTION, beside its class in core/data_function.py;
   the classes in core/data_function_types.py, a leaf module) is the
   source of truth: type name, major, revision, identity recipe, run rules, and its record
@@ -1042,7 +1100,7 @@ generation of hashing; rows of the current data context are the current entries.
   hashes in a path differ between builds. find_stale_tables(..., name_path=...) lists the
   store under the hash-free beginning of the node's path (ArrowDatabaseProtocol.list_table_paths;
   <function>, side_effect_function/<function>, side_effects/<pod>, relative to the node's
-  database; <prefix>/source for a cached source) and every table there whose last component
+  database; the explicit cache_path or <prefix>/source for a cached source) and every table there whose last component
   is not in contexts/stored.CURRENT_LAYOUTS is of another layout (tables_of_another_layout).
   A new layout constant must be added to CURRENT_LAYOUTS. A store that cannot list raises
   TableListingNotSupportedError: side-effecting nodes then warn and proceed (developer,
@@ -1114,30 +1172,153 @@ these preimages anywhere else.
   in the result store by the input hash, calls nothing and writes no pipeline row (developer,
   November 26, 2026; FunctionJobNode._empty_data_cache_hit is the one place that holds that
   choice, to be reconsidered in ITL-1475).
-- The instance id reads a row's tokens through `DataProtocol.source_info_table()`: one column
-  per data column, a data column with no token having a null token. THE INTENDED RULE
-  (developer, November 27, 2026): the type of every source-info token column is fixed by the
-  pipeline, like every other column type, and is not meant to be taken from values: each
-  source and operator determines its output token columns' types from its inputs' types, by
-  its own rule, in its own module. A data-tag that falls through a function pod is meant to
-  keep its source-info token with its type unchanged; a column a function returns is never a
-  pass-through, even with an input's name and value (its token points to the function).
-  TODAY (ITL-1471), in `source_info_table()`: a null token is a `large_string` null whatever
-  type its column declares; a non-null token of a row read from an Arrow table (a stream's
-  row) keeps the type that table declares, with a nullable field; a token given as a Python
-  value is typed from its value (`arrow_utils.source_info_arrow_type`). STOPGAP, not the
-  proper solution: today a token's declared type is, in some places, inferred again from its
-  value (`Data.as_table(columns={"source": True})` and so `_rows_to_table`, the row-built
-  form, and `with_columns_of`). It can narrow a declared type (example: `[None]` in a token
-  column a `Batch` declares with two list levels infers one). ITL-1491 removes it. Never
-  build on the re-typing, and never write "a function passes a column through". A rename
-  moves a column's token with it; a token held for the destination name before is dropped. A pipeline table keeps one type per token column: a row whose token column
-  has another type than the rows recorded (a list token beside a string or null token) is
-  refused, naming the column and both types (_require_one_type_per_token_column), and the write
-  fails as a database write error. A lookup must never fail on a row its stream holds as valid Arrow. The pipeline row
-  stores that same table (_add_pipeline_record), never the columns of
-  as_table(columns={"source": True}): every stored row gives its instance and record id again
-  from its own columns.
+- The Arrow type of every source-info token column is determined by the pipeline, like
+  every other column type; it is never taken from values (developer, November 27, 2026,
+  ITL-1491). A source builds plain `large_string` tokens, and each operator determines its
+  output's token column types from its inputs' types, as it does for every column: the
+  types are those of its result over its inputs' zero-row tables (`typed_zero_row_table`),
+  defined where the operator builds its output (a list of tokens by
+  `arrow_utils.aggregated_list_type`, as for a data list). Never summarize this as a rule
+  per operator family: the operators differ (one keeps a column's token type, one adds a
+  list level to some columns and folds others into one token, one removes a level, one
+  makes a new string token). A row read from an Arrow table carries its typed token
+  columns, and every route keeps them, sync and async alike:
+  `Data.as_table(columns={"source": True})` (so the row-built table at the edge between two
+  nodes, `_rows_to_table`), `Data.schema(columns={"source": True})` (the Python type of that
+  Arrow type), the row-built form of a whole table (which only normalizes a token column to
+  large types, like any column, drops the field's own metadata as a row does, and sets its
+  field flag), every change of a row (a selection, a drop, a rename, added columns), a
+  function pod's stream outside a job (`_table_from_pairs` takes each row's token columns)
+  and a function node, which takes the token types from its input's rows. A data-tag that
+  falls through a function pod keeps its token with its type unchanged
+  (`Data.with_columns_of`); a column a function returns is never a pass-through, even with
+  an input's name and value: its token points to the function. Never write "a function
+  passes a column through", and never type a token from its value where an Arrow type
+  exists. An operator that derives a token from its input's gives it the derived type:
+  `Join` writes the token it merges for a data-tag both inputs hold with the type the
+  inputs declare for that token column, on both paths (through `join._token_array`, which
+  refuses to write a token that does not fit its column: pyarrow stores a string given for
+  a list type as its characters); `Index` gives the element's token the token type with one
+  list layer removed, as an Arrow scalar (`with_source_info` keeps a scalar's type). The
+  one exception: a token is typed from its value (`arrow_utils.source_info_arrow_type`)
+  only where it is first created and no Arrow type exists: a `Data` built by hand from
+  Python values, or given a Python value by `with_source_info` for a column it holds no
+  Arrow token column for, and the string tokens Orcapod itself creates (a source's, a
+  function output's, `Pick`'s, `Index`'s over a string token, a placeholder's).
+  `with_source_info` writes a Python replacement under the row's held token type and
+  preserves the item name, nullability and metadata (`arrow_utils.source_info_replacement`,
+  ITL-1557). It refuses a string for a list, a list for a string, a wrong depth, a null item
+  under a required item field, and `None` for a list type at any depth. Under a held string type,
+  `with_source_info(x=None)` writes a `large_string` null in both `as_table` and
+  `source_info_table`. The `Data` constructor also checks non-`None` replacements against
+  the held type. `Data(table, source_info={"x": None})` keeps the token the table already
+  holds for `x`.
+- **A token's shape is its data's shape** (developer, November 27, 2026, ITL-1491). A token
+  column's type is some list layers on top of `large_string`. Those layers must match
+  EXACTLY the outer list layers of its data column's type, kind for kind: a `large_list`
+  layer needs a `large_list` layer, a fixed-size list a fixed-size list of the same size
+  (compared after large normalization, so a plain `list` is a large list). Under its layers
+  a token is a string: any other leaf (an integer, a binary, also as a plain scalar token
+  column) is refused. The data may be deeper than its token
+  (`large_list<large_list<int64>>` under a `large_list<large_string>` token), and a plain
+  `large_string` token has no layer, so it fits any data. A data column of a logical list
+  type (the extension type built for a list of a logical element, such as a list of `Path`)
+  is read as its storage: one large-list layer per list level, which is what `Batch`,
+  `GroupBy` and `MergeJoin` build over a logical element. A token's list is never null AT ANY
+  LEVEL (developer, November 27, 2026): a null is allowed only at the innermost level,
+  where the element is a string (`["a::row_0::x", null]` is valid; `[null, ["a"]]` under
+  a two-level token type is not); a plain string token may be null. Valid: `large_list<large_string>` over `large_list<int64>`;
+  `fixed_size_list<large_string>[2]` over `fixed_size_list<int64>[2]`; `large_string` over
+  anything. Invalid: `large_list<large_string>` over `int64`; a large list over a
+  fixed-size list or the reverse; two list levels over one; a null list token;
+  `large_list<int64>` as a token. Only lists are layers today: a token type with a nested
+  layer of another kind (a struct, a map) is refused, and no code is written for layers
+  that do not exist yet. A layer's item field (name, nullability, metadata) is NOT compared
+  between a token and its data, nor between two inputs' declarations of one token column
+  beyond what `require_shared_arrow_type` compares (ITL-1519 decides a consistent
+  treatment); never add a refusal for it. The rule is checked where a stream is built from
+  a table (`ArrowTableStream.__init__`, so every source, operator result, table built from
+  rows, typed zero-row input and the sync orchestrator's held-rows stream), from the
+  columns' types and the token column's null count only: no value is read and nothing is
+  computed. The error lists the violating columns in name order (`token_shape_error`
+  sorts them). KNOWN LIMIT (ITL-1534): the rule is checked where a stream is built, and
+  the async orchestrator hands a held node's rows on without building one, so a
+  hand-built held row with an invalid token shape is refused on sync and accepted on
+  async (pinned by `test_rows_on_read.py::test_held_rows_that_break_the_token_shape_rule_differ_by_route_itl_1534`).
+  A check of held rows on the async route was tried in this PR and taken out (developer,
+  November 27, 2026): never add one back here, ITL-1534 decides it. Whatever is done
+  there, NEVER hash an Arrow type object or use one as a dict or set key: an extension
+  type need not be hashable (Orcapod's own `list[Path]` type is not), which made a held
+  batch of such lists fail on replay
+  (`test_token_types_review_4.py::test_a_replay_over_logical_lists_reuses_its_rows`).
+  The type rule is the pure function
+  `schema_utils.token_layers_fit`; `token_shape_violations` lists the violating columns and
+  `token_shape_error` words the `InputValidationError`, which names the token column, the
+  data column and both types. Never loosen it. NOT covered: a record batch sent into an
+  `OutputChannel` (the channels are not wired into nodes; the stream `result()` builds is
+  checked; the follow-up is ITL-1526), and a `Data` built by hand outside a stream. The null check reads the
+  validity of EVERY list level of a list-typed token column (`schema_utils.null_list_level`:
+  the null count of each level's arrays, no value), and the error says at which level (0 is the
+  token itself). A typed zero-row table and a plain string token are unaffected. No
+  source, operator or function builds a violating stream. The operators that need an
+  inner list keep a guard for input no stream can hold any more (rows built by hand and
+  sent over a bare row channel, hand-built record batches): `Index` on a null inner list,
+  and `Join` / `MergeJoin` and the streaming-join kernels merging the tokens of a shared
+  data-tag (`join.NullTokenListError`, which says what it found, worded for the user by
+  `join.null_token_list_error`). Each guard has a unit test; never remove one, and never
+  raise a blank internal exception from one.
+- Two inputs that declare one token column with two types are refused, on the sync and the
+  async path, with `require_shared_arrow_type`'s error naming the column and both types
+  (developer, November 27, 2026): a column that collides under `MergeJoin`, and the token
+  column of a data-tag both inputs of a `Join` or a `MergeJoin` hold (compared before
+  `MergeJoin` renames the second input's column, so the outcome never depends on whether a
+  row matches). ORDINARY sources reach this: `Batch(1)` over a source of scalars gives list
+  data with LIST tokens, a source that already holds such lists has STRING tokens, and
+  joining the two on that data-tag (or merging that column) is refused; the remedy is to
+  bring both inputs to one form before the join (it is a known limitation in the
+  changelog; keep refusing; the follow-up is ITL-1522). The decision comes from the declared
+  types: the sync path reads its inputs' tables; the async `Join` takes each input's first
+  row as its declaration and compares it with every other input's as it arrives, whether
+  or not any row matches. An input that sends NO row over a bare row channel
+  (`Join().async_execute` called directly) declares nothing there, as for the shared-key
+  type check (a stated limit, never fix it here: ITL-1527); in a job the node knows its inputs' types and both orchestrators refuse.
+  `MergeJoin` reports its first disagreement in name order (`_output_types` iterates
+  sorted names, never a set). The async `Join` folds only the tokens of columns it merged
+  (`merged_so_far`, one set per join, shared by the steps of a staggered chain): a
+  column's own token that happens to start like the join's internal pending marker is the
+  user's and is kept, as on the sync path. Record batches of one stream declare one token
+  type, compared strictly (`settle_token_types`: list kind, depth, and each item field's
+  name, nullability and metadata), so the order of the batches never decides a type; a
+  batch that declares another is refused, and a streaming-join kernel holds every batch to
+  its input stream's token type. The first-batch rule (ITL-1557): the token type an output
+  channel's stream declares (`declared_token_types`) binds every batch sent into it, the
+  first and an empty one included, so a batch never replaces a declared token type (item
+  metadata included); the first batch settles a token column's type only where the stream
+  declares none for it. A token column may carry metadata on a list's item field,
+  as its stream declares it.
+- The instance id and the pipeline table use the same `_input_source_<column>` fields from
+  `row_ids.input_source_info_table`. The helper takes the typed columns from
+  `DataProtocol.source_info_table()`. Result tables and streams use `_source_<column>`
+  (ITL-1524). Every field is nullable; a null token is a `large_string` null, for
+  the id and for the stored column (developer decision of November 26, 2026). A stream's
+  rows have a null token only in a `large_string` column (the token-shape rule); the
+  rewrite of a null in a column declared otherwise matters only for a `Data` built by hand
+  from a table outside a stream. A rename moves a column's token with it; a token held for
+  the destination name before is dropped. There is one column per data column: a data
+  column with no token has a null token. For the same entry and token values, a row built
+  from Python values and a row read from a table have one instance id when
+  `source_info_arrow_type` infers the table's declared Arrow token types. For example,
+  Python `["a", "b"]` infers a large list of strings. The same values in a fixed-size list
+  give another instance id. A value with fewer visible list levels than its declared
+  type (`[[]]` in a three-level column) also gives another instance id. Ids are a function
+  of the row alone, independent of session order. A pipeline table keeps one type per token
+  column. A row whose token column has another type than the rows recorded (a list token
+  beside a string or null token) is refused, naming the column and both types
+  (`_require_one_type_per_token_column`), and the write fails as a database write error; it
+  is the safety net for a hand-built row given straight to a node and for an
+  implementation bug. A lookup must never fail on a row its stream holds as valid Arrow.
+  The pipeline row stores that same table (`_add_pipeline_record`): every stored row gives
+  its instance and record id again from its own columns.
 - A trace resolves a held row by its instance id, on every branch of a function step (over a
   source and over another node): a function node says which instance it holds each row under
   (FunctionJobNode.held_instance_ids), and provenance._entries_for keeps the stored records of
@@ -1155,8 +1336,9 @@ these preimages anywhere else.
 1. Name-preserving — single-stream ops. Column name/value pass through unchanged.
 2. Name-extending — multi-input ops. System tag column name gets
    ::{pipeline_hash}:{canonical_position} appended. Commutative operators sort by
-   pipeline_hash and sort system tag values per row. MergeJoin is ordered (ITL-1281): the
-   position is the argument index and nothing is sorted.
+   pipeline_hash. For tied inputs, Join orders each row's complete provenance bundles,
+   keeping all of an input's source and record IDs together. MergeJoin is ordered
+   (ITL-1281): the position is the argument index.
 3. Reducing — many→one ops (Batch, GroupBy). Data columns become list[T]; Batch makes every
    user tag list[T] and keeps it a tag, while GroupBy keeps its scalar keys and drops every
    other user tag (ITL-1070). No tag ever moves to the data group. Source-info columns become
@@ -1179,7 +1361,11 @@ these preimages anywhere else.
   else: blocks) only for a module `import orcapod` never loads (networkx, deltalake,
   pyarrow.fs, pyarrow.dataset, git) and the optional extras (psycopg, ray, spiral);
   tests/test_utils/test_lazy_module_use.py checks it.
-- Argument symmetry — operators return frozenset (commutative) or tuple (ordered).
+- Argument symmetry — `structural_argument_symmetry(streams)` describes the occurrences
+  in a structural identity. A commutative `SymmetricGroup` sorts hashes and keeps repeats.
+  A tuple preserves argument order. Content hashes use the resulting pipeline hash
+  and the source chain. System-tag suffixes use the same structural digest as stored
+  table paths (ITL-1590).
 - StaticOutputPod.process() → DynamicPodStream — wraps static_process() with staleness
   detection and automatic recomputation.
 - Source delegation — CSVSource, DictSource, etc. create an internal ArrowTableSource.
@@ -1331,6 +1517,7 @@ data. The rules:
   expands or converts a type implicitly; the only exception is normalization to large variants.
   Inputs that disagree on a column's type are an error naming the column and both types, on
   every execution path (sync and async).
+  Something that used to complete may be changed to a refusal when the behaviour that let it complete was erroneous: a result reached through a bug (a silently changed type, a value that is not what it claims to be) is not protected by "nothing that completes may stop completing". The refusal stands until a proper fix exists, and is often the proper permanent answer. (Developer, November 27, 2026.)
   Function-output rule (developer, November 12, 2026): the returned value must be an instance of the declared type, or an exact numeric equivalent; a subclass stands in for its base.
   What is stored for a subclass instance is decided by the logical type of the declared
   class (developer, November 12, 2026, ITL-871): a plain user class is stored as the base
@@ -1357,14 +1544,33 @@ data. The rules:
   to large_list, recursively). Width, nullability and logical (extension) types are never
   changed, so `int8` stays `int8`. Sources refuse Arrow type `null` at any depth, including
   in reserved raw columns. Declare a supported nullable type for missing values.
-  A source's custom system-tag names must each identify an existing non-nullable text
-  column with no null values. When Join sorts tied system tags, an output field is
-  nullable if any of the corresponding input fields can hold a null.
-  A raw `ArrowTableStream` still preserves `null` in its table in ITL-1543 part A.
+  Orcapod constructs system tags (ITL-1751). Public source and stream inputs refuse
+  columns in the system-tag namespace. Function pod outputs and operator rename targets
+  cannot use reserved system column names. Saved source configs that nominate system
+  tags are refused before loading a wrapped source or resolving its cache.
+  Tables built by operators, sources, row transport
+  and storage reads enter through the private Arrow stream factory. It preserves system-tag
+  field declarations and requires string values without nulls. Cached source rows also
+  require non-nullable fields without metadata, pending ITL-1561.
+  Join sorts each row's complete provenance bundles among tied inputs after all operands
+  are present, keeping each input's source and record IDs together. The sync table, row
+  channel, and record-batch paths use the declared Arrow system-tag types and nullability,
+  widening corresponding fields among tied inputs when any declaration is nullable.
+  Streams, rows and record batches declare every `_source_*` token field nullable (ITL-1557).
+  The top-level flag comes from `arrow_utils.source_info_field` and is independent
+  of the token values and of any list item fields. CachedSource writes these fields
+  and their record hashes under `sdb_v2`. The operator cache stores and hashes the
+  output stream's declared fields under `odb_v3` (ITL-1562).
   A row built by `Data` still gives an untyped null the `large_string` type.
   PolarsFilter is the one operator that still round-trips its columns through Polars; it
   casts them back to the normalized input types (arrow_utils.restore_column_types and
-  restore_schema_nullability). Every other operator takes its values from the input's Arrow
+  restore_schema_nullability). The round trip changes values (a date64 off midnight comes
+  back at midnight) and is not fixed (ITL-1296, deferred; developer, November 28, 2026):
+  building a PolarsFilter issues PolarsFilterWarning every time (not once per process; a
+  load warns once per saved PolarsFilter node, rebuilt or kept read-only; one helper,
+  filters.warn_polars_filter_values),
+  Filter is the filter the user documentation shows, and PolarsFilter is mentioned there
+  only with that warning. Every other operator takes its values from the input's Arrow
   arrays (take, a slice, list offsets; Join, SemiJoin, MergeJoin and GroupBy give
   Polars only prepared keys and row numbers), so its values are the input's, bit for bit.
   This holds for every operator, also one that passes its rows through unchanged (select,
@@ -1424,9 +1630,25 @@ data. The rules:
   Batch with a size has its own form, grouping rows by arrival. A new operator whose output
   rows each come from one input row declares ROW_BY_ROW; write no other per-operator batch
   code.
+- A Python declaration with a `float32` or `float16` dict key or set element raises
+  `NarrowFloatKeyError` (ITL-1591, D16, D25 and D41). Narrowing can turn two distinct
+  keys or elements into one stored value and lose an entry. The check in
+  `semantic_types/narrow_float_keys.py` reads Python annotations at declaration
+  boundaries, including native user-class fields at any depth. A registered custom
+  logical type owns its storage. Inferred types and Arrow inputs use their existing
+  conversion paths. Plain narrow floats, list elements and dict values are supported.
 - The type converter keys synthesized struct classes by the large-normalized struct, so
   struct<b: string> and struct<b: large_string> are one Python type (a workaround,
   TODO(ITL-841)).
+- Data context v1 gives nested fields produced from Python declarations implicit nullability
+  (developer, November 28, 2026, ITL-445/ITL-842). For example, `list[int]` and
+  `list[int | None]` give the same Arrow type. Sources, datagrams and function inputs can
+  carry a nested null where the codec supports it. A function checks nested values against
+  each declared output type, using the explicit `output_schema` for that output when
+  specified and the return annotation otherwise. A plain `T` at any depth refuses `None`.
+  Top-level flags distinguish T from T | None. An explicit nested Arrow flag is
+  kept as declared and enters the Arrow schema hash. Strict checking of Python input
+  annotations at nested positions is a later opt-in (ITL-1584).
 - normalize_to_large_types changes layouts only: every nested field (list items, struct
   children, map keys and items) keeps its name, nullability and metadata, so it never changes
   a schema or value hash. Never rebuild a nested type as pa.large_list(element_type), which
@@ -1494,9 +1716,7 @@ data. The rules:
   legacy config (source_id, no source_name) is refused, also nested, by PipelineJob.load.
   The name-shaped-like-an-id warning is for a given name only, not a default location.
   Tokens, system tags and source_id show the full id; a record id
-  never holds the source id. A DerivedSource with tags_as_data has no default: it requires
-  a source_id (ITL-1313).
-  The plain form takes the job path from PipelineJob.name, joining its components with
+  never holds the source id. A job-backed derivation takes the job path from PipelineJob.name, joining its components with
   `/`. A missing or empty name or a component containing `/` or `:` requires an explicit
   source_id. The database location does not enter the id (ITL-1564).
   A default name built from a hash is <algorithm label>:<hex>, built
@@ -1618,6 +1838,33 @@ data. The rules:
   match its previous one (bind does not compare the two), but bind refuses, before replacing
   any binding, a bind after which two slots would read one source identity under different
   restrictions (below). A job run over a restricted source feeding GroupBy, Batch or MergeJoin issues one RestrictedAggregationWarning.
+  Each source content hash belongs to one source object per pipeline or job
+  (ITL-1469). Capture, compile, binding through either API, loading and running
+  check the sources the graph reads. A slot binding replaces its former source.
+  A job accepts new steps only while every slot holds the exact source object
+  it held when that slot was first compiled. A slot originally compiled unbound
+  must be unbound. Rebinding or unbinding a slot blocks recording until all
+  original bindings are restored. InconsistentSourceError names the changed
+  slots. Restore the original bindings or build a new job. A job can compile
+  and run with its replacement bindings. ITL-1559 tracks capture after rebinding.
+  As a stopgap pending ITL-1559, a job refuses another job's or a standalone
+  SourceJobNode, including through prebuilt streams. Its bound_source can change
+  even if currently unbound. Pass the source itself, or use node.as_source()
+  for another job's stored results. The job's own slots are allowed with their
+  original bindings. A schema-only SourceNode declares a new unbound slot.
+  The ITL-1559 stopgap also refuses prebuilt streams over the job's own slots.
+  Build the step inside the job from the slot, or pass the source itself.
+  A slot binding must be independent of every bindable slot and every node
+  of its own job, including through stored-result sources and other wrappers
+  (ITL-1559). Binding, direct reads, and both job and node runs (including
+  load-only) report a dependency as SourceSpecMismatchError. Pass the
+  underlying source or use another job's node.as_source() for stored results.
+  A stored-result source still uses its origin's schema and keys. Binding checks
+  follow the origin's inputs through other jobs and refuse cycles, naming the
+  slots involved. A one-way stored-result binding stays supported.
+  Call where() once and reuse the resulting object. A source object conflict
+  raises InconsistentSourceError before the separate restriction check, which
+  can see restrictions beneath wrappers.
   A pipeline keeps one restriction (or none) per source identity (a restriction leaves the
   identity unchanged), so one table restricted two ways (or with and without a restriction) in
   one pipeline is refused (restrictions.require_one_restriction, over the sources the streams
@@ -1625,9 +1872,11 @@ data. The rules:
   what they read) at capture, at compile, by bind before it binds and at the start of every
   run (refuse_restriction_conflicts), whatever streams lead there: projections, operator
   chains, streams built before the capture. A bind's walk matches the job's own slots by object
-  (Rebinding), never by name. RunSummary keeps one condition and one limit per slot (ITL-1293). Every restriction walk goes through a slot's bound source,
-  a SourceProxy's delegate and a CachedSource's source (_streams_beneath); a
-  DerivedSource is a root. A CachedSource
+  (Rebinding), never by name. RunSummary keeps one condition and one limit per slot (ITL-1293).
+  Capture and restriction checks follow job bindings and the live_source_inputs
+  declared by wrappers. A wrapper over stored results ends this walk. Source
+  registration uses the wrapper itself and its content hash.
+  A CachedSource
   over a restricted source is refused at construction (a cache is kept under the table's
   identity; developer, November 18, 2026), and so is an operator job node that caches (LOG or
   REPLAY) over a restricted source (developer, November 19, 2026: its cache is kept under the
@@ -1827,15 +2076,16 @@ data. The rules:
   (`arrow_keys.polars_key_frame`, `arrow_keys.sort_key`) and the rows are taken from the
   table, so no value passes through Polars. A tag type with no rule (a map, an interval, a
   union, a list view) raises `TypeError` naming the column.
-- `Data` source-info values may be `str`, `None`, or `list[...]`, nested to any depth; for a
-  token supplied as a Python value the Arrow and Python types are derived from the value, with
-  `None` mapping to `large_string`. That rule has one definition,
-  `arrow_utils.source_info_arrow_type`. `ArrowTableStream.iter_data` hands each row's source
-  info to `Data` as Arrow columns, and `source_info_table()` keeps the type the stream
-  declares for a non-null token. Today a declared type is, in some places, inferred again
-  from the value, a stopgap ITL-1491 removes (above, "Row ids"). A many→one operator must
-  emit a list for EVERY row of a list-valued column — mixing in a bare None makes per-row
-  as_table() schemas diverge and pa.concat_tables fail on the barrier path.
+- Data source-info values may be str, None, or list[...], nested to any depth; Arrow/Python
+  types are derived from the value, with None mapping to large_string. That rule has one
+  definition, arrow_utils.source_info_arrow_type, and applies only to tokens supplied as
+  Python values: ArrowTableStream.iter_data hands each row's source info to Data as Arrow
+  columns, so a type the stream already has is never re-inferred. A
+  many→one operator must emit a list for **every** row of a list-valued column: a token
+  has no null list at any level (the token-shape rule, ITL-1491), and a stream that
+  holds one is refused when it is built. Rows read from a table keep its column type, so
+  they always make one table; only rows built from Python values, where a bare `None` is
+  typed `large_string` and a list a list, give per-row `as_table()` schemas that diverge.
 - Operators that build lists (Batch, GroupBy, MergeJoin) build every list-valued column
   with arrow_utils.aggregated_list_array (member values in member order, lists from offsets),
   never from Python values and never pa.list_(field.type). Its type comes from

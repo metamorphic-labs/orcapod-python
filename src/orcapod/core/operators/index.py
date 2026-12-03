@@ -9,16 +9,16 @@ from typing import Any, ClassVar, cast
 
 import pyarrow as pa
 
-from orcapod.types.explanation import plain_repr
-from orcapod.core.data_tags import stream_data_tags
-from orcapod.core.operators.meta_columns import WithoutMetaWriter
 from orcapod.channels import ReadableChannel, WritableChannel
+from orcapod.core.data_tags import stream_data_tags
 from orcapod.core.operators.base import ProjectionType, UnaryOperator
-from orcapod.system_constants import constants
+from orcapod.core.operators.meta_columns import WithoutMetaWriter
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.errors import InputValidationError
 from orcapod.protocols.core_protocols import DataProtocol, StreamProtocol, TagProtocol
+from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, ContentHash, DataType, Schema, SourceInfoValue
+from orcapod.types.explanation import plain_repr
 from orcapod.utils import arrow_utils, schema_utils
 
 logger = logging.getLogger(__name__)
@@ -27,10 +27,9 @@ logger = logging.getLogger(__name__)
 class Index(UnaryOperator):
     """Extract an element from a list-typed data column by position.
 
-    The list length is per-packet data, so bounds are not checked at build
-    time.  Out-of-bounds access causes the packet to be skipped (or an error
-    when ``fail_on_miss=True``).  Negative indices follow Python semantics
-    (``-1`` is the last element).
+    Bounds are checked per row. An out-of-bounds index raises ``InputValidationError``
+    by default. Set ``fail_on_miss=False`` to drop the row. Negative indices follow
+    Python semantics (``-1`` is the last element).
 
     The extracted column keeps the list's element Arrow type (``list<int8>``
     yields ``int8``). Its nullability follows the predicted output type, which
@@ -43,9 +42,8 @@ class Index(UnaryOperator):
         i: Position to extract.  Negative indices follow Python semantics.
         out: Output column name.  ``None`` (default) replaces ``column``
             in-place; a string adds a new column alongside the original.
-        fail_on_miss: If ``True``, raise ``RuntimeError`` on out-of-bounds
-            instead of skipping.  Excluded from ``identity_structure``.
-            See ITL-439.
+        fail_on_miss: Raise on an out-of-bounds index (default). ``False`` drops
+            the row and gives the operator a distinct identity.
     """
 
     # Provisional: its identity is not frozen with data context v1 (ITL-1279).
@@ -61,15 +59,13 @@ class Index(UnaryOperator):
         column: str,
         i: int,
         out: str | None = None,
-        fail_on_miss: bool = False,
+        fail_on_miss: bool = True,
         **kwargs: Any,
     ) -> None:
         self.column = column
         self.i = i
-        # A data column never gets a meta column's name (ITL-1080): refused here,
-        # as ``MapData`` refuses it, so no path can produce one and drop it.
         if out is not None:
-            schema_utils.require_names_not_meta([out])
+            schema_utils.require_names_not_system([out])
             schema_utils.require_names_without_separator([out])
         self.out = out
         self.fail_on_miss = fail_on_miss
@@ -93,7 +89,9 @@ class Index(UnaryOperator):
 
     def identity_structure(self) -> Any:
         self._note_provisional_identity_use()  # a direct read is a use (ITL-1279)
-        return (self.__class__.__name__, self.column, self.i, self.out)
+        # Preserve the existing identity for the default policy (ITL-439).
+        identity = (self.__class__.__name__, self.column, self.i, self.out)
+        return identity if self.fail_on_miss else (*identity, ("fail_on_miss", False))
 
     def _element_arrow_type(
         self, column_type: pa.DataType, projection: ProjectionType
@@ -254,6 +252,33 @@ class Index(UnaryOperator):
     # Per-packet processing
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _element_token_type(token_type: pa.DataType) -> pa.DataType:
+        """The token type of an element, given the token type of its list.
+
+        One list layer removed (a large or a fixed-size list); a token with no
+        layer keeps its type (the element's token is then a new string).
+
+        Args:
+            token_type: The Arrow type of the indexed column's token column.
+
+        Returns:
+            The Arrow type of the element's token column.
+        """
+        if (
+            pa.types.is_large_list(token_type)
+            or pa.types.is_list(token_type)
+            or pa.types.is_fixed_size_list(token_type)
+        ):
+            return token_type.value_type  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # a list type has a value type
+        return token_type
+
+    def _token_type(self, data: DataProtocol) -> pa.DataType | None:
+        """The Arrow type ``data`` carries for the indexed column's token, if any."""
+        name = f"{constants.SOURCE_PREFIX}{self.column}"
+        schema = data.arrow_schema(columns={"source": True})
+        return schema.field(name).type if name in schema.names else None
+
     def _process_one(
         self,
         tag: TagProtocol,
@@ -277,7 +302,7 @@ class Index(UnaryOperator):
             if the packet was skipped.
 
         Raises:
-            RuntimeError: If the index is out of bounds and ``fail_on_miss=True``.
+            InputValidationError: If the index is out of bounds and ``fail_on_miss=True``.
             ValueError: If the extracted element is ``None`` but the predicted
                 output type is not Optional.
         """
@@ -293,10 +318,9 @@ class Index(UnaryOperator):
 
         if effective_i < 0 or effective_i >= length:
             if self.fail_on_miss:
-                raise RuntimeError(
+                raise InputValidationError(
                     f"Index: index {self.i} out of bounds for column "
-                    f"{self.column!r} (length {length}, fail_on_miss=True). "
-                    f"See ITL-439."
+                    f"{self.column!r} (length {length})."
                 )
             logger.warning(
                 "Index: skipping packet — index %d out of bounds for column %r "
@@ -317,13 +341,34 @@ class Index(UnaryOperator):
             )
 
         old_src = data.source_info().get(self.column)
-        new_src: SourceInfoValue
+        new_src: "SourceInfoValue | pa.Scalar[Any]"
         if isinstance(old_src, list):
             # A many->one operator (Batch, GroupBy) left one token per member: the
             # element's provenance is its own token, one list level removed (the
             # inner list after two aggregations). ``effective_i`` is in range for
             # the value, and a token list holds one entry per member.
-            new_src = old_src[effective_i] if effective_i < len(old_src) else None
+            element = old_src[effective_i] if effective_i < len(old_src) else None
+            # The element's token has the type of the token list's items: the
+            # pipeline determines it, and it is never taken from the value
+            # (ITL-1491).
+            new_src = element
+            token_type = self._token_type(data)
+            if token_type is not None:
+                remaining = self._element_token_type(token_type)
+                if (
+                    element is None
+                    and remaining != token_type
+                    and (remaining != pa.large_string())
+                ):
+                    target = f"{constants.SOURCE_PREFIX}{self.out or self.column}"
+                    raise InputValidationError(
+                        f"Index: element {self.i} of the source-info token of column "
+                        + f"{self.column!r} is null in the row with tag {tag}, and "
+                        + f"the token column {target!r} it would give has type "
+                        + f"{remaining}: a source-info token that has a list layer "
+                        + "is never null."
+                    )
+                new_src = pa.scalar(element, type=remaining)
         else:
             new_src = f"{old_src}[{self.i}]" if old_src else None
 
@@ -364,7 +409,7 @@ class Index(UnaryOperator):
 
         Iterates ``stream.iter_data()``, applies ``_process_one`` per packet,
         and packs surviving packets back into a stream.  Skipped packets
-        (out-of-bounds, ``fail_on_miss=False``) are silently dropped.
+        (out-of-bounds, ``fail_on_miss=False``) are dropped.
 
         Args:
             stream: The upstream stream.
@@ -374,7 +419,7 @@ class Index(UnaryOperator):
             skipped, an empty stream with the correct output schema is returned.
 
         Raises:
-            RuntimeError: If ``fail_on_miss=True`` and any packet is
+            InputValidationError: If ``fail_on_miss=True`` and any packet is
                 out-of-bounds.
             ValueError: If an extracted element is ``None`` but the predicted
                 output type is not Optional.
@@ -410,15 +455,10 @@ class Index(UnaryOperator):
             token_name = f"{constants.SOURCE_PREFIX}{self.column}"
             input_token = input_schema.field(token_name)
             input_token_type = input_token.type
-            token_type = (
-                input_token_type.value_type
-                if pa.types.is_large_list(input_token_type)
-                else input_token_type
-            )
-            token_field = pa.field(
+            token_type = self._element_token_type(input_token_type)
+            token_field = arrow_utils.source_info_field(
                 f"{constants.SOURCE_PREFIX}{self.out or self.column}",
                 token_type,
-                nullable=input_token.nullable,
             )
             if self.out is None:
                 position = input_schema.get_field_index(self.column)
@@ -429,8 +469,8 @@ class Index(UnaryOperator):
             else:
                 output_schema = input_schema.append(element_field)  # pyright: ignore[reportUnknownMemberType]  # stubs leave Field unparametrized
                 output_schema = output_schema.append(token_field)  # pyright: ignore[reportUnknownMemberType]  # stubs leave Field unparametrized
-            return ArrowTableStream(
-                self._as_row_built_table(output_schema.empty_table(), tag_columns),
+            return ArrowTableStream._from_derived_table(
+                self._in_row_order(output_schema.empty_table(), tag_columns),
                 tag_columns=tag_columns,
                 data_context=stream.data_context,
                 data_tags=stream_data_tags(stream),
@@ -462,6 +502,7 @@ class Index(UnaryOperator):
             input_pipeline_hashes: One pipeline hash for the input.
 
         Raises:
+            InputValidationError: If the index is out of bounds and ``fail_on_miss=True``.
             ValueError: If the hash count is wrong or a direct call needs a
                 logical projection type that has not been validated.
         """

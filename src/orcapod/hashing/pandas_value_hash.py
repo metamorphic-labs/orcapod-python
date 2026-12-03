@@ -43,8 +43,9 @@ column is hashed in the form it reads back in: its Arrow column is converted to 
 way storage does, and when the result is no longer ``object``, that dtype is described and
 its Arrow form is digested. An ``object`` column of lists or dicts stays ``object``, but its
 elements can change (a list ``[1, None]`` reads back ``[1.0, nan]``), so the Arrow form of
-what was read back is digested. Any other ``object`` column that reads back as ``object``
-(strings, bytes, decimals, dates) is hashed as it is.
+what was read back is digested, with inferred struct fields sorted by name at every depth.
+Any other ``object`` column that reads back as ``object`` (strings, bytes, decimals, dates)
+is hashed as it is.
 
 A categorical column is described with the categories storage restores: they are read back
 from the Arrow dictionary, so ``object`` categories ``[1, 2]`` are described as ``int64``.
@@ -563,6 +564,24 @@ def _restored_form(
     return restored_dtype, restored
 
 
+def _inferred_struct_order(arrow_type: pa.DataType) -> pa.DataType:
+    """Sort inferred struct fields by name, including through inferred lists."""
+    if isinstance(arrow_type, pa.StructType):
+        return pa.struct(
+            [
+                field.with_type(_inferred_struct_order(field.type))
+                for field in sorted(arrow_type, key=lambda field: field.name)
+            ]
+        )
+    if isinstance(arrow_type, pa.ListType):
+        field = arrow_type.value_field
+        return pa.list_(field.with_type(_inferred_struct_order(field.type)))
+    if isinstance(arrow_type, pa.LargeListType):
+        field = arrow_type.value_field
+        return pa.large_list(field.with_type(_inferred_struct_order(field.type)))
+    return arrow_type
+
+
 def _restored_dtype_and_column(
     dtype: Any, column: pa.ChunkedArray[Any], *, index_level: bool
 ) -> tuple[Any, pa.ChunkedArray[Any]]:
@@ -602,7 +621,12 @@ def _restored_dtype_and_column(
         # A list or dict cell can change inside: ``[1, None]`` reads back ``[1.0, nan]``.
         # Decimals read back as ``Decimal`` objects, whose Arrow precision is then taken
         # from the values, not from the type they were written with.
-        return dtype, pa.chunked_array([pa.Array.from_pandas(restored)])
+        inferred = pa.Array.from_pandas(restored)
+        # PyArrow 24 and later can infer fields in dictionary insertion order.
+        canonical_type = _inferred_struct_order(inferred.type)
+        if canonical_type != inferred.type:
+            inferred = inferred.cast(canonical_type)
+        return dtype, pa.chunked_array([inferred])
     return dtype, column
 
 

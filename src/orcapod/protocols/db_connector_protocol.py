@@ -84,6 +84,16 @@ class DBConnectorProtocol(Protocol):
 
     # ── Write ─────────────────────────────────────────────────────────────────
 
+    def existing_record_ids(
+        self, table_name: str, id_column: str, ids: set[bytes]
+    ) -> set[bytes]:
+        """Look up which supplied binary IDs exist in a record table.
+
+        Use the table's primary key to look up only the supplied IDs, returning
+        only the matching IDs. Read-only connectors may refuse this write check.
+        """
+        ...
+
     def create_table_if_not_exists(
         self,
         table_name: str,

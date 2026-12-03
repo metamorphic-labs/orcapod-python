@@ -174,7 +174,7 @@ class TestLogicalPolarsDataFrameStorage:
         """``pl.read_ipc`` reads the stored bytes back as the exact frame."""
         df = pl.DataFrame({"x": pl.Series([1, 2], dtype=pl.Int8)})
         stored = LogicalPolarsDataFrame().python_to_storage(df)
-        back = pl.read_ipc(io.BytesIO(stored), memory_map=False)
+        back = pl.read_ipc(io.BytesIO(stored))
         _assert_exact(back, df)
 
     def test_chunked_frame_reads_back_with_equal_content(self) -> None:

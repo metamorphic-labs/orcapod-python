@@ -15,7 +15,12 @@ from typing import TYPE_CHECKING, Any
 import pyarrow as pa
 
 from orcapod.core.data_function_types import StoredColumn
-from orcapod.errors import OrcapodDatabaseReadError, OrcapodDatabaseWriteError
+from orcapod.core.database_writes import track_database_write
+from orcapod.errors import (
+    InputValidationError,
+    OrcapodDatabaseReadError,
+    OrcapodDatabaseWriteError,
+)
 from orcapod.hashing.arrow_hashers import ARROW_HASH_LABEL
 from orcapod.contexts.stored import (
     StaleTables,
@@ -32,6 +37,8 @@ from orcapod.system_constants import (
     RESULT_DB_SCHEMA_VERSION,
     constants,
 )
+
+from orcapod.utils.schema_utils import require_names_not_system
 
 if TYPE_CHECKING:
     from orcapod.protocols.core_protocols.datagrams import DatagramProtocol
@@ -74,12 +81,179 @@ COMMON_RESULT_COLUMNS: tuple[StoredColumn, ...] = (
 
 Their layout is ``RESULT_DB_SCHEMA_VERSION`` (``rdb_v1``), the last component of every
 result table path. The other common columns depend on the function: each output key,
-with its declared type, and ``_source_<key>`` (``large_string``), the output's
+with its declared type, and ``_source_<key>`` (``RESULT_TOKEN_COLUMN``), the output's
 source-info token ``<uri parts joined by ":">::<result record id hex>::<key>``. The
 row's record id (a UUID, 16 bytes) is kept by the database as its record id column. A
 data function type's own columns (``pf_var_*``, ``pf_exec_*``) are declared by the type
 (``core/data_function_types.py``).
 """
+
+RESULT_TOKEN_COLUMN = StoredColumn(
+    f"{constants.SOURCE_PREFIX}<key>",
+    str,
+    "large_string",
+    True,
+    "the output's source-info token; one string, or null",
+)
+"""The declared column of every output's source-info token (ITL-1563).
+
+Stated once, for every function: the column is a nullable ``large_string`` whatever a
+write holds, and a null token is a ``large_string`` null. ``ResultCache.store`` refuses
+a row whose token column has any other type, so a table's token type never follows
+the values of a write, and stores a null for an output whose row has no token column,
+so every stored row has every declared token column. The stored field is this one
+whatever the row's own field says: a row's non-nullable token field is stored
+nullable. A token column that names no
+output of the row is refused. Custom token types are not supported.
+"""
+
+_OUTPUT_KEYS_TYPE = pa.large_list(pa.large_string())
+OUTPUT_KEYS_COLUMN = StoredColumn(
+    "output_keys",
+    list[str] | None,
+    str(_OUTPUT_KEYS_TYPE),
+    True,
+    "the output names in declared order on every new row. Null means the row "
+    + "predates this column. Nothing compares this column today",
+)
+_OUTPUT_KEYS_FIELD = pa.field(
+    f"{constants.PF_VARIATION_PREFIX}{OUTPUT_KEYS_COLUMN.name}", _OUTPUT_KEYS_TYPE
+)
+
+
+def with_recorded_output_keys(table: pa.Table) -> pa.Table:
+    """Supply null output-key metadata for rows from before the column existed."""
+    index = table.schema.get_field_index(_OUTPUT_KEYS_FIELD.name)
+    if index == -1:
+        return table.append_column(
+            _OUTPUT_KEYS_FIELD, pa.nulls(table.num_rows, type=_OUTPUT_KEYS_TYPE)
+        )
+    field = table.schema.field(index)
+    if not field.nullable:
+        return table.set_column(index, field.with_nullable(True), table.column(index))
+    return table
+
+
+def _with_declared_token_columns(
+    data_table: pa.Table, output_keys: tuple[str, ...], carried: pa.Schema
+) -> pa.Table:
+    """Give a result row exactly its declared token columns, in output order.
+
+    Every output has one token column, the declared field ``RESULT_TOKEN_COLUMN``
+    whatever the row's own field says: a column the row has is wrapped again under
+    the declared field (the same array, never a cast), so a non-nullable field of
+    the row is stored nullable; a row that has none for an output gets it as a null.
+    The columns are laid out as an ordinary result row is, the outputs and then their
+    token columns in output order.
+
+    Args:
+        data_table: The output row, with the source-info columns it has.
+        output_keys: The row's output keys, in order.
+        carried: The schema of the row's own token columns
+            (``DataProtocol.source_info_table``), checked alongside the token
+            fields in ``data_table`` for the required Arrow type.
+
+    Returns:
+        The row with one token column per output.
+
+    Raises:
+        InputValidationError: If a ``_source_<key>`` column has another type than
+            ``RESULT_TOKEN_COLUMN`` declares, in the row or in ``carried`` (naming
+            each such column and both types), or names no output of the row.
+    """
+    prefix = constants.SOURCE_PREFIX
+    declared_type = RESULT_TOKEN_COLUMN.arrow_type
+    token_fields = [f for f in data_table.schema if f.name.startswith(prefix)]
+    # The type each token column has: the row's own where it is not the declared
+    # one, otherwise the table's.
+    given = {field.name: field.type for field in token_fields}
+    for field in carried:
+        if field.name.startswith(prefix) and str(field.type) != declared_type:
+            given[field.name] = field.type
+    other = {name: kind for name, kind in given.items() if str(kind) != declared_type}
+    if other:
+        columns = ", ".join(f"{name!r} is {kind}" for name, kind in other.items())
+        raise InputValidationError(
+            "A function result's source-info token is one string: every token "
+            f"column of a result table is {declared_type} (nullable), but "
+            f"{columns}. Nothing was written. Give each output one string token, or "
+            "none (a null token)."
+        )
+    declared = [f"{prefix}{key}" for key in output_keys]
+    stray = [field.name for field in token_fields if field.name not in declared]
+    if stray:
+        raise InputValidationError(
+            f"A function result has one source-info token column per output, but "
+            f"{stray} name no output of the result (its outputs are "
+            f"{list(output_keys)}). Nothing was written."
+        )
+    token_type = pa.large_string()
+    tokens = [
+        data_table.column(name)
+        if name in data_table.column_names
+        else pa.nulls(data_table.num_rows, type=token_type)
+        for name in declared
+    ]
+    outputs = data_table.drop_columns([field.name for field in token_fields])
+    for name, token in zip(declared, tokens):
+        outputs = outputs.append_column(
+            pa.field(name, token_type, nullable=RESULT_TOKEN_COLUMN.nullable), token
+        )
+    return outputs
+
+
+def read_stored_result_table(
+    database: ArrowDatabaseProtocol,
+    path: tuple[str, ...],
+    *,
+    record_id_column: str | None = None,
+) -> pa.Table | None:
+    """Read a raw result table and refuse reserved user names before decoding."""
+    table = database.get_all_records(path, record_id_column=record_id_column)
+    if table is not None:
+        try:
+            _check_result_table(table, record_id_column)
+        except InputValidationError as exc:
+            location = "/".join(database.base_path + path)
+            raise InputValidationError(
+                f"{exc} Stored result table: {location}"
+            ) from exc
+    return table
+
+
+def _check_result_table(table: pa.Table, record_id_column: str | None) -> None:
+    """Refuse reserved output names using the result table's own column roles."""
+    names = set(table.column_names)
+    bookkeeping = {column.name for column in COMMON_RESULT_COLUMNS}
+    if record_id_column is not None:
+        bookkeeping.add(record_id_column)
+    bookkeeping.update(
+        name
+        for name in names
+        if name.startswith(
+            (constants.PF_VARIATION_PREFIX, constants.PF_EXECUTION_PREFIX)
+        )
+    )
+    source_info = {
+        f"{constants.SOURCE_PREFIX}{name}"
+        for name in names
+        if not name.startswith(constants.DATAGRAM_PREFIX)
+    }
+    require_names_not_system(names - bookkeeping - source_info)
+
+
+def context_result_path(
+    uri: tuple[str, ...], context_parameter: str | None
+) -> tuple[str, ...]:
+    """Scope context-taking results without adding to the store's required depth."""
+    if context_parameter is None:
+        return uri
+    *name_path, output_schema_hash, major_version, function_type = uri
+    return (
+        *name_path,
+        f"{output_schema_hash}:{major_version}:ctx:{context_parameter}",
+        function_type,
+    )
 
 
 class ResultCache:
@@ -111,6 +285,8 @@ class ResultCache:
         auto_flush: bool = True,
         delivers_side_effects: bool = False,
         name_path: tuple[str, ...] | None = None,
+        *,
+        variation_columns: tuple[StoredColumn, ...] = (),
     ) -> None:
         """Create a result cache over one result table.
 
@@ -130,6 +306,8 @@ class ResultCache:
                 the part that holds no hash. Result tables written before v0.3 are
                 looked for under it, whatever hashes their paths hold (ITL-954).
                 ``None`` looks at the paths computed from ``record_path`` only.
+            variation_columns: The type's declared variation columns and their
+                stored nullability. Undeclared columns are nullable.
         """
         self._result_database = result_database
         self._record_path = record_path
@@ -137,6 +315,10 @@ class ResultCache:
         self._auto_flush = auto_flush
         self._delivers_side_effects = delivers_side_effects
         self._name_path = name_path
+        self._variation_nullability = {
+            column.name: column.nullable for column in variation_columns
+        }
+        self._records_output_keys = OUTPUT_KEYS_COLUMN in variation_columns
         # Set once a read has reported the stored rows it skipped.
         self._skipped_rows_reported = False
         # Set once stored results of other generations have been accounted for.
@@ -201,6 +383,11 @@ class ResultCache:
         not report or refuse them a second time.
         """
         self._stale_tables_checked = True
+
+    def check_before_side_effect(self, data_context_key: str) -> None:
+        """Apply the stale-table check even when a call bypasses cache lookup."""
+        if self._delivers_side_effects:
+            self._account_for_stale_tables(data_context_key)
 
     def _account_for_stale_tables(self, data_context_key: str) -> None:
         """Report or refuse, once per cache object, stored results of other generations.
@@ -279,6 +466,12 @@ class ResultCache:
         if result_table is None or result_table.num_rows == 0:
             return None
 
+        try:
+            _check_result_table(result_table, RECORD_ID_COL)
+        except InputValidationError as exc:
+            path = self._result_database.base_path + self._versioned_record_path
+            raise OrcapodDatabaseReadError("/".join(path), path) from exc
+
         if result_table.num_rows > 1:
             logger.info(
                 "Cache conflict resolution: %d records for constraints %s, "
@@ -302,6 +495,8 @@ class ResultCache:
             c for c in constraints if c in result_table.column_names
         ]
         result_table = result_table.drop_columns(drop_cols)
+        if self._records_output_keys:
+            result_table = with_recorded_output_keys(result_table)
 
         return Data(
             result_table,
@@ -331,24 +526,40 @@ class ResultCache:
             output_data: The computed output data to store.
             variation_datagram: Function variation metadata as a Datagram.
             execution_datagram: Execution environment metadata as a Datagram.
-            skip_duplicates: If True, silently skip if a record with the
-                same ID already exists.
+            skip_duplicates: If True, skip a record with the same output UUID
+                already pending or stored.
             data_context_key: Key of the caller's data context, stored on the row.
+
+        Raises:
+            InputValidationError: If a source-info token column of ``output_data``
+                is not a ``large_string`` (``RESULT_TOKEN_COLUMN``) or names no
+                output of ``output_data``; nothing is written. An output with no
+                token column is stored with a null token.
+            OrcapodDatabaseWriteError: If the database refuses the write, including
+                when the output UUID already exists and ``skip_duplicates=False``.
         """
         require_same_data_context(input_data.data_context_key, data_context_key)
         require_same_data_context(output_data.data_context_key, data_context_key)
         self._account_for_stale_tables(data_context_key)
 
         data_table = output_data.as_table(columns={"source": True})
+        data_table = _with_declared_token_columns(
+            data_table, output_data.keys(), output_data.source_info_table().schema
+        )
 
         # Add variation and execution columns with prefixes.
         # Use a running counter for insertion position since add_column shifts indices.
         col_idx = 0
         var_table = variation_datagram.as_table()
-        for name in var_table.column_names:
+        for field in var_table.schema:
+            name = field.name
             data_table = data_table.add_column(
                 col_idx,
-                f"{constants.PF_VARIATION_PREFIX}{name}",
+                pa.field(
+                    f"{constants.PF_VARIATION_PREFIX}{name}",
+                    field.type,
+                    nullable=self._variation_nullability.get(name, True),
+                ),
                 var_table.column(name),
             )
             col_idx += 1
@@ -377,18 +588,25 @@ class ResultCache:
         )
         data_table = with_data_context(data_table, data_context_key)
 
+        path = self._versioned_record_path
+        result_id = output_data.datagram_uuid.bytes
         try:
-            self._result_database.add_record(
-                self._versioned_record_path,
-                output_data.datagram_uuid.bytes,
-                data_table,
-                skip_duplicates=skip_duplicates,
-            )
+            with track_database_write(
+                self._result_database,
+                path,
+                function=True,
+            ):
+                self._result_database.add_record(
+                    path,
+                    result_id,
+                    data_table,
+                    skip_duplicates=skip_duplicates,
+                )
         except OrcapodDatabaseReadError:
             # The stored table could not be read: report the read failure itself.
             raise
         except Exception as exc:
-            raise OrcapodDatabaseWriteError(self._versioned_record_path) from exc
+            raise OrcapodDatabaseWriteError(path) from exc
         if self._auto_flush:
             try:
                 self._result_database.flush()
@@ -485,8 +703,10 @@ class ResultCache:
         self._account_for_stale_tables(data_context_key)
 
         record_id_column = constants.DATA_RECORD_ID if include_system_columns else None
-        result_table = self._result_database.get_all_records(
-            self._versioned_record_path, record_id_column=record_id_column
+        result_table = read_stored_result_table(
+            self._result_database,
+            self._versioned_record_path,
+            record_id_column=record_id_column,
         )
         if result_table is None:
             return None
@@ -500,4 +720,6 @@ class ResultCache:
             )
         if result_table.num_rows == 0:
             return None
+        if self._records_output_keys:
+            result_table = with_recorded_output_keys(result_table)
         return result_table.drop([constants.DATA_CONTEXT_COL])

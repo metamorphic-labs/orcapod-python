@@ -259,14 +259,42 @@ def run_scenario() -> None:
     warnings.filterwarnings("ignore")
     import orcapod as op
     from orcapod.contexts import get_default_context
+    from orcapod.hashing.file_hashers import FileHashKey
+    from orcapod.hashing.hash_cachers import InMemoryHashCacher
+    from upath import UPath
     from tests.test_hashing.golden import cases
 
     _ = cases.compute_all()
+    from orcapod.operators import Join
+    from orcapod.sources import DictSource, PollingSource
+    from tests.test_channels.test_polling_source import NoArgSource
+
+    left, right = (
+        DictSource(
+            [{"tag": 1}],
+            tag_columns=["tag"],
+            tag_only_columns=False,
+            source_id=name,
+        )
+        for name in ("chain-left", "chain-right")
+    )
+    joined = Join()(left, right)
+    _ = joined.content_hash()
+    _ = joined.node_hash()
+    pending = PollingSource(NoArgSource(), tag_columns=["id"], record_id_columns=["id"])
+    _ = pending.node_hash()
     hasher = get_default_context().semantic_hasher
     with tempfile.TemporaryDirectory() as tmp:
         root = _Path(tmp)
         (root / "a.txt").write_text("alpha")
         _ = hasher.hash_object([op.Directory(root), op.File(root / "a.txt")])
+        file_path = UPath(root / "a.txt")
+        stat = file_path.stat()
+        value = hasher.hash_object(op.File(file_path))
+        key = FileHashKey(file_path, stat.st_mtime_ns, stat.st_size, value.method)
+        cache = InMemoryHashCacher()
+        cache.put(key, value)
+        cache.put(key, value)
 
 
 def pytest_configure(config: pytest.Config) -> None:

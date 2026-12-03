@@ -11,11 +11,14 @@ import asyncio
 from typing import Any
 
 import pyarrow as pa
+import pytest
 
 from orcapod.channels import Channel
 from orcapod.core.operators import Batch, GroupBy, Index
 from orcapod.core.sources import ArrowTableSource
-from orcapod.protocols.core_protocols import StreamProtocol
+from orcapod.core.streams import ArrowTableStream
+from orcapod.protocols.core_protocols import DataProtocol, StreamProtocol, TagProtocol
+from tests.token_shapes import data_for, data_type_for
 
 SRC = "src"
 
@@ -67,14 +70,14 @@ def test_batch_then_index_negative_index() -> None:
 def test_batch_then_index_in_place_replaces_the_token() -> None:
     batched = Batch(2)(_source())
     members = _tokens(batched, "x")
-    result = Index("x", 1)(batched.select_data_columns("x"))
+    result = Index("x", 1, fail_on_miss=False)(batched.select_data_columns("x"))
     # row 3 is a batch of one: index 1 is out of range, so the row is skipped
     assert _tokens(result, "x") == [m[1] for m in members if len(m) > 1]
 
 
 def test_out_of_range_index_skips_the_row() -> None:
     batched = Batch(2)(_source())
-    result = Index("x", 1, out="second")(batched)
+    result = Index("x", 1, out="second", fail_on_miss=False)(batched)
     assert result.as_table().num_rows == 2
     assert all(isinstance(t, str) for t in _tokens(result, "second"))
 
@@ -101,7 +104,7 @@ def test_two_aggregations_then_index_gives_the_inner_list() -> None:
 def test_zero_row_result_has_the_same_token_type_as_a_non_empty_one() -> None:
     batched = Batch(2)(_source())
     non_empty = Index("x", 0, out="first")(batched)
-    empty = Index("x", 5, out="first")(batched)
+    empty = Index("x", 5, out="first", fail_on_miss=False)(batched)
     assert empty.as_table().num_rows == 0
     assert _token_type(empty, "first") == _token_type(non_empty, "first")
 
@@ -152,8 +155,67 @@ def test_zero_row_result_has_every_token_type_of_a_non_empty_one() -> None:
     twice = Batch(2)(GroupBy(["k"])(_source()))
     for out in ("first", None):
         non_empty = Index("x", 0, out=out)(twice)
-        empty = Index("x", 9, out=out)(twice)
+        empty = Index("x", 9, out=out, fail_on_miss=False)(twice)
         assert empty.as_table().num_rows == 0
         empty_schema = empty.as_table(columns={"source": True}).schema
         full_schema = non_empty.as_table(columns={"source": True}).schema
         assert empty_schema == full_schema
+
+
+@pytest.mark.parametrize("route", ["sync", "async"])
+@pytest.mark.parametrize("out", [None, "first"])
+@pytest.mark.parametrize("tags", [("k", "g"), ("g", "k")])
+def test_index_keeps_a_projected_token_type_its_value_cannot_show(
+    route: str, out: str | None, tags: tuple[str, str]
+) -> None:
+    """An element of a four-level token may show only two of its three levels."""
+    token = [[], [[]]]
+    element_type = pa.large_list(pa.large_list(pa.large_list(pa.large_string())))
+    input_type = pa.large_list(element_type)
+    data_type = data_type_for(input_type)
+    values = pa.array(
+        [data_for([token], value, data_type) for value in (10, 20)], type=data_type
+    )
+    table = pa.table(
+        {
+            "k": [1, 2],
+            "g": ["a", "b"],
+            "x": values,
+            "y": [3, 4],
+            "_source_x": pa.array([[token], [token]], type=input_type),
+            "_source_y": pa.array(["kept", "kept"], type=pa.large_string()),
+        }
+    )
+    upstream = ArrowTableStream._from_derived_table(
+        table.set_column(2, pa.field("x", data_type, nullable=False), values),
+        tag_columns=list(tags),
+    )
+    op = Index("x", 0, out=out)
+
+    async def run() -> list[tuple[TagProtocol, DataProtocol]]:
+        op.validate_inputs(upstream)
+        source: Channel[tuple[TagProtocol, DataProtocol]] = Channel(buffer_size=2)
+        result: Channel[tuple[TagProtocol, DataProtocol]] = Channel(buffer_size=2)
+        for row in upstream.iter_data():
+            await source.writer.send(row)
+        await source.writer.close()
+        await op.async_execute(
+            [source.reader],
+            result.writer,
+            input_pipeline_hashes=[upstream.pipeline_hash()],
+        )
+        return await result.reader.collect()
+
+    rows = list(op(upstream).iter_data()) if route == "sync" else asyncio.run(run())
+    assert len(rows) == 2
+    for _, data in rows:
+        table = data.as_table(columns={"source": True})
+        name = f"_source_{out or 'x'}"
+        assert table.column(name).to_pylist() == [token]
+        assert table.schema.field(name).type.equals(element_type, check_metadata=True)
+        assert table.column("_source_y").to_pylist() == ["kept"]
+        if out is not None:
+            assert table.column("_source_x").to_pylist() == [[token]]
+            assert table.schema.field("_source_x").type.equals(
+                input_type, check_metadata=True
+            )

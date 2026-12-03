@@ -6,12 +6,14 @@ import hashlib
 import json as _json
 import logging
 import re
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable
 from enum import Enum
 from functools import partial
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
 from orcapod.types import Schema
+from orcapod.types.argument_groups import SymmetricGroup
 from orcapod.logical_types.canonical_form import (
     declaration_form_field,
     declaration_form_schema,
@@ -23,6 +25,9 @@ from orcapod.logical_types.identifier import (
     arrow_type_identifier,
     require_readable,
 )
+
+from orcapod.semantic_types._schema_conversion import arrow_schema_for_types
+from orcapod.utils.schema_utils import ReservedColumnNameError, require_names_not_system
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -75,8 +80,9 @@ def require_positively_commutative(
     Its argument order cannot be known, so an operator node with two or more
     different inputs is accepted only when it is positively known to be fully
     commutative: the operator is available, and ``argument_symmetry``, called as its
-    contract requires (on the rebuilt input streams), returns a flat ``frozenset`` of
-    exactly those inputs. A binary operator with other than two edges (one stream
+    contract requires (on the rebuilt input streams), returns a flat ``SymmetricGroup``
+    of exactly those inputs, each as many times as it is an input (ITL-1590), or a
+    flat ``frozenset`` of exactly those inputs (a set collapses repeats). A binary operator with other than two edges (one stream
     given twice) cannot have its inputs restored and is refused too. Anything else (the call raises, a tuple, a nested group, an
     operator that is not available, an input not restored) is refused: when in doubt,
     refuse.
@@ -117,10 +123,18 @@ def require_positively_commutative(
         symmetry = operator.argument_symmetry(input_streams)
     except Exception as exc:
         raise refusal from exc
-    if not isinstance(symmetry, frozenset):
-        raise refusal
-    members = cast("frozenset[Any]", symmetry)
-    if {id(member) for member in members} != {id(stream) for stream in input_streams}:
+    inputs = Counter(id(stream) for stream in input_streams)
+    if isinstance(symmetry, SymmetricGroup):
+        # A SymmetricGroup counts every occurrence (ITL-1590): the same inputs with
+        # another multiplicity are not these inputs.
+        if Counter(id(member) for member in symmetry.members) != inputs:
+            raise refusal
+    elif isinstance(symmetry, frozenset):
+        # A set collapses repeats: it can only name which inputs commute.
+        members = cast("frozenset[Any]", symmetry)
+        if {id(member) for member in members} != set(inputs):
+            raise refusal
+    else:
         raise refusal
 
 
@@ -568,6 +582,151 @@ def saved_connector_kind(config: Any) -> str | None:
     return "unknown connector kind"
 
 
+def spiraldb_saved_config_refusal(config: Any) -> str | None:
+    """Why a saved SpiralDB connector configuration is not read, or ``None``.
+
+    A saved SpiralDB connector with a ``store`` key (not an option of this version:
+    ``writable`` is), or a ``writable`` that is not a boolean, is refused whatever
+    database is given, also when none is: ``PipelineJob.load`` checks it before it
+    asks for a missing connector, so an old file is told about ``writable=True``.
+
+    Args:
+        config: The saved database configuration.
+
+    Returns:
+        The reason, or ``None`` when the configuration is not a SpiralDB connector's or
+        is one this version reads.
+    """
+    from orcapod.databases.spiraldb_connector import STORE_KEY_REFUSAL
+
+    if saved_connector_kind(config) != "spiraldb":
+        return None
+    saved = cast("dict[str, Any]", cast("dict[str, Any]", config)["connector"])
+    if "store" in saved:
+        return STORE_KEY_REFUSAL
+    writable = saved.get("writable", False)
+    if not isinstance(writable, bool):
+        return (
+            f"the saved SpiralDB connector's 'writable' is {writable!r}; it must be "
+            "true or false (writable=True makes a writable SpiralDB database: "
+            "SpiralDBConnector(..., writable=True), saved as 'writable': true)"
+        )
+    return None
+
+
+def spiraldb_writable_mismatch(config: Any, given: Any) -> str | None:
+    """Why a database given at load cannot stand for a saved SpiralDB one, or ``None``.
+
+    A job saved on a writable SpiralDB database (``SpiralDBConnector(...,
+    writable=True)``, ITL-1844) is loaded with a writable connector, and one saved on a
+    plain SpiralDB connector with a plain one: the two read different tables. The
+    project and dataset are not compared (a job may be pointed at a copy). A saved
+    configuration this version does not read (``spiraldb_saved_config_refusal``) is
+    refused whatever is given.
+
+    Args:
+        config: The saved database configuration.
+        given: The database given to ``PipelineJob.load``, wrapped in library views
+            (``ExtensionAwareDatabase``) or not.
+
+    Returns:
+        The reason, or ``None`` when they agree or either is not a SpiralDB database.
+    """
+    from orcapod.databases.connector_arrow_database import ConnectorArrowDatabase
+    from orcapod.databases.extension_aware_database import unwrap_database_views
+    from orcapod.databases.spiraldb_connector import SpiralDBConnector
+
+    if (refusal := spiraldb_saved_config_refusal(config)) is not None:
+        return refusal
+    if saved_connector_kind(config) != "spiraldb":
+        return None
+    saved = cast("dict[str, Any]", cast("dict[str, Any]", config)["connector"])
+    given = unwrap_database_views(given)  # a library view over the connector database
+    if not isinstance(given, ConnectorArrowDatabase):
+        return None
+    connector = given._connector  # pyright: ignore[reportPrivateUsage]  # which connector the given database is over
+    if not isinstance(connector, SpiralDBConnector):
+        return None
+    saved_writable = saved.get("writable", False) is True
+    given_writable = connector._writable  # pyright: ignore[reportPrivateUsage]  # whether it opens the dataset as a writable database
+    if saved_writable == given_writable:
+        return None
+    if saved_writable:
+        return (
+            "the job was saved on a writable SpiralDB database: pass a writable "
+            "connector, SpiralDBConnector(..., writable=True)"
+        )
+    return (
+        "the job was saved on a plain SpiralDB connector: pass one without "
+        "writable=True"
+    )
+
+
+def _warn_unknown_resave_block(block: str) -> None:
+    """Name the retained block without logging its type or values."""
+    logger.warning("Saving unknown %s block unchanged. It may hold credentials.", block)
+
+
+def _owned_config_for_resave(
+    config: dict[str, Any], owner: type | None, block: str
+) -> dict[str, Any]:
+    """Apply the owning class's policy or warn when no owner is available."""
+    if owner is None:
+        _warn_unknown_resave_block(block)
+        return config
+    redact = getattr(owner, "config_for_resave", None)
+    return config if redact is None else redact(config)
+
+
+def connector_owner_config_for_resave(config: dict[str, Any]) -> dict[str, Any]:
+    """Apply the connector's save policy to the block embedded by a wrapper."""
+    from orcapod.databases.postgresql_connector import PostgreSQLConnector
+
+    connector = config.get("connector")
+    if not isinstance(connector, dict):
+        return config
+    connector = cast("dict[str, Any]", connector)
+    kind = connector.get("connector_type")
+    if kind == "postgresql":
+        return {**config, "connector": PostgreSQLConnector.config_for_resave(connector)}
+    if kind not in _CONNECTOR_KINDS:
+        _warn_unknown_resave_block("connector")
+    return config
+
+
+def database_config_for_resave(config: dict[str, Any], *, block: str) -> dict[str, Any]:
+    """Apply the database's save policy to a retained legacy config."""
+    from orcapod.databases.connector_arrow_database import (
+        CONNECTOR_DATABASE_TYPE,
+        ConnectorArrowDatabase,
+    )
+
+    kind = config.get("type")
+    if kind == "scoped":
+        return config  # A registry reference and path, with no storage settings.
+    owner = DATABASE_REGISTRY.get(kind) if isinstance(kind, str) else None
+    if owner is None and kind == CONNECTOR_DATABASE_TYPE:
+        # The connector is supplied by the caller rather than reconstructed.
+        owner = ConnectorArrowDatabase
+    return _owned_config_for_resave(config, owner, block)
+
+
+def source_config_for_resave(config: dict[str, Any], *, block: str) -> dict[str, Any]:
+    """Apply the source's save policy to a retained legacy config."""
+    from orcapod.core.sources.db_table_source import DBTableSource
+    from orcapod.core.sources.polling_source import PollingSource
+
+    kind = config.get("source_type")
+    owner = SOURCE_REGISTRY.get(kind) if isinstance(kind, str) else None
+    if owner is None:
+        # These built-in source classes can save but cannot be rebuilt.
+        if kind == DBTableSource.SOURCE_KIND:
+            owner = DBTableSource
+        elif kind == PollingSource.SOURCE_KIND:
+            owner = PollingSource
+    return _owned_config_for_resave(config, owner, block)
+
+
 def resolve_operator_from_config(config: dict[str, Any]) -> Any:
     """Reconstruct an operator instance from a config dict.
 
@@ -690,7 +849,7 @@ def resolve_source_from_config(
         # All sources accept db_registry — always forward it.
         # Sources that don't embed database references simply ignore it.
         return cls.from_config(config, db_registry=db_registry)
-    except Warning:
+    except (ReservedColumnNameError, Warning):
         # A warning turned into an error (a ProvisionalHashWarning under an error
         # filter) propagates; it is not a source that could not be rebuilt (ITL-1331).
         raise
@@ -733,6 +892,23 @@ def saved_source_id(config: dict[str, Any]) -> str:
         _ = parse_source_id(full_id)
         return full_id
     return "unknown"
+
+
+def saved_source_identifiers(config: dict[str, Any]) -> set[tuple[str, str]]:
+    """Read the source ID and content hash available without rebuilding a source."""
+    inner = config.get("inner_source")
+    while config.get("source_type") == "cached" and isinstance(inner, dict):
+        config = cast("dict[str, Any]", inner)
+        inner = config.get("inner_source")
+
+    identifiers: set[tuple[str, str]] = set()
+    source_id = saved_source_id(config)
+    if source_id != "unknown":
+        identifiers.add(("source_id", source_id))
+    content_hash = config.get("content_hash")
+    if isinstance(content_hash, str):
+        identifiers.add(("content_hash", content_hash))
+    return identifiers
 
 
 def _source_proxy_from_config(
@@ -794,6 +970,8 @@ def _source_proxy_from_config(
         tag_schema_dict = config.get("tag_schema", {})
         data_schema_dict = config.get("data_schema", {})
         saved_nullable = config.get("nullable")
+
+    require_names_not_system((*tag_schema_dict, *data_schema_dict))
 
     if not content_hash or not pipeline_hash_val:
         raise ValueError(
@@ -889,7 +1067,7 @@ def register_data_function(type_id: str, cls: type) -> None:
 
 
 class SavedSchemaVersionError(ValueError):
-    """A saved schema predates complete logical type identifiers."""
+    """A saved schema uses an obsolete logical type identifier format."""
 
 
 def _serialize_field_type(field: Any) -> str:
@@ -1033,9 +1211,7 @@ def nullable_column_names(schema: Any, type_converter: Any) -> list[str]:
     names: list[str] = []
     for name, python_type in schema.items():
         try:
-            arrow_schema = type_converter.python_schema_to_arrow_schema(
-                {name: python_type}
-            )
+            arrow_schema = arrow_schema_for_types(type_converter, {name: python_type})
         except Exception:
             continue
         if arrow_schema.field(name).nullable:
@@ -1141,7 +1317,9 @@ def deserialize_schema(
             )
         except LogicalTypeIdentifierError as exc:
             raise exc.for_column(name) from exc
-        except (SavedSchemaVersionError, Warning):
+        except SavedSchemaVersionError as exc:
+            raise SavedSchemaVersionError(f"Column {name!r}: {exc}") from exc
+        except Warning:
             # A warning turned into an error (a provisional library value type under an
             # error filter) propagates (ITL-1331).
             raise
@@ -1296,6 +1474,8 @@ def arrow_schema_from_texts(
             arrow_type = parse_arrow_type_string(type_str, type_converter)
         except LogicalTypeIdentifierError as exc:
             raise exc.for_column(name) from exc
+        except SavedSchemaVersionError as exc:
+            raise SavedSchemaVersionError(f"Column {name!r}: {exc}") from exc
         fields.append(
             pa.field(
                 name, arrow_type, nullable=nullable is not None and name in nullable
@@ -1348,6 +1528,9 @@ def deserialize_output_schema(
             such as an unregistered logical type, or a saved nullable column name is
             not a saved column. The message names the column and its saved type string.
     """
+    tag_columns = output_schema.get("tag", {})
+    data_columns = output_schema.get("data", {})
+    require_names_not_system((*tag_columns, *data_columns))
     saved_nullable: dict[str, list[str]] | None = output_schema.get("nullable")
 
     def restore(columns: dict[str, str], nullable: list[str] | None) -> Schema:
@@ -1379,11 +1562,11 @@ def deserialize_output_schema(
 
     return (
         restore(
-            output_schema.get("tag", {}),
+            tag_columns,
             None if saved_nullable is None else saved_nullable["tag"],
         ),
         restore(
-            output_schema.get("data", {}),
+            data_columns,
             None if saved_nullable is None else saved_nullable["data"],
         ),
     )
@@ -1717,11 +1900,16 @@ def _native_container_storage(
     """
     import pyarrow as pa
 
+    from orcapod.logical_types.dataclass_logical_type_factory import DATACLASS_CATEGORY
     from orcapod.logical_types.list_logical_type_factory import (
         ARROW_ELEMENT_KIND,
         ELEMENT_KIND_KEY,
         LIST_CATEGORY,
         SET_CATEGORY,
+    )
+    from orcapod.logical_types.pydantic_logical_type_factory import PYDANTIC_CATEGORY
+    from orcapod.logical_types.structural_logical_type_factory import (
+        STRUCTURAL_CATEGORY,
     )
 
     try:
@@ -1731,7 +1919,21 @@ def _native_container_storage(
     if not isinstance(description, dict):
         return None
     fields = cast("dict[str, object]", description)
-    if fields.get("category") not in (LIST_CATEGORY, SET_CATEGORY):
+    category = fields.get("category")
+    if (
+        category in (DATACLASS_CATEGORY, PYDANTIC_CATEGORY, STRUCTURAL_CATEGORY)
+        and "identity" in fields
+        and "value_hash" not in fields
+    ):
+        # A user class with a logical field can have a different extension name
+        # now, so lookup by name alone cannot distinguish it from an unknown class.
+        raise SavedSchemaVersionError(
+            f"Saved logical type {name!r} predates the value_hash declaration. "
+            "Open the original file with the Orcapod version that wrote it. "
+            "To migrate, rebuild the job or schema from the original pipeline "
+            "under the current version and save it again."
+        )
+    if category not in (LIST_CATEGORY, SET_CATEGORY):
         return None
     if fields.get(ELEMENT_KIND_KEY) == ARROW_ELEMENT_KIND:
         prefix = f"{SET_CATEGORY}["
@@ -2116,6 +2318,28 @@ def saved_fall_through_tags(descriptor: dict[str, Any]) -> tuple[str, ...]:
 # The fields of a source config that hold a nested source config: a cached source's
 # inner source and a derived source's origin.
 NESTED_SOURCE_CONFIG_KEYS = ("inner_source", "origin")
+
+
+def warn_saved_tags_as_data(config: dict[str, Any]) -> None:
+    """Warn from saved source configs, including any source that cannot be rebuilt."""
+    from orcapod.core.sources.derived_source import DerivedSource
+    from orcapod.core.sources.provisional import warn_provisional_tags_as_data
+    from orcapod.core.sources.spiraldb_table_source import SpiralDBTableSource
+
+    if config.get("tags_as_data"):
+        kind = config.get("source_type")
+        if kind == DerivedSource.SOURCE_KIND:
+            # A node-backed config has no embedded origin and does not distinguish
+            # as_source() from an explicit DerivedSource over the same node.
+            warn_provisional_tags_as_data(
+                "node.as_source()" if config.get("origin") is None else "DerivedSource"
+            )
+        elif kind == SpiralDBTableSource.SOURCE_KIND:
+            warn_provisional_tags_as_data("SpiralDBTableSource")
+    for key in NESTED_SOURCE_CONFIG_KEYS:
+        nested = config.get(key)
+        if isinstance(nested, dict):
+            warn_saved_tags_as_data(cast("dict[str, Any]", nested))
 
 
 def check_saved_source_config(config: dict[str, Any]) -> None:

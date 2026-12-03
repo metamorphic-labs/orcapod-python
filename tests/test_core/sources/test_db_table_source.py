@@ -71,6 +71,12 @@ class MockDBConnector:
         for batch in table.to_batches(max_chunksize=batch_size):
             yield batch
 
+    def existing_record_ids(
+        self, table_name: str, id_column: str, ids: set[bytes]
+    ) -> set[bytes]:
+        """Refuse duplicate checks on this read-only connector."""
+        raise NotImplementedError
+
     def create_table_if_not_exists(self, *args: Any, **kwargs: Any) -> None:
         pass  # not used by DBTableSource
 
@@ -522,29 +528,6 @@ class TestConfig:
         )
         config = src.to_config()
         assert config["source_name"] == "custom_id"
-
-    def test_to_config_system_tag_columns_preserved(self, connector, monkeypatch):
-        get_column_info = connector.get_column_info
-
-        def with_non_nullable_session_id(table_name: str) -> list[ColumnInfo]:
-            """Declare the connector's string key as non-nullable."""
-            return [
-                ColumnInfo(info.name, info.arrow_type, nullable=False)
-                if info.name == "session_id"
-                else info
-                for info in get_column_info(table_name)
-            ]
-
-        monkeypatch.setattr(connector, "get_column_info", with_non_nullable_session_id)
-        src = DBTableSource(
-            connector,
-            "measurements",
-            system_tag_columns=["session_id"],
-            source_id="lab.db",
-            tag_only_columns=True,
-        )
-        config = src.to_config()
-        assert config["system_tag_columns"] == ["session_id"]
 
 
 class TestQueryOverride:

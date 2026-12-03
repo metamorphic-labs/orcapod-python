@@ -45,6 +45,12 @@ class TypeConverterProtocol(Protocol):
         self, arrow_table: "pa.Table"
     ) -> list[dict[str, Any]]: ...
 
+    def arrow_row_converter(
+        self, arrow_schema: "pa.Schema"
+    ) -> "Callable[[pa.Table], dict[str, Any]]":
+        """Return a one-row converter that prepares semantic converters on first use."""
+        ...
+
     def get_python_to_arrow_converter(
         self, python_type: type
     ) -> "Callable[[Any], Any]": ...
@@ -60,3 +66,31 @@ class TypeConverterProtocol(Protocol):
     def get_logical_type_for_python_type(
         self, annotation: Any
     ) -> "LogicalTypeProtocol | None": ...
+
+    def dict_entry_fields(
+        self, arrow_type: "pa.DataType"
+    ) -> "tuple[pa.Field[Any], pa.Field[Any]] | None":
+        """Identify the entry fields if this Arrow type represents a dict.
+
+        Args:
+            arrow_type: The Arrow type to classify.
+
+        Returns:
+            The fields in key/value order regardless of Arrow field order, or
+            ``None`` for another type.
+        """
+        ...
+
+    def logical_storage_fields(
+        self, arrow_type: "pa.BaseExtensionType"
+    ) -> "tuple[pa.Field[Any], ...]":
+        """Describe the children the converter reads from an extension's storage.
+
+        Args:
+            arrow_type: The Arrow extension type to inspect.
+
+        Returns:
+            The children in storage order with their logical types restored, or
+            an empty tuple for an opaque extension.
+        """
+        ...

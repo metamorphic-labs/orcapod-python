@@ -11,7 +11,7 @@ are internal. Orchestrators are topology schedulers.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import TYPE_CHECKING, Literal, Protocol, TypeGuard, runtime_checkable
 
 if TYPE_CHECKING:
@@ -19,16 +19,37 @@ if TYPE_CHECKING:
     from orcapod.core.nodes import GraphNode
     from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
     from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
+    from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
     from orcapod.protocols.core_protocols import (
         DataProtocol,
         StreamProtocol,
         TagProtocol,
     )
-    from orcapod.types import NodeConfig
+    from orcapod.types import ContentHash, NodeConfig
+
+
+class _NodeIdentityProtocol(Protocol):
+    """Identity accessors available on every orchestrated node."""
+
+    def node_hash(self) -> ContentHash:
+        """Combine structure and slot names."""
+        ...
+
+    def source_chain(self) -> ContentHash:
+        """Return the source chain or raise if a contributing slot is unbound."""
+        ...
+
+    def name_chain(self) -> ContentHash:
+        """Return the chain of source-slot names."""
+        ...
+
+    def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
+        """Combine structure and sources."""
+        ...
 
 
 @runtime_checkable
-class SourceNodeProtocol(Protocol):
+class SourceNodeProtocol(_NodeIdentityProtocol, Protocol):
     """Protocol for source nodes in orchestrated execution."""
 
     node_type: str
@@ -46,6 +67,7 @@ class SourceNodeProtocol(Protocol):
         self,
         *,
         observer: ExecutionObserverProtocol | None = None,
+        read_columns: Collection[str] | None = None,
     ) -> StreamProtocol: ...
 
     async def async_execute(
@@ -53,11 +75,12 @@ class SourceNodeProtocol(Protocol):
         output: WritableChannel[tuple[TagProtocol, DataProtocol]],
         *,
         observer: ExecutionObserverProtocol | None = None,
-    ) -> None: ...
+        read_columns: Collection[str] | None = None,
+    ) -> StreamProtocol | None: ...
 
 
 @runtime_checkable
-class FunctionNodeProtocol(Protocol):
+class FunctionNodeProtocol(_NodeIdentityProtocol, Protocol):
     """Protocol for function nodes in orchestrated execution."""
 
     node_type: str
@@ -114,7 +137,7 @@ class FunctionNodeProtocol(Protocol):
 
 
 @runtime_checkable
-class OperatorNodeProtocol(Protocol):
+class OperatorNodeProtocol(_NodeIdentityProtocol, Protocol):
     """Protocol for operator nodes in orchestrated execution."""
 
     node_type: str
@@ -150,7 +173,7 @@ class OperatorNodeProtocol(Protocol):
 
 
 @runtime_checkable
-class SideEffectNodeProtocol(Protocol):
+class SideEffectNodeProtocol(_NodeIdentityProtocol, Protocol):
     """Protocol for side-effect nodes in orchestrated execution."""
 
     node_type: str

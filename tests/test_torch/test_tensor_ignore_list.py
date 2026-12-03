@@ -124,8 +124,8 @@ def test_an_unknown_option_name_is_an_error() -> None:
 # A list configured in the data context
 # ---------------------------------------------------------------------------
 
-STRICT = b'{"ignore":[],"version":1}'
-LAYOUT = b'{"ignore":["memory_layout"],"version":1}'
+STRICT = b'{"ignore":[],"value_hash":"torch_tensor_v1","version":1}'
+LAYOUT = b'{"ignore":["memory_layout"],"value_hash":"torch_tensor_v1","version":1}'
 
 
 def _context(tmp_path: Path, ignore: list[str]) -> DataContext:
@@ -221,7 +221,7 @@ def test_storage_does_not_depend_on_the_list(tmp_path: Path) -> None:
         [{"x": value}], python_schema={"x": torch.Tensor}
     )
     assert table.schema.field("x").type.__arrow_ext_serialize__() == (
-        b'{"ignore":["memory_layout","requires_grad"],"version":1}'
+        b'{"ignore":["memory_layout","requires_grad"],"value_hash":"torch_tensor_v1","version":1}'
     )
     got = converter.arrow_table_to_python_dicts(table)[0]["x"]
     assert got.stride() == value.stride() == (1, 4, 12)

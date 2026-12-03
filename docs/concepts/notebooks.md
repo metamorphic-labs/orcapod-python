@@ -69,7 +69,7 @@ What it shows ([Looking at data](streams.md#looking-at-data) states each rule in
 - **The header line** names the object (its kind and its name) and says which rows are shown:
   here `first 10 of 64 rows, sorted by tags`. A source that reads only part of its table
   says so, as a [SpiralDB source](sources.md) does ("10 rows read, sorted by tags, of about
-  63,349").
+  25,000").
 - **Tag columns** come first and are marked, and so are data columns: in a notebook a tag's
   header is bold (in an accent colour), a data column's is underlined, a vertical rule
   separates the tags from the data columns, and a line under the header names the marks,
@@ -244,6 +244,12 @@ In a notebook, a job or a pipeline shown at the end of a cell draws itself: a di
 nodes (sources, operators, function pods, side-effect pods) and the streams between them,
 laid out left to right. Here is `job` as the last line of a cell, after its run, with the
 `rates` node selected:
+
+!!! warning "Provisional"
+    In 0.4.0, `SideEffectPod` and its decorators are provisional: the pod's identity,
+    when it delivers, and the layout of its delivery log may change in a later version.
+    Stored tables at the pod and downstream may move, and a delivery may be repeated once
+    after an upgrade.
 
 ![The diagram of the tutorial job in JupyterLab: the sources sessions and units on the left, through column selections and a join into the function pod rates, then GroupBy, a selection and the function pod session_means on the right; the sources are marked bound and every other node current, the vertical and collapse checkboxes next to the zoom buttons are unticked, and the details panel of the selected node rates lists its tag and data columns, the node it reads from and the row counts of the last run](notebooks-diagram-light.png#gh-light-mode-only)
 ![The diagram of the tutorial job in JupyterLab's dark theme: the sources sessions and units on the left, through column selections and a join into the function pod rates, then GroupBy, a selection and the function pod session_means on the right; the sources are marked bound and every other node current, the vertical and collapse checkboxes next to the zoom buttons are unticked, and the details panel of the selected node rates lists its tag and data columns, the node it reads from and the row counts of the last run](notebooks-diagram-dark.png#gh-dark-mode-only)

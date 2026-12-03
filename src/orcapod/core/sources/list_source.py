@@ -3,15 +3,27 @@ from __future__ import annotations
 from collections.abc import Callable, Collection
 from typing import TYPE_CHECKING, Any, ClassVar
 
+import pyarrow as pa
+
+from orcapod.core.sources._float_narrowing import (
+    float32_column_names,
+    warn_first_python_float,
+)
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
     normalize_record_id_columns,
+    require_source_column_names,
 )
 from orcapod.protocols.core_protocols import TagProtocol
 from orcapod.types import SchemaLike
 from orcapod.utils import arrow_utils
 from orcapod.utils.tensor_conversions import warn_source_tensor_conversions
+
+from orcapod.semantic_types.narrow_float_keys import (
+    require_python_schema_without_narrow_float_keys,
+)
+from orcapod.semantic_types._schema_conversion import arrow_table_for_rows
 
 if TYPE_CHECKING:
     pass
@@ -78,7 +90,17 @@ class ListSource(RootSource):
             **kwargs: Passed on to ``RootSource``.
         """
         super().__init__(source_id=source_id, **kwargs)
+        if data_schema is not None:
+            require_python_schema_without_narrow_float_keys(
+                data_schema, self.data_context.type_converter
+            )
 
+        declared_names = {name}
+        if expected_tag_keys is not None:
+            declared_names.update(expected_tag_keys)
+        if data_schema is not None:
+            declared_names.update(data_schema.keys())
+        require_source_column_names(declared_names)
         self.name = name
         self._elements = list(data)
 
@@ -93,12 +115,21 @@ class ListSource(RootSource):
         )
 
         # Build rows: each row is tag_fields merged with {name: element}.
-        rows = []
+        float32_columns = (
+            ()
+            if isinstance(data, (pa.Array, pa.ChunkedArray))
+            else float32_column_names(data_schema)
+        )
+        rows: list[dict[str, Any]] = []
+        first_tag = None
         for idx, element in enumerate(self._elements):
             tag_fields = tag_function(element, idx)
+            if idx == 0 and float32_columns:
+                first_tag = tag_fields
             if hasattr(tag_fields, "as_dict"):
                 tag_fields = tag_fields.as_dict()
             row = dict(tag_fields)
+            require_source_column_names(row.keys())
             row[name] = element
             rows.append(row)
 
@@ -108,8 +139,12 @@ class ListSource(RootSource):
             else [k for k in (rows[0].keys() if rows else []) if k != name]
         )
 
-        arrow_table = self.data_context.type_converter.python_dicts_to_arrow_table(
-            rows, python_schema=data_schema
+        if float32_columns and rows:
+            warn_first_python_float(
+                rows[0], float32_columns, first_tag, python_column=name
+            )
+        arrow_table = arrow_table_for_rows(
+            self.data_context.type_converter, rows, python_schema=data_schema
         )
         if data_schema is None:
             # Canonical pattern for Python-origin sources: the type converter
@@ -121,7 +156,7 @@ class ListSource(RootSource):
             )
 
         self._key_columns = normalize_record_id_columns(record_id_columns) or ()
-        builder = SourceStreamBuilder(self.data_context, self.orcapod_config)
+        builder = SourceStreamBuilder(self.data_context)
         result = builder.build(
             arrow_table,
             tag_columns=tag_columns,
@@ -150,8 +185,10 @@ class ListSource(RootSource):
         """Not supported — ListSource data cannot be reconstructed from config.
 
         Raises:
-            NotImplementedError: Always.
+            ValueError: If the config names custom system tags.
+            NotImplementedError: For all other configs.
         """
+        cls._require_no_saved_system_tags(config)
         raise NotImplementedError(
             "ListSource cannot be reconstructed from config — "
             "original list data is not serializable."

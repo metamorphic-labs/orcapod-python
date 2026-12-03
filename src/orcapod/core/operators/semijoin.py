@@ -8,24 +8,25 @@ from typing import Any, ClassVar, final
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from orcapod.types.explanation import plain_repr
 from orcapod.channels import ChannelClosed, ReadableChannel, WritableChannel
-from orcapod.core.operators.meta_columns import WithoutMetaWriter
 from orcapod.core.data_tags import stream_data_tags
 from orcapod.core.operators.arrow_keys import polars_key_frame
 from orcapod.core.operators.base import (
     BinaryOperator,
+    explain_nested_join_conflict,
     require_matchable_key,
     require_shared_arrow_type,
 )
 from orcapod.core.operators.key_nullability import reconcile_key_nullability
 from orcapod.core.operators.match_keys import frozen_scalar
-from orcapod.core.streams import ArrowTableStream
+from orcapod.core.operators.meta_columns import WithoutMetaWriter
+from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.errors import InputValidationError, SemiJoinIgnoredColumnWarning
 from orcapod.protocols.core_protocols import DataProtocol, StreamProtocol, TagProtocol
 from orcapod.protocols.core_protocols.trackers import TrackerManagerProtocol
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, ContentHash, Schema
+from orcapod.types.explanation import plain_repr
 from orcapod.utils import arrow_utils, schema_utils
 from orcapod.utils.warning_utils import outside_orcapod_stacklevel
 
@@ -269,7 +270,7 @@ class SemiJoin(BinaryOperator):
         )
         semi_joined_table = left_table.take(kept.get_column(_LEFT_ROW).to_arrow())
 
-        return ArrowTableStream(
+        return ArrowTableStream._from_derived_table(
             semi_joined_table,
             tag_columns=tuple(left_tag_schema.keys()),
             data_tags=stream_data_tags(left_stream),
@@ -312,6 +313,8 @@ class SemiJoin(BinaryOperator):
         try:
             common_keys = self._checked_match_keys(left_stream, right_stream)
         except Exception as e:
+            if isinstance(e, TypeError):
+                explain_nested_join_conflict("SemiJoin", left_stream, right_stream)
             raise InputValidationError(
                 f"Input streams are not compatible for semi-join: {e}"
             ) from e

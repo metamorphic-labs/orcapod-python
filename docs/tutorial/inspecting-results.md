@@ -67,18 +67,18 @@ a node reads from:
 print(job.diagram())
 # Job 'workshop': 9 nodes
 #   sessions (source · CSVSource · bound)
-#   SelectDataColumns_2 (operator · current) <- sessions
+#   SelectDataColumns_1 (operator · current) <- sessions
 #   units (source · CSVSource · bound)
-#   SelectDataColumns_1 (operator · current) <- units
-#   Join (operator · current) <- SelectDataColumns_2, SelectDataColumns_1
+#   SelectDataColumns_3 (operator · current) <- units
+#   Join (operator · current) <- SelectDataColumns_1, SelectDataColumns_3
 #   rates (function pod · firing_rate · current) <- Join
 #   GroupBy (operator · current) <- rates
-#   SelectDataColumns_3 (operator · current) <- GroupBy
-#   session_means (function pod · mean_rate · current) <- SelectDataColumns_3
+#   SelectDataColumns_2 (operator · current) <- GroupBy
+#   session_means (function pod · mean_rate · current) <- SelectDataColumns_2
 ```
 
 To find the steps that produced a result, start at its node and follow `<-` until you reach
-the sources: `session_means` reads `SelectDataColumns_3`, which reads `GroupBy`, and so on back
+the sources: `session_means` reads `SelectDataColumns_2`, which reads `GroupBy`, and so on back
 to `units` and `sessions`. When a job has several steps of the same kind, it numbers them
 (`SelectDataColumns_1`, ...). The numbers tell the steps apart and do not follow the order you
 wrote them in.
@@ -159,7 +159,7 @@ For each function, the database holds one record per computed result.
 records = pl.from_arrow(job.nodes["rates"].get_all_records(columns={"meta": True}))
 meta = [c for c in records.columns if c.startswith("__")]
 print(meta)
-# ['__data_id', '__input_data_hash', '__output_data_hash', '__data_context', '__computed', '__is_ephemeral', '__pipeline_run_id', '__recorded_at', '__input_data_hash_right', '__pf_var_function_name', '__pf_var_function_version', '__pf_var_function_module', '__pf_var_function_signature_hash', '__pf_var_function_content_hash', '__pf_var_git_hash', '__pf_exec_executor_type', '__pf_exec_executor_info', '__pf_exec_python_version', '__pf_exec_extra_info', '__pod_ts']
+# ['__data_id', '__input_data_hash', '__output_data_hash', '__data_context', '__computed', '__is_ephemeral', '__pipeline_run_id', '__recorded_at', '__input_data_hash_right', '__pf_var_function_name', '__pf_var_function_version', '__pf_var_function_module', '__pf_var_function_signature_hash', '__pf_var_function_content_hash', '__pf_var_git_hash', '__pf_var_output_keys', '__pf_exec_executor_type', '__pf_exec_executor_info', '__pf_exec_python_version', '__pf_exec_extra_info', '__pod_ts']
 ```
 
 Some important columns:
@@ -167,6 +167,7 @@ Some important columns:
 | Column | Meaning |
 |---|---|
 | `__pf_var_function_name` | The function that produced the result |
+| `__pf_var_output_keys` | The output names in the order the function declared them, or null for a result written before this column existed |
 | `__pod_ts` | When the result was computed |
 | `__pf_exec_python_version` | The Python version it ran under |
 | `__pf_var_git_hash` | The git commit of the code, when run inside a git repository |

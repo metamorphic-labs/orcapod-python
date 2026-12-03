@@ -7,10 +7,10 @@ from orcapod.protocols.core_protocols.streams import StreamProtocol
 from orcapod.protocols.core_protocols.traceable import TraceableProtocol
 from orcapod.types import ColumnConfig, Schema
 
-# Core recursive types
-ArgumentGroup: TypeAlias = "SymmetricGroup | OrderedGroup | StreamProtocol"
+from orcapod.types.argument_groups import SymmetricGroup
 
-SymmetricGroup: TypeAlias = frozenset[ArgumentGroup]  # Order-independent
+# Core recursive types
+ArgumentGroup: TypeAlias = "SymmetricGroup[ArgumentGroup] | frozenset[ArgumentGroup] | OrderedGroup | StreamProtocol"
 OrderedGroup: TypeAlias = tuple[ArgumentGroup, ...]  # Order-dependent
 
 
@@ -66,24 +66,29 @@ class PodProtocol(TraceableProtocol, Protocol):
         ...
 
     def argument_symmetry(self, streams: Collection[StreamProtocol]) -> ArgumentGroup:
-        """
-        Describe symmetry/ordering constraints on input arguments.
+        """Describe symmetry/ordering constraints on input arguments.
 
         Returns a structure encoding which arguments can be reordered:
-        - SymmetricGroup (frozenset): Arguments commute (order doesn't matter)
-        - OrderedGroup (tuple): Arguments have fixed positions
-        - Nesting expresses partial symmetry
+        - ``SymmetricGroup``: Arguments commute (order doesn't matter); every
+          occurrence is kept, so an input given twice counts twice.
+        - ``frozenset``: Arguments commute too, but a set collapses repeated inputs
+          and hashes its members (the streams); prefer ``SymmetricGroup``.
+        - ``tuple``: Arguments have fixed positions.
+        - Nesting expresses partial symmetry.
 
         Examples:
-            Full symmetry (Join):
-                return frozenset([a, b, c])
+            Full symmetry (Join)::
 
-            No symmetry (Concatenate):
+                return SymmetricGroup((a, b, c))
+
+            No symmetry (Concatenate)::
+
                 return (a, b, c)
 
-            Partial symmetry:
-                return (frozenset([a, b]), c)
-                # a,b are interchangeable, c has fixed position
+            Partial symmetry (``a`` and ``b`` are interchangeable, ``c`` has a
+            fixed position)::
+
+                return (SymmetricGroup((a, b)), c)
         """
         ...
 

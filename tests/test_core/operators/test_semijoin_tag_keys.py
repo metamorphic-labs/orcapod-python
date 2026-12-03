@@ -37,6 +37,10 @@ from tests.test_core.operators.test_async_sync_equivalence import (
     sync_rows,
 )
 
+# PolarsFilter is built here on purpose; the warning of every construction is tested in
+# test_polars_filter_warning.py (ITL-1296).
+pytestmark = pytest.mark.filterwarnings("ignore::orcapod.errors.PolarsFilterWarning")
+
 
 def left_source() -> ArrowTableSource:
     """Tag ``id`` 1..3, data ``y`` 1..3 and ``x``."""
@@ -267,7 +271,7 @@ def test_filter_without_the_warning() -> None:
     """Reduce the right input to its tags plus one renamed data column: no warning."""
     source = left_source()
     subset = PolarsFilter(constraints={"id": 2})(left_source())
-    keys_only = subset.select_data_columns(["x"]).map_data({"x": "_x"})
+    keys_only = subset.select_data_columns(["x"]).map_data({"x": "right_x"})
     with warnings.catch_warnings():
         warnings.simplefilter("error", SemiJoinIgnoredColumnWarning)
         result = SemiJoin()(source, keys_only)

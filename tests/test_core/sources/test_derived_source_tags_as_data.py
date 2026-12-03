@@ -4,8 +4,7 @@ A derived source built with ``tags_as_data`` is a new root source over another s
 job node. Its tags are the origin's tags; its data columns are the origin's data columns plus
 a copy of each mapped tag column under the given name. It has source provenance of its own.
 
-Fixtures are shaped like the EDI ``session`` and ``experiment`` tables, where
-``session_start_datetime`` is a key that a pod also needs as an input for time arithmetic.
+The synthetic tables share a time key that a pod also needs for time arithmetic.
 """
 
 from __future__ import annotations
@@ -36,6 +35,10 @@ from orcapod.sources import ArrowTableSource, DictSource, SQLiteTableSource
 
 from ..operators.several_items import MAIN, TAGS_FIRST, Arrangement, make_source
 
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:tags_as_data is provisional:orcapod.errors.ProvisionalHashWarning"
+)
+
 UTC = dt.timezone.utc
 TS = pa.timestamp("us", tz="UTC")
 S1 = dt.datetime(2026, 1, 5, 9, 0, tzinfo=UTC)
@@ -54,7 +57,7 @@ def _micros(t: dt.datetime) -> int:
 
 
 def _experiment_table(*, nullable_keys: bool = False) -> pa.Table:
-    """Return the EDI-shaped ``experiment`` table (two experiments per session)."""
+    """Return the fixture with two rows for each start time."""
     schema = pa.schema(
         [
             pa.field("subject_id", pa.large_string(), nullable=nullable_keys),
@@ -79,7 +82,7 @@ def _experiment_table(*, nullable_keys: bool = False) -> pa.Table:
 
 
 def _session_table() -> pa.Table:
-    """Return the EDI-shaped ``session`` table (subject ``m1`` has two sessions)."""
+    """Return the fixture with distinct start times for the same entity."""
     schema = pa.schema(
         [
             pa.field("subject_id", pa.large_string(), nullable=False),
@@ -723,10 +726,15 @@ class TestValidation:
             )
 
     def test_reserved_name(self):
-        with pytest.raises(InputValidationError, match="_hidden"):
+        with pytest.raises(
+            InputValidationError, match="'_hidden'.*'_private'.*reserved for Orcapod"
+        ):
             DerivedSource(
                 _experiment(),
-                tags_as_data={"session_start_datetime": "_hidden"},
+                tags_as_data={
+                    "session_start_datetime": "_hidden",
+                    "subject_id": "_private",
+                },
                 source_id="with_tags_as_data",
             )
 
@@ -783,7 +791,7 @@ def _probe_job(db_path: str, name: str = "probes") -> PipelineJob:
 class TestPipelineJob:
     @pytest.mark.parametrize("orchestrator", [None, AsyncPipelineOrchestrator()])
     def test_sync_and_async_runs_give_the_same_rows(self, tmp_path, orchestrator):
-        job = _probe_job(_make_probe_db(tmp_path / "edi.db"))
+        job = _probe_job(_make_probe_db(tmp_path / "fixture.db"))
         job.run(orchestrator=orchestrator)
         node = job.nodes["len"]
         assert node.keys() == (("probe_id", "name"), ("n",))
@@ -791,7 +799,7 @@ class TestPipelineJob:
         assert rows == {"alpha": 5, "beta": 4, "gamma": 5}
 
     def test_origin_and_derived_source_in_one_job(self, tmp_path):
-        db_path = _make_probe_db(tmp_path / "edi.db")
+        db_path = _make_probe_db(tmp_path / "fixture.db")
         job = PipelineJob(name="both", database=InMemoryArrowDatabase())
         with job:
             probe = SQLiteTableSource(db_path, "probe", tag_only_columns=True)
@@ -808,7 +816,7 @@ class TestPipelineJob:
         assert job.nodes["back"].as_table().num_rows == 3
 
     def test_saved_job_reloads_the_derived_source(self, tmp_path):
-        job = _probe_job(_make_probe_db(tmp_path / "edi.db"))
+        job = _probe_job(_make_probe_db(tmp_path / "fixture.db"))
         job.run()
         (source_name,) = job.sources
         original = job.sources[source_name]
@@ -829,7 +837,7 @@ class TestPipelineJob:
         assert loaded.nodes["len"].content_hash() == job.nodes["len"].content_hash()
 
     def test_config_round_trip_keeps_an_explicit_source_id(self, tmp_path):
-        db_path = _make_probe_db(tmp_path / "edi.db")
+        db_path = _make_probe_db(tmp_path / "fixture.db")
         derived = DerivedSource(
             SQLiteTableSource(db_path, "probe", tag_only_columns=True),
             tags_as_data={"name": "name_copy"},
@@ -876,7 +884,7 @@ class TestStore:
         assert cached.cache_path == (
             "source",
             f"node:{derived.content_hash().to_hex()}",
-            "sdb_v1",
+            "sdb_v2",
         )
         assert db.get_all_records(cached.cache_path) is None
         table = cached.as_table()
@@ -949,10 +957,14 @@ class TestNodeOrigin:
         assert empty.column_names == filled.column_names
         assert filled.schema.field("experiment_index").type == pa.uint32()
 
-    def test_as_source_needs_a_source_id_with_tags_as_data(self):
+    def test_as_source_uses_the_job_default_with_tags_as_data(self):
         node = _upper_job().nodes["upper"]
-        with pytest.raises(ValueError, match="needs a source_id"):
-            node.as_source(tags_as_data=COPY)
+        copied = node.as_source(tags_as_data=COPY)
+        assert copied.source_id == node.as_source().source_id
+        assert (
+            copied.source_id == f"derived_v1:stage1:{node.content_hash().to_string()}"
+        )
+        assert copied.to_config()["source_name_given"] is False
 
     def test_as_source_passes_the_source_id_through(self):
         node = _upper_job().nodes["upper"]
@@ -1105,11 +1117,7 @@ SEVERAL_REVERSED = dict(reversed(list(SEVERAL.items())))
 @pytest.mark.parametrize(
     "make_node", [_function_node, _operator_node], ids=["function", "operator"]
 )
-class TestRequiredSourceIdOnNodes:
-    def test_as_source_with_tags_as_data_needs_a_source_id(self, make_node):
-        with pytest.raises(ValueError, match="needs a source_id"):
-            make_node().as_source(tags_as_data=SEVERAL)
-
+class TestNamedSourceIdOnNodes:
     @pytest.mark.parametrize("given", ["first_name", "second.name"])
     def test_as_source_uses_the_source_id_as_given(self, make_node, given):
         node = make_node()
@@ -1145,7 +1153,7 @@ class TestRequiredSourceIdConfig:
         "mapping", [PROBE_COPIES, PROBE_COPIES_REVERSED], ids=["given", "reversed"]
     )
     def test_config_round_trip_keeps_the_source_id(self, tmp_path, mapping):
-        db_path = _make_probe_db(tmp_path / "edi.db")
+        db_path = _make_probe_db(tmp_path / "fixture.db")
         derived = DerivedSource(
             SQLiteTableSource(db_path, "probe", tag_only_columns=True),
             tags_as_data=mapping,
@@ -1159,7 +1167,7 @@ class TestRequiredSourceIdConfig:
         assert rebuilt.as_table(all_info=True).equals(derived.as_table(all_info=True))
 
     def test_a_config_without_a_source_id_is_refused(self, tmp_path, monkeypatch):
-        db_path = _make_probe_db(tmp_path / "edi.db")
+        db_path = _make_probe_db(tmp_path / "fixture.db")
         config = DerivedSource(
             SQLiteTableSource(db_path, "probe", tag_only_columns=True),
             tags_as_data=PROBE_COPIES,
@@ -1205,7 +1213,7 @@ def _two_copies_job(db_path: str) -> PipelineJob:
 def _saved(tmp_path: Path) -> tuple[Path, dict[str, Any]]:
     import json
 
-    job = _two_copies_job(_make_probe_db(tmp_path / "edi.db"))
+    job = _two_copies_job(_make_probe_db(tmp_path / "fixture.db"))
     path = tmp_path / "job.json"
     job.save(path)
     return path, json.loads(path.read_text())
@@ -1240,7 +1248,7 @@ class TestLoadRefusesASavedTagsAsDataSourceWithoutASourceId:
 
     def test_refused_in_a_derived_origin(self, tmp_path):
         """A tags_as_data origin of a saved derived source is checked too."""
-        db_path = _make_probe_db(tmp_path / "edi.db")
+        db_path = _make_probe_db(tmp_path / "fixture.db")
         job = PipelineJob(name="nested", database=InMemoryArrowDatabase())
         with job:
             inner = DerivedSource(
@@ -1267,7 +1275,7 @@ class TestLoadRefusesASavedTagsAsDataSourceWithoutASourceId:
         """A tags_as_data config under a cached source's inner_source is checked too."""
         import json
 
-        db_path = _make_probe_db(tmp_path / "edi.db")
+        db_path = _make_probe_db(tmp_path / "fixture.db")
         job = PipelineJob(name="cached", database=InMemoryArrowDatabase())
         with job:
             inner = DerivedSource(
@@ -1303,6 +1311,6 @@ class TestLoadRefusesASavedTagsAsDataSourceWithoutASourceId:
 
     def test_control_an_unavailable_source_still_loads_unbound(self, tmp_path):
         path, _ = _saved(tmp_path)
-        (tmp_path / "edi.db").unlink()
+        (tmp_path / "fixture.db").unlink()
         loaded = PipelineJob.load(path, database=InMemoryArrowDatabase())
         assert sorted(loaded.unbound_sources) == ["copies_a", "copies_b"]

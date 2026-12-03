@@ -4,10 +4,16 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+import pyarrow as pa
 import pytest
 
 from orcapod.core.nodes.source_node import SourceJobNode
-from orcapod.errors import SourceSpecMismatchError, UnboundSourceError
+from orcapod.errors import (
+    InputValidationError,
+    SourceSpecMismatchError,
+    UnboundSourceError,
+)
+from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.types import ColumnConfig, Schema
 
 
@@ -21,6 +27,18 @@ def data_schema():
     return Schema({"value": float})
 
 
+@pytest.mark.parametrize("arrow", [False, True], ids=["python", "arrow"])
+def test_declared_source_node_refuses_reserved_columns(arrow: bool) -> None:
+    from orcapod.core.nodes.source_node import SourceNode
+
+    tag = pa.schema([("_id", pa.int64())]) if arrow else Schema({"_id": int})
+    data = pa.schema([("_value", pa.int64())]) if arrow else Schema({"_value": int})
+    with pytest.raises(
+        InputValidationError, match="'_id'.*'_value'.*reserved for Orcapod"
+    ):
+        SourceNode("input", tag_schema=tag, data_schema=data)
+
+
 class TestSourceNodeHashStability:
     """SourceNode must produce stable, deterministic hashes.
 
@@ -32,11 +50,11 @@ class TestSourceNodeHashStability:
 
     For tag_schema=Schema({"id": int}), data_schema=Schema({"value": float}),
     name="slot_a":
-      content_hash  = semantic_v1:f592d8db11dd79a9ce34502338df4262002079a573dd33a006d7f971e5cd4bd1
+      node_hash     = node_hash_v1:f816b8f1739e1a7e4f4b68da02727c59592d53ecb0de6bd6e8849f1be7c618c1
       pipeline_hash = semantic_v1:58ec9593e8ccbc9e69c3a6b959932ae2a2f7c5d6705bec0a7edef9a1bf763b3b
     """
 
-    def test_content_hash_is_deterministic(self, tag_schema, data_schema):
+    def test_node_hash_is_deterministic(self, tag_schema, data_schema):
         from orcapod.core.nodes.source_node import SourceNode
 
         node_a = SourceNode(
@@ -45,27 +63,23 @@ class TestSourceNodeHashStability:
         node_b = SourceNode(
             name="slot_a", tag_schema=tag_schema, data_schema=data_schema
         )
-        assert node_a.content_hash() == node_b.content_hash()
+        assert node_a.node_hash() == node_b.node_hash()
 
-    def test_content_hash_stable_value(self, tag_schema, data_schema):
-        """content_hash must match the value anchored at migration time.
-
-        Digest (hex): f592d8db11dd79a9ce34502338df4262002079a573dd33a006d7f971e5cd4bd1
-
-        Note: hash changed in ENG-493 when identity_structure() prefix was updated
-        from ``"SourceSpec"`` to ``"source_node"`` to better reflect the node type.
-        """
+    def test_node_hash_stable_value(self, tag_schema, data_schema):
+        """Pin the declaration's graph identity while its content hash is undefined."""
+        from orcapod.core.identity_chains import NODE_HASH_LABEL
         from orcapod.core.nodes.source_node import SourceNode
         from orcapod.types import ContentHash
 
         node = SourceNode(name="slot_a", tag_schema=tag_schema, data_schema=data_schema)
-        expected = ContentHash(
-            method="semantic_v1",
+        assert node.node_hash() == ContentHash(
+            method=NODE_HASH_LABEL,
             digest=bytes.fromhex(
-                "f592d8db11dd79a9ce34502338df4262002079a573dd33a006d7f971e5cd4bd1"
+                "f816b8f1739e1a7e4f4b68da02727c59592d53ecb0de6bd6e8849f1be7c618c1"
             ),
         )
-        assert node.content_hash() == expected
+        with pytest.raises(UnboundSourceError, match="unbound.*slot_a"):
+            node.content_hash()
 
     def test_pipeline_hash_is_deterministic(self, tag_schema, data_schema):
         from orcapod.core.nodes.source_node import SourceNode
@@ -95,12 +109,12 @@ class TestSourceNodeHashStability:
         )
         assert node.pipeline_hash() == expected
 
-    def test_different_names_different_content_hash(self, tag_schema, data_schema):
+    def test_different_names_different_node_hash(self, tag_schema, data_schema):
         from orcapod.core.nodes.source_node import SourceNode
 
         a = SourceNode(name="slot_a", tag_schema=tag_schema, data_schema=data_schema)
         b = SourceNode(name="slot_b", tag_schema=tag_schema, data_schema=data_schema)
-        assert a.content_hash() != b.content_hash()
+        assert a.node_hash() != b.node_hash()
 
     def test_different_names_same_pipeline_hash(self, tag_schema, data_schema):
         """pipeline_hash is schema-only, name-independent."""
@@ -181,15 +195,15 @@ class TestSourceJobNode:
         with pytest.raises(UnboundSourceError):
             list(job_node.iter_data())
 
-    def test_unbound_content_hash_matches_source_node(self, tag_schema, data_schema):
-        """Unbound SourceJobNode has same content_hash as SourceNode."""
+    def test_unbound_node_hash_matches_source_node(self, tag_schema, data_schema):
+        """Unbound SourceJobNode has the same node hash as SourceNode."""
         from orcapod.core.nodes.source_node import SourceJobNode, SourceNode
 
         node = SourceNode(name="x", tag_schema=tag_schema, data_schema=data_schema)
         job_node = SourceJobNode(
             name="x", tag_schema=tag_schema, data_schema=data_schema
         )
-        assert job_node.content_hash() == node.content_hash()
+        assert job_node.node_hash() == node.node_hash()
 
     def test_pipeline_hash_matches_source_node(self, tag_schema, data_schema):
         from orcapod.core.nodes.source_node import SourceJobNode, SourceNode
@@ -200,8 +214,10 @@ class TestSourceJobNode:
         )
         assert job_node.pipeline_hash() == node.pipeline_hash()
 
-    def test_bound_content_hash_is_concrete_hash(self, tag_schema, data_schema):
-        """Bound SourceJobNode content_hash() == concrete.content_hash()."""
+    def test_bound_content_hash_combines_structure_and_source_chain(
+        self, tag_schema, data_schema
+    ):
+        """A bound slot has the source leaf and its own combined content hash."""
         from orcapod.core.nodes.source_node import SourceJobNode
         from orcapod.core.sources.dict_source import DictSource
 
@@ -211,7 +227,8 @@ class TestSourceJobNode:
         job_node = SourceJobNode(
             name="x", tag_schema=tag_schema, data_schema=data_schema, bound_source=src
         )
-        assert job_node.content_hash() == src.content_hash()
+        assert job_node.source_chain() == src.source_chain()
+        assert job_node.content_hash() != src.content_hash()
 
     def test_bound_pipeline_hash_still_schema_based(self, tag_schema, data_schema):
         """pipeline_hash stays schema-based even when concrete is bound."""
@@ -235,7 +252,7 @@ class TestSourceJobNode:
         )
         node = job_node.as_node()
         assert isinstance(node, SourceNode)
-        assert node.content_hash() == job_node.content_hash()
+        assert node.node_hash() == job_node.node_hash()
 
     def test_bound_source_property_updates_in_place(self, tag_schema, data_schema):
         """Setting bound_source mutates the node in-place."""
@@ -252,6 +269,61 @@ class TestSourceJobNode:
         job_node.bound_source = src
         assert job_node.bound_source is src
 
+    @pytest.mark.parametrize(
+        "length", [1, 2, 3], ids=["direct", "one_projection", "two_projections"]
+    )
+    def test_slot_binding_refuses_cycles(
+        self, tag_schema: Schema, data_schema: Schema, length: int
+    ) -> None:
+        """Refuse a cycle and keep the previous binding and rows."""
+        from orcapod.core.sources.dict_source import DictSource
+        from orcapod.operators import SelectDataColumns
+
+        source = DictSource(
+            data=[{"id": 1, "value": 1.0}], tag_columns=["id"], tag_only_columns=True
+        )
+        target = SourceJobNode(
+            name="target",
+            tag_schema=tag_schema,
+            data_schema=data_schema,
+            bound_source=source,
+        )
+        upstream: StreamProtocol = target
+        for _ in range(length - 1):
+            upstream = SelectDataColumns(["value"])(upstream)
+        previous_modified = target.last_modified
+
+        with pytest.raises(
+            SourceSpecMismatchError, match=r"slot 'target'.*slot 'target'.*ITL-1559"
+        ):
+            target.bound_source = upstream
+
+        assert target.bound_source is source
+        assert target.last_modified == previous_modified
+        assert target.as_table().equals(source.as_table())
+
+    @pytest.mark.parametrize("cached", [False, True])
+    def test_slot_binding_accepts_slot_free_source_and_unbinding(
+        self, tag_schema: Schema, data_schema: Schema, cached: bool
+    ) -> None:
+        """Bind and unbind an independent source, with or without a cache."""
+        from orcapod.core.sources.dict_source import DictSource
+        from orcapod.databases import InMemoryArrowDatabase
+
+        source = DictSource(
+            data=[{"id": 1, "value": 1.0}], tag_columns=["id"], tag_only_columns=True
+        )
+        binding = source.cached(InMemoryArrowDatabase()) if cached else source
+        target = SourceJobNode(
+            name="slot", tag_schema=tag_schema, data_schema=data_schema
+        )
+        target.bound_source = binding
+
+        assert target.bound_source is binding
+        assert target.as_table().equals(source.as_table())
+        target.bound_source = None
+        assert target.bound_source is None
+
     def test_bound_source_setter_clears_content_hash_cache(
         self, tag_schema, data_schema
     ):
@@ -262,7 +334,8 @@ class TestSourceJobNode:
         job_node = SourceJobNode(
             name="x", tag_schema=tag_schema, data_schema=data_schema
         )
-        schema_hash = job_node.content_hash()  # populates cache with schema-based hash
+        with pytest.raises(UnboundSourceError, match="unbound.*x"):
+            job_node.content_hash()
 
         src = DictSource(
             data=[{"id": 1, "value": 1.0}], tag_columns=["id"], tag_only_columns=True
@@ -270,8 +343,12 @@ class TestSourceJobNode:
         job_node.bound_source = src  # should clear the cache
 
         bound_hash = job_node.content_hash()
-        assert bound_hash != schema_hash  # now returns concrete-based hash
-        assert bound_hash == src.content_hash()
+        assert bound_hash == job_node.content_hash()
+        job_node.bound_source = None
+        with pytest.raises(UnboundSourceError, match="unbound.*x"):
+            job_node.content_hash()
+        job_node.bound_source = src
+        assert job_node.content_hash() == bound_hash
 
 
 class TestSourceNodeAsTable:

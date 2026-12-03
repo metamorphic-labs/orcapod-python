@@ -113,13 +113,14 @@ DECLARABLE_PROVISIONAL_SOURCES = frozenset({"DerivedSource"})
 
 def declarable_provisional_names() -> frozenset[str]:
     """The names a case may declare provisional: the provisional operators (ITL-1266),
-    ``DECLARABLE_PROVISIONAL_SOURCES`` (ITL-1331) and the provisional library value
-    types, by extension name (the ``provisional`` list of ``contexts/logical_types.json``;
-    ITL-1324). ``PollingSource`` is not declarable: a case that builds one is refused,
-    declared or not (ITL-1314)."""
+    ``DECLARABLE_PROVISIONAL_SOURCES`` (ITL-1331), provisional pods (ITL-555), and the
+    provisional library value types, by extension name (the ``provisional`` list of
+    ``contexts/logical_types.json``; ITL-1324). A case that builds a ``PollingSource`` is
+    refused regardless of its declaration (ITL-1314)."""
     import importlib.resources
 
     from orcapod.core.operators.provisional import PROVISIONAL_OPERATORS
+    from orcapod.core.provisional_pods import PROVISIONAL_PODS
 
     registration = json.loads(
         importlib.resources.files("orcapod.contexts")
@@ -129,6 +130,7 @@ def declarable_provisional_names() -> frozenset[str]:
     return (
         frozenset(PROVISIONAL_OPERATORS)
         | DECLARABLE_PROVISIONAL_SOURCES
+        | frozenset(PROVISIONAL_PODS)
         | frozenset(registration.get("provisional", []))
     )
 
@@ -243,7 +245,8 @@ def compute_group_kinds(
     previewed. A provisional source is recorded when it is built or loaded and when its
     ``source_id``, hashes or identity structure is read (a ``DerivedSource`` also when its
     rows are read or previewed). So an operator or source built before the case (at module
-    level) is recorded too. A provisional library value type is recorded when it is
+    level) is recorded too. A provisional pod is recorded when it is built, applied or
+    its identity structure is read. A provisional library value type is recorded when it is
     resolved. A case that uses one it does not declare, or declares a name
     ``declarable_provisional_names`` does not hold (``PollingSource`` among them), is
     refused. The fixtures are registered first, outside every record, so registering one
@@ -251,10 +254,10 @@ def compute_group_kinds(
 
     Limits: the guard sees a provisional object built or read inside the case, not one
     hidden behind a hash computed before the case. A stream, source or node downstream of
-    a provisional operator or source that was built and hashed, or computed, before the
+    a provisional operator, source or pod that was built and hashed, or computed, before the
     case returns its cached hash or kept result without reaching it, so it records
     nothing. The convention that makes the guard enough: every case builds its sources,
-    operators and jobs inside the case function, which
+    operators, side-effect pods and jobs inside the case function, which
     ``test_golden_store.test_cases_hold_no_prebuilt_pipeline_objects`` checks. A user class with a
     field of a provisional library type embeds that type's identifier in its identity,
     which is built once, at registration, and cached; a later use of the class records
@@ -286,8 +289,7 @@ def compute_group_kinds(
             if unknown:
                 raise ValueError(
                     f"golden case {group}:{name} declares {unknown} provisional, but "
-                    "they are not provisional (orcapod.operators.PROVISIONAL_OPERATORS, "
-                    "or 'provisional' of contexts/logical_types.json)"
+                    "they are not in declarable_provisional_names()"
                 )
         try:
             with _recording() as used:
@@ -936,23 +938,21 @@ def schema_compute_schema_hash() -> dict[str, Any]:
     from orcapod.utils.schema_utils import compute_schema_hash
 
     tag_schema, data_schema = _tag_data_arrow_schemas()
-    ctx = _ctx()
+    full = compute_schema_hash(tag_schema, data_schema, _ctx())
     return {
-        "full": compute_schema_hash(tag_schema, data_schema, ctx, None),
-        "chars_16": compute_schema_hash(tag_schema, data_schema, ctx, 16),
+        "full": full,
+        # Preserve the existing golden projection of the full digest.
+        "chars_16": full[:16],
     }
 
 
 @case("schema", "source_schema_hash")
 def schema_source_schema_hash() -> dict[str, Any]:
-    from orcapod import DEFAULT_CONFIG
     from orcapod.utils.arrow_utils import system_tag_column_names
-    from orcapod.utils.schema_utils import compute_source_schema_hash
+    from orcapod.utils.schema_utils import compute_schema_hash
 
     tag_schema, data_schema = _tag_data_arrow_schemas()
-    schema_hash = compute_source_schema_hash(
-        tag_schema, data_schema, _ctx(), DEFAULT_CONFIG
-    )
+    schema_hash = compute_schema_hash(tag_schema, data_schema, _ctx())
     source_id_col, record_id_col = system_tag_column_names(schema_hash)
     return {
         "schema_hash": schema_hash,
@@ -980,11 +980,12 @@ def _builder_table() -> pa.Table:
 
 @case("schema", "source_stream_builder")
 def schema_source_stream_builder() -> dict[str, Any]:
+    from orcapod.system_constants import constants
+
     # SourceStreamBuilder is not public API; the issue names it as a pinned call site.
-    from orcapod import DEFAULT_CONFIG
     from orcapod.core.sources.stream_builder import SourceStreamBuilder
 
-    builder = SourceStreamBuilder(_ctx(), DEFAULT_CONFIG)
+    builder = SourceStreamBuilder(_ctx())
     out: dict[str, Any] = {}
     variants: dict[str, dict[str, Any]] = {
         # Every source id has a kind part (ITL-1425): the builder takes it and a name.
@@ -1004,7 +1005,13 @@ def schema_source_stream_builder() -> dict[str, Any]:
         out[f"{variant}.schema_hash"] = result.schema_hash
         out[f"{variant}.table_hash"] = result.table_hash.to_string()
         out[f"{variant}.source_id"] = result.source_id
-        out[f"{variant}.system_tag_columns"] = list(result.system_tag_columns)
+        out[f"{variant}.system_tag_columns"] = [
+            name
+            for name in result.stream.as_table(
+                columns={"system_tags": True}
+            ).column_names
+            if name.startswith(constants.SYSTEM_TAG_PREFIX)
+        ]
         out.update(_prefixed(variant, stream_summary(result.stream)))
     return out
 
@@ -1091,7 +1098,6 @@ def schema_hash_in_key_order() -> dict[str, Any]:
     Returns:
         Each variant's source id, content hash and table hash.
     """
-    from orcapod import DEFAULT_CONFIG
     from orcapod.core.sources import (
         ArrowTableSource,
         DataFrameSource,
@@ -1172,7 +1178,7 @@ def schema_hash_in_key_order() -> dict[str, Any]:
             prefix = f"{kind}.aligned.{key_name}"
             out[f"{prefix}.source_id"] = source.source_id
             out[f"{prefix}.content_hash"] = source.content_hash().to_string()
-    builder = SourceStreamBuilder(_ctx(), DEFAULT_CONFIG)
+    builder = SourceStreamBuilder(_ctx())
     for variant, kwargs in variants.items():
         for order, rows in row_orders.items():
             result = builder.build(
@@ -2056,6 +2062,60 @@ def pipeline_join_pod() -> dict[str, Any]:
     return out
 
 
+def tied_join_sources() -> tuple[Any, Any, Any, Any, Any]:
+    """Build two matching rows in each branch of the tied Join review example."""
+    from orcapod.sources import ArrowTableSource
+
+    table = pa.Table.from_arrays(
+        [pa.array([1, 2]), pa.array([3, 4])],
+        schema=pa.schema(
+            [pa.field("k", pa.int64(), False), pa.field("l", pa.int64(), False)]
+        ),
+    )
+
+    def source(name: str) -> Any:
+        return ArrowTableSource(table, tag_columns=["k", "l"], source_id=name)
+
+    return source("0"), source("a"), source("b"), source("c"), source("z")
+
+
+def _join_entry_ids_and_system_tags(stream: Any) -> dict[str, Any]:
+    """Pin the provenance fields of each row and the entry ID hashed from them."""
+    from orcapod.contexts import get_default_arrow_hasher
+    from orcapod.core.row_ids import entry_id
+    from orcapod.system_constants import constants
+
+    hasher = get_default_arrow_hasher()
+    out: dict[str, Any] = {}
+    for tag, data in stream.iter_data():
+        row = _row_key(tag.as_dict())
+        for name, value in tag.as_dict(columns={"system_tags": True}).items():
+            if name.startswith(constants.SYSTEM_TAG_PREFIX):
+                out[f"row[{row}].{name}"] = _jsonable(value)
+        out[f"row[{row}].entry_id"] = entry_id(hasher, tag, data).to_string()
+    return out
+
+
+@case("pipeline", "tied_join")
+def pipeline_tied_join() -> dict[str, Any]:
+    """Two equal-schema inputs preserve their system tags and row identities."""
+    from orcapod.operators import Join
+
+    _, a, b, _, _ = tied_join_sources()
+    return _join_entry_ids_and_system_tags(Join()(a, b))
+
+
+@case("pipeline", "tied_join_diamond")
+def pipeline_tied_join_diamond() -> dict[str, Any]:
+    """An outer tie keeps the two inner branches' provenance bundles intact."""
+    from orcapod.operators import Join
+
+    shared, a, b, c, z = tied_join_sources()
+    return _join_entry_ids_and_system_tags(
+        Join()(Join()(shared, a, z), Join()(shared, b, c))
+    )
+
+
 @case("pipeline", "merge_join", provisional=("MergeJoin",))
 def pipeline_merge_join() -> dict[str, Any]:
     from orcapod.operators import MergeJoin, SelectDataColumns
@@ -2350,6 +2410,85 @@ def pipeline_job() -> dict[str, Any]:
                 _jsonable(v) for v in records.column("__golden_record_id").to_pylist()
             )
     return out
+
+
+def _data_tag_source() -> Any:
+    """A source with two data-tags, one plain tag and a composite record key."""
+    from orcapod.sources import DictSource
+
+    return DictSource(
+        data=[
+            {"trial": 2, "subject": "s2", "age": 4, "weight": 22.25},
+            {"trial": 1, "subject": "s1", "age": 3, "weight": 20.5},
+        ],
+        tag_columns=["trial", "subject", "age"],
+        tag_only_columns=["subject"],
+        record_id_columns=["subject", "trial"],
+        source_id="golden_data_tags",
+    )
+
+
+def _data_tag_summary(stream: Any) -> dict[str, Any]:
+    """Pin ordered keys and both halves of a data-tag stream's Arrow schema."""
+    from orcapod.utils.schema_utils import arrow_schema_identity
+
+    tag_keys, data_keys = stream.keys()
+    schema = stream.arrow_schema()
+    tag_hash, data_hash = arrow_schema_identity(
+        pa.schema([schema.field(name) for name in tag_keys]),
+        pa.schema([schema.field(name) for name in data_keys]),
+        _ctx(),
+    )
+    return {
+        **stream_summary(stream),
+        "tag_keys": list(tag_keys),
+        "data_keys": list(data_keys),
+        "tag_schema_hash": tag_hash.to_string(),
+        "data_schema_hash": data_hash.to_string(),
+    }
+
+
+@case("pipeline", "data_tag_stream")
+def pipeline_data_tag_stream() -> dict[str, Any]:
+    """Pin a stream's identity with plain tags alongside data-tags."""
+    return _data_tag_summary(_data_tag_source())
+
+
+@case("pipeline", "data_tag_job")
+def pipeline_data_tag_job() -> dict[str, Any]:
+    """Pin a function node's fall-through data-tags and their stored markers."""
+    from orcapod import PipelineJob
+    from orcapod.core.data_tags import TAG_KIND_METADATA_KEY
+    from orcapod.core.row_ids import INSTANCE_ID_COL
+    from orcapod.databases import InMemoryArrowDatabase
+    from orcapod.system_constants import PIPELINE_DB_SCHEMA_VERSION
+
+    db = InMemoryArrowDatabase()
+    job = PipelineJob(name="golden_data_tag_job", database=db)
+    with job:
+        golden_ratio.pod(_data_tag_source(), label="ratio")
+    job.run()
+
+    paths = sorted(db.list_sources())
+    (path,) = [path for path in paths if path[-1] == PIPELINE_DB_SCHEMA_VERSION]
+    records = db.get_all_records(path)
+    assert records is not None
+    return {
+        **_data_tag_summary(job.nodes["ratio"]),
+        "table_paths": ["/".join(path) for path in paths],
+        "stored_tag_markers": {
+            field.name: {
+                key.decode("ascii"): value.decode("ascii")
+                for key, value in (field.metadata or {}).items()
+                if key == TAG_KIND_METADATA_KEY
+            }
+            for field in records.schema
+            if TAG_KIND_METADATA_KEY in (field.metadata or {})
+        },
+        "stored_instance_ids": sorted(
+            _jsonable(value) for value in records[INSTANCE_ID_COL].to_pylist()
+        ),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -3425,20 +3564,16 @@ def pipeline_tagless_producerless_stream() -> dict[str, Any]:
     def table(record_ids: list[str], xs: list[int]) -> pa.Table:
         return pa.table(
             [pa.array(record_ids, pa.string()), pa.array(xs, pa.int64())],
-            names=["record_id", "x"],
+            names=["_tag_record_id", "x"],
         )
 
     rows = table(["b", "c", "a"], [1, 2, 3])
     reordered = table(["c", "a", "b"], [2, 3, 1])
     return {
-        "as_given": ArrowTableStream(
-            rows, tag_columns=[], system_tag_columns=["record_id"]
-        )
+        "as_given": ArrowTableStream._from_derived_table(rows)
         .content_hash()
         .to_string(),
-        "reordered": ArrowTableStream(
-            reordered, tag_columns=[], system_tag_columns=["record_id"]
-        )
+        "reordered": ArrowTableStream._from_derived_table(reordered)
         .content_hash()
         .to_string(),
     }

@@ -6,10 +6,12 @@ import logging
 import re
 import sys
 import tokenize
+import traceback
 import types
 import uuid
 from abc import abstractmethod
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 import typing
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeVar
 
@@ -21,13 +23,18 @@ from orcapod.contexts import DataContext
 from orcapod.contexts.stored import require_same_data_context
 from orcapod.core.base import TraceableBase
 from orcapod.core.data_function_types import DataFunctionTypeDeclaration, StoredColumn
+from orcapod.core.provisional_pods import CONTEXT_FUNCTION_POD, warn_provisional_pod
 from orcapod.core.datagrams import Datagram, Data
 from orcapod.hashing.semantic_hashing.builtin_handlers import (
     DEFAULT_VALUE_REFUSALS,
     default_value_refused,
     hash_default_value,
 )
-from orcapod.core.result_cache import ResultCache
+from orcapod.core.result_cache import (
+    OUTPUT_KEYS_COLUMN,
+    ResultCache,
+    context_result_path,
+)
 from orcapod.errors import (
     NoOutputsDeclaredError,
     OutputContainerTypeError,
@@ -41,6 +48,7 @@ from orcapod.protocols.core_protocols.executor import (
     PythonFunctionReturnCheckProtocol,
 )
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
+from orcapod.semantic_types.nested_storage import UserClassSetNotStorableError
 from orcapod.semantic_types.output_conformance import (
     check_conformance,
     normalize_output_numbers,
@@ -56,6 +64,11 @@ from orcapod.utils.output_containers import (
 from orcapod.utils.tensor_conversions import describe, tensor_conversions, warn_once
 
 from orcapod.protocols.observability_protocols import DataExecutionLoggerProtocol
+
+from orcapod.semantic_types.narrow_float_keys import (
+    require_python_schema_without_narrow_float_keys,
+)
+from orcapod.semantic_types._schema_conversion import arrow_table_for_rows
 
 if TYPE_CHECKING:
     from orcapod.logical_types.protocols import (
@@ -82,6 +95,51 @@ def _get_sync_executor():
 
         _sync_executor = ThreadPoolExecutor(1)
     return _sync_executor
+
+
+class _DeferredSuccessLogger:
+    """Hold executor success records until the output has been validated."""
+
+    def __init__(self, logger: DataExecutionLoggerProtocol) -> None:
+        self.logger = logger
+        self.pending: list[dict[str, Any]] = []
+
+    def record(self, **fields: Any) -> None:
+        """Save a success record or forward an executor failure as it arrives."""
+        if fields.get("success") is True:
+            self.pending.append(fields)
+        else:
+            self.logger.record(**fields)
+
+
+@contextmanager
+def _log_validated_outcome(
+    logger: DataExecutionLoggerProtocol | None,
+) -> Iterator[DataExecutionLoggerProtocol | None]:
+    """Record captured I/O with the outcome of execution and output validation."""
+    if logger is None:
+        yield None
+        return
+
+    deferred = _DeferredSuccessLogger(logger)
+    try:
+        yield deferred
+    except Exception:
+        if deferred.pending:
+            failure_traceback = (
+                traceback.format_exc()
+                .encode("utf-8", "backslashreplace")
+                .decode("utf-8")
+            )
+            for fields in deferred.pending:
+                fields["success"] = False
+                if "traceback" in fields:
+                    fields["traceback"] = failure_traceback
+                logger.record(**fields)
+        raise
+    else:
+        for fields in deferred.pending:
+            logger.record(**fields)
 
 
 def parse_function_outputs(
@@ -677,6 +735,7 @@ PYTHON_FUNCTION = DataFunctionTypeDeclaration(
             "the git commit of the function's file or working directory, with "
             + "-dirty, -untracked and -<source> suffixes; unknown outside git",
         ),
+        OUTPUT_KEYS_COLUMN,
     ),
     execution=(
         StoredColumn(
@@ -782,6 +841,8 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
         data_context: str | DataContext | None = None,
         config: OrcapodConfig | None = None,
         executor: PythonFunctionExecutorProtocol | None = None,
+        *,
+        _ctx_arg_name: str | None = None,
     ) -> None:
 
         # default to the basic PythonFunctionExecutor
@@ -831,6 +892,9 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
             output_keys = [output_keys]
         # A copy taken once: a later change to the caller's list changes nothing.
         output_keys = tuple(output_keys)
+        # Refuse reserved names at definition time, before inspecting the return
+        # annotation or executing the function.
+        schema_utils.require_names_not_system(output_keys)
         self._output_keys = output_keys
         if function_name is None:
             if hasattr(self._function, "__name__"):
@@ -864,6 +928,15 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
             self._output_keys,
             input_typespec=input_schema,
             output_typespec=output_schema,
+        )
+
+        declared_inputs = {
+            name: annotation
+            for name, annotation in self._input_schema.items()
+            if name != _ctx_arg_name
+        }
+        require_python_schema_without_narrow_float_keys(
+            declared_inputs, self.data_context.type_converter, self._output_schema
         )
 
         # get git info for the function
@@ -913,6 +986,7 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
             "function_signature_hash": self._function_signature_hash,
             "function_content_hash": self._function_content_hash,
             "git_hash": self._git_hash,
+            "output_keys": list(self._output_keys),
         }
 
     def get_function_variation_data_schema(self) -> Schema:
@@ -1057,6 +1131,7 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
                 source_info=source_info,
                 record_uuid=new_record_uuid,
                 python_schema=output_schema,
+                _inherited_schema=True,
                 data_context=self.data_context,
             )
         # Validate storage eagerly, but retain compatible user-class instances. Reading
@@ -1071,6 +1146,7 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
         return Data(
             normalized,
             python_schema=output_schema,
+            _inherited_schema=True,
             source_info=source_info,
             record_uuid=new_record_uuid,
             data_context=self.data_context,
@@ -1114,15 +1190,17 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
         """
         converter = self.data_context.type_converter
         try:
-            return converter.python_dicts_to_arrow_table(
-                [output_data], python_schema=output_schema
+            return arrow_table_for_rows(
+                converter, [output_data], python_schema=output_schema
             )
         except Exception as exc:
             # Find the output that fails on its own, so the error can name it.
             for key, value in output_data.items():
                 try:
-                    _ = converter.python_dicts_to_arrow_table(
-                        [{key: value}], python_schema={key: output_schema[key]}
+                    _ = arrow_table_for_rows(
+                        converter,
+                        [{key: value}],
+                        python_schema={key: output_schema[key]},
                     )
                 except UnstorableDatetimeError as failure:
                     # The datetime rule says what is wrong and how to convert,
@@ -1136,13 +1214,15 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
                         failure.reason,
                         failure.hint,
                     ) from None
-                except Exception:
+                except Exception as failure:
                     raise OutputTypeError(
                         self.canonical_function_name,
                         key,
                         output_schema[key],
                         value,
-                        type(exc).__name__,
+                        str(failure).removesuffix(".")
+                        if isinstance(failure, UserClassSetNotStorableError)
+                        else type(exc).__name__,
                     ) from None
             raise
 
@@ -1208,16 +1288,17 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
         if self._executor is not None:
             if not self._active:
                 return None
-            try:
-                raw = self._executor.execute_callable(
-                    self._function,
-                    {**data.as_dict(), **kwargs},
-                    executor_options=self._executor_return_options(),
-                    logger=logger,
-                )
-            except UnexpectedOutputContainer as exc:
-                raise self._output_container_error(exc) from exc
-            return self._build_output_data(raw)
+            with _log_validated_outcome(logger) as execution_logger:
+                try:
+                    raw = self._executor.execute_callable(
+                        self._function,
+                        {**data.as_dict(), **kwargs},
+                        executor_options=self._executor_return_options(),
+                        logger=execution_logger,
+                    )
+                except UnexpectedOutputContainer as exc:
+                    raise self._output_container_error(exc) from exc
+                return self._build_output_data(raw)
         if logger is not None:
             import warnings
 
@@ -1239,16 +1320,17 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
         if self._executor is not None:
             if not self._active:
                 return None
-            try:
-                raw = await self._executor.async_execute_callable(
-                    self._function,
-                    {**data.as_dict(), **kwargs},
-                    executor_options=self._executor_return_options(),
-                    logger=logger,
-                )
-            except UnexpectedOutputContainer as exc:
-                raise self._output_container_error(exc) from exc
-            return self._build_output_data(raw)
+            with _log_validated_outcome(logger) as execution_logger:
+                try:
+                    raw = await self._executor.async_execute_callable(
+                        self._function,
+                        {**data.as_dict(), **kwargs},
+                        executor_options=self._executor_return_options(),
+                        logger=execution_logger,
+                    )
+                except UnexpectedOutputContainer as exc:
+                    raise self._output_container_error(exc) from exc
+                return self._build_output_data(raw)
         if logger is not None:
             import warnings
 
@@ -1362,11 +1444,17 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
         import importlib
 
         inner = config.get("config", config)
+        keys = inner.get("output_keys") or ()
+        if isinstance(keys, str):
+            keys = (keys,)
+        schema_utils.require_names_not_system(
+            (*keys, *inner.get("output_data_schema", {}))
+        )
         module = importlib.import_module(inner["module_path"])
         func = getattr(module, inner["callable_name"])
         return cls(
             function=func,
-            output_keys=inner.get("output_keys"),
+            output_keys=keys,
             version=inner.get("version", "v0.0"),
         )
 
@@ -1540,16 +1628,26 @@ class CachedDataFunction(DataFunctionWrapper):
         data_function: DataFunctionProtocol,
         result_database: ArrowDatabaseProtocol,
         record_path_prefix: tuple[str, ...] = (),
+        *,
+        context_parameter: str | None = None,
         **kwargs,
     ) -> None:
         super().__init__(data_function, **kwargs)
         self._result_database = result_database
         self._record_path_prefix = record_path_prefix
+        if context_parameter is not None:
+            warn_provisional_pod(CONTEXT_FUNCTION_POD)
+            record_path_prefix += ("side_effect_function",)
+        declaration = self.declaration
         self._cache = ResultCache(
             result_database=result_database,
-            record_path=record_path_prefix + self.uri,
-            revision=self.declaration.revision_component,
+            record_path=context_result_path(
+                record_path_prefix + self.uri, context_parameter
+            ),
+            revision=declaration.revision_component,
+            variation_columns=declaration.variation,
             auto_flush=True,
+            delivers_side_effects=context_parameter is not None,
             # The first uri component is the function's name; no hash before it.
             name_path=record_path_prefix + self.uri[:1],
         )
@@ -1564,11 +1662,13 @@ class CachedDataFunction(DataFunctionWrapper):
         variation_datagram = Datagram(
             self.get_function_variation_data(),
             python_schema=self.get_function_variation_data_schema(),
+            _inherited_schema=True,
             data_context=self.data_context,
         )
         execution_datagram = Datagram(
             self.get_execution_data(),
             python_schema=self.get_execution_data_schema(),
+            _inherited_schema=True,
             data_context=self.data_context,
         )
         return variation_datagram, execution_datagram
@@ -1595,14 +1695,15 @@ class CachedDataFunction(DataFunctionWrapper):
 
         ``**kwargs`` are forwarded to the wrapped data function's ``call``
         so that auto-provided arguments (e.g. ``InvocationContext``) reach
-        the underlying function.  They are intentionally excluded from the
-        cache key — such arguments are deterministic per row and pod, so the
-        same input data always produces the same output.
+        the underlying function. The configured context parameter, when present,
+        selects a separate result table. Lookup within a table uses the input
+        data hash.
 
         Raises:
             InputValidationError: If ``data`` is of another data context than this
                 function's; the wrapped function has not been called then, whatever
-                ``skip_cache_lookup`` and ``skip_cache_insert`` are.
+                ``skip_cache_lookup`` and ``skip_cache_insert`` are. Also raised if
+                the wrapped function returns a data column with a reserved name.
         """
         # Checked before anything else: with ``skip_cache_lookup`` the lookup, which
         # checks it too, does not run, and the function must not be called.
@@ -1616,8 +1717,11 @@ class CachedDataFunction(DataFunctionWrapper):
             if output_data is not None:
                 module_logger.info(f"Cache hit for {data}!")
                 return output_data
+        else:
+            self._cache.check_before_side_effect(self.data_context_key)
         output_data = self._data_function.call(data, logger=logger, **kwargs)
         if output_data is not None:
+            schema_utils.require_names_not_system(output_data.keys())
             if not skip_cache_insert:
                 var_dg, exec_dg = self._build_metadata_datagrams()
                 self._cache.store(
@@ -1645,7 +1749,8 @@ class CachedDataFunction(DataFunctionWrapper):
 
         Raises:
             InputValidationError: If ``data`` is of another data context than this
-                function's; the wrapped function has not been called then.
+                function's; the wrapped function has not been called then. Also raised
+                if the wrapped function returns a data column with a reserved name.
         """
         # Checked before anything else: with ``skip_cache_lookup`` the lookup, which
         # checks it too, does not run, and the function must not be called.
@@ -1659,10 +1764,13 @@ class CachedDataFunction(DataFunctionWrapper):
             if output_data is not None:
                 module_logger.info(f"Cache hit for {data}!")
                 return output_data
+        else:
+            self._cache.check_before_side_effect(self.data_context_key)
         output_data = await self._data_function.async_call(
             data, logger=logger, **kwargs
         )
         if output_data is not None:
+            schema_utils.require_names_not_system(output_data.keys())
             if not skip_cache_insert:
                 var_dg, exec_dg = self._build_metadata_datagrams()
                 self._cache.store(
@@ -1695,7 +1803,12 @@ class CachedDataFunction(DataFunctionWrapper):
         output_data: DataProtocol,
         skip_duplicates: bool = False,
     ) -> DataProtocol:
-        """Record the output data against the input data in the result store."""
+        """Record the output data against the input data in the result store.
+
+        Raises:
+            InputValidationError: If an output column has a reserved name.
+        """
+        schema_utils.require_names_not_system(output_data.keys())
         var_dg, exec_dg = self._build_metadata_datagrams()
         self._cache.store(
             input_data,

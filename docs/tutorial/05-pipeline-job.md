@@ -95,6 +95,15 @@ units have the same spike count and the same session duration. Orcapod stores a 
 the function and the *values* of its inputs, so the second of those two units found its result
 already stored.
 
+Use a provisional [`SideEffectPod`](../concepts/function-pods.md#side-effects-in-a-job-delivered-by-a-run-never-by-a-read)
+when an action needs to run once per row instead.
+
+!!! warning "Provisional"
+    In 0.4.0, `SideEffectPod` and its decorators are provisional: the pod's identity,
+    when it delivers, and the layout of its delivery log may change in a later version.
+    Stored tables at the pod and downstream may move, and a delivery may be repeated once
+    after an upgrade.
+
 ## Nodes
 
 Each recorded step is a **node** of the job. `job.nodes` lists them by name:
@@ -130,14 +139,14 @@ with the nodes it reads from:
 print(job.diagram())
 # Job 'workshop': 9 nodes
 #   sessions (source · CSVSource · bound)
-#   SelectDataColumns_2 (operator · current) <- sessions
+#   SelectDataColumns_1 (operator · current) <- sessions
 #   units (source · CSVSource · bound)
-#   SelectDataColumns_1 (operator · current) <- units
-#   Join (operator · current) <- SelectDataColumns_2, SelectDataColumns_1
+#   SelectDataColumns_3 (operator · current) <- units
+#   Join (operator · current) <- SelectDataColumns_1, SelectDataColumns_3
 #   rates (function pod · firing_rate · current) <- Join
 #   GroupBy (operator · current) <- rates
-#   SelectDataColumns_3 (operator · current) <- GroupBy
-#   session_means (function pod · mean_rate · current) <- SelectDataColumns_3
+#   SelectDataColumns_2 (operator · current) <- GroupBy
+#   session_means (function pod · mean_rate · current) <- SelectDataColumns_2
 ```
 
 The `Join` is there because the pod joins the two streams given to `firing_rate`. `current`

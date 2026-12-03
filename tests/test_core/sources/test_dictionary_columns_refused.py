@@ -252,18 +252,17 @@ def test_the_message_gives_each_role_type_and_decoded_type() -> None:
 
 
 @pytest.mark.parametrize(
-    ("column", "role", "kwargs"),
+    ("column", "role"),
     [
-        ("rid", "system-tag", {"system_tag_columns": ["rid"]}),
-        ("_tag_source_id::abc", "system-tag", {}),
-        ("_source_v", "source-info", {}),
-        ("__note", "meta", {}),
-        ("_context_key", "data context", {}),
+        ("_tag_source_id::abc", "system-tag"),
+        ("_source_v", "source-info"),
+        ("__note", "meta"),
+        ("_context_key", "data context"),
     ],
-    ids=["named-system-tag", "prefixed-system-tag", "source-info", "meta", "context"],
+    ids=["prefixed-system-tag", "source-info", "meta", "context"],
 )
 def test_a_raw_stream_refuses_a_dictionary_in_orcapods_own_columns(
-    column: str, role: str, kwargs: dict[str, Any]
+    column: str, role: str
 ) -> None:
     """Orcapod writes these as plain strings; only a hand-built table can hold a
     dictionary there, and it is refused the same way, with its role."""
@@ -277,27 +276,22 @@ def test_a_raw_stream_refuses_a_dictionary_in_orcapods_own_columns(
         }
     )
     with pytest.raises(InputValidationError) as info:
-        ArrowTableStream(table, tag_columns=["a", "b"], **kwargs)
+        ArrowTableStream._from_derived_table(table, tag_columns=["a", "b"])
     assert f"- {role} column {column!r} has type dictionary<" in str(info.value)
 
 
-OWN_COLUMNS = {
-    "__note": "meta",
-    "_source_v": "source-info",
-    "_tag_source_id::abc": "system-tag",
-}
+OWN_COLUMNS = ("__note", "_source_v", "_tag_source_id::abc")
 
 
 @pytest.mark.parametrize(
-    "own", [("__note",), ("_source_v",), ("_tag_source_id::abc",), tuple(OWN_COLUMNS)]
+    "own", [("__note",), ("_source_v",), ("_tag_source_id::abc",), OWN_COLUMNS]
 )
 @pytest.mark.parametrize("with_user_column", [False, True], ids=["alone", "beside-v"])
 @pytest.mark.parametrize("own_first", [False, True], ids=["user-first", "own-first"])
-def test_a_source_refuses_a_dictionary_in_hand_built_system_columns(
+def test_a_source_reports_reserved_names_before_dictionary_types(
     own: tuple[str, ...], with_user_column: bool, own_first: bool
 ) -> None:
-    """The builder checks before it drops system columns (CodeRabbit on PR 455): a
-    dictionary-free system column is still stripped, a dictionary one is refused."""
+    """A reserved raw name is refused before the dictionary diagnostic."""
     user: dict[str, pa.Array[Any]] = {
         "a": pa.array(["x", "y"]),
         "b": pa.array(["p", "q"]),
@@ -313,11 +307,11 @@ def test_a_source_refuses_a_dictionary_in_hand_built_system_columns(
         ArrowTableSource(table, tag_columns=["a", "b"], tag_only_columns=True)
     message = str(info.value)
     for name in own:
-        assert f"- {OWN_COLUMNS[name]} column {name!r} has type dictionary<" in message
-    assert ("- data column 'v'" in message) == with_user_column
+        assert repr(name) in message
+    assert "drop them first" in message
 
 
-def test_a_dictionary_free_system_column_is_still_stripped() -> None:
+def test_a_dictionary_free_system_column_is_also_refused() -> None:
     table = pa.table(
         {
             "a": ["x", "y"],
@@ -326,8 +320,10 @@ def test_a_dictionary_free_system_column_is_still_stripped() -> None:
             "v": [1, 2],
         }
     )
-    source = ArrowTableSource(table, tag_columns=["a"], tag_only_columns=True)
-    assert source.keys() == (("a",), ("v",))
+    with pytest.raises(
+        InputValidationError, match="'__note'.*'_source_v'.*drop them first"
+    ):
+        ArrowTableSource(table, tag_columns=["a"], tag_only_columns=True)
 
 
 def test_an_opaque_type_over_a_dictionary_is_refused() -> None:
@@ -790,8 +786,8 @@ def test_tag_by_never_sees_a_dictionary_data_column() -> None:
 
 # The data hash of each row, computed on main (84cc52cd) before this change.
 CELL_HASHES = {
-    "pandas": "arrow_v1:00000244fe7fa574e19c2f88db92ca42d2391aa3892d3f2f27a338d758531bae57cf46",
-    "polars": "arrow_v1:00000202d6fc73547e8eb457800df1c8d39b5cee3e0168b779ceb02a70e7112f7523fb",
+    "pandas": "arrow_v1:0000022048e11b28e83379a4ebaea24d0f9e3efc55056a823d16e9596679241491cc8e",
+    "polars": "arrow_v1:0000020dba43b4413c8edb2005f3efc40c6b22dad2fba0ef872b3f954b0f77d5ea6b56",
 }
 
 
@@ -813,7 +809,7 @@ def _frames() -> dict[str, Any]:
 
 
 @pytest.mark.parametrize("library", sorted(CELL_HASHES))
-def test_a_data_frame_value_with_categorical_columns_is_accepted_and_hashes_as_before(
+def test_a_data_frame_value_with_categorical_columns_is_accepted_and_hashed(
     library: str,
 ) -> None:
     """The boundary: a data frame in a cell is a library value, stored as bytes in an

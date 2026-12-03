@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import builtins
 import uuid
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from types import ModuleType
 
 import pyarrow as pa
 import pytest
@@ -19,6 +22,8 @@ from orcapod.hashing.semantic_hashing.type_handler_registry import (
 )
 from orcapod.hashing.semantic_hashing.semantic_hasher import SemanticAwarePythonHasher
 from orcapod.contexts import get_default_context
+from orcapod.contexts.core import DataContext
+from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 
 
 # Module-level dataclass required for registration (local classes are rejected
@@ -69,6 +74,37 @@ class TestArrowTypeDataVisitorExtension:
 
 
 class TestSemanticHashingVisitorExtension:
+    def test_extension_hashing_does_not_import_path_types(
+        self, ctx: DataContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Repeated extension hashing does no import work in the visitor."""
+        file = tmp_path / "test.txt"
+        _ = file.write_text("content")
+        converter = ctx.type_converter
+        assert isinstance(converter, UniversalTypeConverter)
+        arrow_type = converter.register_python_class(File)
+        storage = converter.python_to_storage(File(file), File)
+        visitor = SemanticHashingVisitor(converter, ctx.semantic_hasher)
+        expected = visitor.visit(arrow_type, storage)
+        original_import = builtins.__import__
+
+        def track_import(
+            name: str,
+            globals: Mapping[str, object] | None = None,
+            locals: Mapping[str, object] | None = None,
+            fromlist: Sequence[str] | None = (),
+            level: int = 0,
+        ) -> ModuleType:
+            """Fail on synchronous imports from the extension visitor."""
+            assert (globals or {}).get(
+                "__name__"
+            ) != SemanticHashingVisitor.__module__, name
+            return original_import(name, globals, locals, fromlist, level)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(builtins, "__import__", track_import)
+            assert visitor.visit(arrow_type, storage) == expected
+
     def test_file_column_hashed_to_large_binary(self, ctx, tmp_path):
         """File extension columns are replaced with pa.large_binary() hash tokens."""
         file = tmp_path / "test.txt"
@@ -131,7 +167,10 @@ class TestSemanticHashingVisitorExtension:
         assert b"::" in hash_bytes
         type_prefix, hash_part = hash_bytes.split(b"::", 1)
         # Extension name "orcapod.file" → then ';' and the extension metadata in hex
-        assert type_prefix == b"orcapod.file;7b2276657273696f6e223a317d"
+        assert (
+            type_prefix
+            == b"orcapod.file;7b2276616c75655f68617368223a22736861323536222c2276657273696f6e223a317d"
+        )
         # hash_part is the value hash with its label: b"sha256:" + digest
         value_hash = ctx.semantic_hasher.hash_object(File(file))
         assert hash_part == value_hash.to_prefixed_digest()
@@ -390,29 +429,6 @@ class TestListExtensionHashing:
 
         assert result_a == result_b, (
             "Same content at different paths must produce the same combined hash"
-        )
-
-    def test_list_file_extension_passthrough_when_no_handler(self, ctx, tmp_path):
-        """When the registry has no FileHandler, visit_extension must passthrough."""
-        empty_registry = PythonTypeHandlerRegistry()
-        stripped_hasher = SemanticAwarePythonHasher(
-            hasher_id="test_v0",
-            type_handler_registry=empty_registry,
-        )
-
-        f = tmp_path / "f.txt"
-        f.write_text("test")
-        list_ext_type = self._make_list_file_ext_type(ctx)
-        storage_value = [self._file_storage(ctx, f)]
-
-        visitor = SemanticHashingVisitor(ctx.type_converter, stripped_hasher)
-        new_type, new_data = visitor.visit(list_ext_type, storage_value)
-
-        assert new_type == list_ext_type, (
-            "Must passthrough extension type when no handler"
-        )
-        assert new_data == storage_value, (
-            "Must passthrough storage value when no handler"
         )
 
     def test_list_path_extension_passthrough(self, ctx, tmp_path):

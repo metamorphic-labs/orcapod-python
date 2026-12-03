@@ -334,6 +334,29 @@ If the key may have been exposed (for example printed in a log), remove it from 
 first (`spiral workloads keys rm`), so it stops signing in at once, then add a new key and
 replace the secret as above. The job fails in between; that is the price of containment.
 
+### Live SpiralDB source tests
+
+The read-only `SpiralDBTableSource` tests are opt-in. Sign in with spiral-sdk and set
+`ORCAPOD_SPIRALDB_TEST_PROJECT`, `ORCAPOD_SPIRALDB_TEST_DATASET` and
+`ORCAPOD_SPIRALDB_TEST_TABLE` to select a keyed table you can read. Set these optional
+variables to match the table's column names.
+
+| Variable | Default | Role |
+|---|---|---|
+| `ORCAPOD_SPIRALDB_TEST_PREFIX_COLUMN` | `sensor_id` | A key column for the equality filter |
+| `ORCAPOD_SPIRALDB_TEST_TIME_COLUMN` | `timestamp` | The time key column for range filters |
+| `ORCAPOD_SPIRALDB_TEST_VALUE_COLUMN` | `reading_value` | A floating-point data column |
+
+The first row supplies the values used in the prefix filters. For full coverage, use more
+than 1,000 rows and at least eight timestamps for the first full key prefix.
+
+```sh
+uv run --extra spiraldb pytest tests/test_core/sources/test_spiraldb_table_source_live.py
+```
+
+These tests skip when any of the three settings is missing. The `spiral-integration`
+job runs the connector conformance tests on a separate test project.
+
 ### Moving the spiral-sdk pin
 
 `pyproject.toml` pins one version of `spiral-sdk` (the `spiraldb` extra): a pre-alpha that
@@ -342,6 +365,11 @@ releases daily, of which Orcapod uses two attributes that are not public API
 To move the pin: change it there, run `uv lock`, and run the conformance tests live
 (`tests/test_databases/test_spiraldb_connector_integration.py`, see its docstring). A refusal or a
 value that changed is a change of `tests/test_databases/fake_spiral_sdk.py` (its `RULES`) first.
+From 0.16.79 spiral-sdk warns on every keyed-table open; Orcapod's connector ignores that one
+message for its own opens (`spiraldb_connector._ignore_keyed_table_deprecation`), and
+`tests/test_databases/test_spiraldb_keyed_table_deprecation.py` fails if a new release changes
+the message, the category or the module it is attributed to. The move off keyed tables is
+ITL-1846.
 
 ### Migrating a SpiralDB dataset from pyspiral
 
@@ -358,12 +386,12 @@ uv run --no-project --isolated --python 3.12 \
 
 uv run --no-project --isolated --python 3.12 \
   --with "orcapod[spiraldb] @ git+https://github.com/metamorphic-labs/orcapod-python@<new>" \
-  --with spiral-sdk==0.16.74 scripts/migrate_spiral_schemas.py \
+  --with spiral-sdk==0.16.80 scripts/migrate_spiral_schemas.py \
   write --project <project> --dataset <dataset> --plan plan.json --digest <printed digest>
 
 uv run --no-project --isolated --python 3.12 \
   --with "orcapod[spiraldb] @ git+https://github.com/metamorphic-labs/orcapod-python@<new>" \
-  --with spiral-sdk==0.16.74 scripts/migrate_spiral_schemas.py \
+  --with spiral-sdk==0.16.80 scripts/migrate_spiral_schemas.py \
   verify --project <project> --dataset <dataset> --plan plan.json
 ```
 
