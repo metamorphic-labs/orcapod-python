@@ -55,13 +55,15 @@ def _live_source(**options: Any) -> SpiralDBTableSource:
     )
 
 
-def _require_a_large_table() -> None:
-    """Skip the calling test unless the table records more than ``_MIN_ROWS`` rows."""
-    recorded = _live_source().row_count_estimate
+def _require_a_large_table() -> SpiralDBTableSource:
+    """Return the source or skip when the table has too few rows."""
+    source = _live_source()
+    recorded = source.row_count_estimate
     if recorded <= _MIN_ROWS:
         pytest.skip(
             f"The configured table has {recorded} rows; need more than {_MIN_ROWS}"
         )
+    return source
 
 
 def test_building_a_source_is_quick_and_names_the_table():
@@ -155,14 +157,18 @@ def test_tags_as_data_keeps_grouped_times_in_order():
     The time key is the only key column outside the group key, so it alone orders the
     members of a group.
     """
-    _require_a_large_table()
-    source = _live_source(tags_as_data={_TIME_COLUMN: "event_time"}, limit=20_000)
-    prefix_key = [c for c in source.keys()[0] if c != _TIME_COLUMN]
+    tags, data = _require_a_large_table().keys()
+    existing_columns = set(tags) | set(data)
+    time_copy = f"{_TIME_COLUMN}_copy"
+    while time_copy in existing_columns:
+        time_copy += "_"
+    source = _live_source(tags_as_data={_TIME_COLUMN: time_copy}, limit=20_000)
+    prefix_key = [c for c in tags if c != _TIME_COLUMN]
 
     # GroupBy keeps only its keys, so the original time key is dropped already (ITL-1070).
     per_prefix = source.group_by(prefix_key)
 
-    assert "event_time" in per_prefix.keys()[1]
+    assert time_copy in per_prefix.keys()[1]
     rows = per_prefix.as_table().to_pylist()
     sample = source.as_table()
     expected_keys = {
@@ -170,9 +176,9 @@ def test_tags_as_data_keeps_grouped_times_in_order():
         for row in sample.select(prefix_key).to_pylist()
     }
     assert len(rows) == len(expected_keys)
-    assert sum(len(r["event_time"]) for r in rows) == sample.num_rows
+    assert sum(len(r[time_copy]) for r in rows) == sample.num_rows
     for row in rows:
-        assert row["event_time"] == sorted(row["event_time"])
+        assert row[time_copy] == sorted(row[time_copy])
 
 
 def _first_prefix() -> tuple[SpiralDBTableSource, list[Any]]:
