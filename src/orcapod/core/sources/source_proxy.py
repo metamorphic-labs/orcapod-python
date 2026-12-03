@@ -125,6 +125,20 @@ class SourceProxy(RootSource):
         """``True`` if a live source has been bound via `bind`."""
         return self._delegate is not None
 
+    @property
+    @override
+    def _generated_record_id_column(self) -> str | None:
+        """Return the exact field name from the bound source, when available."""
+        from orcapod.pipeline.source_consistency import require_live_source_bindings
+
+        require_live_source_bindings((self,))
+        delegate = self._delegate
+        return (
+            delegate._generated_record_id_column
+            if isinstance(delegate, RootSource)
+            else None
+        )
+
     def bind(self, source: SourceProtocol) -> None:
         """Bind a live source to this proxy, enabling data access.
 

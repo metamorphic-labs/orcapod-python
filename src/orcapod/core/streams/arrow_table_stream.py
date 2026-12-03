@@ -204,11 +204,23 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
         upstreams: tuple[StreamProtocol, ...] = (),
         data_context: str | contexts.DataContext | None = None,
         label: str | None = None,
+        generated_record_id_column: str | None = None,
     ) -> Self:
-        """Wrap a table whose system columns were built by Orcapod."""
+        """Wrap a table whose system columns were built by Orcapod.
+
+        When a source generated a record-ID field, it supplies its exact name.
+        """
         stream = cls.__new__(cls)
         super(ArrowTableStream, stream).__init__(data_context=data_context, label=label)
-        stream._initialize(table, tag_columns, None, producer, upstreams, data_tags)
+        stream._initialize(
+            table,
+            tag_columns,
+            None,
+            producer,
+            upstreams,
+            data_tags,
+            generated_record_id_column=generated_record_id_column,
+        )
         return stream
 
     def _initialize(
@@ -219,9 +231,12 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
         producer: PodProtocol | None,
         upstreams: tuple[StreamProtocol, ...],
         data_tags: Collection[str],
+        *,
+        generated_record_id_column: str | None = None,
     ) -> None:
         self._producer = producer
         self._upstreams = upstreams
+        self.generated_record_id_column = generated_record_id_column
         if upstreams:
             self._output_bindings = capture_output_bindings(*upstreams)
 

@@ -692,6 +692,18 @@ class RootSource(StreamBase):
         """
         return typed_zero_row_table(getattr(self, "_stream", None))
 
+    @property
+    def _generated_record_id_column(self) -> str | None:
+        """Return the exact record-ID field generated for the source's rows."""
+        from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+
+        stream = getattr(self, "_stream", None)
+        return (
+            stream.generated_record_id_column
+            if isinstance(stream, ArrowTableStream)
+            else None
+        )
+
     def _display_name(self) -> str:
         """The name a preview header shows: the label when one was given, else the
         source id (a source id is the source's name), e.g. a table's name. The label
