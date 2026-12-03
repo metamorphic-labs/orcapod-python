@@ -4,7 +4,7 @@ from .extension_aware_database import ExtensionAwareDatabase
 from .in_memory_databases import InMemoryArrowDatabase
 from .noop_database import NoOpArrowDatabase
 from .postgresql_connector import PostgreSQLConnector
-from .spiraldb_connector import SpiralDBConnector
+from .spiraldb_keyed.connector import SpiralDBKeyedConnector
 from .sqlite_connector import SQLiteConnector
 
 __all__ = [
@@ -13,7 +13,7 @@ __all__ = [
     "ExtensionAwareDatabase",
     "InMemoryArrowDatabase",
     "NoOpArrowDatabase",
-    "SpiralDBConnector",
+    "SpiralDBKeyedConnector",
     "SQLiteConnector",
     "PostgreSQLConnector",
 ]
@@ -25,7 +25,7 @@ __all__ = [
 #
 #   SQLiteConnector      -- PLT-1076 (stdlib sqlite3, zero extra deps)  ✓
 #   PostgreSQLConnector  -- PLT-1075 (psycopg3)                          ✓
-#   SpiralDBConnector    -- PLT-1074
+#   SpiralDBKeyedConnector    -- PLT-1074
 #
 # ArrowDatabaseProtocol backends (existing, not connector-based):
 #

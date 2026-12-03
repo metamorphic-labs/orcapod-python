@@ -46,17 +46,16 @@ from orcapod.core.sources.cached_source import CachedSource  # noqa: E402
 from orcapod.databases import (  # noqa: E402
     ConnectorArrowDatabase,
     DeltaTableDatabase,
-    SpiralDBConnector,
+    SpiralDBKeyedConnector,
+    spiraldb_lease,  # noqa: E402
 )
-from orcapod.databases import spiraldb_lease  # noqa: E402
-from orcapod.databases.spiral_database_identity import spiral_table_name  # noqa: E402
-from orcapod.databases.spiraldb_connector import _open_keyed_table  # noqa: E402
-from orcapod.databases.spiraldb_write_scope import take_lease  # noqa: E402
+from orcapod.databases.spiraldb_keyed.connector import _open_keyed_table  # noqa: E402
+from orcapod.databases.spiraldb_keyed.identity import spiral_table_name  # noqa: E402
+from orcapod.databases.spiraldb_keyed.write_scope import take_lease  # noqa: E402
 from orcapod.databases.store_table_names import spiral_lease_table_name  # noqa: E402
 from orcapod.side_effects import SideEffectPod, sink_pod  # noqa: E402
 from orcapod.sources import ArrowTableSource  # noqa: E402
 from orcapod.types import CacheMode  # noqa: E402
-
 
 VOLATILE = {
     "__data_id",
@@ -211,7 +210,7 @@ def evaluate(
 
     def spiral_db() -> ConnectorArrowDatabase:
         return ConnectorArrowDatabase(
-            SpiralDBConnector(project, dataset, writable=True)
+            SpiralDBKeyedConnector(project, dataset, writable=True)
         )
 
     delta = DeltaTableDatabase(work / "delta")
@@ -296,7 +295,8 @@ def evaluate(
 
     # 8. a second writer is refused while another holds the lease.
     _, release = take_lease(
-        SpiralDBConnector(project, dataset, writable=True), "evaluation: another writer"
+        SpiralDBKeyedConnector(project, dataset, writable=True),
+        "evaluation: another writer",
     )
     fresh = f"itl1844_eval_{stamp}_refused"
     try:
@@ -376,7 +376,7 @@ def database_tables(project: str, dataset: str, stamp: str) -> list[dict[str, st
     dataset holds a table of another table format under a database table name.
     """
     spiral_db = ConnectorArrowDatabase(
-        SpiralDBConnector(project, dataset, writable=True)
+        SpiralDBKeyedConnector(project, dataset, writable=True)
     )
     every = sorted(
         path
@@ -391,7 +391,7 @@ def database_tables(project: str, dataset: str, stamp: str) -> list[dict[str, st
 
 def lease_tables(project: str, dataset: str) -> list[dict[str, str]]:
     """The dataset's lease generation tables (contiguous from 1), by name and id."""
-    connector = SpiralDBConnector(project, dataset)
+    connector = SpiralDBKeyedConnector(project, dataset)
     client = connector._client  # pyright: ignore[reportPrivateUsage]  # a listing for the report
     found: list[dict[str, str]] = []
     generation = 1

@@ -52,9 +52,9 @@ ITL-1477, stays an isolated addition: one gate, one function and their tests, li
   `filter` (the docstring names ITL-1477 for floats; the error text does not). The sentence calling a range of the first key columns "the cheapest to read" is removed (not
   measured).
 
-### `src/orcapod/databases/spiraldb_connector.py`
+### `src/orcapod/databases/spiraldb_keyed/connector.py`
 
-- The `where` parameter of `SpiralDBConnector.scan_batches` is PROVISIONAL and takes the source's
+- The `where` parameter of `SpiralDBKeyedConnector.scan_batches` is PROVISIONAL and takes the source's
   `Condition` (its terms are the one list of `(column, operator,
   value)`) instead of a mapping; done this way rather than a new `terms=` argument, since `Condition` is the one
   restriction class. One loop builds the predicate: an equality as today (`_literal`; a `float16` equality still
@@ -111,7 +111,7 @@ dicts, which ignore order, so they keep passing; one new test compares the JSON 
 - `tests/test_core/sources/test_spiraldb_table_source_live.py` (`ORCAPOD_SPIRALDB_TEST_PROJECT`, read-only): a
   window, and a window with an equality, equal the local selection of the full read; record ids a subset;
   arguments reversed; `limit`; `head`; an empty window.
-- `tests/test_databases/test_spiraldb_connector_integration.py` (`SPIRAL_INTEGRATION_TESTS`, writes its own
+- `tests/test_databases/test_spiraldb_keyed_connector_integration.py` (`SPIRAL_INTEGRATION_TESTS`, writes its own
   tables and drops them): the kept form of the conformance probe for every type of section 2, against pyarrow,
   plus the float order the service uses (so a change in it shows, and ITL-1477 starts from it), run on the
   final code before ready (D12). The fake runs the same cases.

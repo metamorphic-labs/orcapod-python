@@ -11,8 +11,9 @@ from pathlib import Path
 
 import pytest
 
-from orcapod.databases import SpiralDBConnector, spiraldb_connector
-from orcapod.databases.spiraldb_sign_in import require_sign_in, saved_login_path
+from orcapod.databases import SpiralDBKeyedConnector
+from orcapod.databases.spiraldb_keyed import connector as spiraldb_connector
+from orcapod.databases.spiraldb_keyed.sign_in import require_sign_in, saved_login_path
 from orcapod.errors import SpiralDBSignInError
 from orcapod.sources import SpiralDBTableSource
 
@@ -138,7 +139,7 @@ def test_a_source_and_a_connector_refuse_before_a_client_is_made(
 
     monkeypatch.setattr(spiraldb_connector, "sp", NoClient)
     with pytest.raises(SpiralDBSignInError):
-        SpiralDBConnector("p")
+        SpiralDBKeyedConnector("p")
     with pytest.raises(SpiralDBSignInError):
         SpiralDBTableSource("p", "t")
 
@@ -151,4 +152,4 @@ def test_pyspiral_in_place_of_the_sdk_is_named(
 
     monkeypatch.setattr(spiraldb_connector, "sp", Pyspiral)
     with pytest.raises(ImportError, match="pyspiral"):
-        SpiralDBConnector("p")
+        SpiralDBKeyedConnector("p")

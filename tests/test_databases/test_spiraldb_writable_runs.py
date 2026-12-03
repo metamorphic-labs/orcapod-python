@@ -2,7 +2,7 @@
 and load (ITL-1844).
 
 On the fake (``fake_spiral_sdk``); no live SpiralDB. Each job is run on a writable
-SpiralDB database (``SpiralDBConnector(..., writable=True)``) and on Delta, and every
+SpiralDB database (``SpiralDBKeyedConnector(..., writable=True)``) and on Delta, and every
 stored table is compared: same paths, same rows, apart from the columns a run fills
 with its own time or a random id.
 """
@@ -17,37 +17,43 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-from typing_extensions import override
-
 import pyarrow as pa
 import pytest
+from typing_extensions import override
 
 from orcapod import PipelineJob, function_pod
+from orcapod.contexts import get_default_context
 from orcapod.core.operators import SelectDataColumns
 from orcapod.core.sources.cached_source import CachedSource
 from orcapod.databases import (
     ConnectorArrowDatabase,
     DeltaTableDatabase,
     InMemoryArrowDatabase,
-    SpiralDBConnector,
-)
-from orcapod.contexts import get_default_context
-from orcapod.databases import (
-    spiraldb_connector,
+    SpiralDBKeyedConnector,
     spiraldb_lease,
-    spiraldb_writable_registry,
-    spiraldb_write_scope,
 )
 from orcapod.databases.extension_aware_database import ExtensionAwareDatabase
-from orcapod.databases.spiraldb_write_scope import database_writes, take_lease
+from orcapod.databases.spiraldb_keyed import (
+    connector as spiraldb_connector,
+)
+from orcapod.databases.spiraldb_keyed import (
+    writable_registry as spiraldb_writable_registry,
+)
+from orcapod.databases.spiraldb_keyed import (
+    write_scope as spiraldb_write_scope,
+)
+from orcapod.databases.spiraldb_keyed.write_scope import database_writes, take_lease
 from orcapod.databases.store_table_names import is_spiral_lease_table_name
 from orcapod.errors import SpiralDBLeaseRequiredError
-from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
-from orcapod.pipeline import node_run
+from orcapod.pipeline import (
+    AsyncPipelineOrchestrator,
+    SyncPipelineOrchestrator,
+    node_run,
+)
+from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.side_effects import SideEffectPod, sink_pod
 from orcapod.sources import ArrowTableSource
-from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.types import CacheMode, ColumnConfig
 from tests.test_databases import fake_spiral_sdk as fake
 
@@ -153,7 +159,7 @@ def root(tmp_path: Path) -> Iterator[Path]:
 
 
 def _database(dataset: str = "d") -> ConnectorArrowDatabase:
-    return ConnectorArrowDatabase(SpiralDBConnector("p", dataset, writable=True))
+    return ConnectorArrowDatabase(SpiralDBKeyedConnector("p", dataset, writable=True))
 
 
 def _database_tables(dataset: str = "d") -> list[str]:
@@ -310,6 +316,8 @@ def test_a_loaded_job_reads_and_load_only_runs_take_no_lease(root: Path) -> None
     saved = root / "job.json"
     job.save(saved)
     text = saved.read_text()
+    connector = json.loads(text)["bindings"]["database"]["connector"]
+    assert connector["connector_type"] == "spiraldb_keyed"
     assert '"writable": true' in text
     assert not any(word in text.lower() for word in ("secret", "token", "private"))
     leases = _lease_tables()
@@ -356,10 +364,12 @@ def test_load_refuses_a_spiraldb_connector_of_the_other_kind(
         _job(delta).save(saved)
         data = json.loads(saved.read_text())
         data["bindings"]["database"] = ConnectorArrowDatabase(
-            SpiralDBConnector("p", "d")
+            SpiralDBKeyedConnector("p", "d")
         ).to_config()
         saved.write_text(json.dumps(data))
-    given = ConnectorArrowDatabase(SpiralDBConnector("p", "d", writable=given_writable))
+    given = ConnectorArrowDatabase(
+        SpiralDBKeyedConnector("p", "d", writable=given_writable)
+    )
     with pytest.raises(ValueError, match="bindings.database.*writable"):
         _ = PipelineJob.load(saved, database=given)
 
@@ -383,7 +393,7 @@ def test_load_refuses_a_saved_spiraldb_connector_with_a_store_key(
         None
         if given_writable is None
         else ConnectorArrowDatabase(
-            SpiralDBConnector("p", "d", writable=given_writable)
+            SpiralDBKeyedConnector("p", "d", writable=given_writable)
         )
     )
     with pytest.raises(ValueError, match=r"'store' key.*writable=True"):
@@ -411,7 +421,7 @@ def test_load_refuses_a_saved_writable_value_that_is_not_a_boolean(
         None
         if given_writable is None
         else ConnectorArrowDatabase(
-            SpiralDBConnector("p", "d", writable=given_writable)
+            SpiralDBKeyedConnector("p", "d", writable=given_writable)
         )
     )
     with pytest.raises(
@@ -424,29 +434,29 @@ def test_load_refuses_a_saved_writable_value_that_is_not_a_boolean(
 
 @pytest.mark.usefixtures("root")
 def test_a_spiraldb_connector_config_with_a_store_key_is_refused() -> None:
-    config = SpiralDBConnector("p", "d", writable=True).to_config()
+    config = SpiralDBKeyedConnector("p", "d", writable=True).to_config()
     del config["writable"]
     config["store"] = True
     with pytest.raises(ValueError, match=r"'store' key.*writable=True"):
-        _ = SpiralDBConnector.from_config(config)
+        _ = SpiralDBKeyedConnector.from_config(config)
 
 
 @pytest.mark.usefixtures("root")
 def test_the_writable_flag_is_saved_without_credentials() -> None:
-    assert SpiralDBConnector("p", "d", writable=True).to_config() == {
-        "connector_type": "spiraldb",
+    assert SpiralDBKeyedConnector("p", "d", writable=True).to_config() == {
+        "connector_type": "spiraldb_keyed",
         "project_id": "p",
         "dataset": "d",
         "overrides": None,
         "writable": True,
     }
-    assert "writable" not in SpiralDBConnector("p", "d").to_config()
-    rebuilt = SpiralDBConnector.from_config(
-        SpiralDBConnector("p", "d", writable=True).to_config()
+    assert "writable" not in SpiralDBKeyedConnector("p", "d").to_config()
+    rebuilt = SpiralDBKeyedConnector.from_config(
+        SpiralDBKeyedConnector("p", "d", writable=True).to_config()
     )
     assert rebuilt._writable_tables() is not None  # pyright: ignore[reportPrivateUsage]
     with pytest.raises(TypeError, match="writable must be True or False"):
-        _ = SpiralDBConnector("p", "d", writable="yes")  # pyright: ignore[reportArgumentType]
+        _ = SpiralDBKeyedConnector("p", "d", writable="yes")  # pyright: ignore[reportArgumentType]
 
 
 # ------------------------------------------------------------------ the lease
@@ -470,7 +480,7 @@ def _count_source_checks(job: PipelineJob) -> list[None]:
 def _held_by_another_writer(dataset: str = "d") -> Callable[[], None]:
     """Hold the dataset's lease as another writer would; returns its release."""
     _, release = take_lease(
-        SpiralDBConnector("p", dataset, writable=True), "another writer"
+        SpiralDBKeyedConnector("p", dataset, writable=True), "another writer"
     )
     return release
 
@@ -506,7 +516,7 @@ def test_a_second_writer_on_the_result_database_is_refused() -> None:
         _ = job.run()
     assert _database_tables("d") == [] and _database_tables("r") == []
     # The lease the run took on its own database was released.
-    _, own = take_lease(SpiralDBConnector("p", "d", writable=True), "check")
+    _, own = take_lease(SpiralDBKeyedConnector("p", "d", writable=True), "check")
     own()
     release()
 
@@ -649,7 +659,7 @@ def test_a_job_run_on_a_database_raises_no_keyed_table_deprecation(entry: str) -
 def test_the_lease_raises_no_keyed_table_deprecation() -> None:
     """Acquire, check, release, a refused second writer and a clear by id: each open
     and create of a generation table is the connector's."""
-    connector = SpiralDBConnector("p", "d", writable=True)
+    connector = SpiralDBKeyedConnector("p", "d", writable=True)
     with warnings.catch_warnings():
         warnings.simplefilter("error", DeprecationWarning)
         check, release = take_lease(connector, "first")
@@ -727,11 +737,13 @@ def test_load_refuses_a_wrapped_spiraldb_connector_of_the_other_kind(
         _job(DeltaTableDatabase(root / "delta")).save(saved)
         data = json.loads(saved.read_text())
         data["bindings"]["database"] = ConnectorArrowDatabase(
-            SpiralDBConnector("p", "d")
+            SpiralDBKeyedConnector("p", "d")
         ).to_config()
         saved.write_text(json.dumps(data))
     given = _wrapped(
-        ConnectorArrowDatabase(SpiralDBConnector("p", "d", writable=given_writable))
+        ConnectorArrowDatabase(
+            SpiralDBKeyedConnector("p", "d", writable=given_writable)
+        )
     )
     with pytest.raises(ValueError, match="bindings.database.*writable"):
         _ = PipelineJob.load(saved, database=given)
@@ -769,7 +781,7 @@ def test_the_lease_key_keeps_the_service_address_of_construction() -> None:
     """Changing the caller's overrides after construction moves neither the client, the
     lease nor the saved configuration to another service."""
     overrides = {"server.url": "https://one.example"}
-    connector = SpiralDBConnector("p", "d", writable=True, overrides=overrides)
+    connector = SpiralDBKeyedConnector("p", "d", writable=True, overrides=overrides)
     key = connector._writer_lease_key()  # pyright: ignore[reportPrivateUsage]
     overrides["server.url"] = "https://two.example"
     assert connector._writer_lease_key() == key  # pyright: ignore[reportPrivateUsage]
@@ -778,7 +790,7 @@ def test_the_lease_key_keeps_the_service_address_of_construction() -> None:
     assert saved["overrides"] == {"server.url": "https://one.example"}
     saved["overrides"]["server.url"] = "https://three.example"
     assert connector.to_config()["overrides"] == {"server.url": "https://one.example"}
-    loaded = SpiralDBConnector.from_config(connector.to_config())
+    loaded = SpiralDBKeyedConnector.from_config(connector.to_config())
     assert loaded._writer_lease_key() == key  # pyright: ignore[reportPrivateUsage]
 
 
@@ -790,9 +802,9 @@ def test_connectors_reaching_one_service_share_one_lease(given: str) -> None:
     """A writable connector with no address and one given the default address (also with
     a final slash) reach one service: a run over both takes one lease, held by both
     databases; another service keeps its own lease."""
-    plain = SpiralDBConnector("p", "d", writable=True)
-    addressed = SpiralDBConnector("p", "d", {"server.url": given}, writable=True)
-    other = SpiralDBConnector(
+    plain = SpiralDBKeyedConnector("p", "d", writable=True)
+    addressed = SpiralDBKeyedConnector("p", "d", {"server.url": given}, writable=True)
+    other = SpiralDBKeyedConnector(
         "p", "d", {"server.url": "https://other.invalid"}, writable=True
     )
     databases = [ConnectorArrowDatabase(c) for c in (plain, addressed, other)]
@@ -815,7 +827,7 @@ def test_a_client_without_its_resolved_address_is_refused(
     takes the lease: no address is guessed, and no lease is taken."""
     from types import SimpleNamespace
 
-    connector = SpiralDBConnector("p", "d", writable=True)
+    connector = SpiralDBKeyedConnector("p", "d", writable=True)
     client = connector._client  # pyright: ignore[reportPrivateUsage]
     stand_in = (
         SimpleNamespace()
@@ -838,7 +850,7 @@ def test_a_write_through_another_connector_during_a_run_is_refused() -> None:
 
     @function_pod(output_keys="z")
     def write_elsewhere(x: int) -> int:
-        other = ConnectorArrowDatabase(SpiralDBConnector("p", "d", writable=True))
+        other = ConnectorArrowDatabase(SpiralDBKeyedConnector("p", "d", writable=True))
         row = pa.table(
             {
                 "__data_context": pa.array(["std:v1:default"], pa.large_string()),
@@ -893,7 +905,7 @@ def test_an_interrupted_release_still_releases_every_other_lease(
     monkeypatch.undo()
     # The lease released after the interruption (the first one taken, released last
     # in reverse order) can be taken again.
-    _, again = take_lease(SpiralDBConnector("p", "d", writable=True), "after")
+    _, again = take_lease(SpiralDBKeyedConnector("p", "d", writable=True), "after")
     again()
 
 
@@ -1003,7 +1015,7 @@ def test_a_job_on_a_shared_writable_connector_takes_the_lease_after_its_original
     monkeypatch.setattr(
         spiraldb_writable_registry, "_writable_connectors", weakref.WeakSet()
     )
-    original = SpiralDBConnector("p", "d", writable=True)
+    original = SpiralDBKeyedConnector("p", "d", writable=True)
     shared = original.share_client()
     original.close()
     del original
@@ -1021,9 +1033,9 @@ def test_a_job_on_a_writable_connector_and_its_shared_copy_runs(
 ) -> None:
     """A connector and its ``share_client`` copy bound in one run: the run takes ONE
     lease of the dataset and attaches it to the database tables of both."""
-    from orcapod.databases.spiraldb_tables import SpiralDBTables
+    from orcapod.databases.spiraldb_keyed.tables import SpiralDBTables
 
-    connector = SpiralDBConnector("p", "d", writable=True)
+    connector = SpiralDBKeyedConnector("p", "d", writable=True)
     spiral_db = ConnectorArrowDatabase(connector)
     shared = connector.share_client()
     results = ConnectorArrowDatabase(shared)
@@ -1042,7 +1054,7 @@ def test_a_job_on_a_writable_connector_and_its_shared_copy_runs(
     assert len(held) == 2 and held[0][1] is held[1][1]
     assert {id(t) for t, _ in held} == {id(t) for t in tables}
     # Released at the end: another writer can take the lease.
-    _, again = take_lease(SpiralDBConnector("p", "d", writable=True), "after")
+    _, again = take_lease(SpiralDBKeyedConnector("p", "d", writable=True), "after")
     again()
 
 
@@ -1054,7 +1066,7 @@ def test_an_interrupted_let_go_still_releases_every_lease(
     """An interruption while a lease is let go of locally does not skip its remote
     release nor the other leases': every lease can be taken again, and the
     interruption raises (chained from a failed body's error)."""
-    from orcapod.databases.spiraldb_tables import SpiralDBTables
+    from orcapod.databases.spiraldb_keyed.tables import SpiralDBTables
 
     real = SpiralDBTables.let_go_of_lease
     interrupted: list[None] = []
@@ -1076,7 +1088,9 @@ def test_an_interrupted_let_go_still_releases_every_lease(
         assert isinstance(cause, RuntimeError) and str(cause) == "body"
     monkeypatch.undo()
     for dataset in ("d", "r"):
-        _, again = take_lease(SpiralDBConnector("p", dataset, writable=True), "after")
+        _, again = take_lease(
+            SpiralDBKeyedConnector("p", dataset, writable=True), "after"
+        )
         again()
     # The same databases run again: no lease was left attached to their tables.
     with database_writes(databases, owner="next run"):
@@ -1111,8 +1125,8 @@ def test_a_decorator_result_database_on_a_database_is_leased(root: Path) -> None
     """A function pod's own result database (``@function_pod(result_database=...)``)
     on a writable SpiralDB database is written under the run's lease on a cache miss, and a pod cache
     database (``pod_cache_database``) too."""
-    on_spiral = ConnectorArrowDatabase(SpiralDBConnector("p", "f", writable=True))
-    pod_cache = ConnectorArrowDatabase(SpiralDBConnector("p", "g", writable=True))
+    on_spiral = ConnectorArrowDatabase(SpiralDBKeyedConnector("p", "f", writable=True))
+    pod_cache = ConnectorArrowDatabase(SpiralDBKeyedConnector("p", "g", writable=True))
 
     @function_pod(
         output_keys=("total",),
@@ -1136,7 +1150,7 @@ def test_a_write_through_a_shared_copy_outside_the_run_is_refused() -> None:
     """A ``share_client`` copy is another connector: while a run holds the lease
     through the original, a write through the copy (not part of the run) is refused
     and nothing is written."""
-    connector = SpiralDBConnector("p", "d", writable=True)
+    connector = SpiralDBKeyedConnector("p", "d", writable=True)
     outside = ConnectorArrowDatabase(connector.share_client())
     row = pa.table(
         {
@@ -1160,7 +1174,7 @@ def test_a_bound_function_pod_stream_built_outside_the_job_is_leased(
     """A function pod stream built outside the job (it becomes a bound slot) whose
     pod caches on a writable SpiralDB database (``result_database``, or a ``CachedFunctionPod`` through
     ``pod_cache_database``) writes under the run's lease."""
-    on_spiral = ConnectorArrowDatabase(SpiralDBConnector("p", "f", writable=True))
+    on_spiral = ConnectorArrowDatabase(SpiralDBKeyedConnector("p", "f", writable=True))
 
     def add(x: int, y: int) -> int:
         return x + y
@@ -1198,7 +1212,7 @@ def test_a_load_only_run_over_an_outside_function_pod_stream_is_refused_not_busy
     """A load-only run reads no function pod stream built outside the job, so it takes
     no lease of that pod's database: on a busy dataset it gives the refusal that says
     how to run the input, never ``LeaseBusyError`` (review of de39bbc4c)."""
-    on_spiral = ConnectorArrowDatabase(SpiralDBConnector("p", "f", writable=True))
+    on_spiral = ConnectorArrowDatabase(SpiralDBKeyedConnector("p", "f", writable=True))
 
     def add(x: int, y: int) -> int:
         return x + y
@@ -1269,8 +1283,8 @@ def test_a_load_only_run_reading_an_outside_pod_through_a_live_wrapper_is_refuse
     (through a source's ``live_source_inputs``) is refused, as for a direct input,
     before any lease is taken, any source checked or anything written (delta review of
     047dbe290: it reached an unleased write of the pod's results)."""
-    on_pod = ConnectorArrowDatabase(SpiralDBConnector("p", "f", writable=True))
-    cache = ConnectorArrowDatabase(SpiralDBConnector("p", "c", writable=True))
+    on_pod = ConnectorArrowDatabase(SpiralDBKeyedConnector("p", "f", writable=True))
+    cache = ConnectorArrowDatabase(SpiralDBKeyedConnector("p", "c", writable=True))
 
     computed: list[int] = []
 
@@ -1334,7 +1348,7 @@ def test_an_interrupted_hold_is_let_go_of(monkeypatch: pytest.MonkeyPatch) -> No
     """An interruption once a lease is attached to a database's tables (before the scope
     has recorded them) still lets go of it: the next run on the same databases is not
     refused."""
-    from orcapod.databases.spiraldb_tables import SpiralDBTables
+    from orcapod.databases.spiraldb_keyed.tables import SpiralDBTables
 
     real = SpiralDBTables.hold_lease
     interrupted: list[None] = []
@@ -1380,7 +1394,9 @@ def test_an_interruption_once_the_lease_is_taken_still_releases_it(
             pass
     monkeypatch.undo()
     for dataset in datasets:
-        _, release = take_lease(SpiralDBConnector("p", dataset, writable=True), "after")
+        _, release = take_lease(
+            SpiralDBKeyedConnector("p", dataset, writable=True), "after"
+        )
         release()
 
 
@@ -1413,7 +1429,9 @@ def test_a_release_interruption_after_an_interrupted_body_is_raised(
     assert any("first release failed" in note for note in raised.value.__notes__)
     monkeypatch.undo()
     for dataset in ("d", "r"):
-        _, release = take_lease(SpiralDBConnector("p", dataset, writable=True), "after")
+        _, release = take_lease(
+            SpiralDBKeyedConnector("p", dataset, writable=True), "after"
+        )
         release()
 
 
@@ -1440,7 +1458,7 @@ def test_an_ephemeral_result_database_on_a_database_is_leased(
     assert len(paths) == 1
     stored = fresh.get_all_records(paths[0])
     assert stored is not None and stored.num_rows == len(_rows())
-    _, release = take_lease(SpiralDBConnector("p", "e", writable=True), "after")
+    _, release = take_lease(SpiralDBKeyedConnector("p", "e", writable=True), "after")
     release()
 
 
@@ -1470,7 +1488,7 @@ def test_a_held_table_does_not_lease_its_upstream_pods_database() -> None:
     """A run over a table that holds its rows reads no pod behind it (ITL-1121), so it
     takes no lease of that pod's database: it runs while another writer holds it, and the
     pod is not called."""
-    on_spiral = ConnectorArrowDatabase(SpiralDBConnector("p", "f", writable=True))
+    on_spiral = ConnectorArrowDatabase(SpiralDBKeyedConnector("p", "f", writable=True))
     called: list[int] = []
 
     def add(x: int, y: int) -> int:
@@ -1490,7 +1508,7 @@ def test_a_held_table_does_not_lease_its_upstream_pods_database() -> None:
         )
     )
     node = _twice_over(_held_table_over(behind))
-    _, release = take_lease(SpiralDBConnector("p", "f", writable=True), "another")
+    _, release = take_lease(SpiralDBKeyedConnector("p", "f", writable=True), "another")
     try:
         _ = node.run()
     finally:
@@ -1503,7 +1521,7 @@ def test_a_held_table_does_not_lease_its_upstream_pods_database() -> None:
 def test_a_cached_source_behind_a_held_table_is_still_leased() -> None:
     """A run checks every source it finds, also behind a held table, and a check can
     write a cached source's cache: its database stays among the run's leased databases."""
-    connector = SpiralDBConnector("p", "g", writable=True)
+    connector = SpiralDBKeyedConnector("p", "g", writable=True)
     cache = ConnectorArrowDatabase(connector)
     node = _twice_over(_held_table_over(_cached(cache.at("c"), _rows())))
     databases = node_run.write_scope_databases([node], load_only=False)

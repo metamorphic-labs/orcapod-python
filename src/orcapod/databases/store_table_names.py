@@ -48,9 +48,9 @@ def require_store_path_domain(path: Sequence[str]) -> tuple[str, ...]:
 
     A path inside this syntax can still be refused for its size: each entry of the
     identity record is capped at SpiralDB's entry limit
-    (``spiral_database_identity.MAX_METADATA_ENTRY_BYTES``, 8,192 bytes), so an
+    (``spiraldb_keyed.identity.MAX_METADATA_ENTRY_BYTES``, 8,192 bytes), so an
     8,192-character component is valid here, round-trips through the chunked manifest,
-    and is refused by ``spiral_database_identity.table_identity_metadata``.
+    and is refused by ``spiraldb_keyed.identity.table_identity_metadata``.
 
     Args:
         path: The store's base path followed by its record path.

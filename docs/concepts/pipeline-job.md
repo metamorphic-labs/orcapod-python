@@ -277,9 +277,9 @@ refused. PostgreSQL also refuses column names and explicit table identifiers lon
 63 bytes, which it would truncate (`UnstorableTableNameError` for a table).
 SQLite and PostgreSQL stores generate table names within 63 bytes from the node's
 path, using a readable hint and a digest of the full path. A database on
-`SpiralDBConnector` refuses every write (`SpiralDBWriteNotSupportedError`) unless it is opened
-writable, `SpiralDBConnector(..., writable=True)`: see
-[SpiralDB as a Job's Database](spiraldb-database.md). The full list,
+`SpiralDBKeyedConnector` refuses every write (`SpiralDBWriteNotSupportedError`) unless it is opened
+writable, `SpiralDBKeyedConnector(..., writable=True)`: see
+[Keyed SpiralDB as a Job's Database](spiraldb-keyed-database.md). The full list,
 type by type, is [Data types per database](../reference/database-types.md).
 
 Orcapod's own stored tables hold such columns. A function node's result table holds

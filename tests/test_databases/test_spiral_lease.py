@@ -10,10 +10,10 @@ import pyarrow as pa
 import pytest
 
 from orcapod.databases import spiraldb_lease
-from orcapod.databases.spiraldb_connector import SpiralDBConnector
+from orcapod.databases.spiraldb_keyed.connector import SpiralDBKeyedConnector
 from orcapod.databases.spiraldb_lease import (
-    LeaseBusyError,
     Lease,
+    LeaseBusyError,
     LeaseError,
     acquire,
     check,
@@ -526,7 +526,7 @@ def test_numbered_lease_tables_are_hidden_but_database_tables_are_visible(
     _ = client.project(_PROJECT).create_keyed_table(_DATASET, lookalike, key_schema)
 
     monkeypatch.setattr(fake, "list_page_size", 1)
-    with SpiralDBConnector(_PROJECT, dataset=_DATASET) as connector:
+    with SpiralDBKeyedConnector(_PROJECT, dataset=_DATASET) as connector:
         assert connector.get_table_names() == sorted([*names, lookalike])
         for name in [*names, lookalike]:
             assert connector.lookup_table(name).key_columns == ["id"]
@@ -558,7 +558,7 @@ def test_connector_reserves_generation_names_even_without_a_claim_key(
     """The connector reserves generation names; a non-lease table under one blocks
     acquire and cannot be cleared."""
     name = spiral_lease_table_name(1)
-    with SpiralDBConnector(_PROJECT, dataset=_DATASET) as connector:
+    with SpiralDBKeyedConnector(_PROJECT, dataset=_DATASET) as connector:
         with pytest.raises(ValueError, match="reserved"):
             connector.create_table_if_not_exists(name, [], "id")
         with pytest.raises(ValueError, match="reserved"):
@@ -566,7 +566,7 @@ def test_connector_reserves_generation_names_even_without_a_claim_key(
     table = client.project(_PROJECT).create_keyed_table(
         _DATASET, name, pa.schema([pa.field("id", pa.int64())])
     )
-    with SpiralDBConnector(_PROJECT, dataset=_DATASET) as connector:
+    with SpiralDBKeyedConnector(_PROJECT, dataset=_DATASET) as connector:
         assert connector.get_table_names() == []
         with pytest.raises(ValueError, match="reserved"):
             _ = connector.lookup_table(name)
@@ -596,7 +596,7 @@ def test_listing_skips_generations_without_any_sdk_table_opens(
 
     monkeypatch.setattr(fake.FakeClient, "keyed_table_by_id", unexpected_open)
     monkeypatch.setattr(fake.FakeClient, "keyed_table", unexpected_open)
-    with SpiralDBConnector(_PROJECT, dataset=_DATASET) as connector:
+    with SpiralDBKeyedConnector(_PROJECT, dataset=_DATASET) as connector:
         assert connector.get_table_names() == [name]
 
 

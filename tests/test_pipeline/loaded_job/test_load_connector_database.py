@@ -26,14 +26,14 @@ from orcapod.databases import (
     ConnectorArrowDatabase,
     DeltaTableDatabase,
     PostgreSQLConnector,
-    SpiralDBConnector,
+    SpiralDBKeyedConnector,
     SQLiteConnector,
 )
 from orcapod.pipeline.serialization import SOURCE_REGISTRY
 from orcapod.sources import ArrowTableSource
 from tests.test_databases import fake_spiral_sdk
 
-KINDS = ("sqlite", "postgresql", "spiraldb")
+KINDS = ("sqlite", "postgresql", "spiraldb_keyed")
 MARKER = "marker-in-dsn"
 
 
@@ -52,7 +52,7 @@ class Databases:
             return ConnectorArrowDatabase(
                 PostgreSQLConnector(f"postgresql://u:{MARKER}@h/{name}")
             )
-        return ConnectorArrowDatabase(SpiralDBConnector(name))
+        return ConnectorArrowDatabase(SpiralDBKeyedConnector(name))
 
 
 @pytest.fixture
@@ -149,6 +149,27 @@ def test_load_without_the_database_names_the_slot_and_what_to_pass(
     assert "Unknown database type" not in message
     # The saved connection is never shown.
     assert MARKER not in message
+
+
+@pytest.mark.parametrize("slot", ["database", "result_database"])
+@pytest.mark.parametrize("supply_connector", [False, True])
+def test_load_refuses_the_retired_connector_type(
+    databases: Databases, tmp_path: Path, slot: str, supply_connector: bool
+) -> None:
+    path = tmp_path / "job.json"
+    _save(path, database=databases.make("sqlite", "a"))
+    supplied = databases.make("spiraldb_keyed", "b")
+    data = json.loads(path.read_text())
+    config = supplied.to_config()
+    config["connector"]["connector_type"] = "spiraldb"
+    data["bindings"][slot] = config
+    path.write_text(json.dumps(data))
+
+    given = {slot: supplied} if supply_connector else {}
+    with pytest.raises(
+        ValueError, match=rf"bindings\.{slot}: .*'spiraldb'.*'spiraldb_keyed'"
+    ):
+        PipelineJob.load(path, **given)
 
 
 def test_legacy_connector_dsn_is_ignored_when_the_database_is_supplied(

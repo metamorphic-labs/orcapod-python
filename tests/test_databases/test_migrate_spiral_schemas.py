@@ -14,8 +14,8 @@ from typing import Any, cast
 import pyarrow as pa
 import pytest
 
-from orcapod.databases import SpiralDBConnector
-from orcapod.databases import spiraldb_schema_table as st
+from orcapod.databases import SpiralDBKeyedConnector
+from orcapod.databases.spiraldb_keyed import schema_table as st
 from orcapod.databases.store_table_names import (
     SPIRAL_LEASE_KEY_PREFIX,
     is_spiral_lease_table_name,
@@ -118,7 +118,7 @@ def args(
     # The reads the dry run makes, with the schemas in place; then they are taken away.
     for dataset in _DATASETS:
         fake.migrate("p", dict.fromkeys(_TABLES, _WRITTEN), dataset)
-        connector = SpiralDBConnector("p", dataset)
+        connector = SpiralDBKeyedConnector("p", dataset)
         for table in described[dataset]["tables"]:
             name = table["row"]["table_name"]
             table["source"] = tool.source_values("p", dataset, name)
@@ -148,7 +148,7 @@ def test_write_then_verify(tool: ModuleType, args: argparse.Namespace) -> None:
     tool.verify(args)
     for dataset in _DATASETS:
         for name in _TABLES:
-            schema = SpiralDBConnector("p", dataset).get_arrow_schema(name)
+            schema = SpiralDBKeyedConnector("p", dataset).get_arrow_schema(name)
             assert schema.metadata == {b"who": b"test"}
             assert not schema.field("v").nullable
             assert schema.field("v").metadata == {b"unit": b"mV"}
@@ -238,7 +238,7 @@ def _legacy_listing(
     )
     opened: list[tuple[str, str]] = []
 
-    class LegacyConnector(SpiralDBConnector):
+    class LegacyConnector(SpiralDBKeyedConnector):
         """The connector of one dataset, serving that dataset's reserved tables."""
 
         def lookup_table(self, table_name: str) -> Any:  # pyright: ignore[reportIncompatibleMethodOverride]  # a stand-in handle
@@ -265,7 +265,8 @@ def _legacy_listing(
         lambda _connector, _project, dataset, name: descriptions[dataset, name],
     )
     monkeypatch.setattr(
-        "orcapod.databases.spiraldb_connector.SpiralDBConnector", LegacyConnector
+        "orcapod.databases.spiraldb_keyed.connector.SpiralDBKeyedConnector",
+        LegacyConnector,
     )
     return plan, opened
 
@@ -418,7 +419,7 @@ def test_the_dry_run_reads_raise_no_keyed_table_deprecation(
     """The dry run's reads of each table go through the connector, which ignores the
     SDK's keyed-table deprecation for its own opens, after an earlier open too."""
     fake.migrate("p", dict.fromkeys(_TABLES, _WRITTEN), "one")
-    connector = SpiralDBConnector("p", "one")
+    connector = SpiralDBKeyedConnector("p", "one")
     _ = connector.lookup_table("trials")  # an earlier open, before the error filter
     with warnings.catch_warnings():
         warnings.simplefilter("error", DeprecationWarning)

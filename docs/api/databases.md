@@ -7,9 +7,9 @@ code. See site/README.md.
 -->
 
 Database backends store pipeline results. The SQLite and PostgreSQL connectors support
-reads and writes through `ConnectorArrowDatabase`. The SpiralDB connector reads, and writes
+reads and writes through `ConnectorArrowDatabase`. `SpiralDBKeyedConnector` reads, and writes
 only when opened writable (`writable=True`, provisional; see
-[SpiralDB as a Job's Database](../concepts/spiraldb-database.md)).
+[Keyed SpiralDB as a Job's Database](../concepts/spiraldb-keyed-database.md)).
 
 **Provisional.** `ExtensionAwareDatabase` is expected to be integrated more closely with
 the underlying database classes (ITL-1539), so its public form may change.
@@ -28,4 +28,4 @@ the underlying database classes (ITL-1539), so its public form may change.
 
 ::: orcapod.databases.PostgreSQLConnector
 
-::: orcapod.databases.SpiralDBConnector
+::: orcapod.databases.SpiralDBKeyedConnector

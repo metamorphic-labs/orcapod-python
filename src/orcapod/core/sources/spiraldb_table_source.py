@@ -83,8 +83,8 @@ from orcapod.core.streams.arrow_table_stream import (
 )
 from orcapod.core.streams.base import check_head_size
 from orcapod.core.streams.view import StreamView, ViewStatus
-from orcapod.databases.spiraldb_connector import (
-    SpiralDBConnector,
+from orcapod.databases.spiraldb_keyed.connector import (
+    SpiralDBKeyedConnector,
     SpiralDBTable,
     SpiralDBTableNotFoundError,
     require_same_process,
@@ -284,7 +284,7 @@ class SpiralDBTableSource(RootSource):
         data_context: Data context governing type conversion and hashing.
         config: OrcaPod configuration.
         overrides: Optional: ``{"server.url": "https://api.spiraldb.dev"}``, the
-            address of the service, passed to ``SpiralDBConnector``.
+            address of the service, passed to ``SpiralDBKeyedConnector``.
         tag_only_columns: Tag columns kept as tags only, not data, exactly as in
             v0.3; ``True`` for all of them. Keyword-only. Every other tag column is
             a data-tag: also a data column of the same name (ITL-1023).
@@ -376,7 +376,7 @@ class SpiralDBTableSource(RootSource):
         self._dataset = dataset
         self._table_name = table_name
         self._overrides = None if overrides is None else dict(overrides)
-        self._connection: SpiralDBConnector | None = None
+        self._connection: SpiralDBKeyedConnector | None = None
         self._connection_lock = Lock()
         # Checks of one source run one at a time: the refusal is the latest's verdict.
         self._check_lock = Lock()
@@ -746,14 +746,14 @@ class SpiralDBTableSource(RootSource):
     # Reading
     # -------------------------------------------------------------------------
 
-    def _connector(self) -> SpiralDBConnector:
+    def _connector(self) -> SpiralDBKeyedConnector:
         """Return the connector owned by this source."""
         require_same_process(self._pid)  # before a lock inherited by a fork
         with self._connection_lock:
             if self._closed:
                 raise RuntimeError("SpiralDBTableSource is closed")
             if self._connection is None:
-                self._connection = SpiralDBConnector(
+                self._connection = SpiralDBKeyedConnector(
                     project_id=self._project_id,
                     dataset=self._dataset,
                     overrides=self._overrides,

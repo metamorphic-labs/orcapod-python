@@ -336,7 +336,7 @@ Change:
 
 - **One list of terms** to `scan_batches` (`(column, operator, value)`, equality included) instead of `where=`
   plus `comparisons=`: one loop, and `Condition.equalities` (one value per column) is no longer how a scan is
-  described. The implemented `SpiralDBConnector.scan_batches` has a PROVISIONAL `where`
+  described. The implemented `SpiralDBKeyedConnector.scan_batches` has a PROVISIONAL `where`
   parameter that takes the `Condition` holding those terms.
 - `check_restriction` calls `check_equality_conditions` for a range bound: call the value check
   (`check_value_for_column`) under a neutral name; its "where names columns..." text stays.

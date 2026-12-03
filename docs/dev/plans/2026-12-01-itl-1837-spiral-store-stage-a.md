@@ -4,7 +4,7 @@ Stage A of using SpiralDB as a job's pipeline and result database (ITL-1446). It
 the still-valid parts of PRs 589 (ITL-1495) and 590 (ITL-1497) onto current `main`, and the
 manifest-in-metadata part of PR 595 (ITL-1498). Those branches were sources to copy from;
 none is merged. Nothing here is public: no way to open a store exists, and
-`SpiralDBConnector` still refuses every write (`SpiralDBWriteNotSupportedError`).
+`SpiralDBKeyedConnector` still refuses every write (`SpiralDBWriteNotSupportedError`).
 
 ## The store format is provisional
 
@@ -33,7 +33,7 @@ keyed tables deprecated: `Client.keyed_table`, `keyed_table_by_id` and
 DeprecationWarning, stacklevel=3)`, so the warning is attributed to the module that calls
 the SDK. 0.16.80 changes nothing else Orcapod uses (it removes the duration types, which
 the store already refuses). Orcapod's only module that opens or creates keyed tables is
-`orcapod.databases.spiraldb_connector` (the schema migration script opens and creates
+`orcapod.databases.spiraldb_keyed.connector` (the schema migration script opens and creates
 through its helpers `_open_keyed_table` and `_create_keyed_table`); before each open or
 creation it puts one filter FIRST in the filter list: action `ignore`, that exact message,
 `DeprecationWarning`, and that module only (`_ignore_keyed_table_deprecation`). First, not
@@ -133,7 +133,7 @@ round trip of every other row in one manifest pass.
 
 ## What is left (later stages of ITL-1446)
 
-Store mode in `SpiralDBConnector` and `ConnectorArrowDatabase` (create on first write, find
+Store mode in `SpiralDBKeyedConnector` and `ConnectorArrowDatabase` (create on first write, find
 by name, the identity and manifest checks, data-context checks, listing for stale layouts),
 the write rules of ITL-1386 for the store, the one-writer lease, the public switch-on with
 save and load, and every table kind end to end.

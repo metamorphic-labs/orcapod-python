@@ -31,10 +31,10 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 
-from orcapod.databases import SpiralDBConnector
-from orcapod.databases import spiraldb_connector as connector_module
-from orcapod.databases import spiraldb_schema_table as st
-from orcapod.databases.spiraldb_connector import SpiralDBTableNotFoundError
+from orcapod.databases import SpiralDBKeyedConnector
+from orcapod.databases.spiraldb_keyed import connector as connector_module
+from orcapod.databases.spiraldb_keyed import schema_table as st
+from orcapod.databases.spiraldb_keyed.connector import SpiralDBTableNotFoundError
 from orcapod.sources import SpiralDBTableSource
 from orcapod.types import Condition, col
 from tests.test_databases import fake_spiral_sdk as fake
@@ -163,9 +163,9 @@ class _Place:
     dataset: str
     overrides: dict[str, str] | None
 
-    def connector(self) -> SpiralDBConnector:
+    def connector(self) -> SpiralDBKeyedConnector:
         """Return a new connector."""
-        return SpiralDBConnector(self.project, self.dataset, self.overrides)
+        return SpiralDBKeyedConnector(self.project, self.dataset, self.overrides)
 
     def source(self, name: str, **options: Any) -> SpiralDBTableSource:
         """Return a source on a table."""
@@ -368,7 +368,7 @@ def test_versions(place: _Place) -> None:
 def test_a_missing_table_and_dataset(place: _Place) -> None:
     with pytest.raises(SpiralDBTableNotFoundError):
         place.connector().lookup_table("absent")
-    missing = SpiralDBConnector(place.project, "absent_dataset", place.overrides)
+    missing = SpiralDBKeyedConnector(place.project, "absent_dataset", place.overrides)
     with pytest.raises(SpiralDBTableNotFoundError):
         missing.lookup_table("absent")
     assert missing.get_table_names() == []

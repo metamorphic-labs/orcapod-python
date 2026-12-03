@@ -39,7 +39,7 @@ pyspiral fake, which gains a scan log.
 |---|---|
 | `tests/test_databases/fake_pyspiral.py` | fake: scan log, lazy batches, `limit` (Phase A); `where`, `asof`, `table_id`, `last_modified_at`, row count (Phase B) |
 | `tests/test_core/sources/test_spiraldb_table_source_streaming.py` | new: streaming behaviour through the public interface |
-| `src/orcapod/databases/spiraldb_connector.py` | Phase B: metadata-only reads and a restricted scan |
+| `src/orcapod/databases/spiraldb_keyed/connector.py` | Phase B: metadata-only reads and a restricted scan |
 | `src/orcapod/core/sources/spiraldb_table_source.py` | Phase B: the source |
 | `docs/concepts/sources.md`, `changelog.d/ITL-186.md`, `design_issues/ITL-186-SP4.md` | Phase B |
 

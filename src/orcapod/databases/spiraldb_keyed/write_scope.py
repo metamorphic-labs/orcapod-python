@@ -1,13 +1,13 @@
 """The writer leases a job run holds on the writable SpiralDB databases it writes
 (ITL-1844).
 
-A writable SpiralDB database (``SpiralDBConnector(..., writable=True)``) has one writer
+A writable SpiralDB database (``SpiralDBKeyedConnector(..., writable=True)``) has one writer
 at a time. A job run (``job.run()``, ``job.run_async()`` or a job node's ``run()``)
 takes the writer lease of every writable dataset it may write (``database_writes``)
 before it checks a source, computes or writes anything, and releases each lease when it
 ends, also when it fails. A second writer is refused when it asks for the lease
 (``LeaseBusyError``), so before it writes. A database write with no lease held is
-refused (``SpiralDBLeaseRequiredError``, raised by ``spiraldb_tables``).
+refused (``SpiralDBLeaseRequiredError``, raised by ``spiraldb_keyed.tables``).
 
 One lease per dataset: several writable connectors on one dataset (a job's database and
 its result database, a cached source's database) share the one lease the run takes. The
@@ -23,10 +23,10 @@ from typing import TYPE_CHECKING, Any
 from orcapod.databases import spiraldb_lease
 
 if TYPE_CHECKING:
-    from orcapod.databases.spiraldb_connector import SpiralDBConnector
+    from orcapod.databases.spiraldb_keyed.connector import SpiralDBKeyedConnector
 
 
-def writable_connectors(databases: Iterable[object]) -> list[SpiralDBConnector]:
+def writable_connectors(databases: Iterable[object]) -> list[SpiralDBKeyedConnector]:
     """The distinct writable SpiralDB connectors under ``databases``, in the order met.
 
     Args:
@@ -39,7 +39,7 @@ def writable_connectors(databases: Iterable[object]) -> list[SpiralDBConnector]:
     from orcapod.databases.connector_arrow_database import ConnectorArrowDatabase
     from orcapod.databases.extension_aware_database import unwrap_database_views
 
-    found: list[SpiralDBConnector] = []
+    found: list[SpiralDBKeyedConnector] = []
     for given in databases:
         database = unwrap_database_views(
             given
@@ -80,7 +80,7 @@ def database_writes(databases: Iterable[object], *, owner: str) -> Iterator[None
             succeeded (the run's writes are committed then; the message says how to
             clear the lease).
     """
-    groups: dict[tuple[str, str, str], list[SpiralDBConnector]] = {}
+    groups: dict[tuple[str, str, str], list[SpiralDBKeyedConnector]] = {}
     for connector in writable_connectors(databases):
         groups.setdefault(connector._writer_lease_key(), []).append(connector)  # pyright: ignore[reportPrivateUsage]  # the lease is taken by this module only
     held: list[tuple[list[Any], Callable[[], None], Callable[[], None]]] = []  # pyright: ignore[reportExplicitAny]  # SpiralDBTables
@@ -120,7 +120,7 @@ def database_writes(databases: Iterable[object], *, owner: str) -> Iterator[None
 
 
 def take_lease(
-    connector: SpiralDBConnector,
+    connector: SpiralDBKeyedConnector,
     owner: str,
     *,
     on_taken: Callable[[Callable[[], None], Callable[[], None]], None] | None = None,
@@ -162,7 +162,7 @@ def take_lease(
     return taken[0]
 
 
-def _tables(connector: SpiralDBConnector) -> Any:  # pyright: ignore[reportExplicitAny]  # SpiralDBTables; a writable connector always has them while open
+def _tables(connector: SpiralDBKeyedConnector) -> Any:  # pyright: ignore[reportExplicitAny]  # SpiralDBTables; a writable connector always has them while open
     tables = connector._writable_tables()  # pyright: ignore[reportPrivateUsage]  # the lease is handed to the database by this module only
     if tables is None:
         raise RuntimeError("not a writable SpiralDB connector")

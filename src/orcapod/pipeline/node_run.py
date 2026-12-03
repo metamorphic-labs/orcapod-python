@@ -27,13 +27,13 @@ from orcapod.errors import (
     OrcapodDatabaseWriteError,
     live_input_cycle_error,
 )
+from orcapod.pipeline.restrictions import restrictions_in_force, source_name
+from orcapod.pipeline.result import StreamsOnRead
 from orcapod.pipeline.run_summary import (
     RunCountingObserver,
     RunSummary,
     run_node_summaries,
 )
-from orcapod.pipeline.restrictions import restrictions_in_force, source_name
-from orcapod.pipeline.result import StreamsOnRead
 from orcapod.utils.database_errors import flush_best_effort
 
 if TYPE_CHECKING:
@@ -400,7 +400,7 @@ def database_write_scope(
     (ITL-1844).
 
     The run may write the databases ``write_scope_databases`` lists. Entered before the
-    run checks its sources (``spiraldb_write_scope.database_writes``). A load-only run
+    run checks its sources (``spiraldb_keyed.write_scope.database_writes``). A load-only run
     whose source check would read an input that computes or delivers is refused first
     (``refuse_unloadable_source_checks``). When no writable
     SpiralDB connector exists in the process, no run can write one: nothing is walked
@@ -419,7 +419,9 @@ def database_write_scope(
     Raises:
         ValueError: As ``refuse_unloadable_source_checks``, for a load-only run.
     """
-    from orcapod.databases.spiraldb_writable_registry import any_writable_connector
+    from orcapod.databases.spiraldb_keyed.writable_registry import (
+        any_writable_connector,
+    )
 
     if load_only:
         # Before any lease is taken or source checked: a load-only run never reads an
@@ -427,7 +429,7 @@ def database_write_scope(
         refuse_unloadable_source_checks(streams)
     if not any_writable_connector():
         return contextlib.nullcontext()
-    from orcapod.databases.spiraldb_write_scope import database_writes
+    from orcapod.databases.spiraldb_keyed.write_scope import database_writes
 
     written = write_scope_databases(streams, load_only=load_only, databases=databases)
     if owner is None:

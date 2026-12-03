@@ -1,4 +1,4 @@
-# SpiralDB as a Job's Database
+# Keyed SpiralDB as a Job's Database
 
 A job can keep everything it stores in a SpiralDB dataset: function results, pipeline
 records, operator caches, cached sources and side-effect logs. Open the dataset as a
@@ -13,23 +13,23 @@ records, operator caches, cached sources and side-effect logs. Open the dataset 
 
 ## Opening the SpiralDB database
 
-`SpiralDBConnector(project_id, dataset, writable=True)` opens one dataset as a writable
+`SpiralDBKeyedConnector(project_id, dataset, writable=True)` opens one dataset as a writable
 SpiralDB database. Wrap it in `ConnectorArrowDatabase` and use it as the job's database, its separate result
 database, or a cached source's database:
 
 <!-- docs-test: skip -->
 ```python
 from orcapod import PipelineJob
-from orcapod.databases import ConnectorArrowDatabase, SpiralDBConnector
+from orcapod.databases import ConnectorArrowDatabase, SpiralDBKeyedConnector
 
 database = ConnectorArrowDatabase(
-    SpiralDBConnector("my-project-123456", "pipeline_results", writable=True)
+    SpiralDBKeyedConnector("my-project-123456", "pipeline_results", writable=True)
 )
 job = PipelineJob(name="experiment", database=database)
 ```
 
 Signing in is spiral-sdk's: the `SPIRAL_*` environment variables, or a saved
-`spiral login`. Without `writable=True`, a `SpiralDBConnector` reads existing keyed tables
+`spiral login`. Without `writable=True`, a `SpiralDBKeyedConnector` reads existing keyed tables
 (a `SpiralDBTableSource`) and writes nothing.
 
 Each stored table is one keyed table of the dataset, named from its path (a readable
@@ -100,7 +100,7 @@ spiraldb_lease.clear(
 ```
 
 `spiral.Client()` connects to the default service. When the job's connector was made
-for another service address (`SpiralDBConnector(..., overrides={"server.url": ...})`),
+for another service address (`SpiralDBKeyedConnector(..., overrides={"server.url": ...})`),
 make the client for that same address, with a sign-in allowed to update the dataset:
 a client of another service does not find the table id. Only the dataset's newest lease
 table can be cleared: any other table id is refused and nothing is written.
@@ -111,24 +111,24 @@ one, also released ones: removing one by hand can let two writers in.
 
 ## Saving and loading a job
 
-A job saved on the SpiralDB database records the connector (`connector_type`, project,
-dataset, the service address and `writable: true`), never a credential. A connector is not rebuilt from
-a saved file: give it again when loading, as for every connector database:
+A job saved on the keyed SpiralDB database records `connector_type: spiraldb_keyed`
+along with the project, dataset, service address and `writable: true`. It saves no
+credentials. Pass the connector again when loading the job:
 
 <!-- docs-test: skip -->
 ```python
 loaded = PipelineJob.load(
     "experiment.json",
     database=ConnectorArrowDatabase(
-        SpiralDBConnector("my-project-123456", "pipeline_results", writable=True)
+        SpiralDBKeyedConnector("my-project-123456", "pipeline_results", writable=True)
     ),
 )
 ```
 
-A job saved on the SpiralDB database is loaded with a writable connector, and one saved
-on a plain
-`SpiralDBConnector` with a plain one: the load refuses the other kind, since the two
-read different tables.
+Use a writable connector for a job saved with `writable=True` and a plain connector
+for a job saved with a plain `SpiralDBKeyedConnector`. The two modes read different
+tables. Loading a job saved with the retired `spiraldb` type raises an error naming
+`spiraldb_keyed`.
 
 ## Limits
 

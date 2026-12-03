@@ -1,11 +1,11 @@
 """The tables of a writable SpiralDB database, one dataset's (ITL-1840).
 
 What ``ConnectorArrowDatabase`` does with the tables of a writable SpiralDB database,
-``SpiralDBConnector(..., writable=True)`` (public and provisional in 0.4.0, ITL-1844).
+``SpiralDBKeyedConnector(..., writable=True)`` (public and provisional in 0.4.0, ITL-1844).
 The design is ``docs/dev/specs/itl-1446-round2-spiral-sdk.md`` (PR 588), section 2,
 carried from PR 595 onto ``main``'s database structure.
 
-- A table's name is computed from its full record path (``spiral_database_identity``); a
+- A table's name is computed from its full record path (``spiraldb_keyed.identity``); a
   table is found by opening that name, never by listing.
 - Its metadata holds its identity record and its manifest (``spiral_database_codec``):
 the record
@@ -28,7 +28,7 @@ the
   (ITL-954).
 
 One writer at a time (ITL-1844): every write needs the dataset's writer lease
-(``spiraldb_lease``), handed in by the run that holds it (``spiraldb_write_scope``) and
+(``spiraldb_lease``), handed in by the run that holds it (``spiraldb_keyed.write_scope``) and
 checked before each write; a write with none is refused
 (``SpiralDBLeaseRequiredError``) before anything is created or written. A first write
 still re-reads the table just before recording it and never overwrites what that read
@@ -47,8 +47,8 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 import orcapod.databases.spiral_database_codec as codec
-import orcapod.databases.spiral_database_identity as identity
-from orcapod.databases.spiral_database_identity import SpiralTableCollisionError
+import orcapod.databases.spiraldb_keyed.identity as identity
+from orcapod.databases.spiraldb_keyed.identity import SpiralTableCollisionError
 from orcapod.databases.store_table_names import require_store_path_domain
 from orcapod.errors import InputValidationError, SpiralDBLeaseRequiredError
 from orcapod.logical_types.canonical_form import (
@@ -215,7 +215,7 @@ class SpiralDBTables:
         # recorded stays what its first write compares with).
         self._now: threading.local = threading.local()
         # The check of the writer lease a run holds for this dataset
-        # (``spiraldb_write_scope``); ``None`` when no run holds one.
+        # (``spiraldb_keyed.write_scope``); ``None`` when no run holds one.
         self._lease_check: Callable[[], None] | None = None
 
     key_column: str = codec.KEY_COLUMN
@@ -701,7 +701,7 @@ class SpiralDBTables:
     # ── writing ──────────────────────────────────────────────────────────────
 
     def hold_lease(self, check: Callable[[], None]) -> None:
-        """Let this dataset be written under a lease a run holds (``spiraldb_write_scope``).
+        """Let this dataset be written under a lease a run holds (``spiraldb_keyed.write_scope``).
 
         Args:
             check: Verifies the lease is still held; raises if it is not.

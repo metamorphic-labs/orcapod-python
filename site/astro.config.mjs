@@ -169,7 +169,7 @@ export default defineConfig({
 						page('Function Pods', 'concepts/function-pods'),
 						page('Data-tags', 'concepts/data-tags'),
 						page('Pipelines and Jobs', 'concepts/pipeline-job'),
-						page('SpiralDB as a Job\'s Database', 'concepts/spiraldb-database'),
+						page('Keyed SpiralDB as a Job\'s Database', 'concepts/spiraldb-keyed-database'),
 						page('Provenance', 'concepts/provenance'),
 						page('Working in Notebooks', 'concepts/notebooks'),
 						page('Your Own Data Types', 'concepts/your-own-data-types'),

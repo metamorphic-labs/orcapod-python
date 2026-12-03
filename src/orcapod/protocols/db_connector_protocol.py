@@ -7,13 +7,13 @@ depend on it, eliminating duplicated connection management and type-mapping logi
 Planned implementations:
     SQLiteConnector     -- PLT-1076 (stdlib sqlite3, zero extra deps)
     PostgreSQLConnector -- PLT-1075 (psycopg3)
-    SpiralDBConnector   -- PLT-1074
+    SpiralDBKeyedConnector   -- PLT-1074
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterator
-from typing import Any, Protocol, TYPE_CHECKING, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from orcapod.types import ColumnInfo
 
@@ -43,7 +43,7 @@ class DBConnectorProtocol(Protocol):
     DB-native type conversion internally.
 
     Planned implementations: ``SQLiteConnector`` (PLT-1076),
-    ``PostgreSQLConnector`` (PLT-1075), ``SpiralDBConnector`` (PLT-1074).
+    ``PostgreSQLConnector`` (PLT-1075), ``SpiralDBKeyedConnector`` (PLT-1074).
     """
 
     # ── Schema introspection ──────────────────────────────────────────────────
@@ -200,7 +200,7 @@ class DBConnectorProtocol(Protocol):
         """Serialize connection configuration to a JSON-compatible dict.
 
         The returned dict must include a ``"connector_type"`` key
-        (e.g., ``"sqlite"``, ``"postgresql"``, ``"spiraldb"``) so that
+        (e.g., ``"sqlite"``, ``"postgresql"``, ``"spiraldb_keyed"``) so that
         a registry helper can dispatch to the correct ``from_config``
         classmethod when deserializing.
         """

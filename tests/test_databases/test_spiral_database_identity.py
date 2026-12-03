@@ -16,9 +16,8 @@ from typing import overload
 import pyarrow as pa
 import pytest
 
-from orcapod.databases import spiral_database_codec
-from orcapod.databases import spiral_database_identity as names
-from orcapod.databases import store_table_names
+from orcapod.databases import spiral_database_codec, store_table_names
+from orcapod.databases.spiraldb_keyed import identity as names
 
 H = "0123456789abcdef" * 4
 RESULT = ("my_fn", H, "v0", "python.function.v1", "rev1", "rdb_v1")

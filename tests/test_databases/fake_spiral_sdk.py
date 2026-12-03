@@ -32,7 +32,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from orcapod.databases.spiraldb_schema_table import SCHEMA_TABLE
+from orcapod.databases.spiraldb_keyed.schema_table import SCHEMA_TABLE
 
 RULES = {
     "missing": "a missing table or dataset: SpiralError 'resource not found: "
@@ -1253,10 +1253,13 @@ def install(root: Path | str):
     """Route Orcapod's SpiralDB calls to the fake, with tables stored under ``root``."""
     with (
         patch.dict(os.environ, {_ROOT_ENV: str(root)}),
-        patch("orcapod.databases.spiraldb_connector.sp", fake_module),
-        patch("orcapod.databases.spiraldb_connector.require_sign_in", lambda: None),
+        patch("orcapod.databases.spiraldb_keyed.connector.sp", fake_module),
         patch(
-            "orcapod.databases.spiraldb_connector._http_get_json", fake_http_get_json
+            "orcapod.databases.spiraldb_keyed.connector.require_sign_in", lambda: None
+        ),
+        patch(
+            "orcapod.databases.spiraldb_keyed.connector._http_get_json",
+            fake_http_get_json,
         ),
     ):
         yield
@@ -1280,7 +1283,7 @@ def migrate(
         dataset: The dataset.
         complete: Whether to write the marker.
     """
-    from orcapod.databases import spiraldb_schema_table as st
+    from orcapod.databases.spiraldb_keyed import schema_table as st
     from orcapod.utils import arrow_utils
 
     store = _store()

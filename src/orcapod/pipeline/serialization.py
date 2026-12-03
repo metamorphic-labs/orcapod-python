@@ -12,8 +12,6 @@ from enum import Enum
 from functools import partial
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
-from orcapod.types import Schema
-from orcapod.types.argument_groups import SymmetricGroup
 from orcapod.logical_types.canonical_form import (
     declaration_form_field,
     declaration_form_schema,
@@ -25,8 +23,9 @@ from orcapod.logical_types.identifier import (
     arrow_type_identifier,
     require_readable,
 )
-
 from orcapod.semantic_types._schema_conversion import arrow_schema_for_types
+from orcapod.types import Schema
+from orcapod.types.argument_groups import SymmetricGroup
 from orcapod.utils.schema_utils import ReservedColumnNameError, require_names_not_system
 
 if TYPE_CHECKING:
@@ -276,9 +275,9 @@ def _build_source_registry() -> dict[str, type]:
     from orcapod.core.sources.derived_source import DerivedSource
     from orcapod.core.sources.dict_source import DictSource
     from orcapod.core.sources.list_source import ListSource
+    from orcapod.core.sources.postgresql_table_source import PostgreSQLTableSource
     from orcapod.core.sources.spiraldb_table_source import SpiralDBTableSource
     from orcapod.core.sources.sqlite_table_source import SQLiteTableSource
-    from orcapod.core.sources.postgresql_table_source import PostgreSQLTableSource
 
     return {
         CSVSource.SOURCE_KIND: CSVSource,
@@ -354,8 +353,7 @@ def _build_data_function_registry() -> dict[str, type]:
     Returns:
         Dict mapping type ID strings to data function classes.
     """
-    from orcapod.core.data_function import PythonDataFunction
-    from orcapod.core.data_function import PYTHON_FUNCTION
+    from orcapod.core.data_function import PYTHON_FUNCTION, PythonDataFunction
 
     return {
         PYTHON_FUNCTION.type_id: PythonDataFunction,
@@ -377,9 +375,9 @@ _observer_registry: dict[str, type[_Observer]] | None = None
 def _get_observer_registry() -> dict[str, type[_Observer]]:
     global _observer_registry
     if _observer_registry is None:
-        from orcapod.pipeline.status_observer import StatusObserver
-        from orcapod.pipeline.logging_observer import LoggingObserver
         from orcapod.pipeline.composite_observer import CompositeObserver
+        from orcapod.pipeline.logging_observer import LoggingObserver
+        from orcapod.pipeline.status_observer import StatusObserver
 
         _observer_registry = {
             "status": StatusObserver,
@@ -507,7 +505,7 @@ def resolve_database_from_config(
 
 
 #: The kinds of connector a message may name.
-_CONNECTOR_KINDS = ("sqlite", "postgresql", "spiraldb")
+_CONNECTOR_KINDS = ("sqlite", "postgresql", "spiraldb_keyed")
 
 
 def saved_database_kind(config: Any) -> str:
@@ -562,9 +560,9 @@ def saved_connector_kind(config: Any) -> str | None:
         config: A saved database configuration, or ``None``.
 
     Returns:
-        ``"sqlite"``, ``"postgresql"`` or ``"spiraldb"``, ``"unknown connector kind"``
-        for anything else the file says, or ``None`` for a database that is not over
-        a connector.
+        ``"sqlite"``, ``"postgresql"`` or ``"spiraldb_keyed"`` for a known connector,
+        ``"unknown connector kind"`` for any other connector, or ``None`` for a database
+        that is not over a connector.
     """
     from orcapod.databases.connector_arrow_database import CONNECTOR_DATABASE_TYPE
 
@@ -585,10 +583,9 @@ def saved_connector_kind(config: Any) -> str | None:
 def spiraldb_saved_config_refusal(config: Any) -> str | None:
     """Why a saved SpiralDB connector configuration is not read, or ``None``.
 
-    A saved SpiralDB connector with a ``store`` key (not an option of this version:
-    ``writable`` is), or a ``writable`` that is not a boolean, is refused whatever
-    database is given, also when none is: ``PipelineJob.load`` checks it before it
-    asks for a missing connector, so an old file is told about ``writable=True``.
+    ``PipelineJob.load`` checks this before asking for a missing connector. It
+    refuses the retired ``spiraldb`` type, configurations with a ``store`` key,
+    and a ``writable`` value that is not a boolean.
 
     Args:
         config: The saved database configuration.
@@ -597,11 +594,26 @@ def spiraldb_saved_config_refusal(config: Any) -> str | None:
         The reason, or ``None`` when the configuration is not a SpiralDB connector's or
         is one this version reads.
     """
-    from orcapod.databases.spiraldb_connector import STORE_KEY_REFUSAL
+    from orcapod.databases.connector_arrow_database import CONNECTOR_DATABASE_TYPE
+    from orcapod.databases.spiraldb_keyed.connector import STORE_KEY_REFUSAL
 
-    if saved_connector_kind(config) != "spiraldb":
+    if not isinstance(config, dict):
         return None
-    saved = cast("dict[str, Any]", cast("dict[str, Any]", config)["connector"])
+    database = cast("dict[str, Any]", config)
+    connector = database.get("connector")
+    if database.get("type") != CONNECTOR_DATABASE_TYPE or not isinstance(
+        connector, dict
+    ):
+        return None
+    saved = cast("dict[str, Any]", connector)
+    kind = saved.get("connector_type")
+    if kind == "spiraldb":
+        return (
+            "saved connector_type 'spiraldb' is unsupported; use 'spiraldb_keyed' "
+            "with SpiralDBKeyedConnector"
+        )
+    if kind != "spiraldb_keyed":
+        return None
     if "store" in saved:
         return STORE_KEY_REFUSAL
     writable = saved.get("writable", False)
@@ -609,7 +621,7 @@ def spiraldb_saved_config_refusal(config: Any) -> str | None:
         return (
             f"the saved SpiralDB connector's 'writable' is {writable!r}; it must be "
             "true or false (writable=True makes a writable SpiralDB database: "
-            "SpiralDBConnector(..., writable=True), saved as 'writable': true)"
+            "SpiralDBKeyedConnector(..., writable=True), saved as 'writable': true)"
         )
     return None
 
@@ -617,7 +629,7 @@ def spiraldb_saved_config_refusal(config: Any) -> str | None:
 def spiraldb_writable_mismatch(config: Any, given: Any) -> str | None:
     """Why a database given at load cannot stand for a saved SpiralDB one, or ``None``.
 
-    A job saved on a writable SpiralDB database (``SpiralDBConnector(...,
+    A job saved on a writable SpiralDB database (``SpiralDBKeyedConnector(...,
     writable=True)``, ITL-1844) is loaded with a writable connector, and one saved on a
     plain SpiralDB connector with a plain one: the two read different tables. The
     project and dataset are not compared (a job may be pointed at a copy). A saved
@@ -634,18 +646,18 @@ def spiraldb_writable_mismatch(config: Any, given: Any) -> str | None:
     """
     from orcapod.databases.connector_arrow_database import ConnectorArrowDatabase
     from orcapod.databases.extension_aware_database import unwrap_database_views
-    from orcapod.databases.spiraldb_connector import SpiralDBConnector
+    from orcapod.databases.spiraldb_keyed.connector import SpiralDBKeyedConnector
 
     if (refusal := spiraldb_saved_config_refusal(config)) is not None:
         return refusal
-    if saved_connector_kind(config) != "spiraldb":
+    if saved_connector_kind(config) != "spiraldb_keyed":
         return None
     saved = cast("dict[str, Any]", cast("dict[str, Any]", config)["connector"])
     given = unwrap_database_views(given)  # a library view over the connector database
     if not isinstance(given, ConnectorArrowDatabase):
         return None
     connector = given._connector  # pyright: ignore[reportPrivateUsage]  # which connector the given database is over
-    if not isinstance(connector, SpiralDBConnector):
+    if not isinstance(connector, SpiralDBKeyedConnector):
         return None
     saved_writable = saved.get("writable", False) is True
     given_writable = connector._writable  # pyright: ignore[reportPrivateUsage]  # whether it opens the dataset as a writable database
@@ -654,7 +666,7 @@ def spiraldb_writable_mismatch(config: Any, given: Any) -> str | None:
     if saved_writable:
         return (
             "the job was saved on a writable SpiralDB database: pass a writable "
-            "connector, SpiralDBConnector(..., writable=True)"
+            "connector, SpiralDBKeyedConnector(..., writable=True)"
         )
     return (
         "the job was saved on a plain SpiralDB connector: pass one without "

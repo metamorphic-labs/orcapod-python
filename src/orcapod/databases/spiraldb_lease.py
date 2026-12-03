@@ -17,7 +17,7 @@ from uuid import uuid4
 
 import pyarrow as pa
 
-from orcapod.databases import spiraldb_connector as sdk
+from orcapod.databases.spiraldb_keyed import connector as sdk
 from orcapod.databases.store_table_names import (
     SPIRAL_LEASE_KEY_PREFIX,
     spiral_lease_key_column,

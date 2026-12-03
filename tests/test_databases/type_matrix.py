@@ -49,7 +49,9 @@ from orcapod.databases import (
     PostgreSQLConnector,
     SQLiteConnector,
 )
-from orcapod.databases.delta_arrow_types import _is_recorded  # pyright: ignore[reportPrivateUsage]
+from orcapod.databases.delta_arrow_types import (
+    _is_recorded,  # pyright: ignore[reportPrivateUsage]
+)
 from orcapod.databases.utils import identity_node
 from orcapod.utils.arrow_utils import normalize_to_large_types
 
@@ -1108,8 +1110,8 @@ The library value types (NumPy, pandas, Polars, torch) are
 
 The databases: `InMemoryArrowDatabase` (in-memory), `DeltaTableDatabase` (Delta), and
 `ConnectorArrowDatabase` over `SQLiteConnector` and `PostgreSQLConnector`. Orcapod reads
-SpiralDB and writes it only as a writable SpiralDB database ([SpiralDB as a Job's
-Database](../concepts/spiraldb-database.md)), not compared here. See [The
+SpiralDB and writes it only as a writable SpiralDB database ([Keyed SpiralDB as a Job's
+Database](../concepts/spiraldb-keyed-database.md)), not compared here. See [The
 database](../concepts/pipeline-job.md#the-database) for how a job uses one.
 
 Some refusals depend on the values or names as well as the type:
