@@ -1,0 +1,274 @@
+"""A saved cache across a derived source's record-id policy change (ITL-1564).
+
+A saved ``CachedSource`` config holds its resolved cache path. A path that followed
+the source's content hash (automatic) follows the rebuilt source's content hash again
+on load, so a derived source rebuilt with the lineage fold opens its own cache, never
+the positional cache an earlier version wrote. A path given explicitly is kept, and a
+cache there holding rows of another record-id policy is refused before anything is
+read or written. A source that cannot be rebuilt (a proxy) still reads the saved path.
+
+The earlier version is reproduced exactly: its automatic path (the content hash it gave
+the derivation below, pinned) and its rows (positional ``row_0``), and its saved config
+(the same keys without ``cache_path_given``).
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pyarrow as pa
+import pytest
+
+from orcapod import PipelineJob
+from orcapod.core.sources import CachedSource, CSVSource, DerivedSource
+from orcapod.core.sources.source_proxy import SourceProxy
+from orcapod.databases import DeltaTableDatabase
+from orcapod.errors import CachedSourceIdMismatchError
+from orcapod.operators import MapData
+
+pytestmark = pytest.mark.filterwarnings("ignore::orcapod.errors.ProvisionalHashWarning")
+
+COPIES = {"k": "k_copy", "l": "l_copy"}
+
+# The content hash the revision before ITL-1564 gave ``_derived`` (default record
+# ids, then positional), and so the automatic cache path it wrote its rows to.
+_PRE_FOLD_CONTENT_HEX = (
+    "6a44c5207ef69d35c6ffd861e0bc8fbb2ac3b0930d8723f94ae1562b83d55713"
+)
+OLD_PATH = ("source", f"node:{_PRE_FOLD_CONTENT_HEX}")
+
+
+def _csv(root: Path) -> CSVSource:
+    path = root / "inputs.csv"
+    if not path.exists():
+        _ = path.write_text("a,k,b,l\n10,1,20,2\n")
+    return CSVSource(
+        str(path),
+        tag_columns=["k", "l"],
+        tag_only_columns=True,
+        record_id_columns=["k", "l"],
+        source_id="inputs",
+    )
+
+
+def _derived(root: Path, **kwargs: Any) -> DerivedSource:
+    return DerivedSource(_csv(root), source_id="stored", tags_as_data=COPIES, **kwargs)
+
+
+def _record_ids(table: pa.Table | None) -> list[str]:
+    assert table is not None
+    (column,) = [c for c in table.column_names if c.startswith("_tag_record_id::")]
+    return [str(value) for value in table[column].to_pylist()]
+
+
+def _read(source: CachedSource) -> list[str]:
+    return _record_ids(source.as_table(columns={"system_tags": True}))
+
+
+def _stored(cache_db: Path, path: tuple[str, ...]) -> list[str]:
+    return _record_ids(
+        DeltaTableDatabase(cache_db).get_all_records(
+            (*path, "sdb_v2"), record_id_column="_record_hash"
+        )
+    )
+
+
+def _write_pre_fold_cache(root: Path, path: tuple[str, ...]) -> None:
+    """The rows the earlier version cached for ``_derived``: positional ids."""
+    positional = _derived(root, record_id_columns=())
+    old = CachedSource(
+        positional, cache_database=DeltaTableDatabase(root / "cache"), cache_path=path
+    )
+    assert _read(old) == ["row_0"]
+
+
+def _pre_fold_config(config: dict[str, Any]) -> dict[str, Any]:
+    """The config the earlier version saved: the old path, no ``cache_path_given``."""
+    old = {k: v for k, v in config.items() if k != "cache_path_given"}
+    old["cache_path"] = list(OLD_PATH)
+    old["inner_source"] = {
+        **old["inner_source"],
+        "content_hash": f"semantic_v1:{_PRE_FOLD_CONTENT_HEX}",
+    }
+    return old
+
+
+def test_the_pinned_path_is_the_derivations_automatic_form(tmp_path: Path) -> None:
+    folded = _derived(tmp_path).cached(DeltaTableDatabase(tmp_path / "cache"))
+    config = folded.to_config()
+    assert config["cache_path_given"] is False
+    assert config["cache_path"][0] == "source"
+    assert folded.content_hash().to_hex() != _PRE_FOLD_CONTENT_HEX
+
+
+def test_a_saved_job_from_before_the_fold_opens_its_own_cache(tmp_path: Path) -> None:
+    """The earlier version cached and saved the job; this version loads it."""
+    _write_pre_fold_cache(tmp_path, OLD_PATH)
+    cache = _derived(tmp_path).cached(DeltaTableDatabase(tmp_path / "cache"))
+    job = PipelineJob(name="consumer", database=DeltaTableDatabase(tmp_path / "db"))
+    with job:
+        _ = MapData({"a": "out"})(cache, label="map")
+    saved = tmp_path / "job.json"
+    job.save(saved)
+    document = json.loads(saved.read_text())
+    bound = document["bindings"]["sources"]["stored"]
+    document["bindings"]["sources"]["stored"] = _pre_fold_config(bound)
+    _ = saved.write_text(json.dumps(document))
+
+    loaded = PipelineJob.load(saved, database=DeltaTableDatabase(tmp_path / "db"))
+    source = loaded.nodes["stored"].bound_source
+    assert isinstance(source, CachedSource)
+    assert source.cache_path[:2] != OLD_PATH
+    ids = _read(source)
+    assert len(ids) == 1 and ids[0].startswith("derived_row_v1:")
+    assert _stored(tmp_path / "cache", OLD_PATH) == ["row_0"]
+
+
+def test_a_cache_config_from_before_the_fold_opens_its_own_cache(
+    tmp_path: Path,
+) -> None:
+    _write_pre_fold_cache(tmp_path, OLD_PATH)
+    current = _derived(tmp_path).cached(DeltaTableDatabase(tmp_path / "cache"))
+    reloaded = CachedSource.from_config(_pre_fold_config(current.to_config()))
+    assert reloaded.cache_path == current.cache_path
+    ids = _read(reloaded)
+    assert len(ids) == 1 and ids[0].startswith("derived_row_v1:")
+    assert _stored(tmp_path / "cache", OLD_PATH) == ["row_0"]
+
+
+def test_an_automatic_path_round_trips(tmp_path: Path) -> None:
+    cache = _derived(tmp_path).cached(DeltaTableDatabase(tmp_path / "cache"))
+    expected = _read(cache)
+    reloaded = CachedSource.from_config(cache.to_config())
+    assert reloaded.cache_path == cache.cache_path
+    assert _read(reloaded) == expected
+
+
+@pytest.mark.parametrize("through_config", [False, True])
+def test_an_explicit_path_holding_another_policys_rows_is_refused(
+    tmp_path: Path, through_config: bool
+) -> None:
+    explicit = ("explicit", "cache")
+    _write_pre_fold_cache(tmp_path, explicit)
+    folded = CachedSource(
+        _derived(tmp_path),
+        cache_database=DeltaTableDatabase(tmp_path / "cache"),
+        cache_path=explicit,
+    )
+    if through_config:
+        config = folded.to_config()
+        assert config["cache_path_given"] is True
+        folded = CachedSource.from_config(config)
+        assert folded.cache_path == (*explicit, "sdb_v2")
+    with pytest.raises(CachedSourceIdMismatchError, match="record-id policy") as caught:
+        _ = folded.as_table()
+    assert "row_0" in str(caught.value)
+    assert "new cache_path" in str(caught.value)
+    with pytest.raises(CachedSourceIdMismatchError):
+        _ = folded.check_for_new_data()
+    assert _stored(tmp_path / "cache", explicit) == ["row_0"]
+
+
+@pytest.mark.parametrize(
+    ("writer", "record_id_columns", "foreign"),
+    [
+        (None, (), "derived_row_v1:"),
+        ((), None, "row_0"),
+        ((), ["k", "l"], "row_0"),
+        (["k", "l"], None, '{"k":1,"l":2}'),
+        (["k", "l"], ["l", "k"], '{"k":1,"l":2}'),
+    ],
+    ids=[
+        "fold-then-position",
+        "position-then-fold",
+        "position-then-keys",
+        "keys-then-fold",
+        "key-order-changed",
+    ],
+)
+def test_each_policy_refuses_the_others_rows(
+    tmp_path: Path, writer: Any, record_id_columns: Any, foreign: str
+) -> None:
+    """Every record-id policy reads only its own rows at one explicit path."""
+    explicit = ("explicit", "cache")
+    _ = CachedSource(
+        _derived(tmp_path, record_id_columns=writer),
+        cache_database=DeltaTableDatabase(tmp_path / "cache"),
+        cache_path=explicit,
+    ).as_table()
+    reader = CachedSource(
+        _derived(tmp_path, record_id_columns=record_id_columns),
+        cache_database=DeltaTableDatabase(tmp_path / "cache"),
+        cache_path=explicit,
+    )
+    with pytest.raises(CachedSourceIdMismatchError) as caught:
+        _ = reader.as_table()
+    assert foreign in str(caught.value)
+
+
+def test_an_explicit_path_of_the_same_policy_reads_its_rows(tmp_path: Path) -> None:
+    explicit = ("explicit", "cache")
+
+    def cache() -> CachedSource:
+        return CachedSource(
+            _derived(tmp_path),
+            cache_database=DeltaTableDatabase(tmp_path / "cache"),
+            cache_path=explicit,
+        )
+
+    first = _read(cache())
+    assert _read(cache()) == first
+    assert _stored(tmp_path / "cache", explicit) == first
+
+
+@pytest.mark.parametrize("pre_fold", [False, True])
+def test_a_cache_only_reconstruction_reads_the_saved_path(
+    tmp_path: Path, pre_fold: bool
+) -> None:
+    """With the origin gone, a proxy stands in and the saved path is read as saved."""
+    if pre_fold:
+        _write_pre_fold_cache(tmp_path, OLD_PATH)
+    cache = _derived(tmp_path).cached(DeltaTableDatabase(tmp_path / "cache"))
+    config = _pre_fold_config(cache.to_config()) if pre_fold else cache.to_config()
+    expected = ["row_0"] if pre_fold else _read(cache)
+    (tmp_path / "inputs.csv").unlink()
+    reloaded = CachedSource.from_config(config)
+    assert isinstance(reloaded.cached_source, SourceProxy)
+    assert reloaded.cache_path == (*config["cache_path"], "sdb_v2")
+    assert reloaded.to_config()["cache_path_given"] is False
+    assert _read(reloaded) == expected
+
+
+@pytest.mark.parametrize("flag", [None, False, True])
+def test_an_ordinary_source_keeps_its_path(tmp_path: Path, flag: bool | None) -> None:
+    """A source with no policy change reads the path it was saved with."""
+    cache = _csv(tmp_path).cached(DeltaTableDatabase(tmp_path / "cache"))
+    expected = _read(cache)
+    config = cache.to_config()
+    if flag is None:
+        del config["cache_path_given"]
+    else:
+        config["cache_path_given"] = flag
+    reloaded = CachedSource.from_config(config)
+    assert reloaded.cache_path == cache.cache_path
+    assert _read(reloaded) == expected
+
+
+def test_a_legacy_explicit_path_with_a_different_hash_stays_fixed(
+    tmp_path: Path,
+) -> None:
+    explicit = ("source", "node:" + "1" * 64)
+    original = CachedSource(
+        _csv(tmp_path),
+        cache_database=DeltaTableDatabase(tmp_path / "cache"),
+        cache_path=explicit,
+    )
+    expected = _read(original)
+    config = original.to_config()
+    del config["cache_path_given"]
+    reloaded = CachedSource.from_config(config)
+    assert reloaded.cache_path == original.cache_path
+    assert reloaded.to_config()["cache_path_given"] is True
+    assert _read(reloaded) == expected

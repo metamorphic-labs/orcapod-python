@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import dataclasses
+import json
+import re
 from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -469,6 +471,32 @@ class DerivedSource(RootSource):
         if self._record_id_columns == ():
             return (*identity, ("record_id_policy", RECORD_ID_POLICY_POSITION))
         return identity
+
+    @override
+    def _foreign_record_id(self, record_ids: pa.ChunkedArray[Any]) -> str | None:
+        """Find an id whose encoding belongs to a different record-id policy.
+
+        This also works for caches written before the fold, which stored no policy
+        metadata. Key identifiers encode their ordered column names as JSON keys.
+        """
+        for record_id in record_ids.unique().to_pylist():
+            if record_id is not None and not self._matches_record_id_policy(record_id):
+                return record_id
+        return None
+
+    def _matches_record_id_policy(self, record_id: str) -> bool:
+        """Match the encoding of the configured record-id policy."""
+        keys = self._record_id_columns
+        if keys is None:
+            return record_id.startswith(f"{DERIVED_ROW_FOLD_LABEL}:")
+        if not keys:
+            return re.fullmatch(r"row_(?:0|[1-9][0-9]*)", record_id) is not None
+        if not record_id.startswith("{"):
+            return False
+        try:
+            return tuple(json.loads(record_id)) == keys
+        except json.JSONDecodeError:
+            return False
 
     # -------------------------------------------------------------------------
     # Serialization

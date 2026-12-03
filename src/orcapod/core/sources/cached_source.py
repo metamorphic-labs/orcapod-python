@@ -163,6 +163,7 @@ class CachedSource(RootSource):
         self._cache_database = cache_database
         self._cache_path_prefix = cache_path_prefix
         self._explicit_cache_path = cache_path
+        self._cache_path_given = cache_path is not None
         self._cached_stream: ArrowTableStream | None = None
         # The wrapped source's modified time when the cache last took in its rows, or
         # last found it had them all (ITL-1102): a check compares it with the wrapped
@@ -192,7 +193,9 @@ class CachedSource(RootSource):
 
         Returns:
             Dict containing the inner source config, cache database config,
-            cache path prefix, and resolved cache path (for cache-only loading).
+            cache path prefix, the resolved cache path (for cache-only loading)
+            and whether that path was given (``cache_path_given``) or follows the
+            source's content hash.
         """
         db_config = self._cache_database.to_config()
         if db_registry is not None:
@@ -211,6 +214,8 @@ class CachedSource(RootSource):
             "cache_path_prefix": list(self._cache_path_prefix),
             # The path without its layout component, as ``cache_path`` takes it.
             "cache_path": list(self._unversioned_cache_path),
+            # An automatic path follows the rebuilt source's content hash on load.
+            "cache_path_given": self._cache_path_given,
             # Note: identity fields (content_hash, pipeline_hash, etc.) intentionally
             # omitted: a cache has its wrapped source's identity, which the inner
             # source's config carries; a proxy for a cache config that cannot be
@@ -251,6 +256,13 @@ class CachedSource(RootSource):
         ``SourceProxy`` preserving the original source's identity.  The
         CachedSource can still serve data from its cache database.
 
+        A cache path given when the cache was built is kept. An automatic path
+        follows the rebuilt source's content hash. Cache-only sources keep the
+        saved path. A change of source id also keeps the saved path so that the
+        source-id check can refuse rows written under the old id. For configs
+        saved before the flag, a path matching the saved hash is inferred to
+        be automatic.
+
         Args:
             config: Dict as produced by ``to_config``.
             db_registry: Optional registry. When ``cache_database`` is a
@@ -261,9 +273,11 @@ class CachedSource(RootSource):
         Returns:
             A new CachedSource constructed from the config.
         """
+        from orcapod.core.sources.source_proxy import SourceProxy
         from orcapod.pipeline.serialization import (
             resolve_database_from_config,
             resolve_source_from_config,
+            saved_source_identifiers,
         )
 
         # An invalid saved config cannot fall back to a proxy that replays its cache.
@@ -290,12 +304,34 @@ class CachedSource(RootSource):
             config["inner_source"], fallback_to_proxy=True, db_registry=db_registry
         )
 
-        return cls(
+        prefix = tuple(config.get("cache_path_prefix", ()))
+        saved_path = tuple(config["cache_path"]) if "cache_path" in config else None
+        identities = dict(saved_source_identifiers(config["inner_source"]))
+        given = config.get("cache_path_given")
+        if given is None:
+            saved_hash = identities.get("content_hash", "")
+            _, separator, digest = saved_hash.partition(":")
+            given = saved_path is not None and (
+                not separator or saved_path != _automatic_cache_path(prefix, digest)
+            )
+        live_source = inner_source
+        while isinstance(live_source, CachedSource):
+            live_source = live_source.cached_source
+        if (
+            not given
+            and not isinstance(live_source, SourceProxy)
+            and identities.get("source_id", inner_source.source_id)
+            == inner_source.source_id
+        ):
+            saved_path = None
+        cache = cls(
             source=inner_source,
             cache_database=cache_db,
-            cache_path_prefix=tuple(config.get("cache_path_prefix", ())),
-            cache_path=tuple(config["cache_path"]) if "cache_path" in config else None,
+            cache_path_prefix=prefix,
+            cache_path=saved_path,
         )
+        cache._cache_path_given = given
+        return cache
 
     # -------------------------------------------------------------------------
     # Identity — delegate to wrapped source
@@ -344,6 +380,13 @@ class CachedSource(RootSource):
         return None
 
     @override
+    def _foreign_record_id(self, record_ids: pa.ChunkedArray[Any]) -> str | None:
+        """Use the policy of the wrapped source whose rows the cache holds."""
+        if isinstance(self._source, RootSource):
+            return self._source._foreign_record_id(record_ids)
+        return None
+
+    @override
     def _identity_pipeline_hash(self, hasher: SemanticHasherProtocol) -> ContentHash:
         """Use the wrapped source's schema guard before inspecting cached structure."""
         if isinstance(self._source, RootSource) and schema_requires_io(
@@ -382,9 +425,8 @@ class CachedSource(RootSource):
         """
         if self._explicit_cache_path is not None:
             return self._explicit_cache_path
-        return self._cache_path_prefix + (
-            "source",
-            f"node:{self._source.content_hash().to_hex()}",
+        return _automatic_cache_path(
+            self._cache_path_prefix, self._source.content_hash().to_hex()
         )
 
     @property
@@ -753,8 +795,23 @@ class CachedSource(RootSource):
                 "cache database), or the reader's version pinned to the one that "
                 "wrote it."
             )
+        if self._explicit_cache_path is not None:
+            self._require_record_id_policy(records)
         if stored_ids:
             self._source_ids_checked = True
+
+    def _require_record_id_policy(self, records: pa.Table) -> None:
+        """Refuse incompatible record identifiers at a fixed path before ingest."""
+        for name in records.column_names:
+            if not name.startswith(constants.SYSTEM_TAG_RECORD_ID_PREFIX):
+                continue
+            foreign = self._foreign_record_id(records.column(name))
+            if foreign is not None:
+                raise CachedSourceIdMismatchError(
+                    f"CachedSource at {'/'.join(self.cache_path)!r} reads "
+                    f"{self.source_id!r}, but its cache holds record id {foreign!r} "
+                    "from another record-id policy. Use a new cache_path for this source."
+                )
 
     def _build_merged_stream(self) -> ArrowTableStream:
         """Ingest live data (if available), then return all cached records.
@@ -965,3 +1022,8 @@ def memoized_polling_content_hash(
     if digest is None:
         digest = stream._content_hash_cache.get(hasher.hasher_id)
     return digest
+
+
+def _automatic_cache_path(prefix: tuple[str, ...], digest: str) -> tuple[str, ...]:
+    """Build the unversioned path for a cache scoped to a source's content hash."""
+    return (*prefix, "source", f"node:{digest}")

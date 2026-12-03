@@ -507,6 +507,14 @@ class RootSource(StreamBase):
         """
         return self._key_columns
 
+    def _foreign_record_id(self, record_ids: pa.ChunkedArray[Any]) -> str | None:
+        """Return a cached record id incompatible with this source, if any.
+
+        Sources that keep the same record-id policy for a given source id rely
+        on the cache's source-id check.
+        """
+        return None
+
     def identity_structure(self) -> Any:
         """Identity from the ``source_id``, the Arrow schema and the key columns.
 
