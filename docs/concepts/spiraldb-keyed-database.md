@@ -26,17 +26,36 @@ def make_job(project_id: str, dataset: str) -> PipelineJob:
     return PipelineJob(name="experiment", database=SpiralDatabase(project_id, dataset))
 ```
 
-Call `make_job` with a project identifier and dataset you can write to.
+Call `make_job` with a project identifier and dataset you can write to, then bind
+the steps the job will run.
 
 <!-- docs-test: skip -->
 ```python
+from orcapod import function_pod
+from orcapod.sources import DictSource
+
+
+@function_pod(output_keys="double")
+def double_reading(reading: int) -> int:
+    return reading * 2
+
+
+readings = DictSource(
+    data=[{"sample_id": "s1", "reading": 3}],
+    tag_columns=["sample_id"],
+    tag_only_columns=True,
+    source_id="readings",
+)
 job = make_job("my-project-123456", "pipeline_results")
+with job:
+    double_reading.pod(readings, label="double")
 ```
 
 Spiral-sdk signs in using the `SPIRAL_*` environment variables or a saved `spiral login`.
 `SpiralDatabase` currently returns a `ConnectorArrowDatabase` backed by
-`SpiralDBKeyedConnector(..., writable=True)` and passes other keyword options, such as
-`overrides`, to the connector. The default backend may change in a later release.
+`SpiralDBKeyedConnector`. It defaults to `writable=True` and passes options such as
+`overrides` to the connector. Use `writable=False` to open the plain keyed layout.
+The default backend may change in a later release.
 Orcapod will announce any change one release ahead. Build the database with the explicit
 connector to choose the keyed backend directly.
 
@@ -61,6 +80,8 @@ several datasets takes their leases one after another, so a dataset whose lease 
 before the refusal may hold a new lease table, released.) The error names the lease's table
 id and who holds it. The lease is refuse-only: the second writer does not wait and never
 takes the lease over, and a lease does not expire.
+
+Run the job with the step bound above and handle a lease refusal at the call site.
 
 <!-- docs-test: skip -->
 ```python

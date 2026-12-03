@@ -5,11 +5,15 @@ from .spiraldb_keyed.connector import SpiralDBKeyedConnector
 
 
 def SpiralDatabase(
-    project_id: str, dataset: str, **connector_options: Any
+    project_id: str,
+    dataset: str,
+    *,
+    writable: bool = True,
+    **connector_options: Any,
 ) -> ConnectorArrowDatabase:
-    """Open a writable SpiralDB database using Orcapod's default backend.
+    """Open a SpiralDB database using Orcapod's default backend.
 
-    The factory sets ``writable=True`` and forwards other keyword arguments,
+    The factory forwards the write mode and other keyword arguments,
     such as ``overrides``, to the keyed connector.
     Saved jobs record the concrete backend and its configuration. The default
     backend may change in a later release, with one release of advance notice.
@@ -17,10 +21,14 @@ def SpiralDatabase(
     Args:
         project_id: SpiralDB project identifier.
         dataset: Dataset within the project.
+        writable: Use the writable database layout. Pass ``False`` for the plain
+            keyed connector's layout.
 
     Returns:
-        A database backed by a writable ``SpiralDBKeyedConnector``.
+        A database backed by a ``SpiralDBKeyedConnector``.
     """
     return ConnectorArrowDatabase(
-        SpiralDBKeyedConnector(project_id, dataset, writable=True, **connector_options)
+        SpiralDBKeyedConnector(
+            project_id, dataset, writable=writable, **connector_options
+        )
     )

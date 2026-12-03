@@ -14,8 +14,10 @@ import json
 import warnings
 import weakref
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
@@ -57,6 +59,7 @@ from orcapod.side_effects import SideEffectPod, sink_pod
 from orcapod.sources import ArrowTableSource
 from orcapod.types import CacheMode, ColumnConfig
 from tests.test_databases import fake_spiral_sdk as fake
+from tests.test_docs._doc_samples import extract_blocks, run_blocks
 
 pytestmark = pytest.mark.filterwarnings("ignore::orcapod.errors.ProvisionalHashWarning")
 
@@ -196,17 +199,18 @@ def _types(table: pa.Table) -> dict[str, pa.DataType]:
     return {f.name: f.type for f in table.schema if f.name not in VOLATILE}
 
 
-def _same_tables(spiral_db: Any, delta: Any) -> None:
+def _same_tables(left: Any, right: Any, *, same_column_order: bool = True) -> None:
     """Same paths, and in each the same rows, apart from the volatile columns."""
-    paths = sorted(spiral_db.list_table_paths())
-    assert paths == sorted(delta.list_table_paths())
+    paths = sorted(left.list_table_paths())
+    assert paths == sorted(right.list_table_paths())
     for path in paths:
-        on_spiral = spiral_db.get_all_records(path)
-        on_delta = delta.get_all_records(path)
-        assert on_spiral is not None and on_delta is not None, path
-        assert on_spiral.schema.names == on_delta.schema.names, path
-        assert _types(on_spiral) == _types(on_delta), path
-        assert _comparable(on_spiral) == _comparable(on_delta), path
+        left_table = left.get_all_records(path)
+        right_table = right.get_all_records(path)
+        assert left_table is not None and right_table is not None, path
+        if same_column_order:
+            assert left_table.schema.names == right_table.schema.names, path
+        assert _types(left_table) == _types(right_table), path
+        assert _comparable(left_table) == _comparable(right_table), path
 
 
 def _run(job: PipelineJob, entry: str, **kwargs: Any) -> Any:
@@ -231,6 +235,28 @@ LEASES = {"sync": 1, "async orchestrator": 1, "run_async": 1, "node run": 2}
 
 
 @pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("writable", [True, False])
+def test_spiral_database_forwards_explicit_write_mode(writable: bool) -> None:
+    overrides = {"server.url": "https://example.invalid"}
+    default = SpiralDatabase("p", "d", overrides=overrides)
+    default_backend = ConnectorArrowDatabase(
+        SpiralDBKeyedConnector("p", "d", overrides=overrides, writable=True)
+    )
+    assert default.to_config() == default_backend.to_config()
+
+    overrides_first = SpiralDatabase("p", "d", overrides=overrides, writable=writable)
+    writable_first = SpiralDatabase("p", "d", writable=writable, overrides=overrides)
+    explicit = ConnectorArrowDatabase(
+        SpiralDBKeyedConnector("p", "d", overrides=overrides, writable=writable)
+    )
+    assert (
+        overrides_first.to_config()
+        == writable_first.to_config()
+        == explicit.to_config()
+    )
+
+
+@pytest.mark.usefixtures("root")
 @pytest.mark.parametrize("entry", ["sync", "run_async"])
 @pytest.mark.parametrize("order", ["as given", "reversed"])
 def test_spiral_database_stores_every_role_like_the_explicit_backend(
@@ -248,6 +274,19 @@ def test_spiral_database_stores_every_role_like_the_explicit_backend(
     assert sorted(path[-1] for path in database.list_table_paths()) == sorted(LAYOUTS)
     _same_tables(database, explicit)
     assert _database_tables("factory") == _database_tables("explicit")
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ["sync", "run_async"])
+def test_spiral_database_storage_is_stable_across_arrangements(entry: str) -> None:
+    original = SpiralDatabase("p", "original")
+    reordered = SpiralDatabase("p", "reordered")
+    _ = _run(_job(original, order="as given"), entry)
+    _ = _run(_job(reordered, order="reversed"), entry)
+
+    assert sorted(path[-1] for path in original.list_table_paths()) == sorted(LAYOUTS)
+    assert _database_tables("original") == _database_tables("reordered")
+    _same_tables(original, reordered, same_column_order=False)
 
 
 @pytest.mark.usefixtures("root")
@@ -362,6 +401,12 @@ def test_spiral_database_job_round_trip_records_the_concrete_backend(
             "overrides": overrides,
             "writable": True,
         }
+    (cache_slot,) = (
+        name
+        for name, config in bindings["sources"].items()
+        if config["source_type"] == "cached"
+    )
+    assert bindings["sources"][cache_slot]["cache_database"] == explicit.to_config()
 
     loaded = PipelineJob.load(
         saved, database=explicit, result_database=explicit_results
@@ -377,6 +422,7 @@ def test_spiral_database_job_round_trip_records_the_concrete_backend(
     recorded = json.loads(saved_again.read_text())["bindings"]
     for slot in ("database", "result_database"):
         assert recorded[slot] == bindings[slot]
+    assert recorded["sources"][cache_slot]["cache_database"] == explicit.to_config()
 
 
 @pytest.mark.usefixtures("root")
@@ -554,6 +600,27 @@ def _held_by_another_writer(dataset: str = "d") -> Callable[[], None]:
         SpiralDBKeyedConnector("p", dataset, writable=True), "another writer"
     )
     return release
+
+
+@pytest.mark.usefixtures("root")
+def test_spiral_database_lease_example_runs_with_a_held_lease() -> None:
+    page = (
+        Path(__file__).resolve().parents[2] / "docs/concepts/spiraldb-keyed-database.md"
+    )
+    setup_and_lease = page.read_text().split("### A lease left behind", 1)[0]
+    blocks = [replace(block, skip=False) for block in extract_blocks(setup_and_lease)]
+    _, release = take_lease(
+        SpiralDBKeyedConnector("my-project-123456", "pipeline_results", writable=True),
+        "another writer",
+    )
+    try:
+        with patch("builtins.print", wraps=print) as printed:
+            results = run_blocks(blocks, str(page))
+        assert all(result["status"] == "passed" for result in results), results
+        printed.assert_called_once()
+        assert isinstance(printed.call_args.args[0], spiraldb_lease.LeaseBusyError)
+    finally:
+        release()
 
 
 @pytest.mark.usefixtures("root")
