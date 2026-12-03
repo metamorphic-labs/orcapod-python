@@ -2611,6 +2611,40 @@ def test_an_ordered_flush_propagates_a_schema_guard_read_failure(
 
 
 @pytest.mark.usefixtures("root")
+def test_an_ordered_flush_propagates_a_lazy_snapshot_open_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A one-shot open failure stops an ordered flush before it appends any rows."""
+    db = ConnectorArrowDatabase(writable_connector())
+    open_by_id = fake.FakeClient.keyed_table_by_id
+    error = fake.SpiralError("could not open the snapshot")
+    attempts: list[str] = []
+
+    def fail_once(
+        client: fake.FakeClient, table_id: str, *, asof: int | None = None
+    ) -> fake.FakeKeyedTable:
+        """Allow subsequent opens so an accidental ordered retry can succeed."""
+        attempts.append(table_id)
+        if len(attempts) == 1:
+            raise error
+        return open_by_id(client, table_id, asof=asof)
+
+    with database_writes([db]):
+        # Keep the manifest and key index in the same scope as the ordered flush.
+        _add(db, rows(["stored"]), flush=True)
+        _add(db, rows(["first", "second"]))
+        with monkeypatch.context() as patched:
+            patched.setattr(fake.FakeClient, "keyed_table_by_id", fail_once)
+            with pytest.raises(fake.SpiralError) as raised:
+                db.flush_result_batch_in_order(RESULT, publish_records=True)
+
+    assert raised.value is error
+    assert len(attempts) == 1
+    assert (stored := _get(ConnectorArrowDatabase(writable_connector()))) is not None
+    assert _record_ids(stored) == [b"stored"]
+
+
+@pytest.mark.usefixtures("root")
 def test_an_ordered_flush_propagates_a_failure_recording_a_new_table(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

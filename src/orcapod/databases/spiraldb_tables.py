@@ -292,7 +292,8 @@ class _LazySnapshot:
         self._open_by_id: Callable[[str], _KeyedTable] = open_by_id
         self._opened: _KeyedTable | None = None
 
-    def _table(self) -> _KeyedTable:
+    def open(self) -> _KeyedTable:
+        """Return the SDK snapshot, opening it by ID on first use."""
         if self._opened is None:
             self._opened = self._open_by_id(self._table_id)
         return self._opened
@@ -305,19 +306,19 @@ class _LazySnapshot:
     @property
     def key_columns(self) -> tuple[str, ...]:
         """Return the key columns, opening the snapshot on first use."""
-        return self._table().key_columns
+        return self.open().key_columns
 
     def schema(self) -> pa.Schema:
         """Return the schema, opening the snapshot on first use."""
-        return self._table().schema()
+        return self.open().schema()
 
     def get_metadata(self) -> dict[str, bytes]:
         """The table's metadata entries, as stored."""
-        return self._table().get_metadata()
+        return self.open().get_metadata()
 
     def set_metadata(self, metadata: dict[str, bytes]) -> None:
         """Record metadata entries (an upsert of the given keys)."""
-        self._table().set_metadata(metadata)
+        self.open().set_metadata(metadata)
 
     def scan(
         self,
@@ -327,11 +328,11 @@ class _LazySnapshot:
         limit: int | None = None,
     ) -> _Scan:
         """A read of the snapshot (``_KeyedTable.scan``)."""
-        return self._table().scan(columns, filter=filter, limit=limit)
+        return self.open().scan(columns, filter=filter, limit=limit)
 
     def append(self, data: pa.Table) -> _KeyedTable:
         """Write rows (``_KeyedTable.append``)."""
-        return self._table().append(data)
+        return self.open().append(data)
 
 
 _Seen = tuple[str, object]
@@ -1545,6 +1546,10 @@ class SpiralDBTables:
         # binary child of a list. Arrow's take copies the physical columns and
         # rebases their children before handing the batch to spiral-sdk 0.16.
         batch = encoded.take(pa.array(range(encoded.num_rows), pa.int64()))
+        # A failed snapshot read must not trigger ordered append retries.
+        if isinstance(table, _LazySnapshot):
+            with self._service_call("open a database table snapshot"):
+                table = table.open()
         # The rows a read kept no longer are the table's, whatever the append does.
         _ = run.rows_by_table.pop(found.table_id, None)
         run.commits += 1  # odd while the append is in flight
