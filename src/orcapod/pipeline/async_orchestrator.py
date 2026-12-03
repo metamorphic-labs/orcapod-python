@@ -906,7 +906,8 @@ def _batch_region(
             # it is wired: streams admit it, and are what it sends; ``None`` (no
             # per-batch snapshot read) keeps it on main's row route, its own
             # ``async_iter_data``.
-            streams = source_node.region_snapshot_batches() if in_batches else None
+            # A source that cannot answer stays there too (``_admitted_snapshot_batches``).
+            streams = _admitted_snapshot_batches(source_node) if in_batches else None
             if streams is not None:
                 region.add(node)
                 snapshots[id(node)] = streams
@@ -924,6 +925,20 @@ def _batch_region(
                 region.add(node)
                 declared[id(node)] = operator_node.arrow_types_declared
     return region, snapshots
+
+
+def _admitted_snapshot_batches(source_node: Any) -> Any:
+    """A source node's snapshot batch streams, asked when the region is decided, or
+    ``None``: the node stays on main's row route.
+
+    A source that cannot answer (a closed source, a failing pin) is left on main's
+    row route rather than stopping the run before any task starts: there its own
+    task reads it and raises, as on main, while the run's other nodes start.
+    """
+    try:
+        return source_node.region_snapshot_batches()
+    except Exception:  # noqa: BLE001  # in doubt: main's row route, whose read raises it
+        return None
 
 
 def _region_buffer_size(buffer_size: int, batch_buffer_size: int) -> int:

@@ -650,6 +650,45 @@ def test_observer_events_keep_mains_invariants(
         )
 
 
+@pytest.mark.parametrize("operator", ["filter", "drop_nulls"])
+def test_an_empty_region_result_over_an_all_null_column_has_the_sync_types(
+    operator: str,
+) -> None:
+    """A region operator that drops every row of a source whose data column holds
+    only nulls: its empty async result has the sync run's columns and types, the
+    column ``large_string`` as the source declares it, never Arrow ``null``. A
+    source refuses a column of Arrow type ``null`` at any depth, so no region input
+    declares one (CodeRabbit on PR #696)."""
+
+    def build() -> PipelineJob:
+        source = DictSource(
+            [
+                {"k": 1, "n": None, "w": 1, "v": "a"},
+                {"k": 2, "n": None, "w": 2, "v": "b"},
+            ],
+            tag_columns=["k", "w"],
+            tag_only_columns=True,
+            source_id="all_null",
+        )
+        job = PipelineJob(name="all_null", database=InMemoryArrowDatabase())
+        with job:
+            selected = source.select_data_columns(["n", "v"], label="selected")
+            if operator == "filter":
+                selected.filter(v="none", label="emptied")
+            else:
+                selected.drop_nulls(["n"], label="emptied")
+        return job
+
+    expected = build()
+    _run(expected, SyncPipelineOrchestrator())
+    got = build()
+    _run(got, AsyncPipelineOrchestrator())
+    table = got.nodes["emptied"].as_table(all_info=True)
+    assert table.num_rows == 0
+    assert table.schema.field("n").type == pa.large_string()
+    assert table.schema.equals(expected.nodes["emptied"].as_table(all_info=True).schema)
+
+
 @pytest.mark.parametrize("buffer_size", [-1, 0, 1, 3, 64])
 def test_region_readers_queue_no_more_than_the_orchestrators_buffer_size(
     monkeypatch: pytest.MonkeyPatch, buffer_size: int

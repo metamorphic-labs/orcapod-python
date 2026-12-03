@@ -31,6 +31,7 @@ from orcapod.core.operators.static_output_pod import (
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream, pending_whole_read
 from orcapod.core.sources import spiraldb_table_source as source_module
 from orcapod.databases import InMemoryArrowDatabase
+from orcapod.errors import SourceCheckFailedWarning
 from orcapod.databases import spiraldb_connector as connector_module
 from orcapod.pipeline import (
     AsyncPipelineOrchestrator,
@@ -42,7 +43,7 @@ from orcapod.core.streams.view import display_name
 from orcapod.pipeline.dag import OrcaDAG
 from orcapod.pipeline.observer import NoOpObserver
 from orcapod.protocols.core_protocols import SourceProtocol, StreamProtocol
-from orcapod.sources import SpiralDBTableSource
+from orcapod.sources import DictSource, SpiralDBTableSource
 from orcapod.types import CacheMode, ColumnConfig, Condition
 from tests.test_databases import fake_spiral_sdk as fake
 
@@ -1787,6 +1788,52 @@ def test_a_failure_to_close_unsent_snapshot_streams_fails_the_source(
         (log.get_all_records(path) or pa.table({})).num_rows
         for path in log.list_table_paths()
     )
+
+
+@pytest.mark.parametrize("read", [["x"], ["x", "y", "blob"]], ids=["one", "all"])
+def test_a_closed_source_fails_in_its_own_task_as_on_main(
+    project: Any, read: list[str]
+) -> None:
+    """A keyed source closed before an async run, beside an independent in-memory
+    branch: as on main, every node's task starts (the closed source's node, its
+    successor and the other branch) and the run raises the source's own error from
+    its node's read, never while the batch region is decided before any task starts
+    (CodeRabbit on PR #696)."""
+    starts: list[str] = []
+
+    class Starts(NoOpObserver):
+        """Records each node's start."""
+
+        def contextualize(self, *identity_path: str) -> "Starts":
+            return self
+
+        def on_node_start(
+            self, node_label: str, node_hash: str, tag_schema: Any = None
+        ) -> None:
+            starts.append(node_label)
+
+    job = PipelineJob(name="j", database=InMemoryArrowDatabase())
+    with job:
+        source = SpiralDBTableSource("p", "wide", tag_only_columns=True)
+        source.select_data_columns(read, label="sx")
+        DictSource(
+            [{"k": 1, "v": 2, "w": 3}, {"k": 2, "v": 4, "w": 5}],
+            tag_columns=["k"],
+            tag_only_columns=True,
+            source_id="other",
+        ).select_data_columns(["v", "w"], label="other_selected")
+    source.close()
+    with (
+        pytest.warns(SourceCheckFailedWarning, match="is closed"),
+        pytest.raises(RuntimeError, match="SpiralDBTableSource is closed"),
+    ):
+        job.run(orchestrator=AsyncPipelineOrchestrator(), observer=Starts())
+    spiral_node = next(
+        label
+        for label, node in job.nodes.items()
+        if node.node_type == "source" and label != "other"
+    )
+    assert {spiral_node, "sx", "other", "other_selected"} <= set(starts)
 
 
 @pytest.mark.parametrize("materialize_results", [True, False])
