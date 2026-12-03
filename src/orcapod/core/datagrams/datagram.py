@@ -221,9 +221,12 @@ class Datagram(ContentIdentifiableBase):
     # A datagram read from a table by ``_rows_of_table`` converts its own row's
     # data values (its one-row ``_data_table``), the first time they are asked for,
     # through a converter shared by its table's rows and prepared on first use
-    # (``arrow_row_converter``). The converter holds no table, so an unread
-    # datagram keeps only its own row's table alive.
-    _row_converter: Callable[[pa.Table], dict[str, DataValue]] | None = None
+    # (``arrow_row_converter``). Keep its owning context so a row can check it
+    # before use. The converter holds no table, so an unread datagram keeps only
+    # its own row's table alive.
+    _row_converter: (
+        tuple[contexts.DataContext, Callable[[pa.Table], dict[str, DataValue]]] | None
+    ) = None
 
     def __init__(
         self,
@@ -504,7 +507,7 @@ class Datagram(ContentIdentifiableBase):
         )
         # Share prepared values only with rows that resolve the same context.
         shared_context: contexts.DataContext | None = None
-        data_values: Callable[[pa.Table], dict[str, DataValue]] | None = None
+        prepared_converter = None
         apart_values: _RowValues | None = None
         apart_schema: Schema | None = None
         rows = _one_row_tables(data_table, *(t for t in optional if t is not None))
@@ -524,7 +527,10 @@ class Datagram(ContentIdentifiableBase):
             if i == 0 and row_contexts is None:
                 shared_context = row.data_context
                 converter = shared_context.type_converter
-                data_values = converter.arrow_row_converter(data_table.schema)
+                prepared_converter = (
+                    shared_context,
+                    converter.arrow_row_converter(data_table.schema),
+                )
                 if apart_table is not None:
                     apart_values = _RowValues(
                         apart_table, converter.arrow_table_to_python_dicts
@@ -534,7 +540,7 @@ class Datagram(ContentIdentifiableBase):
                     )
             use_shared_values = row.data_context is shared_context
             if use_shared_values:
-                row._row_converter = data_values
+                row._row_converter = prepared_converter
             yield _PreparedRow(
                 row,
                 apart_row,
@@ -556,14 +562,19 @@ class Datagram(ContentIdentifiableBase):
         """
         if self._data_dict is None:
             assert self._data_table is not None
-            row_converter = self._row_converter
-            if row_converter is not None:
+            prepared_converter = self._row_converter
+            if (
+                prepared_converter is not None
+                and prepared_converter[0] is self.data_context
+            ):
+                _, row_converter = prepared_converter
                 self._data_dict = row_converter(self._data_table)
-                self._row_converter = None
             else:
                 self._data_dict = self.converter.arrow_table_to_python_dicts(
                     self._data_table
                 )[0]
+            if prepared_converter is not None:
+                self._row_converter = None
         return self._data_dict
 
     def _ensure_data_table(self) -> pa.Table:

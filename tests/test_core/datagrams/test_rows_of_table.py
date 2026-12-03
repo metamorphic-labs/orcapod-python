@@ -797,25 +797,46 @@ def test_rows_with_their_own_contexts_convert_their_own_values() -> None:
     assert datagram_module._RowValues is not None
 
 
+class _PrefixConverter(UniversalTypeConverter):
+    @override
+    def get_arrow_to_python_converter(
+        self, arrow_type: pa.DataType
+    ) -> Callable[[object], object]:
+        if pa.types.is_large_string(arrow_type):
+            return lambda value: f"converted:{value}"
+        return super().get_arrow_to_python_converter(arrow_type)
+
+
+@pytest.mark.parametrize("kind", [Tag, Data])
+def test_unread_row_uses_its_reassigned_context(kind: type[Tag] | type[Data]) -> None:
+    """The first read uses the current context, as in the single-row constructor."""
+    original = contexts.get_default_context()
+    alternate = replace(
+        original,
+        context_key="std:v1:test-other",
+        type_converter=_PrefixConverter(),
+    )
+    table = pa.table({"k": ["a", "b"]})
+    row, unchanged = kind.rows_of(table, original)
+    expected = kind(pa.table({"k": ["a"]}), data_context=original)
+
+    row.data_context = alternate
+    expected.data_context = alternate
+
+    assert row.as_dict() == expected.as_dict() == {"k": "converted:a"}
+    assert unchanged.as_dict() == {"k": "b"}
+
+
 def test_rows_use_their_own_converter_when_the_default_context_changes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A default change between yields applies to the next row and its values."""
 
-    class PrefixConverter(UniversalTypeConverter):
-        @override
-        def get_arrow_to_python_converter(
-            self, arrow_type: pa.DataType
-        ) -> Callable[[object], object]:
-            if pa.types.is_large_string(arrow_type):
-                return lambda value: f"converted:{value}"
-            return super().get_arrow_to_python_converter(arrow_type)
-
     original = contexts.get_default_context()
     alternate = replace(
         original,
         context_key="std:v1:test-other",
-        type_converter=PrefixConverter(),
+        type_converter=_PrefixConverter(),
     )
     current_default = original
     resolve_context = contexts.resolve_context
