@@ -3102,10 +3102,12 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 exc,
                 exc_info=True,
             )
-            ctx_obs.on_data_crash(node_label, tag, data, exc)
             if error_policy == "fail_fast":
+                with keep_run_error(exc, "Observer on_data_crash"):
+                    ctx_obs.on_data_crash(node_label, tag, data, exc)
                 end_node(exc)
                 raise exc
+            ctx_obs.on_data_crash(node_label, tag, data, exc)
 
         def stop(
             tag: TagProtocol,

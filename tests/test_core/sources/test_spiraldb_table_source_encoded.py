@@ -1891,13 +1891,20 @@ def test_the_documented_sample_runs(
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         original = items.as_table()
+        original_version = items.pinned_version
         before = {name: _entries(original, name) for name in ("vector", "embeddings")}
         _rewrite_column([True, True, True], "rate", pa.array([1.0, 1.5, 2.5]))
         assert items.check_for_new_data()
         updated = items.as_table()
+        updated_version = items.pinned_version
+        assert original_version is not None
+        assert updated_version is not None and updated_version > original_version
         for name, entries in before.items():
+            refreshed_entries = _entries(updated, name)
+            assert {entry.version for entry in entries} == {original_version}
+            assert {entry.version for entry in refreshed_entries} == {updated_version}
             assert [entry.content_hash() for entry in entries] == [
-                entry.content_hash() for entry in _entries(updated, name)
+                entry.content_hash() for entry in refreshed_entries
             ]
         refreshed = _run(job, orchestrator).nodes["summarize"]
         result = job.nodes["summarize"].as_table()
@@ -2928,8 +2935,13 @@ def test_a_sync_node_end_observer_cannot_replace_the_hash_failure(
     else:
         entry = _missing_reference(entry)
 
-    class FailsOnEnd(_CountingEvents):
-        """Record the node's end before raising from its observer."""
+    class FailingObserver(_CountingEvents):
+        """Record callbacks before raising from the observer."""
+
+        def on_data_crash(self, node: str, *args: Any, **kwargs: Any) -> None:
+            self.__getattr__("on_data_crash")(node, *args, **kwargs)
+            if node == "pick" and error_policy == "fail_fast":
+                raise RuntimeError("synthetic crash observer failure")
 
         def on_node_end(self, node: str, *args: Any, **kwargs: Any) -> None:
             super().on_node_end(node, *args, **kwargs)
@@ -2937,7 +2949,7 @@ def test_a_sync_node_end_observer_cannot_replace_the_hash_failure(
                 raise RuntimeError("synthetic node-end observer failure")
 
     job = _picking_job(tmp_path, [entry], [])
-    events = FailsOnEnd()
+    events = FailingObserver()
     expected = RuntimeError if error_policy == "continue" else SpiralDBEntryMissingError
     with pytest.raises(expected) as raised:
         _run_observed(job, "sync", error_policy, events)
@@ -2947,10 +2959,10 @@ def test_a_sync_node_end_observer_cannot_replace_the_hash_failure(
             == "Failed to process column 'ref': synthetic scan failure"
         )
         assert isinstance(raised.value.__cause__, ValueError)
-    assert any(
-        "synthetic node-end observer failure" in note
-        for note in getattr(raised.value, "__notes__", [])
-    )
+    notes = getattr(raised.value, "__notes__", [])
+    assert any("synthetic node-end observer failure" in note for note in notes)
+    if error_policy == "fail_fast":
+        assert any("synthetic crash observer failure" in note for note in notes)
     assert events.terminal("pick") == {"0": ["data_crash"]}
     assert events.ends_last("pick")
 
