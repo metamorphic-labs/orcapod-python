@@ -131,6 +131,7 @@ independent slot for each job.
 Pass `read_only=True` to `PipelineJob.load()` to inspect stored results without the
 original function code or source data. This provisional option warns when first used
 in a process. The view refuses `run()` and `run_async()`, including load-only runs.
+Opening the view and reading from it make no writes to any database table.
 
 ```python
 from pathlib import Path
@@ -151,11 +152,13 @@ with TemporaryDirectory() as directory:
 ```
 
 `view.labels` lists every saved label. `view.nodes` holds the stored sources for
-function nodes with a result database and operators with an existing cache. Each
-source reads with the same provenance and row selection as `node.as_source()`.
-`view.unavailable` explains excluded labels, such as source slots and uncached
-operators. Looking up an excluded label raises `KeyError` with that reason. A
-source whose database has no matching rows raises `RuntimeError` when read.
+function nodes with a saved run key and a result database and operators with an
+existing cache. The sources preserve the identity, Arrow schemas, provenance and
+row selection of `node.as_source()` and can feed another job.
+`view.unavailable` explains excluded labels, such as source slots, functions with
+no saved run key and uncached operators. Looking up an excluded label raises
+`KeyError` with that reason. A source whose database has no matching rows raises
+`RuntimeError` when read.
 Pass the original database instance for in-memory results and supply connector
 databases explicitly. A saved Delta database can be reopened from its configuration.
 

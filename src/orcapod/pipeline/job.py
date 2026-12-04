@@ -2387,7 +2387,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 database (a warning says what to pass) rather than the job's own
                 ``_result`` location, which holds none of their results.
             read_only: Open the provisional stored source view without restoring
-                original source bindings or operator implementations.
+                original source bindings or operator implementations. Opening the
+                view and reading its sources make no writes to database tables.
 
         Returns:
             A ``PipelineJob`` by default, or a ``SourceOnlyPipelineJob`` when

@@ -5,15 +5,14 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Never
+from typing import Never
 
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.nodes.source_node import SourceJobNode
+from orcapod.core.sources.derived_source import DerivedSource
+from orcapod.core.sources.source_ids import derived_source_job_path
 from orcapod.utils.provisional import warn_provisional_use
-
-if TYPE_CHECKING:
-    from orcapod.core.sources.derived_source import DerivedSource
 
 
 class _StoredSources(Mapping[str, "DerivedSource"]):
@@ -68,12 +67,20 @@ class SourceOnlyPipelineJob:
         )
         sources: dict[str, DerivedSource] = {}
         unavailable: dict[str, str] = {}
+        path_error = None
+        try:
+            derived_source_job_path(name)
+        except ValueError as exc:
+            path_error = str(exc)
         for label, node in nodes.items():
             if isinstance(node, (FunctionJobNode, OperatorJobNode)):
                 try:
                     reason = node._stored_source_unavailable_reason()  # pyright: ignore[reportPrivateUsage]  # stored source availability
+                    reason = reason or path_error
                     if reason is None:
-                        sources[label] = node.as_source(_source_only=True)
+                        sources[label] = DerivedSource(
+                            origin=node, config=node.orcapod_config, _source_only=True
+                        )
                         continue
                 except Exception as exc:
                     exc.add_note(f"Opening stored results of node {label!r}.")

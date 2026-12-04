@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 import json
 import subprocess
 import sys
@@ -14,7 +15,9 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from orcapod import PipelineJob, SourceOnlyPipelineJob, function_pod
+from orcapod import PipelineJob, SourceNode, SourceOnlyPipelineJob, function_pod
+from orcapod.core.nodes.function_node import FunctionJobNode
+from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.databases import (
     ConnectorArrowDatabase,
     DeltaTableDatabase,
@@ -25,7 +28,7 @@ from orcapod.databases import (
 from orcapod.errors import ProvisionalHashWarning
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.sources import ArrowTableSource, CSVSource, DerivedSource
-from orcapod.types import CacheMode
+from orcapod.types import CacheMode, Schema
 from orcapod.utils.provisional import reset_provisional_use_warnings
 from tests.test_databases import fake_spiral_sdk
 
@@ -302,3 +305,254 @@ with pa.ipc.open_file(sys.argv[2]) as reader:
         check=True,
         timeout=60,
     )
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="ITL-1967: loading creates a missing Delta root",
+)
+def test_delta_missing_root_stays_missing(tmp_path: Path) -> None:
+    root = tmp_path / "cache"
+    job = PipelineJob(name=("example", "report"), database=DeltaTableDatabase(root))
+    with job:
+        _source().select_data_columns(("x", "y"), label="selection")
+    saved = tmp_path / "job.json"
+    job.save(saved)
+    root.rmdir()
+    PipelineJob.load(saved, read_only=True)
+    assert not root.exists()
+
+
+@pytest.mark.parametrize(
+    "tag_order,order",
+    [
+        (("trial", "unit"), ("y", "trial", "x", "unit")),
+        (("unit", "trial"), ("x", "unit", "y", "trial")),
+    ],
+)
+@pytest.mark.parametrize("backend", ["memory", "delta"])
+@pytest.mark.parametrize("plain_tags", [True, ("unit",), ("trial",), ()])
+@pytest.mark.parametrize("async_path", [False, True])
+@pytest.mark.asyncio
+async def test_stored_sources_preserve_arrow_schemas(
+    tmp_path: Path,
+    backend: str,
+    tag_order: tuple[str, ...],
+    order: tuple[str, ...],
+    plain_tags: bool | tuple[str, ...],
+    async_path: bool,
+) -> None:
+    base = _source().as_table()
+    fields = {
+        "unit": pa.field(
+            "unit", pa.large_string(), False, metadata={b"fixture": b"unit"}
+        ),
+        "trial": pa.field("trial", pa.int16(), False),
+        "x": pa.field("x", pa.int32(), False, metadata={b"fixture": b"measure"}),
+        "y": pa.field("y", pa.int8(), False),
+    }
+    schema = pa.schema(
+        [fields[name] for name in order], metadata={b"fixture": b"schema"}
+    )
+    table = base.select(order).cast(schema)
+    source = ArrowTableSource(
+        table, tag_columns=tag_order, tag_only_columns=plain_tags, source_id="input"
+    )
+    db = (
+        InMemoryArrowDatabase()
+        if backend == "memory"
+        else DeltaTableDatabase(tmp_path / "data")
+    )
+    job = PipelineJob("report", database=db)
+    with job:
+        data_tags = [name for name in source.keys()[1] if name in tag_order]
+        source.select_data_columns(("y", *data_tags, "x"), label="cached")
+        summarize.pod(source, label="summary")
+    cached = job.nodes["cached"]
+    cached.attach_databases(db.at(*job.name), cache_mode=CacheMode.LOG)
+    result = await job.run_async() if async_path else job.run()
+    assert result.ok
+    saved = tmp_path / "job.json"
+    job.save(saved)
+    view = PipelineJob.load(saved, db, read_only=True)
+    for label in ("cached", "summary"):
+        actual = view.nodes[label]
+        expected = job.nodes[label].as_source()
+        with patch.object(
+            type(db), "get_all_records", side_effect=AssertionError("fetched rows")
+        ):
+            assert actual.content_hash() == expected.content_hash(), label
+            assert actual.pipeline_hash() == expected.pipeline_hash(), label
+            for actual_schema, expected_schema in zip(
+                actual.arrow_schemas, expected.arrow_schemas, strict=True
+            ):
+                assert actual_schema.equals(expected_schema, check_metadata=True), (
+                    label,
+                    actual_schema,
+                    expected_schema,
+                )
+        assert actual.as_table(all_info=True).equals(
+            expected.as_table(all_info=True), check_metadata=True
+        ), label
+        assert set(actual.keys()[0]) & set(actual.keys()[1]) == set(data_tags)
+
+
+def test_unbound_function_is_unavailable(tmp_path: Path) -> None:
+    db = InMemoryArrowDatabase()
+    job = PipelineJob("report", database=db)
+    with job:
+        slot = SourceNode(
+            name="input",
+            tag_schema=Schema({"unit": str, "trial": int}),
+            data_schema=Schema({"x": int, "y": int}),
+        )
+        summarize.pod(slot, label="summary")
+    saved = tmp_path / "job.json"
+    job.save(saved)
+    assert (
+        json.loads(saved.read_text())["run"]["node_job_content_hashes"]["summary"]
+        is None
+    )
+    view = PipelineJob.load(saved, db, read_only=True)
+    assert view.unavailable["summary"] == "no run key was saved for the function"
+    with pytest.raises(KeyError, match="Node 'summary' has no stored results"):
+        _ = view.nodes["summary"]
+    assert "summary" not in view.nodes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored", ["function", "operator"])
+@pytest.mark.parametrize("async_path", [False, True])
+async def test_stored_source_can_feed_another_job(
+    tmp_path: Path, stored: str, async_path: bool
+) -> None:
+    db = InMemoryArrowDatabase()
+    writer = PipelineJob("report", database=db)
+    with writer:
+        base = _source()
+        if stored == "operator":
+            base.select_data_columns(("x", "y"), label="stored")
+        else:
+            summarize.pod(base, label="stored")
+    if stored == "operator":
+        writer.nodes["stored"].attach_databases(
+            db.at(*writer.name), cache_mode=CacheMode.LOG
+        )
+    result = await writer.run_async() if async_path else writer.run()
+    assert result.ok
+    saved = tmp_path / "job.json"
+    writer.save(saved)
+    source = PipelineJob.load(saved, db, read_only=True).nodes["stored"]
+    columns = ("x", "y") if stored == "operator" else ("total", "difference")
+    control = PipelineJob("control", database=db)
+    original_source = writer.nodes["stored"].as_source()
+    with control:
+        original_source.select_data_columns(columns, label="reuse")
+    control_result = await control.run_async() if async_path else control.run()
+    assert control_result.ok
+    assert control.nodes["reuse"].as_table().num_rows == 2
+    reader = PipelineJob("reader", database=db)
+    with reader:
+        source.select_data_columns(tuple(reversed(columns)), label="reuse")
+    summary = await reader.run_async() if async_path else reader.run()
+    assert summary.ok
+    assert reader.nodes["reuse"].as_table().num_rows == 2
+
+    assert source.content_hash() == original_source.content_hash()
+    assert source.pipeline_hash() == original_source.pipeline_hash()
+    assert (
+        reader.nodes["reuse"]
+        .as_table()
+        .equals(control.nodes["reuse"].as_table(), check_metadata=True)
+    )
+
+
+def test_invalid_derived_job_path_is_unavailable(tmp_path: Path) -> None:
+    db = InMemoryArrowDatabase()
+    job = PipelineJob("example:report", database=db)
+    with job:
+        summarize.pod(_source(), label="summary")
+    assert job.run().ok
+    saved = tmp_path / "job.json"
+    job.save(saved)
+
+    assert "summary" in PipelineJob.load(saved, db).nodes
+    view = PipelineJob.load(saved, db, read_only=True)
+    assert set(view.labels) == {"input", "summary"}
+    assert list(view.nodes) == []
+    assert "separator of the default derived source id" in view.unavailable["summary"]
+
+
+@pytest.mark.parametrize("stored", ["function", "operator"])
+def test_view_sources_hide_live_origins(tmp_path: Path, stored: str) -> None:
+    db = InMemoryArrowDatabase()
+    job = PipelineJob("report", database=db)
+    with job:
+        base = _source()
+        if stored == "operator":
+            base.select_data_columns(("x", "y"), label="stored")
+        else:
+            summarize.pod(base, label="stored")
+    node = job.nodes["stored"]
+    if stored == "operator":
+        node.attach_databases(db.at(*job.name), cache_mode=CacheMode.LOG)
+    assert job.run().ok
+    saved = tmp_path / "job.json"
+    job.save(saved)
+
+    assert node.as_source().stored_result_origin is node
+    assert (
+        PipelineJob.load(saved, db, read_only=True).nodes["stored"].stored_result_origin
+        is None
+    )
+
+
+@pytest.mark.parametrize("node_type", [FunctionJobNode, OperatorJobNode])
+def test_as_source_public_signature(
+    node_type: type[FunctionJobNode | OperatorJobNode],
+) -> None:
+    parameters = inspect.signature(node_type.as_source).parameters
+    assert tuple(parameters) == ("self", "tags_as_data", "source_id")
+    assert parameters["source_id"].kind is inspect.Parameter.KEYWORD_ONLY
+
+
+def test_read_only_source_uses_latest_result_per_lineage(tmp_path: Path) -> None:
+    db = InMemoryArrowDatabase()
+
+    def run(changed_x: int) -> PipelineJob:
+        job = PipelineJob("report", database=db)
+        table = _source().as_table()
+        x_field = table.schema.field("x")
+        table = table.set_column(
+            table.column_names.index("x"),
+            x_field,
+            pa.array([changed_x, 6], type=x_field.type),
+        )
+        source = ArrowTableSource(
+            table,
+            tag_columns=("unit", "trial"),
+            tag_only_columns=True,
+            record_id_columns=("unit", "trial"),
+            source_id="input",
+        )
+        with job:
+            summarize.pod(source, label="summary")
+        assert job.run().ok
+        return job
+
+    first = run(4)
+    second = run(9)
+    original = second.nodes["summary"]
+    assert first.nodes["summary"].content_hash() == original.content_hash()
+    records = original.get_all_records(all_info=True)
+    assert records is not None and records.num_rows == 3
+    saved = tmp_path / "job.json"
+    second.save(saved)
+
+    source = PipelineJob.load(saved, db, read_only=True).nodes["summary"]
+    assert _table(source).equals(_table(original.as_source()), check_metadata=True)
+    assert source.as_table().sort_by("unit").to_pylist() == [
+        {"unit": "a", "trial": 2, "total": 10, "difference": 8},
+        {"unit": "b", "trial": 1, "total": 8, "difference": 4},
+    ]

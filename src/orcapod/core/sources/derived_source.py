@@ -437,7 +437,7 @@ class DerivedSource(RootSource):
                 raise ValueError(
                     "record_id_columns is only used together with tags_as_data."
                 )
-        if isinstance(origin, RunHoldingNode):
+        if not source_only and isinstance(origin, RunHoldingNode):
             # Constructing a stored-result source can inspect the live node's
             # schema or hash.
             require_live_source_bindings((origin,))
@@ -473,7 +473,9 @@ class DerivedSource(RootSource):
         # its stored rows again only after it ran again (ITL-1102).
         self._origin_seen: datetime | None = None
         with identity_lock:
-            self._origin_bindings = capture_output_bindings(origin)
+            self._origin_bindings = (
+                () if source_only else capture_output_bindings(origin)
+            )
             self._origin_lineage_version = output_lineage_version()
         self._origin_rebound = False
 
@@ -516,7 +518,7 @@ class DerivedSource(RootSource):
         Returns:
             The identity structure.
         """
-        if not isinstance(self._origin, RootSource):
+        if not self._source_only and not isinstance(self._origin, RootSource):
             require_bound_identity_origin(self._origin)
         self._require_origin_bindings()
         identity = super().identity_structure()
@@ -744,7 +746,9 @@ class DerivedSource(RootSource):
     @property
     def stored_result_origin(self) -> StreamProtocol | None:
         """Return the stored-result node whose live schema and keys this source uses."""
-        return self._origin if self.live_source_inputs is None else None
+        if self._source_only or self.live_source_inputs is not None:
+            return None
+        return self._origin
 
     def _require_origin_bindings(self) -> None:
         """Check the origin before obtaining even cached rows or metadata."""
@@ -754,6 +758,8 @@ class DerivedSource(RootSource):
 
     def _refresh_origin_bindings(self) -> bool:
         """Drop rows from the previous binding and notify this source's readers."""
+        if self._source_only:
+            return False
         if self._origin_lineage_version == output_lineage_version() and not (
             bindings_changed(self._origin_bindings)
         ):
@@ -901,8 +907,39 @@ class DerivedSource(RootSource):
         return schema.empty_table()
 
     def _compute_arrow_schemas(self) -> "tuple[pa.Schema, pa.Schema]":
-        """Return the declared Arrow schemas, including any tag copies as data."""
-        return self._arrow_schemas_from_origin_table(self._empty_origin_table())
+        """Return the declared Arrow schemas with any available stored metadata."""
+        table = self._empty_origin_table()
+        origin = self._origin
+        if self._source_only and not isinstance(origin, RootSource):
+            try:
+                stored = origin._stored_source_schema()  # pyright: ignore[reportPrivateUsage]  # metadata for stored derivation
+                if stored is not None:
+                    stored = without_tag_kind_marks(stored.empty_table()).schema
+                    fields: list[pa.Field[Any]] = []
+                    for field in table.schema:
+                        if field.name in stored.names and (
+                            stored_metadata := stored.field(field.name).metadata
+                        ):
+                            metadata: dict[bytes | str, bytes | str] = {
+                                **stored_metadata
+                            }
+                            field = field.with_metadata(metadata)
+                        fields.append(field)
+                    table = pa.schema(fields).empty_table()
+            except Exception as exc:
+                exc.add_note(f"Reading stored schema of node {origin.label!r}.")
+                raise
+        return self._arrow_schemas_from_origin_table(table)
+
+    @override
+    def _schema_identity(self) -> tuple[ContentHash, ContentHash]:
+        """Use the saved declaration for a stored source's identity."""
+        if self._source_only:
+            return schema_utils.arrow_schema_identity(
+                *self._arrow_schemas_from_origin_table(self._empty_origin_table()),
+                self.data_context,
+            )
+        return super()._schema_identity()
 
     def _arrow_schemas_from_origin(
         self, tags: pa.Schema, data: pa.Schema

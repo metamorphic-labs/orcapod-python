@@ -7,11 +7,14 @@ class exposes stored sources without the binding and execution interface of a jo
 
 The view exposes `name` as the saved name tuple and `labels` as all saved node
 labels in saved order. Its read-only `nodes` mapping contains derived sources for
-function nodes with attached result bindings and operators with an existing cache
-table. Availability uses binding and table metadata. Rows are read on demand.
+function nodes with a saved run key and attached result bindings and operators
+with an existing cache table. Availability uses saved keys, bindings and table
+metadata. Rows are read on demand.
 `unavailable` maps excluded labels to reasons, including source slots, side-effect
-nodes and operators without a cache. Looking up an excluded label in `nodes`
-raises `KeyError` with `Node '<label>' has no stored results: <reason>`.
+nodes, functions with no saved run key and operators without a cache. It also
+explains when a job name cannot form a default derived source ID. Looking up an
+excluded label in `nodes` raises `KeyError` with
+`Node '<label>' has no stored results: <reason>`.
 An unknown label raises `KeyError(label)`. Reading a present source whose store
 has no matching rows raises `RuntimeError` naming the label. Existing schema and
 storage validation failures retain their types and identify the affected label.
@@ -22,8 +25,10 @@ Use the saved job's descriptors and database bindings. Share the existing load
 validation and database overrides, including separate result databases. In this
 mode skip reconstructing original source bindings and operator implementations.
 Function nodes already load without their function. Build each supported value
-through the node's `as_source()` implementation, preserving Arrow schema and
-metadata, provenance, source IDs and the most recent readable row per lineage.
+through the same stored-result derivation as the node's `as_source()`. A stored
+source uses the saved hash and declared schema for its identity and can feed
+another job. Read Arrow field metadata from the stored schema on demand.
+Preserve provenance, source IDs and the most recent readable row per lineage.
 For operator nodes use the existing stored output lookup for the saved run key
 and data context. A matching cache works for both LOG and REPLAY. The saved
 blueprint does not encode the cache mode, so availability comes from the stored
@@ -31,8 +36,10 @@ rows. The saved file format and storage layout stay the same.
 
 `view.run(...)`, `view.run_async(...)` and `view.nodes[label].run()` raise
 `RuntimeError("A source-only pipeline job cannot run")`. The view's run methods
-also refuse `load_only=True`. Source reads perform only stored reads. The view exposes no
-binding or execution graph and never installs stored rows as current-run output.
+also refuse `load_only=True`. Loading and source reads make no writes to any
+table in any database. The view and its sources expose no backing node, binding
+or execution graph and never install stored rows as current-run output. Loading
+can create a missing local Delta directory (ITL-1967).
 Normal loaded jobs continue to show their current run on direct node reads.
 
 ## Provisional API and repository loading
@@ -56,7 +63,9 @@ from the databases named by that definition or the supplied overrides.
   SpiralDB databases. Exercise unavailable nodes on SQLite, whose connector cannot
   store the timestamp in either output layout. Cover LOG and REPLAY, string and tuple job names,
   and at least two tag and two data columns. Compare rows with `all_info=True`
-  and compare Arrow metadata explicitly. Exercise the result database override.
+  and compare Arrow metadata explicitly. Exercise data-tag permutations, multiple
+  versions of a stored lineage, downstream use on both execution paths and the
+  result database override.
 - Save a job and its expected results, remove its function module and source
   data, then load in a fresh subprocess using persistent storage. Compare rows,
   provenance values and Arrow metadata. Verify source and operator factories

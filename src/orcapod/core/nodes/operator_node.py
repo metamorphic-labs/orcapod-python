@@ -2439,6 +2439,12 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
     # DerivedSource
     # ------------------------------------------------------------------
 
+    def _stored_source_schema(self) -> "pa.Schema | None":
+        """Inspect stored field metadata without fetching the operator's rows."""
+        if self._pipeline_database is None:
+            return None
+        return self._pipeline_database.get_table_schema(self._stored_table_path)
+
     def _stored_source_unavailable_reason(self) -> str | None:
         """Return why the node cannot present a stored source, without reading rows."""
         if self._pipeline_database is None:
@@ -2454,7 +2460,6 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         tags_as_data: "Mapping[str, str] | None" = None,
         *,
         source_id: str | None = None,
-        _source_only: bool = False,
     ):
         """Return a DerivedSource backed by the DB records of this node.
 
@@ -2492,7 +2497,6 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             data_context=self.data_context_key,
             config=self.orcapod_config,
             _tags_as_data_route="node.as_source()",
-            _source_only=_source_only,
         )
 
     # ------------------------------------------------------------------
