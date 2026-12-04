@@ -446,12 +446,17 @@ class PipelineRepository:
     ) -> PipelineJob | SourceOnlyPipelineJob:
         """Load a published job with the same rules as `PipelineJob.load`.
 
+        An omitted keyed SpiralDB binding can reuse the repository database when
+        its saved identity identifies the same database and table scope.
+        This applies independently to the job and separate result databases.
+
         Args:
             name: Pipeline name as a string or tuple of name components.
             ver: Publication to load. Defaults to the latest version.
-            read_only: Open the provisional stored source view of the job. A
-                saved separate result database requires an explicit
-                ``result_database`` to expose its function results.
+            read_only: Open the provisional stored source view of the job.
+                Function results in a saved separate database require a live
+                handle, either an explicit ``result_database`` or a matching
+                keyed SpiralDB repository database.
             database: Optional override for the job's database binding.
             result_database: Optional override for the job's result database binding.
 
@@ -484,6 +489,7 @@ class PipelineRepository:
                 database=database,
                 result_database=result_database,
                 read_only=read_only,
+                repository_database=self._database,
             )
         except ValueError as exc:
             exc.add_note(f"Loading pipeline {name!r} at version {ver}.")
