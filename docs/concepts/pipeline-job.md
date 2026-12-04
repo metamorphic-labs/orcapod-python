@@ -144,6 +144,17 @@ with TemporaryDirectory() as directory:
     saved = Path(directory) / "bmi.json"
     job.save(saved)
     view = PipelineJob.load(saved, database=database, read_only=True)
+    print(view)
+    # Read-only job 'bmi' (provisional) — 1 available, 1 unavailable
+    #   See .nodes for stored sources, .unavailable for reasons and .diagram() for the graph.
+    print(view.nodes)
+    # Stored node sources
+    #   'mice' (source) — unavailable (source slots do not store their original data)
+    #   'bmi' (function pod) — available
+    print(view.nodes["bmi"])
+    # Stored results from job 'bmi' · 'bmi' (function pod)
+    #   Tags (subject_id: str)
+    #   Data (bmi: float)
     print(sorted(view.labels))
     # ['bmi', 'mice']
     print(sorted(view.nodes))
@@ -152,7 +163,17 @@ with TemporaryDirectory() as directory:
     # ['mice']
     print(view.nodes["bmi"].as_table().sort_by("subject_id").to_pylist())
     # [{'subject_id': 'mouse_01', 'bmi': 1756.9444444444446}, {'subject_id': 'mouse_02', 'bmi': 2209.9999999999995}]
+    print(view.diagram())
+    # Job 'bmi': 2 nodes
+    #   mice (source)
+    #   bmi (function pod) <- mice
 ```
+
+In a notebook, put `view` or `view.diagram()` at the end of a cell to see the saved
+graph. Select a node to see its schema and whether the view can open its stored
+results. Drawing the diagram does not check the original sources or read any rows.
+Display a stored source such as `view.nodes["bmi"]` to see its columns and the same
+stored-row preview as `head()`.
 
 `view.labels` lists every saved label. `view.nodes` holds the stored sources for
 function nodes with a saved run key and a result database and operators with an

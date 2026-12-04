@@ -13,6 +13,20 @@ from types import GetSetDescriptorType
 from typing import Any
 
 
+_NODE_KIND_TEXT = {
+    "source": "source",
+    "operator": "operator",
+    "function": "function pod",
+    "side_effect_function": "function pod with side effects",
+    "side_effect": "side-effect pod",
+}
+
+
+def node_kind_text(kind: str) -> str:
+    """Return the display name of a node's kind."""
+    return _NODE_KIND_TEXT.get(kind, kind)
+
+
 @dataclass(frozen=True)
 class LabelledSource:
     """A source with an assigned label, as a display names it.

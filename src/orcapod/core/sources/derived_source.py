@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import html
 import json
 import re
 from collections.abc import Collection, Mapping, Sequence
@@ -26,6 +27,7 @@ from orcapod.core.output_bindings import (
     require_current_bindings,
 )
 from orcapod.core.sources.base import RootSource
+from orcapod.core.sources.display_names import node_kind_text
 from orcapod.core.sources.provisional import (
     TagsAsDataRoute,
     warn_provisional_source,
@@ -50,7 +52,7 @@ from orcapod.core.streams.view import (
     ViewStatus,
 )
 from orcapod.databases.delta_arrow_types import ARROW_TYPE_KEY
-from orcapod.errors import InputValidationError, RowIdentifierError
+from orcapod.errors import InputValidationError, RowIdentifierError, type_text
 from orcapod.logical_types.canonical_form import (
     EXTENSION_METADATA_KEY,
     EXTENSION_NAME_KEY,
@@ -745,6 +747,46 @@ class DerivedSource(RootSource):
     # -------------------------------------------------------------------------
     # Stream interface
     # -------------------------------------------------------------------------
+
+    @override
+    def __repr__(self) -> str:
+        """Describe a saved job's stored source without reading its rows."""
+        origin = self._origin
+        if not self._source_only or isinstance(origin, RootSource):
+            return super().__repr__()
+        name = ".".join(origin.job_name or ())
+        header = f"Stored results from job {name!r} · {origin.label!r} ({node_kind_text(origin.node_type)})"
+        try:
+            tags, data = origin.output_schema()
+        except ValueError as error:
+            return f"{header}\n  Schema unavailable ({error})"
+        lines = [header]
+        for group, schema in (("Tags", tags), ("Data", data)):
+            columns = ", ".join(f"{key}: {type_text(tp)}" for key, tp in schema.items())
+            lines.append(f"  {group} ({columns or 'none'})")
+        return "\n".join(lines)
+
+    @override
+    def __str__(self) -> str:
+        """Use the saved source's description when printed."""
+        if self._source_only:
+            return repr(self)
+        return super().__str__()
+
+    @override
+    def _display_name(self) -> str:
+        """Use the saved node label in the notebook preview."""
+        if self._source_only:
+            return self._origin.label
+        return super()._display_name()
+
+    @override
+    def _repr_html_(self) -> str:
+        """Show the saved source's metadata alongside its usual head preview."""
+        preview = super()._repr_html_()
+        if self._source_only:
+            return f"<pre>{html.escape(repr(self))}</pre>{preview}"
+        return preview
 
     def output_schema(
         self,

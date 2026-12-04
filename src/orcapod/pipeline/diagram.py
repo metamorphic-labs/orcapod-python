@@ -4,8 +4,8 @@
 job displayed at the end of a notebook cell shows one. The diagram is made in two steps:
 
 1. A model (``PipelineDiagram.to_dict()``): plain, JSON-able nodes and edges with labels,
-   kinds, schemas and, for a job, each node's run status. It is read without computing
-   anything: each node's ``output_schema()`` (predicted, never computed), its kind and
+   kinds, schemas and either run status or stored-result availability for a job. It is
+   read without computing anything: each node's ``output_schema()``, its kind and
    label, the run state a job node holds in memory and the job's last ``RunSummary``. It
    calls no user function, reads no source and no database, and writes nothing (the
    rule of ``head()`` and the notebook preview).
@@ -39,13 +39,19 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from typing_extensions import override
 
-from orcapod.core.sources.display_names import class_dicts, node_display_names
+from orcapod.core.sources.display_names import (
+    class_dicts,
+    node_display_names,
+    node_kind_text,
+)
 from orcapod.types.provenance import Highlight
 from orcapod.utils.in_development import warn_in_development
 
 if TYPE_CHECKING:
     from orcapod.pipeline.dag import OrcaDAG
+    from orcapod.pipeline.job import PipelineJob
     from orcapod.pipeline.run_summary import NodeRunSummary
+    from orcapod.pipeline.source_only_job import SourceOnlyPipelineJob
 
 __all__ = ["PipelineDiagram"]
 
@@ -60,16 +66,6 @@ class _Drawable(Protocol):
 
     @property
     def dag(self) -> OrcaDAG[Any]: ...
-
-
-# The kind of each ``node_type``, as the diagram writes it.
-_KIND_TEXT: dict[str, str] = {
-    "source": "source",
-    "operator": "operator",
-    "function": "function pod",
-    "side_effect_function": "function pod with side effects",
-    "side_effect": "side-effect pod",
-}
 
 
 @dataclass(frozen=True)
@@ -99,7 +95,7 @@ class _Node:
     @property
     def kind_line(self) -> str:
         """The kind, the detail and the status, as written under the label."""
-        parts = [_KIND_TEXT.get(self.kind, self.kind), self.detail, self.status]
+        parts = [node_kind_text(self.kind), self.detail, self.status]
         return " · ".join(part for part in parts if part)
 
 
@@ -137,13 +133,20 @@ def _schema_pairs(schema: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
     return tuple((name, _type_text(tp)) for name, tp in schema.items())
 
 
-def _node_detail(node: Any) -> str:
+def _node_detail(node: Any, operator_type: type | None) -> str:
     """What the node is beyond its label: a source's class, an operator's or function's name."""
     if node.node_type == "source":
         bound = getattr(node, "bound_source", None)
         return type(bound).__name__ if bound is not None else ""
-    name = _producer_name(node)
-    if name is None:
+    if node.node_type == "operator":
+        name: object = (
+            None
+            if operator_type is None
+            else type.__getattribute__(operator_type, "__name__")
+        )
+    else:
+        name = getattr(getattr(node, "producer", None), "label", None)
+    if not isinstance(name, str):
         return ""
     # A label that is the name, numbered when several steps share it
     # (``SelectDataColumns_2``), says it already.
@@ -152,22 +155,23 @@ def _node_detail(node: Any) -> str:
     return "" if label == name or numbered else name
 
 
-def _producer_name(node: Any) -> str | None:
-    """The operator's class name or the function's name, or ``None``.
-
-    An operator is named by its class, never by its label, which the user chooses
-    (``Join(label="joined")`` is a ``Join``).
-    """
-    producer = getattr(node, "producer", None)
-    if producer is None:
+def _operator_type(node: Any, *, saved: bool) -> type | None:
+    """Read an operator's class without reconstructing a saved operator."""
+    if node.node_type != "operator":
         return None
-    if node.node_type == "operator":
-        return type(producer).__name__
-    name = getattr(producer, "label", None)
-    return name if isinstance(name, str) else None
+    if (producer := getattr(node, "producer", None)) is not None:
+        return type(producer)
+    if saved:
+        from orcapod.pipeline.serialization import OPERATOR_REGISTRY
+
+        config = node._descriptor.get("operator_config")
+        name = config.get("class_name") if isinstance(config, dict) else None
+        if isinstance(name, str):
+            return OPERATOR_REGISTRY.get(name)
+    return None
 
 
-def _collapsible(node: Any) -> bool:
+def _collapsible(operator_type: type | None) -> bool:
     """Whether a node's operator only joins, chooses or renames columns.
 
     ``collapse=True`` folds such a node into the edge it lies on. Decided by the
@@ -186,8 +190,8 @@ def _collapsible(node: Any) -> bool:
         SelectTagColumns,
     )
 
-    return node.node_type == "operator" and isinstance(
-        getattr(node, "producer", None),
+    return operator_type is not None and issubclass(
+        operator_type,
         (
             Join,
             SelectDataColumns,
@@ -216,24 +220,27 @@ def _upstream_labels(node: Any, label_of: Mapping[int, str]) -> list[str | None]
     return [label_of.get(id(stream)) for stream in node.upstreams]
 
 
-def _declared(producer: Any, name: str) -> Any:
+def _declared(operator_type: type, name: str) -> Any:
     """What an operator's class declares, read without running any code of the class.
 
     Args:
-        producer: The operator, or ``None``.
+        operator_type: The operator's class.
         name: The class attribute.
 
     Returns:
         The value the class or its nearest base holds, as stored; ``None`` for none.
     """
-    for namespace in class_dicts(type(producer)):
+    for namespace in class_dicts(operator_type):
         if name in namespace:
             return namespace[name]
     return None
 
 
 def _input_roles(
-    node: Any, upstream_labels: Sequence[str], label_of: Mapping[int, str]
+    node: Any,
+    upstream_labels: Sequence[str],
+    label_of: Mapping[int, str],
+    operator_type: type | None,
 ) -> list[tuple[str, bool]]:
     """A node's inputs, each with whether it only constrains the others (ITL-1455).
 
@@ -244,15 +251,15 @@ def _input_roles(
         node: The node.
         upstream_labels: The labels of the nodes it reads from, in drawing order.
         label_of: The label of each node of the graph, by the node's ``id()``.
+        operator_type: The operator's class, when available.
 
     Returns:
         The label and role of each input, in the order of ``upstream_labels``.
     """
     plain = [(label, False) for label in upstream_labels]
-    if node.node_type != "operator":
+    if operator_type is None:
         return plain
-    producer = getattr(node, "producer", None)
-    positions = _declared(producer, "CONSTRAINING_INPUTS")
+    positions = _declared(operator_type, "CONSTRAINING_INPUTS")
     if type(positions) is not tuple or not positions:
         return plain
     ordered = _upstream_labels(node, label_of)
@@ -335,7 +342,10 @@ def _failed_rows(node: Any) -> int:
 
 
 def _constraint_fact(
-    node: Any, label_of: Mapping[int, str], by_label: Mapping[str, Any]
+    node: Any,
+    label_of: Mapping[int, str],
+    by_label: Mapping[str, Any],
+    operator_type: type,
 ) -> tuple[str, str] | None:
     """What a node's constraining inputs do, from its inputs' predicted tag columns.
 
@@ -343,13 +353,14 @@ def _constraint_fact(
         node: An operator node with a constraining input.
         label_of: The label of each node of the graph, by the node's ``id()``.
         by_label: The nodes, by label.
+        operator_type: The operator's class.
 
     Returns:
         The tags the rows match on, or ``None`` when the operator does not declare that
         it matches on the shared tags, or the columns are not available (a loaded node
         whose saved types cannot be restored).
     """
-    if _declared(node.producer, "CONSTRAINT_MATCHES_SHARED_TAGS") is not True:
+    if _declared(operator_type, "CONSTRAINT_MATCHES_SHARED_TAGS") is not True:
         return None
     try:
         tag_keys = [
@@ -383,29 +394,20 @@ def _topological_labels(
     return order
 
 
-def _is_job(pipeline: _Drawable) -> bool:
-    """Whether the diagram is a job's: decided by the object drawn, not by its nodes.
-
-    An empty compiled job has no nodes, and is still a job.
-    """
-    from orcapod.pipeline.job import PipelineJob
-
-    return isinstance(pipeline, PipelineJob)
-
-
 def _build_model(
-    pipeline: _Drawable,
+    dag: OrcaDAG[Any],
     *,
-    is_job: bool,
+    job: PipelineJob | None,
+    unavailable: Mapping[str, str] | None,
     collapse: bool,
     highlight: Highlight | None = None,
 ) -> tuple[list[_Node], list[_Edge]]:
     """Read a compiled pipeline or job into the model's nodes and edges.
 
     Args:
-        pipeline: A compiled ``Pipeline`` or ``PipelineJob``.
-        is_job: Whether it is a job: its nodes then show their run status, and the
-            job's ``last_run`` gives row counts.
+        dag: The graph of the pipeline or job.
+        job: A runnable job, whose nodes show their run status and row counts.
+        unavailable: The unavailable labels and reasons of a source-only job.
         collapse: Whether to fold the column-choosing, renaming and join operators that
             feed exactly one node into the edges they lie on.
         highlight: The nodes and edges to emphasize, by label. A folded edge is
@@ -414,9 +416,7 @@ def _build_model(
     Returns:
         The nodes in topological order (ties by label) and the edges, sorted.
     """
-    dag = pipeline.dag
-    # A job's ``last_run`` is a property of ``PipelineJob``; read only for a job.
-    last_run = getattr(pipeline, "last_run", None) if is_job else None
+    last_run = job.last_run if job is not None else None
     summaries: Mapping[str, NodeRunSummary] = (
         last_run.nodes if last_run is not None else {}
     )
@@ -432,8 +432,12 @@ def _build_model(
         names.sort()
 
     label_of = {id(node): label for label, node in by_label.items()}
+    operator_types = {
+        label: _operator_type(node, saved=unavailable is not None)
+        for label, node in by_label.items()
+    }
     roles = {
-        label: _input_roles(node, preds[label], label_of)
+        label: _input_roles(node, preds[label], label_of, operator_types[label])
         for label, node in by_label.items()
     }
 
@@ -443,8 +447,8 @@ def _build_model(
         # drawn as data.
         folded = {
             label
-            for label, node in by_label.items()
-            if _collapsible(node)
+            for label, operator_type in operator_types.items()
+            if _collapsible(operator_type)
             and len(succs[label]) == 1
             and not any(constrains for _, constrains in roles[label])
         }
@@ -490,7 +494,7 @@ def _build_model(
     # Every node's status, folded ones too, in topological order: a node's status can
     # depend on the statuses of the nodes it reads from.
     statuses: dict[str, str] = {}
-    if is_job:
+    if job is not None:
         for label in _topological_labels(preds, succs):
             statuses[label] = _job_status(
                 by_label[label], (statuses[upstream] for upstream in preds[label])
@@ -501,7 +505,11 @@ def _build_model(
     for label in shown:
         node = by_label[label]
         summary = summaries.get(label)
-        facts = _run_facts(summary) if is_job else ()
+        facts = _run_facts(summary)
+        if unavailable is not None:
+            reason = unavailable.get(label)
+            state = "available" if reason is None else f"unavailable ({reason})"
+            facts = (("stored results", state),)
         source_text, source_id = source_names.get(label, ("", ""))
         if source_id:
             facts = (("source id", source_id), *facts)
@@ -514,8 +522,11 @@ def _build_model(
             tag_schema, data_schema = {}, {}
             facts = (*facts, ("schema", f"not available: {error}"))
         keeps: tuple[str, str] | None = None
-        if any(constrains for _, constrains in roles[label]):
-            keeps = _constraint_fact(node, label_of, by_label)
+        operator_type = operator_types[label]
+        if operator_type is not None and any(
+            constrains for _, constrains in roles[label]
+        ):
+            keeps = _constraint_fact(node, label_of, by_label, operator_type)
             if keeps is not None:
                 facts = (*facts, keeps)
         steps = list(dict.fromkeys(folded_into.get(label, [])))
@@ -526,7 +537,7 @@ def _build_model(
                 index=index[label],
                 label=label,
                 kind=node.node_type,
-                detail=_node_detail(node),
+                detail=_node_detail(node, operator_type),
                 tag_schema=_schema_pairs(tag_schema),
                 data_schema=_schema_pairs(data_schema),
                 # A highlight shows the provenance question only: no run status.
@@ -1226,7 +1237,7 @@ def _svg(
 
 
 def _table(nodes: Sequence[_Node], inputs: Mapping[int, str]) -> str:
-    """Every node with its inputs, schema and run facts: shown where scripts do not run."""
+    """Every node with its inputs, schema and details, shown without scripts."""
     rows = "".join(
         "<tr>"
         f"<td><b>{_escape(node.text)}</b></td>"
@@ -1375,7 +1386,8 @@ class PipelineDiagram:
     operators, function pods, side-effect pods) and the streams between them. Where the
     notebook runs scripts, the picture can be dragged and zoomed, and selecting a node
     shows its tag and data schema and, for a job, its run status and the last run's row
-    counts. Without scripts the picture and a table of the nodes remain.
+    counts. A read-only job shows stored-result availability in the details panel.
+    Without scripts the picture and a table of the nodes remain.
     ``print`` gives a plain-text listing.
 
     Making a diagram computes nothing: it reads each node's predicted ``output_schema()``,
@@ -1385,7 +1397,7 @@ class PipelineDiagram:
     diagram made in a process issues ``InDevelopmentWarning`` (once per process).
 
     Args:
-        pipeline: A compiled ``Pipeline`` or ``PipelineJob``.
+        pipeline: A compiled pipeline, a runnable job or a read-only loaded job.
         direction: ``"LR"`` lays the graph out left to right, ``"TB"`` top to bottom.
         collapse: Fold the operators that only choose, rename or join columns (joins,
             column selections, drops and maps) and feed exactly one node into the edges
@@ -1408,13 +1420,16 @@ class PipelineDiagram:
 
     def __init__(
         self,
-        pipeline: _Drawable,
+        pipeline: _Drawable | SourceOnlyPipelineJob,
         *,
         direction: Direction = "LR",
         collapse: bool = False,
         max_nodes: int = 400,
         highlight: Highlight | None = None,
     ) -> None:
+        from orcapod.pipeline.job import PipelineJob
+        from orcapod.pipeline.source_only_job import SourceOnlyPipelineJob
+
         if direction not in ("LR", "TB"):
             raise ValueError(f"direction must be 'LR' or 'TB', not {direction!r}")
         if max_nodes < 1:
@@ -1425,8 +1440,15 @@ class PipelineDiagram:
             "PipelineDiagram and the notebook display of a pipeline or job) is in "
             "development: its interface and appearance may change in any release.",
         )
+        job = pipeline if isinstance(pipeline, PipelineJob) else None
+        if isinstance(pipeline, SourceOnlyPipelineJob):
+            dag = pipeline._dag  # pyright: ignore[reportPrivateUsage]  # descriptor-backed graph for rendering
+            unavailable = pipeline.unavailable
+        else:
+            dag = pipeline.dag
+            unavailable = None
         if highlight is not None:
-            labels = {node.label for node in pipeline.dag.nodes()}
+            labels = {node.label for node in dag.nodes()}
             unknown = sorted(
                 {
                     *highlight.nodes,
@@ -1442,21 +1464,30 @@ class PipelineDiagram:
                     "pipeline"
                 )
         self._highlight: Highlight | None = highlight
-        is_job = _is_job(pipeline)
-        self._kind: str = "job" if is_job else "pipeline"
+        self._kind: str = (
+            "job" if job is not None or unavailable is not None else "pipeline"
+        )
         self._name: str = ".".join(pipeline.name)
         self._direction: Direction = direction
         self._max_nodes: int = max_nodes
         self._collapse: bool = collapse
         nodes, edges = _build_model(
-            pipeline, is_job=is_job, collapse=collapse, highlight=highlight
+            dag,
+            job=job,
+            unavailable=unavailable,
+            collapse=collapse,
+            highlight=highlight,
         )
         self._nodes: list[_Node] = nodes
         self._edges: list[_Edge] = edges
         # The other layout, for the notebook's collapse checkbox: kept only when folding
         # changes something. Built from the same read of the graph, computing nothing.
         other_nodes, other_edges = _build_model(
-            pipeline, is_job=is_job, collapse=not collapse, highlight=highlight
+            dag,
+            job=job,
+            unavailable=unavailable,
+            collapse=not collapse,
+            highlight=highlight,
         )
         self._other: tuple[list[_Node], list[_Edge]] | None = (
             None if len(other_nodes) == len(nodes) else (other_nodes, other_edges)
@@ -1484,7 +1515,7 @@ class PipelineDiagram:
         Returns:
             ``{"kind", "name", "title", "nodes", "edges"}``. Each node has ``index``,
             ``label``, ``kind`` (its ``node_type``), ``kind_text``, ``detail``,
-            ``status`` (``""`` for a pipeline), ``tag_schema`` and ``data_schema``
+            ``status`` (``""`` for pipelines and read-only jobs), ``tag_schema`` and ``data_schema``
             (lists of ``[column, type text]``) and ``facts`` (lists of ``[name, text]``);
             a source node whose bound source has an assigned label also has ``text``, the
             name drawn, and the fact ``source id``;
@@ -1523,7 +1554,7 @@ class PipelineDiagram:
                     "index": node.index,
                     "label": node.label,
                     "kind": node.kind,
-                    "kind_text": _KIND_TEXT.get(node.kind, node.kind),
+                    "kind_text": node_kind_text(node.kind),
                     "detail": node.detail,
                     "status": node.status,
                     "tag_schema": [list(pair) for pair in node.tag_schema],

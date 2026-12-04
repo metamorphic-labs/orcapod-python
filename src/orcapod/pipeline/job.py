@@ -2964,7 +2964,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 for descriptor in data["pipeline"]["nodes"].values()
                 if (label := descriptor.get("label")) in job._nodes
             }
-            return SourceOnlyPipelineJob._from_nodes(job.name, saved_order)  # pyright: ignore[reportPrivateUsage]  # loader builds the view
+            return SourceOnlyPipelineJob._from_nodes(job.name, saved_order, job_dag)  # pyright: ignore[reportPrivateUsage]  # loader builds the view
 
         # Restore run metadata (run_block was already parsed earlier in this method)
         status = run_block.get("status", "pending")
