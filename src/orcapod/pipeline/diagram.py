@@ -33,16 +33,19 @@ import importlib.resources
 import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from typing_extensions import override
 
 from orcapod.core.sources.display_names import (
+    SavedSchemaDisplay,
     class_dicts,
     node_display_names,
     node_kind_text,
+    schema_pairs,
+    stored_result_access,
 )
 from orcapod.types.provenance import Highlight
 from orcapod.utils.in_development import warn_in_development
@@ -85,6 +88,7 @@ class _Node:
     asked: str = ""
     shown: str = ""
     keeps: tuple[str, ...] = ()
+    layout_status: str = ""
 
     @property
     def text(self) -> str:
@@ -119,18 +123,6 @@ class _Edge:
 # ---------------------------------------------------------------------------
 # The model, read without computing
 # ---------------------------------------------------------------------------
-
-
-def _type_text(tp: Any) -> str:
-    """A short text for a schema type: ``int``, ``list[float]``, ``str | None``."""
-    if isinstance(tp, type) and not getattr(tp, "__args__", None):
-        return tp.__name__
-    return str(tp).replace("typing.", "")
-
-
-def _schema_pairs(schema: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
-    """A schema's column names and type texts, in schema order."""
-    return tuple((name, _type_text(tp)) for name, tp in schema.items())
 
 
 def _node_detail(node: Any, operator_type: type | None) -> str:
@@ -346,6 +338,7 @@ def _constraint_fact(
     label_of: Mapping[int, str],
     by_label: Mapping[str, Any],
     operator_type: type,
+    saved_schemas: Mapping[str, SavedSchemaDisplay] | None,
 ) -> tuple[str, str] | None:
     """What a node's constraining inputs do, from its inputs' predicted tag columns.
 
@@ -354,6 +347,7 @@ def _constraint_fact(
         label_of: The label of each node of the graph, by the node's ``id()``.
         by_label: The nodes, by label.
         operator_type: The operator's class.
+        saved_schemas: The saved nodes' schema display metadata for a read-only job.
 
     Returns:
         The tags the rows match on, or ``None`` when the operator does not declare that
@@ -365,6 +359,8 @@ def _constraint_fact(
     try:
         tag_keys = [
             tuple(by_label[label].output_schema()[0])
+            if saved_schemas is None
+            else tuple(name for name, _ in saved_schemas[label].tags)
             for label in _upstream_labels(node, label_of)
             if label is not None
         ]
@@ -398,7 +394,7 @@ def _build_model(
     dag: OrcaDAG[Any],
     *,
     job: PipelineJob | None,
-    unavailable: Mapping[str, str] | None,
+    read_only: SourceOnlyPipelineJob | None,
     collapse: bool,
     highlight: Highlight | None = None,
 ) -> tuple[list[_Node], list[_Edge]]:
@@ -407,7 +403,7 @@ def _build_model(
     Args:
         dag: The graph of the pipeline or job.
         job: A runnable job, whose nodes show their run status and row counts.
-        unavailable: The unavailable labels and reasons of a source-only job.
+        read_only: The descriptor-backed view of a read-only job, when drawn.
         collapse: Whether to fold the column-choosing, renaming and join operators that
             feed exactly one node into the edges they lie on.
         highlight: The nodes and edges to emphasize, by label. A folded edge is
@@ -417,6 +413,12 @@ def _build_model(
         The nodes in topological order (ties by label) and the edges, sorted.
     """
     last_run = job.last_run if job is not None else None
+    saved_schemas = (
+        None if read_only is None else read_only._schemas  # pyright: ignore[reportPrivateUsage]  # saved diagram metadata
+    )
+    source_details = (
+        {} if read_only is None else read_only._source_details  # pyright: ignore[reportPrivateUsage]  # saved diagram metadata
+    )
     summaries: Mapping[str, NodeRunSummary] = (
         last_run.nodes if last_run is not None else {}
     )
@@ -433,7 +435,7 @@ def _build_model(
 
     label_of = {id(node): label for label, node in by_label.items()}
     operator_types = {
-        label: _operator_type(node, saved=unavailable is not None)
+        label: _operator_type(node, saved=read_only is not None)
         for label, node in by_label.items()
     }
     roles = {
@@ -506,45 +508,67 @@ def _build_model(
         node = by_label[label]
         summary = summaries.get(label)
         facts = _run_facts(summary)
-        if unavailable is not None:
-            reason = unavailable.get(label)
-            state = "available" if reason is None else f"unavailable ({reason})"
-            facts = (("stored results", state),)
+        if read_only is not None:
+            facts = (
+                (
+                    "stored results",
+                    stored_result_access(read_only.unavailable.get(label)),
+                ),
+            )
         source_text, source_id = source_names.get(label, ("", ""))
         if source_id:
             facts = (("source id", source_id), *facts)
-        try:
-            tag_schema, data_schema = node.output_schema()
-        except ValueError as error:
-            # A loaded node whose saved column types cannot be restored (a class only
-            # the writer registered) refuses to give its schema; the diagram still
-            # draws the graph and says why the columns are missing.
-            tag_schema, data_schema = {}, {}
-            facts = (*facts, ("schema", f"not available: {error}"))
+        if saved_schemas is None:
+            try:
+                tag_schema, data_schema = node.output_schema()
+                tags, data = schema_pairs(tag_schema), schema_pairs(data_schema)
+            except ValueError as error:
+                # A live schema can be unavailable when a saved type cannot be restored.
+                tags, data = (), ()
+                facts = (*facts, ("schema", f"not available: {error}"))
+        else:
+            schema = saved_schemas.get(label)
+            tags, data = ((), ()) if schema is None else (schema.tags, schema.data)
         keeps: tuple[str, str] | None = None
         operator_type = operator_types[label]
         if operator_type is not None and any(
             constrains for _, constrains in roles[label]
         ):
-            keeps = _constraint_fact(node, label_of, by_label, operator_type)
+            keeps = _constraint_fact(
+                node, label_of, by_label, operator_type, saved_schemas
+            )
             if keeps is not None:
                 facts = (*facts, keeps)
         steps = list(dict.fromkeys(folded_into.get(label, [])))
         if steps:
             facts = (*facts, ("folded steps", ", ".join(steps)))
+        detail = (
+            source_details.get(label, "")
+            if read_only is not None and node.node_type == "source"
+            else _node_detail(node, operator_type)
+        )
+        layout_status = ""
+        if read_only is not None and highlight is None:
+            # Reserve the same space as a freshly loaded job. These labels are
+            # inputs to measurement only and never appear in the read-only output.
+            if node.node_type == "source":
+                layout_status = "bound" if detail else "unbound"
+            else:
+                layout_status = "not run"
         nodes.append(
             _Node(
                 index=index[label],
                 label=label,
                 kind=node.node_type,
-                detail=_node_detail(node, operator_type),
-                tag_schema=_schema_pairs(tag_schema),
-                data_schema=_schema_pairs(data_schema),
+                detail=detail,
+                tag_schema=tags,
+                data_schema=data,
                 # A highlight shows the provenance question only: no run status.
                 status="" if highlight is not None else statuses.get(label, ""),
                 facts=facts,
                 shown=source_text,
                 keeps=keeps or (),
+                layout_status=layout_status,
                 highlighted=highlight is not None and label in highlight.nodes,
                 mark="" if highlight is None else highlight.mark(label),
                 asked=highlight.asked_text or "asked here"
@@ -670,6 +694,8 @@ def _kind_lines(node: _Node) -> tuple[str, ...]:
 
 def _node_size(node: _Node) -> tuple[float, float]:
     """A node's width and height: room for its label and its wrapped kind line."""
+    if node.layout_status:
+        node = replace(node, status=node.layout_status)
     return (
         _text_room(node) + 2 * _PAD,
         _NODE_H + _LINE_H * (len(_kind_lines(node)) - 1),
@@ -1443,10 +1469,10 @@ class PipelineDiagram:
         job = pipeline if isinstance(pipeline, PipelineJob) else None
         if isinstance(pipeline, SourceOnlyPipelineJob):
             dag = pipeline._dag  # pyright: ignore[reportPrivateUsage]  # descriptor-backed graph for rendering
-            unavailable = pipeline.unavailable
+            read_only = pipeline
         else:
             dag = pipeline.dag
-            unavailable = None
+            read_only = None
         if highlight is not None:
             labels = {node.label for node in dag.nodes()}
             unknown = sorted(
@@ -1465,7 +1491,7 @@ class PipelineDiagram:
                 )
         self._highlight: Highlight | None = highlight
         self._kind: str = (
-            "job" if job is not None or unavailable is not None else "pipeline"
+            "job" if job is not None or read_only is not None else "pipeline"
         )
         self._name: str = ".".join(pipeline.name)
         self._direction: Direction = direction
@@ -1474,7 +1500,7 @@ class PipelineDiagram:
         nodes, edges = _build_model(
             dag,
             job=job,
-            unavailable=unavailable,
+            read_only=read_only,
             collapse=collapse,
             highlight=highlight,
         )
@@ -1485,7 +1511,7 @@ class PipelineDiagram:
         other_nodes, other_edges = _build_model(
             dag,
             job=job,
-            unavailable=unavailable,
+            read_only=read_only,
             collapse=not collapse,
             highlight=highlight,
         )

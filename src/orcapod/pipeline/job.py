@@ -2587,6 +2587,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             if isinstance(node, SourceNodeBase)
         }
         sources: dict[str, cp.StreamProtocol] = {}
+        saved_source_details: dict[str, str] = {}
         unresolved_sources: dict[str, dict[str, Any]] = {}
         sources_by_config: dict[str, cp.StreamProtocol | None] = {}
         for spec_name, src_config in (
@@ -2612,6 +2613,12 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             except ValueError as exc:
                 raise ValueError(f"{path}: source {spec_name!r}: {exc}") from exc
             if read_only:
+                from orcapod.pipeline.serialization import saved_source_display_class
+
+                if spec_name in slots:
+                    saved_source_details[slots[spec_name].label] = (
+                        saved_source_display_class(src_config)
+                    )
                 continue
             failure: Exception | None = None
             source: cp.StreamProtocol | None = None
@@ -2959,12 +2966,21 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 job._distribute_databases()
 
         if read_only:
-            saved_order = {
-                label: job._nodes[label]
+            saved_descriptors = {
+                label: descriptor
                 for descriptor in data["pipeline"]["nodes"].values()
                 if (label := descriptor.get("label")) in job._nodes
             }
-            return SourceOnlyPipelineJob._from_nodes(job.name, saved_order, job_dag)  # pyright: ignore[reportPrivateUsage]  # loader builds the view
+            return SourceOnlyPipelineJob._from_nodes(  # pyright: ignore[reportPrivateUsage]  # loader builds the view
+                job.name,
+                {label: job._nodes[label] for label in saved_descriptors},
+                job_dag,
+                {
+                    label: descriptor["output_schema"]
+                    for label, descriptor in saved_descriptors.items()
+                },
+                saved_source_details,
+            )
 
         # Restore run metadata (run_block was already parsed earlier in this method)
         status = run_block.get("status", "pending")

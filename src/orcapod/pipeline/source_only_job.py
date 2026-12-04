@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Never
+from typing import TYPE_CHECKING, Any, Never
 
 from typing_extensions import override
 
@@ -13,7 +13,11 @@ from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.nodes.source_node import SourceJobNode
 from orcapod.core.sources.derived_source import DerivedSource
-from orcapod.core.sources.display_names import node_kind_text
+from orcapod.core.sources.display_names import (
+    SavedSchemaDisplay,
+    node_kind_text,
+    stored_result_access,
+)
 from orcapod.core.sources.source_ids import derived_source_job_path
 from orcapod.utils.provisional import warn_provisional_use
 
@@ -54,7 +58,7 @@ class _StoredSources(Mapping[str, "DerivedSource"]):
         lines = ["Stored node sources"]
         for label, kind in self._kinds.items():
             reason = self._unavailable.get(label)
-            state = "available" if reason is None else f"unavailable ({reason})"
+            state = stored_result_access(reason)
             lines.append(f"  {label!r} ({node_kind_text(kind)}) — {state}")
         return "\n".join(lines)
 
@@ -78,6 +82,8 @@ class SourceOnlyPipelineJob:
     nodes: Mapping[str, DerivedSource]
     unavailable: Mapping[str, str]
     _dag: OrcaDAG[JobNode | SideEffectJobNode] = field(repr=False, compare=False)
+    _schemas: Mapping[str, SavedSchemaDisplay] = field(repr=False, compare=False)
+    _source_details: Mapping[str, str] = field(repr=False, compare=False)
 
     @classmethod
     def _from_nodes(
@@ -85,6 +91,8 @@ class SourceOnlyPipelineJob:
         name: tuple[str, ...],
         nodes: Mapping[str, JobNode | SideEffectJobNode],
         dag: OrcaDAG[JobNode | SideEffectJobNode],
+        saved_schemas: Mapping[str, Mapping[str, Any]],
+        source_details: Mapping[str, str],
     ) -> SourceOnlyPipelineJob:
         """Build the view from descriptor-backed job nodes in saved order."""
         warn_provisional_use(
@@ -94,6 +102,10 @@ class SourceOnlyPipelineJob:
         )
         sources: dict[str, DerivedSource] = {}
         unavailable: dict[str, str] = {}
+        schemas = {
+            label: SavedSchemaDisplay.from_descriptor(schema)
+            for label, schema in saved_schemas.items()
+        }
         path_error = None
         try:
             derived_source_job_path(name)
@@ -106,7 +118,10 @@ class SourceOnlyPipelineJob:
                     reason = reason or path_error
                     if reason is None:
                         sources[label] = DerivedSource(
-                            origin=node, config=node.orcapod_config, _source_only=True
+                            origin=node,
+                            config=node.orcapod_config,
+                            _source_only=True,
+                            _saved_display_schema=schemas[label],
                         )
                         continue
                 except Exception as exc:
@@ -121,15 +136,23 @@ class SourceOnlyPipelineJob:
         reasons = MappingProxyType(unavailable)
         kinds = {label: node.node_type for label, node in nodes.items()}
         return cls(
-            name, tuple(nodes), _StoredSources(sources, reasons, kinds), reasons, dag
+            name,
+            tuple(nodes),
+            _StoredSources(sources, reasons, kinds),
+            reasons,
+            dag,
+            MappingProxyType(schemas),
+            MappingProxyType(source_details),
         )
 
     @override
     def __repr__(self) -> str:
         """Summarize the view and point to its inspection methods."""
+        count = len(self.nodes)
+        readers = "source" if count == 1 else "sources"
         return (
             f"Read-only job {'.'.join(self.name)!r} (provisional) — "
-            f"{len(self.nodes)} available, {len(self.unavailable)} unavailable\n"
+            f"{count} stored-result {readers}, {len(self.unavailable)} without a reader\n"
             "  See .nodes for stored sources, .unavailable for reasons and .diagram() for the graph."
         )
 

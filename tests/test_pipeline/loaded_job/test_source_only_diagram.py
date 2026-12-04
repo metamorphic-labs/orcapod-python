@@ -80,8 +80,9 @@ def _without_run_facts(model: dict[str, Any]) -> dict[str, Any]:
 def _geometry(diagram: PipelineDiagram) -> list[tuple[str, dict[str, str]]]:
     """Read the positioned graph from its public SVG output."""
     root = ET.fromstring(diagram.to_svg())
+    attributes = {"transform", "x", "y", "width", "height", "rx", "d"}
     return [
-        (element.tag, element.attrib)
+        (element.tag, {k: v for k, v in element.attrib.items() if k in attributes})
         for element in root.iter()
         if element.tag.endswith(("}path", "}rect")) or "transform" in element.attrib
     ]
@@ -163,9 +164,9 @@ def test_read_only_diagram_display_computes_nothing(
         assert node["data_schema"]
         availability = dict(node["facts"])["stored results"]
         if label in view.nodes:
-            assert availability == "available"
+            assert availability == "reader configured (matching rows checked on read)"
         else:
-            assert availability == f"unavailable ({view.unavailable[label]})"
+            assert availability == f"no reader ({view.unavailable[label]})"
     assert "<pre>" in view.diagram(max_nodes=1).to_html()
 
     # Reprs share the no-I/O rule of the diagram.
@@ -173,7 +174,7 @@ def test_read_only_diagram_display_computes_nothing(
         str(view)
         == repr(view)
         == (
-            "Read-only job 'report' (provisional) — 3 available, 4 unavailable\n"
+            "Read-only job 'report' (provisional) — 3 stored-result sources, 4 without a reader\n"
             "  See .nodes for stored sources, .unavailable for reasons and .diagram() for the graph."
         )
     )
@@ -189,9 +190,9 @@ def test_read_only_diagram_display_computes_nothing(
     lines = ["Stored node sources"]
     for label in view.labels:
         state = (
-            "available"
+            "reader configured (matching rows checked on read)"
             if label in view.nodes
-            else f"unavailable ({view.unavailable[label]})"
+            else f"no reader ({view.unavailable[label]})"
         )
         lines.append(f"  {label!r} ({kinds[label]}) — {state}")
     assert repr(view.nodes) == "\n".join(lines)
@@ -227,9 +228,12 @@ def test_selecting_a_saved_node_shows_its_schema_and_availability(
         tmp_path,
     )
     assert "total: int" in available["panelText"]
-    assert "stored resultsavailable" in available["panelText"]
     assert (
-        f"stored resultsunavailable ({view.unavailable['accepted']})"
+        "stored resultsreader configured (matching rows checked on read)"
+        in available["panelText"]
+    )
+    assert (
+        f"stored resultsno reader ({view.unavailable['accepted']})"
         in unavailable["panelText"]
     )
     assert "not run" not in unavailable["panelText"]

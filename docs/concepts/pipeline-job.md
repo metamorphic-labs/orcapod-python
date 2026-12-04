@@ -145,12 +145,12 @@ with TemporaryDirectory() as directory:
     job.save(saved)
     view = PipelineJob.load(saved, database=database, read_only=True)
     print(view)
-    # Read-only job 'bmi' (provisional) — 1 available, 1 unavailable
+    # Read-only job 'bmi' (provisional) — 1 stored-result source, 1 without a reader
     #   See .nodes for stored sources, .unavailable for reasons and .diagram() for the graph.
     print(view.nodes)
     # Stored node sources
-    #   'mice' (source) — unavailable (source slots do not store their original data)
-    #   'bmi' (function pod) — available
+    #   'mice' (source) — no reader (source slots do not store their original data)
+    #   'bmi' (function pod) — reader configured (matching rows checked on read)
     print(view.nodes["bmi"])
     # Stored results from job 'bmi' · 'bmi' (function pod)
     #   Tags (subject_id: str)
@@ -170,10 +170,12 @@ with TemporaryDirectory() as directory:
 ```
 
 In a notebook, put `view` or `view.diagram()` at the end of a cell to see the saved
-graph. Select a node to see its schema and whether the view can open its stored
-results. Drawing the diagram does not check the original sources or read any rows.
+graph. Select a node to see its schema and whether a stored-result reader is
+configured. Drawing the diagram uses saved source and schema metadata. Readers
+check for matching rows when used.
 Display a stored source such as `view.nodes["bmi"]` to see its columns and the same
-stored-row preview as `head()`.
+stored-row preview as `head()`. For columns with logical types, the notebook shows the
+saved schema and leaves row previews to an explicit `head()` call.
 
 `view.labels` lists every saved label. `view.nodes` holds the stored sources for
 function nodes with a saved run key and a result database and operators with an

@@ -558,6 +558,26 @@ def saved_source_kind(config: Any) -> str:
     return "unknown source kind"
 
 
+def saved_source_display_class(config: dict[str, Any]) -> str:
+    """Name a source that its saved configuration can describe for reconstruction."""
+    kind = config.get("source_type")
+    if not isinstance(kind, str) or kind in {
+        "dict",
+        "list",
+        "arrow_table",
+        "data_frame",
+    }:
+        return ""
+    if kind == "derived":
+        origin = config.get("origin")
+        if not isinstance(origin, dict) or not saved_source_display_class(origin):
+            return ""
+    source_class = SOURCE_REGISTRY.get(kind)
+    return (
+        "" if source_class is None else type.__getattribute__(source_class, "__name__")
+    )
+
+
 def saved_connector_kind(config: Any) -> str | None:
     """The kind of connector a saved database configuration is over, or ``None``.
 
