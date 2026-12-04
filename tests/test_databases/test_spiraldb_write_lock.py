@@ -526,6 +526,42 @@ def test_all_handles_release_even_if_a_release_fails() -> None:
         pass
 
 
+@pytest.mark.parametrize("body_fails", [True, False], ids=["body", "cleanup"])
+def test_unprintable_cleanup_error_preserves_the_primary_error(
+    body_fails: bool,
+) -> None:
+    """Keep the selected error even when a secondary failure cannot be formatted."""
+
+    class UnprintableError(Exception):
+        """A cleanup error whose message cannot be displayed."""
+
+        @override
+        def __str__(self) -> str:
+            raise ValueError("cannot format the cleanup error")
+
+    events: list[str] = []
+    primary = RuntimeError("primary failure")
+    first = _database("first", RecordingLock(events, release_error=UnprintableError()))
+    second = _database(
+        "second", RecordingLock(events, release_error=None if body_fails else primary)
+    )
+    with pytest.raises(RuntimeError) as raised:
+        with database_writes([first, second]):
+            first.spiral_acquire_write_lock()
+            second.spiral_acquire_write_lock()
+            if body_fails:
+                raise primary
+
+    assert raised.value is primary
+    prefix = (
+        "Closing a SpiralDB write scope also failed"
+        if body_fails
+        else "Closing another SpiralDB write scope failed"
+    )
+    assert primary.__notes__ == [f"{prefix}: UnprintableError"]
+    assert events == ["acquire", "acquire", "release", "release"]
+
+
 @pytest.mark.parametrize("interrupt_at", ["state lock", "scope close", "registry lock"])
 def test_scope_cleanup_continues_after_an_interruption(
     monkeypatch: pytest.MonkeyPatch, interrupt_at: str
@@ -588,7 +624,9 @@ def test_scope_cleanup_continues_after_an_interruption(
         pass
 
 
-@pytest.mark.parametrize("second_error", ["refusal", "independent", "suppressed"])
+@pytest.mark.parametrize(
+    "second_error", ["refusal", "independent", "implicit", "suppressed"]
+)
 def test_provider_refusal_unwrap_preserves_other_task_failures(
     second_error: str,
 ) -> None:
@@ -603,6 +641,8 @@ def test_provider_refusal_unwrap_preserves_other_task_failures(
         try:
             database.spiral_acquire_write_lock()
         except OrcapodDatabaseWriteError:
+            if kind == "implicit":
+                raise independent
             if kind == "suppressed":
                 raise independent from None
             raise
@@ -630,6 +670,35 @@ def test_provider_refusal_unwrap_preserves_other_task_failures(
         with pytest.raises(OSError) as raised:
             asyncio.run(run())
         assert raised.value is refusal
+
+
+@pytest.mark.parametrize("chain", ["implicit", "explicit", "group"])
+def test_provider_refusal_unwrap_distinguishes_exception_chains(chain: str) -> None:
+    """Keep an independent failure and unwrap explicit or all-refusal group chains."""
+    refusal = OSError("provider refused")
+    failure = ValueError("handler failed")
+    database = _database(lock=RecordingLock([], refusal))
+
+    def acquire() -> None:
+        """Raise a group of write refusals for the grouped path."""
+        try:
+            database.spiral_acquire_write_lock()
+        except OrcapodDatabaseWriteError as error:
+            if chain == "group":
+                raise ExceptionGroup("task failures", [error]) from None
+            raise
+
+    expected = failure if chain == "implicit" else refusal
+    with pytest.raises(type(expected)) as raised:
+        with database_writes([database]):
+            try:
+                acquire()
+            except (OrcapodDatabaseWriteError, ExceptionGroup) as error:
+                if chain == "explicit":
+                    raise failure from error
+                raise failure
+
+    assert raised.value is expected
 
 
 def test_listing_failure_falls_back_to_resolving_names(

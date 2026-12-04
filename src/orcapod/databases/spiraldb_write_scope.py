@@ -228,7 +228,11 @@ def _refusal_behind(
             return None
         cause = current.__cause__
         if cause is None and not current.__suppress_context__:
-            cause = current.__context__
+            # Async orchestration can raise out of a task group's handler.
+            # A plain implicit context can just be an earlier, handled error.
+            context = current.__context__
+            if isinstance(context, BaseExceptionGroup):
+                cause = context
         return None if cause is None else find(cause, seen)
 
     if not refusals or not isinstance(error, Exception):
@@ -377,6 +381,14 @@ def _tables(connector: SpiralDBConnector) -> SpiralDBTables:
     return tables
 
 
+def _cleanup_failure_message(failure: BaseException) -> str:
+    """Describe a cleanup failure without masking the primary error."""
+    try:
+        return str(failure)
+    except BaseException:  # noqa: BLE001  # formatting must preserve the primary error
+        return type(failure).__name__
+
+
 def _close_all(scopes: list[_DatasetScope], error: BaseException | None) -> None:
     """Close every scope in ``scopes``, each attempted whatever failed.
 
@@ -403,13 +415,19 @@ def _close_all(scopes: list[_DatasetScope], error: BaseException | None) -> None
     if error is not None and not interruptions:
         # The body's error is raised by the caller; every failure is a note on it.
         for failure in failures:
-            error.add_note(f"Closing a SpiralDB write scope also failed: {failure}")
+            error.add_note(
+                "Closing a SpiralDB write scope also failed: "
+                + _cleanup_failure_message(failure)
+            )
         return
     # An interruption outranks an ordinary failure: it stops the program.
     primary = interruptions[0] if interruptions else failures[0]
     for failure in failures:
         if failure is not primary:
-            primary.add_note(f"Closing another SpiralDB write scope failed: {failure}")
+            primary.add_note(
+                "Closing another SpiralDB write scope failed: "
+                + _cleanup_failure_message(failure)
+            )
     if error is not None:
         raise primary from error
     raise primary
