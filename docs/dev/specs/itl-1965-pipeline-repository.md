@@ -62,7 +62,7 @@ it in `contexts.stored.CURRENT_LAYOUTS`. Open only the current layout path.
 | `__record_id` | `large_binary` | Database key for one publication |
 | `pipeline_name` | `large_string` | Canonical JSON array of name components |
 | `version` | `int64` | Version, starting at 1 for each name in the current data context |
-| `published_at` | `timestamp[us, tz=UTC]` | UTC time recorded when publishing |
+| `published_at` | `large_string` | UTC time in ISO 8601 with microseconds and `+00:00`, decoded as a timezone-aware `datetime` |
 | `saved_job` | `large_string` | Full text produced by `PipelineJob.save` |
 | `__data_context` | `large_string` | Repository writer's current default data context key |
 
@@ -74,6 +74,7 @@ order and whitespace. Names are values in the table and never become table path
 components. The record id is the UTF-8 encoding of a compact, ASCII-escaped JSON
 array `[context_key, name_components, version]`, where `name_components` is a
 nested array. The context in the key lets rows from different contexts coexist.
+Use plain timestamp text because SQLite cannot store an Arrow timestamp.
 
 Refresh the table before looking up publications. Metadata reads filter by
 `__data_context` and, for one name, by `pipeline_name`. They request only the
@@ -159,6 +160,20 @@ the same `prdb_v1` layout because it has never shipped. Add a label and a produc
 site entry to the inventory in `docs/reference/hashing.md`, identifying this as
 the saved-job publication hash, and list `PipelineRepository.publish` as the
 labelled-value write site. This recipe awaits approval.
+
+## Requested capabilities
+
+| Request | Recommendation | Reason and cost |
+| --- | --- | --- |
+| Read a published job's stored results without the publisher's function modules | v1 | `Pipeline.load` reconstructs function descriptors with `function_pod=None`, and the job loader attaches their saved result bindings. Exercise a published graph in a fresh subprocess after deleting the pod module. The same file-load rules still apply to in-memory source data, uncached operators, side-effect rows and unavailable custom types. |
+| Let a viewer identity list and load with no writable flag | v1 for viewer access, later for flag-free opening | Today use `SpiralDBConnector(..., writable=True)` to select Orcapod's keyed-table format. Listing and loading only call read operations even with that flag. ITL-1961 covers opening the keyed format explicitly for read-only use. |
+| Cheap listing of name, version, date, hash, function names and output schemas | v1 for publication metadata, later for node summaries | Project name, version and date from the repository table. Exposing the already-stored labelled hash as `PipelinePublication.job_hash: str` would add one projected column and requires approval. Function names and output schemas would duplicate blueprint data and require a catalogue schema with type and compatibility rules. |
+| Keep tuple names and filter by component prefix | v1 for tuples, later for filtering | Return tuple names now. Callers can filter the returned metadata by tuple slicing. A backend-side component-prefix query needs a capability beyond the protocol's equality predicates or an extra index. |
+| Record the verified publishing identity | later | PostgreSQL can identify its current database role and SpiralDB authenticates its service principal. The Arrow database protocol exposes neither. SQLite and in-memory stores have no authenticated publisher, and Delta local storage has none while remote storage credentials belong to the storage provider. A future identity capability should store a nullable identity for backends where it is unknown. |
+| Allocate distinct versions to concurrent publishers and make the identical-hash no-op race-safe | later | In-memory stores share queues within a handle family, SQLite and PostgreSQL can ignore a conflicting primary key, Delta can merge on the record id, and keyed SpiralDB uses a single writer. None of those operations atomically couples the latest hash check with sequence allocation through `ArrowDatabaseProtocol`. This requires a new concurrency contract and backend-specific support. |
+| Pin by version or select the latest as of a time | v1 for exact version, later for time lookup | Exact version uses the record key. Time lookup adds decisions about ties, clock skew and backdated publications. Callers can inspect recorded times through `list_versions`. |
+| Show an optional publication description in listings | later | Adds a metadata field and public API input. The field's effect on identical-job republishing would need a decision. |
+| Unpublish or retire a version | later | Keep earlier versions by default. Removal needs a portable delete capability or a retirement marker and rules for latest-version selection and existing pins. |
 
 ## Verification
 
