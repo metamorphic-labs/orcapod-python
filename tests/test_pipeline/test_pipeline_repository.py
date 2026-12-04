@@ -988,7 +988,7 @@ def test_retry_recovers_winner_after_add_refusal_and_failed_readback(
         committed = saved[0]
         newer = loser.publish(_run_job("daily", results, 30))
         assert loser.publish(pending) == committed
-        assert not loser._retries
+        assert not loser._refused_versions
         assert winner.list_versions("daily") == [initial, committed, newer]
 
 
@@ -1061,7 +1061,7 @@ def test_other_job_clears_refused_retry_at_resolved_version(
             refused, author="refused", description="refused description"
         )
 
-    assert len(repository._retries) == 1
+    assert len(repository._refused_versions) == 1
     saved = repository.publish(
         other, author="different", description="different description"
     )
@@ -1071,7 +1071,7 @@ def test_other_job_clears_refused_retry_at_resolved_version(
         "different description",
     )
     assert repository.list_versions("daily") == [saved]
-    assert not repository._retries
+    assert not repository._refused_versions
 
 
 @pytest.mark.parametrize("append", [False, True], ids=["no-op", "append"])
@@ -1092,7 +1092,7 @@ def test_latest_read_retires_obsolete_verification(
         pytest.raises(ValueError, match="refused"),
     ):
         _ = repository.publish(refused)
-    assert len(repository._retries) == 1
+    assert len(repository._refused_versions) == 1
 
     committed = other.publish(different, author="winner")
     assert committed.version == 1
@@ -1102,7 +1102,7 @@ def test_latest_read_retires_obsolete_verification(
         assert repository.list_versions("daily") == [committed, after]
     else:
         assert repository.publish(different) == committed
-    assert not repository._retries
+    assert not repository._refused_versions
 
 
 def test_publish_history_retires_obsolete_verification(
@@ -1121,7 +1121,7 @@ def test_publish_history_retires_obsolete_verification(
         pytest.raises(ValueError, match="refused"),
     ):
         _ = repository.publish(refused)
-    assert len(repository._retries) == 1
+    assert len(repository._refused_versions) == 1
 
     first = other.publish(_run_job("daily", results, 30))
     job = _run_job("daily", results, 40)
@@ -1129,14 +1129,14 @@ def test_publish_history_retires_obsolete_verification(
     assert (first.version, latest.version) == (1, 2)
     assert repository.list_versions("daily") == [first, latest]
     assert _totals(repository.load("daily", database=results)) == [41, 42]
-    assert len(repository._retries) == 1
+    assert len(repository._refused_versions) == 1
 
     with patch.object(
         repository, "_publications", wraps=repository._publications
     ) as reads:
         assert repository.publish(job) == latest
         reads.assert_called_once_with(("daily",))
-    assert not repository._retries
+    assert not repository._refused_versions
 
 
 @pytest.mark.parametrize("remove_obsolete", [False, True], ids=["insert", "remove"])
@@ -1148,14 +1148,14 @@ def test_retry_retirement_tolerates_map_changes_during_sweep(
     name = ("daily",)
     obsolete = (name, "refused")
     unrelated = (("weekly",), "other")
-    repository._retries[obsolete] = 1
+    repository._refused_versions[obsolete] = 1
 
     def read_committed_hash(version: int) -> str:
         assert version == 1
         if remove_obsolete:
-            del repository._retries[obsolete]
+            del repository._refused_versions[obsolete]
         else:
-            repository._retries[unrelated] = 1
+            repository._refused_versions[unrelated] = 1
         return "winner"
 
     committed_hashes = MagicMock(spec=dict)
@@ -1163,7 +1163,84 @@ def test_retry_retirement_tolerates_map_changes_during_sweep(
     committed_hashes.__getitem__.side_effect = read_committed_hash
     repository._retire_refused_retries(name, committed_hashes)
 
-    assert repository._retries == ({} if remove_obsolete else {unrelated: 1})
+    assert repository._refused_versions == ({} if remove_obsolete else {unrelated: 1})
+
+
+@pytest.mark.parametrize(
+    "scenario", ["same-version", "next-version", "matched-restage"]
+)
+def test_accepted_retry_survives_refused_restage_with_failed_readback(
+    open_repository_database: Callable[[], ArrowDatabaseProtocol],
+    scenario: str,
+) -> None:
+    """Keep accepted metadata while checking a refused restage for a winner."""
+    store = open_repository_database()
+    repository = PipelineRepository(store)
+    results = InMemoryArrowDatabase()
+    candidate = _run_job("daily", results, 20, run=False)
+    original_text = candidate._saved_text()
+    original_time = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    with (
+        patch.object(store, "flush_batch", side_effect=OSError("initial flush failed")),
+        patch("orcapod.pipeline.repository.datetime", wraps=datetime) as clock,
+        patch.object(candidate, "_saved_text", return_value=original_text),
+        pytest.raises(OSError, match="initial flush failed"),
+    ):
+        clock.now.return_value = original_time
+        _ = repository.publish(
+            candidate, author="original", description="first description"
+        )
+    assert repository.list_versions("daily") == []
+
+    other = PipelineRepository(open_repository_database())
+    history: list[PipelinePublication] = []
+    restage_version = 1
+    if scenario != "same-version":
+        history.append(other.publish(_run_job("daily", results, 30)))
+        restage_version = 2
+
+    committed_original = repository._publication_rows(candidate.name, 1)
+    read_error = OSError("restage readback failed")
+    with (
+        patch.object(store, "add_records", side_effect=ValueError("restage refused")),
+        patch.object(
+            repository,
+            "_publication_rows",
+            side_effect=[committed_original, read_error],
+        ),
+        pytest.raises(ValueError, match="restage refused") as refusal,
+    ):
+        _ = repository.publish(
+            candidate, author="second", description="second description"
+        )
+    assert refusal.value.__cause__ is read_error
+    assert repository.list_versions("daily") == history
+
+    candidate.run()
+    if scenario == "matched-restage":
+        winner = other.publish(candidate, author="winner")
+        newer = other.publish(_run_job("daily", results, 40))
+        assert winner.version == restage_version
+        assert repository.publish(candidate, author="third") == winner
+        assert repository.list_versions("daily") == [*history, winner, newer]
+    else:
+        with patch("orcapod.pipeline.repository.datetime", wraps=datetime) as clock:
+            clock.now.return_value = original_time + timedelta(days=1)
+            saved = repository.publish(
+                candidate, author="third", description="third description"
+            )
+        assert saved.version == restage_version
+        assert (saved.author, saved.description, saved.published_at) == (
+            "original",
+            "first description",
+            original_time,
+        )
+        found = repository._publication_rows(candidate.name, restage_version)
+        assert found is not None
+        assert found["saved_job"][0].as_py() == original_text
+        assert repository.list_versions("daily") == [*history, saved]
+    assert not repository._retries
+    assert not repository._refused_versions
 
 
 @pytest.mark.parametrize("committed", [False, True], ids=["failed", "committed"])

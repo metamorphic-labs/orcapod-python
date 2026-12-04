@@ -145,9 +145,10 @@ again against the current version. If the add was refused and no row is
 committed at that version, `publish` raises the original error. After a
 failed readback, a retry also checks the original attempted version for a
 matching job hash if the latest publication's hash differs. If the add was
-refused and readback failed, the repository keeps only the attempted version
-for verification. A retry that finds no matching committed row publishes
-using the new call's saved state, author, description, and timestamp.
+refused and readback failed, the repository keeps the attempted version
+for verification and preserves any earlier accepted candidate. A retry that
+finds no matching committed row restages that candidate if present. Otherwise,
+it publishes using the new call's saved state, author, description, and timestamp.
 
 ## Shared saved-job format
 

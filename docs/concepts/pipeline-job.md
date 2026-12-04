@@ -784,9 +784,10 @@ repository instance to reuse its original saved text and publication metadata.
 If readback fails and a newer job has a different hash, the retry can
 still return the originally attempted version if its committed job hash
 matches. When the add is refused and readback fails, the repository keeps
-only the attempted version for verification. If the retry finds no matching
-publication, it publishes using the new call's saved state, author,
-description, and timestamp.
+the attempted version for verification. If the retry finds no matching
+publication, it uses an earlier accepted candidate if one exists. Otherwise,
+it publishes using the new call's saved state, author, description, and
+timestamp.
 
 List and load use read-only operations on committed entries in the repository's
 own storage. For SpiralDB, a viewer opens the repository with

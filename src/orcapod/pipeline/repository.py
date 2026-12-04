@@ -146,10 +146,12 @@ class PipelineRepository:
         """Open a repository relative to the supplied database view."""
         self._database: ArrowDatabaseProtocol = database
         self._context_key: str = get_default_context_key()
-        # A version alone can be verified but has no candidate to restage.
         self._retries: dict[
-            tuple[tuple[str, ...], str], int | tuple[PipelinePublication, str]
+            tuple[tuple[str, ...], str], tuple[PipelinePublication, str]
         ] = {}
+        # A refused restage can need verification while the accepted candidate
+        # remains eligible for another attempt.
+        self._refused_versions: dict[tuple[tuple[str, ...], str], int] = {}
 
     def _record_id(self, name: tuple[str, ...], version: int) -> bytes:
         """Encode a unique key across data contexts, names and versions."""
@@ -210,11 +212,15 @@ class PipelineRepository:
         retry_key = (name, job_hash)
         if latest is not None and latest.job_hash == job_hash:
             _ = self._retries.pop(retry_key, None)
+            _ = self._refused_versions.pop(retry_key, None)
             return latest
         version = 1 if latest is None else latest.version + 1
         retry = self._retries.get(retry_key)
-        if retry is not None:
-            attempted_version = retry if isinstance(retry, int) else retry[0].version
+        accepted_version = retry[0].version if retry is not None else None
+        refused_version = self._refused_versions.get(retry_key)
+        for attempted_version in dict.fromkeys((accepted_version, refused_version)):
+            if attempted_version is None:
+                continue
             rows = self._publication_rows(name, attempted_version)
             if rows is not None and rows.num_rows:
                 row = rows.to_pylist()[0]
@@ -222,13 +228,14 @@ class PipelineRepository:
                 self._retire_refused_retries(name, {attempted_version: committed_hash})
                 if committed_hash == job_hash:
                     _ = self._retries.pop(retry_key, None)
+                    _ = self._refused_versions.pop(retry_key, None)
                     return _publication_from_row(row)
-            if not isinstance(retry, int):
-                original, original_text = retry
-                return self._write_publication(
-                    replace(original, version=version), original_text
-                )
-            _ = self._retries.pop(retry_key, None)
+        _ = self._refused_versions.pop(retry_key, None)
+        if retry is not None:
+            original, original_text = retry
+            return self._write_publication(
+                replace(original, version=version), original_text
+            )
 
         function_nodes = tuple(
             sorted(
@@ -311,13 +318,11 @@ class PipelineRepository:
             except Exception as exc:
                 # A backend can refuse an already committed ID before staging it.
                 # Check the committed row before classifying that ValueError.
-                if not accepted:
-                    if not isinstance(exc, ValueError):
-                        raise
-                    self._retries[retry_key] = publication.version
+                if not accepted and not isinstance(exc, ValueError):
+                    raise
                 write_error = exc
             finally:
-                if not accepted and write_error is None:
+                if not accepted:
                     restore_previous_retry()
                 attempt.finish(committed=False)
 
@@ -326,12 +331,12 @@ class PipelineRepository:
             rows = self._publication_rows(publication.name, publication.version)
         except Exception as read_error:
             if write_error is not None:
+                if not accepted:
+                    self._refused_versions[retry_key] = publication.version
                 raise write_error from read_error
             raise
         row = rows.to_pylist()[0] if rows is not None and rows.num_rows else None
         matches = row is not None and row[_JOB_HASH] == publication.job_hash
-        if not accepted and not matches:
-            restore_previous_retry()
         location = f"Pipeline {publication.name!r} at version {publication.version}"
         if row is None:
             if write_error is not None:
@@ -342,6 +347,7 @@ class PipelineRepository:
         )
         if accepted or matches:
             _ = self._retries.pop(retry_key, None)
+            _ = self._refused_versions.pop(retry_key, None)
         if not matches:
             raise PipelinePublicationConflictError(
                 f"{location} was written by another publisher. Publish again to retry."
@@ -354,14 +360,15 @@ class PipelineRepository:
         """Discard verification entries disproved by committed version hashes."""
         obsolete = [
             (retry_name, retry_hash)
-            for (retry_name, retry_hash), retry in list(self._retries.items())
-            if isinstance(retry, int)
-            and retry_name == name
-            and retry in committed_hashes
-            and retry_hash != committed_hashes[retry]
+            for (retry_name, retry_hash), version in list(
+                self._refused_versions.items()
+            )
+            if retry_name == name
+            and version in committed_hashes
+            and retry_hash != committed_hashes[version]
         ]
         for key in obsolete:
-            _ = self._retries.pop(key, None)
+            _ = self._refused_versions.pop(key, None)
 
     def _publication_rows(self, name: tuple[str, ...], version: int) -> pa.Table | None:
         rows = self._database.get_record_by_id(
@@ -396,7 +403,7 @@ class PipelineRepository:
     ) -> PipelinePublication | None:
         """Read the highest version and reconcile verification entries on publish."""
         publications = self._publications(name)
-        if for_publish and self._retries:
+        if for_publish and self._refused_versions:
             self._retire_refused_retries(
                 name, {row.version: row.job_hash for row in publications}
             )
