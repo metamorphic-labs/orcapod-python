@@ -684,6 +684,50 @@ Delta matches these option names case-insensitively.
 | OpenDAL Google Cloud and TOS options | `opendal.google_service_account_key`, `opendal.tos_secret_access_key`, `opendal.tos_security_token`, `opendal.volcengine_secret_access_key`, `opendal.volcengine_session_token` |
 | Other OpenDAL names | `opendal.access_key`, `opendal.access_key_secret`, `opendal.account_key`, `opendal.application_key`, `opendal.client_secret`, `opendal.credential`, `opendal.delegation`, `opendal.encryption_key`, `opendal.master_key`, `opendal.password`, `opendal.sas_key`, `opendal.sas_token`, `opendal.secret_access_key`, `opendal.secret_key`, `opendal.security_token`, `opendal.service_account_key`, `opendal.session_token`, `opendal.temp_url_key`, `opendal.token` |
 
+## Publishing jobs to a repository
+
+`PipelineRepository` stores saved jobs in a database so you can list them by
+name and load them later. The repository holds the same saved text as
+`PipelineJob.save`. For persisted node results, the loaded job uses its saved
+database bindings or the overrides you pass to `load`.
+
+```python
+from orcapod import PipelineRepository
+
+repository_database = InMemoryArrowDatabase()
+repository = PipelineRepository(repository_database)
+publication = repository.publish(job, description="Daily BMI calculation")
+
+reader = PipelineRepository(repository_database)
+print([(entry.name, entry.version) for entry in reader.list_pipelines()])
+# [(('bmi',), 1)]
+
+published_job = reader.load("bmi", database=database, version=publication.version)
+rows = published_job.nodes["bmi"].as_source().as_table().sort_by("subject_id")
+print(rows["subject_id"].to_pylist())
+# ['mouse_02', 'mouse_03', 'mouse_11']
+```
+
+Publish a changed job with the same name to create the next version. If the
+job matches the latest publication's whole-job hash, `publish` returns that
+publication with its original metadata. Use `list_versions(name)` for the
+history and `load(name, version=...)` for a specific version.
+Publishing saves the job's recorded bindings and identities. Changes to input
+rows that leave the saved job's identities unchanged keep the same version.
+
+`list_pipelines(prefix=("measurements",))` matches whole leading name components.
+A string such as `"bmi"` is equivalent to the one-component tuple `("bmi",)`.
+Listings include the version, UTC publication time, job hash, function node
+labels, and optional description. `publisher` is the PostgreSQL session user or
+the authenticated SpiralDB principal, when available. Backends with no publisher
+identity return `None`.
+
+List and load use read-only operations. For SpiralDB, a viewer opens the repository
+with `SpiralDBConnector(..., writable=True)` to select the keyed table format
+(ITL-1961, ITL-1962). Only publishing needs write access. A loaded job can run in
+`load_only=True` mode, and nodes with stored results expose them through their
+stored views without importing the publisher's function modules.
+
 ## How it connects to other concepts
 
 - A job records applications of [Function Pods](function-pods.md) and

@@ -47,6 +47,7 @@ from orcapod.protocols.spiraldb_run import SpiralDBRunLookupProtocol
 from orcapod.system_constants import (
     OPERATOR_DB_SCHEMA_VERSION,
     PIPELINE_DB_SCHEMA_VERSION,
+    PIPELINE_REPOSITORY_SCHEMA_VERSION,
     PRE_V1_DATA_CONTEXT_KEY,
     RESULT_DB_SCHEMA_VERSION,
     SOURCE_DB_SCHEMA_VERSION,
@@ -60,6 +61,7 @@ logger = logging.getLogger(__name__)
 CURRENT_LAYOUTS: frozenset[str] = frozenset(
     {
         PIPELINE_DB_SCHEMA_VERSION,
+        PIPELINE_REPOSITORY_SCHEMA_VERSION,
         RESULT_DB_SCHEMA_VERSION,
         TRACKING_DB_SCHEMA_VERSION,
         OPERATOR_DB_SCHEMA_VERSION,

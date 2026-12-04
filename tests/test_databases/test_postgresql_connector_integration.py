@@ -33,7 +33,7 @@ import pyarrow as pa
 import pytest
 from psycopg import sql
 
-from orcapod import PipelineJob
+from orcapod import PipelineJob, PipelineRepository
 from orcapod.databases import (
     ConnectorArrowDatabase,
     InMemoryArrowDatabase,
@@ -56,6 +56,7 @@ from tests.test_core.test_result_cache import (
     check_result_lookup_timestamp_tie,
 )
 from tests.test_pipeline.test_job_attached_database_commit import JOB_RUNNERS, _run
+from tests.test_pipeline.test_pipeline_repository import _run_job, _totals
 
 
 # ---------------------------------------------------------------------------
@@ -996,6 +997,27 @@ def test_function_node_job_refused(connector: PostgreSQLConnector) -> None:
             _ = double.pod(source, label="dbl")
     assert exc_info.value.column == "__pf_var_output_keys"
     assert connector.get_table_names() == []
+
+
+@pytest.mark.postgres
+def test_pipeline_repository(connector: PostgreSQLConnector) -> None:
+    results = InMemoryArrowDatabase()
+    first = _run_job("daily", results, 10)
+    second = _run_job(("measurements", "weekly"), results, 20)
+    repository = PipelineRepository(ConnectorArrowDatabase(connector))
+    second_entry = repository.publish(second)
+    first_entry = repository.publish(first)
+    assert (
+        first_entry.publisher
+        == second_entry.publisher
+        == os.environ.get("PGUSER", "postgres")
+    )
+
+    reader = PipelineRepository(ConnectorArrowDatabase(connector))
+    assert reader.list_pipelines() == [first_entry, second_entry]
+    assert reader.list_versions(second.name) == [second_entry]
+    assert _totals(reader.load("daily", results, version=1)) == [11, 12]
+    assert _totals(reader.load(second.name, results)) == [21, 22]
 
 
 @pytest.mark.postgres

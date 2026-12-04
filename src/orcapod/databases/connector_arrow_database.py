@@ -74,6 +74,7 @@ from orcapod.errors import (
     UnstorableColumnError,
     UnstorableTableNameError,
 )
+from orcapod.protocols.database_protocols import PublisherIdentityProtocol
 from orcapod.protocols.db_connector_protocol import ColumnInfo, DBConnectorProtocol
 from orcapod.utils.arrow_utils import (
     normalize_schema_to_large_types,
@@ -543,7 +544,7 @@ class ConnectorArrowDatabase:
             if (tables := self._spiral) is not None:
                 batches = [
                     batch if columns is None else batch.select(columns)
-                    for batch in tables.scan(name)
+                    for batch in tables.scan(name, columns=columns)
                 ]
             else:
                 projection = (
@@ -800,6 +801,12 @@ class ConnectorArrowDatabase:
         from orcapod.protocols.database_protocols import keeps_field_metadata
 
         return keeps_field_metadata(self._connector)
+
+    def get_publisher_identity(self) -> str | None:
+        """Return the connector's authenticated identity when it exposes one."""
+        if isinstance(self._connector, PublisherIdentityProtocol):
+            return self._connector.get_publisher_identity()
+        return None
 
     def validate_records(self, records: pa.Table) -> None:
         """Raise ``ValueError`` if the connector could not store ``records`` as given.

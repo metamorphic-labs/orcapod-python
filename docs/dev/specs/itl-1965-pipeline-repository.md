@@ -98,10 +98,9 @@ Refresh the table before looking up publications. Metadata reads filter by
 `__data_context` and, for one name, by `pipeline_name`. Prefix matching compares
 the decoded tuple components. Request only metadata columns. Extract function
 node labels from the saved blueprint during publication, including function nodes
-that take an invocation context. Listing never parses or reconstructs a job. The
-current keyed SpiralDB adapter projects after its full scan, so the payload still
-travels over the wire unless projection is pushed into that adapter. An exact load
-uses the database record key and checks the row's
+that take an invocation context. Listing never parses or reconstructs a job.
+The keyed SpiralDB adapter requests only the physical columns needed for the
+projection and its predicates. An exact load uses the database record key and checks the row's
 context. Listing and loading use read-only database operations, including when the
 table has never been created. They perform no flush, table creation, or metadata
 write. The table is created by the first successful insert. Publish reads the
@@ -138,7 +137,7 @@ existing metadata, including its original timestamp, without writing or
 flushing. A job that matches only an older publication gets a new version.
 Earlier versions remain available by number.
 
-## Whole-job hash proposal
+## Whole-job hash
 
 The existing run snapshot hashes the sorted content hashes of sink nodes in the
 execution DAG and uses the first 16 hex characters in the run URI. It represents
@@ -149,7 +148,7 @@ Neither recipe covers the whole saved job. The saved form carries the graph and
 labels, per-node identities and configuration, source bindings and their recorded
 identities, database bindings, and saved run state.
 
-Recommend hashing the canonical saved document. Parse the same JSON text stored in
+Hash the canonical saved document. Parse the same JSON text stored in
 `saved_job`, remove `orcapod_version` at the job and embedded blueprint levels, and
 remove `run.run_id` and `run.expected_rows`. Retain both file format versions, the
 rest of the blueprint and bindings, and `run.status`, `run.unbound_sources` and
@@ -164,34 +163,36 @@ random run id, and its expected row counts are advisory. Save writes source
 bindings in name order and writes the already-compiled graph's order. The file is
 not a canonical encoding across independently built jobs. Source and database
 paths are serialized as the existing bindings report them, so their saved path
-text may differ across environments. The proposed hash preserves that text.
+text may differ across environments. The hash preserves that text.
 
 Changing a node label, saved source binding, or saved job or result database
 binding should create a version because the loaded job may expose different nodes
-or read different data. This includes changed bound content when its source or
-node identity is present in the saved form. Switching between in-memory database
+or read different data. A data change counts when it changes a saved identity.
+An explicitly named in-memory source can change its rows while keeping its source
+and node identities, so those row changes alone keep the same publication.
+Switching between in-memory database
 objects with identical saved configurations is indistinguishable to the saved
 form. Changes confined to the advisory fields above, runtime-only state outside
 the file, or the timestamp the repository assigns should leave the version alone.
 
-Proposed algorithm `PIPELINE_JOB_PUBLICATION_HASH_LABEL = "pipeline_job_publication_v1"`
+The algorithm declares `PIPELINE_JOB_PUBLICATION_HASH_LABEL = "pipeline_job_publication_v1"`
 in `orcapod.pipeline.repository`, beside `_publication_hash`. Its digest is
 SHA-256 of the canonical UTF-8 JSON bytes of the document defined above. Store
 `ContentHash.to_string()` in a new non-null `job_hash: large_string` column, with
 the same `prdb_v1` layout because it has never shipped. Add a label and a producing
 site entry to the inventory in `docs/reference/hashing.md`, identifying this as
 the saved-job publication hash, and list `PipelineRepository.publish` as the
-labelled-value write site. The recipe and metadata columns await approval.
+labelled-value write site.
 
 ## Requested capabilities
 
 | Request | Recommendation | Reason and cost |
 | --- | --- | --- |
 | Read a published job's stored results without the publisher's function modules | v1 | `Pipeline.load` reconstructs function descriptors with `function_pod=None`, and the job loader attaches their saved result bindings. Exercise a published graph in a fresh subprocess after deleting the pod module. The same file-load rules still apply to in-memory source data, uncached operators, side-effect rows and unavailable custom types. |
-| Let a viewer identity list and load with no writable flag | v1, blocked by the current SpiralDB open mode | A fake-backed reproduction confirmed that the plain connector sees the keyed table's physical name in its raw listing, but resolves logical paths through a different naming rule. Plain-mode `list_pipelines()` returns `[]` and `load()` raises `KeyError`. The current reader needs `writable=True` to select the keyed database format, even though listing and loading issue only reads. The flag-free design is pending direction on ITL-1961. |
+| Let a viewer identity list and load with no writable flag | v1 for viewer access, later for flag-free opening | A fake-backed reproduction confirmed that the plain connector uses a different naming rule. The v1 viewer uses `writable=True` to select the keyed database format. Listing and loading issue only reads. ITL-1961 and ITL-1962 cover the opening modes. |
 | Cheap listing of name, version, date, hash, function names and output schemas | v1 for metadata and function labels, later for output schemas | Project one column per field. Labels come directly from the saved blueprint. A stable public schema type would require choices about Arrow types, nullable fields and unavailable custom types. Retaining schema descriptors also duplicates potentially wide metadata. |
 | Keep tuple names and filter by component prefix | v1 | Match tuple components in the projected listing. Backend-side prefix matching would need more than equality predicates or a separate index. |
-| Record the verified publishing identity | v1 | Propose an optional backend identity lookup. PostgreSQL can report `SESSION_USER`. SpiralDB authenticates a principal, but Orcapod's connector exposes no verified identity accessor. SQLite and in-memory stores have no authenticated publisher. Delta's remote credentials belong to the storage provider and the Delta database exposes no identity. Store `None` when unknown and avoid deriving an identity from connection strings or credentials. |
+| Record the verified publishing identity | v1 | An optional backend lookup uses PostgreSQL's `SESSION_USER` or the pinned Spiral SDK's `authorization.read_caller()` response. SpiralDB stores the verified principal type and stable ID as `<type>:<id>`. SQLite, in-memory and Delta have no identity accessor and store `None`. |
 | Allocate distinct versions to concurrent publishers and make the identical-hash no-op race-safe | later | In-memory stores share queues within a handle family, SQLite and PostgreSQL can ignore a conflicting primary key, Delta can merge on the record id, and keyed SpiralDB uses a single writer. None of those operations atomically couples the latest hash check with sequence allocation through `ArrowDatabaseProtocol`. This requires a new concurrency contract and backend-specific support. |
 | Pin by version or select the latest as of a time | v1 for exact version, later for time lookup | Exact version uses the record key. Time lookup adds decisions about ties, clock skew and backdated publications. Callers can inspect recorded times through `list_versions`. |
 | Show an optional publication description in listings | v1 | Store a nullable text column and take a keyword argument. The no-op rule preserves the existing publication and its metadata. |

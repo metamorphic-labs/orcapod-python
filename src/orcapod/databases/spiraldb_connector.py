@@ -1162,6 +1162,26 @@ class SpiralDBConnector:
         self._require_open()
         return self._tables
 
+    def get_publisher_identity(self) -> str | None:
+        """Return the type and stable ID of the SDK's authenticated caller."""
+        self._require_open()
+        authorization = getattr(self._client, "authorization", None)
+        if authorization is None:
+            return None
+        with _service_call("read the authenticated caller", self._health):
+            principal = authorization.read_caller().principal
+            kind = principal.type
+            if kind not in (
+                "user",
+                "workload",
+                "application",
+                "installation",
+                "service",
+            ):
+                return None
+            identity = getattr(getattr(principal, kind), f"{kind}_id")
+            return f"{kind}:{identity}"
+
     def _write_scope_key(self) -> tuple[str, str, str]:
         """The dataset a write scope is opened for: service address, project, dataset.
 

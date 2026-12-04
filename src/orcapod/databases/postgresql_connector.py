@@ -610,6 +610,14 @@ class PostgreSQLConnector:
             _require_persistent_store_schema(schema, row[1])
             return schema
 
+    def get_publisher_identity(self) -> str | None:
+        """Return the authenticated PostgreSQL session user."""
+        conn = cast("psycopg.Connection[tuple[str]]", self._require_open())
+        with self._lock, conn.transaction(force_rollback=True), conn.cursor() as cur:
+            _ = cur.execute("SELECT SESSION_USER")
+            row = cur.fetchone()
+            return None if row is None else row[0]
+
     def existing_record_ids(
         self,
         table_name: str,

@@ -33,7 +33,7 @@ from .side_effects import (
     tap_pod,
 )
 from .core.nodes.source_node import SourceNode
-from .pipeline import Pipeline, PipelineJob
+from .pipeline import Pipeline, PipelineJob, PipelinePublication, PipelineRepository
 
 # Subpackage re-exports for clean public API
 from . import databases  # noqa: F401
@@ -98,6 +98,8 @@ __all__ = [
     "side_effect_function_pod",
     "Pipeline",
     "PipelineJob",
+    "PipelinePublication",
+    "PipelineRepository",
     "SourceNode",
     "databases",
     "nodes",

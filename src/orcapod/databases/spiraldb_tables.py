@@ -51,7 +51,7 @@ import threading
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Protocol, cast
 
 import pyarrow as pa
@@ -989,11 +989,15 @@ class SpiralDBTables:
             for f in self.arrow_schema(table_name)
         ]
 
-    def scan(self, table_name: str) -> Iterator[pa.RecordBatch]:
-        """Every row of the table, decoded; nothing for a table with no rows.
+    def scan(
+        self, table_name: str, *, columns: Collection[str] | None = None
+    ) -> Iterator[pa.RecordBatch]:
+        """Read and decode every row, optionally projecting stored columns.
 
         Args:
             table_name: A name ``table_name`` returned.
+            columns: Logical columns to fetch. A projection including the record
+                key and at least one value column is sent to the service.
 
         In a write scope the rows a read returned are kept for the scope and read
         from there again, until an append to the table starts (``RunState``,
@@ -1009,7 +1013,27 @@ class SpiralDBTables:
         if isinstance(opened, _New):
             return  # it exists, with no rows
         found = opened.found
-        schema = _live(found.manifest.schema, found.record.data_context_key)
+        manifest = found.manifest
+        projection: list[str] | None = None
+        if (
+            columns is not None
+            and codec.KEY_COLUMN in columns
+            and 1 < len(columns) < len(manifest.schema)
+        ):
+            positions = [manifest.schema.get_field_index(name) for name in columns]
+            if -1 in positions:
+                missing = set(columns) - set(manifest.schema.names)
+                raise KeyError(f"Unknown projected columns: {sorted(missing)!r}")
+            manifest = replace(
+                manifest,
+                schema=pa.schema(
+                    [manifest.schema.field(i) for i in positions],
+                    metadata=manifest.schema.metadata,
+                ),
+                physical=pa.schema([manifest.physical.field(i) for i in positions]),
+            )
+            projection = manifest.physical.names
+        schema = _live(manifest.schema, found.record.data_context_key)
         run = self._run_state
         stored = None
         if run is not None:
@@ -1017,12 +1041,14 @@ class SpiralDBTables:
                 stored = run.rows_by_table.get(found.table_id)
         if stored is None:
             with self._about(table_name), self._service_call("read a database table"):
-                stored = opened.table.scan().to_table()
-            if run is not None:
+                stored = opened.table.scan(projection).to_table()
+            if run is not None and projection is None:
                 self._keep_read(table_name, found.table_id, stored)
+        elif projection is not None:
+            stored = stored.select(projection)
         if stored.num_rows == 0:
             return
-        rows = codec.decode_rows(stored, found.manifest, schema)
+        rows = codec.decode_rows(stored, manifest, schema)
         yield from rows.to_batches()
 
     def _keep_read(self, table_name: str, table_id: str, stored: pa.Table) -> None:

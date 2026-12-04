@@ -273,6 +273,15 @@ class ArrowDatabaseProtocol(Protocol):
         ...
 
 
+@runtime_checkable
+class PublisherIdentityProtocol(Protocol):
+    """Optional authenticated identity lookup for pipeline publication."""
+
+    def get_publisher_identity(self) -> str | None:
+        """Return the signed-in identity, or `None` when unavailable."""
+        ...
+
+
 class MetadataCapableProtocol(Protocol):
     def set_metadata(
         self,
