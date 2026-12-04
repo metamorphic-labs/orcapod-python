@@ -8,7 +8,7 @@ from collections.abc import Set
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from io import StringIO
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 import pyarrow as pa
 
@@ -17,6 +17,7 @@ from orcapod.contexts.stored import keep_rows_of_data_context, with_data_context
 from orcapod.databases._pending_commits import PendingCommit, observe_records
 from orcapod.hashing.labelled_hash import canonical_json
 from orcapod.pipeline.job import PipelineJob
+from orcapod.pipeline.source_only_job import SourceOnlyPipelineJob
 from orcapod.protocols.database_protocols import PublisherIdentityProtocol
 from orcapod.system_constants import PIPELINE_REPOSITORY_SCHEMA_VERSION, constants
 from orcapod.types import ContentHash
@@ -353,21 +354,60 @@ class PipelineRepository:
             default=None,
         )
 
+    @overload
     def load(
         self,
         name: str | tuple[str, ...],
         ver: int | None = None,
         *,
+        read_only: Literal[False] = False,
         database: ArrowDatabaseProtocol | None = None,
         result_database: ArrowDatabaseProtocol | None = None,
-    ) -> PipelineJob:
+    ) -> PipelineJob: ...
+
+    @overload
+    def load(
+        self,
+        name: str | tuple[str, ...],
+        ver: int | None = None,
+        *,
+        read_only: Literal[True],
+        database: ArrowDatabaseProtocol | None = None,
+        result_database: ArrowDatabaseProtocol | None = None,
+    ) -> SourceOnlyPipelineJob: ...
+
+    @overload
+    def load(
+        self,
+        name: str | tuple[str, ...],
+        ver: int | None = None,
+        *,
+        read_only: bool,
+        database: ArrowDatabaseProtocol | None = None,
+        result_database: ArrowDatabaseProtocol | None = None,
+    ) -> PipelineJob | SourceOnlyPipelineJob: ...
+
+    def load(
+        self,
+        name: str | tuple[str, ...],
+        ver: int | None = None,
+        *,
+        read_only: bool = False,
+        database: ArrowDatabaseProtocol | None = None,
+        result_database: ArrowDatabaseProtocol | None = None,
+    ) -> PipelineJob | SourceOnlyPipelineJob:
         """Load a published job with the same rules as `PipelineJob.load`.
 
         Args:
             name: Pipeline name as a string or tuple of name components.
             ver: Publication to load. Defaults to the latest version.
+            read_only: Open the provisional stored source view of the job.
             database: Optional override for the job's database binding.
             result_database: Optional override for the job's result database binding.
+
+        Returns:
+            A `PipelineJob` by default, or a `SourceOnlyPipelineJob` when
+            `read_only=True`.
 
         Raises:
             KeyError: If the name or requested version has no publication.
@@ -390,7 +430,10 @@ class PipelineRepository:
         saved_text = cast(str, rows[_SAVED_JOB][0].as_py())
         try:
             return PipelineJob._load_saved_job(
-                StringIO(saved_text), database=database, result_database=result_database
+                StringIO(saved_text),
+                database=database,
+                result_database=result_database,
+                read_only=read_only,
             )
         except ValueError as exc:
             exc.add_note(f"Loading pipeline {name!r} at version {ver}.")

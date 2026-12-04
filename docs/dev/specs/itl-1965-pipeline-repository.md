@@ -40,9 +40,10 @@ class PipelineRepository:
         name: str | tuple[str, ...],
         ver: int | None = None,
         *,
+        read_only: bool = False,
         database: ArrowDatabaseProtocol | None = None,
         result_database: ArrowDatabaseProtocol | None = None,
-    ) -> PipelineJob: ...
+    ) -> PipelineJob | SourceOnlyPipelineJob: ...
 ```
 
 - `publish(job)` uses the job's current `name`. An explicit name overrides
@@ -64,8 +65,10 @@ class PipelineRepository:
 - `load` uses the same database overrides, binding rules and validation as
   `PipelineJob.load`. Pass the original in-memory results database or the
   appropriate connector database explicitly when needed. Loaded jobs read stored
-  results and may run only with `load_only=True`. ITL-1966 adds a separate
-  strict source-only mode via `load(name, ver=None, read_only=True)`.
+  results and may run only with `load_only=True`. Pass `read_only=True` to
+  return the provisional `SourceOnlyPipelineJob` from the ITL-1966 loader,
+  with stored sources, saved labels, and reasons for unavailable nodes.
+  This works for the latest publication and for a pinned version.
 - Listings and `publish` return the labelled job hash, the sorted function node
   labels, author, and optional description. The optional `author` overrides
   the publishing identity, which defaults to `None` if unavailable. The
@@ -232,6 +235,8 @@ listing, exact and latest version loads, and persisted node results. Include bot
 name forms, names that would collide if joined with a delimiter, repeated
 publication, and unknown names and versions. Compare the stored text and load
 behavior with the existing file API, including the `load_only=True` requirement.
+For source-only loads, compare the latest and pinned publications' labels and
+unavailable nodes with the file loader and their sources with the original jobs.
 Cover PostgreSQL if its existing fixtures support the same test with little setup.
 On fake SpiralDB, record mutating calls and verify that listing and loading never
 make any, both when the repository is empty and when it holds publications.

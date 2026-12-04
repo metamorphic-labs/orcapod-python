@@ -21,6 +21,7 @@ from orcapod import (
     PipelinePublication,
     PipelinePublicationConflictError,
     PipelineRepository,
+    SourceOnlyPipelineJob,
     function_pod,
 )
 from orcapod.databases import (
@@ -178,6 +179,44 @@ def test_publish_list_and_load_from_a_fresh_repository(
         31,
         32,
     ]
+
+
+def test_load_source_only_matches_file_loader_for_latest_and_pinned_versions(
+    tmp_path: Path,
+) -> None:
+    database = InMemoryArrowDatabase()
+    results = InMemoryArrowDatabase()
+    first = _run_job("daily", database, 10, result_database=results)
+    latest = _run_job("daily", database, 20, result_database=results)
+    repository = PipelineRepository(InMemoryArrowDatabase())
+    version_one = repository.publish(first, name=("reports", "daily"))
+    version_two = repository.publish(latest, name=version_one.name)
+    assert (version_one.version, version_two.version) == (1, 2)
+
+    for version, job in ((None, latest), (version_one.version, first)):
+        saved = tmp_path / "job.json"
+        job.save(saved)
+        file_view = PipelineJob.load(
+            saved, database, result_database=results, read_only=True
+        )
+        view = repository.load(
+            version_one.name,
+            ver=version,
+            read_only=True,
+            database=database,
+            result_database=results,
+        )
+        assert isinstance(view, SourceOnlyPipelineJob)
+        assert view.name == file_view.name == job.name
+        assert view.labels == file_view.labels
+        assert view.unavailable == file_view.unavailable
+        assert set(view.unavailable) == set(job.nodes) - {"total"}
+        assert list(view.nodes) == list(file_view.nodes) == ["total"]
+        for label, source in view.nodes.items():
+            actual = source.as_table(all_info=True).sort_by("trial")
+            expected = job.nodes[label].as_source().as_table(all_info=True)
+            assert actual.num_rows == expected.num_rows > 0
+            assert actual.equals(expected.sort_by("trial"), check_metadata=True)
 
 
 def test_publish_under_multiple_names_preserves_job_name_and_saved_text(

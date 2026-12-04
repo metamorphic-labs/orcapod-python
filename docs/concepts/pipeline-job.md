@@ -707,6 +707,11 @@ published_job = reader.load(publication.name, ver=publication.version, database=
 rows = published_job.nodes["bmi"].as_source().as_table().sort_by("subject_id")
 print(rows["subject_id"].to_pylist())
 # ['mouse_02', 'mouse_03', 'mouse_11']
+
+published_sources = reader.load(publication.name, read_only=True, database=database)
+rows = published_sources.nodes["bmi"].as_table().sort_by("subject_id")
+print(rows["subject_id"].to_pylist())
+# ['mouse_02', 'mouse_03', 'mouse_11']
 ```
 
 The repository name defaults to the job's pipeline name. Supply `name` to
@@ -745,6 +750,9 @@ the same rules as `PipelineJob.load`. Opening a saved local Delta binding can
 create its missing directory (ITL-1967). A loaded job can run in
 `load_only=True` mode, and nodes with stored results expose them through their
 stored views without importing the original function modules.
+Pass `read_only=True` with either the latest or a pinned version to get a
+provisional `SourceOnlyPipelineJob` with stored sources, saved labels, and
+the reasons other nodes are unavailable.
 
 ## How it connects to other concepts
 
