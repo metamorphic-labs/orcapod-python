@@ -50,8 +50,8 @@ from orcapod.databases import (  # noqa: E402
     SpiralDBKeyedConnector,
 )
 from orcapod.databases.spiraldb_keyed.identity import spiral_table_name  # noqa: E402
-from orcapod.errors import SpiralDBScopeOpenError  # noqa: E402
 from orcapod.databases.spiraldb_keyed.write_scope import database_writes  # noqa: E402
+from orcapod.errors import SpiralDBScopeOpenError  # noqa: E402
 from orcapod.side_effects import SideEffectPod, sink_pod  # noqa: E402
 from orcapod.sources import ArrowTableSource  # noqa: E402
 from orcapod.types import CacheMode  # noqa: E402

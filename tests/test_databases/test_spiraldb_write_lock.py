@@ -27,8 +27,12 @@ from orcapod.databases import (
     SpiralDBKeyedConnector,
 )
 from orcapod.databases.spiraldb_keyed import (
-    identity as spiral_database_identity,
     connector as spiraldb_connector,
+)
+from orcapod.databases.spiraldb_keyed import (
+    identity as spiral_database_identity,
+)
+from orcapod.databases.spiraldb_keyed import (
     write_scope as spiraldb_write_scope,
 )
 from orcapod.databases.spiraldb_keyed.tables import SpiralDBTables

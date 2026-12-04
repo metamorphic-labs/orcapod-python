@@ -14,10 +14,9 @@ from typing import Any, cast
 import pyarrow as pa
 import pytest
 
-from orcapod.databases.store_table_names import store_table_name
 from orcapod.databases import SpiralDBKeyedConnector
 from orcapod.databases.spiraldb_keyed import schema_table as st
-
+from orcapod.databases.store_table_names import store_table_name
 from orcapod.errors import TableSchemaError
 from orcapod.sources import SpiralDBTableSource
 from tests.test_databases import fake_spiral_sdk as fake

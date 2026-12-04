@@ -28,7 +28,7 @@ from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.nodes.source_node import SourceJobNode, SourceNode
 from orcapod.core.operators import SelectDataColumns
-from orcapod.core.sources.cached_source import CachedSource, SOURCE_RECORDED_AT_COL
+from orcapod.core.sources.cached_source import SOURCE_RECORDED_AT_COL, CachedSource
 from orcapod.core.streams.base import typed_zero_row_table
 from orcapod.databases import (
     ConnectorArrowDatabase,
@@ -38,13 +38,19 @@ from orcapod.databases import (
     SpiralDBKeyedConnector,
     SQLiteConnector,
 )
+from orcapod.databases.extension_aware_database import ExtensionAwareDatabase
+from orcapod.databases.spiraldb_keyed import (
+    connector as spiraldb_connector,
+)
 from orcapod.databases.spiraldb_keyed import (
     identity as spiral_database_identity,
-    connector as spiraldb_connector,
+)
+from orcapod.databases.spiraldb_keyed import (
     writable_registry as spiraldb_writable_registry,
+)
+from orcapod.databases.spiraldb_keyed import (
     write_scope as spiraldb_write_scope,
 )
-from orcapod.databases.extension_aware_database import ExtensionAwareDatabase
 from orcapod.databases.spiraldb_keyed.write_scope import database_writes
 from orcapod.databases.write_lock import NoWriteLock, WriteLock, WriteLockHandle
 from orcapod.errors import (
@@ -53,9 +59,10 @@ from orcapod.errors import (
     UnboundSourceError,
     UnstorableColumnError,
 )
-from orcapod.pipeline import AsyncPipelineOrchestrator
-from orcapod.pipeline import node_run
+from orcapod.pipeline import AsyncPipelineOrchestrator, node_run
 from orcapod.pipeline.execution_context import ExecutionContext
+from orcapod.protocols.core_protocols import StreamProtocol
+from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.side_effects import (
     InvocationContext,
@@ -64,8 +71,6 @@ from orcapod.side_effects import (
     sink_pod,
 )
 from orcapod.sources import ArrowTableSource
-from orcapod.protocols.core_protocols import StreamProtocol
-from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.types import CacheMode, ColumnConfig, ContentHash, NodeConfig
 from tests.test_databases import fake_spiral_sdk as fake
 

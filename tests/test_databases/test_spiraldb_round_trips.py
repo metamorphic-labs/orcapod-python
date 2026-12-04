@@ -19,8 +19,10 @@ from orcapod.databases import (
     ConnectorArrowDatabase,
 )
 from orcapod.databases.spiraldb_keyed import (
-    identity as spiral_database_identity,
     connector as spiraldb_connector,
+)
+from orcapod.databases.spiraldb_keyed import (
+    identity as spiral_database_identity,
 )
 from orcapod.databases.spiraldb_keyed.tables import RunState, SpiralDBTables
 from orcapod.databases.spiraldb_keyed.write_scope import database_writes

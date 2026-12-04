@@ -49,10 +49,10 @@ from orcapod.databases.spiraldb_keyed.schema_table import (
     describe_difference,
 )
 from orcapod.databases.spiraldb_keyed.sign_in import require_sign_in, saved_login_path
+from orcapod.databases.spiraldb_keyed.tables import SpiralDBTables
 from orcapod.databases.spiraldb_keyed.writable_registry import (
     register_writable_connector,
 )
-from orcapod.databases.spiraldb_keyed.tables import SpiralDBTables
 from orcapod.databases.write_lock import NoWriteLock, WriteLock
 from orcapod.errors import (
     NullInNonNullableColumnError,
