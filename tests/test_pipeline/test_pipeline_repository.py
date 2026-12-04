@@ -869,6 +869,55 @@ def test_retry_recovers_winner_after_add_refusal_and_failed_readback(
         assert winner.list_versions("daily") == [initial, committed, newer]
 
 
+@pytest.mark.parametrize("other_commits", [False, True], ids=["missing", "different"])
+def test_retry_uses_fresh_inputs_after_refused_add(other_commits: bool) -> None:
+    store = InMemoryArrowDatabase()
+    repository = PipelineRepository(store)
+    results = InMemoryArrowDatabase()
+    job = _run_job("daily", results, 20, run=False)
+    refused_time = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    published_time = refused_time + timedelta(days=1)
+    read_error = OSError("readback failed")
+    with (
+        patch("orcapod.pipeline.repository.datetime", wraps=datetime) as clock,
+        patch.object(store, "add_records", side_effect=ValueError("add refused")),
+        patch.object(store, "get_record_by_id", side_effect=read_error),
+        pytest.raises(ValueError, match="add refused") as refusal,
+    ):
+        clock.now.return_value = refused_time
+        _ = repository.publish(
+            job, author="Refused author", description="Refused description"
+        )
+    assert refusal.value.__cause__ is read_error
+
+    if other_commits:
+        other = PipelineRepository(store.at())
+        _ = other.publish(_run_job("daily", results, 30))
+    job.run()
+    with (
+        patch("orcapod.pipeline.repository.datetime", wraps=datetime) as clock,
+        patch.object(
+            store,
+            "get_publisher_identity",
+            create=True,
+            return_value="Current identity",
+        ) as identity,
+    ):
+        clock.now.return_value = published_time
+        publication = repository.publish(job, description="Current description")
+
+    identity.assert_called_once_with()
+    assert publication.version == (2 if other_commits else 1)
+    assert publication.author == "Current identity"
+    assert publication.description == "Current description"
+    assert publication.published_at == published_time
+    rows = repository._publication_rows(job.name, publication.version)
+    assert rows is not None
+    saved_run = json.loads(rows["saved_job"][0].as_py())["run"]
+    assert saved_run["run_id"] == job._run_record()["run_id"]
+    assert saved_run["status"] == "complete"
+
+
 @pytest.mark.parametrize("committed", [False, True], ids=["failed", "committed"])
 def test_delta_auto_flush_error_preserves_publication_candidate(
     tmp_path: Path, committed: bool

@@ -146,8 +146,9 @@ class PipelineRepository:
         """Open a repository relative to the supplied database view."""
         self._database: ArrowDatabaseProtocol = database
         self._context_key: str = get_default_context_key()
+        # A version alone can be verified but has no candidate to restage.
         self._retries: dict[
-            tuple[tuple[str, ...], str], tuple[PipelinePublication, str]
+            tuple[tuple[str, ...], str], int | tuple[PipelinePublication, str]
         ] = {}
 
     def _record_id(self, name: tuple[str, ...], version: int) -> bytes:
@@ -213,16 +214,19 @@ class PipelineRepository:
         version = 1 if latest is None else latest.version + 1
         retry = self._retries.get(retry_key)
         if retry is not None:
-            original, original_text = retry
-            rows = self._publication_rows(name, original.version)
+            attempted_version = retry if isinstance(retry, int) else retry[0].version
+            rows = self._publication_rows(name, attempted_version)
             if rows is not None and rows.num_rows:
                 row = rows.to_pylist()[0]
                 if row[_JOB_HASH] == job_hash:
                     _ = self._retries.pop(retry_key, None)
                     return _publication_from_row(row)
-            return self._write_publication(
-                replace(original, version=version), original_text
-            )
+            if not isinstance(retry, int):
+                original, original_text = retry
+                return self._write_publication(
+                    replace(original, version=version), original_text
+                )
+            _ = self._retries.pop(retry_key, None)
 
         function_nodes = tuple(
             sorted(
@@ -305,8 +309,10 @@ class PipelineRepository:
             except Exception as exc:
                 # A backend can refuse an already committed ID before staging it.
                 # Check the committed row before classifying that ValueError.
-                if not accepted and not isinstance(exc, ValueError):
-                    raise
+                if not accepted:
+                    if not isinstance(exc, ValueError):
+                        raise
+                    self._retries[retry_key] = publication.version
                 write_error = exc
             finally:
                 if not accepted and write_error is None:
