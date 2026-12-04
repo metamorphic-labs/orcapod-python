@@ -517,8 +517,12 @@ class ConnectorArrowDatabase:
         *,
         schema: str | None,
         columns: Collection[str] | None = None,
+        project_spiral: bool = False,
     ) -> pa.Table | None:
         """Fetch committed records for a path, with an optional column selection.
+
+        SpiralDB job reads reuse the run's cached whole-table scan. Committed
+        publication metadata reads can project at the service to omit the payload.
 
         Raises:
             OrcapodDatabaseReadError: If the table cannot be found or read, on
@@ -542,9 +546,14 @@ class ConnectorArrowDatabase:
                 return None
             schema, name = table
             if (tables := self._spiral) is not None:
+                rows = (
+                    tables.scan(name, columns=columns)
+                    if project_spiral and columns is not None
+                    else tables.scan(name)
+                )
                 batches = [
                     batch if columns is None else batch.select(columns)
-                    for batch in tables.scan(name, columns=columns)
+                    for batch in rows
                 ]
             else:
                 projection = (
@@ -1835,7 +1844,10 @@ class ConnectorArrowDatabase:
             required.extend(name for name, _ in pairs if name not in required)
             key = self._get_record_key(record_path)
             committed = self._get_committed_table(
-                record_path, schema=self._schema_from_record_key(key), columns=required
+                record_path,
+                schema=self._schema_from_record_key(key),
+                columns=required,
+                project_spiral=committed_only,
             )
             pending = None if committed_only else self._pending_batches.get(key)
             parts = [

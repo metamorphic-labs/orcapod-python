@@ -1044,7 +1044,12 @@ class SpiralDBTables:
                 stored = run.rows_by_table.get(found.table_id)
         if stored is None:
             with self._about(table_name), self._service_call("read a database table"):
-                stored = opened.table.scan(projection).to_table()
+                scan = (
+                    opened.table.scan()
+                    if projection is None
+                    else opened.table.scan(projection)
+                )
+                stored = scan.to_table()
             if run is not None and projection is None:
                 self._keep_read(table_name, found.table_id, stored)
         elif projection is not None:
