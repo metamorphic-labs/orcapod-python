@@ -830,6 +830,45 @@ def test_retry_recognizes_identical_race_winner_with_different_saved_run(
         assert winner.list_versions("daily") == [initial, committed, newer, republished]
 
 
+def test_retry_recovers_winner_after_add_refusal_and_failed_readback(
+    tmp_path: Path,
+) -> None:
+    path = str(tmp_path / "pipelines.sqlite")
+    with SQLiteConnector(path) as first, SQLiteConnector(path) as second:
+        winner = PipelineRepository(ConnectorArrowDatabase(first))
+        store = ConnectorArrowDatabase(second)
+        loser = PipelineRepository(store)
+        results = InMemoryArrowDatabase()
+        initial = winner.publish(_run_job("daily", results, 10))
+        completed = _run_job("daily", results, 20)
+        pending = _run_job("daily", results, 20, run=False)
+        read_latest = loser._latest
+        saved: list[PipelinePublication] = []
+
+        def read_before_winner_commits(
+            name: tuple[str, ...],
+        ) -> PipelinePublication | None:
+            latest = read_latest(name)
+            assert latest == initial
+            saved.append(winner.publish(completed, author="winner"))
+            return latest
+
+        read_error = OSError("readback failed")
+        with (
+            patch.object(loser, "_latest", side_effect=read_before_winner_commits),
+            patch.object(store, "get_record_by_id", side_effect=read_error),
+            pytest.raises(ValueError) as refusal,
+        ):
+            _ = loser.publish(pending, author="loser")
+
+        assert refusal.value.__cause__ is read_error
+        committed = saved[0]
+        newer = winner.publish(_run_job("daily", results, 30))
+        assert loser.publish(pending) == committed
+        assert not loser._retries
+        assert winner.list_versions("daily") == [initial, committed, newer]
+
+
 @pytest.mark.parametrize("committed", [False, True], ids=["failed", "committed"])
 def test_delta_auto_flush_error_preserves_publication_candidate(
     tmp_path: Path, committed: bool

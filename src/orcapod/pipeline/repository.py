@@ -282,8 +282,15 @@ class PipelineRepository:
             nonlocal accepted
             accepted = accepted or record_id in added
 
+        previous_retry = self._retries.get(retry_key)
+
+        def restore_previous_retry() -> None:
+            if previous_retry is None:
+                _ = self._retries.pop(retry_key, None)
+            else:
+                self._retries[retry_key] = previous_retry
+
         with self._database.guard_record(_TABLE_PATH, record_id, attempt):
-            previous_retry = self._retries.get(retry_key)
             self._retries[retry_key] = (publication, saved_text)
             try:
                 # The database reports acceptance before an add can auto-flush.
@@ -302,11 +309,8 @@ class PipelineRepository:
                     raise
                 write_error = exc
             finally:
-                if not accepted:
-                    if previous_retry is None:
-                        _ = self._retries.pop(retry_key, None)
-                    else:
-                        self._retries[retry_key] = previous_retry
+                if not accepted and write_error is None:
+                    restore_previous_retry()
                 attempt.finish(committed=False)
 
         try:
@@ -316,13 +320,15 @@ class PipelineRepository:
             if write_error is not None:
                 raise write_error from read_error
             raise
+        row = rows.to_pylist()[0] if rows is not None and rows.num_rows else None
+        matches = row is not None and row[_JOB_HASH] == publication.job_hash
+        if not accepted and not matches:
+            restore_previous_retry()
         location = f"Pipeline {publication.name!r} at version {publication.version}"
-        if rows is None or not rows.num_rows:
+        if row is None:
             if write_error is not None:
                 raise write_error
             raise RuntimeError(f"{location} is missing after publication.")
-        row = rows.to_pylist()[0]
-        matches = row[_JOB_HASH] == publication.job_hash
         if accepted or matches:
             _ = self._retries.pop(retry_key, None)
         if not matches:
