@@ -17,11 +17,19 @@ class PipelinePublication:
     name: tuple[str, ...]
     version: int
     published_at: datetime
+    job_hash: str
+    function_nodes: tuple[str, ...]
+    publisher: str | None
+    description: str | None
 
 class PipelineRepository:
     def __init__(self, database: ArrowDatabaseProtocol) -> None: ...
-    def publish(self, job: PipelineJob) -> PipelinePublication: ...
-    def list_pipelines(self) -> list[PipelinePublication]: ...
+    def publish(
+        self, job: PipelineJob, *, description: str | None = None
+    ) -> PipelinePublication: ...
+    def list_pipelines(
+        self, *, prefix: str | tuple[str, ...] = ()
+    ) -> list[PipelinePublication]: ...
     def list_versions(self, name: str | tuple[str, ...]) -> list[PipelinePublication]: ...
     def load(
         self,
@@ -39,8 +47,10 @@ class PipelineRepository:
   that explicitly discards records is refused on publication.
 - `list_pipelines()` returns each name once, with its highest version and that
   publication's UTC timestamp. It sorts by name tuple and returns `[]` for an
-  empty repository. `list_versions(name)` returns that name's publications in
-  ascending version order, or `[]` if the name is unknown.
+  empty repository. A prefix matches whole leading components. `prefix="sales"`
+  matches `("sales", "daily")` and `("sales",)`. The empty tuple lists all names.
+  `list_versions(name)` returns that name's publications in ascending version
+  order, or `[]` if the name is unknown.
 - `load(name)` loads the highest version. `load(name, version=N)` loads that
   version. An unknown name or version raises `KeyError` identifying the requested
   name and version where applicable. An explicit version must be a positive
@@ -49,6 +59,10 @@ class PipelineRepository:
   `PipelineJob.load`. Pass the original in-memory results database or the
   appropriate connector database explicitly when needed. Loaded jobs read stored
   results and may run only with `load_only=True`.
+- Listings and `publish` return the labelled job hash, the sorted function node
+  labels, the publishing identity when available, and the optional description.
+  The identical-job no-op keeps the existing publication's metadata, including
+  its description and publisher.
 
 ## Stored table
 
@@ -63,10 +77,14 @@ it in `contexts.stored.CURRENT_LAYOUTS`. Open only the current layout path.
 | `pipeline_name` | `large_string` | Canonical JSON array of name components |
 | `version` | `int64` | Version, starting at 1 for each name in the current data context |
 | `published_at` | `large_string` | UTC time in ISO 8601 with microseconds and `+00:00`, decoded as a timezone-aware `datetime` |
+| `job_hash` | `large_string` | Labelled whole-job hash text |
+| `function_nodes` | `large_string` | JSON array of sorted function node labels |
+| `publisher` | `large_string`, nullable | Authenticated publisher identity when exposed by the backend |
+| `description` | `large_string`, nullable | Optional free text supplied by the publisher |
 | `saved_job` | `large_string` | Full text produced by `PipelineJob.save` |
 | `__data_context` | `large_string` | Repository writer's current default data context key |
 
-Every field is non-nullable. Use `contexts.stored.with_data_context` to add the
+The remaining fields are non-nullable. Use `contexts.stored.with_data_context` to add the
 context column. A string name is one component, so `"sales"` and `("sales",)`
 identify the same name. `"sales/daily"` and `("sales", "daily")` identify distinct
 names. Encode the tuple as compact, ASCII-escaped JSON. Preserve case, component
@@ -77,12 +95,16 @@ nested array. The context in the key lets rows from different contexts coexist.
 Use plain timestamp text because SQLite cannot store an Arrow timestamp.
 
 Refresh the table before looking up publications. Metadata reads filter by
-`__data_context` and, for one name, by `pipeline_name`. They request only the
-metadata columns. An exact load uses the database record key and checks the row's
+`__data_context` and, for one name, by `pipeline_name`. Prefix matching compares
+the decoded tuple components. Request only metadata columns. Extract function
+node labels from the saved blueprint during publication, including function nodes
+that take an invocation context. Listing never parses or reconstructs a job. The
+current keyed SpiralDB adapter projects after its full scan, so the payload still
+travels over the wire unless projection is pushed into that adapter. An exact load
+uses the database record key and checks the row's
 context. Listing and loading use read-only database operations, including when the
 table has never been created. They perform no flush, table creation, or metadata
-write, so a repository can be read through a viewer grant. The table is created
-by the first successful insert. Publish reads the
+write. The table is created by the first successful insert. Publish reads the
 highest version for the name, adds one row through the database protocol, and
 flushes it before returning. Version order determines the latest publication even
 when publication clocks tie or move backwards.
@@ -159,20 +181,20 @@ SHA-256 of the canonical UTF-8 JSON bytes of the document defined above. Store
 the same `prdb_v1` layout because it has never shipped. Add a label and a producing
 site entry to the inventory in `docs/reference/hashing.md`, identifying this as
 the saved-job publication hash, and list `PipelineRepository.publish` as the
-labelled-value write site. This recipe awaits approval.
+labelled-value write site. The recipe and metadata columns await approval.
 
 ## Requested capabilities
 
 | Request | Recommendation | Reason and cost |
 | --- | --- | --- |
 | Read a published job's stored results without the publisher's function modules | v1 | `Pipeline.load` reconstructs function descriptors with `function_pod=None`, and the job loader attaches their saved result bindings. Exercise a published graph in a fresh subprocess after deleting the pod module. The same file-load rules still apply to in-memory source data, uncached operators, side-effect rows and unavailable custom types. |
-| Let a viewer identity list and load with no writable flag | v1 for viewer access, later for flag-free opening | Today use `SpiralDBConnector(..., writable=True)` to select Orcapod's keyed-table format. Listing and loading only call read operations even with that flag. ITL-1961 covers opening the keyed format explicitly for read-only use. |
-| Cheap listing of name, version, date, hash, function names and output schemas | v1 for publication metadata, later for node summaries | Project name, version and date from the repository table. Exposing the already-stored labelled hash as `PipelinePublication.job_hash: str` would add one projected column and requires approval. Function names and output schemas would duplicate blueprint data and require a catalogue schema with type and compatibility rules. |
-| Keep tuple names and filter by component prefix | v1 for tuples, later for filtering | Return tuple names now. Callers can filter the returned metadata by tuple slicing. A backend-side component-prefix query needs a capability beyond the protocol's equality predicates or an extra index. |
-| Record the verified publishing identity | later | PostgreSQL can identify its current database role and SpiralDB authenticates its service principal. The Arrow database protocol exposes neither. SQLite and in-memory stores have no authenticated publisher, and Delta local storage has none while remote storage credentials belong to the storage provider. A future identity capability should store a nullable identity for backends where it is unknown. |
+| Let a viewer identity list and load with no writable flag | v1, blocked by the current SpiralDB open mode | A fake-backed reproduction confirmed that the plain connector sees the keyed table's physical name in its raw listing, but resolves logical paths through a different naming rule. Plain-mode `list_pipelines()` returns `[]` and `load()` raises `KeyError`. The current reader needs `writable=True` to select the keyed database format, even though listing and loading issue only reads. The flag-free design is pending direction on ITL-1961. |
+| Cheap listing of name, version, date, hash, function names and output schemas | v1 for metadata and function labels, later for output schemas | Project one column per field. Labels come directly from the saved blueprint. A stable public schema type would require choices about Arrow types, nullable fields and unavailable custom types. Retaining schema descriptors also duplicates potentially wide metadata. |
+| Keep tuple names and filter by component prefix | v1 | Match tuple components in the projected listing. Backend-side prefix matching would need more than equality predicates or a separate index. |
+| Record the verified publishing identity | v1 | Propose an optional backend identity lookup. PostgreSQL can report `SESSION_USER`. SpiralDB authenticates a principal, but Orcapod's connector exposes no verified identity accessor. SQLite and in-memory stores have no authenticated publisher. Delta's remote credentials belong to the storage provider and the Delta database exposes no identity. Store `None` when unknown and avoid deriving an identity from connection strings or credentials. |
 | Allocate distinct versions to concurrent publishers and make the identical-hash no-op race-safe | later | In-memory stores share queues within a handle family, SQLite and PostgreSQL can ignore a conflicting primary key, Delta can merge on the record id, and keyed SpiralDB uses a single writer. None of those operations atomically couples the latest hash check with sequence allocation through `ArrowDatabaseProtocol`. This requires a new concurrency contract and backend-specific support. |
 | Pin by version or select the latest as of a time | v1 for exact version, later for time lookup | Exact version uses the record key. Time lookup adds decisions about ties, clock skew and backdated publications. Callers can inspect recorded times through `list_versions`. |
-| Show an optional publication description in listings | later | Adds a metadata field and public API input. The field's effect on identical-job republishing would need a decision. |
+| Show an optional publication description in listings | v1 | Store a nullable text column and take a keyword argument. The no-op rule preserves the existing publication and its metadata. |
 | Unpublish or retire a version | later | Keep earlier versions by default. Removal needs a portable delete capability or a retirement marker and rules for latest-version selection and existing pins. |
 
 ## Verification
