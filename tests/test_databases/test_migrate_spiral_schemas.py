@@ -280,6 +280,44 @@ def _lease_key(n: int, arrow_type: pa.DataType | None = None) -> list[pa.Field[A
     return _key(f"{SPIRAL_LEASE_KEY_PREFIX}{n:032x}", arrow_type)
 
 
+@pytest.mark.parametrize("keyed_available", [True, False], ids=["keyed", "pre-rename"])
+def test_dry_run_loads_the_connector_for_the_installed_version(
+    tool: ModuleType,
+    args: argparse.Namespace,
+    monkeypatch: pytest.MonkeyPatch,
+    keyed_available: bool,
+) -> None:
+    """Both connector module layouts support the same synthetic dry run."""
+    dataset = args.dataset[0]
+    lease = spiral_lease_table_name(1)
+    plan, opened = _legacy_listing(
+        tool, args, monkeypatch, [(dataset, lease, _lease_key(1))]
+    )
+    keyed = "orcapod.databases.spiraldb_keyed.connector"
+    previous = "orcapod.databases.spiraldb_connector"
+    load = importlib.import_module
+    constructor = load(keyed).SpiralDBKeyedConnector
+    imported: list[str] = []
+
+    def load_connector(name: str) -> Any:
+        imported.append(name)
+        if not keyed_available:
+            if name == keyed:
+                raise ModuleNotFoundError(name="orcapod.databases.spiraldb_keyed")
+            if name == previous:
+                return SimpleNamespace(SpiralDBConnector=constructor)
+        return load(name)
+
+    monkeypatch.setattr(
+        tool, "importlib", SimpleNamespace(import_module=load_connector)
+    )
+    tool.dry_run(args)
+
+    assert imported == ([keyed] if keyed_available else [keyed, previous])
+    assert opened == [(dataset, lease)]
+    assert tool.read_plan(args.plan) == plan
+
+
 def test_dry_run_and_write_skip_lease_generations(
     tool: ModuleType,
     args: argparse.Namespace,

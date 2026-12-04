@@ -98,6 +98,9 @@ const page = (label, slug) => ({ label, slug });
 export default defineConfig({
 	site,
 	base,
+	redirects: {
+		'/concepts/spiraldb-database': `${base}concepts/spiraldb-keyed-database/`,
+	},
 	// mkdocs rendered '--' and quotes as written; so does the site.
 	markdown: { smartypants: false },
 	// sharp is not installed (pnpm-workspace.yaml): images are served as they are.

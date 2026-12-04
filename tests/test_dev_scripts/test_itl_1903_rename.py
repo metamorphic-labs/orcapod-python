@@ -44,6 +44,21 @@ def test_rename_updates_dotted_test_module_references() -> None:
     assert replace_text(expected) == expected
 
 
+def test_rename_preserves_the_migration_fallback_and_guide_redirect() -> None:
+    """Rerunning the rename keeps the old import and the old route where needed."""
+    script = runpy.run_path(str(ROOT / "docs/dev/scripts/itl_1903/rename.py"))
+    replace_file_text = cast("Callable[[Path, str], str]", script["replace_file_text"])
+    for name in (
+        "scripts/migrate_spiral_schemas.py",
+        "tests/test_databases/test_migrate_spiral_schemas.py",
+        "site/astro.config.mjs",
+        "tests/test_docs/test_site_content.py",
+    ):
+        path = Path(name)
+        original = (ROOT / path).read_text(encoding="utf-8")
+        assert replace_file_text(path, original) == original
+
+
 def test_developer_import_recipe_uses_an_existing_module() -> None:
     plan = ROOT / "docs/dev/plans/2026-06-23-pyspiral-upgrade-plt-1773.md"
     step = plan.read_text(encoding="utf-8").split(

@@ -252,7 +252,17 @@ def describe_table(
 
 def dry_run(args: argparse.Namespace) -> None:
     """Write the plan and print what each dataset's schema table would hold."""
-    from orcapod.databases.spiraldb_keyed.connector import SpiralDBKeyedConnector
+    keyed_package = "orcapod.databases.spiraldb_keyed"
+    keyed_module = f"{keyed_package}.connector"
+    try:
+        connector_type = importlib.import_module(keyed_module).SpiralDBKeyedConnector
+    except ModuleNotFoundError as exc:
+        if exc.name not in (keyed_package, keyed_module):
+            raise
+        # The pinned pyspiral release recipe uses Orcapod from before the rename.
+        connector_type = importlib.import_module(
+            "orcapod.databases.spiraldb_connector"
+        ).SpiralDBConnector
 
     sp = spiral_module()
 
@@ -280,7 +290,7 @@ def dry_run(args: argparse.Namespace) -> None:
     # Every selected dataset that lists a table, a reserved name included: a dataset
     # whose only table is a reserved name reaches the reserved-name check below.
     connectors = {
-        dataset: SpiralDBKeyedConnector(args.project, dataset)
+        dataset: connector_type(args.project, dataset)
         for dataset in sorted(set(args.dataset))
         if dataset in tables or dataset in reserved
     }

@@ -47,6 +47,20 @@ EXTRA_TEXT = {
     Path("RELEASING.md"),
     Path(".zed/rules"),
 }
+LEGACY_CONNECTOR_REFERENCES = (
+    "orcapod.databases.spiraldb_connector",
+    "SpiralDBConnector",
+)
+LEGACY_GUIDE_REFERENCES = ("'/concepts/spiraldb-database':",)
+# The cross-version dry run and the old guide redirect still use these names.
+PRESERVED_REFERENCES = {
+    Path("scripts/migrate_spiral_schemas.py"): LEGACY_CONNECTOR_REFERENCES,
+    Path("tests/test_databases/test_migrate_spiral_schemas.py"): (
+        LEGACY_CONNECTOR_REFERENCES
+    ),
+    Path("site/astro.config.mjs"): LEGACY_GUIDE_REFERENCES,
+    Path("tests/test_docs/test_site_content.py"): LEGACY_GUIDE_REFERENCES,
+}
 BASELINE = Path(".basedpyright/baseline.json")
 SCRIPT_DIR = Path("docs/dev/scripts/itl_1903")
 RENAME_FRAGMENT = Path("changelog.d/ITL-1903.md")
@@ -167,6 +181,17 @@ def replace_text(text: str) -> str:
     return text
 
 
+def replace_file_text(path: Path, text: str) -> str:
+    """Rename references in a file while keeping its intentional legacy literals."""
+    if path not in PRESERVED_REFERENCES:
+        return replace_text(text)
+    literals = "|".join(map(re.escape, PRESERVED_REFERENCES[path]))
+    parts = re.split(f"({literals})", text)
+    # The captures are preserved verbatim and the intervening text is renamed.
+    parts[::2] = map(replace_text, parts[::2])
+    return "".join(parts)
+
+
 def replace_grouped_imports(match: re.Match[str]) -> str:
     imports = match["imports"].splitlines()
     direct: list[str] = []
@@ -216,7 +241,7 @@ def main() -> None:
             and (path not in generic_paths or path.exists())
         ):
             original = path.read_text(encoding="utf-8")
-            updated = replace_text(original)
+            updated = replace_file_text(path, original)
         else:
             continue
         if original != updated:
