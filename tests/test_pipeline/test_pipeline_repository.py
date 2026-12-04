@@ -219,6 +219,97 @@ def test_load_source_only_matches_file_loader_for_latest_and_pinned_versions(
             assert actual.equals(expected.sort_by("trial"), check_metadata=True)
 
 
+@pytest.mark.parametrize("read_only", [False, True])
+@pytest.mark.parametrize(
+    ("binding", "missing"),
+    [
+        ("same_dataset", None),
+        ("same_result_dataset", None),
+        ("other_dataset", "database"),
+        ("other_result_dataset", "result_database"),
+        ("other_table_root", "database"),
+        ("missing_dataset", "database"),
+    ],
+)
+def test_load_reuses_only_matching_connector_bindings(
+    tmp_path: Path, read_only: bool, binding: str, missing: str | None
+) -> None:
+    with (
+        fake_spiral_sdk.install(tmp_path),
+        SpiralDBKeyedConnector("p", "pipelines", writable=True) as writer,
+        SpiralDBKeyedConnector("p", "pipelines", writable=True) as reader,
+        SpiralDBKeyedConnector("p", "other", writable=True) as other,
+    ):
+        common_database = ConnectorArrowDatabase(writer)
+        other_database = ConnectorArrowDatabase(other)
+        database = {
+            "other_dataset": other_database,
+            "other_table_root": common_database.at("other"),
+        }.get(binding, common_database)
+        result_database = {
+            "same_result_dataset": common_database,
+            "other_result_dataset": other_database,
+        }.get(binding)
+        job = _run_job("daily", database, 10, result_database=result_database)
+        publisher = PipelineRepository(common_database)
+        if binding == "missing_dataset":
+            config = common_database.to_config()
+            del config["connector"]["dataset"]
+            with patch.object(common_database, "to_config", return_value=config):
+                _ = publisher.publish(job)
+        else:
+            _ = publisher.publish(job)
+
+        repository = PipelineRepository(ConnectorArrowDatabase(reader))
+        if missing:
+            with pytest.raises(
+                ValueError, match="a database connector is not rebuilt from a saved job"
+            ) as error:
+                repository.load("daily", read_only=read_only)
+            assert f"pass {missing}=" in str(error.value)
+            if missing == "result_database":
+                assert "pass database=" not in str(error.value)
+
+        loaded = repository.load(
+            "daily",
+            read_only=read_only,
+            database=database if missing == "database" else None,
+            result_database=result_database if missing == "result_database" else None,
+        )
+        if isinstance(loaded, SourceOnlyPipelineJob):
+            assert read_only
+            table = loaded.nodes["total"].as_table().sort_by("trial")
+            assert table["total"].to_pylist() == [11, 12]
+        else:
+            assert not read_only
+            assert _totals(loaded) == [11, 12]
+
+        if binding == "same_dataset":
+            saved = tmp_path / "job.json"
+            job.save(saved)
+            with pytest.raises(ValueError, match="pass database="):
+                PipelineJob.load(saved, read_only=read_only)
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_load_reuses_file_backed_sqlite_connector(
+    tmp_path: Path, read_only: bool
+) -> None:
+    path = tmp_path / "repository.sqlite"
+    with SQLiteConnector(path) as writer, SQLiteConnector(path) as reader:
+        database = ConnectorArrowDatabase(writer)
+        job = PipelineJob(name="daily", database=database)
+        job.compile()
+        _ = PipelineRepository(database).publish(job)
+        reader_database = ConnectorArrowDatabase(reader)
+        loaded = PipelineRepository(reader_database).load("daily", read_only=read_only)
+        assert loaded.name == ("daily",)
+        if isinstance(loaded, SourceOnlyPipelineJob):
+            assert read_only
+        else:
+            assert loaded.database is reader_database
+
+
 def test_publish_under_multiple_names_preserves_job_name_and_saved_text(
     open_repository_database: Callable[[], ArrowDatabaseProtocol], tmp_path: Path
 ) -> None:

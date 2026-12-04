@@ -2439,6 +2439,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         *,
         result_database: ArrowDatabaseProtocol | None = None,
         read_only: Literal[False] = False,
+        repository_database: ArrowDatabaseProtocol | None = None,
     ) -> PipelineJob: ...
 
     @classmethod
@@ -2450,6 +2451,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         *,
         result_database: ArrowDatabaseProtocol | None = None,
         read_only: bool,
+        repository_database: ArrowDatabaseProtocol | None = None,
     ) -> PipelineJob | SourceOnlyPipelineJob: ...
 
     @classmethod
@@ -2460,6 +2462,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         *,
         result_database: ArrowDatabaseProtocol | None = None,
         read_only: bool = False,
+        repository_database: ArrowDatabaseProtocol | None = None,
     ) -> PipelineJob | SourceOnlyPipelineJob:
         """Reconstruct a job or its stored source view from saved text."""
         import json as _json
@@ -2474,6 +2477,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             check_source_config_binding,
             require_current_format,
             require_tag_only_columns,
+            reuse_repository_database,
             resolve_source_from_config,
             saved_connector_kind,
             saved_database_kind,
@@ -2509,6 +2513,17 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         ]
         if unreadable:
             raise ValueError(f"{path}: " + "; ".join(unreadable) + ".")
+        if repository_database is not None:
+            bindings = data.get("bindings", {})
+            if database is None:
+                database = reuse_repository_database(
+                    bindings.get("database"), repository_database
+                )
+            if result_database is None:
+                result_database = reuse_repository_database(
+                    bindings.get("result_database"), repository_database
+                )
+
         # A connector is supplied by the user, never rebuilt from the file (ITL-1391):
         # refused before anything is rebuilt. Nothing of the saved configuration is
         # shown.

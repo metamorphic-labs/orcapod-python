@@ -407,6 +407,10 @@ class PipelineRepository:
     ) -> PipelineJob | SourceOnlyPipelineJob:
         """Load a published job with the same rules as `PipelineJob.load`.
 
+        An omitted connector binding can reuse the repository database when
+        its saved configuration identifies the same connector and table scope.
+        This applies independently to the job and separate result databases.
+
         Args:
             name: Pipeline name as a string or tuple of name components.
             ver: Publication to load. Defaults to the latest version.
@@ -443,6 +447,7 @@ class PipelineRepository:
                 database=database,
                 result_database=result_database,
                 read_only=read_only,
+                repository_database=self._database,
             )
         except ValueError as exc:
             exc.add_note(f"Loading pipeline {name!r} at version {ver}.")

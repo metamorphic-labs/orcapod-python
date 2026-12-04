@@ -580,6 +580,36 @@ def saved_connector_kind(config: Any) -> str | None:
     return "unknown connector kind"
 
 
+def reuse_repository_database(
+    config: Any, repository: ArrowDatabaseProtocol
+) -> ArrowDatabaseProtocol | None:
+    """Return the repository database if the saved connector identifies its scope."""
+    from pathlib import PurePath
+
+    from orcapod.databases.connector_arrow_database import ConnectorArrowDatabase
+    from orcapod.databases.extension_aware_database import unwrap_database_views
+    from orcapod.databases.spiraldb_keyed.connector import SpiralDBKeyedConnector
+    from orcapod.databases.sqlite_connector import SQLiteConnector
+
+    kind = saved_connector_kind(config)
+    database = unwrap_database_views(repository)
+    if not isinstance(database, ConnectorArrowDatabase):
+        return None
+    connector = database._connector  # pyright: ignore[reportPrivateUsage]  # inspect the live connector without a read
+    if kind == "sqlite" and type(connector) is SQLiteConnector:
+        path = config["connector"].get("db_path")
+        if not isinstance(path, str) or not PurePath(path).is_absolute():
+            return None
+    elif kind != "spiraldb_keyed" or type(connector) is not SpiralDBKeyedConnector:
+        # A PostgreSQL DSN alone can leave the effective database or schema
+        # unspecified, and other connectors have no known saved identity.
+        return None
+
+    # These config formats contain no credentials. Exact config equality also
+    # covers the database view's base path and table path layout.
+    return repository if config == database.to_config() else None
+
+
 def spiraldb_saved_config_refusal(config: Any) -> str | None:
     """Why a saved SpiralDB connector configuration is not read, or ``None``.
 
