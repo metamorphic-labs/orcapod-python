@@ -6,11 +6,13 @@ The fake's runs are always on. The live runs need ``SPIRAL_INTEGRATION_TESTS=1``
 set, a missing sign-in fails the tests rather than skipping them. ``SPIRAL_SERVER_URL``
 names another address.
 
-Spiral SDK cannot drop keyed tables. The reading cases use fixed tables, with
-``ORCAPOD_SPIRAL_CONFORMANCE_DATASET`` overriding their dataset, and seed the same rows
-through the SDK on every run. The discovery cases run Orcapod jobs with fixed names in a
-fixed writable dataset, overridable with ``ORCAPOD_SPIRAL_DISCOVERY_DATASET``. A repeat run
-reuses the stored results and checks that discovery makes no pod calls after the job run.
+Spiral SDK cannot drop keyed tables. The reading cases seed a fixed set of tables once
+and reuse their snapshots to avoid overlapping fragments on each run. Advance the default
+dataset version when the seed data changes. Use ``ORCAPOD_SPIRAL_CONFORMANCE_DATASET``
+to select another dataset for that version. The discovery cases run Orcapod jobs with
+fixed names in a fixed writable dataset, overridable with
+``ORCAPOD_SPIRAL_DISCOVERY_DATASET``. A repeat run reuses the stored results and checks
+that discovery makes no pod calls after the job run.
 """
 
 from __future__ import annotations
@@ -47,7 +49,9 @@ from tests.test_databases import fake_spiral_sdk as fake
 _LIVE = os.environ.get("SPIRAL_INTEGRATION_TESTS") == "1"
 _PROJECT = os.environ.get("SPIRAL_PROJECT_ID", "")
 _URL = os.environ.get("SPIRAL_SERVER_URL", "https://api.spiraldb.dev")
-_DATASET = os.environ.get("ORCAPOD_SPIRAL_CONFORMANCE_DATASET", "orcapod_conformance")
+_DATASET = os.environ.get(
+    "ORCAPOD_SPIRAL_CONFORMANCE_DATASET", "orcapod_conformance_v2"
+)
 _DISCOVERY_DATASET = os.environ.get(
     "ORCAPOD_SPIRAL_DISCOVERY_DATASET", "orcapod_discovery_conformance"
 )
@@ -228,29 +232,34 @@ class _Place:
 
 
 def _seed(client: Any, place: _Place) -> None:
-    """Write the tables and, once, their schema rows, through the SDK."""
+    """Create the fixed read fixtures once, resuming an interrupted first seed."""
     project = client.project(place.project)
-    made = {}
-    for name, keys, rows in (
-        ("units", ["k2", "k1"], _ROWS),
-        ("typed", ["k"], _TYPED),
-        ("ranges", ["k"], _RANGES),
-    ):
-        key_schema = pa.schema([rows.schema.field(k) for k in keys])
-        table = project.create_keyed_table(
-            place.dataset, name, key_schema, exist_ok=True
-        )
-        made[name] = (table.append(rows), rows.schema)
     schemas = project.create_keyed_table(
         place.dataset, st.SCHEMA_TABLE, st.KEY_SCHEMA, exist_ok=True
     )
     if st.require_schema_table(schemas):
         return
+
     rows = []
-    for name, (table, written) in made.items():
+    for name, keys, data in (
+        ("units", ["k2", "k1"], _ROWS),
+        ("typed", ["k"], _TYPED),
+        ("ranges", ["k"], _RANGES),
+    ):
+        key_schema = pa.schema([data.schema.field(k) for k in keys])
+        table = project.create_keyed_table(
+            place.dataset, name, key_schema, exist_ok=True
+        )
+        found = table.schema()
+        if found.names == keys:
+            table = table.append(data)
+            found = table.schema()
+        metadata = data.schema.metadata
         presented = pa.schema(
-            [_in_order(f, written.field(f.name)) for f in table.schema()],
-            metadata=written.metadata,
+            [_in_order(f, data.schema.field(f.name)) for f in found],
+            metadata={key: value for key, value in metadata.items()}
+            if metadata
+            else None,
         )
         rows.append(
             st.SchemaRow(
@@ -263,12 +272,18 @@ def _seed(client: Any, place: _Place) -> None:
             )
         )
     scope = st.Scope(place.project, place.dataset, "0" * 64)
-    for values in (*(r.stored() for r in rows), st.marker_values(scope, rows)):
-        schemas.append(
-            pa.Table.from_pylist(
-                [{"written_at": "", "written_by": "", **values}], schema=st.ROW_SCHEMA
-            )
+    schemas.append(
+        pa.Table.from_pylist(
+            [
+                {"written_at": "", "written_by": "", **values}
+                for values in (
+                    *(row.stored() for row in rows),
+                    st.marker_values(scope, rows),
+                )
+            ],
+            schema=st.ROW_SCHEMA,
         )
+    )
 
 
 def _in_order(found: Any, written: Any) -> Any:
@@ -308,6 +323,26 @@ def place(
     with made.connector() as connector:
         _seed(connector._client, made)  # pyright: ignore[reportPrivateUsage]  # the SDK's client, for the test's own writes
     yield made
+
+
+def test_reopening_a_seeded_fixture_keeps_its_snapshots(tmp_path: Path) -> None:
+    """A second setup reuses the read fixtures without publishing new fragments."""
+    with fake.install(tmp_path):
+        client = fake.FakeClient()
+        place = _Place("p", _DATASET, None)
+        _seed(client, place)
+        names = ("units", "typed", "ranges", st.SCHEMA_TABLE)
+        versions = [
+            client.keyed_table(place.project, place.dataset, name).version_id
+            for name in names
+        ]
+
+        _seed(client, place)
+
+        assert [
+            client.keyed_table(place.project, place.dataset, name).version_id
+            for name in names
+        ] == versions
 
 
 def test_the_listing_holds_the_tables_and_not_the_schema_table(place: _Place) -> None:
@@ -429,9 +464,6 @@ def test_an_early_close(place: _Place) -> None:
 
 
 # ---------------------------------------------------------------------------- ranges
-# A dataset seeded before ``ranges`` existed records no schema row for it (rows are
-# written once): its columns then read as nullable, with a warning; the keys compared
-# here are unaffected.
 
 _RANGE_OPERATORS = {
     "<": (operator.lt, pc.less),
