@@ -2118,17 +2118,16 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         # source, is refused before any source is checked and before anything is
         # computed or written (ITL-1218).
         refuse_restriction_conflicts([self])
-        # The writer leases of the writable SpiralDB databases the run may write are
-        # held from the source check to the end of the run; a second writer is refused
-        # (ITL-1844).
+        # The write scopes of the writable SpiralDB databases the run may write are
+        # held from the source check to the end of the run.
         with database_write_scope([self], load_only=load_only):
-            return self._run_holding_leases(
+            return self._run_in_write_scope(
                 load_only=load_only,
                 caller=sys._getframe(1),  # pyright: ignore[reportPrivateUsage]  # the caller's line is where the warning is shown
             )
 
-    def _run_holding_leases(self, *, load_only: bool, caller: Any) -> StreamView:
-        """``run`` from its source check on, the run's writer leases held.
+    def _run_in_write_scope(self, *, load_only: bool, caller: Any) -> StreamView:
+        """``run`` from its source check on, the run's write scopes held.
 
         Args:
             load_only: As for ``run``.

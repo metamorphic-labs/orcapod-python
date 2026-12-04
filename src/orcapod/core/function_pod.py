@@ -13,6 +13,8 @@ from collections.abc import (
     Iterator,
     Sequence,
 )
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar
 from functools import update_wrapper, wraps
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
@@ -37,6 +39,7 @@ from orcapod.core.output_bindings import (
     require_current_bindings,
     require_current_outputs,
 )
+from orcapod.core.pod_result_databases import result_databases_of_pods
 from orcapod.core.provisional_pods import CONTEXT_FUNCTION_POD, warn_provisional_pod
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
@@ -122,6 +125,11 @@ def _executor_supports_concurrent(
     """Return True if the data function's executor supports concurrent execution."""
     executor = data_function.executor
     return executor is not None and executor.supports_concurrent_execution
+
+
+_dispatched_row_override: ContextVar[_FunctionPodBase | None] = ContextVar(
+    "dispatched_row_override", default=None
+)
 
 
 class _FunctionPodBase(TraceableBase):
@@ -389,6 +397,18 @@ class _FunctionPodBase(TraceableBase):
         logger: DataExecutionLoggerProtocol | None = None,
         run_id: str | None = None,
     ) -> tuple[TagProtocol, DataProtocol | None]:
+        """Process one row, sharing the invocation when a dispatched override delegates."""
+        with self._row_writes():
+            return self._process_data(tag, data, logger=logger, run_id=run_id)
+
+    def _process_data(
+        self,
+        tag: TagProtocol,
+        data: DataProtocol,
+        *,
+        logger: DataExecutionLoggerProtocol | None = None,
+        run_id: str | None = None,
+    ) -> tuple[TagProtocol, DataProtocol | None]:
         """Process a single data using the pod's data function.
 
         When ``ctx_arg_name`` is set, builds a per-row ``InvocationContext``
@@ -419,6 +439,89 @@ class _FunctionPodBase(TraceableBase):
         return tag, output
 
     async def async_process_data(
+        self,
+        tag: TagProtocol,
+        data: DataProtocol,
+        *,
+        logger: DataExecutionLoggerProtocol | None = None,
+        run_id: str | None = None,
+    ) -> tuple[TagProtocol, DataProtocol | None]:
+        """Process one async row, sharing a dispatched override's invocation."""
+        with self._row_writes():
+            return await self._async_process_data(
+                tag, data, logger=logger, run_id=run_id
+            )
+
+    def _standalone_writes(self) -> AbstractContextManager[None]:
+        """Give this standalone execution its own writable dataset scopes."""
+        from orcapod.databases.spiraldb_write_scope import database_writes
+
+        return database_writes(result_databases_of_pods(self))
+
+    @contextmanager
+    def _row_writes(self) -> Iterator[None]:
+        """Reuse the engine's scope for a call through the dispatched override."""
+        delegated = _dispatched_row_override.get()
+        if delegated is None:
+            with self._standalone_writes():
+                yield
+            return
+        # Consume the delegation before running user code. A direct call from
+        # that code starts its own execution, including on this same pod.
+        token = _dispatched_row_override.set(None)
+        try:
+            with nullcontext() if delegated is self else self._standalone_writes():
+                yield
+        finally:
+            _dispatched_row_override.reset(token)
+
+    @property
+    def _row_processor(
+        self,
+    ) -> Callable[..., tuple[TagProtocol, DataProtocol | None]]:
+        """Use a custom row processor when the pod overrides the public method."""
+        process = self.process_data
+        if getattr(process, "__func__", None) is _FunctionPodBase.process_data:
+            return self._process_data
+
+        def invoke(
+            tag: TagProtocol,
+            data: DataProtocol,
+            *,
+            logger: DataExecutionLoggerProtocol | None = None,
+            run_id: str | None = None,
+        ) -> tuple[TagProtocol, DataProtocol | None]:
+            token = _dispatched_row_override.set(self)
+            try:
+                return process(tag, data, logger=logger, run_id=run_id)
+            finally:
+                _dispatched_row_override.reset(token)
+
+        return invoke
+
+    @property
+    def _async_row_processor(self) -> AsyncRowInvoker:
+        """Use a custom async row processor when the pod overrides the public method."""
+        process = self.async_process_data
+        if getattr(process, "__func__", None) is _FunctionPodBase.async_process_data:
+            return self._async_process_data
+
+        async def invoke(
+            tag: TagProtocol,
+            data: DataProtocol,
+            *,
+            logger: DataExecutionLoggerProtocol | None = None,
+            run_id: str | None = None,
+        ) -> tuple[TagProtocol, DataProtocol | None]:
+            token = _dispatched_row_override.set(self)
+            try:
+                return await process(tag, data, logger=logger, run_id=run_id)
+            finally:
+                _dispatched_row_override.reset(token)
+
+        return invoke
+
+    async def _async_process_data(
         self,
         tag: TagProtocol,
         data: DataProtocol,
@@ -582,14 +685,14 @@ class _FunctionPodBase(TraceableBase):
             A ``(tag, output_data)`` tuple.
         """
         if not self._post_run_hooks:
-            return self.process_data(tag, data, logger=logger, run_id=run_id)
+            return self._row_processor(tag, data, logger=logger, run_id=run_id)
 
         started_at = datetime.now(timezone.utc)
         out_tag = tag
         output_data: DataProtocol | None = None
 
         try:
-            out_tag, output_data = self.process_data(
+            out_tag, output_data = self._row_processor(
                 tag, data, logger=logger, run_id=run_id
             )
         except Exception as exc:
@@ -648,7 +751,7 @@ class _FunctionPodBase(TraceableBase):
             A ``(tag, output_data)`` tuple.
         """
         if not self._post_run_hooks:
-            return await self.async_process_data(
+            return await self._async_row_processor(
                 tag, data, logger=logger, run_id=run_id
             )
 
@@ -657,7 +760,7 @@ class _FunctionPodBase(TraceableBase):
         output_data: DataProtocol | None = None
 
         try:
-            out_tag, output_data = await self.async_process_data(
+            out_tag, output_data = await self._async_row_processor(
                 tag, data, logger=logger, run_id=run_id
             )
         except Exception as exc:
@@ -746,6 +849,29 @@ class _FunctionPodBase(TraceableBase):
                 function raised, inside the ``ExceptionGroup`` of the pod's task group.
             OrcapodDatabaseError: A failed database read or write, whatever ``error_policy`` is.
         """
+        await self._async_execute(
+            inputs,
+            output,
+            pipeline_config,
+            observer=observer,
+            error_policy=error_policy,
+            run_id=run_id,
+            standalone=True,
+        )
+
+    async def _async_execute(
+        self,
+        inputs: Sequence[ReadableChannel[tuple[TagProtocol, DataProtocol]]],
+        output: WritableChannel[tuple[TagProtocol, DataProtocol]],
+        pipeline_config: PipelineConfig | None = None,
+        *,
+        observer: ExecutionObserverProtocol | None = None,
+        error_policy: Literal["continue", "fail_fast"] = "continue",
+        run_id: str | None = None,
+        standalone: bool = False,
+    ) -> None:
+        """Stream rows in a new execution or as work delegated by a job node."""
+        from orcapod.databases.spiraldb_write_scope import invocation_writes
         from orcapod.pipeline.observer import NoOpObserver
 
         try:
@@ -796,18 +922,23 @@ class _FunctionPodBase(TraceableBase):
                     if sem is not None:
                         sem.release()
 
-            async with asyncio.TaskGroup() as tg:
-                first_row = True
-                async for tag, data in inputs[0]:
-                    if first_row:
-                        # The sync path checks the input's schema; here the first
-                        # tag is the schema. Raised outside process_one, whose
-                        # handler would skip the row silently.
-                        first_row = False
-                        self._validate_output_keys(tag.keys())
-                    if sem is not None:
-                        await sem.acquire()
-                    tg.create_task(process_one(tag, data))
+            with (
+                self._standalone_writes()
+                if standalone
+                else invocation_writes(result_databases_of_pods(self))
+            ):
+                async with asyncio.TaskGroup() as tg:
+                    first_row = True
+                    async for tag, data in inputs[0]:
+                        if first_row:
+                            # The sync path checks the input's schema; here the first
+                            # tag is the schema. Raised outside process_one, whose
+                            # handler would skip the row silently.
+                            first_row = False
+                            self._validate_output_keys(tag.keys())
+                        if sem is not None:
+                            await sem.acquire()
+                        tg.create_task(process_one(tag, data))
         finally:
             await output.close()
 
@@ -1505,6 +1636,12 @@ class FunctionPodStream(StreamBase):
         assert isinstance(pod, _FunctionPodBase), type(pod)
         return pod
 
+    def _write_scope(self, pod: _FunctionPodBase) -> AbstractContextManager[None]:
+        """Use the job's scope for a delegated source stream."""
+        from orcapod.databases.spiraldb_write_scope import stream_writes
+
+        return stream_writes(self, result_databases_of_pods(pod))
+
     def _iter_data_sequential(
         self,
     ) -> Iterator[tuple[TagProtocol, DataProtocol]]:
@@ -1548,7 +1685,9 @@ class FunctionPodStream(StreamBase):
                 # An input opened again yields the rows this stream already cached.
                 continue
             try:
-                out_tag, output_data = self._pod_base()._invoke_with_hooks(tag, data)
+                pod = self._pod_base()
+                with self._write_scope(pod):
+                    out_tag, output_data = pod._invoke_with_hooks(tag, data)
             except BaseException:
                 # The row was taken from the input but not computed: put it back, so
                 # the next read computes it instead of skipping it.
@@ -1597,12 +1736,14 @@ class FunctionPodStream(StreamBase):
                 except RuntimeError:
                     loop = None
 
+                pod = self._pod_base()
                 if loop is not None:
                     # Already in event loop — fall back to sequential sync
                     for i, tag, pkt in to_compute:
-                        self._cached_output_datas[i] = (
-                            self._pod_base()._invoke_with_hooks(tag, pkt)
-                        )
+                        with self._write_scope(pod):
+                            self._cached_output_datas[i] = pod._invoke_with_hooks(
+                                tag, pkt
+                            )
                 else:
 
                     async def _gather() -> list[
@@ -1611,23 +1752,24 @@ class FunctionPodStream(StreamBase):
                         return list(
                             await asyncio.gather(
                                 *[
-                                    self._pod_base()._async_invoke_with_hooks(tag, pkt)
+                                    pod._async_invoke_with_hooks(tag, pkt)
                                     for _, tag, pkt in to_compute
                                 ],
                                 return_exceptions=True,
                             )
                         )
 
-                    first_error: BaseException | None = None
-                    for (i, _, _), result in zip(
-                        to_compute, asyncio.run(_gather()), strict=True
-                    ):
-                        if isinstance(result, BaseException):
-                            first_error = first_error or result
-                        else:
-                            self._cached_output_datas[i] = result
-                    if first_error is not None:
-                        raise first_error
+                    with self._write_scope(pod):
+                        first_error: BaseException | None = None
+                        for (i, _, _), result in zip(
+                            to_compute, asyncio.run(_gather()), strict=True
+                        ):
+                            if isinstance(result, BaseException):
+                                first_error = first_error or result
+                            else:
+                                self._cached_output_datas[i] = result
+                        if first_error is not None:
+                            raise first_error
         finally:
             remaining = [
                 (i, (tag, pkt))
@@ -2367,7 +2509,7 @@ class FallThroughPod(WrappedFunctionPod):
             function_pod=self, input_stream=input_stream, label=label
         )._mark_recorded(self.tracker_manager)
 
-    def process_data(
+    def _process_data(
         self,
         tag: TagProtocol,
         data: DataProtocol,
@@ -2375,12 +2517,12 @@ class FallThroughPod(WrappedFunctionPod):
         logger: DataExecutionLoggerProtocol | None = None,
         run_id: str | None = None,
     ) -> tuple[TagProtocol, DataProtocol | None]:
-        tag, output = self._plain_pod.process_data(
+        tag, output = self._plain_pod._row_processor(  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
             tag, self.function_input(data), logger=logger, run_id=run_id
         )
         return tag, self.with_fall_through(data, output)
 
-    async def async_process_data(
+    async def _async_process_data(
         self,
         tag: TagProtocol,
         data: DataProtocol,
@@ -2388,7 +2530,7 @@ class FallThroughPod(WrappedFunctionPod):
         logger: DataExecutionLoggerProtocol | None = None,
         run_id: str | None = None,
     ) -> tuple[TagProtocol, DataProtocol | None]:
-        tag, output = await self._plain_pod.async_process_data(
+        tag, output = await self._plain_pod._async_row_processor(  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
             tag, self.function_input(data), logger=logger, run_id=run_id
         )
         return tag, self.with_fall_through(data, output)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 
 import asyncio
+import contextvars
 import contextlib
 import dataclasses
 import functools
@@ -2230,7 +2231,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         require_live_source_bindings([self])
         require_consistent_sources([(f"node {self.label!r}", self)])
         # A cached source writes its cache when checked or read: its store's writer
-        # lease is held for the run (ITL-1844).
+        # scope is held for the run.
         with database_write_scope([self], load_only=load_only):
             _ = check_sources([self])
             if load_only:
@@ -3112,11 +3113,16 @@ async def _send_batches(
         The number of rows sent.
     """
     owner = ThreadPoolExecutor(max_workers=1, thread_name_prefix="source-read")
+    context = contextvars.copy_context()
     loop = asyncio.get_running_loop()
     sent = 0
+
+    def next_batch() -> StreamProtocol | None:
+        return context.run(lambda: next(streams, None))
+
     try:
         while True:
-            stream = await loop.run_in_executor(owner, next, streams, None)
+            stream = await loop.run_in_executor(owner, next_batch)
             if stream is None:
                 break
             for pair in stream.iter_data():
@@ -3173,6 +3179,7 @@ async def _send_record_batches(
         The number of rows sent.
     """
     owner = ThreadPoolExecutor(max_workers=1, thread_name_prefix="source-read")
+    context = contextvars.copy_context()
     loop = asyncio.get_running_loop()
 
     def next_table() -> pa.Table | None:
@@ -3188,7 +3195,7 @@ async def _send_record_batches(
     sent = 0
     try:
         while True:
-            table = await loop.run_in_executor(owner, next_table)
+            table = await loop.run_in_executor(owner, context.run, next_table)
             if table is None:
                 break
             if kept is not None:

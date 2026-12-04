@@ -719,9 +719,10 @@ class TestExecuteDataRouting:
 
         await feed_stream_to_channel(make_stream(3), input_ch)
         await node.async_execute(input_ch.reader, output_ch.writer)
-        await output_ch.reader.collect()
+        results = await output_ch.reader.collect()
 
         assert len(call_log) == 3
+        assert sorted(data.as_dict()["result"] for _, data in results) == [0, 2, 4]
 
 
 # ---------------------------------------------------------------------------

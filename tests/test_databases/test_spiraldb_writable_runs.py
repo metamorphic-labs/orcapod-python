@@ -1,4 +1,4 @@
-"""Job runs on a writable SpiralDB database: every table kind, the writer lease, save
+"""Job runs on a writable SpiralDB database: every table kind, the writer scope, save
 and load (ITL-1844).
 
 On the fake (``fake_spiral_sdk``); no live SpiralDB. Each job is run on a writable
@@ -41,20 +41,19 @@ from orcapod.contexts import get_default_context
 from orcapod.databases import (
     spiral_database_identity,
     spiraldb_connector,
-    spiraldb_lease,
     spiraldb_writable_registry,
     spiraldb_write_scope,
 )
 from orcapod.databases.extension_aware_database import ExtensionAwareDatabase
-from orcapod.databases.spiraldb_write_scope import database_writes, take_lease
-from orcapod.databases.store_table_names import is_spiral_lease_table_name
+from orcapod.databases.spiraldb_write_scope import database_writes
+from orcapod.databases.write_lock import NoWriteLock, WriteLock, WriteLockHandle
 from orcapod.errors import (
     RowFailuresWarning,
-    SpiralDBLeaseRequiredError,
+    SpiralDBScopeOpenError,
     UnboundSourceError,
     UnstorableColumnError,
 )
-from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
+from orcapod.pipeline import AsyncPipelineOrchestrator
 from orcapod.pipeline import node_run
 from orcapod.pipeline.execution_context import ExecutionContext
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
@@ -184,23 +183,32 @@ def root(tmp_path: Path) -> Iterator[Path]:
     delivered.clear()
 
 
-def _database(dataset: str = "d") -> ConnectorArrowDatabase:
-    return ConnectorArrowDatabase(SpiralDBConnector("p", dataset, writable=True))
+def _database(
+    dataset: str = "d", *, write_lock: WriteLock | None = None
+) -> ConnectorArrowDatabase:
+    """Open a fresh writable database handle with an optional lock provider."""
+    return ConnectorArrowDatabase(
+        SpiralDBConnector("p", dataset, writable=True, write_lock=write_lock)
+    )
+
+
+class _RecordingWriteLock(NoWriteLock):
+    """Record any attempt to acquire a write lock."""
+
+    def __init__(self) -> None:
+        self.acquisitions: list[tuple[str, str]] = []
+
+    @override
+    def acquire(self, project_id: str, dataset: str) -> WriteLockHandle:
+        self.acquisitions.append((project_id, dataset))
+        return super().acquire(project_id, dataset)
 
 
 def _database_tables(dataset: str = "d") -> list[str]:
     return sorted(
         t["name"]
         for t in fake.FakeClient()._store.tables()  # pyright: ignore[reportPrivateUsage]
-        if t["dataset"] == dataset and not is_spiral_lease_table_name(t["name"])
-    )
-
-
-def _lease_tables(dataset: str = "d") -> list[str]:
-    return sorted(
-        t["name"]
-        for t in fake.FakeClient()._store.tables()  # pyright: ignore[reportPrivateUsage]
-        if t["dataset"] == dataset and is_spiral_lease_table_name(t["name"])
+        if t["dataset"] == dataset
     )
 
 
@@ -246,8 +254,6 @@ def _run(job: PipelineJob, entry: str, **kwargs: Any) -> Any:
 
 
 ENTRIES = ["sync", "async orchestrator", "run_async", "node run"]
-# Leases one run of an entry takes: a node run runs two nodes, each with its own.
-LEASES = {"sync": 1, "async orchestrator": 1, "run_async": 1, "node run": 2}
 
 
 # ------------------------------------------------------------ every table kind
@@ -256,10 +262,11 @@ LEASES = {"sync": 1, "async orchestrator": 1, "run_async": 1, "node run": 2}
 @pytest.mark.usefixtures("root")
 @pytest.mark.parametrize("entry", ["sync", "run_async"])
 def test_overdeep_pipeline_path_is_refused_before_writes(entry: str) -> None:
-    database = _database().at("a", "b", "c", "d", "e")
+    lock = _RecordingWriteLock()
+    database = _database(write_lock=lock).at("a", "b", "c", "d", "e")
     with pytest.raises(ValueError, match=r"combine.*depth \d+ exceeds maximum 10"):
         _run(_job(database, result_database=_database("results")), entry)
-    assert _database_tables() == [] and _lease_tables() == []
+    assert _database_tables() == [] and lock.acquisitions == []
     assert calls == []
 
 
@@ -285,7 +292,8 @@ def test_sqlite_job_checks_the_pipeline_path_at_compile_time() -> None:
 def test_unsupported_job_column_is_refused_before_writes(
     entry: str, storage: str, name: str, values: pa.Array[Any]
 ) -> None:
-    database = _database()
+    lock = _RecordingWriteLock()
+    database = _database(write_lock=lock)
     tags = ["unit", "trial"]
     if storage == "pipeline tag":
         tags.append(name)
@@ -311,7 +319,7 @@ def test_unsupported_job_column_is_refused_before_writes(
                 pipeline_database=database.at(JOB), cache_mode=CacheMode.LOG
             )
         _run(job, entry)
-    assert _database_tables() == [] and _lease_tables() == []
+    assert _database_tables() == [] and lock.acquisitions == []
     assert calls == []
 
 
@@ -327,8 +335,6 @@ def test_every_table_kind_is_stored_as_on_delta(
         _ = _run(_job(database, order=order), entry)
     assert sorted(p[-1] for p in spiral_db.list_table_paths()) == sorted(LAYOUTS)
     _same_tables(spiral_db, delta)
-    # Each run took the database's lease once and released it.
-    assert len(_lease_tables()) == LEASES[entry]
 
 
 @pytest.mark.usefixtures("root")
@@ -337,8 +343,8 @@ def test_every_table_kind_is_stored_as_on_delta(
 def test_a_separate_result_database_is_stored_as_on_delta(
     root: Path, entry: str, dataset: str
 ) -> None:
-    """Results in a separate result database, on another dataset (two leases) or on
-    the same dataset through another connector (one lease), table by table as on
+    """Results in a separate result database, on another dataset (two scopes) or on
+    the same dataset through another connector (one scope), table by table as on
     Delta."""
     spiral_db, results = _database(), _database("r" if dataset == "other" else "d")
     delta = DeltaTableDatabase(root / "delta")
@@ -348,8 +354,6 @@ def test_a_separate_result_database_is_stored_as_on_delta(
     if dataset == "other":
         _same_tables(spiral_db, delta)
         _same_tables(results, delta_results)
-        assert len(_lease_tables("d")) == LEASES[entry]
-        assert len(_lease_tables("r")) == LEASES[entry]
     else:
         on_delta = sorted(
             [*delta.list_table_paths(), *delta_results.list_table_paths()]
@@ -365,7 +369,6 @@ def test_a_separate_result_database_is_stored_as_on_delta(
             assert on_spiral.schema.names == expected.schema.names, path
             assert _types(on_spiral) == _types(expected), path
             assert _comparable(on_spiral) == _comparable(expected), path
-        assert len(_lease_tables("d")) == LEASES[entry]
 
 
 @pytest.mark.usefixtures("root")
@@ -417,7 +420,7 @@ def test_replayed_completions_read_the_tracking_table_once(
 
     monkeypatch.setattr(fake.FakeKeyedTable, "scan", counted)
     _ = _run(job, entry)
-    # One read of the log, of its key column alone (the lease's key index).
+    # One read of the log, of its key column alone (the scope's key index).
     assert reads == [["__record_id"]]
     assert delivered == []
     assert job.nodes["sink"].as_table().num_rows == 3
@@ -428,20 +431,22 @@ def test_replayed_completions_read_the_tracking_table_once(
 def test_stale_checks_share_the_dataset_listing_during_each_run(
     monkeypatch: pytest.MonkeyPatch, entry: str
 ) -> None:
+    """Every listing of the dataset in a run: the one the run makes on first use
+    (the run's catalog) serves every stale check (ITL-1899)."""
     listings: list[tuple[str, str]] = []
-    list_tables = spiraldb_connector._list_keyed_tables  # pyright: ignore[reportPrivateUsage]
+    list_tables = spiraldb_connector._list_dataset  # pyright: ignore[reportPrivateUsage]
 
     def counted(client: Any, project: str, dataset: str) -> dict[str, str]:
         listings.append((project, dataset))
         return list_tables(client, project, dataset)
 
-    monkeypatch.setattr(spiraldb_connector, "_list_keyed_tables", counted)
+    monkeypatch.setattr(spiraldb_connector, "_list_dataset", counted)
     for order in ORDERS:
         listings.clear()
         database = _database()
         separate_connector = _database().at(JOB, "results")
         _ = _run(_job(database, result_database=separate_connector, order=order), entry)
-        assert listings == [("p", "d")] * LEASES[entry]
+        assert listings == [("p", "d")] * (2 if entry == "node run" else 1)
 
 
 @pytest.mark.usefixtures("root")
@@ -552,7 +557,7 @@ def test_a_failed_row_keeps_the_same_results_and_run_counts(
 
 
 @pytest.mark.usefixtures("root")
-def test_a_loaded_job_reads_and_load_only_runs_take_no_lease(root: Path) -> None:
+def test_a_loaded_job_reads_and_runs_load_only(root: Path) -> None:
     spiral_db = _database()
     job = _job(spiral_db)
     _ = job.run()
@@ -561,28 +566,24 @@ def test_a_loaded_job_reads_and_load_only_runs_take_no_lease(root: Path) -> None
     text = saved.read_text()
     assert '"writable": true' in text
     assert not any(word in text.lower() for word in ("secret", "token", "private"))
-    leases = _lease_tables()
     loaded = PipelineJob.load(saved, database=_database())
     for label in ("combine", "select"):
         stored = loaded.nodes[label].as_source().as_table()
         assert stored.num_rows == 3, label
-    # A load-only run of the loaded job writes nothing: it takes no lease. (Its cached
-    # source, over a connector database, is not rebuilt from the file.)
+    # Loading a saved job does not rebuild its cached source over the connector.
     _ = loaded.run(load_only=True)
-    assert _lease_tables() == leases
 
 
 @pytest.mark.usefixtures("root")
 @pytest.mark.parametrize("entry", ENTRIES)
-def test_a_load_only_run_over_a_cached_source_holds_its_lease(entry: str) -> None:
-    """A cached source writes its cache when checked or read, so a load-only run takes
-    the lease of the cache's database; it writes no node's table."""
+def test_a_load_only_run_writes_new_cached_source_rows(entry: str) -> None:
+    """A load-only run can write new cached source rows while leaving node tables
+    unchanged."""
     spiral_db = _database()
     _ = _job(spiral_db).run()
     before = {p: spiral_db.get_all_records(p) for p in spiral_db.list_table_paths()}
     job = _job(spiral_db, table=_rows(4))
     _ = _run(job, entry, load_only=True)
-    assert len(_lease_tables()) == 1 + LEASES[entry]
     for path, rows in before.items():
         now = spiral_db.get_all_records(path)
         assert now is not None and rows is not None
@@ -698,7 +699,7 @@ def test_the_writable_flag_is_saved_without_credentials() -> None:
         _ = SpiralDBConnector("p", "d", writable="yes")  # pyright: ignore[reportArgumentType]
 
 
-# ------------------------------------------------------------------ the lease
+# ------------------------------------------------------------------ the scope
 
 
 def _count_source_checks(job: PipelineJob) -> list[None]:
@@ -709,6 +710,7 @@ def _count_source_checks(job: PipelineJob) -> list[None]:
     check = source.check_for_new_data
 
     def counted() -> bool:
+        """Record the source check before running it."""
         checks.append(None)
         return check()
 
@@ -716,152 +718,99 @@ def _count_source_checks(job: PipelineJob) -> list[None]:
     return checks
 
 
-def _held_by_another_writer(dataset: str = "d") -> Callable[[], None]:
-    """Hold the dataset's lease as another writer would; returns its release."""
-    _, release = take_lease(
-        SpiralDBConnector("p", dataset, writable=True), "another writer"
-    )
-    return release
-
-
 @pytest.mark.usefixtures("root")
 @pytest.mark.parametrize("entry", ENTRIES)
 @pytest.mark.parametrize("load_only", [False, True])
-def test_a_second_writer_is_refused_before_anything(
+def test_an_open_write_scope_refuses_a_run_before_checking_sources(
     entry: str, load_only: bool
 ) -> None:
-    release = _held_by_another_writer()
-    job = _job(_database())
+    lock = _RecordingWriteLock()
+    database = _database(write_lock=lock)
+    job = _job(database)
     checks = _count_source_checks(job)
-    with pytest.raises(spiraldb_lease.LeaseBusyError, match="another writer"):
-        _ = _run(job, entry, load_only=load_only)
+    with database_writes([database]):
+        database.spiral_acquire_write_lock()
+        with pytest.raises(SpiralDBScopeOpenError):
+            _ = _run(job, entry, load_only=load_only)
+    assert lock.acquisitions == [("p", "d")]
+    assert checks == []
     assert _database_tables() == []
     assert calls == [] and delivered == []
-    # Refused before any source was checked (a cached source writes its cache then).
-    assert checks == []
-    # Once the other writer releases, the run goes ahead.
-    release()
     if not load_only:
         _ = _run(job, entry)
         assert len(calls) == 3
-        assert checks != []  # the counter sees the checks a run makes
+        assert checks
 
 
 @pytest.mark.usefixtures("root")
-def test_a_second_writer_on_the_result_database_is_refused() -> None:
-    release = _held_by_another_writer("r")
-    job = _job(_database(), result_database=_database("r"))
-    with pytest.raises(spiraldb_lease.LeaseBusyError):
-        _ = job.run()
-    assert _database_tables("d") == [] and _database_tables("r") == []
-    # The lease the run took on its own database was released.
-    _, own = take_lease(SpiralDBConnector("p", "d", writable=True), "check")
-    own()
-    release()
+def test_an_open_result_scope_refuses_a_run_and_releases_its_pipeline_scope() -> None:
+    pipeline = _database()
+    results = _database("r", write_lock=_RecordingWriteLock())
+    job = _job(pipeline, result_database=results)
+    checks = _count_source_checks(job)
+    with database_writes([results]):
+        results.spiral_acquire_write_lock()
+        with pytest.raises(SpiralDBScopeOpenError):
+            _ = job.run()
+        with database_writes([pipeline]):
+            pass
+    assert checks == []
+    assert _database_tables() == [] and _database_tables("r") == []
 
 
 @pytest.mark.usefixtures("root")
-@pytest.mark.parametrize("entry", ["sync", "async orchestrator", "run_async"])
-def test_the_lease_is_released_when_a_run_fails(entry: str) -> None:
-    @function_pod(output_keys="z")
-    def boom(x: int) -> int:
-        raise RuntimeError("boom")
-
-    spiral_db = _database()
-    job = PipelineJob(name=JOB, database=spiral_db)
-    with job:
-        source = _cached(spiral_db, _rows())
-        boom.pod(source.select_data_columns(["x"]), label="boom")
-    orchestrator = (
-        SyncPipelineOrchestrator(error_policy="fail_fast")
-        if entry == "sync"
-        else AsyncPipelineOrchestrator(error_policy="fail_fast")
+def test_a_record_batch_reader_flushes_under_the_jobs_write_scope() -> None:
+    lock = _RecordingWriteLock()
+    database = _database(write_lock=lock)
+    path = ("snapshot", "rdb_v1")
+    reads: list[None] = []
+    database.add_records(
+        path,
+        pa.table(
+            {
+                "__record_id": pa.array([b"snapshot"], pa.large_binary()),
+                "__data_context": [get_default_context().context_key],
+                "value": [1],
+            }
+        ),
+        record_id_column="__record_id",
     )
-    with pytest.raises(Exception, match="boom"):
-        if entry == "run_async":
-            assert isinstance(orchestrator, AsyncPipelineOrchestrator)
-            _ = asyncio.run(job.run_async(orchestrator=orchestrator))
-        else:
-            _ = job.run(orchestrator=orchestrator)
-    # Released: another writer can take it.
-    _held_by_another_writer()()
+
+    class SnapshotSource(ArrowTableSource):
+        TABLE_IS_ROWS = True
+
+        @override
+        def pinned_snapshot(self) -> SnapshotSource:
+            """Keep this instrumented snapshot for the reader."""
+            return self
+
+        @override
+        def snapshot_batch_streams(self) -> Iterator[StreamProtocol]:
+            """Flush from the reader before yielding the instrumented batch."""
+            reads.append(None)
+            database.flush()
+            assert database.get_all_records(path) is not None
+            yield self
+
+    source = SnapshotSource(
+        _rows(),
+        tag_columns=["unit", "trial"],
+        tag_only_columns=True,
+        source_id="snapshot",
+    )
+    with PipelineJob(name=JOB, database=database) as job:
+        combine.pod(source, label="combine")
+    assert asyncio.run(job.run_async()).ok
+    assert reads == [None]
+    assert len(calls) == 3
+    assert database.get_all_records(path) is not None
+    assert lock.acquisitions == [("p", "d")]
 
 
 @pytest.mark.usefixtures("root")
-def test_a_failed_release_after_a_run_raises_and_the_tables_are_complete(
-    root: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_database_write_outside_a_run_uses_its_own_scope() -> None:
     spiral_db = _database()
-
-    def failing(client: Any, lease: Any) -> None:
-        raise spiraldb_lease.LeaseError("release lost")
-
-    monkeypatch.setattr(spiraldb_lease, "release", failing)
-    with pytest.raises(spiraldb_lease.LeaseError, match="release lost"):
-        _ = _job(spiral_db).run()
-    monkeypatch.undo()
-    delta = DeltaTableDatabase(root / "delta")
-    _ = _job(delta).run()
-    fresh = _database()
-    assert sorted(p[-1] for p in fresh.list_table_paths()) == sorted(LAYOUTS)
-    _same_tables(fresh, delta)
-
-
-@pytest.mark.usefixtures("root")
-def test_a_release_whose_reopen_fails_after_a_run_raises_lease_error(
-    root: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The service fails while the release reopens the lease table: the run raises
-    ``LeaseError`` (not the SDK's error), and its tables are complete."""
-    real_release = spiraldb_lease.release
-
-    def release_with_reopen_lost(client: Any, lease: Any) -> None:
-        def lost(*args: Any, **kwargs: Any) -> Any:
-            raise TimeoutError("the service did not answer")
-
-        with monkeypatch.context() as patch:
-            patch.setattr(spiraldb_connector, "_open_keyed_table_by_id", lost)
-            real_release(client, lease)
-
-    monkeypatch.setattr(spiraldb_lease, "release", release_with_reopen_lost)
-    with pytest.raises(spiraldb_lease.LeaseError) as raised:
-        _ = _job(_database()).run()
-    assert isinstance(raised.value.__cause__, TimeoutError)
-    monkeypatch.undo()
-    delta = DeltaTableDatabase(root / "delta")
-    _ = _job(delta).run()
-    _same_tables(_database(), delta)
-
-
-@pytest.mark.usefixtures("root")
-def test_a_failed_release_after_a_failed_run_is_noted_on_its_error(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    @function_pod(output_keys="z")
-    def boom(x: int) -> int:
-        raise RuntimeError("boom")
-
-    def failing(client: Any, lease: Any) -> None:
-        raise spiraldb_lease.LeaseError("release lost")
-
-    spiral_db = _database()
-    job = PipelineJob(name=JOB, database=spiral_db)
-    with job:
-        boom.pod(_cached(spiral_db, _rows()).select_data_columns(["x"]), label="boom")
-    monkeypatch.setattr(spiraldb_lease, "release", failing)
-    with pytest.raises(RuntimeError, match="boom") as raised:
-        _ = job.run(orchestrator=SyncPipelineOrchestrator(error_policy="fail_fast"))
-    assert any("release lost" in note for note in raised.value.__notes__)
-
-
-@pytest.mark.usefixtures("root")
-def test_a_database_write_outside_a_run_is_refused_before_anything() -> None:
-    spiral_db = _database()
-    with pytest.raises(
-        SpiralDBLeaseRequiredError,
-        match=r"through the connectors of a job run \(job\.run\(\)",
-    ):
-        _ = _cached(spiral_db, _rows()).as_table()
+    assert _cached(spiral_db, _rows()).as_table().num_rows == 3
     spiral_db.add_records(
         ("t", "rdb_v1"),
         pa.table(
@@ -873,9 +822,8 @@ def test_a_database_write_outside_a_run_is_refused_before_anything() -> None:
         ),
         record_id_column="__record_id",
     )
-    with pytest.raises(SpiralDBLeaseRequiredError):
-        spiral_db.flush()
-    assert _database_tables() == [] and _lease_tables() == []
+    spiral_db.flush()
+    assert spiral_db.get_all_records(("t", "rdb_v1")) is not None
 
 
 # ------------------------------------------- spiral-sdk's keyed-table deprecation
@@ -884,50 +832,23 @@ def test_a_database_write_outside_a_run_is_refused_before_anything() -> None:
 @pytest.mark.usefixtures("root")
 @pytest.mark.parametrize("entry", ENTRIES)
 def test_a_job_run_on_a_database_raises_no_keyed_table_deprecation(entry: str) -> None:
-    """Every keyed-table open and create of a run (database tables, the schema table and
-    the lease generations) goes through the connector's helpers, which ignore the
+    """Every keyed-table open and create of a run (database tables, the schema table
+    and their associated metadata) goes through the connector's helpers, which ignore the
     SDK's keyed-table deprecation; a second run reopens every table."""
     with warnings.catch_warnings():
         warnings.simplefilter("error", DeprecationWarning)
         for _ in range(2):
             _ = _run(_job(_database(), result_database=_database("r")), entry)
     assert sorted(p[-1] for p in _database().list_table_paths()) != []
-    assert len(_lease_tables("d")) == 2 * LEASES[entry]
-
-
-@pytest.mark.usefixtures("root")
-def test_the_lease_raises_no_keyed_table_deprecation() -> None:
-    """Acquire, check, release, a refused second writer and a clear by id: each open
-    and create of a generation table is the connector's."""
-    connector = SpiralDBConnector("p", "d", writable=True)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", DeprecationWarning)
-        check, release = take_lease(connector, "first")
-        check()
-        with pytest.raises(spiraldb_lease.LeaseBusyError) as refused:
-            _ = take_lease(connector, "second")
-        spiraldb_lease.clear(
-            fake.FakeClient(),
-            "p",
-            "d",
-            refused.value.table_id,
-            confirm_writer_stopped=True,
-        )
-        _, again = take_lease(connector, "third")
-        again()
-        release()  # cleared already: writing the same marker is harmless
-    # The SDK itself still warns on an open Orcapod did not make.
-    with pytest.warns(DeprecationWarning, match="Keyed tables are deprecated"):
-        _ = fake.FakeClient().keyed_table("p", "d", _lease_tables()[0])
 
 
 # ------------------------------------------------ review round 1 (CodeRabbit, #693)
 
 
 @pytest.mark.usefixtures("root")
-def test_a_retried_attachment_flush_runs_under_its_dataset_lease() -> None:
+def test_a_retried_attachment_flush_runs_under_its_dataset_scope() -> None:
     """An attachment whose flush failed is retried by the next run, also after the node
-    was attached elsewhere; that run leases the old attachment's dataset too."""
+    was attached elsewhere; that run scopes the old attachment's dataset too."""
     job = _job(_database())
     old = _database("a").at(JOB)
     job.nodes["select"].attach_databases(
@@ -937,6 +858,7 @@ def test_a_retried_attachment_flush_runs_under_its_dataset_lease() -> None:
     failures: list[None] = []
 
     def failing_once() -> None:
+        """Leave the first flush queued and delegate later attempts."""
         if not failures:
             failures.append(None)
             raise RuntimeError("flush lost")
@@ -949,10 +871,16 @@ def test_a_retried_attachment_flush_runs_under_its_dataset_lease() -> None:
     job.nodes["select"].attach_databases(
         pipeline_database=_database("b").at(JOB), cache_mode=CacheMode.LOG
     )
+    checks = _count_source_checks(job)
+    with database_writes([_database("a")]):
+        with pytest.raises(SpiralDBScopeOpenError):
+            _ = job.run()
+        assert checks == []
+        assert _database_tables("a") == []
     _ = job.run()
-    # The retry wrote the old attachment's operator cache, under a lease of its dataset.
+    assert checks
+    # The retry wrote the old attachment's operator cache, under a scope of its dataset.
     assert [p[-1] for p in _database("a").list_table_paths()] == ["odb_v3"]
-    assert len(_lease_tables("a")) == 2
 
 
 def _wrapped(database: Any) -> ExtensionAwareDatabase:
@@ -997,85 +925,77 @@ def test_a_wrapped_database_of_the_same_kind_loads(root: Path) -> None:
 
 
 @pytest.mark.usefixtures("root")
-def test_a_job_on_a_wrapped_database_holds_its_lease_and_stores_as_on_delta(
+def test_a_job_on_a_wrapped_database_holds_its_scope_and_stores_as_on_delta(
     root: Path,
 ) -> None:
-    """Lease discovery sees a writable SpiralDB database under an ``ExtensionAwareDatabase`` view: the run
-    takes the dataset's lease, writes every table kind, and a second writer waits on it."""
+    """Scope discovery sees a writable SpiralDB database under an ``ExtensionAwareDatabase`` view: the run
+    takes the dataset's scope, writes every table kind, and shares its state across views."""
     spiral_db = _database()
     delta = DeltaTableDatabase(root / "delta")
     _ = _job(_wrapped(spiral_db)).run()
     _ = _job(delta).run()
-    assert len(_lease_tables()) == 1
     _same_tables(spiral_db, delta)
-    release = _held_by_another_writer()
-    with pytest.raises(spiraldb_lease.LeaseBusyError):
-        _ = _job(_wrapped(_database())).run()
-    release()
+    with database_writes([spiral_db]):
+        with pytest.raises(SpiralDBScopeOpenError):
+            _ = _job(_wrapped(_database()), table=_rows(4)).run()
 
 
 @pytest.mark.usefixtures("root")
-def test_the_lease_key_keeps_the_service_address_of_construction() -> None:
+def test_the_scope_key_keeps_the_service_address_of_construction() -> None:
     """Changing the caller's overrides after construction moves neither the client, the
-    lease nor the saved configuration to another service."""
+    scope nor the saved configuration to another service."""
     overrides = {"server.url": "https://one.example"}
     connector = SpiralDBConnector("p", "d", writable=True, overrides=overrides)
-    key = connector._writer_lease_key()  # pyright: ignore[reportPrivateUsage]
+    key = connector._write_scope_key()  # pyright: ignore[reportPrivateUsage]
     overrides["server.url"] = "https://two.example"
-    assert connector._writer_lease_key() == key  # pyright: ignore[reportPrivateUsage]
+    assert connector._write_scope_key() == key  # pyright: ignore[reportPrivateUsage]
     assert key[0] == "https://one.example"
     saved = connector.to_config()
     assert saved["overrides"] == {"server.url": "https://one.example"}
     saved["overrides"]["server.url"] = "https://three.example"
     assert connector.to_config()["overrides"] == {"server.url": "https://one.example"}
     loaded = SpiralDBConnector.from_config(connector.to_config())
-    assert loaded._writer_lease_key() == key  # pyright: ignore[reportPrivateUsage]
+    assert loaded._write_scope_key() == key  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.usefixtures("root")
 @pytest.mark.parametrize(
     "given", ["https://api.fake.invalid", "https://api.fake.invalid/"]
 )
-def test_connectors_reaching_one_service_share_one_lease(given: str) -> None:
+def test_connectors_reaching_one_service_share_one_scope(given: str) -> None:
     """A writable connector with no address and one given the default address (also with
-    a final slash) reach one service: a run over both takes one lease, held by both
-    databases; another service keeps its own lease."""
+    a final slash) reach one service and share scope state. A connector to another
+    service has a different identity and cannot open a competing scope for the pair."""
     plain = SpiralDBConnector("p", "d", writable=True)
     addressed = SpiralDBConnector("p", "d", {"server.url": given}, writable=True)
     other = SpiralDBConnector(
         "p", "d", {"server.url": "https://other.invalid"}, writable=True
     )
     databases = [ConnectorArrowDatabase(c) for c in (plain, addressed, other)]
-    key = plain._writer_lease_key()  # pyright: ignore[reportPrivateUsage]
-    assert addressed._writer_lease_key() == key  # pyright: ignore[reportPrivateUsage]
-    assert other._writer_lease_key() != key  # pyright: ignore[reportPrivateUsage]
-    with spiraldb_write_scope.database_writes(databases[:2], owner="test"):
-        assert len(_lease_tables()) == 1
-        held = [c._writable_tables()._lease_check for c in (plain, addressed)]  # pyright: ignore[reportPrivateUsage, reportOptionalMemberAccess]
+    key = plain._write_scope_key()  # pyright: ignore[reportPrivateUsage]
+    assert addressed._write_scope_key() == key  # pyright: ignore[reportPrivateUsage]
+    assert other._write_scope_key() != key  # pyright: ignore[reportPrivateUsage]
+    with spiraldb_write_scope.database_writes(databases[:2]):
+        with pytest.raises(SpiralDBScopeOpenError, match="p/d"):
+            with database_writes(databases[2:]):
+                pass
+        for database in databases[:2]:
+            database.spiral_acquire_write_lock()
+        held = [c._writable_tables()._run_state for c in (plain, addressed)]  # pyright: ignore[reportPrivateUsage, reportOptionalMemberAccess]
         assert held[0] is not None and held[0] is held[1]
-    assert all(c._writable_tables()._lease_check is None for c in (plain, addressed))  # pyright: ignore[reportPrivateUsage, reportOptionalMemberAccess]
+    assert all(c._writable_tables()._run_state is None for c in (plain, addressed))  # pyright: ignore[reportPrivateUsage, reportOptionalMemberAccess]
 
 
 @pytest.mark.usefixtures("root")
-def test_first_write_checks_a_shared_lease_once(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Count the state reads after acquisition across connectors and successive runs."""
-    reads: list[str] = []
-    scan = fake.FakeKeyedTable.scan
-
-    def counted(table: fake.FakeKeyedTable, *args: Any, **kwargs: Any) -> Any:
-        if kwargs.get("limit") == 3:
-            reads.append(table.resource_id)
-        return scan(table, *args, **kwargs)
-
-    monkeypatch.setattr(fake.FakeKeyedTable, "scan", counted)
-    first, second = _database(), _database()
+def test_first_write_acquires_the_shared_lock_once_per_scope() -> None:
+    """Only the first write acquires the lock across handles, anew for each run."""
+    lock = _RecordingWriteLock()
+    first, second = _database(write_lock=lock), _database(write_lock=lock)
     for count, ids in enumerate((["a", "b"], ["d", "c"])):
-        with database_writes([first, second], owner="test"):
-            reads.clear()
-            for database in (first, second, first):
-                path = (f"table_{count}_{len(_database_tables())}", "rdb_v1")
+        with database_writes([first, second]):
+            assert lock.acquisitions == [("p", "d")] * count
+            for index, database in enumerate((first, second, first)):
+                path = (f"table_{count}_{index}", "rdb_v1")
                 database.add_records(
                     path,
                     pa.table(
@@ -1090,19 +1010,11 @@ def test_first_write_checks_a_shared_lease_once(
                     record_id_column="__record_id",
                     flush=True,
                 )
-            assert len(reads) == 1
+                assert lock.acquisitions == [("p", "d")] * (count + 1)
 
-    checks: list[str] = []
-    check = spiraldb_lease.check
-
-    def counted_check(client: Any, lease: spiraldb_lease.Lease) -> None:
-        checks.append(lease.table_id)
-        check(client, lease)
-
-    monkeypatch.setattr(spiraldb_lease, "check", counted_check)
-    with database_writes([first, second], owner="no writes"):
+    with database_writes([first, second]):
         pass
-    assert len(checks) == 1  # acquisition only
+    assert lock.acquisitions == [("p", "d")] * 2
 
 
 @pytest.mark.usefixtures("root")
@@ -1111,7 +1023,7 @@ def test_a_client_without_its_resolved_address_is_refused(
     monkeypatch: pytest.MonkeyPatch, native: str
 ) -> None:
     """A client that does not expose the address it resolved is refused when a run
-    takes the lease: no address is guessed, and no lease is taken."""
+    takes the scope: no address is guessed, and no scope is taken."""
     from types import SimpleNamespace
 
     connector = SpiralDBConnector("p", "d", writable=True)
@@ -1123,15 +1035,14 @@ def test_a_client_without_its_resolved_address_is_refused(
     )
     monkeypatch.setattr(connector, "_client", stand_in)
     with pytest.raises(RuntimeError, match="resolved"):
-        with database_writes([ConnectorArrowDatabase(connector)], owner="test"):
+        with database_writes([ConnectorArrowDatabase(connector)]):
             pass
-    assert _lease_tables() == []
     monkeypatch.setattr(connector, "_client", client)
 
 
 @pytest.mark.usefixtures("root")
 def test_a_write_through_another_connector_during_a_run_is_refused() -> None:
-    """While a run holds the dataset's lease, a writable connector of its own (not one the
+    """While a run holds the dataset's scope, a writable connector of its own (not one the
     run holds) is still refused, and writes nothing."""
     seen: list[BaseException] = []
 
@@ -1147,7 +1058,7 @@ def test_a_write_through_another_connector_during_a_run_is_refused() -> None:
         other.add_record(("elsewhere",), b"r", row, flush=False)
         try:
             other.flush()
-        except SpiralDBLeaseRequiredError as exc:
+        except SpiralDBScopeOpenError as exc:
             seen.append(exc)
         return x
 
@@ -1160,46 +1071,10 @@ def test_a_write_through_another_connector_during_a_run_is_refused() -> None:
     assert _database().list_table_paths(("elsewhere",)) == []
 
 
-@pytest.mark.usefixtures("root")
-@pytest.mark.parametrize("body_fails", [False, True])
-def test_an_interrupted_release_still_releases_every_other_lease(
-    monkeypatch: pytest.MonkeyPatch, body_fails: bool
-) -> None:
-    """A release interrupted (KeyboardInterrupt) does not skip the other leases, and the
-    interruption raises once every release was attempted: after a failed body too,
-    chained from the body's error (never only a note on it)."""
-    real = spiraldb_lease.release
-    interrupted: list[None] = []
-
-    def interrupt_first(client: Any, lease: Any) -> None:
-        if not interrupted:
-            interrupted.append(None)
-            raise KeyboardInterrupt
-        real(client, lease)
-
-    monkeypatch.setattr(spiraldb_lease, "release", interrupt_first)
-    databases = [_database("d"), _database("r")]
-    if body_fails:
-        with pytest.raises(KeyboardInterrupt) as raised:
-            with database_writes(databases, owner="test"):
-                raise RuntimeError("body")
-        cause = raised.value.__cause__
-        assert isinstance(cause, RuntimeError) and str(cause) == "body"
-    else:
-        with pytest.raises(KeyboardInterrupt):
-            with database_writes(databases, owner="test"):
-                pass
-    monkeypatch.undo()
-    # The lease released after the interruption (the first one taken, released last
-    # in reverse order) can be taken again.
-    _, again = take_lease(SpiralDBConnector("p", "d", writable=True), "after")
-    again()
-
-
-def test_a_job_with_no_writable_connector_in_the_process_takes_no_lease_and_walks_nothing(
+def test_a_job_with_no_writable_connector_in_the_process_takes_no_scope_and_walks_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """With no writable SpiralDB connector in the process, a run builds no lease scope and
+    """With no writable SpiralDB connector in the process, a run builds no write scope and
     walks no graph for one: every entry (sync, async, node run, load-only) on a job with
     a cached source, a function node, a logged operator node and a sink."""
     monkeypatch.setattr(
@@ -1212,11 +1087,11 @@ def test_a_job_with_no_writable_connector_in_the_process_takes_no_lease_and_walk
         walks.append(None)
         return real_walk(*args, **kwargs)
 
-    def no_lease(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("a lease scope was built")
+    def no_scope(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("a write scope was built")
 
     monkeypatch.setattr(node_run, "write_scope_databases", counting_walk)
-    monkeypatch.setattr(spiraldb_write_scope, "database_writes", no_lease)
+    monkeypatch.setattr(spiraldb_write_scope, "database_writes", no_scope)
     calls.clear()
     delivered.clear()
     job = _job(InMemoryArrowDatabase())
@@ -1230,11 +1105,11 @@ def test_a_job_with_no_writable_connector_in_the_process_takes_no_lease_and_walk
     assert calls != []
 
 
-def test_a_writable_connector_in_the_process_makes_the_run_walk_for_leases(
+def test_a_writable_connector_in_the_process_makes_the_run_walk_for_scopes(
     root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The early return is only for a process without a writable connector: with one, the
-    run walks its graph (and takes the database's lease, as the other tests show)."""
+    run walks its graph (and takes the database's scope, as the other tests show)."""
     walks: list[None] = []
     real_walk = node_run.write_scope_databases
 
@@ -1247,7 +1122,6 @@ def test_a_writable_connector_in_the_process_makes_the_run_walk_for_leases(
     assert spiraldb_writable_registry.any_writable_connector()
     _ = _job(spiral_db).run()
     assert len(walks) == 1
-    assert len(_lease_tables()) == 1
 
 
 def _select_chain(n: int, database: Any) -> PipelineJob:
@@ -1263,10 +1137,10 @@ def _select_chain(n: int, database: Any) -> PipelineJob:
 
 
 @pytest.mark.parametrize("load_only", [False, True])
-def test_the_lease_walk_visits_each_node_a_bounded_number_of_times(
+def test_the_scope_walk_visits_each_node_a_bounded_number_of_times(
     monkeypatch: pytest.MonkeyPatch, load_only: bool
 ) -> None:
-    """The walk for a run's leases is linear in the graph: its attribute reads per node
+    """The walk for a run's scopes is linear in the graph: its attribute reads per node
     stay the same from a 51-node chain to a 401-node one (it was quadratic)."""
 
     def reads_per_node(n: int) -> float:
@@ -1291,12 +1165,12 @@ def test_the_lease_walk_visits_each_node_a_bounded_number_of_times(
 # ------------------------------------------------- review of 291798da3 (ITL-1844)
 
 
-def test_a_job_on_a_shared_writable_connector_takes_the_lease_after_its_original_is_gone(
+def test_a_job_on_a_shared_writable_connector_takes_the_scope_after_its_original_is_gone(
     root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A writable connector's ``share_client`` copy is a registered writable connector: with
     the original closed and collected (and no other writable connector in the process),
-    a job on the copy still takes the lease and stores as on Delta."""
+    a job on the copy still takes the scope and stores as on Delta."""
     import gc
 
     monkeypatch.setattr(
@@ -1307,6 +1181,7 @@ def test_a_job_on_a_shared_writable_connector_takes_the_lease_after_its_original
     original.close()
     del original
     _ = gc.collect()
+    assert spiraldb_writable_registry.any_writable_connector()
     spiral_db = ConnectorArrowDatabase(shared)
     delta = DeltaTableDatabase(root / "delta")
     assert _job(spiral_db).run().ok
@@ -1319,7 +1194,7 @@ def test_a_job_on_a_writable_connector_and_its_shared_copy_runs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A connector and its ``share_client`` copy bound in one run: the run takes ONE
-    lease of the dataset and attaches it to the database tables of both."""
+    scope of the dataset and attaches it to the database tables of both."""
     from orcapod.databases.spiraldb_tables import SpiralDBTables
 
     connector = SpiralDBConnector("p", "d", writable=True)
@@ -1327,88 +1202,26 @@ def test_a_job_on_a_writable_connector_and_its_shared_copy_runs(
     shared = connector.share_client()
     results = ConnectorArrowDatabase(shared)
     held: list[tuple[object, object]] = []
-    real_hold = SpiralDBTables.hold_lease
+    real_hold = SpiralDBTables.attach_run
 
     def recording_hold(self: Any, check: Any) -> None:
         held.append((self, check))
         real_hold(self, check)
 
-    monkeypatch.setattr(SpiralDBTables, "hold_lease", recording_hold)
+    monkeypatch.setattr(SpiralDBTables, "attach_run", recording_hold)
     assert _job(spiral_db, result_database=results.at("results")).run().ok
     assert results.list_table_paths(("results",)) != []
-    assert len(_lease_tables()) == 1
     tables = [connector._writable_tables(), shared._writable_tables()]  # pyright: ignore[reportPrivateUsage]
     assert len(held) == 2 and held[0][1] is held[1][1]
     assert {id(t) for t, _ in held} == {id(t) for t in tables}
-    # Released at the end: another writer can take the lease.
-    _, again = take_lease(SpiralDBConnector("p", "d", writable=True), "after")
-    again()
-
-
-@pytest.mark.usefixtures("root")
-@pytest.mark.parametrize("body_fails", [False, True])
-def test_an_interrupted_let_go_still_releases_every_lease(
-    monkeypatch: pytest.MonkeyPatch, body_fails: bool
-) -> None:
-    """An interruption while a lease is let go of locally does not skip its remote
-    release nor the other leases': every lease can be taken again, and the
-    interruption raises (chained from a failed body's error)."""
-    from orcapod.databases.spiraldb_tables import SpiralDBTables
-
-    real = SpiralDBTables.let_go_of_lease
-    interrupted: list[None] = []
-
-    def interrupt_first(self: Any, check: Any) -> None:
-        if not interrupted:
-            interrupted.append(None)
-            raise KeyboardInterrupt
-        real(self, check)
-
-    monkeypatch.setattr(SpiralDBTables, "let_go_of_lease", interrupt_first)
-    databases = [_database("d"), _database("r")]
-    with pytest.raises(KeyboardInterrupt) as raised:
-        with database_writes(databases, owner="test"):
-            if body_fails:
-                raise RuntimeError("body")
-    if body_fails:
-        cause = raised.value.__cause__
-        assert isinstance(cause, RuntimeError) and str(cause) == "body"
-    monkeypatch.undo()
-    for dataset in ("d", "r"):
-        _, again = take_lease(SpiralDBConnector("p", dataset, writable=True), "after")
-        again()
-    # The same databases run again: no lease was left attached to their tables.
-    with database_writes(databases, owner="next run"):
+    # A new scope can open after the run.
+    with database_writes([spiral_db]):
         pass
 
 
-@pytest.mark.usefixtures("root")
-def test_a_release_interruption_outranks_an_earlier_release_error(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """After a successful body, a release that fails with an error and a later one
-    interrupted raise the interruption, with the error as a note on it."""
-    real = spiraldb_lease.release
-    seen: list[None] = []
-
-    def fail_then_interrupt(client: Any, lease: Any) -> None:
-        seen.append(None)
-        real(client, lease)
-        if len(seen) == 1:
-            raise spiraldb_lease.LeaseError("first release failed")
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr(spiraldb_lease, "release", fail_then_interrupt)
-    with pytest.raises(KeyboardInterrupt) as raised:
-        with database_writes([_database("d"), _database("r")], owner="test"):
-            pass
-    assert len(seen) == 2
-    assert any("first release failed" in note for note in raised.value.__notes__)
-
-
-def test_a_decorator_result_database_on_a_database_is_leased(root: Path) -> None:
+def test_a_decorator_result_database_on_a_database_is_scoped(root: Path) -> None:
     """A function pod's own result database (``@function_pod(result_database=...)``)
-    on a writable SpiralDB database is written under the run's lease on a cache miss, and a pod cache
+    on a writable SpiralDB database is written under the run's scope on a cache miss, and a pod cache
     database (``pod_cache_database``) too."""
     on_spiral = ConnectorArrowDatabase(SpiralDBConnector("p", "f", writable=True))
     pod_cache = ConnectorArrowDatabase(SpiralDBConnector("p", "g", writable=True))
@@ -1432,7 +1245,7 @@ def test_a_decorator_result_database_on_a_database_is_leased(root: Path) -> None
 
 @pytest.mark.usefixtures("root")
 def test_a_write_through_a_shared_copy_outside_the_run_is_refused() -> None:
-    """A ``share_client`` copy is another connector: while a run holds the lease
+    """A ``share_client`` copy is another connector: while a run holds the scope
     through the original, a write through the copy (not part of the run) is refused
     and nothing is written."""
     connector = SpiralDBConnector("p", "d", writable=True)
@@ -1443,9 +1256,9 @@ def test_a_write_through_a_shared_copy_outside_the_run_is_refused() -> None:
             "v": pa.array([1], pa.int64()),
         }
     )
-    with database_writes([ConnectorArrowDatabase(connector)], owner="run"):
+    with database_writes([ConnectorArrowDatabase(connector)]):
         outside.add_record(("elsewhere",), b"r", row, flush=False)
-        with pytest.raises(SpiralDBLeaseRequiredError):
+        with pytest.raises(SpiralDBScopeOpenError):
             outside.flush()
     assert _database().list_table_paths(("elsewhere",)) == []
 
@@ -1453,12 +1266,12 @@ def test_a_write_through_a_shared_copy_outside_the_run_is_refused() -> None:
 @pytest.mark.usefixtures("root")
 @pytest.mark.parametrize("entry", ["sync", "async orchestrator", "run_async"])
 @pytest.mark.parametrize("cache", ["result_database", "pod_cache_database"])
-def test_a_bound_function_pod_stream_built_outside_the_job_is_leased(
+def test_a_bound_function_pod_stream_built_outside_the_job_is_scoped(
     entry: str, cache: str
 ) -> None:
     """A function pod stream built outside the job (it becomes a bound slot) whose
     pod caches on a writable SpiralDB database (``result_database``, or a ``CachedFunctionPod`` through
-    ``pod_cache_database``) writes under the run's lease."""
+    ``pod_cache_database``) writes under the run's scope."""
     on_spiral = ConnectorArrowDatabase(SpiralDBConnector("p", "f", writable=True))
 
     def add(x: int, y: int) -> int:
@@ -1495,8 +1308,8 @@ def test_a_load_only_run_over_an_outside_function_pod_stream_is_refused_not_busy
     entry: str,
 ) -> None:
     """A load-only run reads no function pod stream built outside the job, so it takes
-    no lease of that pod's database: on a busy dataset it gives the refusal that says
-    how to run the input, never ``LeaseBusyError`` (review of de39bbc4c)."""
+    no scope of that pod's database: on a busy dataset it gives the refusal that says
+    how to run the input, never ``SpiralDBScopeOpenError`` (review of de39bbc4c)."""
     on_spiral = ConnectorArrowDatabase(SpiralDBConnector("p", "f", writable=True))
 
     def add(x: int, y: int) -> int:
@@ -1517,13 +1330,9 @@ def test_a_load_only_run_over_an_outside_function_pod_stream_is_refused_not_busy
     job = PipelineJob(name=JOB, database=_database())
     with job:
         SelectDataColumns(["total"])(outside, label="select")
-    release = _held_by_another_writer("f")
-    try:
-        with pytest.raises(ValueError, match="function pod") as refused:
+    with database_writes([on_spiral]):
+        with pytest.raises(ValueError, match="function pod"):
             _ = _run(job, entry, load_only=True)
-        assert not isinstance(refused.value, spiraldb_lease.LeaseBusyError)
-    finally:
-        release()
     assert on_spiral.list_table_paths(("outside",)) == []
 
 
@@ -1566,8 +1375,8 @@ def test_a_load_only_run_reading_an_outside_pod_through_a_live_wrapper_is_refuse
 ) -> None:
     """A load-only run whose cached source reads an outside function pod's stream live
     (through a source's ``live_source_inputs``) is refused, as for a direct input,
-    before any lease is taken, any source checked or anything written (delta review of
-    047dbe290: it reached an unleased write of the pod's results)."""
+    before any scope is taken, any source checked or anything written (delta review of
+    047dbe290: it reached an unscoped write of the pod's results)."""
     on_pod = ConnectorArrowDatabase(SpiralDBConnector("p", "f", writable=True))
     cache = ConnectorArrowDatabase(SpiralDBConnector("p", "c", writable=True))
 
@@ -1601,28 +1410,27 @@ def test_a_load_only_run_reading_an_outside_pod_through_a_live_wrapper_is_refuse
     assert computed == []
     for dataset in ("d", "f", "c"):
         assert _database_tables(dataset) == [], dataset
-        assert _lease_tables(dataset) == [], dataset
 
 
 @pytest.mark.usefixtures("root")
-def test_a_run_refused_its_lease_keeps_the_last_runs_save_state(root: Path) -> None:
-    """A run refused with ``LeaseBusyError`` changes nothing: a save afterwards records
-    the last completed run's row counts as a save before it did (review of
-    de39bbc4c)."""
+def test_a_run_refused_a_write_scope_keeps_the_last_runs_save_state(root: Path) -> None:
+    """A scope conflict stops run preparation before changing its saved row counts."""
     job = _job(_database())
     _ = job.run()
     before, after = root / "before.json", root / "after.json"
+    job.nodes["select"].attach_databases(
+        pipeline_database=_database("x").at(JOB), cache_mode=CacheMode.LOG
+    )
     job.save(before)
-    expected = json.loads(before.read_text())["run"]["expected_rows"]
-    assert expected
-    release = _held_by_another_writer()
-    try:
-        with pytest.raises(spiraldb_lease.LeaseBusyError):
+    kept = json.loads(before.read_text())["run"]
+    assert kept["expected_rows"]
+    delivered.clear()
+    with database_writes([_database("x")]):
+        with pytest.raises(SpiralDBScopeOpenError):
             _ = job.run()
-    finally:
-        release()
     job.save(after)
-    assert json.loads(after.read_text())["run"].get("expected_rows") == expected
+    assert json.loads(after.read_text())["run"] == kept
+    assert delivered == []
 
 
 # ------------------------------------------------- review of e1581afe9 (ITL-1844)
@@ -1630,12 +1438,12 @@ def test_a_run_refused_its_lease_keeps_the_last_runs_save_state(root: Path) -> N
 
 @pytest.mark.usefixtures("root")
 def test_an_interrupted_hold_is_let_go_of(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An interruption once a lease is attached to a database's tables (before the scope
+    """An interruption once a scope is attached to a database's tables (before the scope
     has recorded them) still lets go of it: the next run on the same databases is not
     refused."""
     from orcapod.databases.spiraldb_tables import SpiralDBTables
 
-    real = SpiralDBTables.hold_lease
+    real = SpiralDBTables.attach_run
     interrupted: list[None] = []
 
     def attach_then_interrupt(self: Any, check: Any) -> None:
@@ -1644,86 +1452,24 @@ def test_an_interrupted_hold_is_let_go_of(monkeypatch: pytest.MonkeyPatch) -> No
             interrupted.append(None)
             raise KeyboardInterrupt
 
-    monkeypatch.setattr(SpiralDBTables, "hold_lease", attach_then_interrupt)
+    monkeypatch.setattr(SpiralDBTables, "attach_run", attach_then_interrupt)
     databases = [_database("d")]
     with pytest.raises(KeyboardInterrupt):
-        with database_writes(databases, owner="interrupted"):
+        with database_writes(databases):
             pass
     monkeypatch.undo()
-    with database_writes(databases, owner="next run"):
+    with database_writes(databases):
         pass
 
 
 @pytest.mark.usefixtures("root")
-@pytest.mark.parametrize("datasets", [("d",), ("d", "r")])
-def test_an_interruption_once_the_lease_is_taken_still_releases_it(
-    monkeypatch: pytest.MonkeyPatch, datasets: tuple[str, ...]
-) -> None:
-    """An interruption right after the lease is acquired (before the scope goes on)
-    still releases it: the claim was recorded inside the acquisition. Every dataset is
-    free afterwards."""
-    real = spiraldb_write_scope.take_lease
-    taken: list[None] = []
-
-    def take_then_interrupt(*args: Any, **kwargs: Any) -> Any:
-        result = real(*args, **kwargs)
-        taken.append(None)
-        if len(taken) == len(datasets):
-            raise KeyboardInterrupt
-        return result
-
-    monkeypatch.setattr(spiraldb_write_scope, "take_lease", take_then_interrupt)
-    databases = [_database(dataset) for dataset in datasets]
-    with pytest.raises(KeyboardInterrupt):
-        with database_writes(databases, owner="interrupted"):
-            pass
-    monkeypatch.undo()
-    for dataset in datasets:
-        _, release = take_lease(SpiralDBConnector("p", dataset, writable=True), "after")
-        release()
-
-
-@pytest.mark.usefixtures("root")
-@pytest.mark.parametrize("body", [asyncio.CancelledError, KeyboardInterrupt])
-def test_a_release_interruption_after_an_interrupted_body_is_raised(
-    monkeypatch: pytest.MonkeyPatch, body: type[BaseException]
-) -> None:
-    """A body cancelled or interrupted, then a release interrupted: the release's
-    interruption is raised, chained from the body's, with an ordinary release error as
-    a note; every lease is released."""
-    real = spiraldb_lease.release
-    seen: list[None] = []
-    released = KeyboardInterrupt("release interrupted")
-
-    def fail_then_interrupt(client: Any, lease: Any) -> None:
-        seen.append(None)
-        real(client, lease)
-        if len(seen) == 1:
-            raise spiraldb_lease.LeaseError("first release failed")
-        raise released
-
-    monkeypatch.setattr(spiraldb_lease, "release", fail_then_interrupt)
-    stopped = body("body stopped")
-    with pytest.raises(KeyboardInterrupt) as raised:
-        with database_writes([_database("d"), _database("r")], owner="test"):
-            raise stopped
-    assert raised.value is released
-    assert raised.value.__cause__ is stopped
-    assert any("first release failed" in note for note in raised.value.__notes__)
-    monkeypatch.undo()
-    for dataset in ("d", "r"):
-        _, release = take_lease(SpiralDBConnector("p", dataset, writable=True), "after")
-        release()
-
-
-@pytest.mark.usefixtures("root")
 @pytest.mark.parametrize("job_database", ["in-memory", "spiral"])
-def test_an_ephemeral_result_database_on_a_database_is_leased(
+def test_an_ephemeral_result_database_on_a_database_is_scoped(
     job_database: str,
 ) -> None:
     """A job's ephemeral result database (``set_ephemeral_database``) on a writable SpiralDB database is
-    written under the run's lease: the run succeeds, its results are stored there, and
-    the lease is released."""
+    written under the run's scope: the run succeeds, its results are stored there, and
+    the scope is closed."""
     from orcapod.types import NodeConfig
 
     database = InMemoryArrowDatabase() if job_database == "in-memory" else _database()
@@ -1739,8 +1485,8 @@ def test_an_ephemeral_result_database_on_a_database_is_leased(
     assert len(paths) == 1
     stored = fresh.get_all_records(paths[0])
     assert stored is not None and stored.num_rows == len(_rows())
-    _, release = take_lease(SpiralDBConnector("p", "e", writable=True), "after")
-    release()
+    with database_writes([fresh]):
+        pass
 
 
 def _held_table_over(upstream: Any) -> Any:
@@ -1765,9 +1511,9 @@ def _twice_over(stream: Any) -> Any:
 
 
 @pytest.mark.usefixtures("root")
-def test_a_held_table_does_not_lease_its_upstream_pods_database() -> None:
+def test_a_held_table_does_not_scope_its_upstream_pods_database() -> None:
     """A run over a table that holds its rows reads no pod behind it (ITL-1121), so it
-    takes no lease of that pod's database: it runs while another writer holds it, and the
+    takes no scope of that pod's database: it runs while another writer holds it, and the
     pod is not called."""
     on_spiral = ConnectorArrowDatabase(SpiralDBConnector("p", "f", writable=True))
     called: list[int] = []
@@ -1789,25 +1535,22 @@ def test_a_held_table_does_not_lease_its_upstream_pods_database() -> None:
         )
     )
     node = _twice_over(_held_table_over(behind))
-    _, release = take_lease(SpiralDBConnector("p", "f", writable=True), "another")
-    try:
+    with database_writes([on_spiral]):
         _ = node.run()
-    finally:
-        release()
     assert node.as_table().num_rows == 3
     assert called == []
 
 
 @pytest.mark.usefixtures("root")
-def test_a_cached_source_behind_a_held_table_is_still_leased() -> None:
+def test_a_cached_source_behind_a_held_table_is_still_scoped() -> None:
     """A run checks every source it finds, also behind a held table, and a check can
-    write a cached source's cache: its database stays among the run's leased databases."""
+    write a cached source's cache: its database stays among the run's scoped databases."""
     connector = SpiralDBConnector("p", "g", writable=True)
     cache = ConnectorArrowDatabase(connector)
     node = _twice_over(_held_table_over(_cached(cache.at("c"), _rows())))
     databases = node_run.write_scope_databases([node], load_only=False)
-    leased = spiraldb_write_scope.writable_connectors(databases)
-    assert any(c is connector for c in leased)
+    scoped = spiraldb_write_scope.writable_connectors(databases)
+    assert any(c is connector for c in scoped)
 
 
 # ----------------------------------------------- independent review of 48aa8c871
@@ -1857,7 +1600,7 @@ def _receipt_rows(items: list[int]) -> pa.Table:
 def test_a_receipt_committed_during_the_run_is_not_delivered_again(
     entry: str, items: list[int]
 ) -> None:
-    """Review B2: a receipt the run's leased database commits during the execution
+    """Review B2: a receipt the run's scoped database commits during the execution
     (here from the first delivery, for the row not delivered yet) is seen by the
     completion lookup, as main's per-row lookup sees it: that row is not delivered
     again."""
@@ -1910,6 +1653,7 @@ def test_two_sinks_sharing_a_tracking_table_deliver_each_row_once(
     completion_lookup = SideEffectJobNode._completion_lookup  # pyright: ignore[reportPrivateUsage]
 
     def trace_lookup(node: SideEffectJobNode) -> Callable[[bytes], bool] | None:
+        """Trace the table and receipt IDs each sink checks."""
         lookup = completion_lookup(node)
         if lookup is None:
             return None
@@ -1917,6 +1661,7 @@ def test_two_sinks_sharing_a_tracking_table_deliver_each_row_once(
         assert path is not None
 
         def trace(record_id: bytes) -> bool:
+            """Record a receipt lookup and return its actual result."""
             checked.setdefault(node.label, []).append((path, record_id))
             return lookup(record_id)
 
@@ -2060,19 +1805,21 @@ def test_a_standalone_ephemeral_node_commits_results_one_at_a_time(
 @pytest.mark.usefixtures("root")
 @pytest.mark.parametrize("order", ORDERS)
 @pytest.mark.parametrize("target", ["combine", "select"])
+@pytest.mark.parametrize("separate_results", [False, True])
 def test_a_permanent_result_failure_keeps_the_rows_before_it(
-    monkeypatch: pytest.MonkeyPatch, order: str, target: str
+    monkeypatch: pytest.MonkeyPatch, order: str, target: str, separate_results: bool
 ) -> None:
     """Review S1: a node run whose batched result append fails permanently writes the
     batch's rows one at a time, in order, up to the failing row: the results and
     pipeline records before it stay, as a node committing every row keeps them, the
-    run fails with the row's error, and the lease is released."""
+    run fails with the row's error, and the scope is closed."""
     from orcapod.errors import OrcapodDatabaseWriteError
 
     append = fake.FakeKeyedTable.append
     attempted: list[list[int]] = []
 
     def trace_results(table: fake.FakeKeyedTable, batch: pa.Table) -> list[int]:
+        """Extract the fixture's totals from a result-table append."""
         record = spiral_database_identity.read_table_identity_metadata(
             table.get_metadata()
         )
@@ -2088,12 +1835,14 @@ def test_a_permanent_result_failure_keeps_the_rows_before_it(
     def record_per_row_append(
         table: fake.FakeKeyedTable, batch: pa.Table
     ) -> fake.FakeKeyedTable:
+        """Record result order for the per-row reference run."""
         totals = trace_results(table, batch)
         if totals:
             attempted.append(totals)
         return append(table, batch)
 
     def refuse_total_8(table: fake.FakeKeyedTable, batch: pa.Table) -> Any:
+        """Fail any result append that includes the chosen row."""
         totals = trace_results(table, batch)
         if totals:
             attempted.append(totals)
@@ -2110,7 +1859,11 @@ def test_a_permanent_result_failure_keeps_the_rows_before_it(
     assert sorted(reference) == [6, 8, 10]
     attempted.clear()
 
-    job = _job(_database(), order=order)
+    job = _job(
+        _database(),
+        result_database=_database("results") if separate_results else None,
+        order=order,
+    )
     with monkeypatch.context() as patch:
         patch.setattr(fake.FakeKeyedTable, "append", refuse_total_8)
         with pytest.raises(OrcapodDatabaseWriteError, match="total=8"):
@@ -2129,6 +1882,16 @@ def test_a_permanent_result_failure_keeps_the_rows_before_it(
         is not None
     }
     results = stored.get("rdb_v1")
+    if separate_results:
+        assert results is None
+        result_store = _database("results")
+        result_paths = result_store.list_table_paths()
+        if result_paths:
+            [result_path] = result_paths
+            assert result_path[-1] == "rdb_v1"
+            results = result_store.get_all_records(
+                result_path, record_id_column="result_id"
+            )
     totals = [] if results is None else cast("list[int]", results["total"].to_pylist())
     assert sorted(totals) == kept
     records = stored.get("pdb_v2")
@@ -2140,8 +1903,9 @@ def test_a_permanent_result_failure_keeps_the_rows_before_it(
     )
     assert sorted(referenced_ids) == sorted(result_ids)
     assert stored["sdb_v2"].num_rows == 3
-    with database_writes([fresh], owner="recovery"):
-        pass
+    # A recovery run can open a new scope after the failure.
+    with database_writes([fresh]):
+        fresh.spiral_acquire_write_lock()
 
 
 @pytest.mark.usefixtures("root")
@@ -2203,20 +1967,23 @@ def test_a_partly_accepted_result_batch_leaves_no_dangling_pipeline_record(
 
 @pytest.mark.usefixtures("root")
 @pytest.mark.parametrize("order", ORDERS)
-def test_an_ambiguous_batch_reply_publishes_the_accepted_prefix(
-    monkeypatch: pytest.MonkeyPatch, order: str
+@pytest.mark.parametrize("interrupt", [False, True], ids=["error", "interrupt"])
+def test_an_ambiguous_batch_reply_keeps_the_accepted_prefix_recoverable(
+    monkeypatch: pytest.MonkeyPatch, order: str, interrupt: bool
 ) -> None:
     """Delta review of cb56f9f88: the service accepts the first and last rows of a
     batched result append and loses the reply; the row-by-row retry then finds the
     first row stored (no second append), publishes its pipeline record, and fails
     permanently on the middle row. Only the last row, accepted beyond the retried
     prefix, stays without a pipeline record; no record dangles, and a later run
-    reuses it as a cached result, appending only the middle row."""
+    reuses it as a cached result, appending only the middle row. An interrupt
+    leaves publication of the first row's record to that recovery run."""
     from orcapod.errors import OrcapodDatabaseWriteError
 
     append = fake.FakeKeyedTable.append
     attempted: list[list[int]] = []
     batch_order: list[int] = []
+    interruption = KeyboardInterrupt("interrupted on the middle row")
 
     def totals_of(table: fake.FakeKeyedTable, batch: pa.Table) -> list[int] | None:
         record = spiral_database_identity.read_table_identity_metadata(
@@ -2240,6 +2007,8 @@ def test_an_ambiguous_batch_reply_publishes_the_accepted_prefix(
                 _ = append(table, batch.take(pa.array([0, len(totals) - 1])))
                 raise fake.SpiralError("the reply was lost after a partial append")
             if totals == batch_order[1:2]:
+                if interrupt:
+                    raise interruption
                 raise fake.SpiralError("permanent failure on the middle row")
         return append(table, batch)
 
@@ -2273,8 +2042,13 @@ def test_an_ambiguous_batch_reply_publishes_the_accepted_prefix(
     job = _job(_database(), order=order)
     with monkeypatch.context() as patch:
         patch.setattr(fake.FakeKeyedTable, "append", accept_the_edges)
-        with pytest.raises(OrcapodDatabaseWriteError, match="middle row"):
-            _ = job.nodes["combine"].run()
+        if interrupt:
+            with pytest.raises(KeyboardInterrupt) as raised:
+                _ = job.nodes["combine"].run()
+            assert raised.value is interruption
+        else:
+            with pytest.raises(OrcapodDatabaseWriteError, match="middle row"):
+                _ = job.nodes["combine"].run()
     first, middle, last = batch_order
     # The batch, then only the middle row: the accepted first row is not appended again.
     assert attempted == [batch_order, [middle]]
@@ -2282,7 +2056,7 @@ def test_an_ambiguous_batch_reply_publishes_the_accepted_prefix(
     assert sorted(cast("list[int]", tables["rdb_v1"]["total"].to_pylist())) == sorted(
         [first, last]
     )
-    assert referenced_totals(tables) == [first]
+    assert referenced_totals(tables) == ([] if interrupt else [first])
 
     recovery: list[list[int]] = []
 
@@ -2292,10 +2066,12 @@ def test_an_ambiguous_batch_reply_publishes_the_accepted_prefix(
             recovery.append(totals)
         return append(table, batch)
 
+    calls.clear()
     with monkeypatch.context() as patch:
         patch.setattr(fake.FakeKeyedTable, "append", record_appends)
         _ = _job(_database(), order=order).nodes["combine"].run()
     assert recovery == [[middle]]
+    assert [x + y for x, y in calls] == [middle]
     tables = stored()
     assert sorted(cast("list[int]", tables["rdb_v1"]["total"].to_pylist())) == [
         6,
@@ -2350,6 +2126,7 @@ class _SQLiteForCachePathTests(SQLiteConnector):
     def unstorable_column_reason(
         self, name: str, arrow_type: pa.DataType, *, primary_key: bool
     ) -> str | None:
+        """Allow the cache timestamp while retaining SQLite's other checks."""
         if name == SOURCE_RECORDED_AT_COL:
             return None
         return super().unstorable_column_reason(
@@ -2359,14 +2136,15 @@ class _SQLiteForCachePathTests(SQLiteConnector):
 
 @pytest.mark.usefixtures("root")
 @pytest.mark.parametrize(("entry", "kwargs"), PREFLIGHT_ENTRIES)
-def test_an_overdeep_sql_cache_path_is_refused_before_any_lease_or_write(
+def test_an_overdeep_sql_cache_path_is_refused_before_any_lock_or_write(
     entry: str, kwargs: dict[str, Any]
 ) -> None:
     """A cached source whose cache is on a SQL connector database too deep for its
     path is refused by the run's preflight, naming the cached source, before any
-    lease is taken or any table written, in a job that also writes a writable
+    write lock is acquired or any table written, in a job that also writes a writable
     SpiralDB database."""
-    database = _database()
+    lock = _RecordingWriteLock()
+    database = _database(write_lock=lock)
     deep = ConnectorArrowDatabase(_SQLiteForCachePathTests()).at(*"abcdefgh")
     with PipelineJob(name=JOB, database=database) as job:
         combine.pod(_cached(database, _rows()), label="first")
@@ -2374,9 +2152,14 @@ def test_an_overdeep_sql_cache_path_is_refused_before_any_lease_or_write(
             CachedSource(_other_source(), label="deep cache", cache_database=deep),
             label="second",
         )
-    with pytest.raises(ValueError, match=r"'deep cache'.*depth 11 exceeds maximum 10"):
-        _start(job, entry, **kwargs)
-    assert _database_tables() == [] and _lease_tables() == []
+    checks = _count_source_checks(job)
+    with database_writes([database]):
+        with pytest.raises(
+            ValueError, match=r"'deep cache'.*depth 11 exceeds maximum 10"
+        ):
+            _start(job, entry, **kwargs)
+    assert checks == []
+    assert _database_tables() == [] and lock.acquisitions == []
     assert deep.list_table_paths() == []
     assert calls == []
 
@@ -2407,6 +2190,7 @@ def _second_pod(cache: str, database: Any) -> Any:
     """A second function over the first's outputs, caching in ``database``."""
 
     def second(total: int, ratio: float) -> tuple[float, float]:
+        """Return two outputs for the nested cache."""
         return total + ratio, total - ratio
 
     return function_pod(output_keys=("sum", "difference"), **{cache: database})(second)
@@ -2422,18 +2206,19 @@ def test_an_overdeep_function_result_path_is_refused_before_any_write(
     too deep for the result table's path (six components under a base of five) is
     refused with the job's own result database, naming the node, before anything is
     computed or written."""
-    database = _database()
+    lock = _RecordingWriteLock()
+    database = _database(write_lock=lock)
     if backend == "SQLite":
         own: Any = ConnectorArrowDatabase(SQLiteConnector())
     else:
-        own = _database("own")
+        own = _database("own", write_lock=lock)
     pod = _second_pod(cache, own.at(*"abcde"))
     with pytest.raises(ValueError, match=r"'second'.*depth 11 exceeds maximum 10"):
         with PipelineJob(name=JOB, database=database) as job:
             first = combine.pod(_cached(database, _rows()), label="first")
             pod.pod(first, label="second")
         _ = job.run()
-    assert _database_tables() == [] and _lease_tables() == []
+    assert _database_tables() == [] and lock.acquisitions == []
     assert own.list_table_paths() == []
     assert calls == []
 
@@ -2451,10 +2236,11 @@ def test_an_overdeep_result_path_of_a_pod_built_outside_the_job_is_refused(
 ) -> None:
     """A function pod stream built outside the job and passed in caches in a database
     too deep for its result table: the run's preflight refuses it, naming the stream,
-    before any lease is taken or anything computed or written, whichever order its
+    before any write lock is acquired or anything computed or written, whichever order its
     two selected data columns are named in."""
-    database = _database()
-    own = _database("own")
+    lock = _RecordingWriteLock()
+    database = _database(write_lock=lock)
+    own = _database("own", write_lock=lock)
     outside = _second_pod(cache, own.at(*"abcde")).pod(
         combine.pod(_other_source(), label="outside first"), label="outside second"
     )
@@ -2469,7 +2255,7 @@ def test_an_overdeep_result_path_of_a_pod_built_outside_the_job_is_refused(
         else:
             _run(job, entry)
     assert _database_tables() == [] and _database_tables("own") == []
-    assert _lease_tables() == [] and _lease_tables("own") == []
+    assert lock.acquisitions == []
     assert calls == []
 
 
@@ -2614,6 +2400,7 @@ def test_bind_checks_the_replacement_content_scoped_path(
     refuse_new_path = True
 
     def check_path(db: InMemoryArrowDatabase, record_path: tuple[str, ...]) -> None:
+        """Record the candidate path and optionally refuse a replacement."""
         identity_path = record_path[:-1]
         if not any(part.startswith("instance:") for part in identity_path):
             return
@@ -2720,6 +2507,7 @@ def test_bind_hashes_match_fresh_jobs(
     candidate_paths: list[tuple[str, ...]] = []
 
     def check_path(_db: InMemoryArrowDatabase, path: tuple[str, ...]) -> None:
+        """Capture the candidate's paths and hashes while they are visible."""
         if any(part.startswith("instance:") for part in path):
             candidate_paths.append(path[:-1])
             assert slot == slot_b
@@ -2768,6 +2556,7 @@ def test_refused_candidate_does_not_fill_unbound_python_hash(
     monkeypatch.setattr(operator, "_pipeline_hash_cache", pipeline_memo)
 
     def check_path(_db: InMemoryArrowDatabase, _path: tuple[str, ...]) -> None:
+        """Exercise both hash lookups before refusing the candidate."""
         # The earlier source consistency check can hash the replacement. Make
         # its live memo cold again to detect writes made by the storage check.
         replacement_memo.clear()
@@ -2823,6 +2612,7 @@ def test_refused_candidate_preserves_protocol_binding_python_hash(
     monkeypatch.setattr(slot, "_content_hash_cache", slot_memo)
 
     def check_path(_db: InMemoryArrowDatabase, path: tuple[str, ...]) -> None:
+        """Compare the protocol binding's Python hash before refusing it."""
         if any(part.startswith("instance:") for part in path):
             assert slot == candidate_slot
             assert hash(slot) == expected_candidate
@@ -2847,6 +2637,7 @@ def test_refused_bind_preserves_bindings_and_corrected_retry_attaches_databases(
     """A storage refusal at the second operator leaves both slots and attachments intact."""
 
     def source(source_id: str, table: pa.Table) -> ArrowTableSource:
+        """Build a source in the requested fixture column order."""
         tags = ["unit", "trial"]
         if order[0] == "second":
             table = _arranged(table, True)
@@ -2916,6 +2707,7 @@ def test_refused_bind_preserves_bindings_and_corrected_retry_attaches_databases(
             slot: SourceJobNode = slots[name],
             normal: Callable[[], pa.Table | None] = node._typed_zero_row_table,  # pyright: ignore[reportPrivateUsage]
         ) -> pa.Table | None:
+            """Synthesize a duration output when the candidate asks for one."""
             zero_rows = typed_zero_row_table(slot)
             if zero_rows is None:
                 return None
@@ -2973,7 +2765,7 @@ def test_a_polling_sources_declared_unstorable_column_is_refused_at_attachment(
     """A polling source declaring ``large_list<duration[us]>`` feeds a logging
     operator on a writable SpiralDB database: its declared schema types the
     operator's output before any poll, so attaching the cache refuses the column,
-    and nothing is polled, leased or written, in either arrangement of its tags and
+    and nothing is polled, locked or written, in either arrangement of its tags and
     data columns."""
     reverse, tags, selected = POLLING_ARRANGEMENTS[arrangement]
     from orcapod.sources import PollingSource
@@ -2985,7 +2777,8 @@ def test_a_polling_sources_declared_unstorable_column_is_refused_at_attachment(
         ),
         reverse,
     )
-    database = _database()
+    lock = _RecordingWriteLock()
+    database = _database(write_lock=lock)
 
     source = PollingSource(
         _NeverPolled(table), tag_columns=tags, record_id_columns=tags
@@ -2998,7 +2791,7 @@ def test_a_polling_sources_declared_unstorable_column_is_refused_at_attachment(
         job.nodes["second"].attach_databases(
             pipeline_database=database.at(JOB), cache_mode=CacheMode.LOG
         )
-    assert _database_tables() == [] and _lease_tables() == []
+    assert _database_tables() == [] and lock.acquisitions == []
     assert calls == []
 
 
@@ -3027,10 +2820,12 @@ def test_a_polling_sources_zero_row_table_before_a_poll_is_its_declared_one(
         fetched = 0
 
         async def fetch(self, cursor: Any = None) -> Any:
+            """Count actual polls so schema inspection can be checked separately."""
             _CountedPolling.fetched += 1
             return await super().fetch(cursor)
 
     def build() -> PollingSource[int]:
+        """Build a fresh polling source with a declared schema."""
         return PollingSource(
             _CountedPolling(table), tag_columns=tags, record_id_columns=tags
         )
@@ -3057,15 +2852,16 @@ def test_an_overdeep_result_path_of_a_standalone_function_node_is_refused(
 ) -> None:
     """A function job node built on its own (no pipeline, no ephemeral database),
     whose function caches in a database too deep for its result table, is refused by
-    its run's preflight, naming the node and the depth, before any lease is taken,
+    its run's preflight, naming the node and the depth, before any write lock is acquired,
     the function called or any table written (its input's cache included)."""
     from orcapod.core.nodes.function_node import FunctionJobNode
 
+    lock = _RecordingWriteLock()
     if backend == "SQLite":
         root_database: Any = ConnectorArrowDatabase(SQLiteConnector())
         cache_database = InMemoryArrowDatabase()
     else:
-        root_database = _database("own")
+        root_database = _database("own", write_lock=lock)
         cache_database = root_database
     node = FunctionJobNode(
         function_pod=_second_pod(cache, root_database.at(*"abcde")).pod,
@@ -3078,7 +2874,7 @@ def test_an_overdeep_result_path_of_a_standalone_function_node_is_refused(
         _ = node.run()
     assert root_database.list_table_paths() == []
     assert cache_database.list_table_paths() == []
-    assert _database_tables("own") == [] and _lease_tables("own") == []
+    assert _database_tables("own") == [] and lock.acquisitions == []
     assert calls == []
 
 
@@ -3123,6 +2919,7 @@ def test_a_cache_path_set_aside_by_a_rebind_is_not_checked_by_the_preflight(
     origin = _origin_job(rows, tags)
 
     def build() -> tuple[CachedSource, Any, PipelineJob]:
+        """Attach a cache with the unsupported path and return its consumer job."""
         from orcapod import Pipeline, SourceNode
 
         if unstorable == "overdeep SQLite path":
@@ -3285,7 +3082,7 @@ def test_interrupted_batched_node_run_withdraws_its_pending_writes(
         }
 
     assert bool(result_paths(result_store)) == (before == "pdb_v2")
-    with database_writes([database], owner="subsequent caller"):
+    with database_writes([database]):
         result_store.flush()
         if result_store is not database:
             database.flush()

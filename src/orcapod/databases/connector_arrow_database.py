@@ -193,6 +193,24 @@ def _one_spiral_operation(
     return wrapped
 
 
+def _spiral_write_call(
+    method: Callable[Concatenate[ConnectorArrowDatabase, _P], _R],
+) -> Callable[Concatenate[ConnectorArrowDatabase, _P], _R]:
+    """Group a direct flush and its retries in one write scope."""
+
+    @wraps(method)
+    def wrapped(
+        self: ConnectorArrowDatabase, *args: _P.args, **kwargs: _P.kwargs
+    ) -> _R:
+        tables = self._spiral  # pyright: ignore[reportPrivateUsage]  # wrapper for this class
+        if tables is None or not self._pending_batches:  # pyright: ignore[reportPrivateUsage]  # wrapper for this class
+            return method(self, *args, **kwargs)
+        with tables.write_scope(), tables.operation():
+            return method(self, *args, **kwargs)
+
+    return wrapped
+
+
 def _alike(parts: list[pa.Table]) -> list[pa.Table]:
     """Stored and queued rows under one schema when they differ only in a column's
     nullability: a store may read a column back ``NOT NULL`` (PostgreSQL's primary
@@ -233,7 +251,7 @@ class ConnectorArrowDatabase:
     A writable SpiralDB database, ``SpiralDBConnector(..., writable=True)`` (provisional
     in 0.4.0), is read and written through its database tables (``spiraldb_tables``):
     names computed from the full path, identity and manifest in each table's metadata,
-    rows through the database codec. Its writes need the writer lease a job run holds
+    rows through the database codec. Its writes use a write scope
     (``spiraldb_write_scope``). A plain ``SpiralDBConnector`` refuses every write, as
     before.
 
@@ -1228,7 +1246,7 @@ class ConnectorArrowDatabase:
             self._get_record_key(record_path), check
         )
 
-    @_one_spiral_operation
+    @_spiral_write_call
     def flush(self) -> None:
         """Insert all ready batches into the connector."""
         for record_key in list(self._pending_batches):
@@ -1243,17 +1261,17 @@ class ConnectorArrowDatabase:
         """Commit a durable result table even if no pipeline records are stored."""
         self.flush_batch(record_path)
 
-    @_one_spiral_operation
+    @_spiral_write_call
     def flush_batch(self, record_path: tuple[str, ...]) -> None:
         """Commit one table's ready records."""
         self._flush_by_key(self._get_record_key(record_path))
 
-    @_one_spiral_operation
+    @_spiral_write_call
     def flush_batch_in_order(self, record_path: tuple[str, ...]) -> None:
         """Commit ready pipeline records, retrying a failed append in row order."""
         self._flush_by_key(self._get_record_key(record_path), in_order=True)
 
-    @_one_spiral_operation
+    @_spiral_write_call
     def flush_result_batch_in_order(
         self, record_path: tuple[str, ...], *, publish_records: bool
     ) -> None:
@@ -1414,7 +1432,7 @@ class ConnectorArrowDatabase:
             batch_error: The failed write's error.
 
         Raises:
-            BaseException: The first failing row's error, noted with ``batch_error``;
+            BaseException: The first failing row's error, noted with the batch error's type;
                 the rows from it on are failed as the batch would have been.
         """
         row_ids = cast("list[bytes]", pending[self.RECORD_ID_COLUMN].to_pylist())
@@ -1424,15 +1442,15 @@ class ConnectorArrowDatabase:
                     record_key, pending.slice(position, 1), queued_schema
                 )
             except BaseException as row_error:
-                row_error.add_note(
-                    f"Writing the {pending.num_rows} rows as one batch failed first "
-                    f"({type(batch_error).__name__}: {batch_error}); the "
-                    f"{position} rows before this one were written one at a time."
-                )
                 self._pending_commits.fail_batch(
                     record_key,
                     pending.slice(position),
                     ids.difference(row_ids[:position]),
+                )
+                row_error.add_note(
+                    f"Writing the {pending.num_rows} rows as one batch failed first "
+                    f"({type(batch_error).__name__}). The "
+                    f"{position} rows before this one were written one at a time."
                 )
                 raise
             self._pending_commits.forget(
@@ -1520,7 +1538,7 @@ class ConnectorArrowDatabase:
         # Another writer can commit an ID after it was checked at add time.
         # Use the connector's atomic insert-if-missing for both modes.
         if tables is not None:
-            # Write only keys that are absent from the lease's key index.
+            # Write only keys that are absent from the scope's key index.
             tables.write(table_name, pending, on_append_error=on_append_error)
         elif self._sql_store is None:
             self._connector.create_table_if_not_exists(
@@ -1579,16 +1597,33 @@ class ConnectorArrowDatabase:
             pending is None or tables.data_context(pending) == current
         )
 
+    @property
+    def spiral_writable(self) -> bool:
+        """Whether this database uses writable SpiralDB scopes."""
+        return self._spiral_connector is not None
+
+    def spiral_write_scope(self) -> AbstractContextManager[None]:
+        """Use this writable database's run scope or open a direct one."""
+        tables = self._spiral
+        return (
+            tables.write_scope(invocation=True) if tables is not None else nullcontext()
+        )
+
+    def spiral_acquire_write_lock(self) -> None:
+        """Acquire the active write scope's lock for this writable SpiralDB database."""
+        if (tables := self._spiral) is not None:
+            tables.acquire_write_lock()
+
     def spiral_completion_lookup(
         self, record_path: tuple[str, ...]
     ) -> Callable[[bytes], bool] | None:
         """Create a completion lookup for one execution of a side-effect node.
 
         Each lookup consults this database's pending receipts, then the committed
-        receipts as the run's lease-wide key index has them. Every connector of the
-        dataset under the run's lease updates that index as it commits, so a receipt
+        receipts as the run's shared key index has them. Every connector of the
+        dataset in the run's scope updates that index as it commits, so a receipt
         committed during the execution, by any of them, is seen at once. Without a
-        lease (no write can happen then) the committed ids are read once, at the
+        write scope the committed ids are read once, at the
         first lookup that needs them.
 
         Args:

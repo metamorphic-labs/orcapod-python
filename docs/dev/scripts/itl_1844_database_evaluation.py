@@ -8,7 +8,8 @@ value for value, apart from the columns a run fills with its own time or a rando
 Scenarios: a first run (sync), a second run with one more input row, a REPLAY run of the
 operator, an async run (``run_async``) and a node run on fresh job names, a separate
 result database on the same dataset, a saved job loaded with the database and read back, a
-load-only run, and a second writer refused while a lease is held.
+load-only run, and a second write scope refused while the same process holds a scope
+for that dataset.
 
     uv run python docs/dev/scripts/itl_1844_database_evaluation.py fake
     uv run python docs/dev/scripts/itl_1844_database_evaluation.py live \\
@@ -16,8 +17,8 @@ load-only run, and a second writer refused while a lease is held.
 
 ``live`` needs a sign-in spiral-sdk finds (the ``SPIRAL_*`` environment variables) and
 writes into the given dataset only: database tables of job names starting with
-``itl1844_eval_<UTC stamp>``, and one lease table per run. spiral-sdk cannot drop a keyed
-table, so they stay; the report lists every one. Prints a JSON report.
+``itl1844_eval_<UTC stamp>``. spiral-sdk cannot drop a keyed table, so they stay.
+The JSON report includes the scenario outcomes and an inventory of those database tables.
 """
 
 from __future__ import annotations
@@ -48,11 +49,9 @@ from orcapod.databases import (  # noqa: E402
     DeltaTableDatabase,
     SpiralDBConnector,
 )
-from orcapod.databases import spiraldb_lease  # noqa: E402
 from orcapod.databases.spiral_database_identity import spiral_table_name  # noqa: E402
-from orcapod.databases.spiraldb_connector import _open_keyed_table  # noqa: E402
-from orcapod.databases.spiraldb_write_scope import take_lease  # noqa: E402
-from orcapod.databases.store_table_names import spiral_lease_table_name  # noqa: E402
+from orcapod.errors import SpiralDBScopeOpenError  # noqa: E402
+from orcapod.databases.spiraldb_write_scope import database_writes  # noqa: E402
 from orcapod.side_effects import SideEffectPod, sink_pod  # noqa: E402
 from orcapod.sources import ArrowTableSource  # noqa: E402
 from orcapod.types import CacheMode  # noqa: E402
@@ -265,7 +264,7 @@ def evaluate(
         _ = run(build(fresh, delta, n=6))
         s[label] = compare(spiral_db(), delta, (fresh,))
 
-    # 6. a separate result database on the same dataset (one lease).
+    # 6. a separate result database on the same dataset (one scope).
     fresh = f"itl1844_eval_{stamp}_results"
     results_delta = DeltaTableDatabase(work / "delta_results")
     _ = build(
@@ -294,19 +293,15 @@ def evaluate(
         loaded.nodes["select"].as_table().num_rows,
     )
 
-    # 8. a second writer is refused while another holds the lease.
-    _, release = take_lease(
-        SpiralDBConnector(project, dataset, writable=True), "evaluation: another writer"
-    )
+    # 8. A concurrent scope is refused within this process.
     fresh = f"itl1844_eval_{stamp}_refused"
-    try:
-        build(fresh, spiral_db(), n=6).run()
-        refused = False
-    except spiraldb_lease.LeaseBusyError:
-        refused = True
-    finally:
-        release()
-    s["second writer"] = {
+    with database_writes([spiral_db()]):
+        try:
+            build(fresh, spiral_db(), n=6).run()
+            refused = False
+        except SpiralDBScopeOpenError:
+            refused = True
+    s["second scope"] = {
         "refused": refused,
         "nothing_written": spiral_db().list_table_paths((fresh,)) == [],
     }
@@ -350,12 +345,12 @@ def succeeded(scenarios: dict[str, Any]) -> bool:
 
     The first run computes all six rows; the new row is the only one computed and
     delivered; the database flag is saved; the load-only run loads seven rows; a refused
-    writer wrote nothing.
+    scope wrote nothing.
     """
     first, new = scenarios.get("first run", {}), scenarios.get("new row", {})
     saved, second = (
         scenarios.get("save and load", {}),
-        scenarios.get("second writer", {}),
+        scenarios.get("second scope", {}),
     )
     return (
         all(v.get("ok", True) for v in scenarios.values())
@@ -387,21 +382,6 @@ def database_tables(project: str, dataset: str, stamp: str) -> list[dict[str, st
         {"name": spiral_table_name(p), "layout": p[-1], "path": "/".join(p)}
         for p in every
     ]
-
-
-def lease_tables(project: str, dataset: str) -> list[dict[str, str]]:
-    """The dataset's lease generation tables (contiguous from 1), by name and id."""
-    connector = SpiralDBConnector(project, dataset)
-    client = connector._client  # pyright: ignore[reportPrivateUsage]  # a listing for the report
-    found: list[dict[str, str]] = []
-    generation = 1
-    while True:
-        name = spiral_lease_table_name(generation)
-        table = _open_keyed_table(client, project, dataset, name)
-        if table is None:
-            return found
-        found.append({"name": name, "id": str(table.resource_id)})
-        generation += 1
 
 
 def inventory(
@@ -440,11 +420,6 @@ def main() -> int:
             stack.enter_context(fake_service(work))
         report: dict[str, Any] = {"stamp": stamp, "scenarios": {}, "ok": False}
         print(f"stamp {stamp}", file=sys.stderr)
-        before = inventory(
-            report,
-            "lease tables before",
-            lambda: lease_tables(args.project, args.dataset),
-        )
         try:
             evaluate(args.project, args.dataset, stamp, work, report)
         except Exception as exc:  # reported with every table made so far
@@ -457,16 +432,6 @@ def main() -> int:
             "database tables",
             lambda: database_tables(args.project, args.dataset, stamp),
         )
-        after = inventory(
-            report,
-            "lease tables after",
-            lambda: lease_tables(args.project, args.dataset),
-        )
-        if before is not None and after is not None:
-            known = {t["name"] for t in before}
-            report["lease_tables_created"] = [
-                t for t in after if t["name"] not in known
-            ]
     if "inventory_errors" in report:  # the tables made are not all known
         report["ok"] = False
     report["mode"] = args.mode

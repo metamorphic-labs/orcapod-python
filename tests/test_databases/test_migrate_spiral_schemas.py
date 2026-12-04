@@ -14,15 +14,10 @@ from typing import Any, cast
 import pyarrow as pa
 import pytest
 
+from orcapod.databases.store_table_names import store_table_name
 from orcapod.databases import SpiralDBConnector
 from orcapod.databases import spiraldb_schema_table as st
-from orcapod.databases.store_table_names import (
-    SPIRAL_LEASE_KEY_PREFIX,
-    is_spiral_lease_table_name,
-    spiral_lease_key_column,
-    spiral_lease_table_name,
-    store_table_name,
-)
+
 from orcapod.errors import TableSchemaError
 from orcapod.sources import SpiralDBTableSource
 from tests.test_databases import fake_spiral_sdk as fake
@@ -39,6 +34,14 @@ _WRITTEN = pa.schema(
     ],
     metadata={"who": "test"},
 )
+
+
+# Fixtures from the retired keyed writer lease.
+SPIRAL_LEASE_KEY_PREFIX = "orcapod_lease_v1_"
+
+
+def spiral_lease_table_name(generation: int) -> str:
+    return f"orcapod_lease_v1_g{generation}"
 
 
 def _rows(keys: list[str]) -> pa.Table:
@@ -177,7 +180,6 @@ def test_lease_name_recognizers_agree(tool: ModuleType) -> None:
         assert (tool.LEASE_TABLE_PATTERN.fullmatch(name) is not None) == expected, repr(
             name
         )
-        assert is_spiral_lease_table_name(name) == expected, repr(name)
     keys = [
         (f"{SPIRAL_LEASE_KEY_PREFIX}{'a' * 32}", True),
         (f"{SPIRAL_LEASE_KEY_PREFIX}{'A' * 32}", False),
@@ -189,7 +191,6 @@ def test_lease_name_recognizers_agree(tool: ModuleType) -> None:
         assert tool.is_lease_generation([(key, pa.large_string())]) == expected, repr(
             key
         )
-        assert (spiral_lease_key_column([key]) is not None) == expected, repr(key)
     lease_key = keys[0][0]
     assert tool.is_lease_generation([(lease_key, pa.string())])
     assert not tool.is_lease_generation([(lease_key, pa.int64())])
@@ -197,7 +198,6 @@ def test_lease_name_recognizers_agree(tool: ModuleType) -> None:
     assert not tool.is_lease_generation(
         [(lease_key, pa.large_string()), ("k", pa.large_string())]
     )
-    assert spiral_lease_key_column([lease_key, "k"]) is None
 
 
 def _legacy_listing(
@@ -481,6 +481,13 @@ def _add_table(project: Any) -> None:
     )
 
 
+def _add_lease_lookalike(project: Any) -> None:
+    name = spiral_lease_table_name(1)
+    project.create_table(f"two.{name}", key_schema=[("k", pa.string())]).write(
+        pa.table({"k": ["a"], "v": [1]})
+    )
+
+
 def _drop_table(project: Any) -> None:
     project.drop_table("two.units")
 
@@ -495,6 +502,7 @@ def _recreate_table(project: Any) -> None:
 _DRIFTS: dict[str, Callable[[Any], None]] = {
     "rows written": _write_rows,
     "table added": _add_table,
+    "lease lookalike added": _add_lease_lookalike,
     "table dropped": _drop_table,
     "table created again": _recreate_table,
 }

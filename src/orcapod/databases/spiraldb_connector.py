@@ -30,7 +30,7 @@ from contextlib import contextmanager
 from copy import copy
 from threading import Lock, local
 from typing import TYPE_CHECKING, Any, cast
-from weakref import WeakValueDictionary
+from weakref import WeakValueDictionary, proxy
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -51,7 +51,7 @@ from orcapod.databases.spiraldb_schema_table import (
 from orcapod.databases.spiraldb_sign_in import require_sign_in, saved_login_path
 from orcapod.databases.spiraldb_writable_registry import register_writable_connector
 from orcapod.databases.spiraldb_tables import SpiralDBTables
-from orcapod.databases.store_table_names import is_spiral_lease_table_name
+from orcapod.databases.write_lock import NoWriteLock, WriteLock
 from orcapod.errors import (
     NullInNonNullableColumnError,
     SpiralDBWriteNotSupportedError,
@@ -553,8 +553,8 @@ def _service_address(client: Any) -> str:
     return address.rstrip("/")
 
 
-def _list_keyed_tables(client: Any, project_id: str, dataset: str) -> dict[str, str]:
-    """Return keyed table names by ID, omitting writer lease generations.
+def _list_dataset(client: Any, project_id: str, dataset: str) -> dict[str, str]:
+    """Return every keyed table name of a dataset by ID.
 
     spiral-sdk offers no listing of keyed tables, so this is the documented endpoint
     (docs.spiraldb.com, "List Keyed tables"), called with the client's address and
@@ -583,10 +583,8 @@ def _list_keyed_tables(client: Any, project_id: str, dataset: str) -> dict[str, 
         # A page can be empty before the last one.
         entries = cast("list[dict[str, str]]", page["items"])
         for entry in entries:
-            name = entry["table"]
-            if entry["dataset"] != dataset or is_spiral_lease_table_name(name):
-                continue
-            names[entry["id"]] = name
+            if entry["dataset"] == dataset:
+                names[entry["id"]] = entry["table"]
         following = page.get("nextPageToken")
         if following is None:
             return names
@@ -1048,11 +1046,16 @@ class SpiralDBConnector:
             of the service. Any other key is refused.
         writable: Open the dataset as a writable SpiralDB database, a job's database
             (ITL-1844), for ``ConnectorArrowDatabase``: tables named from their paths,
-            rows through the database codec, one writer at a time (a job run takes the
-            dataset's writer lease, and a second writer is refused). Its tables are read
-            and written only through ``ConnectorArrowDatabase``, and only a job run
-            writes them. Provisional in 0.4.0: the table format and the lease may change
-            in a later version, which may not read tables written now.
+            rows through the database codec. Its tables are read and written only
+            through ``ConnectorArrowDatabase``. One writer process per dataset at a time
+            is assumed, not checked (ITL-1899): concurrent writers are not supported,
+            and with two a run can store results twice, deliver side effects twice and
+            overwrite a cached source instead of refusing (``spiraldb_write_scope``).
+            Provisional in 0.4.0: the table format may change in a later version,
+            which may not read tables written now.
+        write_lock: Optional, for a writable connector: the ``WriteLock`` acquired
+            before a scope's first write to the dataset and released when the scope
+            ends (``write_lock``). ``None``: ``NoWriteLock``, which takes no lock.
     """
 
     def __init__(
@@ -1062,13 +1065,23 @@ class SpiralDBConnector:
         overrides: dict[str, str] | None = None,
         *,
         writable: bool = False,
+        write_lock: WriteLock | None = None,
     ) -> None:
         if not isinstance(writable, bool):  # pyright: ignore[reportUnnecessaryIsInstance]  # a saved or user value
             raise TypeError(f"writable must be True or False, got {writable!r}")
+        if write_lock is not None and not writable:
+            raise ValueError("write_lock is for a writable SpiralDB connector only")
+        if write_lock is not None and not callable(
+            getattr(write_lock, "acquire", None)
+        ):
+            raise TypeError(f"write_lock must have acquire(), got {write_lock!r}")
+        self._write_lock: WriteLock = (
+            NoWriteLock() if write_lock is None else write_lock
+        )
         self._project_id = project_id
         self._dataset = dataset
         # A copy: a later change to the caller's mapping must not change the service
-        # this connector reads, saves or leases.
+        # this connector reads, saves or writes.
         overrides = None if overrides is None else dict(overrides)
         self._overrides = overrides
         self._closed = False
@@ -1095,18 +1108,21 @@ class SpiralDBConnector:
         self._writable = writable
         self._tables: SpiralDBTables | None = None
         if writable:
-            # A run looks for writer leases only while a writable connector exists.
+            # A run opens write scopes only while a writable connector exists.
             register_writable_connector(self)
             self._tables = self._new_tables()
 
     def _new_tables(self) -> SpiralDBTables:
         """The database tables of this connector's dataset, over its SDK client.
 
-        Each writable connector has its own, so the writer lease a run attaches to one
-        connector's tables never lets another connector write (``share_client`` too).
+        Each writable connector has its own, so a run's write scope attached to one
+        connector's tables is not another connector's (``share_client`` too).
         """
+        from orcapod.databases.spiraldb_write_scope import one_call_scope
+
         client, health = self._client, self._health
         project_id, dataset = self._project_id, self._dataset
+        connector = proxy(self)  # the tables must not own their connector
         return SpiralDBTables(
             sp,
             project_id,
@@ -1116,9 +1132,16 @@ class SpiralDBConnector:
             lambda name, key: _create_keyed_table(
                 client, project_id, dataset, name, key, exist_ok=False
             ),
-            lambda: _list_keyed_tables(client, project_id, dataset),
+            lambda: _list_dataset(client, project_id, dataset),
             lambda doing: _service_call(f"{doing} of {project_id}/{dataset}", health),
+            lambda invocation: one_call_scope(connector, invocation=invocation),
         )
+
+    @property
+    def write_lock(self) -> WriteLock:
+        """The ``WriteLock`` a write scope of this connector's dataset acquires before
+        its first write (``NoWriteLock`` unless one was given)."""
+        return self._write_lock
 
     def _require_open(self) -> None:
         """Raise RuntimeError if this connector has been closed."""
@@ -1139,27 +1162,19 @@ class SpiralDBConnector:
         self._require_open()
         return self._tables
 
-    def _writer_lease_key(self) -> tuple[str, str, str]:
-        """The dataset a writer lease is taken for: service address, project, dataset.
+    def _write_scope_key(self) -> tuple[str, str, str]:
+        """The dataset a write scope is opened for: service address, project, dataset.
 
         The address is the one the client resolved, so connectors that reach one
-        service share one lease however their address was given (none, or the
+        service share one scope however their address was given (none, or the
         default's).
 
         Raises:
-            RuntimeError: If the client does not expose its resolved address.
-        """
-        return (_service_address(self._client), self._project_id, self._dataset)
-
-    def _writer_lease_target(self) -> tuple[Any, str, str]:
-        """What ``spiraldb_write_scope`` takes the writer lease with: the SDK client,
-        project and dataset.
-
-        Raises:
-            RuntimeError: If this connector has been closed.
+            RuntimeError: If this connector is closed or its client does not expose
+                its resolved address.
         """
         self._require_open()
-        return (self._client, self._project_id, self._dataset)
+        return (_service_address(self._client), self._project_id, self._dataset)
 
     def _refuse_if_writable(self) -> None:
         """Refuse an operation on raw tables of a writable connector."""
@@ -1172,10 +1187,9 @@ class SpiralDBConnector:
     def share_client(self) -> SpiralDBConnector:
         """Return an independently closable connector in the same SDK client scope.
 
-        A writable connector's copy is writable too, registered as one, so a run on it
-        takes the dataset's writer lease also after the original is gone. It has its own
-        tables: a run's lease held through one of the two never lets
-        the other write.
+        A writable connector's copy is writable too, registered as one, with the same
+        ``WriteLock``. It has its own tables: a run's write scope attached through one
+        of the two is not the other's.
         """
         self._require_open()
         shared = copy(self)
@@ -1199,13 +1213,11 @@ class SpiralDBConnector:
                 f"{SCHEMA_TABLE!r} is reserved: it is where Orcapod keeps the schemas of "
                 f"the tables of dataset {self._dataset!r}"
             )
-        if is_spiral_lease_table_name(table_name):
-            raise ValueError(f"{table_name!r} is reserved for SpiralDB writer leases")
 
     def get_table_names(self) -> list[str]:
         """Return all table names in this connector's dataset, sorted alphabetically.
 
-        The listing excludes internal schema and lease tables. A table recorded in
+        The listing excludes the internal schema table. A table recorded in
         the schema table that the dataset no longer holds is warned about.
 
         Raises:
@@ -1217,16 +1229,12 @@ class SpiralDBConnector:
         self._require_open()
         self._refuse_if_writable()
         with self._service_call("list the tables of", "*"):
-            listed = _list_keyed_tables(self._client, self._project_id, self._dataset)
+            listed = _list_dataset(self._client, self._project_id, self._dataset)
         with _about_table(f"{self._project_id}/{self._dataset}"):
             recorded = (
                 (self._schemas.rows() or {}) if SCHEMA_TABLE in listed.values() else {}
             )
-        gone = sorted(
-            row.table_name
-            for i, row in recorded.items()
-            if i not in listed and not is_spiral_lease_table_name(row.table_name)
-        )
+        gone = sorted(row.table_name for i, row in recorded.items() if i not in listed)
         if gone:
             _warn_once(
                 (f"{self._project_id}/{self._dataset}", str(gone)),
@@ -1246,7 +1254,7 @@ class SpiralDBConnector:
 
         Raises:
             SpiralDBTableNotFoundError: If there is no such table.
-            ValueError: If the table is an internal schema or lease table, or this
+            ValueError: If the table is the internal schema table, or this
                 connector is writable.
         """
         self._require_open()
