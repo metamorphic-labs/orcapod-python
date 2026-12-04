@@ -31,7 +31,7 @@ from orcapod.databases import (
     SpiralDBKeyedConnector,
     SQLiteConnector,
 )
-from orcapod.pipeline.repository import PIPELINE_JSON_HASH_LABEL
+from orcapod.pipeline.repository import PIPELINE_JSON_HASH_LABEL, _publication_hash
 from orcapod.pipeline.serialization import LoadStatus
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.sources import DictSource
@@ -775,6 +775,59 @@ def test_retry_returns_committed_publication_after_a_newer_version(
     republished = writer.publish(job)
     assert republished.version == newer.version + 1
     assert _totals(reader.load(job.name, database=results)) == [11, 12]
+
+
+def test_retry_recognizes_identical_race_winner_with_different_saved_run(
+    tmp_path: Path,
+) -> None:
+    path = str(tmp_path / "pipelines.sqlite")
+    with SQLiteConnector(path) as first, SQLiteConnector(path) as second:
+        winner = PipelineRepository(ConnectorArrowDatabase(first))
+        store = ConnectorArrowDatabase(second)
+        loser = PipelineRepository(store)
+        results = InMemoryArrowDatabase()
+        initial = winner.publish(_run_job("daily", results, 10))
+        completed = _run_job("daily", results, 20)
+        pending = _run_job("daily", results, 20, run=False)
+        flush = store.flush_batch
+        saved: list[PipelinePublication] = []
+
+        with ExitStack() as patches:
+
+            def win_during_flush(key: tuple[str, ...]) -> None:
+                saved.append(winner.publish(completed, author="winner"))
+                flush(key)
+                _ = patches.enter_context(
+                    patch.object(
+                        store,
+                        "get_record_by_id",
+                        side_effect=OSError("readback failed"),
+                    )
+                )
+
+            _ = patches.enter_context(
+                patch.object(store, "flush_batch", side_effect=win_during_flush)
+            )
+            with pytest.raises(OSError, match="readback failed"):
+                _ = loser.publish(pending, author="loser")
+
+        committed = saved[0]
+        assert len(loser._retries) == 1
+        pending_text = pending._saved_text()
+        assert pending_text != completed._saved_text()
+        assert (
+            _publication_hash(json.loads(pending_text)).to_string()
+            == committed.job_hash
+        )
+        newer = winner.publish(_run_job("daily", results, 30))
+
+        assert loser.publish(pending) == committed
+        assert loser._retries == {}
+        assert winner.list_versions("daily") == [initial, committed, newer]
+
+        republished = loser.publish(pending, author="new publisher")
+        assert (republished.version, republished.author) == (4, "new publisher")
+        assert winner.list_versions("daily") == [initial, committed, newer, republished]
 
 
 @pytest.mark.parametrize("committed", [False, True], ids=["failed", "committed"])

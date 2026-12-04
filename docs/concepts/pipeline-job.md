@@ -773,15 +773,17 @@ default to the PostgreSQL session user or authenticated SpiralDB principal.
 When the backend cannot report an identity, the default is `None`.
 
 Publish to each repository name from one writer at a time. If two writers
-choose the same version, the store can reject the duplicate while adding it.
-If both reach the commit step, `publish` verifies the committed version.
-It returns the stored entry for identical saved snapshots and raises
-`PipelinePublicationConflictError` if a different snapshot won. The losing
-writer can retry to publish against the current version.
+choose the same version, `publish` checks the committed row whether the
+duplicate is detected during the add or at commit. A matching job hash
+returns the stored publication with its original metadata, including when
+the saved run IDs differ. A different job hash raises
+`PipelinePublicationConflictError`. The losing writer can publish again
+against the current version.
 If a flush fails before committing, retry the same publication on the same
 repository instance to reuse its original saved text and publication metadata.
-If the write committed and only readback failed, the retry returns that
-publication even if a newer version now exists.
+If readback fails and a newer job has a different hash, the retry can
+still return the originally attempted version if its committed job hash
+matches.
 
 List and load use read-only operations on committed entries in the repository's
 own storage. For SpiralDB, a viewer opens the repository with

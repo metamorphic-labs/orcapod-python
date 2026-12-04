@@ -217,7 +217,7 @@ class PipelineRepository:
             rows = self._publication_rows(name, original.version)
             if rows is not None and rows.num_rows:
                 row = rows.to_pylist()[0]
-                if row[_JOB_HASH] == job_hash and row[_SAVED_JOB] == original_text:
+                if row[_JOB_HASH] == job_hash:
                     _ = self._retries.pop(retry_key, None)
                     return _publication_from_row(row)
             return self._write_publication(
