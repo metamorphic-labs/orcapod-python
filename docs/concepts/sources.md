@@ -834,8 +834,10 @@ late = readings.where(col("sensor_id").is_in([106, 107]), col("timestamp") >= 1_
 
 A filter directly over a source reads every row the source reads (the whole table, or what
 the source's own `where` and `limit` select) and then filters them; its condition is never
-pushed into the source. `where` reads only the matching rows. On a large table, keep `where` on the source for speed and put the same
-`filter` in the pipeline for its identity: the rows are the same, and the restriction rules
+pushed into the source. `where` returns only matching rows. A pushed predicate can
+reduce transfer, while a locally checked membership can transfer nonmatching rows.
+For an equality that SpiralDB can push down on a large table, use `where` at the source and
+the same `filter` in the pipeline for its identity: the rows are the same, and the restriction rules
 above apply to the source. This holds for equalities on integer, string, bytes, bool, date and
 timestamp columns, on a source without a `limit`. With a `limit` it does not: the source
 reads the first rows that match the `where`, so the `filter` sees other rows than it would
@@ -916,16 +918,18 @@ print(Condition.of(day=day, started=started, recorded=recorded))
 - **Set membership.** Use `where(col("sensor_id").is_in([106, 107]))` to read rows
   with any of the named values. You can combine membership with equalities, ranges or
   other memberships. Mapping and keyword values can also be lists, tuples, sets or
-  frozensets, such as `where(sensor_id=[106, 107])`. The collection must contain at least one value and cannot contain
-  `None`. The equality type and exactness rules apply to every member. Duplicate values
-  and value order have no effect on the selected rows or saved condition. The SDK
+  frozensets, such as `where(sensor_id=[106, 107])`. The collection must contain at least
+  one value and cannot contain `None`. The equality type and exactness rules apply to every
+  member. Duplicate values and value order have no effect on the selected rows or how
+  the membership is displayed or saved. The SDK
   has no `IN` predicate, so Orcapod sends a balanced OR of equalities in one scan,
   with a shared budget of up to 512 membership equalities. For larger memberships
   or literals the SDK cannot represent, such as `float16` values, Orcapod checks
   membership locally before applying the limit. On an integer, timestamp or date
-  key, it also pushes the range from the least to greatest member into the scan.
-  A wide range or a membership with no supported range can transfer many rows that
-  the source does not return.
+  key, it can also push the range from the least to greatest member into the scan.
+  A wide range can transfer many nonmatching rows. When a locally checked membership
+  has no usable range or other pushed predicate, the source may scan the entire table.
+  `max_rows` caps matching output rows. It does not cap the rows SpiralDB transfers.
 - **Exact values.** An integer column takes a Python `int`, a float column takes a Python
   `float`, a date column takes a `datetime.date`, and a timestamp column takes a
   `datetime.datetime`. A float column without a logical type also takes a Python `int`.

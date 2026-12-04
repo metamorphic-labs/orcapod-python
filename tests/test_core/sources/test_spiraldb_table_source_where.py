@@ -16,6 +16,7 @@ from decimal import Decimal
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import Mock
 
 import numpy as np
 import pyarrow as pa
@@ -23,7 +24,12 @@ import pytest
 
 from orcapod import PipelineJob, function_pod
 from orcapod.databases import DeltaTableDatabase, SpiralDBKeyedConnector
-from orcapod.errors import InconsistentSourceError, RestrictedAggregationWarning
+from orcapod.errors import (
+    InconsistentSourceError,
+    InputValidationError,
+    RestrictedAggregationWarning,
+    SourceTooLargeError,
+)
 from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
 from orcapod.pipeline.restrictions import restrictions_in_force
 from orcapod.core.sources.base import RootSource
@@ -2789,9 +2795,9 @@ class TestMembership:
             assert [
                 (name, literal.value, op) for name, literal, op in scan.filter.terms
             ] == [
+                ("timestamp", 1, ">"),
                 ("timestamp", 1, ">="),
                 ("timestamp", 1006, "<="),
-                ("timestamp", 1, ">"),
             ]
 
     def test_large_membership_filters_an_unprojected_data_column(self, project):
@@ -2806,3 +2812,78 @@ class TestMembership:
         assert batch.column("timestamp").to_pylist() == [4]
         assert batch.schema.names == ["timestamp"]
         assert set(fake_spiral_sdk.count_log[-1].columns or ()) == {"timestamp", "note"}
+
+
+def test_membership_order_does_not_change_display(project, tmp_path):
+    root = _source(source_id="events", tag_only_columns=True)
+    a = root.where(timestamp=[4, 2, 4])
+    b = root.where(timestamp=[2, 4])
+    summaries = [
+        TestRunsAndSavedJobs._job(tmp_path / f"store{i}", source, []).run()
+        for i, source in enumerate((a, b))
+    ]
+    lines = [
+        next(
+            line for line in repr(summary).splitlines() if "restricted sources:" in line
+        )
+        for summary in summaries
+    ]
+    assert (a.condition.text(), lines[0]) == (b.condition.text(), lines[1])
+    assert a.condition.text() == "timestamp in [2, 4]"
+
+
+def test_membership_accepts_each_exact_float_column_literal(project):
+    source = _source()
+    assert _timestamps(source.where(amplitude=1)) == []
+    assert _timestamps(source.where(amplitude=1.5)) == [1]
+    explicit = source.where(col("amplitude").is_in([1.5, 1]))
+    shorthand = source.where(amplitude=[1, 1.5])
+    assert _timestamps(shorthand) == _timestamps(explicit) == [1]
+    assert shorthand.condition == explicit.condition
+    assert hash(shorthand.condition) == hash(explicit.condition)
+    assert (
+        shorthand.condition.canonical_form()
+        != col("amplitude").is_in([1.0, 1.5]).canonical_form()
+    )
+    with pytest.raises(InputValidationError, match="int"):
+        source.filter(explicit.condition)
+    assert Condition.from_config(shorthand.condition.to_config()) == explicit.condition
+    with pytest.raises(TypeError, match="int"):
+        source.where(timestamp=[1, 1.5])
+
+
+def test_equivalent_or_memberships_cannot_hide_negative_zero(project):
+    positive = col("amplitude").is_in([0.0, 1.5])
+    negative = col("amplitude").is_in([-0.0, 1.5])
+    source = _source()
+    bound = col("timestamp") > 0
+    for condition in (
+        positive | negative,
+        negative | positive,
+        (positive & bound) | (negative & bound),
+        (negative & bound) | (positive & bound),
+    ):
+        with pytest.raises(TypeError, match="ITL-1480"):
+            source.where(condition)
+
+
+def test_fallback_ranges_respect_expression_cap(project, monkeypatch):
+    calls = []
+    for name in ("gte", "lte", "and_"):
+        instrumented = Mock(wraps=getattr(fake_spiral_sdk.fake_module, name))
+        monkeypatch.setattr(fake_spiral_sdk.fake_module, name, instrumented)
+        calls.append(instrumented)
+    source = _source().where(*(col("timestamp").is_in([4, i]) for i in range(10, 1060)))
+    assert _timestamps(source) == [4]
+    assert sum(mock.call_count for mock in calls) <= 4096
+    assert [mock.call_count for mock in calls] == [1, 1, 1]
+
+
+def test_non_range_membership_cap_counts_matching_rows(project):
+    misses = [f"missing{i}" for i in range(513)]
+    source = _source(max_rows=1).where(note=["n4", *misses])
+    assert _timestamps(source) == [4]
+    scan = fake_spiral_sdk.scan_log[-1]
+    assert scan.filter is None and scan.limit is None
+    with pytest.raises(SourceTooLargeError):
+        _timestamps(_source(max_rows=1).where(note=["n4", "n5", *misses]))

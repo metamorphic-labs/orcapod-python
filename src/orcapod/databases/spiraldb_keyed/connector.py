@@ -86,7 +86,7 @@ logger = logging.getLogger(__name__)
 _SCAN_BATCH_ROWS = 8_192
 # ScanDAL accepts up to 4,096 expression nodes. One equality leaf and its OR
 # consume five nodes. Reserve additional space for regular and fallback predicates.
-_MAX_MEMBERSHIP_EQUALITIES = 512
+_MAX_SCAN_COMPARISONS = 512
 _LIST_TIMEOUT_S = 60
 _NO_WRITES = (
     "a plain SpiralDBKeyedConnector only reads SpiralDB tables; nothing was written. A job "
@@ -906,7 +906,9 @@ class SpiralDBTable:
             scanned = [n for n in reading.found.names if n in needed]
             reading = reading.projected(scanned)
         predicates: list[Any] = []
-        membership_budget = max(0, _MAX_MEMBERSHIP_EQUALITIES - 2 * len(terms))
+        membership_budget = max(0, _MAX_SCAN_COMPARISONS - 2 * len(terms))
+        pushed_comparisons = sum(term.operator != "is_in" for term in terms)
+        fallback_bounds: dict[str, tuple[Any, Any]] = {}
         key_columns = self.key_columns
         # Every equality compared here, in the order given: two of one column both hold.
         local: list[tuple[str, object]] = []
@@ -926,6 +928,7 @@ class SpiralDBTable:
                             )
                         )
                         membership_budget -= len(value)
+                        pushed_comparisons += len(value)
                         continue
                 local_memberships.append(
                     (
@@ -935,12 +938,11 @@ class SpiralDBTable:
                 )
                 if column in key_columns and is_range_type(column_type):
                     ordered = cast("tuple[Any, ...]", value)
-                    predicates.extend(
-                        (
-                            _range_predicate(column, ">=", min(ordered), column_type),
-                            _range_predicate(column, "<=", max(ordered), column_type),
-                        )
-                    )
+                    low, high = min(ordered), max(ordered)
+                    if column in fallback_bounds:
+                        previous_low, previous_high = fallback_bounds[column]
+                        low, high = max(low, previous_low), min(high, previous_high)
+                    fallback_bounds[column] = low, high
                 continue
             if term.operator != EQUALS:
                 predicates.append(
@@ -956,6 +958,19 @@ class SpiralDBTable:
                 local.append((column, value))
                 continue
             predicates.append(sp.eq(sp.column(column), literal))
+        # The bounds only narrow the candidate scan. Skip them if the required
+        # comparisons already use the budget, and still check every membership locally.
+        for column, (low, high) in fallback_bounds.items():
+            if pushed_comparisons + 2 > _MAX_SCAN_COMPARISONS:
+                break
+            column_type = reading.found.field(column).type
+            predicates.extend(
+                (
+                    _range_predicate(column, ">=", low, column_type),
+                    _range_predicate(column, "<=", high, column_type),
+                )
+            )
+            pushed_comparisons += 2
         predicate = _balanced_predicate(predicates, sp.and_)
         has_local = bool(local or local_memberships)
         with connector._service_call("read", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
@@ -1537,8 +1552,8 @@ class SpiralDBKeyedConnector:
         process, except memberships too large for one expression and conditions
         on columns its literals do not cover (``float16``):
         those are applied here before ``limit``, so a scan may transfer additional rows.
-        For large memberships on integer, timestamp or date key columns, SpiralDB also
-        applies a range spanning the membership values. Batches arrive in key order
+        For large memberships on integer, timestamp or date key columns, SpiralDB can
+        also apply a range spanning the membership values. Batches arrive in key order
         with the types, metadata and nullability ``iter_batches`` documents.
 
         Args:

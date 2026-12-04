@@ -112,8 +112,8 @@ class Term(NamedTuple):
     """One requirement: a column (or field), an operator and a value.
 
     The value is a condition value (``==``, ``!=`` and the order comparisons), a
-    ``ColumnOperand`` (a comparison of two columns), a tuple of condition values, all of
-    one type, unique, in the order first given (``is_in``), or ``None`` (the null tests).
+    ``ColumnOperand`` (a comparison of two columns), a tuple of unique condition values in
+    the order first given (``is_in``), or ``None`` (the null tests).
     ``between(lo, hi)`` is the two terms ``>= lo`` and ``<= hi``.
 
     Compare terms with ``same_node``, never ``==``: ``0.0`` and ``-0.0`` are one value,
@@ -1022,7 +1022,8 @@ class ColumnRef:
         not taken as a collection of characters.
 
         Args:
-            values: One or more condition values, all of one type.
+            values: One or more values of one type, or a mixture of integers and floats.
+                The consumer checks each literal against the column type.
 
         Returns:
             The membership condition.
@@ -1030,7 +1031,7 @@ class ColumnRef:
         Raises:
             ValueError: If ``values`` is empty or holds ``None``.
             TypeError: If ``values`` is a string or bytes, or a value is not exactly of
-                a supported type, or the values are of several types.
+                a supported type, or the values mix types other than integers and floats.
         """
         name = self._path.text()
         if isinstance(values, (str, bytes)) or not isinstance(values, Iterable):
@@ -1043,10 +1044,12 @@ class ColumnRef:
         for given in values:
             value = _checked_value(name, given)
             member_type = member_type or type(value)
-            if type(value) is not member_type:
+            if type(value) is not member_type and not (
+                member_type in (int, float) and type(value) in (int, float)
+            ):
                 first = next(iter(unique.values()))
                 raise TypeError(
-                    f"column {name!r}: is_in values are of one type; got "
+                    f"column {name!r}: is_in values must be of one type or a mix of int and float; got "
                     f"{first!r} ({member_type.__name__}) and {value!r} "
                     f"({type(value).__name__})"
                 )
@@ -1574,7 +1577,9 @@ class Condition:
                 if not any(same_node(option, kept) for kept in options):
                     options.append(option)
         if len(options) == 1:
-            return self  # a | a is a: one alternative is no disjunction
+            # Preserve signed-zero membership evidence when equivalent operands
+            # simplify to one condition, just as when AND deduplicates them.
+            return self.combined(other)
         return Condition._of_children((AnyOf(tuple(options)),))
 
     def __invert__(self) -> Condition:
@@ -1616,7 +1621,7 @@ class Condition:
 
         Equalities read ``column=value``; other terms ``t >= 1.0``,
         ``unit in [3, 7]``, ``rate is null``; ``|`` and ``~`` read ``(a or b)`` and
-        ``not (a)``. In the order given; display only.
+        ``not (a)``. Terms keep their given order and membership values appear in canonical order.
         """
         if self.is_empty:
             return "no condition"
@@ -1628,8 +1633,8 @@ class Condition:
         The children of every ``all`` and ``any`` and the values of every ``is_in`` are
         in the order ``canonical_form`` sorts them, so ``a & b`` and ``b & a``, or
         ``is_in([3, 7])`` and ``is_in([7, 3])``, read identically. For a display that
-        must not follow how the condition was written (``explain()``); ``text()``
-        keeps the order given.
+        must not follow how the terms were written (``explain()``); ``text()``
+        keeps the order of distinct terms.
         """
         if self.is_empty:
             return "no condition"
@@ -1912,8 +1917,7 @@ def _canonical_display(value: object) -> object:
 
 
 def _node_text(node: Node, canonical: bool = False) -> str:
-    """Return ``node`` as words (display only); ``canonical`` sorts children and
-    ``is_in`` values as ``canonical_form`` does."""
+    """Return ``node`` as words with sorted membership values and optional term sorting."""
     if isinstance(node, Term):
         path = node.path.text()
         value = node.value
@@ -1922,10 +1926,9 @@ def _node_text(node: Node, canonical: bool = False) -> str:
         if isinstance(value, ColumnOperand):
             return f"{path} {node.operator} {value.path.text()}"
         if node.operator == "is_in" and isinstance(value, tuple):
-            if canonical:
-                value = sorted(value, key=lambda v: json.dumps(_canonical_value(v)))
+            members = sorted(value, key=lambda v: json.dumps(_canonical_value(v)))
             return (
-                f"{path} in [{', '.join(repr(_canonical_display(v)) for v in value)}]"
+                f"{path} in [{', '.join(repr(_canonical_display(v)) for v in members)}]"
             )
         if canonical:
             value = _canonical_display(value)

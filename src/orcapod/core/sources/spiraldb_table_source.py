@@ -619,9 +619,9 @@ class SpiralDBTableSource(RootSource):
         SDK supports the literals and the expression has room. The scan has a shared
         budget of up to 512 membership equalities. For larger memberships or
         unsupported literals (for example, ``float16``), Orcapod checks membership
-        locally before applying ``limit``. An integer, timestamp or date key also gets
-        a scan range from its least to greatest member. The scan can transfer
-        extra rows, especially when the member values are far apart.
+        locally before applying ``limit``. An integer, timestamp or date key can also
+        use a scan range from its least to greatest member. When no predicate can push
+        down, the scan may transfer the entire table. ``max_rows`` caps matching output.
 
         For now, ``where()`` refuses float equality values that the column's Arrow
         type cannot hold exactly. For example, a plain float32 column accepts
