@@ -749,15 +749,8 @@ class SpiralDBWriteNotSupportedError(NotImplementedError):
     """
 
 
-class SpiralDBLeaseRequiredError(RuntimeError):
-    """A writable SpiralDB database was written outside a job run (ITL-1844).
-
-    A writable SpiralDB database (``SpiralDBKeyedConnector(..., writable=True)``) is written
-    only while a job run (``job.run()``, ``job.run_async()`` or a job node's ``run()``)
-    holds the dataset's writer lease. A write anywhere else (a ``CachedSource`` read
-    outside a run, a ``ConnectorArrowDatabase`` flushed directly) is refused before
-    anything is written.
-    """
+class SpiralDBScopeOpenError(RuntimeError):
+    """A write scope for the SpiralDB dataset is already open in this process."""
 
 
 class SpiralDBObserverNotSupportedError(SpiralDBWriteNotSupportedError):

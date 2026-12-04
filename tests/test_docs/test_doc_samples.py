@@ -284,10 +284,16 @@ def test_spiraldb_limits_describe_when_key_scans_are_needed():
     )
     limits = " ".join(page.split("## Limits\n", 1)[1].split("\n## ", 1)[0].split())
 
-    assert "first key check" in limits
-    assert "after index invalidation" in limits
-    assert "use the lease's key index" in limits
-    assert "read of stored rows reads the whole table" in limits
+    assert "scans the whole key column of a table with rows" in limits
+    assert "neither an index nor reusable keys from an earlier read or append" in limits
+    assert "after a failed append invalidates the index" in limits
+    assert "Successful appends update the index" in limits
+    assert (
+        "Outside a write scope, every check for one or more keys in a table with rows scans the key column"
+        in limits
+    )
+    assert "Reads of stored rows load the whole table" in limits
+    assert "lease" not in limits
 
 
 @pytest.mark.parametrize("page", DOC_PAGES)

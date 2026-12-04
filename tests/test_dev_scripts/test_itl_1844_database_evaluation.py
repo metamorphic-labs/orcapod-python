@@ -39,7 +39,7 @@ def _expected() -> dict[str, dict[str, Any]]:
         "replay": {"ok": True},
         "separate results": {"ok": True},
         "save and load": {"ok": True, "writable_flag_saved": True, "load_only_rows": 7},
-        "second writer": {"refused": True, "nothing_written": True},
+        "second scope": {"refused": True, "nothing_written": True},
     }
 
 
@@ -56,8 +56,8 @@ def test_the_expected_outcomes_succeed(script: ModuleType) -> None:
         ("save and load", "writable_flag_saved", False),
         ("save and load", "load_only_rows", 0),
         ("separate results", "ok", False),
-        ("second writer", "refused", False),
-        ("second writer", "nothing_written", False),
+        ("second scope", "refused", False),
+        ("second scope", "nothing_written", False),
         ("replay", "ok", False),
     ],
 )
@@ -137,8 +137,7 @@ def test_a_failing_inventory_still_prints_the_report(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """With the service down (every inventory raises after a scenario failed), the
-    JSON report is printed with the scenario's error and the inventory errors apart."""
+    """A failed table listing still yields a JSON report with both errors."""
 
     def down(*args: object) -> list[dict[str, str]]:
         raise ConnectionError("service down")
@@ -146,7 +145,6 @@ def test_a_failing_inventory_still_prints_the_report(
     def failing(*args: object) -> None:
         raise ConnectionError("scenario failed")
 
-    monkeypatch.setattr(script, "lease_tables", down)
     monkeypatch.setattr(script, "database_tables", down)
     monkeypatch.setattr(script, "evaluate", failing)
     monkeypatch.setattr(sys, "argv", ["itl_1844_database_evaluation.py", "fake"])
@@ -154,8 +152,7 @@ def test_a_failing_inventory_still_prints_the_report(
     report = json.loads(capsys.readouterr().out)
     assert report["ok"] is False
     assert report["error"] == "ConnectionError: scenario failed"
-    assert set(report["inventory_errors"]) == {
-        "lease tables before",
-        "database tables",
-        "lease tables after",
+    assert report["database_tables"] is None
+    assert report["inventory_errors"] == {
+        "database tables": "ConnectionError: service down",
     }

@@ -8,6 +8,7 @@ leaves previously renamed files alone and updates references added upstream.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -153,7 +154,33 @@ def replace_text(text: str) -> str:
         )
         text = text.replace(f"``{old}``", f"``spiraldb_keyed.{new}``")
         text = text.replace(f"``{old}.", f"``spiraldb_keyed.{new}.")
+    text = re.sub(
+        r"(?m)^from orcapod\.databases import \(\n(?P<imports>(?:    [\w ,]+\n)+)\)",
+        replace_grouped_imports,
+        text,
+    )
     return text
+
+
+def replace_grouped_imports(match: re.Match[str]) -> str:
+    imports = match["imports"].splitlines()
+    direct: list[str] = []
+    keyed: list[str] = []
+    for line in imports:
+        name, _, alias = line.strip().removesuffix(",").partition(" as ")
+        if name in KEYED_MODULES:
+            keyed.append(f"    {KEYED_MODULES[name]} as {alias or name},")
+        else:
+            direct.append(line)
+    if not keyed:
+        return match[0]
+    groups = []
+    if direct:
+        groups.append("from orcapod.databases import (\n" + "\n".join(direct) + "\n)")
+    groups.append(
+        "from orcapod.databases.spiraldb_keyed import (\n" + "\n".join(keyed) + "\n)"
+    )
+    return "\n".join(groups)
 
 
 def main() -> None:

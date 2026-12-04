@@ -6,6 +6,7 @@ import asyncio
 import dataclasses
 import logging
 from datetime import datetime, timezone
+from contextlib import nullcontext
 from collections.abc import Iterator
 from functools import partial
 from typing import TYPE_CHECKING, Any, TypeAlias
@@ -14,6 +15,7 @@ from typing_extensions import override
 from orcapod.core.data_function import CachedDataFunction
 from orcapod.core.datagrams import Datagram
 from orcapod.core.function_pod import (
+    _FunctionPodBase,  # pyright: ignore[reportPrivateUsage]  # delegated work within a pod
     AsyncRowInvoker,
     FunctionPodStream,
     WrappedFunctionPod,
@@ -34,6 +36,7 @@ from orcapod.core.result_cache import (
     pod_timestamp_type,
 )
 from orcapod.hooks import InvocationStatus
+from orcapod.protocols.spiraldb_run import invocation_write_database
 from orcapod.protocols.core_protocols import (
     FunctionPodProtocol,
     DataProtocol,
@@ -224,7 +227,7 @@ class CachedFunctionPod(WrappedFunctionPod):
         require_names_not_system(cached.keys())
         return cached.with_meta_columns(**{self.RESULT_COMPUTED_FLAG: False})
 
-    def process_data(
+    def _process_data(
         self,
         tag: TagProtocol,
         data: DataProtocol,
@@ -256,39 +259,54 @@ class CachedFunctionPod(WrappedFunctionPod):
             module_logger.info("Pod-level cache hit")
             return tag, cached
 
-        tag, output = self._function_pod.process_data(
-            tag, data, logger=logger, run_id=run_id
-        )
-        if output is not None:
-            pf = self._function_pod.data_function
-            var_dg = Datagram(
-                pf.get_function_variation_data(),
-                python_schema=pf.get_function_variation_data_schema(),
-                _inherited_schema=True,
-                data_context=pf.data_context,
+        with (
+            invocation_write_database(self.result_database)
+            if self.ctx_arg_name is not None
+            else nullcontext()
+        ):
+            pod = self._function_pod
+            process = (
+                pod._row_processor  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
+                if isinstance(pod, _FunctionPodBase)
+                else pod.process_data
             )
-            exec_dg = Datagram(
-                pf.get_execution_data(),
-                python_schema=pf.get_execution_data_schema(),
-                _inherited_schema=True,
-                data_context=pf.data_context,
-            )
-            # Write if missing (ITL-1503): a result stored for this input since the
-            # lookup above (an equal input computed at the same moment) is used and
-            # this one discarded, reported as a cache hit.
-            stored = self._cache.store_if_missing(
-                data, output, var_dg, exec_dg, data_context_key=self.data_context_key
-            )
-            if stored is not None:
-                module_logger.info(
-                    "A result for this input was stored meanwhile; using it"
+            tag, output = process(tag, data, logger=logger, run_id=run_id)
+            if output is not None:
+                pf = self._function_pod.data_function
+                var_dg = Datagram(
+                    pf.get_function_variation_data(),
+                    python_schema=pf.get_function_variation_data_schema(),
+                    _inherited_schema=True,
+                    data_context=self.data_context,
                 )
-                output = self._cache_hit_output(stored)
-            else:
-                output = output.with_meta_columns(**{self.RESULT_COMPUTED_FLAG: True})
+                exec_dg = Datagram(
+                    pf.get_execution_data(),
+                    python_schema=pf.get_execution_data_schema(),
+                    _inherited_schema=True,
+                    data_context=self.data_context,
+                )
+                # Write if missing (ITL-1503): a result stored for this input since the
+                # lookup above (an equal input computed at the same moment) is used and
+                # this one discarded, reported as a cache hit.
+                stored = self._cache.store_if_missing(
+                    data,
+                    output,
+                    var_dg,
+                    exec_dg,
+                    data_context_key=self.data_context_key,
+                )
+                if stored is not None:
+                    module_logger.info(
+                        "A result for this input was stored meanwhile; using it"
+                    )
+                    output = self._cache_hit_output(stored)
+                else:
+                    output = output.with_meta_columns(
+                        **{self.RESULT_COMPUTED_FLAG: True}
+                    )
         return tag, output
 
-    async def async_process_data(
+    async def _async_process_data(
         self,
         tag: TagProtocol,
         data: DataProtocol,
@@ -327,36 +345,51 @@ class CachedFunctionPod(WrappedFunctionPod):
         run_id: str | None,
     ) -> tuple[TagProtocol, DataProtocol | None]:
         """Run one invocation after a cache miss and conditionally store its result."""
-        tag, output = await self._function_pod.async_process_data(
-            tag, data, logger=logger, run_id=run_id
-        )
-        if output is not None:
-            pf = self._function_pod.data_function
-            var_dg = Datagram(
-                pf.get_function_variation_data(),
-                python_schema=pf.get_function_variation_data_schema(),
-                _inherited_schema=True,
-                data_context=pf.data_context,
+        with (
+            invocation_write_database(self.result_database)
+            if self.ctx_arg_name is not None
+            else nullcontext()
+        ):
+            pod = self._function_pod
+            process = (
+                pod._async_row_processor  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
+                if isinstance(pod, _FunctionPodBase)
+                else pod.async_process_data
             )
-            exec_dg = Datagram(
-                pf.get_execution_data(),
-                python_schema=pf.get_execution_data_schema(),
-                _inherited_schema=True,
-                data_context=pf.data_context,
-            )
-            # Write if missing (ITL-1503): a result stored for this input since the
-            # lookup above (an equal input computed at the same moment) is used and
-            # this one discarded, reported as a cache hit.
-            stored = self._cache.store_if_missing(
-                data, output, var_dg, exec_dg, data_context_key=self.data_context_key
-            )
-            if stored is not None:
-                module_logger.info(
-                    "A result for this input was stored meanwhile; using it"
+            tag, output = await process(tag, data, logger=logger, run_id=run_id)
+            if output is not None:
+                pf = self._function_pod.data_function
+                var_dg = Datagram(
+                    pf.get_function_variation_data(),
+                    python_schema=pf.get_function_variation_data_schema(),
+                    _inherited_schema=True,
+                    data_context=self.data_context,
                 )
-                output = self._cache_hit_output(stored)
-            else:
-                output = output.with_meta_columns(**{self.RESULT_COMPUTED_FLAG: True})
+                exec_dg = Datagram(
+                    pf.get_execution_data(),
+                    python_schema=pf.get_execution_data_schema(),
+                    _inherited_schema=True,
+                    data_context=self.data_context,
+                )
+                # Write if missing (ITL-1503): a result stored for this input since the
+                # lookup above (an equal input computed at the same moment) is used and
+                # this one discarded, reported as a cache hit.
+                stored = self._cache.store_if_missing(
+                    data,
+                    output,
+                    var_dg,
+                    exec_dg,
+                    data_context_key=self.data_context_key,
+                )
+                if stored is not None:
+                    module_logger.info(
+                        "A result for this input was stored meanwhile; using it"
+                    )
+                    output = self._cache_hit_output(stored)
+                else:
+                    output = output.with_meta_columns(
+                        **{self.RESULT_COMPUTED_FLAG: True}
+                    )
         return tag, output
 
     def _invoke_with_hooks(
@@ -371,7 +404,7 @@ class CachedFunctionPod(WrappedFunctionPod):
 
         When ``_post_run_hooks`` is empty, delegates directly to
         ``process_data`` with zero overhead. Otherwise calls
-        ``self.process_data()`` (which owns all cache lookup and store logic),
+        ``self._process_data()`` (which owns all cache lookup and store logic),
         reads ``RESULT_COMPUTED_FLAG`` from the output data meta to determine
         ``InvocationStatus.HIT`` vs ``InvocationStatus.COMPUTED``, and fires
         registered hooks.
@@ -387,14 +420,14 @@ class CachedFunctionPod(WrappedFunctionPod):
             A ``(tag, output_data)`` tuple.
         """
         if not self._post_run_hooks:
-            return self.process_data(tag, data, logger=logger, run_id=run_id)
+            return self._process_data(tag, data, logger=logger, run_id=run_id)
 
         started_at = datetime.now(timezone.utc)
         out_tag = tag
         output_data: DataProtocol | None = None
 
         try:
-            out_tag, output_data = self.process_data(
+            out_tag, output_data = self._process_data(
                 tag, data, logger=logger, run_id=run_id
             )
             if output_data is not None:
@@ -514,7 +547,7 @@ class CachedFunctionPod(WrappedFunctionPod):
         Returns:
             A ``(tag, output_data)`` tuple.
         """
-        process = self.async_process_data if process is None else process
+        process = self._async_process_data if process is None else process
         if not self._post_run_hooks:
             return await process(tag, data, logger=logger, run_id=run_id)
 

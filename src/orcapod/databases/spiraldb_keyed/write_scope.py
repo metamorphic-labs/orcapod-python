@@ -1,32 +1,66 @@
-"""The writer leases a job run holds on the writable SpiralDB databases it writes
-(ITL-1844).
+"""The write scopes of writable SpiralDB databases (ITL-1899).
 
-A writable SpiralDB database (``SpiralDBKeyedConnector(..., writable=True)``) has one writer
-at a time. A job run (``job.run()``, ``job.run_async()`` or a job node's ``run()``)
-takes the writer lease of every writable dataset it may write (``database_writes``)
-before it checks a source, computes or writes anything, and releases each lease when it
-ends, also when it fails. A second writer is refused when it asks for the lease
-(``LeaseBusyError``), so before it writes. A database write with no lease held is
-refused (``SpiralDBLeaseRequiredError``, raised by ``spiraldb_keyed.tables``).
+A writable SpiralDB database (``SpiralDBKeyedConnector(..., writable=True)``) is written by
+one writer process at a time: Orcapod assumes it and does not check it. Concurrent
+writers in several processes are not supported; with two, a run can store results
+twice, deliver side effects twice, and overwrite a cached source instead of refusing.
 
-One lease per dataset: several writable connectors on one dataset (a job's database and
-its result database, a cached source's database) share the one lease the run takes. The
-lease is refuse-only: no waiting, no taking over, no expiry (``spiraldb_lease``).
+Every write happens in a scope of its dataset. A job run (``job.run()``,
+``job.run_async()`` or a job node's ``run()``) opens one scope per writable dataset it
+may write (``database_writes``), for the whole run; a write outside a run (a
+``CachedSource`` read outside a run, a ``ConnectorArrowDatabase`` flushed directly)
+opens one of its own for that call (``one_call_scope``). A scope's state
+(``spiraldb_keyed.tables.RunState``) holds what the scope read of the dataset: the key index,
+the catalog (one listing of the dataset on first use) and the kept reads. It is
+shared by the scope's connectors of the dataset, and forgotten when the scope ends.
+
+At most one scope of a dataset is open in a process. Cache stores used in the same
+invocation join its open scope and share its key index and lock. A different execution
+opening a scope on the same dataset raises ``SpiralDBScopeOpenError`` before it reads
+or writes that dataset.
+
+Each scope calls its dataset's ``WriteLock`` (``write_lock``; ``NoWriteLock`` by
+default): ``acquire`` before the scope's first create or append to the dataset, and
+before a side-effect node's first delivery or a context-taking function's first call
+(``SpiralDBRunLookupProtocol.spiral_acquire_write_lock``); ``release`` when the scope
+ends, also when it fails, only after an ``acquire`` that returned. A scope that writes
+nothing acquires nothing. An error ``acquire`` raises is what the run raises, unchanged,
+whichever error wrapped it on the way (a node's commit).
 """
 
 from __future__ import annotations
 
 import contextlib
 import threading
-from collections.abc import Callable, Iterable, Iterator
-from typing import TYPE_CHECKING, Any
+from asyncio import CancelledError
+from collections.abc import Iterable, Iterator
+from contextvars import ContextVar
+from typing import TYPE_CHECKING
 
-from orcapod.databases import spiraldb_lease
-from orcapod.databases.spiraldb_keyed.connector import require_same_process
-from orcapod.databases.spiraldb_keyed.tables import WriterLease
+from orcapod.databases.spiraldb_keyed.tables import RunState, active_run_states
+from orcapod.databases.write_lock import NoWriteLock, WriteLockHandle
+from orcapod.errors import OrcapodDatabaseWriteError, SpiralDBScopeOpenError
+from orcapod.protocols.spiraldb_run import invocation_boundary
 
 if TYPE_CHECKING:
     from orcapod.databases.spiraldb_keyed.connector import SpiralDBKeyedConnector
+    from orcapod.databases.spiraldb_keyed.tables import SpiralDBTables
+
+_open_scopes: dict[tuple[str, str], _DatasetScope] = {}
+"""Open scopes by (project, dataset) in this process."""
+
+_open_scopes_lock = threading.Lock()
+
+
+_invocation_scopes: ContextVar[dict[tuple[str, str, str], _DatasetScope]] = ContextVar(
+    "spiraldb_invocation_scopes", default={}
+)
+"""The dataset scopes that cache writes can join in their current execution."""
+
+_source_streams: ContextVar[frozenset[int]] = ContextVar(
+    "spiraldb_source_streams", default=frozenset()
+)
+"""The source streams delegated by the current execution's job graph."""
 
 
 def writable_connectors(databases: Iterable[object]) -> list[SpiralDBKeyedConnector]:
@@ -44,177 +78,324 @@ def writable_connectors(databases: Iterable[object]) -> list[SpiralDBKeyedConnec
 
     found: list[SpiralDBKeyedConnector] = []
     for given in databases:
-        database = unwrap_database_views(
-            given
-        )  # a writable database under a library view is leased too
+        database = unwrap_database_views(given)  # a library view's database too
         if not isinstance(database, ConnectorArrowDatabase):
             continue
-        connector = database._spiral_connector  # pyright: ignore[reportPrivateUsage]  # the database's connector, read by the one module that leases it
+        connector = database._spiral_connector  # pyright: ignore[reportPrivateUsage]  # the database's connector, read by the one module that scopes it
         if connector is not None and not any(connector is c for c in found):
             found.append(connector)
     return found
 
 
 @contextlib.contextmanager
-def database_writes(databases: Iterable[object], *, owner: str) -> Iterator[None]:
-    """Hold the writer lease of every writable SpiralDB database dataset among
-    ``databases``.
+def database_writes(
+    databases: Iterable[object], *, source_streams: Iterable[object] = ()
+) -> Iterator[None]:
+    """Open one write scope per writable SpiralDB dataset among ``databases`` for the
+    body, attached to each of its connectors there.
 
-    Every lease is acquired before the body runs; a refused one releases those already
-    taken and raises. Each lease is released when the body ends, also when it raises
-    (or is cancelled or interrupted). Every release is attempted, also after one fails
-    or is interrupted (also while letting go of the lease locally). An interruption of
-    a release (``KeyboardInterrupt``, ``CancelledError``, ``SystemExit``) is never
-    swallowed: it raises once every release was attempted, ahead of any ordinary
-    release failure, after a body that raised or was itself interrupted too (chained
-    from the body's error, which is its ``__cause__``). A release that fails with an error after the body raised is
-    added as a note to the body's error; after a body that succeeded the first failure
-    raises.
+    Each dataset is listed once on first use (the scope's catalog; a listing
+    that fails leaves the scope without one, and tables are then found by name). Its
+    ``WriteLock`` is acquired at the body's first write to it and released when the
+    body ends, also when it raises (or is cancelled or interrupted). Every release is
+    attempted, also after one fails or is interrupted. An interruption of a release
+    (``KeyboardInterrupt``, ``CancelledError``, ``SystemExit``) is never swallowed: it
+    raises once every release was attempted, ahead of any ordinary failure, chained from
+    the body's error when the body failed. A release that fails with an error after the
+    body raised is a note on the body's error; after a body that succeeded the first
+    failure raises. A body that failed because a lock's ``acquire`` raised raises that
+    error, whichever error wrapped it on the way.
 
     Args:
         databases: The databases the run may write. Nothing happens when none is a
             writable SpiralDB database.
-        owner: Who holds the leases, shown to a refused second writer.
+        source_streams: Live pod streams the job delegates to for its source rows.
 
     Raises:
-        LeaseBusyError: If another writer holds one of the datasets; nothing of the
-            body ran.
-        LeaseError: If a lease cannot be verified, or released after the body
-            succeeded (the run's writes are committed then; the message says how to
-            clear the lease).
+        SpiralDBScopeOpenError: If a scope of one of the datasets is open in this
+            process already; nothing of the body ran.
+        Exception: Whatever a ``WriteLock`` raises, unchanged; nothing was written to
+            that dataset after it.
     """
-    groups: dict[tuple[str, str, str], list[SpiralDBKeyedConnector]] = {}
-    for connector in writable_connectors(databases):
-        groups.setdefault(connector._writer_lease_key(), []).append(connector)  # pyright: ignore[reportPrivateUsage]  # the lease is taken by this module only
-    held: list[tuple[list[Any], WriterLease, Callable[[], None]]] = []  # pyright: ignore[reportExplicitAny]  # SpiralDBTables
+    token = _source_streams.set(frozenset(map(id, source_streams)))
     try:
-        for connectors in groups.values():
-            # The database tables holding this lease, each once (every writable
-            # connector has its own, ``share_client`` copies too; a repeat is skipped
-            # all the same).
-            holding: list[Any] = []  # pyright: ignore[reportExplicitAny]  # SpiralDBTables
-
-            def register(
-                check: WriterLease,
-                release: Callable[[], None],
-                holding: list[Any] = holding,  # pyright: ignore[reportExplicitAny]  # SpiralDBTables
-            ) -> None:
-                held.append((holding, check, release))
-
-            # The claim is recorded in ``held`` inside the acquisition's guard: an
-            # interruption either finds it there or is reconciled by the acquisition.
-            check, _ = take_lease(connectors[0], owner, on_taken=register)
-            for connector in connectors:
-                tables = _tables(connector)
-                if not any(tables is t for t in holding):
-                    # Recorded first, so an interruption once the lease is attached
-                    # still lets go of it (a let-go clears only this check).
-                    holding.append(tables)
-                    tables.hold_lease(check)
-    except BaseException as error:
-        _release_all(held, error)
-        raise
-    try:
-        yield
-    except BaseException as error:
-        _release_all(held, error)
-        raise
-    _release_all(held, None)
+        with invocation_boundary(), _connector_scopes(writable_connectors(databases)):
+            yield
+    finally:
+        _source_streams.reset(token)
 
 
-def take_lease(
-    connector: SpiralDBKeyedConnector,
-    owner: str,
-    *,
-    on_taken: Callable[[WriterLease, Callable[[], None]], None] | None = None,
-) -> tuple[WriterLease, Callable[[], None]]:
-    """Acquire the writer lease of a writable connector's dataset (``spiraldb_lease``).
+def stream_writes(
+    stream: object, databases: Iterable[object]
+) -> contextlib.AbstractContextManager[None]:
+    """Join only for streams delegated by the current job's graph."""
+    if id(stream) in _source_streams.get():
+        return invocation_writes(databases)
+    return database_writes(databases)
+
+
+@contextlib.contextmanager
+def one_call_scope(
+    connector: SpiralDBKeyedConnector, *, invocation: bool = False
+) -> Iterator[None]:
+    """Open a scope for one direct call, or join the enclosing invocation's scope.
 
     Args:
         connector: A writable SpiralDB connector.
-        owner: Who holds it, shown to a refused second writer.
-        on_taken: Optional: given ``(check, release)`` once the claim is acquired,
-            inside the acquisition's guard (``spiraldb_lease.acquire``'s ``on_claim``):
-            if it raises or is interrupted, the claim is released before the error
-            propagates.
-
-    Returns:
-        ``(check, release)``: verifies the lease on first use; releases it.
+        invocation: Whether the call may join its execution's scope.
 
     Raises:
-        LeaseBusyError: If another writer holds the dataset.
-        LeaseError: If the claim cannot be verified.
+        SpiralDBScopeOpenError: If a scope of the dataset is open in this process.
+        Exception: Whatever its ``WriteLock`` raises, unchanged.
     """
-    client, project_id, dataset = connector._writer_lease_target()  # pyright: ignore[reportPrivateUsage]  # the lease is taken by this module only
-    taken: list[tuple[WriterLease, Callable[[], None]]] = []
-
-    def claimed(lease: spiraldb_lease.Lease) -> None:
-        checked = False
-        lock = threading.Lock()
-
-        def check() -> None:
-            nonlocal checked
-            require_same_process(lease.pid)
-            with lock:
-                if not checked:
-                    spiraldb_lease.check(client, lease)
-                    checked = True
-
-        def release() -> None:
-            spiraldb_lease.release(client, lease)
-
-        writer = WriterLease(check)
-        taken.append((writer, release))
-        if on_taken is not None:
-            on_taken(writer, release)
-
-    _ = spiraldb_lease.acquire(
-        client, project_id, dataset, owner=owner, on_claim=claimed
-    )
-    return taken[0]
+    with _connector_scopes([connector], join=invocation):
+        yield
 
 
-def _tables(connector: SpiralDBKeyedConnector) -> Any:  # pyright: ignore[reportExplicitAny]  # SpiralDBTables; a writable connector always has them while open
-    tables = connector._writable_tables()  # pyright: ignore[reportPrivateUsage]  # the lease is handed to the database by this module only
+def invocation_writes(
+    databases: Iterable[object],
+) -> contextlib.AbstractContextManager[None]:
+    """Give an invocation one scope per dataset across all of its cache stores."""
+    return _connector_scopes(writable_connectors(databases), join=True)
+
+
+@contextlib.contextmanager
+def _connector_scopes(
+    writable: list[SpiralDBKeyedConnector], *, join: bool = False
+) -> Iterator[None]:
+    """``database_writes`` over writable connectors."""
+    groups: dict[tuple[str, str, str], list[SpiralDBKeyedConnector]] = {}
+    for connector in writable:
+        groups.setdefault(connector._write_scope_key(), []).append(connector)  # pyright: ignore[reportPrivateUsage]  # scopes are opened by this module only
+    inherited = _invocation_scopes.get() if join else {}
+    owned: dict[tuple[str, str, str], _DatasetScope] = {}
+    scopes: list[_DatasetScope] = []
+    try:
+        for key, connectors in groups.items():
+            enclosing = inherited.get(key)
+            if enclosing is not None and enclosing.join(connectors):
+                continue
+            scope = _DatasetScope(key, connectors)
+            owned[key] = scope
+            scopes.append(scope)
+            scope.open(connectors)
+    except BaseException as error:
+        _close_all(scopes, error)
+        raise
+    if join and not owned:
+        yield
+        return
+    invocation_token = _invocation_scopes.set(inherited | owned)
+    states = frozenset(s.state for s in scopes)
+    if join:
+        states |= active_run_states.get()
+    token = active_run_states.set(states)
+    try:
+        try:
+            yield
+        except BaseException as error:
+            refused = _refusal_behind(error, scopes)
+            _close_all(scopes, error if refused is None else refused)
+            if refused is None or refused is error:
+                raise
+            raise refused from None
+        _close_all(scopes, None)
+    finally:
+        active_run_states.reset(token)
+        _invocation_scopes.reset(invocation_token)
+
+
+def _refusal_behind(
+    error: BaseException, scopes: list[_DatasetScope]
+) -> BaseException | None:
+    """Recover a provider error when every exception leads to the same refusal."""
+    refusals = [scope.refused for scope in scopes if scope.refused is not None]
+
+    def find(current: BaseException, seen: set[int]) -> BaseException | None:
+        """Match every leaf of a group, guarding against cycles in chaining."""
+        if id(current) in seen:
+            return None
+        if any(current is refusal for refusal in refusals):
+            return current
+        seen = seen | {id(current)}
+        if isinstance(current, BaseExceptionGroup):
+            first, *rest = current.exceptions
+            refusal = find(first, seen)
+            if refusal is not None and all(
+                find(child, seen) is refusal for child in rest
+            ):
+                return refusal
+            return None
+        cause = current.__cause__
+        if cause is None and not current.__suppress_context__:
+            cause = current.__context__
+        return None if cause is None else find(cause, seen)
+
+    if not refusals or not isinstance(error, Exception):
+        return None
+    return find(error, set())
+
+
+class _DatasetScope:
+    """One open write scope of a dataset in this process."""
+
+    def __init__(
+        self, key: tuple[str, str, str], connectors: list[SpiralDBKeyedConnector]
+    ) -> None:
+        _, self._project_id, self._dataset = key
+        providers = [
+            connector.write_lock
+            for connector in connectors
+            if type(connector.write_lock) is not NoWriteLock
+        ]
+        self._lock = providers[0] if providers else connectors[0].write_lock
+        if any(provider is not self._lock for provider in providers):
+            raise ValueError(
+                f"Conflicting write lock providers for SpiralDB dataset "
+                f"{self._project_id}/{self._dataset}"
+            )
+        self._reservation = (self._project_id, self._dataset)
+        self._handle: WriteLockHandle | None = None
+        self._holding: list[SpiralDBTables] = []
+        self._registered = False
+        self._accepting_joins = False
+        self.refused: BaseException | None = None
+        self.state = RunState(self._acquire)
+
+    def open(self, connectors: list[SpiralDBKeyedConnector]) -> None:
+        """Reserve the dataset and attach each tables object."""
+        with _open_scopes_lock:
+            if self._reservation in _open_scopes:
+                raise SpiralDBScopeOpenError(
+                    f"A write scope for SpiralDB dataset "
+                    f"{self._project_id}/{self._dataset} is already open in this process"
+                )
+            self._registered = True
+            _open_scopes[self._reservation] = self
+        for connector in connectors:
+            self._attach(_tables(connector))
+        self._accepting_joins = True
+
+    def join(self, connectors: list[SpiralDBKeyedConnector]) -> bool:
+        """Attach cache stores in the same invocation to this scope."""
+        with self.state.lock:
+            if not self._accepting_joins:
+                return False
+            providers = [
+                connector.write_lock
+                for connector in connectors
+                if type(connector.write_lock) is not NoWriteLock
+            ]
+            provider = self._lock
+            if (
+                type(provider) is NoWriteLock
+                and self._handle is None
+                and self.refused is None
+                and providers
+            ):
+                provider = providers[0]
+            if any(given is not provider for given in providers):
+                raise ValueError(
+                    f"Conflicting write lock providers for SpiralDB dataset "
+                    f"{self._project_id}/{self._dataset}"
+                )
+            self._lock = provider
+            for connector in connectors:
+                self._attach(_tables(connector))
+            return True
+
+    def _attach(self, tables: SpiralDBTables) -> None:
+        """Write ``tables`` in this scope (each object once)."""
+        if not any(tables is t for t in self._holding):
+            # Recorded first, so an interruption once attached still detaches it.
+            self._holding.append(tables)
+            tables.attach_run(self.state)
+
+    def _acquire(self) -> None:
+        """Acquire the write lock on first use (under the state's lock, so racing
+        first writes on other threads acquire it once)."""
+        with self.state.lock:
+            if self.refused is not None:
+                raise OrcapodDatabaseWriteError(()) from self.refused
+            if self._handle is not None:
+                return
+            try:
+                self._handle = self._lock.acquire(self._project_id, self._dataset)
+            except (Exception, CancelledError) as refusal:
+                self.refused = refusal
+                # The orchestrators must treat a lock refusal as a database failure
+                # even when acquisition happens in a function's per-row path.
+                raise OrcapodDatabaseWriteError(()) from refusal
+
+    def close(self) -> list[BaseException]:
+        """Detach every tables object, forget what the scope read, release the lock if
+        it was acquired and close the scope; every step attempted.
+
+        Returns:
+            The failures, in order.
+        """
+        failures: list[BaseException] = []
+        try:
+            with self.state.lock:
+                self._accepting_joins = False
+        except BaseException as exc:  # noqa: BLE001  # still attempt all cleanup
+            failures.append(exc)
+            self._accepting_joins = False
+        for tables in self._holding:
+            try:
+                tables.detach_run(self.state)
+            except BaseException as exc:  # noqa: BLE001  # an interruption too: every step is attempted
+                failures.append(exc)
+        self._holding.clear()
+        try:
+            self.state.forget_reads()
+        except BaseException as exc:  # noqa: BLE001  # reported with the others
+            failures.append(exc)
+        handle, self._handle = self._handle, None
+        if handle is not None:
+            try:
+                handle.release()
+            except BaseException as exc:  # noqa: BLE001  # reported with the others
+                failures.append(exc)
+        while self._registered:
+            try:
+                with _open_scopes_lock:
+                    # A retry can follow an interruption after removal and another
+                    # scope may have reserved the dataset in the meantime.
+                    if _open_scopes.get(self._reservation) is self:
+                        del _open_scopes[self._reservation]
+                    self._registered = False
+            except (KeyboardInterrupt, InterruptedError) as exc:
+                failures.append(exc)
+        return failures
+
+
+def _tables(connector: SpiralDBKeyedConnector) -> SpiralDBTables:
+    tables = connector._writable_tables()  # pyright: ignore[reportPrivateUsage]  # scopes are opened by this module only
     if tables is None:
         raise RuntimeError("not a writable SpiralDB connector")
     return tables
 
 
-def _release_all(
-    held: list[tuple[list[Any], WriterLease, Callable[[], None]]],  # pyright: ignore[reportExplicitAny]  # SpiralDBTables
-    error: BaseException | None,
-) -> None:
-    """Let go of and release every lease in ``held``, each attempted whatever failed.
+def _close_all(scopes: list[_DatasetScope], error: BaseException | None) -> None:
+    """Close every scope in ``scopes``, each attempted whatever failed.
 
     Args:
-        held: The leases taken, with the database tables that hold each.
+        scopes: The scopes opened.
         error: The body's error, ``None`` when the body succeeded.
 
     Raises:
         BaseException: The first interruption (``KeyboardInterrupt``,
-            ``CancelledError``, ``SystemExit``) of a let-go or release, chained from
-            the body's error when the body failed (with an error or itself
-            interrupted); otherwise, after a successful body, the first failed
-            release. Any other failure is a note on the error raised (on the body's
+            ``CancelledError``, ``SystemExit``) while closing, chained from the body's
+            error when the body failed; otherwise, after a successful body, the first
+            failure. Any other failure is a note on the error raised (on the body's
             error when the body failed and nothing was interrupted).
     """
     failures: list[BaseException] = []
-    for holding, check, release in reversed(held):
-        for tables in holding:
-            try:
-                tables.let_go_of_lease(check)
-            except BaseException as exc:  # noqa: BLE001  # an interruption too: the remote release is still attempted
-                failures.append(exc)
-                # Let go again (idempotent), so the next run on these tables is not
-                # refused for a lease still attached.
-                try:
-                    tables.let_go_of_lease(check)
-                except BaseException as again:  # noqa: BLE001  # reported with the others
-                    failures.append(again)
+    for scope in reversed(scopes):
         try:
-            release()
-        except BaseException as exc:  # noqa: BLE001  # an interrupted release too: every lease is released; failures are reported below
+            failures.extend(scope.close())
+        except BaseException as exc:  # noqa: BLE001  # close the remaining scopes
             failures.append(exc)
     if not failures:
         return
@@ -222,19 +403,13 @@ def _release_all(
     if error is not None and not interruptions:
         # The body's error is raised by the caller; every failure is a note on it.
         for failure in failures:
-            error.add_note(
-                f"Releasing the SpiralDB writer lease also failed: {failure}"
-            )
+            error.add_note(f"Closing a SpiralDB write scope also failed: {failure}")
         return
     # An interruption outranks an ordinary failure: it stops the program.
     primary = interruptions[0] if interruptions else failures[0]
     for failure in failures:
         if failure is not primary:
-            primary.add_note(
-                f"Releasing another SpiralDB writer lease failed: {failure}"
-            )
+            primary.add_note(f"Closing another SpiralDB write scope failed: {failure}")
     if error is not None:
-        # An interruption after a body that failed (an error, or interrupted itself):
-        # the body's error is its cause.
         raise primary from error
     raise primary

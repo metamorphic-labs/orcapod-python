@@ -42,6 +42,7 @@ from orcapod.core.output_bindings import (
 )
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
 from orcapod.core.function_pod import (
+    _FunctionPodBase,  # pyright: ignore[reportPrivateUsage]  # function pod dispatch within a node
     fall_through_tags,
     function_input,
     function_input_schema,
@@ -86,6 +87,7 @@ from orcapod.core.database_writes import (
     exclude_unpublished_result,
     track_database_write,
 )
+from orcapod.core.pod_result_databases import result_databases_of_pods
 from orcapod.core.provisional_pods import CONTEXT_FUNCTION_POD, warn_provisional_pod
 from orcapod.errors import (
     EphemeralResultMissingError,
@@ -126,7 +128,10 @@ from orcapod.protocols.core_protocols import (
 )
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.protocols.hashing_protocols import IdentityWalkProtocol
-from orcapod.protocols.spiraldb_run import InOrderFlushProtocol
+from orcapod.protocols.spiraldb_run import (
+    InOrderFlushProtocol,
+    invocation_write_database,
+)
 from orcapod.protocols.observability_protocols import (
     DataExecutionLoggerProtocol,
     ExecutionObserverProtocol,
@@ -391,9 +396,8 @@ def run_job_node(
     # source, is refused before any source is checked and before anything is
     # computed or written (ITL-1218).
     refuse_restriction_conflicts([node])
-    # The writer leases of the writable SpiralDB databases the run may write are held
-    # from the source check to the end of the run; a second writer is refused
-    # (ITL-1844).
+    # The write scopes of the writable SpiralDB databases the run may write are held
+    # from the source check to the end of the run.
     with database_write_scope([node], load_only=load_only):
         # Every source feeding the run first takes in any new data (ITL-1102).
         unchecked = check_sources([node])
@@ -1635,6 +1639,12 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             self._current_tables_checked = False
             self._account_for_stale_tables()
 
+    def _invocation_write_database(self) -> contextlib.AbstractContextManager[None]:
+        """Register the pipeline store when the node can deliver side effects."""
+        if self._delivers_side_effects:
+            return invocation_write_database(self._pipeline_database)
+        return contextlib.nullcontext()
+
     def _refresh_stored_tables(self) -> None:
         """Read this node's stored tables from the store's current version (ITL-1408).
 
@@ -2767,6 +2777,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 than this node; raised before any row is processed, whatever the
                 error policy.
         """
+        from orcapod.databases.spiraldb_keyed.write_scope import invocation_writes
         from orcapod.pipeline.observer import NoOpObserver
 
         try:
@@ -2822,6 +2833,15 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             # successful computation), one per input: the node's rows afterwards.
             emitted_entry_ids: list[bytes] = []
             failed_rows = 0
+            execution_pod = (
+                self._ephemeral_cached_pod
+                if self._node_config.is_result_ephemeral
+                else self._cached_function_pod or self._function_pod
+            )
+            databases = [
+                self._pipeline_database,
+                *result_databases_of_pods(execution_pod),
+            ]
             for tag, data, instance_id in upstream_entries:
                 ctx_obs.on_data_start(node_label, tag, data)
 
@@ -2836,47 +2856,50 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     continue
 
                 pkt_logger = ctx_obs.create_data_logger(tag, data)
-                try:
-                    tag_out, result = self._process_data_internal(
-                        tag,
-                        data,
-                        logger=pkt_logger,
-                        run_id=run_id,
-                        instance_id=instance_id,
-                    )
-                except OrcapodDatabaseError as exc:
-                    # A failed database read or write fails the run whatever the error
-                    # policy: error_policy only decides about rows whose function
-                    # raised.
-                    exc.add_context(node_label=node_label, tag=tag.as_dict())
-                    with keep_database_error(exc, "Observer on_data_crash"):
-                        ctx_obs.on_data_crash(node_label, tag, data, exc)
-                    with keep_database_error(exc, "Observer on_node_end"):
-                        ctx_obs.on_node_end(node_label, node_hash)
-                    raise
-                except TypeIdentityError as exc:
-                    # A stored row that cannot be decoded as its class is never
-                    # skipped as a row failure, whatever the error policy (ITL-881).
-                    with keep_database_error(exc, "Observer on_data_crash"):
-                        ctx_obs.on_data_crash(node_label, tag, data, exc)
-                    with keep_database_error(exc, "Observer on_node_end"):
-                        ctx_obs.on_node_end(node_label, node_hash)
-                    raise
-                except Exception as exc:
-                    # Reported at the end of a job run (RunSummary, RowFailuresWarning),
-                    # so one traceback per failed row is only for debugging.
-                    logger.debug(
-                        "Data execution failed in %s, skipping: %s",
-                        node_label,
-                        exc,
-                        exc_info=True,
-                    )
-                    ctx_obs.on_data_crash(node_label, tag, data, exc)
-                    if error_policy == "fail_fast":
-                        ctx_obs.on_node_end(node_label, node_hash)
+                # Let the fatal database handler see a lock refusal before the
+                # enclosing scope restores the provider's original exception.
+                with invocation_writes(databases):
+                    try:
+                        tag_out, result = self._process_data_internal(
+                            tag,
+                            data,
+                            logger=pkt_logger,
+                            run_id=run_id,
+                            instance_id=instance_id,
+                        )
+                    except OrcapodDatabaseError as exc:
+                        # A failed database read or write fails the run whatever the error
+                        # policy: error_policy only decides about rows whose function
+                        # raised.
+                        exc.add_context(node_label=node_label, tag=tag.as_dict())
+                        with keep_database_error(exc, "Observer on_data_crash"):
+                            ctx_obs.on_data_crash(node_label, tag, data, exc)
+                        with keep_database_error(exc, "Observer on_node_end"):
+                            ctx_obs.on_node_end(node_label, node_hash)
                         raise
-                    failed_rows += 1
-                    continue
+                    except TypeIdentityError as exc:
+                        # A stored row that cannot be decoded as its class is never
+                        # skipped as a row failure, whatever the error policy (ITL-881).
+                        with keep_database_error(exc, "Observer on_data_crash"):
+                            ctx_obs.on_data_crash(node_label, tag, data, exc)
+                        with keep_database_error(exc, "Observer on_node_end"):
+                            ctx_obs.on_node_end(node_label, node_hash)
+                        raise
+                    except Exception as exc:
+                        # Reported at the end of a job run (RunSummary, RowFailuresWarning),
+                        # so one traceback per failed row is only for debugging.
+                        logger.debug(
+                            "Data execution failed in %s, skipping: %s",
+                            node_label,
+                            exc,
+                            exc_info=True,
+                        )
+                        ctx_obs.on_data_crash(node_label, tag, data, exc)
+                        if error_policy == "fail_fast":
+                            ctx_obs.on_node_end(node_label, node_hash)
+                            raise
+                        failed_rows += 1
+                        continue
 
                 ctx_obs.on_data_end(node_label, tag, data, result, cached=False)
                 emitted_entry_ids.append(instance_id)
@@ -3072,12 +3095,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             if from_persistent:
                 tag_out = tag
             else:
-                tag_out, output_data = self._ephemeral_cached_pod.process_data(
-                    tag,
-                    function_input(self._function_pod, data),
-                    logger=logger,
-                    run_id=run_id,
-                )
+                with self._invocation_write_database():
+                    tag_out, output_data = self._ephemeral_cached_pod._process_data(  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
+                        tag,
+                        function_input(self._function_pod, data),
+                        logger=logger,
+                        run_id=run_id,
+                    )
             if output_data is not None:
                 result_computed = bool(
                     output_data.get_meta_value(
@@ -3096,12 +3120,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         run_id=run_id,
                     )
         elif self._cached_function_pod is not None:
-            tag_out, output_data = self._cached_function_pod.process_data(
-                tag,
-                function_input(self._function_pod, data),
-                logger=logger,
-                run_id=run_id,
-            )
+            with self._invocation_write_database():
+                tag_out, output_data = self._cached_function_pod._process_data(  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
+                    tag,
+                    function_input(self._function_pod, data),
+                    logger=logger,
+                    run_id=run_id,
+                )
             if output_data is not None:
                 result_computed = bool(
                     output_data.get_meta_value(
@@ -3118,9 +3143,14 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     run_id=run_id,
                 )
         else:
-            tag_out, output_data = self._function_pod.process_data(
-                tag, data, logger=logger, run_id=run_id
-            )
+            with self._invocation_write_database():
+                pod = self._function_pod
+                process = (
+                    pod._row_processor  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
+                    if isinstance(pod, _FunctionPodBase)
+                    else pod.process_data
+                )
+                tag_out, output_data = process(tag, data, logger=logger, run_id=run_id)
 
         if ephemeral_result or self._cached_function_pod is not None:
             # The stored result is the function's; the row's data-tag columns fall
@@ -3217,12 +3247,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             if from_persistent:
                 tag_out = tag
             else:
-                (
-                    tag_out,
-                    output_data,
-                ) = await self._ephemeral_cached_pod.async_process_data(
-                    tag, function_input(self._function_pod, data), logger=logger
-                )
+                with self._invocation_write_database():
+                    (
+                        tag_out,
+                        output_data,
+                    ) = await self._ephemeral_cached_pod._async_process_data(  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
+                        tag, function_input(self._function_pod, data), logger=logger
+                    )
             if output_data is not None:
                 result_computed = bool(
                     output_data.get_meta_value(
@@ -3240,9 +3271,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         output_data_hash=output_data.content_hash(),
                     )
         elif self._cached_function_pod is not None:
-            tag_out, output_data = await self._cached_function_pod.async_process_data(
-                tag, function_input(self._function_pod, data), logger=logger
-            )
+            with self._invocation_write_database():
+                (
+                    tag_out,
+                    output_data,
+                ) = await self._cached_function_pod._async_process_data(  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
+                    tag, function_input(self._function_pod, data), logger=logger
+                )
             if output_data is not None:
                 result_computed = bool(
                     output_data.get_meta_value(
@@ -3258,9 +3293,16 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     output_data_hash=output_data.content_hash(),
                 )
         else:
-            tag_out, output_data = await self._function_pod.async_process_data(
-                tag, data, logger=logger
-            )
+            with self._invocation_write_database():
+                pod = self._function_pod
+                process = (
+                    pod._async_row_processor  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
+                    if isinstance(pod, _FunctionPodBase)
+                    else pod.async_process_data
+                )
+                tag_out, output_data = await process(
+                    tag, data, logger=logger, run_id=None
+                )
 
         if ephemeral_result or self._cached_function_pod is not None:
             # The stored result is the function's; the row's data-tag columns fall
@@ -5107,18 +5149,23 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         )
                         return ctx_obs.create_data_logger(clean, data)
 
-                async with asyncio.TaskGroup() as tg:
-                    tg.create_task(route_inputs())
-                    tg.create_task(
-                        execution_pod.async_execute(
-                            [compute_channel.reader],
-                            result_channel.writer,
-                            observer=_NodeLabelObserver(),
-                            error_policy=error_policy,
-                            run_id=run_id,
+                with self._invocation_write_database():
+                    async with asyncio.TaskGroup() as tg:
+                        tg.create_task(route_inputs())
+                        tg.create_task(
+                            execution_pod._async_execute(  # pyright: ignore[reportPrivateUsage]  # delegated work of this node's execution
+                                [compute_channel.reader],
+                                result_channel.writer,
+                                # The adapter forwards the pod observer callbacks.
+                                observer=cast(
+                                    ExecutionObserverProtocol,
+                                    cast(object, _NodeLabelObserver()),
+                                ),
+                                error_policy=error_policy,
+                                run_id=run_id,
+                            )
                         )
-                    )
-                    tg.create_task(record_and_forward())
+                        tg.create_task(record_and_forward())
                 # Commit the last rows inside a job (ITL-919); a no-op otherwise.
                 self._commit_at_node_end()
                 # The node's rows are those of this run's inputs, as the sync path's:
@@ -5128,7 +5175,14 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 # No-DB path: delegate dispatch entirely to the pod. The pod closes
                 # the writer it is given; that close waits for the finally below, so
                 # the node is stamped before its downstream nodes see the end.
-                await self._function_pod.async_execute(
+                pod = self._function_pod
+                execute = (
+                    pod._async_execute  # pyright: ignore[reportPrivateUsage]  # delegated work of this node's execution
+                    if isinstance(pod, _FunctionPodBase)
+                    and type(pod).async_execute is _FunctionPodBase.async_execute
+                    else getattr(pod, "async_execute")
+                )
+                await execute(
                     [input_channel],
                     _CloseDeferredWriter(output),
                     observer=ctx_obs,

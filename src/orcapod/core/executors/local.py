@@ -2,15 +2,69 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import contextvars
+import functools
 import inspect
+import threading
 import traceback
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from orcapod.core.executors.base import PythonFunctionExecutorBase
+from orcapod.protocols.spiraldb_run import has_invocation_write_scope
 
 if TYPE_CHECKING:
     from orcapod.protocols.observability_protocols import DataExecutionLoggerProtocol
+
+
+def run_sync_in_thread(
+    fn: Callable[..., Any], kwargs: dict[str, Any]
+) -> Awaitable[Any]:
+    """Run a sync callable with its invocation context on the default executor."""
+    loop = asyncio.get_running_loop()
+    context = contextvars.copy_context()
+    call = functools.partial(context.run, fn, **kwargs)
+    if not has_invocation_write_scope():
+        return loop.run_in_executor(None, call)
+    return _run_guarded_sync_in_thread(loop, call)
+
+
+async def _run_guarded_sync_in_thread(
+    loop: asyncio.AbstractEventLoop, call: Callable[[], Any]
+) -> Any:
+    """Keep the write scope open across cancellation of a started call."""
+    gate = threading.Lock()
+    started = False
+    cancelled = False
+
+    def call_unless_cancelled() -> Any:
+        """Agree with cancellation on whether the callable may start."""
+        nonlocal started
+        with gate:
+            if cancelled:
+                return None
+            started = True
+        return call()
+
+    work = loop.run_in_executor(None, call_unless_cancelled)
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        with gate:
+            if not started:
+                cancelled = True
+                _ = work.cancel()
+                raise
+        # The write scope must outlive a callable that can still deliver effects.
+        # Wait without propagating further cancellation to the worker.
+        while not work.done():
+            try:
+                _ = await asyncio.wait((work,))
+            except asyncio.CancelledError:
+                continue
+        if not work.cancelled():
+            _ = work.exception()
+        raise
 
 
 class LocalPythonFunctionExecutor(PythonFunctionExecutorBase):
@@ -107,15 +161,7 @@ class LocalPythonFunctionExecutor(PythonFunctionExecutorBase):
                 if inspect.iscoroutinefunction(fn):
                     raw_result = await fn(**kwargs)
                 else:
-                    import contextvars
-                    import functools
-
-                    loop = asyncio.get_running_loop()
-                    task_ctx = contextvars.copy_context()
-                    raw_result = await loop.run_in_executor(
-                        None,
-                        functools.partial(task_ctx.run, fn, **kwargs),
-                    )
+                    raw_result = await run_sync_in_thread(fn, kwargs)
             except Exception:
                 tb = traceback.format_exc()
                 captured = ctx.get_captured(success=False, tb=tb)

@@ -1014,22 +1014,12 @@ class FakeWriter:
         """Hold the parts it is made of."""
         self._store, self._table = store, table
         self._parts: list[pa.Table] = []
-        self._keys_to_delete: list[pa.Table] = []
-        self._drop: list[str] = []
         self.aborted = False
 
     def append(self, data: pa.Table) -> None:
         """Validate and stage rows (``stage``)."""
         latest = self._latest()
         self._parts.append(_staged(data, self._table["keys"], latest.schema))
-
-    def delete_keys(self, data: pa.Table) -> None:
-        """Stage the deletion of rows."""
-        self._keys_to_delete.append(data)
-
-    def alter_schema(self, changes: list[str]) -> None:
-        """Stage column drops (``drop_column`` gives the name here)."""
-        self._drop.extend(changes)
 
     def finish(self) -> FakeKeyedTable:
         """Publish what was staged (``zero-rows``)."""
@@ -1040,15 +1030,6 @@ class FakeWriter:
         for part in self._parts:
             if part.num_rows:
                 rows = _upserted(rows, part, keys)
-        for dropped in self._keys_to_delete:
-            gone = set(zip(*(dropped.column(k).to_pylist() for k in keys)))
-            kept = [
-                key not in gone
-                for key in zip(*(rows.column(k).to_pylist() for k in keys))
-            ]
-            rows = rows.filter(pa.array(kept, pa.bool_()))
-        if self._drop:
-            rows = rows.drop_columns(self._drop)
         if rows is not before:
             self._store.write(self._table["id"], rows)
         return _open(self._store, self._table, None)
@@ -1062,11 +1043,6 @@ class FakeWriter:
         self._store.by_id(self._table["id"])
         versions = self._store.versions(self._table["id"])
         return self._store.read(self._table["id"], max([0, *versions]))
-
-
-def drop_column(name: str) -> str:
-    """Stand in for ``spiral.drop_column``."""
-    return name
 
 
 def _open(store: _Store, table: dict[str, Any], asof: int | None) -> FakeKeyedTable:
@@ -1213,7 +1189,6 @@ fake_module = types.SimpleNamespace(
     gt=gt,
     gte=gte,
     and_=and_,
-    drop_column=drop_column,
 )
 
 

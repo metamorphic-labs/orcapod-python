@@ -15,6 +15,7 @@ from tests.test_databases import fake_spiral_sdk as fake
 def test_keyed_append_refuses_a_sliced_list_child(
     tmp_path: Path, kind: pa.DataType
 ) -> None:
+    """Reject an empty string or binary list child with a nonzero Arrow offset."""
     ignored = b"prefix" if pa.types.is_large_binary(kind) else "prefix"
     empty_child = pa.array([ignored], type=kind).slice(1)
     lists = pa.LargeListArray.from_arrays(pa.array([0, 0, 0], pa.int64()), empty_child)

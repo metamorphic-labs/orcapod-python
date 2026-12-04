@@ -161,7 +161,8 @@ def test_load_refuses_the_retired_connector_type(
     supplied = databases.make("spiraldb_keyed", "b")
     data = json.loads(path.read_text())
     config = supplied.to_config()
-    config["connector"]["connector_type"] = "spiraldb"
+    retired_kind = "spiraldb"
+    config["connector"]["connector_type"] = retired_kind
     data["bindings"][slot] = config
     path.write_text(json.dumps(data))
 
