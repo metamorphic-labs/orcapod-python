@@ -5,12 +5,11 @@ owning all record-management logic: record_path → table name mapping,
 ``__record_id`` column convention, in-memory pending-batch management,
 deduplication and flush.
 
-Connector implementations (SQLiteConnector, PostgreSQLConnector, SpiralDBConnector)
+Connector implementations (SQLiteConnector, PostgreSQLConnector, SpiralDBKeyedConnector)
 need only satisfy DBConnectorProtocol; they do not implement ArrowDatabaseProtocol.
 
-Example::
-
-    connector = SQLiteConnector(":memory:")   # PLT-1076
+Examples:
+    connector = SQLiteConnector(":memory:")
     db = ConnectorArrowDatabase(connector)
     db.add_record(("results", "my_fn"), record_id=b"sha256:abc", record=table)
     db.flush()
@@ -43,16 +42,15 @@ from orcapod.databases._sql_store import (
     stored_path,
 )
 from orcapod.databases.postgresql_connector import PostgreSQLConnector
-from orcapod.databases.spiraldb_connector import SpiralDBConnector
-from orcapod.databases.spiral_database_identity import (
+from orcapod.databases.spiraldb_keyed.connector import SpiralDBKeyedConnector
+from orcapod.databases.spiraldb_keyed.identity import (
     SpiralTableCollisionError,
     refuse_other_format_path,
 )
-from orcapod.databases.spiraldb_tables import (
+from orcapod.databases.spiraldb_keyed.tables import (
     SpiralDBTables,
     declared_keeping_identifier,
 )
-from orcapod.logical_types.canonical_form import storage_form_schema
 from orcapod.databases.store_table_names import (
     STORE_TABLE_NAME_PREFIX,
     require_store_path_domain,
@@ -75,6 +73,7 @@ from orcapod.errors import (
     UnstorableColumnError,
     UnstorableTableNameError,
 )
+from orcapod.logical_types.canonical_form import storage_form_schema
 from orcapod.protocols.database_protocols import PublisherIdentityProtocol
 from orcapod.protocols.db_connector_protocol import ColumnInfo, DBConnectorProtocol
 from orcapod.utils.arrow_utils import (
@@ -249,11 +248,11 @@ class ConnectorArrowDatabase:
     on ``flush()``. SQLite and PostgreSQL table names use a readable path hint
     and a digest of the full path. A catalog records the original path.
 
-    A writable SpiralDB database, ``SpiralDBConnector(..., writable=True)`` (provisional
-    in 0.4.0), is read and written through its database tables (``spiraldb_tables``):
+    A writable SpiralDB database, ``SpiralDBKeyedConnector(..., writable=True)`` (provisional
+    in 0.4.0), is read and written through its database tables (``spiraldb_keyed.tables``):
     names computed from the full path, identity and manifest in each table's metadata,
     rows through the database codec. Its writes use a write scope
-    (``spiraldb_write_scope``). A plain ``SpiralDBConnector`` refuses every write, as
+    (``spiraldb_keyed.write_scope``). A plain ``SpiralDBKeyedConnector`` refuses every write, as
     before.
 
     Args:
@@ -287,9 +286,9 @@ class ConnectorArrowDatabase:
             connector if isinstance(connector, SQLStoreConnector) else None
         )
         # A writable SpiralDB connector; ``None`` for any other (ITL-1840).
-        self._spiral_connector: SpiralDBConnector | None = (
+        self._spiral_connector: SpiralDBKeyedConnector | None = (
             connector
-            if isinstance(connector, SpiralDBConnector)
+            if isinstance(connector, SpiralDBKeyedConnector)
             and connector._writable_tables() is not None  # pyright: ignore[reportPrivateUsage]  # the database's one reader and writer
             else None
         )
@@ -1161,7 +1160,7 @@ class ConnectorArrowDatabase:
         """The schema a read of the stored table gives, its field metadata included.
 
         Read without rows from a connector that offers ``get_arrow_schema``
-        (``SpiralDBConnector``); from any other, the schema of its first batch.
+        (``SpiralDBKeyedConnector``); from any other, the schema of its first batch.
         """
         if (tables := self._spiral) is not None:
             return tables.arrow_schema(table_name)

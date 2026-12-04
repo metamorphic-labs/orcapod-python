@@ -61,6 +61,10 @@ This is a greenfield project pre-v0.1.0. Do NOT add backward-compatibility shims
 re-exports, aliases, or deprecation wrappers when making design or implementation changes.
 Just change the code and update all references directly.
 
+The keyed backend is SpiralDBKeyedConnector (databases/spiraldb_keyed/). A saved
+job uses connector_type: spiraldb_keyed. Loading the retired spiraldb connector
+type raises an error naming spiraldb_keyed. The source kind stays spiraldb_table.
+
 ## No sys.modules hacks
 
 Never manipulate sys.modules directly (e.g. sys.modules.setdefault). If a subpackage

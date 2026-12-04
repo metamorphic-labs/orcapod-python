@@ -2,12 +2,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping
 from contextlib import AbstractContextManager
-from typing import Any, Protocol, TYPE_CHECKING, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from orcapod.protocols.db_connector_protocol import ColumnInfo, DBConnectorProtocol
 
 if TYPE_CHECKING:
     import pyarrow as pa
+
     from orcapod.databases._pending_commits import PendingCommit
 
 
@@ -407,7 +408,7 @@ class FieldMetadataKeepingDatabaseProtocol(Protocol):
 
     ``InMemoryArrowDatabase`` and ``DeltaTableDatabase`` keep it. A
     ``ConnectorArrowDatabase`` keeps it when its connector does: a connector states it
-    with the same member (``SpiralDBConnector`` does; ``SQLiteConnector`` and
+    with the same member (``SpiralDBKeyedConnector`` does; ``SQLiteConnector`` and
     ``PostgreSQLConnector`` do not). ``ExtensionAwareDatabase`` states what the
     database it wraps states. ``NoOpArrowDatabase`` keeps nothing.
     """

@@ -742,10 +742,10 @@ class TableSchemaError(ValueError):
 class SpiralDBWriteNotSupportedError(NotImplementedError):
     """A plain SpiralDB connector was asked to write: it only reads (ITL-1186).
 
-    Raised by every write of a plain ``SpiralDBConnector`` (creating or deleting a table,
+    Raised by every write of a plain ``SpiralDBKeyedConnector`` (creating or deleting a table,
     storing rows), so also by a job whose database is a ``ConnectorArrowDatabase`` on one.
     Nothing is written. A job keeps its tables in SpiralDB through a writable SpiralDB
-    database, ``SpiralDBConnector(..., writable=True)`` (ITL-1844).
+    database, ``SpiralDBKeyedConnector(..., writable=True)`` (ITL-1844).
     """
 
 

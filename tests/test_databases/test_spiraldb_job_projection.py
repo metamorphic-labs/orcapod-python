@@ -29,18 +29,18 @@ from orcapod.core.operators.static_output_pod import (
     RowsOnRead,
     _RowsOfStream,  # pyright: ignore[reportPrivateUsage]  # main's sync output class
 )
-from orcapod.core.streams.arrow_table_stream import ArrowTableStream, pending_whole_read
 from orcapod.core.sources import spiraldb_table_source as source_module
+from orcapod.core.streams.arrow_table_stream import ArrowTableStream, pending_whole_read
+from orcapod.core.streams.base import schema_requires_io, typed_zero_row_table
+from orcapod.core.streams.view import display_name
 from orcapod.databases import InMemoryArrowDatabase
+from orcapod.databases.spiraldb_keyed import connector as connector_module
 from orcapod.errors import SourceCheckFailedWarning
-from orcapod.databases import spiraldb_connector as connector_module
 from orcapod.pipeline import (
     AsyncPipelineOrchestrator,
     SyncPipelineOrchestrator,
     column_demand,
 )
-from orcapod.core.streams.base import schema_requires_io, typed_zero_row_table
-from orcapod.core.streams.view import display_name
 from orcapod.pipeline.dag import OrcaDAG
 from orcapod.pipeline.observer import NoOpObserver
 from orcapod.protocols.core_protocols import SourceProtocol, StreamProtocol

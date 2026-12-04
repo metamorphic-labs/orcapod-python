@@ -1083,7 +1083,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         require_storable_path(
             pipeline_database, lambda: self._stored_table_path, node_label=self.label
         )
-        from orcapod.databases.spiraldb_write_scope import writable_connectors
+        from orcapod.databases.spiraldb_keyed.write_scope import writable_connectors
 
         try:
             require_storable(

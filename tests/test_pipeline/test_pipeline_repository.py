@@ -27,7 +27,7 @@ from orcapod.databases import (
     ConnectorArrowDatabase,
     DeltaTableDatabase,
     InMemoryArrowDatabase,
-    SpiralDBConnector,
+    SpiralDBKeyedConnector,
     SQLiteConnector,
 )
 from orcapod.pipeline.repository import PIPELINE_JSON_HASH_LABEL
@@ -101,7 +101,7 @@ def open_repository_database(
             cleanup.enter_context(fake_spiral_sdk.install(tmp_path / "spiral"))
 
             def open_spiral() -> ConnectorArrowDatabase:
-                connector = SpiralDBConnector("p", "pipelines", writable=True)
+                connector = SpiralDBKeyedConnector("p", "pipelines", writable=True)
                 cleanup.callback(connector.close)
                 return ConnectorArrowDatabase(connector)
 
@@ -550,7 +550,7 @@ def test_exact_spiral_load_filters_by_record_key(tmp_path: Path) -> None:
     results = InMemoryArrowDatabase()
     with (
         fake_spiral_sdk.install(tmp_path),
-        SpiralDBConnector("p", "snapshots", writable=True) as connector,
+        SpiralDBKeyedConnector("p", "snapshots", writable=True) as connector,
     ):
         repository = PipelineRepository(ConnectorArrowDatabase(connector))
         first = _run_job(("sample", "daily"), results, 10)
@@ -651,7 +651,7 @@ def test_refuse_unnamed_jobs(name: str | tuple[str, ...]) -> None:
 def test_spiral_repository_reads_do_not_write(tmp_path: Path) -> None:
     with fake_spiral_sdk.install(tmp_path):
         results = InMemoryArrowDatabase()
-        writer = SpiralDBConnector("p", "published", writable=True)
+        writer = SpiralDBKeyedConnector("p", "published", writable=True)
         job = _run_job("daily", results, 10)
         publication = PipelineRepository(ConnectorArrowDatabase(writer)).publish(job)
         writer.close()
@@ -672,7 +672,7 @@ def test_spiral_repository_reads_do_not_write(tmp_path: Path) -> None:
                 cleanup.enter_context(patch.object(owner, method, autospec=True))
                 for owner, method in mutators
             ]
-            connector = SpiralDBConnector("p", "published", writable=True)
+            connector = SpiralDBKeyedConnector("p", "published", writable=True)
             cleanup.callback(connector.close)
             database = ConnectorArrowDatabase(connector)
             repository = PipelineRepository(database)
@@ -706,7 +706,7 @@ def test_spiral_repository_records_authenticated_author(tmp_path: Path) -> None:
         patch.object(
             fake_spiral_sdk.FakeClient, "authorization", create=True
         ) as authorization,
-        SpiralDBConnector("p", "pipelines", writable=True) as connector,
+        SpiralDBKeyedConnector("p", "pipelines", writable=True) as connector,
     ):
         authorization.read_caller.return_value = SimpleNamespace(principal=principal)
         repository = PipelineRepository(ConnectorArrowDatabase(connector))

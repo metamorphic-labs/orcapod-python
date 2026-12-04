@@ -15,8 +15,8 @@ from typing import Any, cast
 import pyarrow as pa
 import pytest
 
-from orcapod.databases import SpiralDBConnector
-from orcapod.databases import spiraldb_schema_table as st
+from orcapod.databases import SpiralDBKeyedConnector
+from orcapod.databases.spiraldb_keyed import schema_table as st
 from orcapod.errors import TableSchemaError
 from orcapod.sources import SpiralDBTableSource
 from tests.test_databases import fake_spiral_sdk as fake
@@ -237,15 +237,17 @@ def _edit_schema_table(**change: Any) -> None:
 # Every way a person reaches a table's rows or what is known of it.
 _PATHS = {
     "source": lambda: SpiralDBTableSource("p", "units", tag_only_columns=True),
-    "schema": lambda: SpiralDBConnector("p").get_arrow_schema("units"),
-    "columns": lambda: SpiralDBConnector("p").get_column_info("units"),
-    "batches": lambda: list(SpiralDBConnector("p").scan_batches("units")),
-    "query": lambda: list(SpiralDBConnector("p").iter_batches('SELECT * FROM "units"')),
-    "count": lambda: SpiralDBConnector("p").get_row_count_estimate("units"),
-    "bounded count": lambda: (
-        SpiralDBConnector("p").lookup_table("units").count_rows(at_most=1)
+    "schema": lambda: SpiralDBKeyedConnector("p").get_arrow_schema("units"),
+    "columns": lambda: SpiralDBKeyedConnector("p").get_column_info("units"),
+    "batches": lambda: list(SpiralDBKeyedConnector("p").scan_batches("units")),
+    "query": lambda: list(
+        SpiralDBKeyedConnector("p").iter_batches('SELECT * FROM "units"')
     ),
-    "listing": lambda: SpiralDBConnector("p").get_table_names(),
+    "count": lambda: SpiralDBKeyedConnector("p").get_row_count_estimate("units"),
+    "bounded count": lambda: (
+        SpiralDBKeyedConnector("p").lookup_table("units").count_rows(at_most=1)
+    ),
+    "listing": lambda: SpiralDBKeyedConnector("p").get_table_names(),
 }
 
 
@@ -360,7 +362,7 @@ def test_a_foreign_table_at_the_reserved_name_is_refused(tmp_path: Path) -> None
 
 def test_the_reserved_name_is_refused_and_unlisted(project: Any) -> None:
     fake.migrate("p", {"units": _WRITTEN})
-    connector = SpiralDBConnector("p")
+    connector = SpiralDBKeyedConnector("p")
     assert connector.get_table_names() == ["trials", "units"]
     for use in (connector.lookup_table, connector.get_column_info):
         with pytest.raises(ValueError, match="reserved"):

@@ -16,7 +16,7 @@ may be left behind). Checks:
 
 1. ``fresh``: right after ``create_table`` the schema holds only the key columns (the
    connector's test for "a table with no rows yet", where it writes the record).
-2. ``record``: ``SpiralDBConnector.upsert_records`` writes the record; SpiralDB's own schema
+2. ``record``: ``SpiralDBKeyedConnector.upsert_records`` writes the record; SpiralDB's own schema
    is all nullable; ``get_column_info`` and ``iter_batches`` restore the written nullability
    at every depth; ``SpiralDBTableSource`` gives ``T``; a pod ``x: float`` runs; a ``Join`` of
    two recorded tables runs; the saved job loads in a fresh process, with every row and
@@ -29,7 +29,7 @@ may be left behind). Checks:
    nullable struct field. Reports the rows and the child arrays as read back.
    ``struct_null_without_push_down``: a null struct written straight through pyspiral without
    ``push_down_nulls`` (refused, or what is stored); ``struct_null_connector``: the same rows
-   through ``SpiralDBConnector`` are refused by Orcapod before anything is written.
+   through ``SpiralDBKeyedConnector`` are refused by Orcapod before anything is written.
 5. ``metadata``: several keys in one ``set_metadata`` call; a 400-column record (chunked);
    an entry over 8 KiB (expected refused).
 
@@ -195,7 +195,7 @@ def write_mode(project: str, dataset: str, report: dict[str, Any]) -> bool:
     import spiral as sp  # pyright: ignore[reportMissingImports]  (spiraldb extra, absent in the type-check job)
 
     from orcapod.databases import (
-        SpiralDBConnector,
+        SpiralDBKeyedConnector,
         read_nullability_record,  # pyright: ignore[reportAttributeAccessIssue]  # historical: measured with pyspiral, removed in ITL-1186
         write_nullability_record,  # pyright: ignore[reportAttributeAccessIssue]  # historical: measured with pyspiral, removed in ITL-1186
     )
@@ -217,7 +217,7 @@ def write_mode(project: str, dataset: str, report: dict[str, Any]) -> bool:
     created: list[str] = []
     ok = True
     try:
-        connector = SpiralDBConnector(project, dataset=dataset)
+        connector = SpiralDBKeyedConnector(project, dataset=dataset)
         # 1. fresh
         key_info = [ColumnInfo("k", pa.int64(), nullable=False)]
         connector.create_table_if_not_exists(names["a"], key_info, pk_column="k")
@@ -457,7 +457,9 @@ def read_mode(
     """
     import spiral as sp  # pyright: ignore[reportMissingImports]  (spiraldb extra, absent in the type-check job)
 
-    from orcapod.databases import read_nullability_record  # pyright: ignore[reportAttributeAccessIssue]  # historical: measured with pyspiral, removed in ITL-1186
+    from orcapod.databases import (
+        read_nullability_record,  # pyright: ignore[reportAttributeAccessIssue]  # historical: measured with pyspiral, removed in ITL-1186
+    )
     from orcapod.sources import SpiralDBTableSource
 
     proj = sp.Spiral().project(project)  # pyright: ignore[reportAttributeAccessIssue]  # historical: measured with pyspiral, removed in ITL-1186

@@ -14,21 +14,20 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pyarrow as pa
-
 import pytest
 
 from orcapod.contexts import get_default_context
 from orcapod.core import result_cache
-from orcapod.core.datagrams import Datagram, Data
-from orcapod.core.datagrams.tag_data import EmptyData
 from orcapod.core.data_function import PythonDataFunction
+from orcapod.core.datagrams import Data, Datagram
+from orcapod.core.datagrams.tag_data import EmptyData
 from orcapod.core.result_cache import ResultCache
 from orcapod.databases import (
     ConnectorArrowDatabase,
     DeltaTableDatabase,
     ExtensionAwareDatabase,
     InMemoryArrowDatabase,
-    SpiralDBConnector,
+    SpiralDBKeyedConnector,
 )
 from orcapod.errors import OrcapodDatabaseWriteError, UnrecordedTableSchemaWarning
 from orcapod.protocols.core_protocols.datagrams import DataProtocol
@@ -184,7 +183,7 @@ def check_result_lookup_timestamp_tie(
     # rows. The fake SDK's write API refuses Orcapod's reserved column names.
     key = ConnectorArrowDatabase.RECORD_ID_COLUMN
     name = "__".join(cache.record_path)
-    with fake_spiral_sdk.install(spiral_root), SpiralDBConnector("p") as connector:
+    with fake_spiral_sdk.install(spiral_root), SpiralDBKeyedConnector("p") as connector:
         project = fake_spiral_sdk.FakeClient().project("p")
         table = project.create_keyed_table(
             "default",

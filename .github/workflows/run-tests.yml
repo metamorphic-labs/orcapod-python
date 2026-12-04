@@ -191,7 +191,7 @@ jobs:
           SPIRAL_CLIENT_ID: ${{ secrets.SPIRAL_CLIENT_ID }}
           SPIRAL_PRIVATE_KEY: ${{ secrets.SPIRAL_PRIVATE_KEY }}
         # Serial (-n 0): the integration tests share one SpiralDB project (ITL-1181).
-        run: uv run --python "3.11" pytest -n 0 tests/test_databases/test_spiraldb_connector_integration.py -v
+        run: uv run --python "3.11" pytest -n 0 tests/test_databases/test_spiraldb_keyed_connector_integration.py -v
 
   license-check:
     uses: ./.github/workflows/_license-check.yml

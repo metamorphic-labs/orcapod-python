@@ -305,6 +305,23 @@ class CachedSource(RootSource):
         return saved
 
     @classmethod
+    def check_saved_config(cls, config: dict[str, Any]) -> None:
+        """Refuse unsupported inline cache database configurations on job load.
+
+        Args:
+            config: The saved cached source configuration.
+
+        Raises:
+            ValueError: If the cache database has an unsupported SpiralDB config.
+        """
+        from orcapod.pipeline.serialization import spiraldb_saved_config_refusal
+
+        if (
+            reason := spiraldb_saved_config_refusal(config.get("cache_database"))
+        ) is not None:
+            raise ValueError(f"cache_database: {reason}")
+
+    @classmethod
     def from_config(
         cls,
         config: dict[str, Any],
@@ -549,7 +566,7 @@ class CachedSource(RootSource):
             UnstorableColumnError: If the database cannot store a column, naming this
                 source.
         """
-        from orcapod.databases.spiraldb_write_scope import writable_connectors
+        from orcapod.databases.spiraldb_keyed.write_scope import writable_connectors
 
         database = self._cache_database
         # As every read of this source does first: a rebound wrapped source sets its

@@ -280,7 +280,7 @@ def test_doc_pages_are_discovered():
 
 def test_spiraldb_limits_describe_when_key_scans_are_needed():
     """The key index and full-row reads have different scan costs."""
-    page = (REPO_ROOT / "docs/concepts/spiraldb-database.md").read_text(
+    page = (REPO_ROOT / "docs/concepts/spiraldb-keyed-database.md").read_text(
         encoding="utf-8"
     )
     limits = " ".join(page.split("## Limits\n", 1)[1].split("\n## ", 1)[0].split())

@@ -28,7 +28,7 @@ from orcapod.databases import (
     DeltaTableDatabase,
     ExtensionAwareDatabase,
     InMemoryArrowDatabase,
-    SpiralDBConnector,
+    SpiralDBKeyedConnector,
 )
 from orcapod.databases.write_lock import NoWriteLock
 from orcapod.errors import (
@@ -129,7 +129,7 @@ def open_database(
     else:
         with fake_spiral_sdk.install(tmp_path):
             yield lambda name="results": ConnectorArrowDatabase(
-                SpiralDBConnector("p", name, writable=True)
+                SpiralDBKeyedConnector("p", name, writable=True)
             )
 
 
@@ -520,7 +520,7 @@ def test_spiral_discovery_and_source_reads_do_not_write(
 ) -> None:
     """Read stored results or refuse plain mode without attempting any write."""
     with fake_spiral_sdk.install(tmp_path):
-        writer = SpiralDBConnector("p", "results", writable=True)
+        writer = SpiralDBKeyedConnector("p", "results", writable=True)
         job, _ = _job(ConnectorArrowDatabase(writer), _input("reader", 10))
         _run(job, asynchronous=False)
         writer.close()
@@ -545,7 +545,7 @@ def test_spiral_discovery_and_source_reads_do_not_write(
                 for owner, method in mutators
             }
             database = ConnectorArrowDatabase(
-                SpiralDBConnector("p", "results", writable=writable)
+                SpiralDBKeyedConnector("p", "results", writable=writable)
             )
             if writable:
                 (entry,) = discover_function_results(database)
@@ -588,7 +588,7 @@ def test_discovery_recovers_an_ordinary_pipeline_without_its_function_module(
         with fake_spiral_sdk.install(tmp_path):
             assert_discovery_without_function_module(
                 lambda: ConnectorArrowDatabase(
-                    SpiralDBConnector("p", "results", writable=True)
+                    SpiralDBKeyedConnector("p", "results", writable=True)
                 ),
                 ("spiral-fake", str(tmp_path), "p", "results"),
                 tmp_path,
@@ -633,7 +633,7 @@ def reopen_discovery_database(
             overrides = (
                 {"server.url": url} if url and backend == "spiral-live" else None
             )
-            with SpiralDBConnector(
+            with SpiralDBKeyedConnector(
                 project, dataset, overrides, writable=True
             ) as connector:
                 yield ConnectorArrowDatabase(connector).at(*prefix)

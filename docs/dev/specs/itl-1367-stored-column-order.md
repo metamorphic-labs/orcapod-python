@@ -43,7 +43,7 @@ added column takes its place by name. Struct children are sorted by name too.
 
 The evidence, two live sessions as the agent workload on the test project, every table a
 throwaway one dropped at the end (the final listing showed none left). Each probe wrote
-with pyspiral's `Table.write` (or `SpiralDBConnector.upsert_records`), then read the
+with pyspiral's `Table.write` (or `SpiralDBKeyedConnector.upsert_records`), then read the
 table's schema (`Table.schema()`) and its rows (`SELECT *` through the connector):
 
 | Probe | Written | Schema and rows read back |

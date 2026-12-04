@@ -1,6 +1,6 @@
 """The write scopes of writable SpiralDB databases (ITL-1899).
 
-A writable SpiralDB database (``SpiralDBConnector(..., writable=True)``) is written by
+A writable SpiralDB database (``SpiralDBKeyedConnector(..., writable=True)``) is written by
 one writer process at a time: Orcapod assumes it and does not check it. Concurrent
 writers in several processes are not supported; with two, a run can store results
 twice, deliver side effects twice, and overwrite a cached source instead of refusing.
@@ -10,7 +10,7 @@ Every write happens in a scope of its dataset. A job run (``job.run()``,
 may write (``database_writes``), for the whole run; a write outside a run (a
 ``CachedSource`` read outside a run, a ``ConnectorArrowDatabase`` flushed directly)
 opens one of its own for that call (``one_call_scope``). A scope's state
-(``spiraldb_tables.RunState``) holds what the scope read of the dataset: the key index,
+(``spiraldb_keyed.tables.RunState``) holds what the scope read of the dataset: the key index,
 the catalog (one listing of the dataset on first use) and the kept reads. It is
 shared by the scope's connectors of the dataset, and forgotten when the scope ends.
 
@@ -37,14 +37,14 @@ from collections.abc import Iterable, Iterator
 from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
-from orcapod.databases.spiraldb_tables import RunState, active_run_states
+from orcapod.databases.spiraldb_keyed.tables import RunState, active_run_states
 from orcapod.databases.write_lock import NoWriteLock, WriteLockHandle
 from orcapod.errors import OrcapodDatabaseWriteError, SpiralDBScopeOpenError
 from orcapod.protocols.spiraldb_run import invocation_boundary
 
 if TYPE_CHECKING:
-    from orcapod.databases.spiraldb_connector import SpiralDBConnector
-    from orcapod.databases.spiraldb_tables import SpiralDBTables
+    from orcapod.databases.spiraldb_keyed.connector import SpiralDBKeyedConnector
+    from orcapod.databases.spiraldb_keyed.tables import SpiralDBTables
 
 _open_scopes: dict[tuple[str, str], _DatasetScope] = {}
 """Open scopes by (project, dataset) in this process."""
@@ -63,7 +63,7 @@ _source_streams: ContextVar[frozenset[int]] = ContextVar(
 """The source streams delegated by the current execution's job graph."""
 
 
-def writable_connectors(databases: Iterable[object]) -> list[SpiralDBConnector]:
+def writable_connectors(databases: Iterable[object]) -> list[SpiralDBKeyedConnector]:
     """The distinct writable SpiralDB connectors under ``databases``, in the order met.
 
     Args:
@@ -76,7 +76,7 @@ def writable_connectors(databases: Iterable[object]) -> list[SpiralDBConnector]:
     from orcapod.databases.connector_arrow_database import ConnectorArrowDatabase
     from orcapod.databases.extension_aware_database import unwrap_database_views
 
-    found: list[SpiralDBConnector] = []
+    found: list[SpiralDBKeyedConnector] = []
     for given in databases:
         database = unwrap_database_views(given)  # a library view's database too
         if not isinstance(database, ConnectorArrowDatabase):
@@ -136,7 +136,7 @@ def stream_writes(
 
 @contextlib.contextmanager
 def one_call_scope(
-    connector: SpiralDBConnector, *, invocation: bool = False
+    connector: SpiralDBKeyedConnector, *, invocation: bool = False
 ) -> Iterator[None]:
     """Open a scope for one direct call, or join the enclosing invocation's scope.
 
@@ -161,10 +161,10 @@ def invocation_writes(
 
 @contextlib.contextmanager
 def _connector_scopes(
-    writable: list[SpiralDBConnector], *, join: bool = False
+    writable: list[SpiralDBKeyedConnector], *, join: bool = False
 ) -> Iterator[None]:
     """``database_writes`` over writable connectors."""
-    groups: dict[tuple[str, str, str], list[SpiralDBConnector]] = {}
+    groups: dict[tuple[str, str, str], list[SpiralDBKeyedConnector]] = {}
     for connector in writable:
         groups.setdefault(connector._write_scope_key(), []).append(connector)  # pyright: ignore[reportPrivateUsage]  # scopes are opened by this module only
     inherited = _invocation_scopes.get() if join else {}
@@ -244,7 +244,7 @@ class _DatasetScope:
     """One open write scope of a dataset in this process."""
 
     def __init__(
-        self, key: tuple[str, str, str], connectors: list[SpiralDBConnector]
+        self, key: tuple[str, str, str], connectors: list[SpiralDBKeyedConnector]
     ) -> None:
         _, self._project_id, self._dataset = key
         providers = [
@@ -266,7 +266,7 @@ class _DatasetScope:
         self.refused: BaseException | None = None
         self.state = RunState(self._acquire)
 
-    def open(self, connectors: list[SpiralDBConnector]) -> None:
+    def open(self, connectors: list[SpiralDBKeyedConnector]) -> None:
         """Reserve the dataset and attach each tables object."""
         with _open_scopes_lock:
             if self._reservation in _open_scopes:
@@ -280,7 +280,7 @@ class _DatasetScope:
             self._attach(_tables(connector))
         self._accepting_joins = True
 
-    def join(self, connectors: list[SpiralDBConnector]) -> bool:
+    def join(self, connectors: list[SpiralDBKeyedConnector]) -> bool:
         """Attach cache stores in the same invocation to this scope."""
         with self.state.lock:
             if not self._accepting_joins:
@@ -374,7 +374,7 @@ class _DatasetScope:
         return failures
 
 
-def _tables(connector: SpiralDBConnector) -> SpiralDBTables:
+def _tables(connector: SpiralDBKeyedConnector) -> SpiralDBTables:
     tables = connector._writable_tables()  # pyright: ignore[reportPrivateUsage]  # scopes are opened by this module only
     if tables is None:
         raise RuntimeError("not a writable SpiralDB connector")

@@ -33,13 +33,13 @@ from orcapod.errors import (
     OrcapodDatabaseWriteError,
     live_input_cycle_error,
 )
+from orcapod.pipeline.restrictions import restrictions_in_force, source_name
+from orcapod.pipeline.result import StreamsOnRead
 from orcapod.pipeline.run_summary import (
     RunCountingObserver,
     RunSummary,
     run_node_summaries,
 )
-from orcapod.pipeline.restrictions import restrictions_in_force, source_name
-from orcapod.pipeline.result import StreamsOnRead
 from orcapod.utils.database_errors import flush_best_effort
 
 if TYPE_CHECKING:
@@ -476,7 +476,7 @@ def database_write_scope(
     """The write scopes a run holds on the writable SpiralDB databases it may write.
 
     The run may write the databases ``write_scope_databases`` lists. Entered before the
-    run checks its sources (``spiraldb_write_scope.database_writes``). A load-only run
+    run checks its sources (``spiraldb_keyed.write_scope.database_writes``). A load-only run
     whose source check would read an input that computes or delivers is refused first
     (``refuse_unloadable_source_checks``). When no writable
     SpiralDB connector exists in the process, no run can write one: nothing is walked
@@ -496,7 +496,9 @@ def database_write_scope(
             ``preflight_run_writes``.
         UnstorableColumnError: As ``preflight_run_writes``.
     """
-    from orcapod.databases.spiraldb_writable_registry import any_writable_connector
+    from orcapod.databases.spiraldb_keyed.writable_registry import (
+        any_writable_connector,
+    )
 
     if load_only:
         # Reject inputs that compute or deliver before opening scopes or checking
@@ -506,7 +508,7 @@ def database_write_scope(
     preflight_run_writes(streams, load_only=load_only)
     if not any_writable_connector():
         return contextlib.nullcontext()
-    from orcapod.databases.spiraldb_write_scope import database_writes
+    from orcapod.databases.spiraldb_keyed.write_scope import database_writes
 
     source_streams: list[Any] = []
     written = write_scope_databases(
@@ -724,8 +726,10 @@ def batches_node_commits(node: Any) -> bool:
     from orcapod.core.nodes.function_node import FunctionJobNode
     from orcapod.databases.extension_aware_database import unwrap_database_views
     from orcapod.databases.in_memory_databases import InMemoryArrowDatabase
-    from orcapod.databases.spiraldb_writable_registry import any_writable_connector
-    from orcapod.databases.spiraldb_write_scope import writable_connectors
+    from orcapod.databases.spiraldb_keyed.writable_registry import (
+        any_writable_connector,
+    )
+    from orcapod.databases.spiraldb_keyed.write_scope import writable_connectors
 
     if not isinstance(node, FunctionJobNode) or not any_writable_connector():
         return False

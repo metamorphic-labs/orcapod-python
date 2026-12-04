@@ -581,19 +581,19 @@ again only when the version moved. A changed environment or saved login, or a cl
 whose calls failed, gives the next new source a new client. Closing a source affects no other;
 the client goes with the last source that uses it, and a forked process starts with none.
 
-A plain `SpiralDBConnector` only reads: a write through it (or a job whose database is on
-one) raises `SpiralDBWriteNotSupportedError`. A job can keep its tables in SpiralDB through
-a writable SpiralDB database, `SpiralDBConnector(..., writable=True)`: see
-[SpiralDB as a Job's Database](spiraldb-database.md).
+A plain `SpiralDBKeyedConnector` only reads: a write through it (or a job whose database is on
+one) raises `SpiralDBWriteNotSupportedError`. Use `SpiralDatabase` to store job tables
+in SpiralDB. See
+[Keyed SpiralDB as a Job's Database](spiraldb-keyed-database.md).
 
 Replace the example project, dataset and table names with identifiers you can access.
 To find the tables of a dataset and their key columns:
 
 <!-- docs-test: skip -->
 ```python
-from orcapod.databases import SpiralDBConnector
+from orcapod.databases import SpiralDBKeyedConnector
 
-with SpiralDBConnector("my-project-123456", dataset="my_dataset") as spiral:
+with SpiralDBKeyedConnector("my-project-123456", dataset="my_dataset") as spiral:
     print(spiral.get_table_names())
     print(spiral.get_pk_columns("sensor_reading"))
 ```
@@ -907,7 +907,7 @@ print(Condition.of(day=day, started=started, recorded=recorded))
 
 - **One mechanism.** `where()` adds to the conditions given with `where=` (a mapping or a
   `Condition`) when the source was built (`Condition.combined`), and SpiralDB applies them
-  in the scan. If you call `SpiralDBConnector.scan_batches` directly, its PROVISIONAL
+  in the scan. If you call `SpiralDBKeyedConnector.scan_batches` directly, its PROVISIONAL
   `where` parameter takes a `Condition`. Use `Condition.of(...)` to wrap a mapping.
   A column already restricted to another value is refused, as is a column the table
   does not have, `None` (a null equals nothing) and
