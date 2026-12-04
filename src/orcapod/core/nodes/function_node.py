@@ -876,11 +876,20 @@ class FunctionNodeBase(StreamBase):
             self._input_stream,
             self.output_schema()[1],
             self.data_context,
-            output_arrow_schema=self._saved_output_arrow_schema(),
+            output_arrow_schema=self._saved_arrow_schema("data"),
         )
 
-    def _saved_output_arrow_schema(self) -> "pa.Schema | None":
-        """A loaded node's output data types as saved, or ``None`` for a live one.
+    @property
+    def arrow_schemas(self) -> "tuple[pa.Schema, pa.Schema] | None":
+        """Return a loaded node's saved Arrow pair when both schemas can be restored."""
+        tags = self._saved_arrow_schema("tag")
+        data = self._saved_arrow_schema("data")
+        if tags is None or data is None:
+            return None
+        return tags, data
+
+    def _saved_arrow_schema(self, role: Literal["tag", "data"]) -> "pa.Schema | None":
+        """A loaded node's output types for one role, or ``None`` for a live one.
 
         The saved text holds the Arrow types the node's rows were stored with; the
         Python types restored from it can stand for several (``set[int8]`` reads as
@@ -895,9 +904,9 @@ class FunctionNodeBase(StreamBase):
         nullable = saved.get("nullable")
         try:
             return arrow_schema_from_texts(
-                saved.get("data", {}),
+                saved.get(role, {}),
                 self.data_context.type_converter,
-                None if nullable is None else nullable.get("data", []),
+                None if nullable is None else nullable.get(role, []),
             )
         except (ValueError, TypeError):
             return None
