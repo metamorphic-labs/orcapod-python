@@ -6,9 +6,9 @@ review findings (B2, B3, B4, B9).
 
 from __future__ import annotations
 
-import gc
 import asyncio
 import datetime as dt
+import gc
 import math
 import os
 import signal
@@ -25,9 +25,9 @@ import pyarrow as pa
 import pytest
 
 from orcapod import PipelineJob, function_pod
-from orcapod.databases import ConnectorArrowDatabase, SpiralDBConnector
 from orcapod.core.sources import spiraldb_table_source as source_module
-from orcapod.databases import spiraldb_connector as connector_module
+from orcapod.databases import ConnectorArrowDatabase, SpiralDBKeyedConnector
+from orcapod.databases.spiraldb_keyed import connector as connector_module
 from orcapod.errors import (
     NullInNonNullableColumnError,
     SpiralDBWriteNotSupportedError,
@@ -36,8 +36,7 @@ from orcapod.errors import (
 )
 from orcapod.nodes import FunctionJobNode
 from orcapod.sources import DictSource, SpiralDBTableSource
-from orcapod.types import ColumnInfo
-from orcapod.types import Condition
+from orcapod.types import ColumnInfo, Condition
 from tests.test_databases import fake_spiral_sdk as fake
 
 _ITEM = pa.field("item", pa.float32(), False)
@@ -90,7 +89,7 @@ def _keys(source: SpiralDBTableSource) -> list[tuple[Any, Any]]:
 
 def test_a_recorded_table_is_read_with_its_schema(project: Any) -> None:
     fake.migrate("p", {"units": _WRITTEN, "swapped": _WRITTEN})
-    connector = SpiralDBConnector("p")
+    connector = SpiralDBKeyedConnector("p")
     schema = connector.get_arrow_schema("units")
     # SpiralDB's order: keys in key order, then by name, structs last, their fields too.
     assert schema.names == ["k2", "k1", "a", "z", "g"]
@@ -126,7 +125,7 @@ def test_rows_come_in_key_order_and_values_are_kept(project: Any) -> None:
         (2, "a"),
         (1, "b"),
     ]
-    table = pa.Table.from_batches(SpiralDBConnector("p").scan_batches("units"))
+    table = pa.Table.from_batches(SpiralDBKeyedConnector("p").scan_batches("units"))
     expected = {(r["k2"], r["k1"]): r for r in _rows().to_pylist()}
     assert {(r["k2"], r["k1"]): r for r in table.to_pylist()} == expected
 
@@ -160,7 +159,7 @@ def test_a_null_in_a_recorded_column_is_refused(project: Any) -> None:
     project.table("default.units").write(nulls)
     fake.migrate("p", {"units": _WRITTEN})
     with pytest.raises(NullInNonNullableColumnError, match="units.*z|z.*units"):
-        list(SpiralDBConnector("p").scan_batches("units"))
+        list(SpiralDBKeyedConnector("p").scan_batches("units"))
 
 
 # ------------------------------------------------------------ a table that is not recorded
@@ -183,11 +182,11 @@ def test_an_unrecorded_table_warns_once_and_reads_nullable(
     with pytest.warns(UnrecordedTableSchemaWarning, match=_unrecorded(name)) as seen:
         source = SpiralDBTableSource("p", name, tag_only_columns=True)
         _ = source.as_table()
-        _ = SpiralDBConnector("p").get_arrow_schema(name)
+        _ = SpiralDBKeyedConnector("p").get_arrow_schema(name)
     assert len(seen) == 1
     assert "migrate_spiral_schemas.py" in str(seen[0].message)
     assert seen[0].filename == __file__
-    schema = SpiralDBConnector("p").get_arrow_schema(name)
+    schema = SpiralDBKeyedConnector("p").get_arrow_schema(name)
     assert all(f.nullable and not f.metadata for f in schema)
 
 
@@ -205,14 +204,14 @@ def test_a_recorded_table_warns_nothing(project: Any) -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         SpiralDBTableSource("p", "units", tag_only_columns=True).as_table()
-        assert SpiralDBConnector("p").get_table_names() == ["swapped", "units"]
+        assert SpiralDBKeyedConnector("p").get_table_names() == ["swapped", "units"]
 
 
 def test_a_recorded_table_that_is_gone_is_warned_about(project: Any) -> None:
     fake.migrate("p", {"units": _WRITTEN})
     project.drop_table("default.swapped")
     with pytest.warns(UnrecordedTableSchemaWarning, match="no longer holds.*swapped"):
-        assert SpiralDBConnector("p").get_table_names() == ["units"]
+        assert SpiralDBKeyedConnector("p").get_table_names() == ["units"]
 
 
 # ------------------------------------------------------------------ a row that disagrees
@@ -232,7 +231,7 @@ def test_an_older_version_with_other_columns_is_refused(project: Any) -> None:
         pa.table({"k2": pa.array([9], pa.int32()), "k1": ["z"], "new": [1]})
     )
     fake.migrate("p", {})
-    connector = SpiralDBConnector("p")
+    connector = SpiralDBKeyedConnector("p")
     assert len(list(connector.scan_batches("units"))) > 0
     with pytest.raises(TableSchemaError, match="not in the table: .'new'"):
         list(connector.scan_batches("units", asof=1))
@@ -257,7 +256,7 @@ def test_a_recreated_table_is_not_read_with_the_old_row(project: Any) -> None:
         pa.table({"k": ["a"], "v": [1]})
     )
     with pytest.warns(UnrecordedTableSchemaWarning, match="units has no row"):
-        schema = SpiralDBConnector("p").get_arrow_schema("units")
+        schema = SpiralDBKeyedConnector("p").get_arrow_schema("units")
     assert schema.names == ["k", "v"]
 
 
@@ -366,7 +365,7 @@ def test_where_matches_as_the_service_does(
     project: Any, column: str, value: Any, expected: list[int]
 ) -> None:
     project.create_table("default.typed", key_schema=[("k", pa.int64())]).write(_TYPED)
-    batches = SpiralDBConnector("p").scan_batches(
+    batches = SpiralDBKeyedConnector("p").scan_batches(
         "typed", where=Condition.of({column: value})
     )
     assert [k for b in batches for k in b.column("k").to_pylist()] == expected
@@ -383,7 +382,7 @@ def test_a_filter_applied_here_comes_before_the_limit(project: Any, limit: int) 
     )
     project.create_table("default.half", key_schema=[("k", pa.int64())]).write(rows)
     for where in ({"h": 2.0, "s": "x"}, {"s": "x", "h": 2.0}):
-        batches = SpiralDBConnector("p").scan_batches(
+        batches = SpiralDBKeyedConnector("p").scan_batches(
             "half", where=Condition.of(where), limit=limit
         )
         found = [k for b in batches for k in b.column("k").to_pylist()]
@@ -415,7 +414,9 @@ def test_every_equality_applied_here_holds(
         Condition.of(Condition.of(h=first), Condition.of(h=second)),
         Condition.of(Condition.of(h=first), Condition.of(s="x", h=second)),
     ):
-        batches = SpiralDBConnector("p").scan_batches("half", where=where, limit=limit)
+        batches = SpiralDBKeyedConnector("p").scan_batches(
+            "half", where=where, limit=limit
+        )
         found = [k for b in batches for k in b.column("k").to_pylist()]
         if first != second:
             assert found == []
@@ -472,7 +473,7 @@ def test_warnings_from_many_threads_stop_once_shown(project: Any) -> None:
 
     def build(_: int) -> None:
         barrier.wait(10)
-        SpiralDBConnector("p").get_arrow_schema("units")
+        SpiralDBKeyedConnector("p").get_arrow_schema("units")
 
     def shown(seen: list[warnings.WarningMessage]) -> int:
         return len([w for w in seen if w.category is UnrecordedTableSchemaWarning])
@@ -496,7 +497,7 @@ def test_every_concurrent_reader_raises_with_the_warning_as_an_error(
     def build(_: int) -> str:
         barrier.wait(10)
         try:
-            SpiralDBConnector("p").get_arrow_schema("units")
+            SpiralDBKeyedConnector("p").get_arrow_schema("units")
         except UnrecordedTableSchemaWarning:
             return "raised"
         return "passed"
@@ -519,7 +520,8 @@ def test_a_warning_hook_may_wait_for_a_reader_in_another_thread(
         if readers:
             return
         reader = threading.Thread(
-            target=lambda: SpiralDBConnector("p").get_arrow_schema(table), daemon=True
+            target=lambda: SpiralDBKeyedConnector("p").get_arrow_schema(table),
+            daemon=True,
         )
         readers.append(reader)
         reader.start()
@@ -529,7 +531,7 @@ def test_a_warning_hook_may_wait_for_a_reader_in_another_thread(
     with warnings.catch_warnings():
         warnings.simplefilter("always", UnrecordedTableSchemaWarning)
         monkeypatch.setattr(warnings, "showwarning", hook)
-        SpiralDBConnector("p").get_arrow_schema("units")
+        SpiralDBKeyedConnector("p").get_arrow_schema("units")
     assert finished == [True]
 
 
@@ -540,13 +542,13 @@ def test_a_warning_hook_may_read_the_table_itself(
 
     def hook(*given: Any, **options: Any) -> None:
         calls.append(1)
-        SpiralDBConnector("p").get_arrow_schema("units")
+        SpiralDBKeyedConnector("p").get_arrow_schema("units")
 
     with warnings.catch_warnings():
         warnings.simplefilter("always", UnrecordedTableSchemaWarning)
         monkeypatch.setattr(warnings, "showwarning", hook)
-        SpiralDBConnector("p").get_arrow_schema("units")
-        SpiralDBConnector("p").get_arrow_schema("units")
+        SpiralDBKeyedConnector("p").get_arrow_schema("units")
+        SpiralDBKeyedConnector("p").get_arrow_schema("units")
     assert calls == [1]
 
 
@@ -565,7 +567,7 @@ def test_a_second_reader_does_not_pass_while_the_first_warning_raises(
 
     def build() -> str:
         try:
-            SpiralDBConnector("p").get_arrow_schema("units")
+            SpiralDBKeyedConnector("p").get_arrow_schema("units")
         except UnrecordedTableSchemaWarning:
             return "raised"
         return "passed"
@@ -588,7 +590,7 @@ def test_a_second_reader_does_not_pass_while_the_first_warning_raises(
 def test_a_count_is_remembered_per_version(project: Any) -> None:
     fake.migrate("p", {"units": _WRITTEN})
     fake.count_log.clear()
-    connector = SpiralDBConnector("p")
+    connector = SpiralDBKeyedConnector("p")
     assert connector.lookup_table("units").count_rows(at_most=2) == 2
     assert connector.lookup_table("units").count_rows(at_most=1) == 1
     assert connector.lookup_table("units").count_rows() == 3
@@ -611,7 +613,7 @@ def test_the_listing_reads_every_page(tmp_path: Path, count: int) -> None:
         for i in range(count):
             made.create_table(f"ds.t{i}", key_schema=[("k", pa.string())])
             made.create_table(f"other.t{i}", key_schema=[("k", pa.string())])
-        names = SpiralDBConnector("p q", "ds").get_table_names()
+        names = SpiralDBKeyedConnector("p q", "ds").get_table_names()
         assert names == sorted(f"t{i}" for i in range(count))
 
 
@@ -627,7 +629,7 @@ def test_a_listing_that_does_not_advance_is_refused(
         lambda url, token: {"items": [], "nextPageToken": next(tokens)},
     ):
         with pytest.raises(RuntimeError, match="does not advance"):
-            SpiralDBConnector("p").get_table_names()
+            SpiralDBKeyedConnector("p").get_table_names()
 
 
 def test_the_token_is_never_sent_on_a_redirect() -> None:
@@ -665,7 +667,7 @@ def test_the_token_is_never_sent_on_a_redirect() -> None:
 
 
 def test_every_write_is_refused_and_writes_nothing(project: Any) -> None:
-    connector = SpiralDBConnector("p")
+    connector = SpiralDBKeyedConnector("p")
     columns = [ColumnInfo("k", pa.large_string(), False)]
     for write in (
         lambda: connector.create_table_if_not_exists("new", columns, "k"),
@@ -687,7 +689,7 @@ def test_a_database_refuses_rows_before_it_holds_them(
     project: Any, flush: bool
 ) -> None:
     """Review finding B3."""
-    database = ConnectorArrowDatabase(SpiralDBConnector("p"))
+    database = ConnectorArrowDatabase(SpiralDBKeyedConnector("p"))
     rows = pa.table({"id": pa.array([b"1"], pa.large_binary()), "v": [1]})
     with pytest.raises(SpiralDBWriteNotSupportedError):
         database.add_records(("t",), rows, record_id_column="id", flush=flush)
@@ -705,7 +707,9 @@ def test_a_job_storing_there_is_refused_before_anything_runs(project: Any) -> No
         return 2 * v
 
     source = DictSource([{"k": 1, "v": 1}], tag_columns=["k"], source_id="s")
-    job = PipelineJob(name="j", database=ConnectorArrowDatabase(SpiralDBConnector("p")))
+    job = PipelineJob(
+        name="j", database=ConnectorArrowDatabase(SpiralDBKeyedConnector("p"))
+    )
     with pytest.raises(SpiralDBWriteNotSupportedError):
         with job:
             double.pod(source, label="double")
@@ -754,20 +758,20 @@ def test_a_job_reads_a_source_and_stores_elsewhere(
 
 def test_the_one_override_is_the_address(project: Any) -> None:
     overrides = {"server.url": "https://api.example.invalid"}
-    connector = SpiralDBConnector("p", overrides=overrides)
+    connector = SpiralDBKeyedConnector("p", overrides=overrides)
     assert connector._client.api_url == "https://api.example.invalid"  # pyright: ignore[reportPrivateUsage]  # what the client was given
-    assert SpiralDBConnector.from_config(connector.to_config()).to_config() == {
-        "connector_type": "spiraldb",
+    assert SpiralDBKeyedConnector.from_config(connector.to_config()).to_config() == {
+        "connector_type": "spiraldb_keyed",
         "project_id": "p",
         "dataset": "default",
         "overrides": overrides,
     }
     with pytest.raises(ValueError, match="authn.token"):
-        SpiralDBConnector("p", overrides={"authn.token": "x", **overrides})
+        SpiralDBKeyedConnector("p", overrides={"authn.token": "x", **overrides})
 
 
 def test_a_closed_connector_reads_nothing(project: Any) -> None:
-    with SpiralDBConnector("p") as connector:
+    with SpiralDBKeyedConnector("p") as connector:
         shared = connector.share_client()
         handle = connector.lookup_table("units")
     connector.close()
@@ -849,7 +853,7 @@ def test_a_cancelled_async_read_closes_its_reader(
 
 def test_many_threads_read_through_one_connector(project: Any) -> None:
     fake.migrate("p", {"units": _WRITTEN, "swapped": _WRITTEN})
-    connector = SpiralDBConnector("p")
+    connector = SpiralDBKeyedConnector("p")
 
     def read(i: int) -> tuple[list[str], int]:
         name = ("units", "swapped")[i % 2]
@@ -865,7 +869,7 @@ def test_many_threads_read_through_one_connector(project: Any) -> None:
 def test_a_forked_child_is_refused_instead_of_hanging(
     project: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    connector = SpiralDBConnector("p")
+    connector = SpiralDBKeyedConnector("p")
     monkeypatch.setattr(os, "getpid", lambda: -1)
     with pytest.raises(RuntimeError, match="after a fork"):
         connector.lookup_table("units")
@@ -938,7 +942,7 @@ def test_a_source_in_a_forked_child_is_refused_and_never_waits(
 def test_a_missing_table_is_told_apart_from_other_failures(
     project: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    connector = SpiralDBConnector("p")
+    connector = SpiralDBKeyedConnector("p")
     with pytest.raises(connector_module.SpiralDBTableNotFoundError):
         connector.lookup_table("absent")
 
@@ -955,10 +959,10 @@ def test_a_missing_table_is_told_apart_from_other_failures(
     "query", ['SELECT * FROM "units"', "select * from units", 'SELECT * FROM  "units"']
 )
 def test_a_query_names_its_table(project: Any, query: str) -> None:
-    batches = list(SpiralDBConnector("p").iter_batches(query))
+    batches = list(SpiralDBKeyedConnector("p").iter_batches(query))
     assert sum(b.num_rows for b in batches) == 3
 
 
 def test_a_query_without_a_table_is_refused(project: Any) -> None:
     with pytest.raises(ValueError, match="Cannot parse"):
-        list(SpiralDBConnector("p").iter_batches("SELECT 1"))
+        list(SpiralDBKeyedConnector("p").iter_batches("SELECT 1"))

@@ -1,4 +1,4 @@
-"""SpiralDBConnector — DBConnectorProtocol implementation backed by SpiralDB (spiral-sdk).
+"""SpiralDBKeyedConnector — DBConnectorProtocol implementation backed by SpiralDB (spiral-sdk).
 
 Requires the ``spiraldb`` optional extra: ``pip install orcapod[spiraldb]``.
 Authentication is spiral-sdk's: ``SPIRAL_*`` environment variables, or the credentials
@@ -6,11 +6,10 @@ Authentication is spiral-sdk's: ``SPIRAL_*`` environment variables, or the crede
 
 The connector is dataset-scoped: all tables are read from and written to
 a single ``(project_id, dataset)`` pair. They are SpiralDB's keyed tables. The schema each
-is read with is in the dataset's schema table (``spiraldb_schema_table``).
+is read with is in the dataset's schema table (``spiraldb_keyed.schema_table``).
 
-Example::
-
-    connector = SpiralDBConnector(project_id="my-project-123456", dataset="default")
+Examples:
+    connector = SpiralDBKeyedConnector(project_id="my-project-123456", dataset="default")
     rows = pa.Table.from_batches(connector.scan_batches("units"))
 """
 
@@ -36,21 +35,23 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from typing_extensions import override
 
-from orcapod.databases.spiraldb_nullability import (
+from orcapod.databases.spiraldb_keyed.nullability import (
     cast_changed_columns,
     check_no_nulls,
     schema_paths,
 )
-from orcapod.databases.spiraldb_schema_table import (
+from orcapod.databases.spiraldb_keyed.schema_table import (
     SCHEMA_TABLE,
     KeptRows,
     SchemaTable,
     compared_columns,
     describe_difference,
 )
-from orcapod.databases.spiraldb_sign_in import require_sign_in, saved_login_path
-from orcapod.databases.spiraldb_writable_registry import register_writable_connector
-from orcapod.databases.spiraldb_tables import SpiralDBTables
+from orcapod.databases.spiraldb_keyed.sign_in import require_sign_in, saved_login_path
+from orcapod.databases.spiraldb_keyed.tables import SpiralDBTables
+from orcapod.databases.spiraldb_keyed.writable_registry import (
+    register_writable_connector,
+)
 from orcapod.databases.write_lock import NoWriteLock, WriteLock
 from orcapod.errors import (
     NullInNonNullableColumnError,
@@ -83,9 +84,9 @@ logger = logging.getLogger(__name__)
 _SCAN_BATCH_ROWS = 8_192
 _LIST_TIMEOUT_S = 60
 _NO_WRITES = (
-    "a plain SpiralDBConnector only reads SpiralDB tables; nothing was written. A job "
+    "a plain SpiralDBKeyedConnector only reads SpiralDB tables; nothing was written. A job "
     "keeps its tables in SpiralDB through a writable SpiralDB database: "
-    "ConnectorArrowDatabase(SpiralDBConnector(..., writable=True))"
+    "ConnectorArrowDatabase(SpiralDBKeyedConnector(..., writable=True))"
 )
 # Tables a warning was issued for in this process (``UnrecordedTableSchemaWarning``).
 _warned_unrecorded: set[tuple[str, str]] = set()
@@ -141,7 +142,7 @@ def _about_table(table: str) -> Iterator[None]:
 
 
 # ---------------------------------------------------------------------------
-# SpiralDBConnector
+# SpiralDBKeyedConnector
 # ---------------------------------------------------------------------------
 
 
@@ -525,7 +526,7 @@ def _http_get_json(url: str, token: str | None) -> dict[str, Any]:
 
 STORE_KEY_REFUSAL = (
     "a SpiralDB connector configuration with a 'store' key is not read: the writable "
-    "SpiralDB database is SpiralDBConnector(..., writable=True), saved as "
+    "SpiralDB database is SpiralDBKeyedConnector(..., writable=True), saved as "
     "'writable': true"
 )
 """The refusal of a saved SpiralDB connector configuration that names ``store``."""
@@ -703,7 +704,7 @@ def _equals(array: Any, value: Any) -> Any:
 
 
 class SpiralDBTable:
-    """One SpiralDB table, looked up once (``SpiralDBConnector.lookup_table``).
+    """One SpiralDB table, looked up once (``SpiralDBKeyedConnector.lookup_table``).
 
     Every lookup of a table by name is a round trip to SpiralDB. A caller that needs
     several items of one table (a source's id, key, schema and version when it is built,
@@ -718,7 +719,7 @@ class SpiralDBTable:
     """
 
     def __init__(
-        self, connector: SpiralDBConnector, table: Any, table_name: str
+        self, connector: SpiralDBKeyedConnector, table: Any, table_name: str
     ) -> None:
         """Wrap the keyed ``table`` that ``connector`` looked up as ``table_name``."""
         self._connector = connector
@@ -728,7 +729,7 @@ class SpiralDBTable:
         # The SDK's handle of each other version opened (``_at``), by version.
         self._versions: dict[str, Any] = {}
 
-    def with_connector(self, connector: SpiralDBConnector) -> SpiralDBTable:
+    def with_connector(self, connector: SpiralDBKeyedConnector) -> SpiralDBTable:
         """Return this table read through ``connector``, which shares its SDK client.
 
         What was worked out per version is shared: a snapshot never changes.
@@ -839,7 +840,7 @@ class SpiralDBTable:
 
         Args:
             where: Equalities and ranges of columns, all of which must hold
-                (``SpiralDBConnector.scan_batches``).
+                (``SpiralDBKeyedConnector.scan_batches``).
             limit: Read at most this many matching rows.
             asof: Read this version.
             columns: The columns to read; ``None`` reads every column. Each batch
@@ -1031,7 +1032,7 @@ class _Reading:
         return cast_changed_columns(batch, self.schema)
 
 
-class SpiralDBConnector:
+class SpiralDBKeyedConnector:
     """DBConnectorProtocol implementation backed by SpiralDB (spiral-sdk).
 
     Scoped to a single dataset within a SpiralDB project, and to its keyed tables. Auth
@@ -1050,7 +1051,7 @@ class SpiralDBConnector:
             through ``ConnectorArrowDatabase``. One writer process per dataset at a time
             is assumed, not checked (ITL-1899): concurrent writers are not supported,
             and with two a run can store results twice, deliver side effects twice and
-            overwrite a cached source instead of refusing (``spiraldb_write_scope``).
+            overwrite a cached source instead of refusing (``spiraldb_keyed.write_scope``).
             Provisional in 0.4.0: the table format may change in a later version,
             which may not read tables written now.
         write_lock: Optional, for a writable connector: the ``WriteLock`` acquired
@@ -1118,7 +1119,7 @@ class SpiralDBConnector:
         Each writable connector has its own, so a run's write scope attached to one
         connector's tables is not another connector's (``share_client`` too).
         """
-        from orcapod.databases.spiraldb_write_scope import one_call_scope
+        from orcapod.databases.spiraldb_keyed.write_scope import one_call_scope
 
         client, health = self._client, self._health
         project_id, dataset = self._project_id, self._dataset
@@ -1146,7 +1147,7 @@ class SpiralDBConnector:
     def _require_open(self) -> None:
         """Raise RuntimeError if this connector has been closed."""
         if self._closed:
-            raise RuntimeError("SpiralDBConnector is closed")
+            raise RuntimeError("SpiralDBKeyedConnector is closed")
         require_same_process(self._pid)
 
     def _writable_tables(self) -> SpiralDBTables | None:
@@ -1184,7 +1185,7 @@ class SpiralDBConnector:
                 "ConnectorArrowDatabase only, never as raw tables"
             )
 
-    def share_client(self) -> SpiralDBConnector:
+    def share_client(self) -> SpiralDBKeyedConnector:
         """Return an independently closable connector in the same SDK client scope.
 
         A writable connector's copy is writable too, registered as one, with the same
@@ -1410,13 +1411,13 @@ class SpiralDBConnector:
         self._refuse_if_writable()
         if params is not None:
             logger.warning(
-                "SpiralDBConnector does not support query parameters; "
+                "SpiralDBKeyedConnector does not support query parameters; "
                 "ignoring params=%r",
                 params,
             )
         if batch_size != 1000:
             logger.warning(
-                "SpiralDBConnector does not support batch_size; "
+                "SpiralDBKeyedConnector does not support batch_size; "
                 "batch sizing is controlled by the Spiral execution engine. "
                 "Ignoring batch_size=%r",
                 batch_size,
@@ -1625,7 +1626,7 @@ class SpiralDBConnector:
             # ``share_client`` has its own.
             self._tables = None
 
-    def __enter__(self) -> SpiralDBConnector:
+    def __enter__(self) -> SpiralDBKeyedConnector:
         return self
 
     def __exit__(self, *args: Any) -> None:
@@ -1646,7 +1647,7 @@ class SpiralDBConnector:
         """
         self._require_open()
         config: dict[str, Any] = {
-            "connector_type": "spiraldb",
+            "connector_type": "spiraldb_keyed",
             "project_id": self._project_id,
             "dataset": self._dataset,
             "overrides": None if self._overrides is None else dict(self._overrides),
@@ -1656,23 +1657,23 @@ class SpiralDBConnector:
         return config
 
     @classmethod
-    def from_config(cls, config: dict[str, Any]) -> SpiralDBConnector:
-        """Reconstruct a SpiralDBConnector from a config dict.
+    def from_config(cls, config: dict[str, Any]) -> SpiralDBKeyedConnector:
+        """Reconstruct a SpiralDBKeyedConnector from a config dict.
 
         Args:
             config: Dict with ``connector_type``, ``project_id``, and optionally
                 ``dataset``, ``overrides`` and ``writable`` keys.
 
         Returns:
-            A new, open SpiralDBConnector instance.
+            A new, open SpiralDBKeyedConnector instance.
 
         Raises:
-            ValueError: If ``connector_type`` is not ``"spiraldb"``, or the config holds
+            ValueError: If ``connector_type`` is not ``"spiraldb_keyed"``, or the config holds
                 a ``store`` key (not an option: ``writable``).
         """
-        if config.get("connector_type") != "spiraldb":
+        if config.get("connector_type") != "spiraldb_keyed":
             raise ValueError(
-                f"Expected connector_type 'spiraldb', "
+                f"Expected connector_type 'spiraldb_keyed', "
                 f"got {config.get('connector_type')!r}"
             )
         if "store" in config:

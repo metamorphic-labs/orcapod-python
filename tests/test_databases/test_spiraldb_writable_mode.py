@@ -1,6 +1,6 @@
 """A SpiralDB connector in writable mode, under ``ConnectorArrowDatabase`` (ITL-1840).
 
-On the fake (``fake_spiral_sdk``); no live SpiralDB. A ``SpiralDBConnector`` built
+On the fake (``fake_spiral_sdk``); no live SpiralDB. A ``SpiralDBKeyedConnector`` built
 with ``writable=True``. The tests cover each
 table kind's layout written and read back, the write rules of ITL-1386, refusals of
 tables that are not the database's, the data-context checks and the listing the
@@ -28,12 +28,12 @@ from orcapod.contexts.stored import (
 )
 from orcapod.core.operators import SelectDataColumns
 from orcapod.core.sources.cached_source import CachedSource
-from orcapod.databases import ConnectorArrowDatabase, SpiralDBConnector
+from orcapod.databases import ConnectorArrowDatabase, SpiralDBKeyedConnector
 from orcapod.databases import spiral_database_codec as codec
-from orcapod.databases import spiral_database_identity as identity
-from orcapod.databases.spiral_database_identity import SpiralTableCollisionError
-from orcapod.databases.spiraldb_tables import SpiralDBTables
-from orcapod.databases.spiraldb_write_scope import database_writes
+from orcapod.databases.spiraldb_keyed import identity as identity
+from orcapod.databases.spiraldb_keyed.identity import SpiralTableCollisionError
+from orcapod.databases.spiraldb_keyed.tables import SpiralDBTables
+from orcapod.databases.spiraldb_keyed.write_scope import database_writes
 from orcapod.errors import (
     InputValidationError,
     OrcapodDatabaseReadError,
@@ -59,12 +59,14 @@ def root(tmp_path: Path) -> Iterator[Path]:
         yield tmp_path
 
 
-def writable_connector(project: str = "p", dataset: str = "d") -> SpiralDBConnector:
+def writable_connector(
+    project: str = "p", dataset: str = "d"
+) -> SpiralDBKeyedConnector:
     """A writable connector on the fake service."""
-    return SpiralDBConnector(project, dataset, writable=True)
+    return SpiralDBKeyedConnector(project, dataset, writable=True)
 
 
-def tables_of(connector: SpiralDBConnector) -> SpiralDBTables:
+def tables_of(connector: SpiralDBKeyedConnector) -> SpiralDBTables:
     tables = connector._writable_tables()  # pyright: ignore[reportPrivateUsage]
     assert tables is not None
     return tables
@@ -1065,7 +1067,7 @@ def test_a_listed_table_renamed_since_its_record_was_read_is_refused() -> None:
 # ------------------------------------------------------ concurrent first writers
 
 
-def _made_meanwhile(connector: SpiralDBConnector, make: Any) -> None:
+def _made_meanwhile(connector: SpiralDBKeyedConnector, make: Any) -> None:
     """Run ``make`` (another party's act) just before ``connector`` creates or opens a
     table for its first write."""
     tables = tables_of(connector)
@@ -1216,7 +1218,7 @@ def test_raw_access_is_refused_in_database_mode() -> None:
 @pytest.mark.usefixtures("root")
 def test_a_plain_connector_still_writes_nothing() -> None:
     """Main's behaviour: a database on a plain connector refuses every write."""
-    db = ConnectorArrowDatabase(SpiralDBConnector("p", "d"))
+    db = ConnectorArrowDatabase(SpiralDBKeyedConnector("p", "d"))
     with pytest.raises(SpiralDBWriteNotSupportedError):
         db.add_records(RESULT, rows(["r0"]), record_id_column="__record_id")
     with pytest.raises(SpiralDBWriteNotSupportedError):
@@ -2317,7 +2319,7 @@ def test_a_database_mode_add_flush_and_listing_raise_no_keyed_table_deprecation(
     and open one by id itself, and raised). A direct call from elsewhere still warns."""
     import warnings
 
-    from orcapod.databases import spiraldb_connector
+    from orcapod.databases.spiraldb_keyed import connector as spiraldb_connector
 
     called: dict[str, int] = {}
 

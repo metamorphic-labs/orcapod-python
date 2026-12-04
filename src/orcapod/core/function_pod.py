@@ -454,7 +454,7 @@ class _FunctionPodBase(TraceableBase):
 
     def _standalone_writes(self) -> AbstractContextManager[None]:
         """Give this standalone execution its own writable dataset scopes."""
-        from orcapod.databases.spiraldb_write_scope import database_writes
+        from orcapod.databases.spiraldb_keyed.write_scope import database_writes
 
         return database_writes(result_databases_of_pods(self))
 
@@ -871,7 +871,7 @@ class _FunctionPodBase(TraceableBase):
         standalone: bool = False,
     ) -> None:
         """Stream rows in a new execution or as work delegated by a job node."""
-        from orcapod.databases.spiraldb_write_scope import invocation_writes
+        from orcapod.databases.spiraldb_keyed.write_scope import invocation_writes
         from orcapod.pipeline.observer import NoOpObserver
 
         try:
@@ -1638,7 +1638,7 @@ class FunctionPodStream(StreamBase):
 
     def _write_scope(self, pod: _FunctionPodBase) -> AbstractContextManager[None]:
         """Use the job's scope for a delegated source stream."""
-        from orcapod.databases.spiraldb_write_scope import stream_writes
+        from orcapod.databases.spiraldb_keyed.write_scope import stream_writes
 
         return stream_writes(self, result_databases_of_pods(pod))
 

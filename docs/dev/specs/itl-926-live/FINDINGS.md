@@ -1,6 +1,6 @@
 # ITL-926 — Phase 1 findings (November 11, 2026)
 
-Audit of `SpiralDBTableSource` / `DBTableSource` / `SpiralDBConnector`, an end-to-end run of
+Audit of `SpiralDBTableSource` / `DBTableSource` / `SpiralDBKeyedConnector`, an end-to-end run of
 the workshop path through a disk-backed pyspiral fake (`tests/test_databases/fake_pyspiral.py`),
 a pyspiral 0.14.9 → 0.16.33 API check, and a read-only live check. Repro scripts are in `docs/dev/specs/itl-926-live/`.
 
@@ -114,7 +114,7 @@ Recommendation: move the lock to 0.16.33. Keep the floor at `>=0.14.0`, or raise
 
 ## Integration tests vs. the workshop path
 
-`tests/test_databases/test_spiraldb_connector_integration.py` covers the connector and
+`tests/test_databases/test_spiraldb_keyed_connector_integration.py` covers the connector and
 `ConnectorArrowDatabase` round trips plus ITL-471 metadata. It does not cover
 `SpiralDBTableSource`, `PipelineJob`, `Join`, caching, save/load, nullability, composite keys,
 timestamp keys, or large tables. The `spiral-integration` job needs the `SPIRAL_WORKLOAD_ID`
@@ -157,7 +157,7 @@ secret (GitHub OIDC), `vars.SPIRAL_PROJECT_ID` and `vars.SPIRAL_SERVER_URL`
    * pandas turns `date32` into `datetime64[ms]`.
    * `fixed_size_list` tables fail before any of these methods can run (C2).
 5. **Discovery.** There is no source-level helper.
-   `SpiralDBConnector(project).get_table_names()` and `.get_pk_columns(table)` are public
+   `SpiralDBKeyedConnector(project).get_table_names()` and `.get_pk_columns(table)` are public
    today (`orcapod.databases`) and are what the docs will show. A
    `SpiralDBTableSource.list_tables(project)` helper is a new-API decision.
 6. **Setup.** `pip install "orcapod[spiraldb]"` installs the `spiral` CLI (pyspiral console

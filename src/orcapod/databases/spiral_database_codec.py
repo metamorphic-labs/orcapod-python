@@ -17,7 +17,7 @@ spiral-sdk 0.16.78; the measurements and the design are summarized in
   no rows may be recorded again (``manifest_entries``, ``read_manifest``): the
   record path, the kind, the logical schema, and the stored names at every depth. It is
   kept in the table's own metadata, in chunks of at most 8 KiB, beside the table's
-  identity record (``spiral_database_identity``); never in the dataset's schema table,
+  identity record (``spiraldb_keyed.identity``); never in the dataset's schema table,
   which is all or nothing under one completion marker (decision of 2026-11-26).
 
 Logical types are handled by their identifier (extension name and metadata) alone, as

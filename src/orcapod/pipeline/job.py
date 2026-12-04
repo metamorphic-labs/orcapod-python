@@ -52,8 +52,8 @@ from orcapod.pipeline.node_run import (
     RunPlan,
     check_sources,
     clear_run_rows,
-    plan_run,
     database_write_scope,
+    plan_run,
 )
 from orcapod.pipeline.observer_losses import RunLosses
 from orcapod.pipeline.restrictions import (
@@ -2410,7 +2410,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 the argument that gives it is missing: a connector is not rebuilt
                 from a file. The message names each such binding. Also if a
                 SpiralDB database was saved writable
-                (``SpiralDBConnector(..., writable=True)``) and the one given is a
+                (``SpiralDBKeyedConnector(..., writable=True)``) and the one given is a
                 plain SpiralDB connector database, or the other way round
                 (ITL-1844). Only a SpiralDB database of the other kind is refused:
                 a database that is not a SpiralDB one may stand for a saved
@@ -2488,9 +2488,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             exc.add_note(f"Loading the job file {path}")
             raise
 
-        # A saved SpiralDB connector configuration this version does not read (a
-        # ``store`` key, a ``writable`` that is not a boolean) is refused first, given
-        # a connector or not, so an old file is told about writable=True (ITL-1844).
+        # Report unsupported keyed SpiralDB configurations before reporting missing
+        # connectors, even if the caller supplies a connector for the affected slot.
         unreadable = [
             f"bindings.{slot_name}: {reason}"
             for slot_name in ("database", "result_database")

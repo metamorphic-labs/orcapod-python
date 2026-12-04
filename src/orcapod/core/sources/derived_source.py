@@ -11,6 +11,7 @@ import pyarrow as pa
 from typing_extensions import override
 
 from orcapod.core.data_tags import (
+    TAG_KIND_METADATA_KEY,
     stored_data_tags,
     stream_data_tags,
     without_tag_kind_marks,
@@ -48,7 +49,12 @@ from orcapod.core.streams.view import (
     StreamView,
     ViewStatus,
 )
+from orcapod.databases.delta_arrow_types import ARROW_TYPE_KEY
 from orcapod.errors import InputValidationError, RowIdentifierError
+from orcapod.logical_types.canonical_form import (
+    EXTENSION_METADATA_KEY,
+    EXTENSION_NAME_KEY,
+)
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, Schema
 from orcapod.utils import arrow_utils, schema_utils
@@ -80,6 +86,57 @@ marker.
 
 RECORD_ID_POLICY_POSITION = "position"
 """The identity marker of explicit positional record ids (``record_id_columns=()``)."""
+
+
+_STORAGE_FIELD_KEYS = frozenset(
+    (ARROW_TYPE_KEY, TAG_KIND_METADATA_KEY, EXTENSION_NAME_KEY, EXTENSION_METADATA_KEY)
+)
+
+
+def _with_stored_field_metadata(
+    declared: pa.Field[Any], stored: pa.Field[Any]
+) -> pa.Field[Any]:
+    """Copy user metadata onto compatible fields while keeping declared types."""
+    target = declared.type
+    source = stored.type
+    types = pa.types
+    if types.is_struct(target) and types.is_struct(source):
+        children = {child.name: child for child in source}
+        target = pa.struct(
+            [
+                _with_stored_field_metadata(child, children[child.name])
+                if child.name in children
+                else child
+                for child in target
+            ]
+        )
+    elif types.is_map(target) and types.is_map(source):
+        key = _with_stored_field_metadata(target.key_field, source.key_field)
+        item = _with_stored_field_metadata(target.item_field, source.item_field)
+        target = pa.map_(key, item, keys_sorted=target.keys_sorted)  # pyright: ignore[reportCallIssue, reportArgumentType]  # Arrow accepts fields for both arguments.
+    elif (
+        types.is_list(source)
+        or types.is_large_list(source)
+        or types.is_fixed_size_list(source)
+    ):
+        if types.is_fixed_size_list(target):
+            item = _with_stored_field_metadata(target.value_field, source.value_field)
+            target = pa.list_(item, target.list_size)
+        elif types.is_large_list(target):
+            item = _with_stored_field_metadata(target.value_field, source.value_field)
+            target = pa.large_list(item)
+        elif types.is_list(target):
+            item = _with_stored_field_metadata(target.value_field, source.value_field)
+            target = pa.list_(item)
+
+    metadata: dict[bytes | str, bytes | str] = {
+        key: value for key, value in (declared.metadata or {}).items()
+    }
+    for key, value in (stored.metadata or {}).items():
+        if key not in _STORAGE_FIELD_KEYS:
+            metadata[key] = value
+    field = declared.with_type(target)
+    return field.with_metadata(metadata) if metadata else field
 
 
 def read_stored_lineage(
@@ -914,16 +971,19 @@ class DerivedSource(RootSource):
             try:
                 stored = origin._stored_source_schema()  # pyright: ignore[reportPrivateUsage]  # metadata for stored derivation
                 if stored is not None:
-                    stored = without_tag_kind_marks(stored.empty_table()).schema
                     fields: list[pa.Field[Any]] = []
                     for field in table.schema:
-                        if field.name in stored.names and (
-                            stored_metadata := stored.field(field.name).metadata
+                        if (
+                            field.name in stored.names
+                            and not schema_utils.stored_type_mismatch(
+                                pa.schema([field]),
+                                stored,
+                                self.data_context.arrow_hasher,
+                            )
                         ):
-                            metadata: dict[bytes | str, bytes | str] = {
-                                **stored_metadata
-                            }
-                            field = field.with_metadata(metadata)
+                            field = _with_stored_field_metadata(
+                                field, stored.field(field.name)
+                            )
                         fields.append(field)
                     table = pa.schema(fields).empty_table()
             except Exception as exc:

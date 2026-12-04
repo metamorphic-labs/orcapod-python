@@ -33,10 +33,10 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 
-from orcapod.databases import ConnectorArrowDatabase, SpiralDBConnector
-from orcapod.databases import spiraldb_connector as connector_module
-from orcapod.databases import spiraldb_schema_table as st
-from orcapod.databases.spiraldb_connector import SpiralDBTableNotFoundError
+from orcapod.databases import ConnectorArrowDatabase, SpiralDBKeyedConnector
+from orcapod.databases.spiraldb_keyed import connector as connector_module
+from orcapod.databases.spiraldb_keyed import schema_table as st
+from orcapod.databases.spiraldb_keyed.connector import SpiralDBTableNotFoundError
 from orcapod.sources import SpiralDBTableSource
 from orcapod.types import Condition, col
 from tests.test_core.sources.test_discovered_results import (
@@ -76,7 +76,7 @@ def test_live_discovery_recovers_an_ordinary_pipeline(
 
         def open_database() -> ConnectorArrowDatabase:
             connector = connectors.enter_context(
-                SpiralDBConnector(
+                SpiralDBKeyedConnector(
                     _PROJECT, _DISCOVERY_DATASET, {"server.url": _URL}, writable=True
                 )
             )
@@ -211,9 +211,9 @@ class _Place:
     dataset: str
     overrides: dict[str, str] | None
 
-    def connector(self) -> SpiralDBConnector:
+    def connector(self) -> SpiralDBKeyedConnector:
         """Return a new connector."""
-        return SpiralDBConnector(self.project, self.dataset, self.overrides)
+        return SpiralDBKeyedConnector(self.project, self.dataset, self.overrides)
 
     def source(self, name: str, **options: Any) -> SpiralDBTableSource:
         """Return a source on a table."""
@@ -416,7 +416,7 @@ def test_versions(place: _Place) -> None:
 def test_a_missing_table_and_dataset(place: _Place) -> None:
     with pytest.raises(SpiralDBTableNotFoundError):
         place.connector().lookup_table("absent")
-    missing = SpiralDBConnector(place.project, "absent_dataset", place.overrides)
+    missing = SpiralDBKeyedConnector(place.project, "absent_dataset", place.overrides)
     with pytest.raises(SpiralDBTableNotFoundError):
         missing.lookup_table("absent")
     assert missing.get_table_names() == []

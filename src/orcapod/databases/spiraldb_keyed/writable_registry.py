@@ -1,7 +1,7 @@
 """Which writable SpiralDB connectors exist in this process (ITL-1844).
 
 A run opens a write scope for every writable SpiralDB database it may write
-(``spiraldb_write_scope.database_writes``), found by walking the run's graph. A writable
+(``spiraldb_keyed.write_scope.database_writes``), found by walking the run's graph. A writable
 database always holds its writable connector, so when no writable connector exists in
 the process no run can write one, and the run skips the walk
 (``any_writable_connector``).
@@ -19,7 +19,7 @@ def register_writable_connector(connector: object) -> None:
     """Record a writable connector, for as long as it exists.
 
     Args:
-        connector: A ``SpiralDBConnector`` made with ``writable=True``.
+        connector: A ``SpiralDBKeyedConnector`` made with ``writable=True``.
     """
     _writable_connectors.add(connector)
 

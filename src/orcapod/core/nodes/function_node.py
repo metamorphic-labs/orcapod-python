@@ -1848,7 +1848,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         if result_database is None:
             result_database = pipeline_database.at("_result")
         self.require_storable_results(result_database)
-        from orcapod.databases.spiraldb_write_scope import writable_connectors
+        from orcapod.databases.spiraldb_keyed.write_scope import writable_connectors
 
         try:
             require_storable(pipeline_database, _pipeline_meta_schema())
@@ -2858,7 +2858,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 than this node; raised before any row is processed, whatever the
                 error policy.
         """
-        from orcapod.databases.spiraldb_write_scope import invocation_writes
+        from orcapod.databases.spiraldb_keyed.write_scope import invocation_writes
         from orcapod.pipeline.observer import NoOpObserver
 
         try:

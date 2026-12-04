@@ -33,7 +33,7 @@ from typing import Any
 
 import pyarrow as pa
 
-from orcapod.databases.spiraldb_nullability import ITEM, ColumnPath, field_members
+from orcapod.databases.spiraldb_keyed.nullability import ITEM, ColumnPath, field_members
 from orcapod.errors import TableSchemaError
 from orcapod.logical_types.canonical_form import storage_form_schema
 from orcapod.utils import arrow_utils

@@ -3,7 +3,7 @@
 > **For agentic workers:** REQUIRED SUB-SKILL: Use sensei:subagent-driven-development (recommended) or sensei:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Upgrade `pyspiral` from the broken `0.11.7` to `0.14.9` so that all three
-`TestSpiralDBConnectorIntegration` tests pass green in CI again.
+`TestSpiralDBKeyedConnectorIntegration` tests pass green in CI again.
 
 **Architecture:** Three targeted edits — bump the minimum version constraint in
 `pyproject.toml`, verify the `uv.lock` pin is at `0.14.9` (already updated during
@@ -110,14 +110,14 @@ Closes PLT-1773"
 ### Task 2: Add breadcrumb to integration test module docstring
 
 **Files:**
-- Modify: `tests/test_databases/test_spiraldb_connector_integration.py:1-19`
+- Modify: `tests/test_databases/test_spiraldb_keyed_connector_integration.py:1-19`
 
 - [ ] **Step 1: Extend the module docstring**
 
 Replace the existing module docstring (lines 1–19) with:
 
 ```python
-"""Integration tests for SpiralDBConnector against the live dev project.
+"""Integration tests for SpiralDBKeyedConnector against the live dev project.
 
 These tests are skipped unless the ``SPIRAL_INTEGRATION_TESTS=1`` env var is set.
 They require a valid auth mechanism, either:
@@ -155,12 +155,12 @@ using ``httpx``) resolved the issue. If these tests start failing with a similar
 - [ ] **Step 2: Verify the file still imports cleanly**
 
 ```bash
-uv run python -c "import tests.test_databases.test_spiraldb_connector_integration" 2>&1 || \
+uv run python -c "import tests.test_databases.test_spiraldb_keyed_connector_integration" 2>&1 || \
 uv run python -c "
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location(
     'test_mod',
-    'tests/test_databases/test_spiraldb_connector_integration.py'
+    'tests/test_databases/test_spiraldb_keyed_connector_integration.py'
 )
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
@@ -174,7 +174,7 @@ at module level is fine to execute).
 - [ ] **Step 3: Commit**
 
 ```bash
-git add tests/test_databases/test_spiraldb_connector_integration.py
+git add tests/test_databases/test_spiraldb_keyed_connector_integration.py
 git commit -m "docs(spiraldb): add PLT-1773 breadcrumb to integration test module docstring
 
 Explains the t3.storage.dev header-signing enforcement change (2026-06-15)
@@ -214,7 +214,7 @@ Vortex file reads to return:
 AccessDenied: There were headers present in the request which were not signed
 ```
 
-All three `TestSpiralDBConnectorIntegration` tests failed on every CI push from
+All three `TestSpiralDBKeyedConnectorIntegration` tests failed on every CI push from
 2026-06-15 onward. The runner image version was identical between the last green
 and first red run, confirming this was a server-side enforcement change rather
 than a runner regression.
@@ -233,7 +233,7 @@ covering routine version bumps.
 - [ ] **Step 2: Run a quick smoke test to confirm no other tests broke**
 
 ```bash
-uv run pytest tests/test_databases/ -v --ignore=tests/test_databases/test_spiraldb_connector_integration.py
+uv run pytest tests/test_databases/ -v --ignore=tests/test_databases/test_spiraldb_keyed_connector_integration.py
 ```
 
 Expected: all tests PASS (the integration tests are excluded since they require
@@ -308,9 +308,9 @@ EOF
 
 The `spiral-integration` job runs on push (not on PRs), so it will fire when the
 branch is pushed. Watch the Actions tab for the run. Expected outcome: all three
-`TestSpiralDBConnectorIntegration` tests PASS.
+`TestSpiralDBKeyedConnectorIntegration` tests PASS.
 
 If they fail with a different error (not the unsigned-headers `AccessDenied`), the
 pyspiral 0.14.9 API may have a breaking change not caught by the static inspection.
 In that case, read the new error, identify which API call broke, and update
-`spiraldb_connector.py` accordingly.
+`spiraldb_keyed/connector.py` accordingly.

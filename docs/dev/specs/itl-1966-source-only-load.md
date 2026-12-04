@@ -27,7 +27,8 @@ mode skip reconstructing original source bindings and operator implementations.
 Function nodes already load without their function. Build each supported value
 through the same stored-result derivation as the node's `as_source()`. A stored
 source uses the saved hash and declared schema for its identity and can feed
-another job. Read Arrow field metadata from the stored schema on demand.
+another job. Read Arrow field metadata at every depth from the stored schema on
+demand, while keeping the saved field declarations and dropping storage annotations.
 Preserve provenance, source IDs and the most recent readable row per lineage.
 For operator nodes use the existing stored output lookup for the saved run key
 and data context. A matching cache works for both LOG and REPLAY. The saved
@@ -60,8 +61,8 @@ from the databases named by that definition or the supplied overrides.
 
 - Through the public loader, compare several function and cached operator
   outputs to the original nodes' `as_source()` tables on in-memory, Delta and fake
-  SpiralDB databases. Exercise unavailable nodes on SQLite, whose connector cannot
-  store the timestamp in either output layout. Cover LOG and REPLAY, string and tuple job names,
+  keyed SpiralDB databases. Exercise unavailable nodes on SQLite, whose connector
+  cannot store the timestamp in either output layout. Cover LOG and REPLAY, string and tuple job names,
   and at least two tag and two data columns. Compare rows with `all_info=True`
   and compare Arrow metadata explicitly. Exercise data-tag permutations, multiple
   versions of a stored lineage, downstream use on both execution paths and the

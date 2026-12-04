@@ -24,13 +24,19 @@ from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.operators import SelectDataColumns
 from orcapod.databases import (
     ConnectorArrowDatabase,
-    SpiralDBConnector,
-    spiral_database_identity,
-    spiraldb_connector,
-    spiraldb_write_scope,
+    SpiralDBKeyedConnector,
 )
-from orcapod.databases.spiraldb_tables import SpiralDBTables
-from orcapod.databases.spiraldb_write_scope import database_writes
+from orcapod.databases.spiraldb_keyed import (
+    connector as spiraldb_connector,
+)
+from orcapod.databases.spiraldb_keyed import (
+    identity as spiral_database_identity,
+)
+from orcapod.databases.spiraldb_keyed import (
+    write_scope as spiraldb_write_scope,
+)
+from orcapod.databases.spiraldb_keyed.tables import SpiralDBTables
+from orcapod.databases.spiraldb_keyed.write_scope import database_writes
 from orcapod.errors import OrcapodDatabaseWriteError, SpiralDBScopeOpenError
 from orcapod.invocation import InvocationContext
 from orcapod.protocols.core_protocols import (
@@ -100,7 +106,7 @@ def _database(
     dataset: str = "d", lock: RecordingLock | None = None
 ) -> ConnectorArrowDatabase:
     return ConnectorArrowDatabase(
-        SpiralDBConnector("p", dataset, writable=True, write_lock=lock)
+        SpiralDBKeyedConnector("p", dataset, writable=True, write_lock=lock)
     )
 
 
@@ -248,7 +254,7 @@ def test_kept_reads_stay_within_their_byte_budget(
     """Finding M2: a run keeps whole reads within ``KEPT_ROWS_BUDGET_BYTES``: the
     oldest is dropped to make room, a read that does not fit is not kept, and a
     dropped table is read again with the same rows."""
-    from orcapod.databases import spiraldb_tables
+    from orcapod.databases.spiraldb_keyed import tables as spiraldb_tables
 
     database = _database()
     with database_writes([database]):

@@ -2,7 +2,7 @@
 and load (ITL-1844).
 
 On the fake (``fake_spiral_sdk``); no live SpiralDB. Each job is run on a writable
-SpiralDB database (``SpiralDBConnector(..., writable=True)``) and on Delta, and every
+SpiralDB database (``SpiralDBKeyedConnector(..., writable=True)``) and on Delta, and every
 stored table is compared: same paths, same rows, apart from the columns a run fills
 with its own time or a random id.
 """
@@ -17,35 +17,41 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, Never, cast
 
-from typing_extensions import override
-
 import pyarrow as pa
 import pytest
+from typing_extensions import override
 
 from orcapod import PipelineJob, function_pod
+from orcapod.contexts import get_default_context
 from orcapod.core.function_pod import FallThroughPod, FunctionPod
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.nodes.source_node import SourceJobNode, SourceNode
 from orcapod.core.operators import SelectDataColumns
-from orcapod.core.sources.cached_source import CachedSource, SOURCE_RECORDED_AT_COL
+from orcapod.core.sources.cached_source import SOURCE_RECORDED_AT_COL, CachedSource
 from orcapod.core.streams.base import typed_zero_row_table
 from orcapod.databases import (
     ConnectorArrowDatabase,
     DeltaTableDatabase,
     InMemoryArrowDatabase,
-    SpiralDBConnector,
+    SpiralDatabase,
+    SpiralDBKeyedConnector,
     SQLiteConnector,
 )
-from orcapod.contexts import get_default_context
-from orcapod.databases import (
-    spiral_database_identity,
-    spiraldb_connector,
-    spiraldb_writable_registry,
-    spiraldb_write_scope,
-)
 from orcapod.databases.extension_aware_database import ExtensionAwareDatabase
-from orcapod.databases.spiraldb_write_scope import database_writes
+from orcapod.databases.spiraldb_keyed import (
+    connector as spiraldb_connector,
+)
+from orcapod.databases.spiraldb_keyed import (
+    identity as spiral_database_identity,
+)
+from orcapod.databases.spiraldb_keyed import (
+    writable_registry as spiraldb_writable_registry,
+)
+from orcapod.databases.spiraldb_keyed import (
+    write_scope as spiraldb_write_scope,
+)
+from orcapod.databases.spiraldb_keyed.write_scope import database_writes
 from orcapod.databases.write_lock import NoWriteLock, WriteLock, WriteLockHandle
 from orcapod.errors import (
     RowFailuresWarning,
@@ -53,9 +59,10 @@ from orcapod.errors import (
     UnboundSourceError,
     UnstorableColumnError,
 )
-from orcapod.pipeline import AsyncPipelineOrchestrator
-from orcapod.pipeline import node_run
+from orcapod.pipeline import AsyncPipelineOrchestrator, node_run
 from orcapod.pipeline.execution_context import ExecutionContext
+from orcapod.protocols.core_protocols import StreamProtocol
+from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.side_effects import (
     InvocationContext,
@@ -64,8 +71,6 @@ from orcapod.side_effects import (
     sink_pod,
 )
 from orcapod.sources import ArrowTableSource
-from orcapod.protocols.core_protocols import StreamProtocol
-from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.types import CacheMode, ColumnConfig, ContentHash, NodeConfig
 from tests.test_databases import fake_spiral_sdk as fake
 
@@ -130,14 +135,14 @@ def _cached(cache: Any, table: pa.Table, *, order: str = "as given") -> CachedSo
     """The rows as a cached source, in one of the ``ORDERS`` arrangements: the
     columns as given or reversed, the tag argument in the other order, or the tags
     also data columns (data-tags)."""
+    tags = ["unit", "trial"]
     if order == "reversed":
         table = table.select(list(reversed(table.column_names)))
+        tags.reverse()
     return CachedSource(
         ArrowTableSource(
             table,
-            tag_columns=["trial", "unit"]
-            if order == "tags reversed"
-            else ["unit", "trial"],
+            tag_columns=tags[::-1] if order == "tags reversed" else tags,
             tag_only_columns=order != "data-tags",
             source_id="trials",
             record_id_columns=["unit", "trial"],
@@ -188,7 +193,7 @@ def _database(
 ) -> ConnectorArrowDatabase:
     """Open a fresh writable database handle with an optional lock provider."""
     return ConnectorArrowDatabase(
-        SpiralDBConnector("p", dataset, writable=True, write_lock=write_lock)
+        SpiralDBKeyedConnector("p", dataset, writable=True, write_lock=write_lock)
     )
 
 
@@ -202,6 +207,17 @@ class _RecordingWriteLock(NoWriteLock):
     def acquire(self, project_id: str, dataset: str) -> WriteLockHandle:
         self.acquisitions.append((project_id, dataset))
         return super().acquire(project_id, dataset)
+
+
+@pytest.mark.usefixtures("root")
+def test_spiral_database_forwards_write_lock_to_the_keyed_backend() -> None:
+    lock = _RecordingWriteLock()
+    database = SpiralDatabase("p", "d", write_lock=lock)
+    assert lock.acquisitions == []
+
+    _ = _run(_job(database), "sync")
+
+    assert lock.acquisitions == [("p", "d")]
 
 
 def _database_tables(dataset: str = "d") -> list[str]:
@@ -227,17 +243,18 @@ def _types(table: pa.Table) -> dict[str, pa.DataType]:
     return {f.name: f.type for f in table.schema if f.name not in VOLATILE}
 
 
-def _same_tables(spiral_db: Any, delta: Any) -> None:
+def _same_tables(left: Any, right: Any, *, same_column_order: bool = True) -> None:
     """Same paths, and in each the same rows, apart from the volatile columns."""
-    paths = sorted(spiral_db.list_table_paths())
-    assert paths == sorted(delta.list_table_paths())
+    paths = sorted(left.list_table_paths())
+    assert paths == sorted(right.list_table_paths())
     for path in paths:
-        on_spiral = spiral_db.get_all_records(path)
-        on_delta = delta.get_all_records(path)
-        assert on_spiral is not None and on_delta is not None, path
-        assert on_spiral.schema.names == on_delta.schema.names, path
-        assert _types(on_spiral) == _types(on_delta), path
-        assert _comparable(on_spiral) == _comparable(on_delta), path
+        left_table = left.get_all_records(path)
+        right_table = right.get_all_records(path)
+        assert left_table is not None and right_table is not None, path
+        if same_column_order:
+            assert left_table.schema.names == right_table.schema.names, path
+        assert _types(left_table) == _types(right_table), path
+        assert _comparable(left_table) == _comparable(right_table), path
 
 
 def _run(job: PipelineJob, entry: str, **kwargs: Any) -> Any:
@@ -260,6 +277,48 @@ ENTRIES = ["sync", "async orchestrator", "run_async", "node run"]
 
 
 @pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("writable", [True, False])
+def test_spiral_database_forwards_explicit_write_mode(writable: bool) -> None:
+    overrides = {"server.url": "https://example.invalid"}
+    default = SpiralDatabase("p", "d", overrides=overrides)
+    default_backend = ConnectorArrowDatabase(
+        SpiralDBKeyedConnector("p", "d", overrides=overrides, writable=True)
+    )
+    assert default.to_config() == default_backend.to_config()
+
+    overrides_first = SpiralDatabase("p", "d", overrides=overrides, writable=writable)
+    writable_first = SpiralDatabase("p", "d", writable=writable, overrides=overrides)
+    explicit = ConnectorArrowDatabase(
+        SpiralDBKeyedConnector("p", "d", overrides=overrides, writable=writable)
+    )
+    assert (
+        overrides_first.to_config()
+        == writable_first.to_config()
+        == explicit.to_config()
+    )
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ["sync", "run_async"])
+@pytest.mark.parametrize("order", ["as given", "reversed"])
+def test_spiral_database_stores_every_role_like_the_explicit_backend(
+    entry: str, order: str
+) -> None:
+    database = SpiralDatabase("p", "factory")
+    explicit = _database("explicit")
+    for backend in (database, explicit):
+        calls.clear()
+        delivered.clear()
+        _ = _run(_job(backend, order=order), entry)
+        assert sorted(calls) == [(1, 5), (2, 6), (3, 7)]
+        assert sorted(delivered) == [6, 8, 10]
+
+    assert sorted(path[-1] for path in database.list_table_paths()) == sorted(LAYOUTS)
+    _same_tables(database, explicit)
+    assert _database_tables("factory") == _database_tables("explicit")
+
+
+@pytest.mark.usefixtures("root")
 @pytest.mark.parametrize("entry", ["sync", "run_async"])
 def test_overdeep_pipeline_path_is_refused_before_writes(entry: str) -> None:
     lock = _RecordingWriteLock()
@@ -277,6 +336,19 @@ def test_sqlite_job_checks_the_pipeline_path_at_compile_time() -> None:
             name=JOB, database=database, result_database=InMemoryArrowDatabase()
         ):
             combine.pod(_other_source(), label="combine")
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ["sync", "run_async"])
+def test_spiral_database_storage_is_stable_across_arrangements(entry: str) -> None:
+    original = SpiralDatabase("p", "original")
+    reordered = SpiralDatabase("p", "reordered")
+    _ = _run(_job(original, order="as given"), entry)
+    _ = _run(_job(reordered, order="reversed"), entry)
+
+    assert sorted(path[-1] for path in original.list_table_paths()) == sorted(LAYOUTS)
+    assert _database_tables("original") == _database_tables("reordered")
+    _same_tables(original, reordered, same_column_order=False)
 
 
 @pytest.mark.usefixtures("root")
@@ -556,6 +628,95 @@ def test_a_failed_row_keeps_the_same_results_and_run_counts(
 # ------------------------------------------------------------------ load only
 
 
+@pytest.mark.parametrize("nested", [False, True], ids=["direct", "nested"])
+def test_load_refuses_the_retired_connector_type_in_a_cache(
+    root: Path, nested: bool
+) -> None:
+    database = SpiralDatabase("p", "d")
+    job = _job(database)
+    if nested:
+        (source_node,) = (
+            node for node in job.nodes.values() if isinstance(node, SourceJobNode)
+        )
+        assert isinstance(source_node.bound_source, CachedSource)
+        job.bind(
+            sources={
+                source_node.name: CachedSource(
+                    source_node.bound_source, cache_database=database
+                )
+            }
+        )
+    saved = root / "job.json"
+    job.save(saved)
+    contents = json.loads(saved.read_text())
+    (source,) = (
+        source
+        for source in contents["bindings"]["sources"].values()
+        if source["source_type"] == "cached"
+    )
+    cache_owner = source["inner_source"] if nested else source
+    cache_owner["cache_database"]["connector"]["connector_type"] = "spiraldb"
+    saved.write_text(json.dumps(contents))
+
+    with pytest.raises(ValueError, match=r"cache_database.*spiraldb_keyed"):
+        PipelineJob.load(saved, database=database)
+
+
+def test_spiral_database_job_round_trip_records_the_concrete_backend(
+    root: Path,
+) -> None:
+    overrides = {"server.url": "https://example.invalid"}
+    database = SpiralDatabase(project_id="p", dataset="d", overrides=overrides)
+    results = SpiralDatabase(overrides=overrides, dataset="r", project_id="p")
+    job = _job(database, result_database=results)
+    _ = job.run()
+    saved = root / "job.json"
+    job.save(saved)
+    bindings = json.loads(saved.read_text())["bindings"]
+
+    explicit = ConnectorArrowDatabase(
+        SpiralDBKeyedConnector("p", "d", overrides=overrides, writable=True)
+    )
+    explicit_results = ConnectorArrowDatabase(
+        SpiralDBKeyedConnector("p", "r", overrides=overrides, writable=True)
+    )
+    for slot, dataset, backend in (
+        ("database", "d", explicit),
+        ("result_database", "r", explicit_results),
+    ):
+        assert bindings[slot] == backend.to_config()
+        assert bindings[slot]["type"] == "connector_arrow_database"
+        assert bindings[slot]["connector"] == {
+            "connector_type": "spiraldb_keyed",
+            "project_id": "p",
+            "dataset": dataset,
+            "overrides": overrides,
+            "writable": True,
+        }
+    (cache_slot,) = (
+        name
+        for name, config in bindings["sources"].items()
+        if config["source_type"] == "cached"
+    )
+    assert bindings["sources"][cache_slot]["cache_database"] == explicit.to_config()
+
+    loaded = PipelineJob.load(
+        saved, database=explicit, result_database=explicit_results
+    )
+    _ = loaded.run(load_only=True)
+    for label in ("combine", "select"):
+        original = job.nodes[label].as_source().as_table()
+        restored = loaded.nodes[label].as_source().as_table()
+        assert restored.num_rows == 3
+        assert _comparable(restored) == _comparable(original)
+    saved_again = root / "loaded.json"
+    loaded.save(saved_again)
+    recorded = json.loads(saved_again.read_text())["bindings"]
+    for slot in ("database", "result_database"):
+        assert recorded[slot] == bindings[slot]
+    assert recorded["sources"][cache_slot]["cache_database"] == explicit.to_config()
+
+
 @pytest.mark.usefixtures("root")
 def test_a_loaded_job_reads_and_runs_load_only(root: Path) -> None:
     spiral_db = _database()
@@ -564,6 +725,8 @@ def test_a_loaded_job_reads_and_runs_load_only(root: Path) -> None:
     saved = root / "job.json"
     job.save(saved)
     text = saved.read_text()
+    connector = json.loads(text)["bindings"]["database"]["connector"]
+    assert connector["connector_type"] == "spiraldb_keyed"
     assert '"writable": true' in text
     assert not any(word in text.lower() for word in ("secret", "token", "private"))
     loaded = PipelineJob.load(saved, database=_database())
@@ -606,10 +769,12 @@ def test_load_refuses_a_spiraldb_connector_of_the_other_kind(
         _job(delta).save(saved)
         data = json.loads(saved.read_text())
         data["bindings"]["database"] = ConnectorArrowDatabase(
-            SpiralDBConnector("p", "d")
+            SpiralDBKeyedConnector("p", "d")
         ).to_config()
         saved.write_text(json.dumps(data))
-    given = ConnectorArrowDatabase(SpiralDBConnector("p", "d", writable=given_writable))
+    given = ConnectorArrowDatabase(
+        SpiralDBKeyedConnector("p", "d", writable=given_writable)
+    )
     with pytest.raises(ValueError, match="bindings.database.*writable"):
         _ = PipelineJob.load(saved, database=given)
 
@@ -633,7 +798,7 @@ def test_load_refuses_a_saved_spiraldb_connector_with_a_store_key(
         None
         if given_writable is None
         else ConnectorArrowDatabase(
-            SpiralDBConnector("p", "d", writable=given_writable)
+            SpiralDBKeyedConnector("p", "d", writable=given_writable)
         )
     )
     with pytest.raises(ValueError, match=r"'store' key.*writable=True"):
@@ -661,7 +826,7 @@ def test_load_refuses_a_saved_writable_value_that_is_not_a_boolean(
         None
         if given_writable is None
         else ConnectorArrowDatabase(
-            SpiralDBConnector("p", "d", writable=given_writable)
+            SpiralDBKeyedConnector("p", "d", writable=given_writable)
         )
     )
     with pytest.raises(
@@ -674,29 +839,29 @@ def test_load_refuses_a_saved_writable_value_that_is_not_a_boolean(
 
 @pytest.mark.usefixtures("root")
 def test_a_spiraldb_connector_config_with_a_store_key_is_refused() -> None:
-    config = SpiralDBConnector("p", "d", writable=True).to_config()
+    config = SpiralDBKeyedConnector("p", "d", writable=True).to_config()
     del config["writable"]
     config["store"] = True
     with pytest.raises(ValueError, match=r"'store' key.*writable=True"):
-        _ = SpiralDBConnector.from_config(config)
+        _ = SpiralDBKeyedConnector.from_config(config)
 
 
 @pytest.mark.usefixtures("root")
 def test_the_writable_flag_is_saved_without_credentials() -> None:
-    assert SpiralDBConnector("p", "d", writable=True).to_config() == {
-        "connector_type": "spiraldb",
+    assert SpiralDBKeyedConnector("p", "d", writable=True).to_config() == {
+        "connector_type": "spiraldb_keyed",
         "project_id": "p",
         "dataset": "d",
         "overrides": None,
         "writable": True,
     }
-    assert "writable" not in SpiralDBConnector("p", "d").to_config()
-    rebuilt = SpiralDBConnector.from_config(
-        SpiralDBConnector("p", "d", writable=True).to_config()
+    assert "writable" not in SpiralDBKeyedConnector("p", "d").to_config()
+    rebuilt = SpiralDBKeyedConnector.from_config(
+        SpiralDBKeyedConnector("p", "d", writable=True).to_config()
     )
     assert rebuilt._writable_tables() is not None  # pyright: ignore[reportPrivateUsage]
     with pytest.raises(TypeError, match="writable must be True or False"):
-        _ = SpiralDBConnector("p", "d", writable="yes")  # pyright: ignore[reportArgumentType]
+        _ = SpiralDBKeyedConnector("p", "d", writable="yes")  # pyright: ignore[reportArgumentType]
 
 
 # ------------------------------------------------------------------ the scope
@@ -905,11 +1070,13 @@ def test_load_refuses_a_wrapped_spiraldb_connector_of_the_other_kind(
         _job(DeltaTableDatabase(root / "delta")).save(saved)
         data = json.loads(saved.read_text())
         data["bindings"]["database"] = ConnectorArrowDatabase(
-            SpiralDBConnector("p", "d")
+            SpiralDBKeyedConnector("p", "d")
         ).to_config()
         saved.write_text(json.dumps(data))
     given = _wrapped(
-        ConnectorArrowDatabase(SpiralDBConnector("p", "d", writable=given_writable))
+        ConnectorArrowDatabase(
+            SpiralDBKeyedConnector("p", "d", writable=given_writable)
+        )
     )
     with pytest.raises(ValueError, match="bindings.database.*writable"):
         _ = PipelineJob.load(saved, database=given)
@@ -945,7 +1112,7 @@ def test_the_scope_key_keeps_the_service_address_of_construction() -> None:
     """Changing the caller's overrides after construction moves neither the client, the
     scope nor the saved configuration to another service."""
     overrides = {"server.url": "https://one.example"}
-    connector = SpiralDBConnector("p", "d", writable=True, overrides=overrides)
+    connector = SpiralDBKeyedConnector("p", "d", writable=True, overrides=overrides)
     key = connector._write_scope_key()  # pyright: ignore[reportPrivateUsage]
     overrides["server.url"] = "https://two.example"
     assert connector._write_scope_key() == key  # pyright: ignore[reportPrivateUsage]
@@ -954,7 +1121,7 @@ def test_the_scope_key_keeps_the_service_address_of_construction() -> None:
     assert saved["overrides"] == {"server.url": "https://one.example"}
     saved["overrides"]["server.url"] = "https://three.example"
     assert connector.to_config()["overrides"] == {"server.url": "https://one.example"}
-    loaded = SpiralDBConnector.from_config(connector.to_config())
+    loaded = SpiralDBKeyedConnector.from_config(connector.to_config())
     assert loaded._write_scope_key() == key  # pyright: ignore[reportPrivateUsage]
 
 
@@ -966,9 +1133,9 @@ def test_connectors_reaching_one_service_share_one_scope(given: str) -> None:
     """A writable connector with no address and one given the default address (also with
     a final slash) reach one service and share scope state. A connector to another
     service has a different identity and cannot open a competing scope for the pair."""
-    plain = SpiralDBConnector("p", "d", writable=True)
-    addressed = SpiralDBConnector("p", "d", {"server.url": given}, writable=True)
-    other = SpiralDBConnector(
+    plain = SpiralDBKeyedConnector("p", "d", writable=True)
+    addressed = SpiralDBKeyedConnector("p", "d", {"server.url": given}, writable=True)
+    other = SpiralDBKeyedConnector(
         "p", "d", {"server.url": "https://other.invalid"}, writable=True
     )
     databases = [ConnectorArrowDatabase(c) for c in (plain, addressed, other)]
@@ -1026,7 +1193,7 @@ def test_a_client_without_its_resolved_address_is_refused(
     takes the scope: no address is guessed, and no scope is taken."""
     from types import SimpleNamespace
 
-    connector = SpiralDBConnector("p", "d", writable=True)
+    connector = SpiralDBKeyedConnector("p", "d", writable=True)
     client = connector._client  # pyright: ignore[reportPrivateUsage]
     stand_in = (
         SimpleNamespace()
@@ -1048,7 +1215,7 @@ def test_a_write_through_another_connector_during_a_run_is_refused() -> None:
 
     @function_pod(output_keys="z")
     def write_elsewhere(x: int) -> int:
-        other = ConnectorArrowDatabase(SpiralDBConnector("p", "d", writable=True))
+        other = ConnectorArrowDatabase(SpiralDBKeyedConnector("p", "d", writable=True))
         row = pa.table(
             {
                 "__data_context": pa.array(["std:v1:default"], pa.large_string()),
@@ -1176,7 +1343,7 @@ def test_a_job_on_a_shared_writable_connector_takes_the_scope_after_its_original
     monkeypatch.setattr(
         spiraldb_writable_registry, "_writable_connectors", weakref.WeakSet()
     )
-    original = SpiralDBConnector("p", "d", writable=True)
+    original = SpiralDBKeyedConnector("p", "d", writable=True)
     shared = original.share_client()
     original.close()
     del original
@@ -1195,9 +1362,9 @@ def test_a_job_on_a_writable_connector_and_its_shared_copy_runs(
 ) -> None:
     """A connector and its ``share_client`` copy bound in one run: the run takes ONE
     scope of the dataset and attaches it to the database tables of both."""
-    from orcapod.databases.spiraldb_tables import SpiralDBTables
+    from orcapod.databases.spiraldb_keyed.tables import SpiralDBTables
 
-    connector = SpiralDBConnector("p", "d", writable=True)
+    connector = SpiralDBKeyedConnector("p", "d", writable=True)
     spiral_db = ConnectorArrowDatabase(connector)
     shared = connector.share_client()
     results = ConnectorArrowDatabase(shared)
@@ -1223,8 +1390,8 @@ def test_a_decorator_result_database_on_a_database_is_scoped(root: Path) -> None
     """A function pod's own result database (``@function_pod(result_database=...)``)
     on a writable SpiralDB database is written under the run's scope on a cache miss, and a pod cache
     database (``pod_cache_database``) too."""
-    on_spiral = ConnectorArrowDatabase(SpiralDBConnector("p", "f", writable=True))
-    pod_cache = ConnectorArrowDatabase(SpiralDBConnector("p", "g", writable=True))
+    on_spiral = ConnectorArrowDatabase(SpiralDBKeyedConnector("p", "f", writable=True))
+    pod_cache = ConnectorArrowDatabase(SpiralDBKeyedConnector("p", "g", writable=True))
 
     @function_pod(
         output_keys=("total",),
@@ -1248,7 +1415,7 @@ def test_a_write_through_a_shared_copy_outside_the_run_is_refused() -> None:
     """A ``share_client`` copy is another connector: while a run holds the scope
     through the original, a write through the copy (not part of the run) is refused
     and nothing is written."""
-    connector = SpiralDBConnector("p", "d", writable=True)
+    connector = SpiralDBKeyedConnector("p", "d", writable=True)
     outside = ConnectorArrowDatabase(connector.share_client())
     row = pa.table(
         {
@@ -1272,7 +1439,7 @@ def test_a_bound_function_pod_stream_built_outside_the_job_is_scoped(
     """A function pod stream built outside the job (it becomes a bound slot) whose
     pod caches on a writable SpiralDB database (``result_database``, or a ``CachedFunctionPod`` through
     ``pod_cache_database``) writes under the run's scope."""
-    on_spiral = ConnectorArrowDatabase(SpiralDBConnector("p", "f", writable=True))
+    on_spiral = ConnectorArrowDatabase(SpiralDBKeyedConnector("p", "f", writable=True))
 
     def add(x: int, y: int) -> int:
         return x + y
@@ -1310,7 +1477,7 @@ def test_a_load_only_run_over_an_outside_function_pod_stream_is_refused_not_busy
     """A load-only run reads no function pod stream built outside the job, so it takes
     no scope of that pod's database: on a busy dataset it gives the refusal that says
     how to run the input, never ``SpiralDBScopeOpenError`` (review of de39bbc4c)."""
-    on_spiral = ConnectorArrowDatabase(SpiralDBConnector("p", "f", writable=True))
+    on_spiral = ConnectorArrowDatabase(SpiralDBKeyedConnector("p", "f", writable=True))
 
     def add(x: int, y: int) -> int:
         return x + y
@@ -1377,8 +1544,8 @@ def test_a_load_only_run_reading_an_outside_pod_through_a_live_wrapper_is_refuse
     (through a source's ``live_source_inputs``) is refused, as for a direct input,
     before any scope is taken, any source checked or anything written (delta review of
     047dbe290: it reached an unscoped write of the pod's results)."""
-    on_pod = ConnectorArrowDatabase(SpiralDBConnector("p", "f", writable=True))
-    cache = ConnectorArrowDatabase(SpiralDBConnector("p", "c", writable=True))
+    on_pod = ConnectorArrowDatabase(SpiralDBKeyedConnector("p", "f", writable=True))
+    cache = ConnectorArrowDatabase(SpiralDBKeyedConnector("p", "c", writable=True))
 
     computed: list[int] = []
 
@@ -1441,7 +1608,7 @@ def test_an_interrupted_hold_is_let_go_of(monkeypatch: pytest.MonkeyPatch) -> No
     """An interruption once a scope is attached to a database's tables (before the scope
     has recorded them) still lets go of it: the next run on the same databases is not
     refused."""
-    from orcapod.databases.spiraldb_tables import SpiralDBTables
+    from orcapod.databases.spiraldb_keyed.tables import SpiralDBTables
 
     real = SpiralDBTables.attach_run
     interrupted: list[None] = []
@@ -1515,7 +1682,7 @@ def test_a_held_table_does_not_scope_its_upstream_pods_database() -> None:
     """A run over a table that holds its rows reads no pod behind it (ITL-1121), so it
     takes no scope of that pod's database: it runs while another writer holds it, and the
     pod is not called."""
-    on_spiral = ConnectorArrowDatabase(SpiralDBConnector("p", "f", writable=True))
+    on_spiral = ConnectorArrowDatabase(SpiralDBKeyedConnector("p", "f", writable=True))
     called: list[int] = []
 
     def add(x: int, y: int) -> int:
@@ -1545,7 +1712,7 @@ def test_a_held_table_does_not_scope_its_upstream_pods_database() -> None:
 def test_a_cached_source_behind_a_held_table_is_still_scoped() -> None:
     """A run checks every source it finds, also behind a held table, and a check can
     write a cached source's cache: its database stays among the run's scoped databases."""
-    connector = SpiralDBConnector("p", "g", writable=True)
+    connector = SpiralDBKeyedConnector("p", "g", writable=True)
     cache = ConnectorArrowDatabase(connector)
     node = _twice_over(_held_table_over(_cached(cache.at("c"), _rows())))
     databases = node_run.write_scope_databases([node], load_only=False)

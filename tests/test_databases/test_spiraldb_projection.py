@@ -19,7 +19,7 @@ import pytest
 from orcapod import PipelineJob, function_pod
 from orcapod.core.sources import spiraldb_table_source as source_module
 from orcapod.databases import InMemoryArrowDatabase
-from orcapod.databases import spiraldb_connector as connector_module
+from orcapod.databases.spiraldb_keyed import connector as connector_module
 from orcapod.sources import SpiralDBTableSource
 from orcapod.types import ColumnConfig, Condition
 from tests.test_databases import fake_spiral_sdk as fake

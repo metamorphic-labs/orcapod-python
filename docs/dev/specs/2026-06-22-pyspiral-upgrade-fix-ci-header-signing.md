@@ -8,7 +8,7 @@
 
 ## Problem
 
-All three `TestSpiralDBConnectorIntegration` tests have been failing in CI on every push to
+All three `TestSpiralDBKeyedConnectorIntegration` tests have been failing in CI on every push to
 `extension-type-system` and `main` since approximately June 15, 2026 (between 04:04 and 20:57
 UTC). The error is identical across all tests:
 
@@ -59,7 +59,7 @@ downgrade.
 
 Full API compatibility check between 0.11.7 and 0.14.9:
 
-| API call (in `SpiralDBConnector`) | Status |
+| API call (in `SpiralDBKeyedConnector`) | Status |
 |---|---|
 | `sp.Spiral(overrides=...)` | ✅ unchanged |
 | `spiral.project(project_id)` | ✅ unchanged |
@@ -77,7 +77,7 @@ Unit tests mock the `sp` module entirely and are unaffected by the version chang
 
 ### 4. Add breadcrumb comments
 
-- **`tests/test_databases/test_spiraldb_connector_integration.py`** — extend the module
+- **`tests/test_databases/test_spiraldb_keyed_connector_integration.py`** — extend the module
   docstring to document the t3.storage.dev enforcement change and explain that pyspiral
   must be kept up to date.
 - **`DESIGN_ISSUES.md`** — add a new entry recording the root cause, the symptom, and
@@ -103,7 +103,7 @@ Unit tests mock the `sp` module entirely and are unaffected by the version chang
 - Breadcrumb documentation
 
 **Out of scope:**
-- Changes to `SpiralDBConnector` logic (API is compatible — no edits needed)
+- Changes to `SpiralDBKeyedConnector` logic (API is compatible — no edits needed)
 - Pinning the runner image or GitHub Actions environment
 - Any SpiralDB connector refactor
 

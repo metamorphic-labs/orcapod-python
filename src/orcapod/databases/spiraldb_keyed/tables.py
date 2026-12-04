@@ -1,11 +1,11 @@
 """The tables of a writable SpiralDB database, one dataset's (ITL-1840).
 
 What ``ConnectorArrowDatabase`` does with the tables of a writable SpiralDB database,
-``SpiralDBConnector(..., writable=True)`` (public and provisional in 0.4.0, ITL-1844).
+``SpiralDBKeyedConnector(..., writable=True)`` (public and provisional in 0.4.0, ITL-1844).
 The design is ``docs/dev/specs/itl-1446-round2-spiral-sdk.md`` (PR 588), section 2,
 carried from PR 595 onto ``main``'s database structure.
 
-- A table's name is computed from its full record path (``spiral_database_identity``); a
+- A table's name is computed from its full record path (``spiraldb_keyed.identity``); a
   table is found by opening that name. In a write scope, a name the run's listing of
   the dataset does not show is absent without an open (ITL-1899): the listing is updated
   as the run creates and writes tables.
@@ -29,7 +29,7 @@ the
   (ITL-954).
 
 One writer process per dataset is assumed (ITL-1899), not checked: every write happens
-inside a scope of the dataset (``spiraldb_write_scope``), a job run's or, for a write
+inside a scope of the dataset (``spiraldb_keyed.write_scope``), a job run's or, for a write
 outside a run, one of its own for that call, and at most one scope of a dataset is open
 in a process. The scope's ``WriteLock`` (``write_lock``; a no-op by default) is acquired
 at its first create or append. A first write still re-reads the table just before
@@ -58,8 +58,8 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 import orcapod.databases.spiral_database_codec as codec
-import orcapod.databases.spiral_database_identity as identity
-from orcapod.databases.spiral_database_identity import SpiralTableCollisionError
+import orcapod.databases.spiraldb_keyed.identity as identity
+from orcapod.databases.spiraldb_keyed.identity import SpiralTableCollisionError
 from orcapod.databases.store_table_names import require_store_path_domain
 from orcapod.errors import InputValidationError
 from orcapod.logical_types.canonical_form import (
@@ -124,7 +124,7 @@ active_run_states: ContextVar[frozenset[RunState]] = ContextVar(
 
 @dataclass(eq=False)
 class RunState:
-    """A scope's state for one dataset (``spiraldb_write_scope``), shared by the
+    """A scope's state for one dataset (``spiraldb_keyed.write_scope``), shared by the
     dataset's connectors in the scope: the write lock's acquisition, the key index, the
     catalog and the kept reads. It holds only while the scope's process is the
     dataset's one writer (the single-writer assumption, ITL-1899).
@@ -420,7 +420,7 @@ class SpiralDBTables:
         # recorded stays what its first write compares with).
         self._now: threading.local = threading.local()
         # The state of the scope these tables are written in
-        # (``spiraldb_write_scope``); ``None`` outside one.
+        # (``spiraldb_keyed.write_scope``); ``None`` outside one.
         self._attached_run: RunState | None = None
 
     key_column: str = codec.KEY_COLUMN
@@ -1202,7 +1202,7 @@ class SpiralDBTables:
                 yield
 
     def attach_run(self, state: RunState) -> None:
-        """Write these tables in a scope (``spiraldb_write_scope``).
+        """Write these tables in a scope (``spiraldb_keyed.write_scope``).
 
         Args:
             state: The scope's state of this dataset.

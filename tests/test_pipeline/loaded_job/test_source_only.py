@@ -22,7 +22,7 @@ from orcapod.databases import (
     ConnectorArrowDatabase,
     DeltaTableDatabase,
     InMemoryArrowDatabase,
-    SpiralDBConnector,
+    SpiralDBKeyedConnector,
     SQLiteConnector,
 )
 from orcapod.errors import ProvisionalHashWarning
@@ -53,7 +53,7 @@ def store(
         else:
             _ = stack.enter_context(fake_spiral_sdk.install(tmp_path))
             database = ConnectorArrowDatabase(
-                SpiralDBConnector("local", "test", writable=True)
+                SpiralDBKeyedConnector("local", "test", writable=True)
             )
         yield kind, database
 
@@ -396,6 +396,53 @@ async def test_stored_sources_preserve_arrow_schemas(
             expected.as_table(all_info=True), check_metadata=True
         ), label
         assert set(actual.keys()[0]) & set(actual.keys()[1]) == set(data_tags)
+
+
+@pytest.mark.parametrize("backend", ["memory", "delta"])
+def test_stored_operator_preserves_nested_field_metadata(
+    tmp_path: Path, backend: str
+) -> None:
+    nested = pa.struct(
+        [pa.field("inner", pa.int64(), nullable=False, metadata={b"unit": b"ms"})]
+    )
+    schema = pa.schema(
+        [
+            pa.field("key", pa.string(), nullable=False),
+            pa.field("x", nested, nullable=False),
+        ]
+    )
+    table = pa.Table.from_arrays(
+        [pa.array(["a", "b"]), pa.array([{"inner": 1}, {"inner": 2}], type=nested)],
+        schema=schema,
+    )
+    source = ArrowTableSource(
+        table, tag_columns=["key"], tag_only_columns=True, source_id="input"
+    )
+    db = (
+        InMemoryArrowDatabase()
+        if backend == "memory"
+        else DeltaTableDatabase(tmp_path / "cache")
+    )
+    job = PipelineJob("report", database=db)
+    with job:
+        source.select_data_columns(("x",), label="selection")
+    original = job.nodes["selection"]
+    original.attach_databases(db.at(*job.name), cache_mode=CacheMode.LOG)
+    assert job.run().ok
+    path = tmp_path / "job.json"
+    job.save(path)
+    stored = PipelineJob.load(path, db, read_only=True).nodes["selection"]
+    live = original.as_source()
+    assert stored.content_hash() == live.content_hash()
+    assert stored.pipeline_hash() == live.pipeline_hash()
+    with patch.object(
+        type(db), "get_all_records", side_effect=AssertionError("fetched rows")
+    ):
+        for actual, expected in zip(
+            stored.arrow_schemas, live.arrow_schemas, strict=True
+        ):
+            assert actual.equals(expected, check_metadata=True)
+    assert stored.as_table().equals(live.as_table(), check_metadata=True)
 
 
 def test_unbound_function_is_unavailable(tmp_path: Path) -> None:

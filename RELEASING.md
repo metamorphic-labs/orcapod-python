@@ -363,10 +363,10 @@ job runs the connector conformance tests on a separate test project.
 releases daily, of which Orcapod uses two attributes that are not public API
 (`Client._native.api_url` and `Client._native.access_token`, for the documented table listing).
 To move the pin: change it there, run `uv lock`, and run the conformance tests live
-(`tests/test_databases/test_spiraldb_connector_integration.py`, see its docstring). A refusal or a
+(`tests/test_databases/test_spiraldb_keyed_connector_integration.py`, see its docstring). A refusal or a
 value that changed is a change of `tests/test_databases/fake_spiral_sdk.py` (its `RULES`) first.
 From 0.16.79 spiral-sdk warns on every keyed-table open; Orcapod's connector ignores that one
-message for its own opens (`spiraldb_connector._ignore_keyed_table_deprecation`), and
+message for its own opens (`spiraldb_keyed.connector._ignore_keyed_table_deprecation`), and
 `tests/test_databases/test_spiraldb_keyed_table_deprecation.py` fails if a new release changes
 the message, the category or the module it is attributed to. The move off keyed tables is
 ITL-1846.

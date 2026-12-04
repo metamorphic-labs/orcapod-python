@@ -3,7 +3,7 @@
 Orcapod on pyspiral kept each table's non-nullable columns and Arrow metadata in the table's
 key-value metadata, which spiral-sdk does not read. This tool records each table's schema in
 the dataset's schema table (``__orcapod_schemas__``), which Orcapod on spiral-sdk reads
-(``orcapod.databases.spiraldb_schema_table``). It writes nothing else.
+(``orcapod.databases.spiraldb_keyed.schema_table``). It writes nothing else.
 
 Three steps, each in an environment of its own (the two clients cannot be installed
 together); ``RELEASING.md`` has the exact commands:
@@ -69,7 +69,7 @@ def spiral_module() -> Any:
 def require_credentials() -> None:
     """Stop unless the client can sign in without asking a person.
 
-    The rule of ``orcapod.databases.spiraldb_sign_in``, stated again: the dry run's
+    The rule of ``orcapod.databases.spiraldb_keyed.sign_in``, stated again: the dry run's
     Orcapod does not have it.
     """
     env = os.environ
@@ -252,7 +252,17 @@ def describe_table(
 
 def dry_run(args: argparse.Namespace) -> None:
     """Write the plan and print what each dataset's schema table would hold."""
-    from orcapod.databases.spiraldb_connector import SpiralDBConnector
+    keyed_package = "orcapod.databases.spiraldb_keyed"
+    keyed_module = f"{keyed_package}.connector"
+    try:
+        connector_type = importlib.import_module(keyed_module).SpiralDBKeyedConnector
+    except ModuleNotFoundError as exc:
+        if exc.name not in (keyed_package, keyed_module):
+            raise
+        # The pinned pyspiral release recipe uses Orcapod from before the rename.
+        connector_type = importlib.import_module(
+            "orcapod.databases.spiraldb_connector"
+        ).SpiralDBConnector
 
     sp = spiral_module()
 
@@ -280,7 +290,7 @@ def dry_run(args: argparse.Namespace) -> None:
     # Every selected dataset that lists a table, a reserved name included: a dataset
     # whose only table is a reserved name reaches the reserved-name check below.
     connectors = {
-        dataset: SpiralDBConnector(args.project, dataset)
+        dataset: connector_type(args.project, dataset)
         for dataset in sorted(set(args.dataset))
         if dataset in tables or dataset in reserved
     }
@@ -384,7 +394,7 @@ def sdk_client() -> Any:
 
 def planned_rows(tables: list[dict[str, Any]]) -> list[Any]:
     """Return the plan's rows, checked to say what the plan says."""
-    from orcapod.databases.spiraldb_schema_table import SchemaRow
+    from orcapod.databases.spiraldb_keyed.schema_table import SchemaRow
 
     rows = []
     for table in tables:
@@ -414,11 +424,11 @@ def require_unchanged(
     rows: list[Any],
 ) -> None:
     """Refuse unless every table of the dataset is as the plan found it."""
-    from orcapod.databases.spiraldb_connector import (
+    from orcapod.databases.spiraldb_keyed.connector import (
         _list_dataset,
         _open_keyed_table,
     )
-    from orcapod.databases.spiraldb_schema_table import (
+    from orcapod.databases.spiraldb_keyed.schema_table import (
         compared_columns,
         describe_difference,
     )
@@ -499,7 +509,7 @@ def require_own_schema_table(
 ) -> Any | None:
     """Return the dataset's schema table when this plan's write created it, ``None`` when
     there is none yet; refuse any other."""
-    from orcapod.databases.spiraldb_connector import _open_keyed_table
+    from orcapod.databases.spiraldb_keyed.connector import _open_keyed_table
 
     if planned["schema_table"] is not None:
         raise MigrationError(
@@ -534,8 +544,11 @@ def require_own_schema_table(
 
 def open_rows(client: Any, project: str, dataset: str) -> tuple[dict[str, Any], Any]:
     """Return the schema table's rows by table id and its marker, as stored now."""
-    from orcapod.databases.spiraldb_connector import _open_keyed_table
-    from orcapod.databases.spiraldb_schema_table import read_rows, require_schema_table
+    from orcapod.databases.spiraldb_keyed.connector import _open_keyed_table
+    from orcapod.databases.spiraldb_keyed.schema_table import (
+        read_rows,
+        require_schema_table,
+    )
 
     table = _open_keyed_table(client, project, dataset, SCHEMA_TABLE)
     if table is None or not require_schema_table(table):
@@ -547,8 +560,8 @@ def write(args: argparse.Namespace) -> None:
     """Write the planned rows, one by one, and the completion marker last."""
     import pyarrow as pa
 
-    from orcapod.databases import spiraldb_schema_table as st
-    from orcapod.databases.spiraldb_connector import _create_keyed_table
+    from orcapod.databases.spiraldb_keyed import schema_table as st
+    from orcapod.databases.spiraldb_keyed.connector import _create_keyed_table
 
     plan = read_plan(args.plan)
     require_scope(plan, args)
@@ -663,11 +676,11 @@ def write(args: argparse.Namespace) -> None:
 
 def verify(args: argparse.Namespace) -> None:
     """Check with spiral-sdk alone that every source is what the plan says."""
-    from orcapod.databases.spiraldb_connector import SpiralDBConnector
+    from orcapod.databases.spiraldb_keyed.connector import SpiralDBKeyedConnector
 
     plan = read_plan(args.plan)
     require_scope(plan, args)
-    from orcapod.databases import spiraldb_schema_table as st
+    from orcapod.databases.spiraldb_keyed import schema_table as st
 
     client = sdk_client()
     project = plan["project"]
@@ -675,7 +688,7 @@ def verify(args: argparse.Namespace) -> None:
     checked = refused = 0
     for dataset, planned in plan["datasets"].items():
         tables = planned["tables"]
-        connector = SpiralDBConnector(project, dataset)
+        connector = SpiralDBKeyedConnector(project, dataset)
         rows = planned_rows(tables)
         require_unchanged(client, project, dataset, tables, rows)
         present, marker = open_rows(client, project, dataset)

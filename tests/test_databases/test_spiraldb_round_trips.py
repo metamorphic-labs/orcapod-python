@@ -17,11 +17,15 @@ import pytest
 
 from orcapod.databases import (
     ConnectorArrowDatabase,
-    spiral_database_identity,
-    spiraldb_connector,
 )
-from orcapod.databases.spiraldb_tables import RunState, SpiralDBTables
-from orcapod.databases.spiraldb_write_scope import database_writes
+from orcapod.databases.spiraldb_keyed import (
+    connector as spiraldb_connector,
+)
+from orcapod.databases.spiraldb_keyed import (
+    identity as spiral_database_identity,
+)
+from orcapod.databases.spiraldb_keyed.tables import RunState, SpiralDBTables
+from orcapod.databases.spiraldb_keyed.write_scope import database_writes
 from orcapod.types import CacheMode
 from tests.test_databases import fake_spiral_sdk as fake
 from tests.test_databases.test_spiraldb_writable_runs import (
@@ -273,7 +277,7 @@ def test_kept_rows_are_what_a_fresh_read_gives() -> None:
     def fresh() -> list[bytes]:
         """Read IDs from the service through a connector outside the scope."""
         read = ConnectorArrowDatabase(
-            spiraldb_connector.SpiralDBConnector("p", "d", writable=True)
+            spiraldb_connector.SpiralDBKeyedConnector("p", "d", writable=True)
         ).get_all_records(path, record_id_column="__record_id")
         assert read is not None
         return sorted(cast("list[bytes]", read.column("__record_id").to_pylist()))

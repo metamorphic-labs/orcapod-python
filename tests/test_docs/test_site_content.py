@@ -589,6 +589,16 @@ def test_an_invalid_address_is_refused(env: dict[str, str]):
     assert variable in proc.stderr
 
 
+def test_the_site_redirects_the_old_spiraldb_guide():
+    """External links to the previous guide route follow the renamed guide."""
+    config = (REPO_ROOT / "site" / "astro.config.mjs").read_text(encoding="utf-8")
+    assert (
+        "redirects: {\n"
+        "\t\t'/concepts/spiraldb-database': `${base}concepts/spiraldb-keyed-database/`,\n"
+        "\t}," in config
+    )
+
+
 def test_the_site_shows_code_comments_as_written():
     """A printed value that looks like a file name (`# 1.58`) stays in its code block.
 

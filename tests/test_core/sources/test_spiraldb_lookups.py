@@ -22,12 +22,12 @@ import pyarrow as pa
 import pytest
 
 from orcapod import PipelineJob
-from orcapod.databases import spiraldb_connector as connector_module
 from orcapod.databases import (
     InMemoryArrowDatabase,
-    SpiralDBConnector,
+    SpiralDBKeyedConnector,
 )
-from orcapod.databases.spiraldb_schema_table import SCHEMA_TABLE
+from orcapod.databases.spiraldb_keyed import connector as connector_module
+from orcapod.databases.spiraldb_keyed.schema_table import SCHEMA_TABLE
 from orcapod.errors import InputValidationError
 from orcapod.operators import SelectColumns
 from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
@@ -726,7 +726,7 @@ def test_freshness_pins_newer_version(calls: collections.Counter[str]) -> None:
 def test_the_connector_getters_answer_as_the_handle_does(
     calls: collections.Counter[str],
 ) -> None:
-    with SpiralDBConnector(project_id=_PROJECT) as connector:
+    with SpiralDBKeyedConnector(project_id=_PROJECT) as connector:
         table = connector.lookup_table("t")
         # The key columns in the table's key order.
         assert connector.get_pk_columns("t") == table.key_columns == _ARRANGED["keys"]

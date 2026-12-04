@@ -47,15 +47,14 @@ from orcapod.core.sources.cached_source import CachedSource  # noqa: E402
 from orcapod.databases import (  # noqa: E402
     ConnectorArrowDatabase,
     DeltaTableDatabase,
-    SpiralDBConnector,
+    SpiralDBKeyedConnector,
 )
-from orcapod.databases.spiral_database_identity import spiral_table_name  # noqa: E402
+from orcapod.databases.spiraldb_keyed.identity import spiral_table_name  # noqa: E402
+from orcapod.databases.spiraldb_keyed.write_scope import database_writes  # noqa: E402
 from orcapod.errors import SpiralDBScopeOpenError  # noqa: E402
-from orcapod.databases.spiraldb_write_scope import database_writes  # noqa: E402
 from orcapod.side_effects import SideEffectPod, sink_pod  # noqa: E402
 from orcapod.sources import ArrowTableSource  # noqa: E402
 from orcapod.types import CacheMode  # noqa: E402
-
 
 VOLATILE = {
     "__data_id",
@@ -210,7 +209,7 @@ def evaluate(
 
     def spiral_db() -> ConnectorArrowDatabase:
         return ConnectorArrowDatabase(
-            SpiralDBConnector(project, dataset, writable=True)
+            SpiralDBKeyedConnector(project, dataset, writable=True)
         )
 
     delta = DeltaTableDatabase(work / "delta")
@@ -371,7 +370,7 @@ def database_tables(project: str, dataset: str, stamp: str) -> list[dict[str, st
     dataset holds a table of another table format under a database table name.
     """
     spiral_db = ConnectorArrowDatabase(
-        SpiralDBConnector(project, dataset, writable=True)
+        SpiralDBKeyedConnector(project, dataset, writable=True)
     )
     every = sorted(
         path
