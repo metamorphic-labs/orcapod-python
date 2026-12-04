@@ -506,9 +506,11 @@ def _check_overlapping_publications(
     shared_queue = isinstance(second_database, InMemoryArrowDatabase)
     winner: PipelinePublication | None = None
 
-    def read_before_first_write(name: tuple[str, ...]) -> PipelinePublication | None:
+    def read_before_first_write(
+        name: tuple[str, ...], *, for_publish: bool
+    ) -> PipelinePublication | None:
         nonlocal winner
-        latest = read_latest(name)
+        latest = read_latest(name, for_publish=for_publish)
         assert latest == original
         if not overlap_at_flush:
             winner = first.publish(first_update, author="first")
@@ -583,9 +585,9 @@ def test_overlapping_publications_ignore_run_identity(
         committed: list[PipelinePublication] = []
 
         def read_before_first_write(
-            name: tuple[str, ...],
+            name: tuple[str, ...], *, for_publish: bool
         ) -> PipelinePublication | None:
-            latest = read_latest(name)
+            latest = read_latest(name, for_publish=for_publish)
             assert latest == original
             committed.append(first.publish(completed, author="first"))
             return latest
@@ -846,9 +848,9 @@ def test_retry_recovers_winner_after_add_refusal_and_failed_readback(
         saved: list[PipelinePublication] = []
 
         def read_before_winner_commits(
-            name: tuple[str, ...],
+            name: tuple[str, ...], *, for_publish: bool
         ) -> PipelinePublication | None:
-            latest = read_latest(name)
+            latest = read_latest(name, for_publish=for_publish)
             assert latest == initial
             saved.append(winner.publish(completed, author="winner"))
             return latest
@@ -976,6 +978,39 @@ def test_latest_read_retires_obsolete_verification(
         assert repository.list_versions("daily") == [committed, after]
     else:
         assert repository.publish(different) == committed
+    assert not repository._retries
+
+
+def test_publish_history_retires_obsolete_verification(
+    open_repository_database: Callable[[], ArrowDatabaseProtocol],
+) -> None:
+    store = open_repository_database()
+    repository = PipelineRepository(store)
+    other = PipelineRepository(open_repository_database())
+    results = InMemoryArrowDatabase()
+    refused = _run_job("daily", results, 20)
+
+    with (
+        patch.object(store, "add_records", side_effect=ValueError("refused")),
+        patch.object(store, "get_record_by_id", side_effect=OSError("readback failed")),
+        pytest.raises(ValueError, match="refused"),
+    ):
+        _ = repository.publish(refused)
+    assert len(repository._retries) == 1
+
+    first = other.publish(_run_job("daily", results, 30))
+    job = _run_job("daily", results, 40)
+    latest = other.publish(job)
+    assert (first.version, latest.version) == (1, 2)
+    assert repository.list_versions("daily") == [first, latest]
+    assert _totals(repository.load("daily", database=results)) == [41, 42]
+    assert len(repository._retries) == 1
+
+    with patch.object(
+        repository, "_publications", wraps=repository._publications
+    ) as reads:
+        assert repository.publish(job) == latest
+        reads.assert_called_once_with(("daily",))
     assert not repository._retries
 
 

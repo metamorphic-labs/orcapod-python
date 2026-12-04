@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Set
+from collections.abc import Mapping, Set
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from io import StringIO
@@ -206,13 +206,11 @@ class PipelineRepository:
         saved_text = job._saved_text()
         document = json.loads(saved_text)
         job_hash = _publication_hash(document).to_string()
-        latest = self._latest(name)
+        latest = self._latest(name, for_publish=True)
         retry_key = (name, job_hash)
-        if latest is not None:
-            self._retire_refused_retries(name, latest.version, latest.job_hash)
-            if latest.job_hash == job_hash:
-                _ = self._retries.pop(retry_key, None)
-                return latest
+        if latest is not None and latest.job_hash == job_hash:
+            _ = self._retries.pop(retry_key, None)
+            return latest
         version = 1 if latest is None else latest.version + 1
         retry = self._retries.get(retry_key)
         if retry is not None:
@@ -221,7 +219,7 @@ class PipelineRepository:
             if rows is not None and rows.num_rows:
                 row = rows.to_pylist()[0]
                 committed_hash = cast(str, row[_JOB_HASH])
-                self._retire_refused_retries(name, attempted_version, committed_hash)
+                self._retire_refused_retries(name, {attempted_version: committed_hash})
                 if committed_hash == job_hash:
                     _ = self._retries.pop(retry_key, None)
                     return _publication_from_row(row)
@@ -340,7 +338,7 @@ class PipelineRepository:
                 raise write_error
             raise RuntimeError(f"{location} is missing after publication.")
         self._retire_refused_retries(
-            publication.name, publication.version, cast(str, row[_JOB_HASH])
+            publication.name, {publication.version: cast(str, row[_JOB_HASH])}
         )
         if accepted or matches:
             _ = self._retries.pop(retry_key, None)
@@ -351,16 +349,16 @@ class PipelineRepository:
         return _publication_from_row(row)
 
     def _retire_refused_retries(
-        self, name: tuple[str, ...], version: int, committed_hash: str
+        self, name: tuple[str, ...], committed_hashes: Mapping[int, str]
     ) -> None:
-        """Discard verification entries that the committed row rules out."""
+        """Discard verification entries disproved by committed version hashes."""
         obsolete = [
             (retry_name, retry_hash)
             for (retry_name, retry_hash), retry in self._retries.items()
             if isinstance(retry, int)
-            and retry == version
             and retry_name == name
-            and retry_hash != committed_hash
+            and retry in committed_hashes
+            and retry_hash != committed_hashes[retry]
         ]
         for key in obsolete:
             del self._retries[key]
@@ -393,13 +391,16 @@ class PipelineRepository:
             self._publications(_name_tuple(name)), key=lambda row: row.version
         )
 
-    def _latest(self, name: tuple[str, ...]) -> PipelinePublication | None:
-        """Return the highest-numbered publication of this name, if any."""
-        return max(
-            self._publications(name),
-            key=lambda row: row.version,
-            default=None,
-        )
+    def _latest(
+        self, name: tuple[str, ...], *, for_publish: bool = False
+    ) -> PipelinePublication | None:
+        """Read the highest version and reconcile verification entries on publish."""
+        publications = self._publications(name)
+        if for_publish and self._retries:
+            self._retire_refused_retries(
+                name, {row.version: row.job_hash for row in publications}
+            )
+        return max(publications, key=lambda row: row.version, default=None)
 
     @overload
     def load(
