@@ -12,33 +12,6 @@ if TYPE_CHECKING:
 
 
 @runtime_checkable
-class CommittedRecordsDatabaseProtocol(Protocol):
-    """A database that can read a table without its queued writes."""
-
-    def get_committed_records(
-        self, record_path: tuple[str, ...], record_id_column: str | None = None
-    ) -> pa.Table | None:
-        """Return committed records without flushing."""
-        ...
-
-
-def read_committed_records(
-    database: ArrowDatabaseProtocol,
-    path: tuple[str, ...],
-    record_id_column: str | None = None,
-) -> pa.Table | None:
-    """Read committed records, refusing backends without this read capability."""
-    if not isinstance(database, CommittedRecordsDatabaseProtocol):
-        from orcapod.errors import TableListingNotSupportedError
-
-        raise TableListingNotSupportedError(
-            f"{type(database).__name__} cannot read committed records independently "
-            "of pending writes."
-        )
-    return database.get_committed_records(path, record_id_column=record_id_column)
-
-
-@runtime_checkable
 class ArrowDatabaseProtocol(Protocol):
     """Internal Arrow store interface, including ordered function commits.
 
@@ -147,6 +120,17 @@ class ArrowDatabaseProtocol(Protocol):
         record_id_column: str | None = None,
     ) -> pa.Table | None:
         """Retrieve all records for a given path as a stream."""
+        ...
+
+    def get_committed_records(
+        self, record_path: tuple[str, ...], record_id_column: str | None = None
+    ) -> pa.Table | None:
+        """Return only committed records, without reading or flushing pending writes.
+
+        Raises:
+            OrcapodDatabaseReadError: If the backend cannot read committed records
+                separately from pending writes.
+        """
         ...
 
     def get_records_by_ids(
@@ -273,8 +257,7 @@ class ArrowDatabaseProtocol(Protocol):
         - ``ExtensionAwareDatabase``: what the database it wraps lists.
         - ``NoOpArrowDatabase``: nothing; it stores no table.
 
-        A backend with an exact listing can declare ``lists_exact_table_paths = True``
-        so function result discovery can use its table paths as identities.
+        Use ``list_exact_table_paths`` when the original components are needed.
 
         Args:
             prefix: Leading path components, relative to ``self.base_path``. The
@@ -288,6 +271,17 @@ class ArrowDatabaseProtocol(Protocol):
                 tables.
             OrcapodDatabaseReadError: If the database can list its tables but the listing
                 failed.
+        """
+        ...
+
+    def list_exact_table_paths(
+        self, prefix: tuple[str, ...] = ()
+    ) -> list[tuple[str, ...]]:
+        """List paths as supplied to the store, relative to this database view.
+
+        Raises:
+            TableListingNotSupportedError: If this database cannot recover the
+                original path components.
         """
         ...
 

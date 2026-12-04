@@ -32,10 +32,7 @@ from orcapod.contexts.stored import (
     with_data_context,
 )
 from orcapod.protocols.core_protocols import DataProtocol
-from orcapod.protocols.database_protocols import (
-    ArrowDatabaseProtocol,
-    read_committed_records,
-)
+from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.system_constants import (
     RESULT_DB_SCHEMA_VERSION,
     constants,
@@ -214,7 +211,7 @@ def read_stored_result_table(
 ) -> pa.Table | None:
     """Read a raw result table and refuse reserved user names before decoding."""
     table = (
-        read_committed_records(database, path, record_id_column)
+        database.get_committed_records(path, record_id_column=record_id_column)
         if committed_only
         else database.get_all_records(path, record_id_column=record_id_column)
     )

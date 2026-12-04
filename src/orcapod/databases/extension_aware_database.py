@@ -27,10 +27,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 
 from orcapod.logical_types.database_hooks import register_discovered_logical_types
-from orcapod.protocols.database_protocols import (
-    ArrowDatabaseProtocol,
-    read_committed_records,
-)
+from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.protocols.spiraldb_run import (
     InOrderFlushProtocol,
     SpiralDBRunLookupProtocol,
@@ -138,7 +135,7 @@ class ExtensionAwareDatabase:
     ) -> pa.Table | None:
         """Process extension types in committed records."""
         return self._process(
-            read_committed_records(self._db, record_path, record_id_column)
+            self._db.get_committed_records(record_path, record_id_column)
         )
 
     def get_records_by_ids(
@@ -345,10 +342,11 @@ class ExtensionAwareDatabase:
             converter=self._converter,
         )
 
-    @property
-    def lists_exact_table_paths(self) -> bool:
-        """Whether the wrapped database can enumerate original paths."""
-        return getattr(self._db, "lists_exact_table_paths", False) is True
+    def list_exact_table_paths(
+        self, prefix: tuple[str, ...] = ()
+    ) -> list[tuple[str, ...]]:
+        """List the original paths using the wrapped database."""
+        return self._db.list_exact_table_paths(prefix)
 
     def list_table_paths(self, prefix: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
         """List the paths of the tables stored under ``prefix``.

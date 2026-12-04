@@ -40,7 +40,7 @@ surrogate. A root entry with `pipeline_name=None` requires a surrogate to open.
 
 ## Find and read the stored tables
 
-Use `ArrowDatabaseProtocol.list_table_paths()`, relative to the database supplied. Parse
+Use `ArrowDatabaseProtocol.list_exact_table_paths()`, relative to the database supplied. Parse
 positioned path components from the right, preserving arbitrary namespace depth and any
 optional `instance:<node digest>` component. Both public paths are the exact listed
 tuples. In-memory and supported Delta paths round-trip directly. The SQLite and
@@ -92,7 +92,8 @@ fields. The current Python function type also records `__pf_var_output_keys` on 
 result rows. The data schema consists of fall-through data-tags in tag order followed
 by result outputs. A data-tag is one column in the row and a field in both schemas.
 
-Read committed rows through the backend's committed-only read. Pending writes
+Read committed rows through the required `ArrowDatabaseProtocol.get_committed_records()`
+method. Pending writes
 remain in the backend's queue throughout discovery and source reads. Both tables are filtered
 through `keep_rows_of_data_context` and skipped contexts are reported. Report stale
 function layouts by listed name using `contexts/stored.CURRENT_LAYOUTS`, including

@@ -68,6 +68,7 @@ from orcapod.databases.utils import (
     sql_table_identifier,
 )
 from orcapod.errors import (
+    TableListingNotSupportedError,
     InputValidationError,
     OrcapodDatabaseError,
     OrcapodDatabaseReadError,
@@ -560,10 +561,15 @@ class ConnectorArrowDatabase:
             )
         return self._connector.existing_record_ids(name, column, input_ids)
 
-    @property
-    def lists_exact_table_paths(self) -> bool:
-        """Whether the connector records original paths for enumeration."""
-        return self._spiral_connector is not None or self._sql_store is not None
+    def list_exact_table_paths(
+        self, prefix: tuple[str, ...] = ()
+    ) -> list[tuple[str, ...]]:
+        """List the original paths from the connector's table catalog."""
+        if self._spiral_connector is None and self._sql_store is None:
+            raise TableListingNotSupportedError(
+                f"{type(self._connector).__name__} cannot list exact stored table paths."
+            )
+        return self.list_table_paths(prefix)
 
     @_one_spiral_operation
     def list_table_paths(self, prefix: tuple[str, ...] = ()) -> list[tuple[str, ...]]:

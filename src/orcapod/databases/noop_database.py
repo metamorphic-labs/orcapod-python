@@ -29,7 +29,6 @@ class NoOpArrowDatabase:
     """
 
     stores_records = False
-    lists_exact_table_paths = True
 
     def __init__(
         self,
@@ -141,6 +140,12 @@ class NoOpArrowDatabase:
     ) -> AbstractContextManager[None]:
         """Discard records without committing a table."""
         return nullcontext()
+
+    def list_exact_table_paths(
+        self, prefix: tuple[str, ...] = ()
+    ) -> list[tuple[str, ...]]:
+        """List the original stored paths relative to this view."""
+        return self.list_table_paths(prefix)
 
     def list_table_paths(self, prefix: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
         """Return no path: this no-op implementation never stores a table.

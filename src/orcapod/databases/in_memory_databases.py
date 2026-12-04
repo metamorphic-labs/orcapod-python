@@ -51,7 +51,6 @@ class InMemoryArrowDatabase:
     """
 
     stores_records = True
-    lists_exact_table_paths = True
 
     RECORD_ID_COLUMN = "__record_id"
 
@@ -539,6 +538,12 @@ class InMemoryArrowDatabase:
                 # Strip the prefix and leading slash to get relative key
                 seen.add(key[len(prefix_slash) :])
         return sorted(tuple(k.split("/")) for k in seen if k)
+
+    def list_exact_table_paths(
+        self, prefix: tuple[str, ...] = ()
+    ) -> list[tuple[str, ...]]:
+        """List the original stored paths relative to this view."""
+        return self.list_table_paths(prefix)
 
     def list_table_paths(self, prefix: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
         """List the paths of the tables stored under ``prefix``.

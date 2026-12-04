@@ -30,16 +30,13 @@ from orcapod.core.result_cache import (
 )
 from orcapod.core.sources.source_ids import derived_source_name
 from orcapod.core.sources.stream_builder import require_supported_nullable_types
-from orcapod.errors import InputValidationError, TableListingNotSupportedError
+from orcapod.errors import InputValidationError
 from orcapod.logical_types.canonical_form import declaration_form_schema
 from orcapod.logical_types.database_hooks import register_discovered_logical_types
 from orcapod.logical_types.protocols import (
     TypeConverterProtocol as LogicalTypeConverterProtocol,
 )
-from orcapod.protocols.database_protocols import (
-    ArrowDatabaseProtocol,
-    read_committed_records,
-)
+from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.system_constants import (
     PIPELINE_DB_SCHEMA_VERSION,
     RESULT_DB_SCHEMA_VERSION,
@@ -267,14 +264,10 @@ def _list_function_paths(
     database: ArrowDatabaseProtocol,
 ) -> tuple[list[_PipelinePath], dict[tuple[bool, _Path], list[_Path]]]:
     """Classify listed function paths, reporting layouts the reader cannot open."""
-    if getattr(database, "lists_exact_table_paths", False) is not True:
-        raise TableListingNotSupportedError(
-            f"{type(database).__name__} cannot list exact stored table paths for discovery."
-        )
     pipelines = []
     results: dict[tuple[bool, _Path], list[_Path]] = defaultdict(list)
     old_layouts = []
-    for path in sorted(database.list_table_paths()):
+    for path in sorted(database.list_exact_table_paths()):
         if not path:
             continue
         layout = path[-1]
@@ -403,7 +396,7 @@ def discover_function_results(
         if full_namespace[-1:] == (_CONTEXT_FUNCTION_FOLDER,):
             available.extend((path, True) for path in results[True, uri])
         database.refresh_table(pipeline.path)
-        table = read_committed_records(database, pipeline.path)
+        table = database.get_committed_records(pipeline.path)
         if table is None:
             continue
         pipeline_location = database.base_path + pipeline.path

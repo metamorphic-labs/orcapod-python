@@ -2408,10 +2408,15 @@ class DeltaTableDatabase:
             if appeared:
                 self._absent_tables.discard(record_key)
 
-    @property
-    def lists_exact_table_paths(self) -> bool:
-        """Whether listing can reverse the backend's path encoding exactly."""
-        return self._is_cloud or sys.platform != "win32"
+    def list_exact_table_paths(
+        self, prefix: tuple[str, ...] = ()
+    ) -> list[tuple[str, ...]]:
+        """List the stored paths if the backend's encoding preserves each component."""
+        if sys.platform == "win32" and not self._is_cloud:
+            raise TableListingNotSupportedError(
+                "Local Delta on Windows cannot list exact stored table paths."
+            )
+        return self.list_table_paths(prefix)
 
     def list_table_paths(self, prefix: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
         """List the paths of the Delta tables stored under ``prefix``.

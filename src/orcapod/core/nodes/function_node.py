@@ -124,10 +124,7 @@ from orcapod.protocols.core_protocols import (
     TagProtocol,
     TrackerManagerProtocol,
 )
-from orcapod.protocols.database_protocols import (
-    ArrowDatabaseProtocol,
-    read_committed_records,
-)
+from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.protocols.hashing_protocols import IdentityWalkProtocol
 from orcapod.protocols.spiraldb_run import InOrderFlushProtocol
 from orcapod.protocols.observability_protocols import (
@@ -3921,7 +3918,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         database = self._pipeline_database
         pipeline_path = self._versioned_pipeline_path
         taginfo = (
-            read_committed_records(database, pipeline_path)
+            database.get_committed_records(pipeline_path)
             if discovered
             else database.get_all_records(pipeline_path)
         )
