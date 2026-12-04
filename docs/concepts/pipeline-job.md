@@ -722,8 +722,8 @@ rows that leave the saved job's identities unchanged keep the same version.
 
 `list_pipelines(prefix=("measurements",))` matches whole leading name components.
 A string such as `"bmi"` is equivalent to the one-component tuple `("bmi",)`.
-Listings include the version, UTC publication time, job hash, function node
-labels, author, and optional description. Set `author` explicitly or let it
+Listings include the version, UTC publication time, `pipeline_json_v1` job hash,
+function node labels, author, and optional description. Set `author` explicitly or let it
 default to the PostgreSQL session user or authenticated SpiralDB principal.
 When the backend cannot report an identity, the default is `None`.
 

@@ -56,7 +56,7 @@ _PUBLICATION_SCHEMA = pa.schema(
     ]
 )
 
-PIPELINE_SIG_HASH_LABEL = "pipeline_sig_v1"
+PIPELINE_JSON_HASH_LABEL = "pipeline_json_v1"
 
 
 def _publication_hash(document: dict[str, Any]) -> ContentHash:
@@ -71,7 +71,7 @@ def _publication_hash(document: dict[str, Any]) -> ContentHash:
     run.pop("expected_rows", None)
     snapshot.update(pipeline=blueprint, run=run)
     return ContentHash(
-        method=PIPELINE_SIG_HASH_LABEL,
+        method=PIPELINE_JSON_HASH_LABEL,
         digest=hashlib.sha256(canonical_json(snapshot)).digest(),
     )
 

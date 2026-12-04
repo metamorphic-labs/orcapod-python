@@ -195,7 +195,7 @@ objects with identical saved configurations is indistinguishable to the saved
 form. Changes confined to the advisory fields above, runtime-only state outside
 the file, or the timestamp the repository assigns should leave the version alone.
 
-The algorithm declares `PIPELINE_SIG_HASH_LABEL = "pipeline_sig_v1"`
+The algorithm declares `PIPELINE_JSON_HASH_LABEL = "pipeline_json_v1"`
 in `orcapod.pipeline.repository`, beside `_publication_hash`. Its digest is
 SHA-256 of the canonical UTF-8 JSON bytes of the document defined above. Store
 `ContentHash.to_string()` in a new non-null `job_hash: large_string` column, with

@@ -29,7 +29,7 @@ from orcapod.databases import (
     SpiralDBConnector,
     SQLiteConnector,
 )
-from orcapod.pipeline.repository import PIPELINE_SIG_HASH_LABEL
+from orcapod.pipeline.repository import PIPELINE_JSON_HASH_LABEL
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.sources import DictSource
 from tests.test_databases import fake_spiral_sdk
@@ -121,7 +121,7 @@ def test_publish_list_and_load_from_a_fresh_repository(
     assert all(entry.version == 1 for entry in published.values())
     assert newest.version == 2
     assert newest.published_at.utcoffset() == timedelta(0)
-    assert newest.job_hash.startswith(f"{PIPELINE_SIG_HASH_LABEL}:")
+    assert newest.job_hash.startswith(f"{PIPELINE_JSON_HASH_LABEL}:")
     assert newest.function_nodes == ("total",)
     assert newest.author is None
     assert newest.description == "Revised measurements"
