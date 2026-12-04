@@ -3855,6 +3855,14 @@ class DeltaTableDatabase:
         stored = pa.concat_tables(tables_to_combine) if tables_to_combine else None
         return self._combine_stored_and_pending(stored, pending, record_id_column)
 
+    def get_committed_records(
+        self, record_path: tuple[str, ...], record_id_column: str | None = None
+    ) -> pa.Table | None:
+        """Return committed records without reading the pending batch."""
+        return self.get_all_records(
+            record_path, record_id_column, retrieve_pending=False
+        )
+
     def get_records_with_column_value(
         self,
         record_path: tuple[str, ...],

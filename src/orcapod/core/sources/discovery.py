@@ -20,15 +20,14 @@ from orcapod.contexts.stored import (
 from orcapod.core.data_function import declaration_for, function_output_schema_hash
 from orcapod.core.data_tags import stored_data_tags, without_tag_kind_marks
 from orcapod.core.nodes.function_node import (
-    PIPELINE_RECORDED_AT_COL,
     FunctionJobNode,
     StoredFunctionTables,
+    require_discoverable_pipeline_records,
 )
 from orcapod.core.result_cache import (
     read_stored_result_table,
     stored_result_output_columns,
 )
-from orcapod.core.row_ids import INSTANCE_ID_COL
 from orcapod.core.sources.source_ids import derived_source_job_path
 from orcapod.core.sources.stream_builder import require_supported_nullable_types
 from orcapod.errors import InputValidationError
@@ -37,7 +36,10 @@ from orcapod.logical_types.database_hooks import register_discovered_logical_typ
 from orcapod.logical_types.protocols import (
     TypeConverterProtocol as LogicalTypeConverterProtocol,
 )
-from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
+from orcapod.protocols.database_protocols import (
+    ArrowDatabaseProtocol,
+    read_committed_records,
+)
 from orcapod.system_constants import (
     PIPELINE_DB_SCHEMA_VERSION,
     RESULT_DB_SCHEMA_VERSION,
@@ -190,6 +192,7 @@ def _stored_schemas(
 
 def _entry(
     database: ArrowDatabaseProtocol,
+    result_database: ArrowDatabaseProtocol,
     context: contexts.DataContext,
     pipeline: _PipelinePath,
     result_path: _Path,
@@ -219,7 +222,7 @@ def _entry(
                 key for key in tags.names if key in data.names
             ),
         },
-        databases={"pipeline": database, "result": database},
+        databases={"pipeline": database, "result": result_database},
         job_content_hash=node_hash.to_string(),
         stored_tables=StoredFunctionTables(pipeline.path, result_path, schemas),
     )
@@ -276,16 +279,6 @@ def _pipeline_records_by_node(
     instance_digest: str | None,
 ) -> tuple[dict[ContentHash, set[bytes]], Counter[ContentHash]]:
     """Group each persistent node's pipeline rows by the result IDs they name."""
-    required = {
-        constants.NODE_CONTENT_HASH_COL,
-        constants.DATA_RECORD_ID,
-        constants.IS_EPHEMERAL_COL,
-        INSTANCE_ID_COL,
-        PIPELINE_RECORDED_AT_COL,
-    }
-    missing = sorted(required.difference(table.column_names))
-    if missing:
-        raise InputValidationError(f"Missing pipeline columns {missing}.")
     by_node: dict[ContentHash, set[bytes]] = defaultdict(set)
     counts: Counter[ContentHash] = Counter()
     for raw_hash, result_id, ephemeral in zip(
@@ -315,8 +308,9 @@ def _result_index(
     database: ArrowDatabaseProtocol, path: _Path, context: contexts.DataContext
 ) -> tuple[pa.Schema, set[bytes]] | None:
     """Read the stored result schema and index only the current result IDs."""
+    database.refresh_table(path)
     table = read_stored_result_table(
-        database, path, record_id_column=constants.DATA_RECORD_ID
+        database, path, record_id_column=constants.DATA_RECORD_ID, committed_only=True
     )
     if table is None:
         return None
@@ -338,11 +332,20 @@ def _result_index(
 
 def discover_function_results(
     database: ArrowDatabaseProtocol,
+    *,
+    name: str | tuple[str, ...] | None = None,
+    result_database: ArrowDatabaseProtocol | None = None,
 ) -> tuple[StoredFunctionResult, ...]:
     """List readable function results in a database view in the current data context.
 
     Args:
-        database: Database view containing the pipeline and result tables.
+        database: Database view containing the pipeline tables.
+        name: Pipeline name in the supplied view. Use the stored folder when
+            omitted. If the supplied name matches neither a store-root folder nor
+            one relative to this view, use it as the surrogate name of a single
+            stored pipeline. Scope the view if it contains several pipelines.
+        result_database: Separate result database view, as in ``PipelineJob``.
+            Defaults to looking for matching results within ``database``.
 
     Returns:
         The stored function results. Each entry opens as a read-only derived source.
@@ -351,11 +354,33 @@ def discover_function_results(
         TableListingNotSupportedError: If the database cannot enumerate tables.
         InputValidationError: If a function table's column roles or types cannot be
             recovered from its stored schema.
+        ValueError: If the name cannot identify a source or would rename several
+            stored pipelines.
     """
     context = contexts.get_default_context()
     pipelines, results = _list_function_paths(database)
+    if result_database is None:
+        result_database = database
+    elif result_database is not database:
+        _, results = _list_function_paths(result_database)
+    requested = (name,) if isinstance(name, str) else name
+    selected_folders: set[_Path] = set()
+    if requested is not None:
+        derived_source_job_path(requested)
+        candidates = {requested, database.base_path + requested}
+        selected_pipelines = []
+        for pipeline in pipelines:
+            namespace = database.base_path + pipeline.function.namespace
+            folders = {namespace}
+            if namespace[-1:] == (_CONTEXT_FUNCTION_FOLDER,):
+                folders.add(namespace[:-1])
+            if matched := candidates & folders:
+                selected_folders.update(matched)
+                selected_pipelines.append(pipeline)
+        if selected_pipelines:
+            pipelines = selected_pipelines
 
-    entries = []
+    entries: list[tuple[_Path, StoredFunctionResult]] = []
     result_tables: dict[_Path, tuple[pa.Schema, set[bytes]] | None] = {}
     for pipeline in pipelines:
         namespace = database.base_path + pipeline.function.namespace
@@ -363,7 +388,8 @@ def discover_function_results(
         available = [(path, False) for path in results[False, uri]]
         if namespace[-1:] == (_CONTEXT_FUNCTION_FOLDER,):
             available.extend((path, True) for path in results[True, uri])
-        table = database.get_all_records(pipeline.path)
+        database.refresh_table(pipeline.path)
+        table = read_committed_records(database, pipeline.path)
         if table is None:
             continue
         pipeline_location = database.base_path + pipeline.path
@@ -371,6 +397,7 @@ def discover_function_results(
         if not table.num_rows:
             continue
         try:
+            require_discoverable_pipeline_records(table)
             by_node, counts = _pipeline_records_by_node(table, pipeline.instance_digest)
         except (InputValidationError, ValueError) as exc:
             raise InputValidationError(
@@ -380,24 +407,27 @@ def discover_function_results(
             continue
         for path, _ in available:
             if path not in result_tables:
-                result_tables[path] = _result_index(database, path, context)
+                result_tables[path] = _result_index(result_database, path, context)
 
         for node_hash, result_ids in by_node.items():
             matches = [
                 (path, context_function, current)
                 for path, context_function in available
                 if (current := result_tables[path]) is not None
-                and result_ids & current[1]
+                and result_ids <= current[1]
             ]
             if len(matches) != 1:
                 logger.warning(
-                    "Found %d matching result tables for node %s in %r. Expected one.",
+                    "Found %d result tables containing every result ID for node %s in %r. Expected one.",
                     len(matches),
                     node_hash,
                     "/".join(pipeline_location),
                 )
                 continue
             path, context_function, (result_schema, _) = matches[0]
+            folder = namespace[:-1] if context_function else namespace
+            if selected_folders and folder not in selected_folders:
+                continue
             try:
                 tags, data, outputs = _stored_schemas(table, result_schema, context)
                 if (
@@ -415,34 +445,39 @@ def discover_function_results(
             ) as exc:
                 raise InputValidationError(
                     f"Cannot discover stored results from {'/'.join(pipeline_location)!r} "
-                    f"and {'/'.join(database.base_path + path)!r}: {exc}"
+                    f"and {'/'.join(result_database.base_path + path)!r}: {exc}"
                 ) from exc
-            pipeline_name = namespace[:-1] if context_function else namespace
+            pipeline_name = folder if requested is None else requested
             try:
                 derived_source_job_path(pipeline_name)
             except ValueError:
                 logger.warning(
                     "Stored pipeline table %r has no usable pipeline folder name %r.",
                     "/".join(pipeline_location),
-                    pipeline_name,
+                    folder,
                 )
                 continue
-            entries.append(
-                _entry(
-                    database,
-                    context,
-                    pipeline,
-                    path,
-                    (tags, data),
-                    node_hash,
-                    pipeline_name,
-                    context_function,
-                    counts[node_hash],
-                )
+            entry = _entry(
+                database,
+                result_database,
+                context,
+                pipeline,
+                path,
+                (tags, data),
+                node_hash,
+                pipeline_name,
+                context_function,
+                counts[node_hash],
             )
+            entries.append((folder, entry))
+    if requested is not None and len({folder for folder, _ in entries}) > 1:
+        raise ValueError(
+            f"Pipeline name {requested!r} is ambiguous across several stored pipelines. "
+            "Scope the database to one pipeline folder."
+        )
     return tuple(
         sorted(
-            entries,
+            (entry for _, entry in entries),
             key=lambda entry: (
                 entry.pipeline_name,
                 entry.function_name,

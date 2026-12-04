@@ -210,13 +210,23 @@ def demonstrate(
 
 
 def show_case(
-    title: str, database: ArrowDatabaseProtocol, names: set[tuple[str, ...]]
+    title: str,
+    database: ArrowDatabaseProtocol,
+    names: set[tuple[str, ...]],
+    *,
+    name: str | None = None,
+    result_database: ArrowDatabaseProtocol | None = None,
 ) -> None:
     """Print the listed paths and confirm the names they support."""
     print(f"--- {title} (view {database.base_path!r}) ---")
     for path in database.list_table_paths():
         print("/".join(path))
-    discovered = {entry.pipeline_name for entry in discover_function_results(database)}
+    discovered = {
+        entry.pipeline_name
+        for entry in discover_function_results(
+            database, name=name, result_database=result_database
+        )
+    }
     assert discovered == names
     print("discovered names:", sorted(discovered))
 
@@ -246,6 +256,13 @@ def demonstrate_names(open_store: Callable[[str], ArrowDatabaseProtocol]) -> Non
     write_job(root, "daily", result_database=result_store)
     show_case("separate stores, pipeline view", root, set())
     show_case("separate stores, result view", result_store, set())
+    show_case(
+        "separate stores, both views supplied",
+        root,
+        {("daily",)},
+        name="daily",
+        result_database=result_store,
+    )
 
     root = open_store("shared-root")
     write_job(root, "daily")
@@ -255,6 +272,12 @@ def demonstrate_names(open_store: Callable[[str], ArrowDatabaseProtocol]) -> Non
     root = open_store("empty-name")
     write_job(root, ())
     show_case("job with an empty name", root, set())
+    show_case(
+        "job with an empty name and a surrogate",
+        root,
+        {("recovered",)},
+        name="recovered",
+    )
 
     root = open_store("standalone")
     node = FunctionJobNode(

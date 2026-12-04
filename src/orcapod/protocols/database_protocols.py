@@ -12,6 +12,33 @@ if TYPE_CHECKING:
 
 
 @runtime_checkable
+class CommittedRecordsDatabaseProtocol(Protocol):
+    """A database that can read a table without its queued writes."""
+
+    def get_committed_records(
+        self, record_path: tuple[str, ...], record_id_column: str | None = None
+    ) -> pa.Table | None:
+        """Return committed records without flushing."""
+        ...
+
+
+def read_committed_records(
+    database: ArrowDatabaseProtocol,
+    path: tuple[str, ...],
+    record_id_column: str | None = None,
+) -> pa.Table | None:
+    """Read committed records, refusing backends without this read capability."""
+    if not isinstance(database, CommittedRecordsDatabaseProtocol):
+        from orcapod.errors import TableListingNotSupportedError
+
+        raise TableListingNotSupportedError(
+            f"{type(database).__name__} cannot read committed records independently "
+            "of pending writes."
+        )
+    return database.get_committed_records(path, record_id_column=record_id_column)
+
+
+@runtime_checkable
 class ArrowDatabaseProtocol(Protocol):
     """Internal Arrow store interface, including ordered function commits.
 

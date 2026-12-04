@@ -645,6 +645,17 @@ class InMemoryArrowDatabase:
             return None
         return self._handle_record_id_column(table, record_id_column)
 
+    def get_committed_records(
+        self, record_path: tuple[str, ...], record_id_column: str | None = None
+    ) -> pa.Table | None:
+        """Return committed records without reading the pending batch."""
+        table = self._tables.get(self._get_record_key(record_path))
+        return (
+            None
+            if table is None
+            else self._handle_record_id_column(table, record_id_column)
+        )
+
     def get_records_by_ids(
         self,
         record_path: tuple[str, ...],

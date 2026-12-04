@@ -76,6 +76,12 @@ class NoOpArrowDatabase:
     ) -> "pa.Table | None":
         return None
 
+    def get_committed_records(
+        self, record_path: tuple[str, ...], record_id_column: str | None = None
+    ) -> pa.Table | None:
+        """Return None because this database discards records."""
+        return None
+
     def get_records_by_ids(
         self,
         record_path: tuple[str, ...],

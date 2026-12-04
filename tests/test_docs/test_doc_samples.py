@@ -9,6 +9,7 @@ know (shared namespace per page, the ``<!-- docs-test: skip -->`` marker, the
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import subprocess
@@ -288,6 +289,22 @@ def test_spiraldb_limits_describe_when_key_scans_are_needed():
     assert "after index invalidation" in limits
     assert "use the lease's key index" in limits
     assert "read of stored rows reads the whole table" in limits
+
+
+def test_discovery_sample_uses_multiple_tags_and_outputs() -> None:
+    """Show multi-column roles in the discover-and-open example."""
+    text = (REPO_ROOT / "docs/concepts/sources.md").read_text(encoding="utf-8")
+    example = text.split("**Discovering results in a database.**", 1)[1]
+    code = example.split("```python\n", 1)[1].split("```", 1)[0]
+    columns = {
+        node.arg: node.value
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.keyword)
+    }
+    for argument in ("tag_columns", "output_keys"):
+        values = columns[argument]
+        assert isinstance(values, (ast.List, ast.Tuple))
+        assert len(values.elts) >= 2
 
 
 @pytest.mark.parametrize("page", DOC_PAGES)

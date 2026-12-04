@@ -26,7 +26,7 @@ from orcapod.utils.provisional import reset_provisional_use_warnings
 from tests.test_databases import fake_spiral_sdk
 
 
-# Pending developer approval. Pin every difference attributable to the source name.
+# The approved surrogate pipeline name changes only identity and ID-bearing values.
 EXPECTED_DIFFERENCES = {
     "source_id",
     "content_hash",
@@ -44,12 +44,12 @@ def _discover(database: ArrowDatabaseProtocol) -> list[tuple[str, DerivedSource]
 
 
 def _open_discovered(
-    database: ArrowDatabaseProtocol, node: FunctionJobNode
+    database: ArrowDatabaseProtocol, node: FunctionJobNode, *, name: str | None = None
 ) -> DerivedSource:
     """Select and open the stored content for this reference node."""
     (entry,) = (
         entry
-        for entry in discover_function_results(database)
+        for entry in discover_function_results(database, name=name)
         if entry.node_content_hash == node.content_hash()
     )
     assert entry.function_name == "summarize"
@@ -102,7 +102,12 @@ def open_database(
 
 
 def _input(
-    name: str, start: int, *, size: int = 2, interleaved: bool = False
+    name: str,
+    start: int,
+    *,
+    size: int = 2,
+    interleaved: bool = False,
+    data_tags: bool = False,
 ) -> ArrowTableSource:
     """Construct keyed, deliberately unsorted input with two tags and two values."""
     schema = pa.schema(
@@ -127,7 +132,7 @@ def _input(
     return ArrowTableSource(
         table,
         tag_columns=_TAGS[::-1] if interleaved else _TAGS,
-        tag_only_columns=True,
+        tag_only_columns=not data_tags,
         record_id_columns=_TAGS,
         source_id=name,
     )
@@ -188,6 +193,7 @@ def _assert_equivalent(
     rows: int,
     expected_differences: frozenset[str] = frozenset(),
     stored_column_order: bool = False,
+    data_tags: bool = False,
 ) -> None:
     """Compare with the default source and verify every value under the new name."""
     expected = node.as_source()
@@ -210,10 +216,11 @@ def _assert_equivalent(
     if actual.content_hash() != expected.content_hash():
         differences.add("content_hash")
 
+    data_columns = set(_OUTPUTS) | (set(_TAGS) if data_tags else set())
     for source in (expected, renamed, actual):
         tags, data = source.keys()
         assert set(tags) == set(_TAGS)
-        assert set(data) == set(_OUTPUTS)
+        assert set(data) == data_columns
     assert actual.output_schema() == renamed.output_schema() == expected.output_schema()
 
     system_tags, _ = expected.keys(columns={"system_tags": True})
@@ -248,24 +255,20 @@ def _assert_equivalent(
             if not found[name].equals(reference[name]):
                 if name.startswith("_tag_source_id::"):
                     differences.add("system_tag_source_id")
-                elif name in {f"_source_{key}" for key in _OUTPUTS}:
+                elif name in {f"_source_{key}" for key in data_columns}:
                     differences.add("source_info_tokens")
                 else:
                     differences.add(name)
     assert differences == expected_differences
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="ITL-1948 is awaiting the decision on supplying a separate team name",
-)
-def test_different_team_name_changes_only_source_identity_and_provenance() -> None:
-    """Pin the exact differences once the writer can supply a separate team name."""
+def test_surrogate_pipeline_name_changes_only_source_identity_and_provenance() -> None:
+    """An explicit surrogate changes the derived ID and its generated provenance."""
     database = InMemoryArrowDatabase()
     job, (node,) = _job(database, _input("alpha", 10))
     _run(job, asynchronous=False)
     _assert_equivalent(
-        _open_discovered(database, node),
+        _open_discovered(database, node, name="surrogate"),
         node,
         rows=2,
         expected_differences=frozenset(EXPECTED_DIFFERENCES),
@@ -319,13 +322,13 @@ def test_discovery_reads_rows_added_by_a_rerun(
     """A later run of the same content adds a new input instance."""
     job, (node,) = _job(open_database(), _input("alpha", 10))
     _run(job, asynchronous)
-    first = _open_discovered(open_database(), node)
+    reader = open_database()
+    first = _open_discovered(reader, node)
     assert first.as_table().num_rows == 2
 
     # Bind a new snapshot of the same keyed source, retaining both original rows.
     job.bind({"alpha": _input("alpha", 10, size=3)})
     _run(job, asynchronous)
-    reader = open_database()
     after = _open_discovered(reader, node)
     assert after.source_id == first.source_id
     _assert_equivalent(after, node, rows=3)
@@ -349,9 +352,11 @@ def test_discovery_keeps_the_stored_order_when_a_later_job_reorders_tags() -> No
 
 
 @pytest.mark.parametrize("name", ["daily", "side_effect_function"])
-def test_discovery_uses_the_full_pipeline_folder_from_any_view(name: str) -> None:
+def test_discovery_uses_the_full_pipeline_folder_from_any_view(
+    open_database: Callable[[], ArrowDatabaseProtocol], name: str
+) -> None:
     """Ordinary job folders include the writer's scope and survive reader scoping."""
-    database = InMemoryArrowDatabase()
+    database = open_database()
     job, (node,) = _job(database.at("shared"), _input("alpha", 10), name=name)
     _run(job, asynchronous=False)
     (root_entry,) = discover_function_results(database)
@@ -361,6 +366,8 @@ def test_discovery_uses_the_full_pipeline_folder_from_any_view(name: str) -> Non
     assert root_entry.as_source().source_id == scoped_entry.as_source().source_id
     assert node.job_name == (name,)
     assert root_entry.as_source().source_name.startswith(f"shared/{name}:")
+    (chosen,) = discover_function_results(database.at("shared"), name=name)
+    assert chosen.as_source().source_id == node.as_source().source_id
 
 
 def test_discovery_reports_a_pipeline_at_the_root_without_a_folder(
@@ -373,6 +380,9 @@ def test_discovery_reports_a_pipeline_at_the_root_without_a_folder(
 
     assert discover_function_results(database) == ()
     assert "has no usable pipeline folder name" in caplog.text
+    (named,) = discover_function_results(database, name="from-root")
+    assert named.pipeline_name == ("from-root",)
+    assert named.as_source().as_table().num_rows == 2
 
 
 def test_discovery_reads_a_separately_scoped_result_view_under_the_root() -> None:
@@ -388,6 +398,138 @@ def test_discovery_reads_a_separately_scoped_result_view_under_the_root() -> Non
     _assert_equivalent(entry.as_source(), node, rows=2)
 
 
+def test_named_discovery_can_open_a_job_with_a_separate_result_database() -> None:
+    """A separate result database is supplied the same way as for a job."""
+    database = InMemoryArrowDatabase()
+    results = InMemoryArrowDatabase()
+    job, (node,) = _job(database, _input("alpha", 10), result_database=results)
+    _run(job, asynchronous=False)
+
+    assert discover_function_results(database) == ()
+    (entry,) = discover_function_results(
+        database, name=job.name, result_database=results
+    )
+    assert entry.pipeline_name == job.name
+    _assert_equivalent(entry.as_source(), node, rows=2)
+
+
+def test_name_selects_a_stored_pipeline_and_surrogates_require_an_unambiguous_scope() -> (
+    None
+):
+    """Select one named folder or scope the database before renaming it."""
+    database = InMemoryArrowDatabase()
+    for name in ("daily", "weekly"):
+        job, _ = _job(database, _input(name, 10), name=name)
+        _run(job, asynchronous=False)
+    (named,) = discover_function_results(database, name="weekly")
+    assert named.pipeline_name == ("weekly",)
+    assert named.as_source().as_table()["unit"].to_pylist() == ["weekly", "weekly"]
+    with pytest.raises(ValueError, match="ambiguous"):
+        discover_function_results(database, name="surrogate")
+    (scoped,) = discover_function_results(database.at("weekly"), name="surrogate")
+    assert scoped.pipeline_name == ("surrogate",)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_discovered_results_preserve_fall_through_data_tags(
+    open_database: Callable[[], ArrowDatabaseProtocol], asynchronous: bool
+) -> None:
+    """Data-tags retain both roles and the same generated provenance."""
+    job, (node,) = _job(open_database(), _input("alpha", 10, data_tags=True))
+    _run(job, asynchronous)
+    actual = _open_discovered(open_database(), node)
+    _assert_equivalent(actual, node, rows=2, data_tags=True)
+
+
+def test_pending_pipeline_and_result_rows_are_not_discoverable(
+    open_database: Callable[[], ArrowDatabaseProtocol],
+) -> None:
+    """A database read may see its pending batch, while discovery sees only commits."""
+    written = InMemoryArrowDatabase()
+    job, _ = _job(written, _input("alpha", 10))
+    _run(job, asynchronous=False)
+    pending = open_database()
+    for path, table in _stored_tables(written).items():
+        pending.add_records(path, table, record_id_column=_ROW_ID)
+        assert pending.get_all_records(path) is not None
+    assert discover_function_results(pending) == ()
+
+
+def test_opened_discovery_source_ignores_rows_queued_after_listing() -> None:
+    """Queued rows on already committed paths do not leak into an opened source."""
+    database = InMemoryArrowDatabase()
+    job, _ = _job(database, _input("alpha", 10))
+    _run(job, asynchronous=False)
+    (entry,) = discover_function_results(database)
+    other = InMemoryArrowDatabase()
+    larger, _ = _job(other, _input("alpha", 10, size=3))
+    _run(larger, asynchronous=False)
+    for path, table in _stored_tables(other).items():
+        database.add_records(
+            path, table, record_id_column=_ROW_ID, skip_duplicates=True
+        )
+    assert entry.as_source().as_table().num_rows == 2
+    database.flush()
+    assert entry.as_source().as_table().num_rows == 3
+
+
+@pytest.mark.parametrize(
+    "complete_copy", [False, True], ids=["partial-copy", "complete-copy"]
+)
+def test_result_pairing_requires_a_unique_complete_match(complete_copy: bool) -> None:
+    """A partial overlap cannot hide the real result table, but a complete copy can."""
+    database = InMemoryArrowDatabase()
+    job, (node,) = _job(database, _input("alpha", 10))
+    _run(job, asynchronous=False)
+    ((path, result),) = [
+        (path, table)
+        for path, table in _stored_tables(database).items()
+        if path[-1] == "rdb_v1"
+    ]
+    database.add_records(
+        ("separate", *path[-6:]),
+        result if complete_copy else result.slice(0, 1),
+        record_id_column=_ROW_ID,
+        flush=True,
+    )
+    entries = discover_function_results(database)
+    if complete_copy:
+        assert entries == ()
+    else:
+        (entry,) = entries
+        _assert_equivalent(entry.as_source(), node, rows=2)
+
+
+@pytest.mark.parametrize("missing", ["lineage", "computed", "result-context"])
+def test_incomplete_tables_are_refused_during_discovery(
+    monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    """The listed table and missing field are identified before any entry is offered."""
+    database = InMemoryArrowDatabase()
+    job, _ = _job(database, _input("alpha", 10))
+    _run(job, asynchronous=False)
+    read = database.get_committed_records
+    layout = "rdb_v1" if missing == "result-context" else "pdb_v2"
+    column = {
+        "lineage": "_tag_record_id::",
+        "computed": "__computed",
+        "result-context": "__data_context",
+    }[missing]
+
+    def read_incomplete(
+        record_path: tuple[str, ...], record_id_column: str | None = None
+    ) -> pa.Table | None:
+        table = read(record_path, record_id_column)
+        if table is None or record_path[-1] != layout:
+            return table
+        (found,) = [name for name in table.column_names if name.startswith(column)]
+        return table.drop_columns([found])
+
+    monkeypatch.setattr(database, "get_committed_records", read_incomplete)
+    with pytest.raises(InputValidationError, match=rf"{layout}.*{column}"):
+        discover_function_results(database)
+
+
 def test_discovery_rejects_an_output_type_that_disagrees_with_the_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -395,7 +537,7 @@ def test_discovery_rejects_an_output_type_that_disagrees_with_the_path(
     database = InMemoryArrowDatabase()
     job, _ = _job(database, _input("alpha", 10))
     _run(job, asynchronous=False)
-    read = database.get_all_records
+    read = database.get_committed_records
 
     def read_wrong_output_type(
         record_path: tuple[str, ...], record_id_column: str | None = None
@@ -406,7 +548,7 @@ def test_discovery_rejects_an_output_type_that_disagrees_with_the_path(
         index = table.schema.get_field_index("ratio")
         return table.set_column(index, "ratio", pa.nulls(table.num_rows, pa.string()))
 
-    monkeypatch.setattr(database, "get_all_records", read_wrong_output_type)
+    monkeypatch.setattr(database, "get_committed_records", read_wrong_output_type)
     with pytest.raises(InputValidationError, match="stored output schema differs"):
         discover_function_results(database)
 

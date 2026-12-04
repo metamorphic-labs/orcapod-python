@@ -27,7 +27,10 @@ from typing import TYPE_CHECKING, Any, cast
 
 
 from orcapod.logical_types.database_hooks import register_discovered_logical_types
-from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
+from orcapod.protocols.database_protocols import (
+    ArrowDatabaseProtocol,
+    read_committed_records,
+)
 from orcapod.protocols.spiraldb_run import (
     InOrderFlushProtocol,
     SpiralDBRunLookupProtocol,
@@ -128,6 +131,14 @@ class ExtensionAwareDatabase:
     ) -> pa.Table | None:
         return self._process(
             self._db.get_all_records(record_path, record_id_column=record_id_column)
+        )
+
+    def get_committed_records(
+        self, record_path: tuple[str, ...], record_id_column: str | None = None
+    ) -> pa.Table | None:
+        """Process extension types in committed records."""
+        return self._process(
+            read_committed_records(self._db, record_path, record_id_column)
         )
 
     def get_records_by_ids(

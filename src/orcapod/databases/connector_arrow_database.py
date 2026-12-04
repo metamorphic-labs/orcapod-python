@@ -1710,6 +1710,19 @@ class ConnectorArrowDatabase:
         return self._handle_record_id_column(table, record_id_column)
 
     @_one_spiral_operation
+    def get_committed_records(
+        self, record_path: tuple[str, ...], record_id_column: str | None = None
+    ) -> pa.Table | None:
+        """Return committed records without reading the pending batch."""
+        key = self._get_record_key(record_path)
+        table = self._get_committed_table(
+            record_path, schema=self._schema_from_record_key(key)
+        )
+        if table is None or table.num_rows == 0:
+            return None
+        return self._handle_record_id_column(table, record_id_column)
+
+    @_one_spiral_operation
     def get_records_by_ids(
         self,
         record_path: tuple[str, ...],

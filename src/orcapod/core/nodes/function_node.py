@@ -124,7 +124,10 @@ from orcapod.protocols.core_protocols import (
     TagProtocol,
     TrackerManagerProtocol,
 )
-from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
+from orcapod.protocols.database_protocols import (
+    ArrowDatabaseProtocol,
+    read_committed_records,
+)
 from orcapod.protocols.hashing_protocols import IdentityWalkProtocol
 from orcapod.protocols.spiraldb_run import InOrderFlushProtocol
 from orcapod.protocols.observability_protocols import (
@@ -199,6 +202,28 @@ def _pipeline_meta_schema() -> pa.Schema:
             *_PIPELINE_RECORDING_FIELDS,
         ]
     )
+
+
+def require_discoverable_pipeline_records(table: pa.Table) -> None:
+    """Validate the declared bookkeeping and lineage of current pipeline rows."""
+    from orcapod.core.sources.derived_source import read_stored_lineage
+
+    for field in _pipeline_meta_schema():
+        if field.name not in table.column_names:
+            raise InputValidationError(f"missing pipeline column {field.name!r}")
+        found = table.schema.field(field.name)
+        if (
+            arrow_utils.normalize_to_large_types(found.type, keep_null=True)
+            != field.type
+        ):
+            raise InputValidationError(
+                f"pipeline column {field.name!r} has type {found.type}; expected {field.type}"
+            )
+        if not field.nullable and table[field.name].null_count:
+            raise InputValidationError(
+                f"pipeline column {field.name!r} contains null values"
+            )
+    read_stored_lineage(table)
 
 
 def _large_layout(table: "pa.Table") -> "pa.Table":
@@ -3892,7 +3917,14 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             return None
 
         self._account_for_stale_tables()
-        taginfo = self._pipeline_database.get_all_records(self._versioned_pipeline_path)
+        discovered = self._discovered_storage is not None
+        database = self._pipeline_database
+        pipeline_path = self._versioned_pipeline_path
+        taginfo = (
+            read_committed_records(database, pipeline_path)
+            if discovered
+            else database.get_all_records(pipeline_path)
+        )
 
         if taginfo is None:
             return None
@@ -3916,6 +3948,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         taginfo_columns = tuple(taginfo.column_names)
         taginfo_schema = taginfo.schema
+        if discovered:
+            try:
+                require_discoverable_pipeline_records(taginfo)
+            except InputValidationError as exc:
+                raise InputValidationError(
+                    f"Cannot read stored pipeline table {database.base_path + pipeline_path!r}: {exc}"
+                ) from exc
         data_tags = self._stored_data_tags(taginfo_schema)
 
         is_ephemeral_col = constants.IS_EPHEMERAL_COL
@@ -3956,6 +3995,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 self._cached_function_pod.result_database,
                 record_path,
                 record_id_column=constants.DATA_RECORD_ID,
+                committed_only=discovered,
             )
             if results is not None:
                 # A result row of another data context is not this entry's result,

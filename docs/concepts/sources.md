@@ -1198,9 +1198,14 @@ schemas. Opening an entry returns a provisional `DerivedSource` you can pass to 
 job. Discovery reads the current layout and data context. It needs access to both the
 pipeline records and the function results and performs no writes or computation.
 Discovery uses the full stored pipeline folder as the pipeline name. A database
-prefix becomes part of that name and of the derived source ID. A job stored at the
-root without a pipeline folder is skipped. When opening a Delta database by
-directory, use the store root that contains the job folders.
+prefix becomes part of that name and of the derived source ID. Pass `name=` to
+select a stored pipeline by folder or to give a single pipeline a surrogate name.
+A surrogate name changes the source ID, content hash and provenance values that
+contain the source ID. Use it for a job stored at the root without a pipeline folder.
+For a job that used a separate result store, pass its `result_database=` as well.
+Discovery relies on the stored field declarations, including Arrow types, nullability
+and data-tag markers. When opening a Delta database by directory, start at the store
+root that contains the job folders.
 List the database again to find results from later runs.
 
 ```python
@@ -1211,28 +1216,32 @@ from orcapod.databases import DeltaTableDatabase
 from orcapod.sources import DictSource
 
 
-@function_pod(output_keys="meters")
-def to_meters(centimeters: int) -> float:
-    return centimeters / 100
+@function_pod(output_keys=["meters", "kilograms"])
+def to_metric(centimeters: int, grams: int) -> tuple[float, float]:
+    return centimeters / 100, grams / 1000
 
 
 with TemporaryDirectory() as directory:
     job = PipelineJob(name="measurements", database=DeltaTableDatabase(directory))
     readings = DictSource(
-        [{"sample": "a", "centimeters": 160}, {"sample": "b", "centimeters": 180}],
-        tag_columns=["sample"],
+        [
+            {"site": "north", "sample": "a", "centimeters": 160, "grams": 900},
+            {"site": "south", "sample": "b", "centimeters": 180, "grams": 1200},
+        ],
+        tag_columns=["site", "sample"],
         tag_only_columns=True,
         source_id="readings",
     )
     with job:
-        to_meters.pod(readings)
+        to_metric.pod(readings)
     job.run()
 
     (entry,) = discover_function_results(DeltaTableDatabase(directory))
     print(entry.function_name)
-    print(entry.as_source().as_table().sort_by("sample").to_pylist())
-# to_meters
-# [{'sample': 'a', 'meters': 1.6}, {'sample': 'b', 'meters': 1.8}]
+    rows = entry.as_source().as_table().sort_by([("site", "ascending"), ("sample", "ascending")])
+    print(rows.to_pylist())
+# to_metric
+# [{'site': 'north', 'sample': 'a', 'meters': 1.6, 'kilograms': 0.9}, {'site': 'south', 'sample': 'b', 'meters': 1.8, 'kilograms': 1.2}]
 ```
 
 **Using a tag value as an input to a computation.** Tags identify a row and data is what a
