@@ -575,6 +575,11 @@ Orcapod pins the hashes it stores or embeds in names in the golden folder of the
   its identity, firing rule, stored tables, and downstream hashes are outside the freeze.
   Golden cases declare provisional=("FunctionPod with a context argument",).
   Ordinary function pods retain their 0.4.0 freeze.
+- `PipelineJob.load(read_only=True)` is provisional (ITL-1966). It uses
+  `utils/provisional.warn_provisional_use` with `record_identity=False`; the load
+  interface introduces no hash recipe. The view lists every saved label, exposes
+  stored sources for available nodes, and refuses execution. It skips rebuilding
+  original sources and never uses stored source rows as current-run output.
 - Provisional sources are outside the freeze too (developer, November 21, 2026, ITL-1314:
   "make polling source provisional"; ITL-1331: "Let's also make DerivedSource as
   provisional?", both forms): `orcapod.sources.PROVISIONAL_SOURCES`

@@ -1,21 +1,20 @@
 # Load a saved pipeline job as sources (ITL-1966)
 
-`PipelineJob.load(path, database=None, *, result_database=None, mode="job")`
-keeps the existing `PipelineJob` return type. With `mode="source_only"` it returns
-a `SourceOnlyPipelineJob`, exported alongside `PipelineJob`. Literal overloads
-describe both return types. An unknown mode raises `ValueError` naming the value
-and the two supported modes.
+`PipelineJob.load(path, database=None, *, result_database=None, read_only=False)`
+keeps the existing `PipelineJob` return type. With `read_only=True` it returns a
+separate `SourceOnlyPipelineJob`, exported alongside `PipelineJob`. A separate
+class exposes stored sources without the binding and execution interface of a job.
 
-The view exposes `name` as the saved job's name tuple and `nodes` as a read-only
-`Mapping[str, DerivedSource]`. Iterating the mapping lists every saved job node
-label, including labels without results. `view.nodes[label]` reads and caches
-that label's derived source on first access. An unknown label raises
-`KeyError(label)`. An existing label without readable stored rows raises
-`RuntimeError` with `Node '<label>' has no stored results` and a reason when known.
-Source slots and side-effect nodes fail directly. An uncached operator, a missing
-cache or result table, or a store with no matching rows fails when the label is
-requested. Existing schema and storage validation failures retain their types
-and identify the affected label.
+The view exposes `name` as the saved name tuple and `labels` as all saved node
+labels in saved order. Its read-only `nodes` mapping contains derived sources for
+function nodes with attached result bindings and operators with an existing cache
+table. Availability uses binding and table metadata. Rows are read on demand.
+`unavailable` maps excluded labels to reasons, including source slots, side-effect
+nodes and operators without a cache. Looking up an excluded label in `nodes`
+raises `KeyError` with `Node '<label>' has no stored results: <reason>`.
+An unknown label raises `KeyError(label)`. Reading a present source whose store
+has no matching rows raises `RuntimeError` naming the label. Existing schema and
+storage validation failures retain their types and identify the affected label.
 
 ## Stored reads and execution
 
@@ -31,8 +30,8 @@ blueprint does not encode the cache mode, so availability comes from the stored
 rows. The saved file format and storage layout stay the same.
 
 `view.run(...)`, `view.run_async(...)` and `view.nodes[label].run()` raise
-`RuntimeError("A source-only pipeline job cannot run")`, including attempts with
-`load_only=True`. Source reads perform only stored reads. The view exposes no
+`RuntimeError("A source-only pipeline job cannot run")`. The view's run methods
+also refuse `load_only=True`. Source reads perform only stored reads. The view exposes no
 binding or execution graph and never installs stored rows as current-run output.
 Normal loaded jobs continue to show their current run on direct node reads.
 
@@ -44,17 +43,18 @@ On constructing the view call `warn_provisional_use` with the feature name
 existing `DerivedSource` warning and identity rules. List the API with the other
 provisional features in `CLAUDE.md` and mirror it in `.zed/rules`.
 
-ITL-1965 can expose `PipelineRepository.load(name, ..., mode="source_only")` with
-the same overloads. After selecting the publication by name and version, it
-passes the saved job text, database overrides and mode into the same loader the
+ITL-1965 can expose `PipelineRepository.load(name, ..., read_only=True)` with
+the same return type. After selecting the publication by name and version, it
+passes the saved job text, database overrides and `read_only` into the same loader the
 file API uses. Publication selects the saved definition. Its results still come
 from the databases named by that definition or the supplied overrides.
 
 ## Verification
 
 - Through the public loader, compare several function and cached operator
-  outputs to the original nodes' `as_source()` tables on in-memory, Delta, SQLite
-  and fake SpiralDB databases. Cover LOG and REPLAY, string and tuple job names,
+  outputs to the original nodes' `as_source()` tables on in-memory, Delta and fake
+  SpiralDB databases. Exercise unavailable nodes on SQLite, whose connector cannot
+  store the timestamp in either output layout. Cover LOG and REPLAY, string and tuple job names,
   and at least two tag and two data columns. Compare rows with `all_info=True`
   and compare Arrow metadata explicitly. Exercise the result database override.
 - Save a job and its expected results, remove its function module and source

@@ -3798,11 +3798,18 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         return joined if joined.num_rows > 0 else None
 
+    def _stored_source_unavailable_reason(self) -> str | None:
+        """Return why the node cannot present a stored source, without reading rows."""
+        if self._pipeline_database is None:
+            return "no pipeline and result database binding is available"
+        return None
+
     def as_source(
         self,
         tags_as_data: "Mapping[str, str] | None" = None,
         *,
         source_id: str | None = None,
+        _source_only: bool = False,
     ):
         """Return a DerivedSource backed by the DB records of this node.
 
@@ -3840,6 +3847,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             data_context=self.data_context_key,
             config=self.orcapod_config,
             _tags_as_data_route="node.as_source()",
+            _source_only=_source_only,
         )
 
     # ------------------------------------------------------------------

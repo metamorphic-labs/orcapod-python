@@ -417,6 +417,8 @@ class DerivedSource(RootSource):
         source_id: str | None = None,
         tags_as_data: Mapping[str, str] | None = None,
         record_id_columns: str | Collection[str] | None = None,
+        *,
+        _source_only: bool = False,
         **kwargs: Any,
     ) -> None:
         from orcapod.core.nodes.staleness import RunHoldingNode
@@ -462,6 +464,7 @@ class DerivedSource(RootSource):
         if self._tags_as_data:
             warn_provisional_tags_as_data(route)
         self._origin = origin
+        self._source_only = _source_only
         self._record_id_columns = key_columns
         self._key_columns = key_columns or ()
         self._cached_stream: ArrowTableStream | None = None
@@ -815,10 +818,19 @@ class DerivedSource(RootSource):
         origin = self._origin
         if isinstance(origin, RootSource):
             return origin.as_table(columns={"system_tags": True})
-        if isinstance(origin, OperatorJobNode):
-            records = origin._stored_rows_for_source()  # pyright: ignore[reportPrivateUsage]  # internal stored read for derivation
-        else:
-            records = origin.get_all_records(all_info=True)
+        try:
+            if isinstance(origin, OperatorJobNode):
+                records = origin._stored_rows_for_source()  # pyright: ignore[reportPrivateUsage]  # internal stored read for derivation
+            else:
+                records = origin.get_all_records(all_info=True)
+        except Exception as exc:
+            if self._source_only:
+                exc.add_note(f"Reading stored results of node {origin.label!r}.")
+            raise
+        if self._source_only and (records is None or records.num_rows == 0):
+            raise RuntimeError(
+                f"Node {origin.label!r} has no stored results: no matching stored rows"
+            )
         if records is None:
             return None
         require_supported_nullable_types(records.schema)
@@ -1258,6 +1270,13 @@ class DerivedSource(RootSource):
             stream.head(n, columns=config).for_stream(self, origin="stored"),
             total_rows=total_rows,
         )
+
+    @override
+    def run(self) -> StreamView:
+        """Read the derived source through the stream run interface, when supported."""
+        if self._source_only:
+            raise RuntimeError("A source-only pipeline job cannot run")
+        return super().run()
 
     def iter_data(self):
         stream = self._get_stream()

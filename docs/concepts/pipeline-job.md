@@ -126,6 +126,39 @@ outside the job over one of its own slots. Build the step from the slot inside
 the job, or pass the source itself. A schema-only `SourceNode` declares an
 independent slot for each job.
 
+## Inspecting a saved job as sources
+
+Pass `read_only=True` to `PipelineJob.load()` to inspect stored results without the
+original function code or source data. This provisional option warns when first used
+in a process. The view refuses `run()` and `run_async()`, including load-only runs.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+with TemporaryDirectory() as directory:
+    saved = Path(directory) / "bmi.json"
+    job.save(saved)
+    view = PipelineJob.load(saved, database=database, read_only=True)
+    print(sorted(view.labels))
+    # ['bmi', 'mice']
+    print(sorted(view.nodes))
+    # ['bmi']
+    print(sorted(view.unavailable))
+    # ['mice']
+    print(view.nodes["bmi"].as_table().sort_by("subject_id").to_pylist())
+    # [{'subject_id': 'mouse_01', 'bmi': 1756.9444444444446}, {'subject_id': 'mouse_02', 'bmi': 2209.9999999999995}]
+```
+
+`view.labels` lists every saved label. `view.nodes` holds the stored sources for
+function nodes with a result database and operators with an existing cache. Each
+source reads with the same provenance and row selection as `node.as_source()`.
+`view.unavailable` explains excluded labels, such as source slots and uncached
+operators. Looking up an excluded label raises `KeyError` with that reason. A
+source whose database has no matching rows raises `RuntimeError` when read.
+Pass the original database instance for in-memory results and supply connector
+databases explicitly. A saved Delta database can be reopened from its configuration.
+
 ## The database
 
 Any Orcapod database can hold a job's results. Two are used most:
