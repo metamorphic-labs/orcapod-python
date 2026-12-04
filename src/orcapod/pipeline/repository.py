@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from io import StringIO
 from typing import TYPE_CHECKING, Any, cast
@@ -13,6 +13,7 @@ import pyarrow as pa
 
 from orcapod.contexts import get_default_context_key
 from orcapod.contexts.stored import keep_rows_of_data_context, with_data_context
+from orcapod.databases._pending_commits import PendingCommit
 from orcapod.hashing.labelled_hash import canonical_json
 from orcapod.pipeline.job import PipelineJob
 from orcapod.protocols.database_protocols import PublisherIdentityProtocol
@@ -60,15 +61,15 @@ PIPELINE_JSON_HASH_LABEL = "pipeline_json_v1"
 
 
 def _publication_hash(document: dict[str, Any]) -> ContentHash:
-    """Hash the saved document's graph, bindings and readable run state."""
+    """Hash the saved document's graph, bindings and bound node identities."""
     snapshot = document.copy()
     snapshot.pop("orcapod_version", None)
     blueprint = dict(snapshot["pipeline"])
     blueprint.pop("orcapod_version", None)
     blueprint["edges"] = sorted(blueprint["edges"])
     run = dict(snapshot["run"])
-    run.pop("run_id", None)
-    run.pop("expected_rows", None)
+    for field in ("run_id", "expected_rows", "status", "unbound_sources"):
+        run.pop(field, None)
     snapshot.update(pipeline=blueprint, run=run)
     return ContentHash(
         method=PIPELINE_JSON_HASH_LABEL,
@@ -143,6 +144,9 @@ class PipelineRepository:
         """Open a repository relative to the supplied database view."""
         self._database: ArrowDatabaseProtocol = database
         self._context_key: str = get_default_context_key()
+        self._retries: dict[
+            tuple[tuple[str, ...], str], tuple[PipelinePublication, str]
+        ] = {}
 
     def _record_id(self, name: tuple[str, ...], version: int) -> bytes:
         """Encode a unique key across data contexts, names and versions."""
@@ -151,7 +155,7 @@ class PipelineRepository:
         ).encode("utf-8")
 
     def _publications(
-        self, name: tuple[str, ...] | None = None, *, committed_only: bool = True
+        self, name: tuple[str, ...] | None = None
     ) -> list[PipelinePublication]:
         """Read publication metadata in the current data context."""
         filters = {constants.DATA_CONTEXT_COL: self._context_key}
@@ -162,7 +166,7 @@ class PipelineRepository:
             _TABLE_PATH,
             filters,
             columns=_METADATA_COLUMNS,
-            committed_only=committed_only,
+            committed_only=True,
         )
         if rows is None:
             return []
@@ -199,19 +203,19 @@ class PipelineRepository:
         saved_text = job._saved_text()
         document = json.loads(saved_text)
         job_hash = _publication_hash(document).to_string()
-        latest = self._latest(name, committed_only=False)
+        latest = self._latest(name)
+        retry_key = (name, job_hash)
         if latest is not None and latest.job_hash == job_hash:
-            # A retry may see the row that its database queued before a failed flush.
-            record_id = self._record_id(name, latest.version)
-            if self._database.pending_result(_TABLE_PATH, record_id) is not None:
-                pending = self._publication_rows(
-                    name, latest.version, committed_only=False
-                )
-                queued_text = saved_text
-                if pending is not None and pending.num_rows:
-                    queued_text = cast(str, pending[_SAVED_JOB][0].as_py())
-                return self._flush_publication(latest, queued_text)
+            _ = self._retries.pop(retry_key, None)
             return latest
+        version = 1 if latest is None else latest.version + 1
+        retry = self._retries.get(retry_key)
+        if retry is not None:
+            original, original_text = retry
+            return self._write_publication(
+                replace(original, version=version), original_text
+            )
+
         function_nodes = tuple(
             sorted(
                 node["label"]
@@ -223,63 +227,85 @@ class PipelineRepository:
             author = self._database.get_publisher_identity()
         publication = PipelinePublication(
             name=name,
-            version=1 if latest is None else latest.version + 1,
+            version=version,
             published_at=datetime.now(timezone.utc),
             job_hash=job_hash,
             function_nodes=function_nodes,
             author=author,
             description=description,
         )
+        return self._write_publication(publication, saved_text)
+
+    def _write_publication(
+        self, publication: PipelinePublication, saved_text: str
+    ) -> PipelinePublication:
+        """Stage one candidate and resolve its outcome from committed storage."""
+        record_id = self._record_id(publication.name, publication.version)
+        retry_key = (publication.name, publication.job_hash)
         row = pa.Table.from_pylist(
             [
                 {
-                    _RECORD_ID: self._record_id(name, publication.version),
-                    _NAME: json.dumps(name, separators=(",", ":")),
+                    _RECORD_ID: record_id,
+                    _NAME: json.dumps(publication.name, separators=(",", ":")),
                     _VERSION: publication.version,
                     _PUBLISHED_AT: publication.published_at.isoformat(
                         timespec="microseconds"
                     ),
-                    _JOB_HASH: job_hash,
-                    _FUNCTION_NODES: json.dumps(function_nodes, separators=(",", ":")),
-                    _AUTHOR: author,
-                    _DESCRIPTION: description,
+                    _JOB_HASH: publication.job_hash,
+                    _FUNCTION_NODES: json.dumps(
+                        publication.function_nodes, separators=(",", ":")
+                    ),
+                    _AUTHOR: publication.author,
+                    _DESCRIPTION: publication.description,
                     _SAVED_JOB: saved_text,
                 }
             ],
             schema=_PUBLICATION_SCHEMA,
         )
-        self._database.add_records(
-            _TABLE_PATH,
-            with_data_context(row, self._context_key),
-            _RECORD_ID,
-        )
-        return self._flush_publication(publication, saved_text)
+        # The candidate is ready immediately. The guard owns any copy still queued
+        # when this call exits, so a later flush cannot publish it by accident.
+        attempt = PendingCommit(committed=True)
+        flush_error: Exception | None = None
+        with self._database.guard_record(_TABLE_PATH, record_id, attempt):
+            try:
+                self._database.add_records(
+                    _TABLE_PATH, with_data_context(row, self._context_key), _RECORD_ID
+                )
+                self._retries[retry_key] = (publication, saved_text)
+                try:
+                    self._database.flush_batch(_TABLE_PATH)
+                except Exception as exc:
+                    flush_error = exc
+            finally:
+                attempt.finish(committed=False)
 
-    def _publication_rows(
-        self, name: tuple[str, ...], version: int, *, committed_only: bool = True
-    ) -> pa.Table | None:
-        rows = self._database.get_record_by_id(
-            _TABLE_PATH, self._record_id(name, version), committed_only=committed_only
-        )
-        return (
-            None if rows is None else keep_rows_of_data_context(rows, self._context_key)
-        )
-
-    def _flush_publication(
-        self, publication: PipelinePublication, saved_text: str
-    ) -> PipelinePublication:
-        self._database.flush_batch(_TABLE_PATH)
-        self._database.refresh_table(_TABLE_PATH)
-        rows = self._publication_rows(publication.name, publication.version)
+        try:
+            self._database.refresh_table(_TABLE_PATH)
+            rows = self._publication_rows(publication.name, publication.version)
+        except Exception as read_error:
+            if flush_error is not None:
+                raise flush_error from read_error
+            raise
         location = f"Pipeline {publication.name!r} at version {publication.version}"
         if rows is None or not rows.num_rows:
+            if flush_error is not None:
+                raise flush_error
             raise RuntimeError(f"{location} is missing after publication.")
+        _ = self._retries.pop(retry_key, None)
         row = rows.to_pylist()[0]
         if row[_JOB_HASH] != publication.job_hash or row[_SAVED_JOB] != saved_text:
             raise PipelinePublicationConflictError(
                 f"{location} was written by another publisher. Publish again to retry."
             )
         return _publication_from_row(row)
+
+    def _publication_rows(self, name: tuple[str, ...], version: int) -> pa.Table | None:
+        rows = self._database.get_record_by_id(
+            _TABLE_PATH, self._record_id(name, version), committed_only=True
+        )
+        return (
+            None if rows is None else keep_rows_of_data_context(rows, self._context_key)
+        )
 
     def list_pipelines(
         self, *, prefix: str | tuple[str, ...] = ()
@@ -301,12 +327,10 @@ class PipelineRepository:
             self._publications(_name_tuple(name)), key=lambda row: row.version
         )
 
-    def _latest(
-        self, name: tuple[str, ...], *, committed_only: bool = True
-    ) -> PipelinePublication | None:
+    def _latest(self, name: tuple[str, ...]) -> PipelinePublication | None:
         """Return the highest-numbered publication of this name, if any."""
         return max(
-            self._publications(name, committed_only=committed_only),
+            self._publications(name),
             key=lambda row: row.version,
             default=None,
         )

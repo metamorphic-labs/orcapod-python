@@ -110,8 +110,11 @@ The keyed SpiralDB adapter requests only the physical columns needed for the
 projection and its predicates. An exact load uses the database record key and checks the row's
 context. Listing and loading read only committed entries, including when the
 table has never been created. They perform no flush, table creation, or metadata
-write against repository storage. A failed flush can be retried by publishing the
-same job to the same name. The table is created by the first successful insert.
+write against repository storage. After a flush attempt, the writer withdraws
+its candidate from the pending queue if it is still there and checks committed
+storage for the outcome. Publishing the same job to the same name on the same
+repository instance restages a failed candidate with its original saved text
+and metadata. The table is created by the first successful insert.
 Reconstructing the job's own bindings follows `PipelineJob.load` and can create
 a missing local Delta directory (ITL-1967). Publish reads the
 highest version for the name, adds one row through the database protocol, and
@@ -170,8 +173,9 @@ identities, database bindings, and saved run state.
 
 Hash the canonical saved document. Parse the same JSON text stored in
 `saved_job`, remove `orcapod_version` at the job and embedded blueprint levels, and
-remove `run.run_id` and `run.expected_rows`. Retain both file format versions, the
-rest of the blueprint and bindings, and `run.status`, `run.unbound_sources` and
+remove `run.run_id`, `run.expected_rows`, `run.status`, and `run.unbound_sources`.
+Retain both file format versions, the rest of the blueprint, all bindings
+(including `bindings.database` and `bindings.result_database`), and
 `run.node_job_content_hashes`. Sort the blueprint's edge pairs, which describe
 connectivity. Preserve arrays carrying declared argument, schema or key order.
 Use `hashing.labelled_hash.canonical_json` so mapping insertion order and JSON
@@ -192,8 +196,10 @@ An explicitly named in-memory source can change its rows while keeping its sourc
 and node identities, so those row changes alone keep the same publication.
 Switching between in-memory database
 objects with identical saved configurations is indistinguishable to the saved
-form. Changes confined to the advisory fields above, runtime-only state outside
-the file, or the timestamp the repository assigns should leave the version alone.
+form. A pending job becoming complete keeps its publication version when the
+saved bindings and node identities still match. Changes confined to the omitted
+run fields, runtime-only state outside the file, or the repository's timestamp
+leave the version alone.
 
 The algorithm declares `PIPELINE_JSON_HASH_LABEL = "pipeline_json_v1"`
 in `orcapod.pipeline.repository`, beside `_publication_hash`. Its digest is

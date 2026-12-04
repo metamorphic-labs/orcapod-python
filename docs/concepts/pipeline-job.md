@@ -701,7 +701,8 @@ publication = repository.publish(
 )
 
 reader = PipelineRepository(repository_database)
-print([(entry.name, entry.version) for entry in reader.list_pipelines()])
+entries = reader.list_pipelines(prefix=("examples", "daily"))
+print([(entry.name, entry.version) for entry in entries])
 # [(('examples', 'daily'), 1)]
 
 published_job = reader.load(publication.name, ver=publication.version, database=database)
@@ -717,8 +718,10 @@ to create the next version. If the job matches the latest publication's
 whole-job hash, `publish` returns that publication with its original metadata.
 Use `list_versions(name)` for the history and `load(name, ver=...)` for a
 specific version. Omitting `ver` loads the latest version.
-Publishing saves the job's recorded bindings and identities. Changes to input
-rows that leave the saved job's identities unchanged keep the same version.
+Publishing hashes the job's recorded bindings and node identities, including
+its database locations. A change confined to the run ID, status, unbound-source
+list, or advisory row counts keeps the same version. Changes to input rows that
+leave the saved job's identities unchanged also keep the same version.
 
 `list_pipelines(prefix=("measurements",))` matches whole leading name components.
 A string such as `"bmi"` is equivalent to the one-component tuple `("bmi",)`.
@@ -733,6 +736,8 @@ If both reach the commit step, `publish` verifies the committed version.
 It returns the stored entry for identical saved snapshots and raises
 `PipelinePublicationConflictError` if a different snapshot won. The losing
 writer can retry to publish against the current version.
+If a flush fails before committing, retry the same publication on the same
+repository instance to reuse its original saved text and publication metadata.
 
 List and load use read-only operations on committed entries in the repository's
 own storage. For SpiralDB, a viewer opens the repository with
