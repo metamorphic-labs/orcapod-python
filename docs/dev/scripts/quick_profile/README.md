@@ -23,9 +23,15 @@ The file/function inventory is in `tests/quick_inventory.py`. Alignment pairs
 scenario, input order, orchestrator entry point, completion order, store, and
 read view. Keep the reversed duplicate-key sentinel on both stores. Schema
 prediction pairs step, column pairs, configuration, tag mode, orchestrator and
-row state, with explicit all-info sentinels for joins and aggregation. Array
+row state, with explicit all-info sentinels for joins and aggregation.
+The row and batch channel matrices keep a named set that executes every
+operator kind, including tied, nullable and exact-value sentinels. Array
 normalization pairs source type, operator and row state. The order-invariance
 registry retains actual executions of the source and operator kinds.
+Keep every executable documentation page. The standalone site generator
+tests stay full-profile alongside the separate CI site build. Serialized
+job readback keeps mixed restored sources, explicit rebinding, equal-hash
+rebinding and compile/load-only cases in quick mode.
 Connector coverage uses a local S3 smoke, a fake keyed service, and real
 in-memory, local Delta and SQLite stores. Live PostgreSQL and keyed service
 tests require their respective CI environments.

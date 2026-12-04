@@ -4,11 +4,16 @@ Keep the separate locked hash contract whole. Keep service-specific tests in
 their own jobs and use local connector and persisted-readback smoke cases here.
 """
 
-QUICK_TREES = ("tests/test_docs/",)
 QUICK_FILES = frozenset(
     """
     tests/test_changelog_fragments.py
     tests/test_design_issues.py
+    tests/test_docs/test_api_reference.py
+    tests/test_docs/test_doc_samples.py
+    tests/test_docs/test_polars_filter_mentions.py
+    tests/test_docs/test_provenance_diagrams.py
+    tests/test_docs/test_rerun_computes_nothing.py
+    tests/test_docs/test_workshop_data.py
     tests/test_dev_scripts/test_quick_profile.py
     tests/test_package_exports.py
     tests/test_orcapod_config.py
@@ -104,5 +109,10 @@ SHARED_GRIDS = {
         "config",
         "tag_only",
     ),
-    "tests/test_core/operators/test_record_batch_execution.py": ("case", "layout"),
 }
+
+
+# The output configuration toggles the same groups of columns for each step.
+# Run the whole configuration axis on these paths and two boundary
+# configurations per other step. Both retain empty and populated readbacks.
+SCHEMA_CONFIGURATION_STEPS = frozenset({"join", "batch", "group_by", "function_pod"})

@@ -11,7 +11,7 @@ import pytest
 from tests.quick_inventory import (
     QUICK_FILES,
     QUICK_FUNCTIONS,
-    QUICK_TREES,
+    SCHEMA_CONFIGURATION_STEPS,
     SHARED_GRIDS,
 )
 
@@ -120,9 +120,7 @@ def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool 
 
 
 def _in_inventory(path: str) -> bool:
-    return (
-        path in QUICK_FILES or path in QUICK_FUNCTIONS or path.startswith(QUICK_TREES)
-    )
+    return path in QUICK_FILES or path in QUICK_FUNCTIONS
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -163,6 +161,9 @@ def pytest_collection_modifyitems(
         )
         if len(axes) < 3:
             continue
+        if {"step", "config"} <= set(axes):
+            grid, excluded = _schema_configuration_cases(grid)
+            deselected.extend(excluded)
         selected = set(
             pairwise(
                 grid,
@@ -179,6 +180,24 @@ def pytest_collection_modifyitems(
     for item in items:
         item.add_marker(pytest.mark.quick)
     config.hook.pytest_deselected(items=deselected)
+
+
+def _schema_configuration_cases(
+    grid: list[pytest.Function],
+) -> tuple[list[pytest.Function], list[pytest.Function]]:
+    """Keep each step's default and all-info paths and all flags on key steps."""
+    selected: list[pytest.Function] = []
+    excluded: list[pytest.Function] = []
+    for item in grid:
+        params = item.callspec.params
+        if params["step"] in SCHEMA_CONFIGURATION_STEPS or params["config"] in {
+            "default",
+            "all_info",
+        }:
+            selected.append(item)
+        else:
+            excluded.append(item)
+    return selected, excluded
 
 
 def pytest_report_header(config: pytest.Config) -> str:
