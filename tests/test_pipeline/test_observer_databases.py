@@ -17,6 +17,7 @@ from orcapod.databases import (
     ExtensionAwareDatabase,
     InMemoryArrowDatabase,
     NoOpArrowDatabase,
+    SpiralDatabase,
     SpiralDBKeyedConnector,
     SQLiteConnector,
 )
@@ -367,7 +368,21 @@ def test_other_databases_are_accepted(
     assert capture_install.call_count == int(observer_class is LoggingObserver)
 
 
-def test_every_database_class_exported_from_orcapod_databases_is_classified() -> None:
+@pytest.mark.parametrize("observer_class", _OBSERVERS)
+def test_spiral_database_factory_is_refused_at_observer_setup(
+    observer_class: type[StatusObserver] | type[LoggingObserver],
+    tmp_path: Path,
+    capture_install: Mock,
+) -> None:
+    with fake_spiral_sdk.install(tmp_path / "spiral"):
+        database = SpiralDatabase("p", "d")
+        with pytest.raises(SpiralDBObserverNotSupportedError, match=_REFUSAL):
+            _ = observer_class(database)
+
+    capture_install.assert_not_called()
+
+
+def test_every_database_export_from_orcapod_databases_is_classified() -> None:
     """Require an explicit classification for names exported through ``__all__``."""
     assert set(databases.__all__) == {
         # Roots kept as-is by the observer check.
@@ -377,6 +392,8 @@ def test_every_database_class_exported_from_orcapod_databases_is_classified() ->
         # The wrapper is unwrapped, then the connector decides the result.
         "ExtensionAwareDatabase",
         "ConnectorArrowDatabase",
+        # The factory returns a keyed connector database, refused at setup.
+        "SpiralDatabase",
         # Connectors: SpiralDB is refused; SQLite and PostgreSQL pass.
         "SpiralDBKeyedConnector",
         "SQLiteConnector",
