@@ -131,7 +131,10 @@ independent slot for each job.
 Pass `read_only=True` to `PipelineJob.load()` to inspect stored results without the
 original function code or source data. This provisional option warns when first used
 in a process. The view refuses `run()` and `run_async()`, including load-only runs.
-Opening the view and reading from it make no writes to any database table.
+Opening the view and reading from it make no writes to any database table. If the
+job was saved with a separate result database, pass it as `result_database=` to
+read those function results. Without that argument the function results are
+unavailable.
 
 ```python
 from pathlib import Path
@@ -787,15 +790,19 @@ own storage. For SpiralDB, a viewer opens the repository with
 
 Load only publications from publishers you would trust to give you a saved job
 file. As with `PipelineJob.load`, loading a publication reconstructs its saved
-database bindings under the reader's authority. For example, opening a saved
-local Delta binding can create its missing directory (ITL-1967).
+database bindings under the reader's authority. When reopening the job's
+`database` or `result_database` binding from a saved local Delta configuration,
+the root directory must already exist. If the directory is missing, loading logs a
+warning and leaves that binding unresolved.
 
 A loaded job can run in `load_only=True` mode, and nodes with stored results
 expose them through their stored views without importing the original function
 modules.
 Pass `read_only=True` with either the latest or a pinned version to get a
 provisional `SourceOnlyPipelineJob` with stored sources, saved labels, and
-the reasons other nodes are unavailable.
+the reasons other nodes are unavailable. To read function results from a saved
+separate result database, pass `result_database=` or load from a keyed SpiralDB
+repository whose database matches the saved result binding.
 
 ## How it connects to other concepts
 

@@ -2372,6 +2372,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         cannot be rebuilt for another reason (a moved file) is logged as a
         warning. Neither affects reading the other nodes. A subsequent save
         preserves the unresolved source configurations and the original run record.
+        Saved local Delta database bindings require existing root directories.
+        A missing root leaves the binding unresolved and logs a warning.
 
         Args:
             path: Path to the JSON file produced by ``save()``.
@@ -2384,15 +2386,16 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 database (ITL-1408), required when the file names a connector
                 database. When provided, it is used whatever the file
                 says, except that when the saved and the given databases are both
-                SpiralDB, their modes (writable or plain) must match. Otherwise the one the file names is rebuilt from its saved
-                configuration, as the job's database is; a file that names none
-                keeps the results in the job's database (``<name>/_result``). When
-                the file names one that cannot be rebuilt, the function nodes get no
-                database (a warning says what to pass) rather than the job's own
-                ``_result`` location, which holds none of their results.
+                SpiralDB, their modes (writable or plain) must match. By default,
+                the separate database is rebuilt from its saved configuration.
+                A file that names none keeps the results in the job's database
+                (``<name>/_result``). If the named database cannot be rebuilt, a
+                warning is logged and the function results are unavailable.
             read_only: Open the provisional stored source view without restoring
-                original source bindings or operator implementations. Opening the
-                view and reading its sources make no writes to database tables.
+                original source bindings or operator implementations. A saved
+                separate result database requires an explicit ``result_database``
+                to expose its function results. Opening the view and reading its
+                sources make no writes to database tables.
 
         Returns:
             A ``PipelineJob`` by default, or a ``SourceOnlyPipelineJob`` when
@@ -2477,6 +2480,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             check_source_config_binding,
             require_current_format,
             require_tag_only_columns,
+            resolve_database_from_config,
             reuse_repository_database,
             resolve_source_from_config,
             saved_connector_kind,
@@ -2699,11 +2703,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             store_config = bindings.get("database")
             if store_config:
                 try:
-                    from orcapod.pipeline.serialization import (
-                        resolve_database_from_config,
+                    effective_database = resolve_database_from_config(
+                        store_config, create_base_path=False
                     )
-
-                    effective_database = resolve_database_from_config(store_config)
                 except Exception as exc:
                     unresolved_database = store_config
                     # The exception's type, never its text (ITL-1391).
@@ -2726,7 +2728,12 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         unresolved_result_database: dict[str, Any] | None = None
         if effective_result_database is None:
             result_config = data.get("bindings", {}).get("result_database")
-            if result_config and result_config.get("type") == "in_memory":
+            if result_config is not None and not isinstance(result_config, dict):
+                raise ValueError(f"{path}: bindings.result_database must be an object.")
+            if result_config and read_only:
+                # The function nodes need a live handle to their separate store.
+                unresolved_result_database = result_config
+            elif result_config and result_config.get("type") == "in_memory":
                 # An in-memory database holds nothing once its process ended: a new
                 # one would be empty, so it is not available, as a connector is not.
                 unresolved_result_database = result_config
@@ -2739,12 +2746,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 )
             elif result_config:
                 try:
-                    from orcapod.pipeline.serialization import (
-                        resolve_database_from_config,
-                    )
-
                     effective_result_database = resolve_database_from_config(
-                        result_config
+                        result_config, create_base_path=False
                     )
                 except Exception as exc:
                     unresolved_result_database = result_config

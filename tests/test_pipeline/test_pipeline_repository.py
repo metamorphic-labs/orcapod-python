@@ -32,7 +32,7 @@ from orcapod.databases import (
     SQLiteConnector,
 )
 from orcapod.pipeline.repository import PIPELINE_JSON_HASH_LABEL
-from orcapod.pipeline.serialization import reuse_repository_database
+from orcapod.pipeline.serialization import LoadStatus, reuse_repository_database
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.sources import DictSource
 from tests.test_databases import fake_spiral_sdk
@@ -339,6 +339,112 @@ def test_spiral_identity_changes_are_refused(tmp_path: Path) -> None:
             database.at("different"),
         ):
             assert reuse_repository_database(saved, different) is None
+
+
+def test_read_only_rejects_non_object_result_database(tmp_path: Path) -> None:
+    database = InMemoryArrowDatabase()
+    job = _run_job(
+        "daily", database, 10, result_database=InMemoryArrowDatabase(), run=False
+    )
+    saved = tmp_path / "job.json"
+    job.save(saved)
+    document = json.loads(saved.read_text())
+    document["bindings"]["result_database"] = ["malformed"]
+    saved.write_text(json.dumps(document))
+
+    with pytest.raises(ValueError, match=r"bindings\.result_database"):
+        PipelineJob.load(saved, database, read_only=True)
+
+    assert isinstance(
+        PipelineJob.load(saved, database, result_database=database, read_only=True),
+        SourceOnlyPipelineJob,
+    )
+
+
+@pytest.mark.parametrize("loader", ["file", "repository"])
+@pytest.mark.parametrize("binding", ["database", "result_database"])
+@pytest.mark.parametrize("read_only", [False, True])
+def test_load_saved_delta_binding(
+    tmp_path: Path,
+    loader: str,
+    binding: str,
+    read_only: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    root = tmp_path / "results"
+    delta = DeltaTableDatabase(root)
+    separate = binding == "result_database"
+    database = InMemoryArrowDatabase() if separate else delta
+    job = _run_job(
+        "daily",
+        database,
+        10,
+        reverse_layout=separate,
+        result_database=delta if separate else None,
+    )
+    saved = tmp_path / "job.json"
+    job.save(saved)
+    repository = PipelineRepository(InMemoryArrowDatabase())
+    publication = repository.publish(job)
+
+    def load(
+        *,
+        database_override: ArrowDatabaseProtocol | None = None,
+        result_database: ArrowDatabaseProtocol | None = None,
+    ) -> PipelineJob | SourceOnlyPipelineJob:
+        given = database if separate else database_override
+        if loader == "file":
+            return PipelineJob.load(
+                saved, given, result_database=result_database, read_only=read_only
+            )
+        return repository.load(
+            publication.name,
+            ver=publication.version,
+            database=given,
+            result_database=result_database,
+            read_only=read_only,
+        )
+
+    if read_only and separate:
+        with patch.object(
+            DeltaTableDatabase, "from_config", wraps=DeltaTableDatabase.from_config
+        ) as rebuild:
+            loaded = load()
+        rebuild.assert_not_called()
+    else:
+        loaded = load()
+    if read_only:
+        assert isinstance(loaded, SourceOnlyPipelineJob)
+        if separate:
+            assert "total" in loaded.unavailable
+            loaded = load(result_database=delta)
+            assert isinstance(loaded, SourceOnlyPipelineJob)
+        assert loaded.nodes["total"].as_table().sort_by("trial")[
+            "total"
+        ].to_pylist() == [11, 12]
+    else:
+        assert isinstance(loaded, PipelineJob)
+        assert _totals(loaded) == [11, 12]
+
+    root.rename(tmp_path / "moved")
+    caplog.clear()
+    loaded = load()
+    assert not root.exists()
+    if read_only:
+        assert isinstance(loaded, SourceOnlyPipelineJob)
+        assert "total" in loaded.unavailable
+        if separate:
+            assert "bindings.result_database" not in caplog.text
+    else:
+        assert isinstance(loaded, PipelineJob)
+        assert f"bindings.{binding}" in caplog.text
+        assert "ValueError" in caplog.text
+        assert loaded.nodes["total"].load_status is LoadStatus.UNAVAILABLE
+
+    if not separate:
+        # An explicit database can still be scoped after its directory is moved.
+        load(database_override=delta)
+        assert not root.exists()
 
 
 def test_publish_under_multiple_names_preserves_job_name_and_saved_text(

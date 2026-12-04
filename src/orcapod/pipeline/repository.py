@@ -415,6 +415,9 @@ class PipelineRepository:
             name: Pipeline name as a string or tuple of name components.
             ver: Publication to load. Defaults to the latest version.
             read_only: Open the provisional stored source view of the job.
+                Function results in a saved separate database require a live
+                handle, either an explicit ``result_database`` or a matching
+                keyed SpiralDB repository database.
             database: Optional override for the job's database binding.
             result_database: Optional override for the job's result database binding.
 

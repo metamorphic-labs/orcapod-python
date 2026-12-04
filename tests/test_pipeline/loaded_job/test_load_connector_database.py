@@ -447,7 +447,8 @@ def test_a_failed_delta_rebuild_logs_the_slot_kind_and_exception_type_only(
         path.write_text(json.dumps(changed))
         caplog.clear()
 
-        def refuse(config: dict[str, Any]) -> Any:
+        def refuse(config: dict[str, Any], *, create_base_path: bool) -> Any:
+            assert not create_base_path
             raise OSError(f"cannot open {config}")
 
         with ExitStack() as stack:
