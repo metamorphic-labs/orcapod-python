@@ -105,7 +105,7 @@ def test_read_only_saved_nodes(
     saved = tmp_path / "job.json"
     job.save(saved)
 
-    kwargs = {} if kind == "delta" else {"database": database}
+    override_database = None if kind == "delta" else database
     with ExitStack() as read_only:
         for method in ("add_record", "add_records", "flush"):
             _ = read_only.enter_context(
@@ -132,7 +132,10 @@ def test_read_only_saved_nodes(
                 )
             ]
             view = PipelineJob.load(
-                saved, result_database=result_database, read_only=True, **kwargs
+                saved,
+                override_database,
+                result_database=result_database,
+                read_only=True,
             )
             for factory in factories:
                 factory.assert_not_called()
@@ -166,7 +169,7 @@ def test_read_only_saved_nodes(
         _ = view.nodes["unknown"]
     assert exc.value.args == ("unknown",)
 
-    loaded = PipelineJob.load(saved, result_database=result_database, **kwargs)
+    loaded = PipelineJob.load(saved, override_database, result_database=result_database)
     assert loaded.nodes["cached"].as_table().num_rows == 0
     assert _table(loaded.nodes["cached"].as_source()).num_rows == 2
     with pytest.raises(RuntimeError, match="source-only pipeline job cannot run"):
@@ -274,7 +277,7 @@ def test_read_only_in_fresh_process_without_code_or_source(
     job.save(saved)
     expected = _table(job.nodes["summary"].as_source())
     reference = tmp_path / "expected.arrow"
-    with pa.ipc.new_file(reference, expected.schema) as writer:
+    with pa.ipc.new_file(str(reference), expected.schema) as writer:
         writer.write_table(expected)
 
     module_path.unlink()

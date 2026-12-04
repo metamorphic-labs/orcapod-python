@@ -417,8 +417,6 @@ class DerivedSource(RootSource):
         source_id: str | None = None,
         tags_as_data: Mapping[str, str] | None = None,
         record_id_columns: str | Collection[str] | None = None,
-        *,
-        _source_only: bool = False,
         **kwargs: Any,
     ) -> None:
         from orcapod.core.nodes.staleness import RunHoldingNode
@@ -427,6 +425,7 @@ class DerivedSource(RootSource):
         # A direct constructor call can also take a job node. The two as_source
         # methods explicitly identify their route.
         route: TagsAsDataRoute = kwargs.pop("_tags_as_data_route", "DerivedSource")
+        source_only = bool(kwargs.pop("_source_only", False))
         key_columns = normalize_record_id_columns(record_id_columns)
         if tags_as_data is None:
             if isinstance(origin, RootSource):
@@ -464,7 +463,7 @@ class DerivedSource(RootSource):
         if self._tags_as_data:
             warn_provisional_tags_as_data(route)
         self._origin = origin
-        self._source_only = _source_only
+        self._source_only = source_only
         self._record_id_columns = key_columns
         self._key_columns = key_columns or ()
         self._cached_stream: ArrowTableStream | None = None
