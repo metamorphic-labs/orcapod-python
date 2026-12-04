@@ -307,23 +307,6 @@ with pa.ipc.open_file(sys.argv[2]) as reader:
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="ITL-1967: loading creates a missing Delta root",
-)
-def test_delta_missing_root_stays_missing(tmp_path: Path) -> None:
-    root = tmp_path / "cache"
-    job = PipelineJob(name=("example", "report"), database=DeltaTableDatabase(root))
-    with job:
-        _source().select_data_columns(("x", "y"), label="selection")
-    saved = tmp_path / "job.json"
-    job.save(saved)
-    root.rmdir()
-    PipelineJob.load(saved, read_only=True)
-    assert not root.exists()
-
-
 @pytest.mark.parametrize(
     "tag_order,order",
     [

@@ -418,7 +418,9 @@ class PipelineRepository:
         Args:
             name: Pipeline name as a string or tuple of name components.
             ver: Publication to load. Defaults to the latest version.
-            read_only: Open the provisional stored source view of the job.
+            read_only: Open the provisional stored source view of the job. A
+                saved separate result database requires an explicit
+                ``result_database`` to expose its function results.
             database: Optional override for the job's database binding.
             result_database: Optional override for the job's result database binding.
 
