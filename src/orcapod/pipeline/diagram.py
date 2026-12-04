@@ -138,29 +138,36 @@ def _node_detail(node: Any, operator_type: type | None) -> str:
         )
     else:
         name = getattr(getattr(node, "producer", None), "label", None)
+    return _producer_detail(node.label, name)
+
+
+def _producer_detail(label: str, name: object) -> str:
+    """Show a producer's name when it adds information beyond the node label."""
     if not isinstance(name, str):
         return ""
     # A label that is the name, numbered when several steps share it
     # (``SelectDataColumns_2``), says it already.
-    label: str = node.label
     numbered = label.startswith(f"{name}_") and label[len(name) + 1 :].isdigit()
     return "" if label == name or numbered else name
 
 
-def _operator_type(node: Any, *, saved: bool) -> type | None:
-    """Read an operator's class without reconstructing a saved operator."""
+def _saved_operator_name(node: Any) -> str:
+    """Read the operator name written in the saved node descriptor."""
+    config = node._descriptor.get("operator_config")
+    name = config.get("class_name") if isinstance(config, dict) else None
+    return name if isinstance(name, str) else ""
+
+
+def _operator_type(node: Any, *, saved_name: str | None) -> type | None:
+    """Find the operator class so the diagram can read its static edge roles."""
     if node.node_type != "operator":
         return None
-    if (producer := getattr(node, "producer", None)) is not None:
-        return type(producer)
-    if saved:
+    if saved_name is not None:
         from orcapod.pipeline.serialization import OPERATOR_REGISTRY
 
-        config = node._descriptor.get("operator_config")
-        name = config.get("class_name") if isinstance(config, dict) else None
-        if isinstance(name, str):
-            return OPERATOR_REGISTRY.get(name)
-    return None
+        return OPERATOR_REGISTRY.get(saved_name)
+    producer = getattr(node, "producer", None)
+    return None if producer is None else type(producer)
 
 
 def _collapsible(operator_type: type | None) -> bool:
@@ -434,8 +441,17 @@ def _build_model(
         names.sort()
 
     label_of = {id(node): label for label, node in by_label.items()}
+    saved_operator_names = (
+        {}
+        if read_only is None
+        else {
+            label: _saved_operator_name(node)
+            for label, node in by_label.items()
+            if node.node_type == "operator"
+        }
+    )
     operator_types = {
-        label: _operator_type(node, saved=read_only is not None)
+        label: _operator_type(node, saved_name=saved_operator_names.get(label))
         for label, node in by_label.items()
     }
     roles = {
@@ -502,7 +518,7 @@ def _build_model(
                 by_label[label], (statuses[upstream] for upstream in preds[label])
             )
 
-    source_names = node_display_names(by_label.values())
+    source_names = node_display_names(by_label.values()) if read_only is None else {}
     nodes: list[_Node] = []
     for label in shown:
         node = by_label[label]
@@ -521,11 +537,12 @@ def _build_model(
         if saved_schemas is None:
             try:
                 tag_schema, data_schema = node.output_schema()
-                tags, data = schema_pairs(tag_schema), schema_pairs(data_schema)
             except ValueError as error:
                 # A live schema can be unavailable when a saved type cannot be restored.
                 tags, data = (), ()
                 facts = (*facts, ("schema", f"not available: {error}"))
+            else:
+                tags, data = schema_pairs(tag_schema), schema_pairs(data_schema)
         else:
             schema = saved_schemas.get(label)
             tags, data = ((), ()) if schema is None else (schema.tags, schema.data)
@@ -542,11 +559,12 @@ def _build_model(
         steps = list(dict.fromkeys(folded_into.get(label, [])))
         if steps:
             facts = (*facts, ("folded steps", ", ".join(steps)))
-        detail = (
-            source_details.get(label, "")
-            if read_only is not None and node.node_type == "source"
-            else _node_detail(node, operator_type)
-        )
+        if read_only is None:
+            detail = _node_detail(node, operator_type)
+        elif node.node_type == "source":
+            detail = source_details.get(label, "")
+        else:
+            detail = _producer_detail(label, saved_operator_names.get(label))
         layout_status = ""
         if read_only is not None and highlight is None:
             # Reserve the same space as a freshly loaded job. These labels are

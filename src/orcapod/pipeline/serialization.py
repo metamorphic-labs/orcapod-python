@@ -558,8 +558,19 @@ def saved_source_kind(config: Any) -> str:
     return "unknown source kind"
 
 
+_SAVED_SOURCE_DISPLAY_NAMES = {
+    "cached": "CachedSource",
+    "csv": "CSVSource",
+    "delta_table": "DeltaTableSource",
+    "derived": "DerivedSource",
+    "postgresql_table": "PostgreSQLTableSource",
+    "spiraldb_table": "SpiralDBTableSource",
+    "sqlite_table": "SQLiteTableSource",
+}
+
+
 def saved_source_display_class(config: dict[str, Any]) -> str:
-    """Name a source that its saved configuration can describe for reconstruction."""
+    """Name a reconstructible source from its saved kind, without inspecting its class."""
     kind = config.get("source_type")
     if not isinstance(kind, str) or kind in {
         "dict",
@@ -572,9 +583,8 @@ def saved_source_display_class(config: dict[str, Any]) -> str:
         origin = config.get("origin")
         if not isinstance(origin, dict) or not saved_source_display_class(origin):
             return ""
-    source_class = SOURCE_REGISTRY.get(kind)
     return (
-        "" if source_class is None else type.__getattribute__(source_class, "__name__")
+        _SAVED_SOURCE_DISPLAY_NAMES.get(kind, kind) if kind in SOURCE_REGISTRY else ""
     )
 
 

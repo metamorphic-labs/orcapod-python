@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import dataclasses
 from pathlib import Path
+from typing import Any, Never
 
 import pytest
 
 from orcapod import PipelineJob, function_pod
 from orcapod.databases import InMemoryArrowDatabase
-from orcapod.operators import SemiJoin
+from orcapod.operators import SelectDataColumns, SemiJoin
+from orcapod.pipeline import diagram as diagram_module
 from orcapod.pipeline.diagram import Direction
+from orcapod.pipeline.serialization import OPERATOR_REGISTRY, SOURCE_REGISTRY
 from orcapod.pipeline.source_only_job import SourceOnlyPipelineJob
 from orcapod.sources import CSVSource, DictSource
 from orcapod.types import CacheMode
@@ -176,3 +179,94 @@ def test_default_diagrams_have_the_same_geometry(
     normal = PipelineJob.load(path, db)
     view = PipelineJob.load(path, db, read_only=True)
     assert _geometry(view.diagram()) == _geometry(normal.diagram())
+
+
+def test_registered_operator_class_descriptor_does_not_run_during_display(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    touched: list[str] = []
+
+    class Naming(type(SelectDataColumns)):
+        @property
+        def __name__(cls) -> str:  # pyright: ignore[reportIncompatibleVariableOverride]  # intentionally replace the name with a descriptor
+            touched.append("operator name")
+            return "LiveSelect"
+
+    class ReviewSelect(SelectDataColumns, metaclass=Naming):
+        def to_config(self) -> dict[str, Any]:
+            return {**super().to_config(), "class_name": "ReviewSelect"}
+
+    monkeypatch.setitem(OPERATOR_REGISTRY, "ReviewSelect", ReviewSelect)
+    db = InMemoryArrowDatabase()
+    job = PipelineJob("report", database=db)
+    with job:
+        source = DictSource(
+            [{"unit": "a", "trial": 1, "x": 7, "y": 3}],
+            source_id="input",
+            tag_columns=["unit", "trial"],
+            tag_only_columns=True,
+        )
+        selected = ReviewSelect(("x", "y"), label="chosen")(source)
+        _ = summarize.pod(selected, label="summary")
+    assert job.run().ok
+    path = tmp_path / "job.json"
+    job.save(path)
+    view = PipelineJob.load(path, db, read_only=True)
+    touched.clear()
+    diagram = view.diagram()
+    bundle = view._repr_mimebundle_()
+    folded = view.diagram(collapse=True)
+    assert touched == []
+    assert "chosen (operator · ReviewSelect)" in diagram.to_text()
+    assert bundle["text/plain"] == diagram.to_text()
+    assert "chosen" not in {node["label"] for node in folded.to_dict()["nodes"]}
+
+
+def test_registered_source_class_descriptor_does_not_run_during_display(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = tmp_path / "measurements.csv"
+    data.write_text("unit,trial,x,y\na,1,7,3\n")
+    db = InMemoryArrowDatabase()
+    job = PipelineJob("report", database=db)
+    with job:
+        source = CSVSource(
+            data,
+            source_id="input",
+            tag_columns=["unit", "trial"],
+            tag_only_columns=True,
+        )
+        _ = summarize.pod(source, label="summary")
+    assert job.run().ok
+    path = tmp_path / "job.json"
+    job.save(path)
+    touched: list[str] = []
+
+    class Naming(type(CSVSource)):
+        @property
+        def __name__(cls) -> str:  # pyright: ignore[reportIncompatibleVariableOverride]  # intentionally replace the name with a descriptor
+            touched.append("source name")
+            return "ReviewCSV"
+
+    class ReviewCSV(CSVSource, metaclass=Naming):
+        pass
+
+    monkeypatch.setitem(SOURCE_REGISTRY, "csv", ReviewCSV)
+    view = PipelineJob.load(path, db, read_only=True)
+    bundle = view._repr_mimebundle_()
+    assert touched == []
+    assert "input (source · CSVSource)" in bundle["text/plain"]
+
+
+def test_normal_job_diagram_preserves_schema_formatter_errors(
+    saved_job: tuple[Path, InMemoryArrowDatabase], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, db = saved_job
+    normal = PipelineJob.load(path, db)
+
+    def fail(_schema: object) -> Never:
+        raise ValueError("schema formatter failed")
+
+    monkeypatch.setattr(diagram_module, "schema_pairs", fail)
+    with pytest.raises(ValueError, match="schema formatter failed"):
+        _ = normal.diagram()
