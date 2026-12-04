@@ -13,6 +13,7 @@ from .repository import (
     PipelineRepository,
 )
 from .run_summary import NodeRunSummary, RunSummary
+from .source_only_job import SourceOnlyPipelineJob
 from .serialization import (
     LoadStatus,
     PIPELINE_FORMAT_VERSION,
@@ -41,6 +42,7 @@ __all__ = [
     "PipelinePublicationConflictError",
     "PipelineRepository",
     "RunSummary",
+    "SourceOnlyPipelineJob",
     "StatusObserver",
     "SyncPipelineOrchestrator",
 ]

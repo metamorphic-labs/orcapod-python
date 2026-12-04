@@ -605,12 +605,16 @@ class OperatorNodeBase(StreamBase):
         isolated = isolating_identity_hashes()
         if not isolated and self._node_identity_path_cache is not None:
             return self._node_identity_path_cache
-        # Hashes inside a path are bare hex digests: a label never enters a name.
-        path = self.node_uri + (f"schema:{self.pipeline_hash().to_hex()}",)
-        if self._table_scope != "pipeline_hash":
-            return path + (f"instance:{self.content_hash().to_hex()}",)
-        if not isolated:
+        path = self._identity_path_from_hashes()
+        if self._table_scope == "pipeline_hash" and not isolated:
             self._node_identity_path_cache = path
+        return path
+
+    def _identity_path_from_hashes(self) -> tuple[str, ...]:
+        """Build a table path from the URI, scope and live or saved hashes."""
+        path = self.node_uri + (f"schema:{self.pipeline_hash().to_hex()}",)
+        if self._table_scope == "content_hash":
+            return path + (f"instance:{self.content_hash().to_hex()}",)
         return path
 
     @property
@@ -1160,6 +1164,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         databases: dict[str, Any],
         job_content_hash: str | None = None,
         expected_row_count: int | None = None,
+        *,
+        restore_cache_path: bool = False,
     ) -> OperatorJobNode:
         """Construct an OperatorJobNode from a serialized descriptor.
 
@@ -1184,6 +1190,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 the job was saved, from the job file's optional ``run.expected_rows``;
                 ``None`` when not recorded. Advisory: a read returns what the database
                 holds and only warns (``OrcapodDatabaseContentWarning``) when it differs.
+            restore_cache_path: Derive the cache path from saved hashes for a source-only
+                load that skips reconstructing the operator.
 
         Returns:
             A new ``OperatorJobNode`` instance.
@@ -1280,6 +1288,13 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         node._stored_node_uri = tuple(descriptor.get("node_uri") or [])
         node._table_scope = table_scope
         node._node_identity_path_cache = None
+
+        if (
+            restore_cache_path
+            and not node._stored_pipeline_path
+            and job_content_hash is not None
+        ):
+            node._stored_pipeline_path = node._identity_path_from_hashes()
 
         # Determine load status based on DB availability and cache mode.
         # An uncached operator (cache_mode=OFF) never writes records to the
@@ -2423,6 +2438,22 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
     # ------------------------------------------------------------------
     # DerivedSource
     # ------------------------------------------------------------------
+
+    def _stored_source_schema(self) -> "pa.Schema | None":
+        """Inspect stored field metadata without fetching the operator's rows."""
+        if self._pipeline_database is None:
+            return None
+        return self._pipeline_database.get_table_schema(self._stored_table_path)
+
+    def _stored_source_unavailable_reason(self) -> str | None:
+        """Return why the node cannot present a stored source, without reading rows."""
+        if self._pipeline_database is None:
+            return "no pipeline database binding is available"
+        if self._saved_run_content_hash is None:
+            return "no cache key was saved for the operator"
+        if not self._pipeline_database.table_exists(self._stored_table_path):
+            return "no cache table exists for the saved operator"
+        return None
 
     def as_source(
         self,

@@ -40,6 +40,7 @@ from .pipeline import (
     PipelinePublication,
     PipelinePublicationConflictError,
     PipelineRepository,
+    SourceOnlyPipelineJob,
 )
 
 # Subpackage re-exports for clean public API
@@ -108,6 +109,7 @@ __all__ = [
     "PipelinePublication",
     "PipelinePublicationConflictError",
     "PipelineRepository",
+    "SourceOnlyPipelineJob",
     "discover_function_results",
     "SourceNode",
     "databases",

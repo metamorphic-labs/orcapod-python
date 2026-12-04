@@ -451,7 +451,7 @@ test session with `-p tests.test_hashing.hash_site_trace`.
 |---|---|
 | function `uri` (output-schema digest) | `core/data_function.py:function_output_schema_hash` |
 | operator `uri` | `core/operators/static_output_pod.py:StaticOutputOperatorPod.uri` |
-| `schema:` / `instance:` / `node:` path components | `core/nodes/function_node.py:FunctionNodeBase.node_identity_path`, `core/nodes/operator_node.py:OperatorNodeBase.node_identity_path`, `side_effects.py:SideEffectJobNode.attach_databases`, `core/sources/cached_source.py:CachedSource._unversioned_cache_path` |
+| `schema:` / `instance:` / `node:` path components | `core/nodes/function_node.py:FunctionNodeBase.node_identity_path`, `core/nodes/operator_node.py:OperatorNodeBase._identity_path_from_hashes`, `side_effects.py:SideEffectJobNode.attach_databases`, `core/sources/cached_source.py:CachedSource._unversioned_cache_path` |
 | listed function pipeline table's `schema:` and `instance:` components | `core/sources/discovery.py:_pipeline_path`, `core/sources/discovery.py:_pipeline_records_by_node`, `core/sources/discovery.py:_entry` |
 | `tag_copies_<hex>` path component for an explicit source cache (semantic hash of the sorted tag-copy pairs) | `core/sources/cached_source.py:CachedSource._cache_table_base_path` |
 | implicit source-node slot names for streams with no source name | `core/nodes/source_node.py:slot_name_for` |

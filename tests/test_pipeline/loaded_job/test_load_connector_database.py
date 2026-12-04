@@ -166,11 +166,14 @@ def test_load_refuses_the_retired_connector_type(
     data["bindings"][slot] = config
     path.write_text(json.dumps(data))
 
-    given = {slot: supplied} if supply_connector else {}
+    database = supplied if supply_connector and slot == "database" else None
+    result_database = (
+        supplied if supply_connector and slot == "result_database" else None
+    )
     with pytest.raises(
         ValueError, match=rf"bindings\.{slot}: .*'spiraldb'.*'spiraldb_keyed'"
     ):
-        PipelineJob.load(path, **given)
+        PipelineJob.load(path, database, result_database=result_database)
 
 
 def test_legacy_connector_dsn_is_ignored_when_the_database_is_supplied(
@@ -210,7 +213,11 @@ def test_every_missing_slot_is_named(
     }
     for given in ({}, {"database": database}, {"result_database": results}):
         with pytest.raises(ValueError) as refused:
-            PipelineJob.load(path, **given)
+            PipelineJob.load(
+                path,
+                database=given.get("database"),
+                result_database=given.get("result_database"),
+            )
         for slot, text in wanted.items():
             assert (text in str(refused.value)) is (slot not in given)
         assert MARKER not in str(refused.value)
@@ -381,7 +388,11 @@ def test_no_saved_text_is_shown_by_a_load(
         path.write_text(json.dumps({**data, "bindings": bindings}))
         for databases_given in ({}, given):
             try:
-                PipelineJob.load(path, **databases_given)
+                PipelineJob.load(
+                    path,
+                    database=databases_given.get("database"),
+                    result_database=databases_given.get("result_database"),
+                )
             except Exception as exc:
                 # The whole chain, causes and contexts included.
                 shown.append("".join(traceback.format_exception(exc)))

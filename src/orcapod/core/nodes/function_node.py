@@ -3798,6 +3798,20 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         return joined if joined.num_rows > 0 else None
 
+    def _stored_source_schema(self) -> "pa.Schema | None":
+        """Inspect the stored tags' field metadata without fetching function rows."""
+        if self._pipeline_database is None:
+            return None
+        return self._pipeline_database.get_table_schema(self._versioned_pipeline_path)
+
+    def _stored_source_unavailable_reason(self) -> str | None:
+        """Return why the node cannot present a stored source, without reading rows."""
+        if self._stored_content_hash is None:
+            return "no run key was saved for the function"
+        if self._pipeline_database is None:
+            return "no pipeline and result database binding is available"
+        return None
+
     def as_source(
         self,
         tags_as_data: "Mapping[str, str] | None" = None,

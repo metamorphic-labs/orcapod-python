@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from itertools import chain
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 import orcapod
 from orcapod.core.database_writes import (
@@ -77,6 +77,7 @@ from orcapod.pipeline.source_consistency import (
     require_consistent_sources,
     require_live_source_bindings,
 )
+from orcapod.pipeline.source_only_job import SourceOnlyPipelineJob
 from orcapod.protocols import core_protocols as cp
 from orcapod.side_effects import SideEffectJobNode, SideEffectNode
 from orcapod.types import NodeConfig
@@ -2311,13 +2312,47 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         }
 
     @classmethod
+    @overload
     def load(
         cls,
         path: "str | Path",
         database: "ArrowDatabaseProtocol | None" = None,
         *,
         result_database: "ArrowDatabaseProtocol | None" = None,
-    ) -> "PipelineJob":
+        read_only: Literal[False] = False,
+    ) -> "PipelineJob": ...
+
+    @classmethod
+    @overload
+    def load(
+        cls,
+        path: "str | Path",
+        database: "ArrowDatabaseProtocol | None" = None,
+        *,
+        result_database: "ArrowDatabaseProtocol | None" = None,
+        read_only: Literal[True],
+    ) -> SourceOnlyPipelineJob: ...
+
+    @classmethod
+    @overload
+    def load(
+        cls,
+        path: "str | Path",
+        database: "ArrowDatabaseProtocol | None" = None,
+        *,
+        result_database: "ArrowDatabaseProtocol | None" = None,
+        read_only: bool,
+    ) -> "PipelineJob | SourceOnlyPipelineJob": ...
+
+    @classmethod
+    def load(
+        cls,
+        path: "str | Path",
+        database: "ArrowDatabaseProtocol | None" = None,
+        *,
+        result_database: "ArrowDatabaseProtocol | None" = None,
+        read_only: bool = False,
+    ) -> "PipelineJob | SourceOnlyPipelineJob":
         """Deserialize a ``PipelineJob`` from a JSON file to read its stored results.
 
         A loaded job is for reading the results its saved run stored; it cannot be
@@ -2355,10 +2390,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 the file names one that cannot be rebuilt, the function nodes get no
                 database (a warning says what to pass) rather than the job's own
                 ``_result`` location, which holds none of their results.
+            read_only: Open the provisional stored source view without restoring
+                original source bindings or operator implementations. Opening the
+                view and reading its sources make no writes to database tables.
 
         Returns:
-            A read-only ``PipelineJob`` whose nodes' stored views serve their stored
-            results.
+            A ``PipelineJob`` by default, or a ``SourceOnlyPipelineJob`` when
+            ``read_only=True``.
 
         Raises:
             InconsistentSourceError: If distinct reconstructed source objects
@@ -2386,8 +2424,33 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         """
         with open(path, encoding="utf-8") as stream:
             return cls._load_saved_job(
-                stream, database=database, result_database=result_database
+                stream,
+                database=database,
+                result_database=result_database,
+                read_only=read_only,
             )
+
+    @classmethod
+    @overload
+    def _load_saved_job(
+        cls,
+        stream: TextIO,
+        database: ArrowDatabaseProtocol | None = None,
+        *,
+        result_database: ArrowDatabaseProtocol | None = None,
+        read_only: Literal[False] = False,
+    ) -> PipelineJob: ...
+
+    @classmethod
+    @overload
+    def _load_saved_job(
+        cls,
+        stream: TextIO,
+        database: ArrowDatabaseProtocol | None = None,
+        *,
+        result_database: ArrowDatabaseProtocol | None = None,
+        read_only: bool,
+    ) -> PipelineJob | SourceOnlyPipelineJob: ...
 
     @classmethod
     def _load_saved_job(
@@ -2396,8 +2459,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         database: ArrowDatabaseProtocol | None = None,
         *,
         result_database: ArrowDatabaseProtocol | None = None,
-    ) -> PipelineJob:
-        """Reconstruct a job from its saved text and any database overrides."""
+        read_only: bool = False,
+    ) -> PipelineJob | SourceOnlyPipelineJob:
+        """Reconstruct a job or its stored source view from saved text."""
         import json as _json
         import os
         import tempfile
@@ -2487,7 +2551,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             tmp_path = tmp.name
             _json.dump(data["pipeline"], tmp)
         try:
-            pipeline = Pipeline.load(tmp_path)
+            pipeline = Pipeline._load(tmp_path, restore_operators=not read_only)  # pyright: ignore[reportPrivateUsage]  # shared blueprint loader
         except ValueError as exc:
             # The embedded pipeline was read from a temporary file: name the job file.
             message = str(exc)
@@ -2528,6 +2592,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 check_saved_source_config(src_config)
             except ValueError as exc:
                 raise ValueError(f"{path}: source {spec_name!r}: {exc}") from exc
+            if read_only:
+                continue
             failure: Exception | None = None
             source: cp.StreamProtocol | None = None
             try:
@@ -2817,6 +2883,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     databases={},
                     job_content_hash=node_job_content_hashes.get(bp_node.label),
                     expected_row_count=expected_rows.get(bp_node.label),
+                    restore_cache_path=read_only,
                 )
                 job._persistent_node_map[node_hash] = ojn
 
@@ -2866,7 +2933,20 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         job._node_graph = job_dag
 
         if effective_database is not None:
-            job._distribute_databases()
+            if read_only:
+                job._attach_database_views(
+                    *job._database_views(effective_database, effective_result_database)
+                )
+            else:
+                job._distribute_databases()
+
+        if read_only:
+            saved_order = {
+                label: job._nodes[label]
+                for descriptor in data["pipeline"]["nodes"].values()
+                if (label := descriptor.get("label")) in job._nodes
+            }
+            return SourceOnlyPipelineJob._from_nodes(job.name, saved_order)  # pyright: ignore[reportPrivateUsage]  # loader builds the view
 
         # Restore run metadata (run_block was already parsed earlier in this method)
         status = run_block.get("status", "pending")
