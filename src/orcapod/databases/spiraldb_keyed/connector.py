@@ -988,11 +988,9 @@ class SpiralDBTable:
                     batch = next(reader, None)
                 if batch is None:
                     return
-                batch = reading.prepare(batch)
+                batch = reading.prepare(batch, memberships=local_memberships)
                 for column, value in local:
                     batch = batch.filter(_equals(batch.column(column), value))
-                for column, values in local_memberships:
-                    batch = batch.filter(_membership_mask(batch.column(column), values))
                 if has_local and left is not None:
                     batch = batch.slice(0, left)
                     left -= batch.num_rows
@@ -1101,8 +1099,17 @@ class _Reading:
         duplicate._accepted = duplicate.found
         return duplicate
 
-    def prepare(self, batch: pa.RecordBatch) -> pa.RecordBatch:
-        """Return a scanned batch under ``schema``, its non-null columns checked.
+    def prepare(
+        self,
+        batch: pa.RecordBatch,
+        *,
+        memberships: Sequence[tuple[str, pa.Array[Any]]] = (),
+    ) -> pa.RecordBatch:
+        """Filter a scanned batch, validate the kept rows and return them under ``schema``.
+
+        Args:
+            batch: A batch as returned by the SDK.
+            memberships: Local membership conditions and their Arrow value sets.
 
         Raises:
             TableSchemaError: If the batch's columns are not the snapshot's.
@@ -1119,6 +1126,8 @@ class _Reading:
                     table=self._table,
                 )
             self._accepted = batch.schema
+        for column, values in memberships:
+            batch = batch.filter(_membership_mask(batch.column(column), values))
         with _about_table(self._table):
             check_no_nulls(batch, self._paths)
         if batch.schema.equals(self.schema, check_metadata=True):

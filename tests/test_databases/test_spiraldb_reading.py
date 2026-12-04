@@ -36,7 +36,7 @@ from orcapod.errors import (
 )
 from orcapod.nodes import FunctionJobNode
 from orcapod.sources import DictSource, SpiralDBTableSource
-from orcapod.types import ColumnInfo, Condition
+from orcapod.types import ColumnInfo, Condition, col
 from tests.test_databases import fake_spiral_sdk as fake
 
 _ITEM = pa.field("item", pa.float32(), False)
@@ -160,6 +160,29 @@ def test_a_null_in_a_recorded_column_is_refused(project: Any) -> None:
     fake.migrate("p", {"units": _WRITTEN})
     with pytest.raises(NullInNonNullableColumnError, match="units.*z|z.*units"):
         list(SpiralDBKeyedConnector("p").scan_batches("units"))
+
+
+def test_local_membership_checks_nullability_only_on_matching_rows(
+    project: Any,
+) -> None:
+    nulls = _rows().slice(0, 1)
+    nulls = nulls.set_column(
+        nulls.schema.get_field_index("z"),
+        pa.field("z", pa.float64()),
+        pa.array([None], pa.float64()),
+    )
+    project.table("default.units").write(nulls)
+    fake.migrate("p", {"units": _WRITTEN})
+    misses = [f"absent{i}" for i in range(513)]
+    with SpiralDBKeyedConnector("p") as connector:
+        rows = pa.Table.from_batches(
+            connector.scan_batches("units", where=col("k1").is_in(["b", *misses]))
+        )
+        assert rows["k1"].to_pylist() == ["b"]
+        assert rows.schema.field("z").nullable is False
+
+        with pytest.raises(NullInNonNullableColumnError, match="units.*z|z.*units"):
+            list(connector.scan_batches("units", where=col("k1").is_in(["a", *misses])))
 
 
 # ------------------------------------------------------------ a table that is not recorded
