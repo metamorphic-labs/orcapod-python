@@ -82,6 +82,69 @@ RECORD_ID_POLICY_POSITION = "position"
 """The identity marker of explicit positional record ids (``record_id_columns=()``)."""
 
 
+def read_stored_lineage(
+    table: pa.Table, *, rows: pa.UInt64Array | None = None
+) -> list[tuple[str, ...]]:
+    """Read the complete source and record pairs of each selected origin row.
+
+    Args:
+        table: Origin rows with their system-tag columns.
+        rows: Optional indices limiting which rows are read after checking the columns.
+    """
+    if table.num_rows == 0:
+        return []
+    source_prefix = constants.SYSTEM_TAG_SOURCE_ID_PREFIX + constants.BLOCK_SEPARATOR
+    record_prefix = constants.SYSTEM_TAG_RECORD_ID_PREFIX + constants.BLOCK_SEPARATOR
+    source_names = {
+        name.removeprefix(source_prefix)
+        for name in table.column_names
+        if name.startswith(source_prefix)
+    }
+    record_names = {
+        name.removeprefix(record_prefix)
+        for name in table.column_names
+        if name.startswith(record_prefix)
+    }
+    if not source_names or source_names != record_names:
+        missing = [
+            *(source_prefix + name for name in sorted(record_names - source_names)),
+            *(record_prefix + name for name in sorted(source_names - record_names)),
+        ]
+        raise RowIdentifierError(
+            f"no complete system-tag pair; missing columns {missing or [source_prefix + '<schema>', record_prefix + '<schema>']}"
+        )
+    names = sorted(record_names)
+    if rows is not None:
+        table = table.select(
+            [
+                prefix + name
+                for name in names
+                for prefix in (source_prefix, record_prefix)
+            ]
+        ).take(rows)
+    columns = [
+        (
+            record_prefix + name,
+            table[source_prefix + name].to_pylist(),
+            table[record_prefix + name].to_pylist(),
+        )
+        for name in names
+    ]
+    result: list[tuple[str, ...]] = []
+    for i in range(table.num_rows):
+        lineage: list[str] = []
+        for column, source_ids, record_ids in columns:
+            source_id, record_id = source_ids[i], record_ids[i]
+            if not isinstance(source_id, str) or not isinstance(record_id, str):
+                origin_row = i if rows is None else rows[i].as_py()
+                raise RowIdentifierError(
+                    f"null or non-text system-tag pair for {column!r} in origin row {origin_row}"
+                )
+            lineage.extend((column, source_id, record_id))
+        result.append(tuple(lineage))
+    return result
+
+
 def _most_recent_rows(
     lineages: Sequence[tuple[str, ...]],
     recorded_at: Sequence[datetime],
@@ -855,51 +918,13 @@ class DerivedSource(RootSource):
         )
 
     def _read_lineage(self, table: pa.Table) -> list[tuple[str, ...]]:
-        """Read the complete source and record pairs of each origin row."""
-        if table.num_rows == 0:
-            return []
-        source_prefix = (
-            constants.SYSTEM_TAG_SOURCE_ID_PREFIX + constants.BLOCK_SEPARATOR
-        )
-        record_prefix = (
-            constants.SYSTEM_TAG_RECORD_ID_PREFIX + constants.BLOCK_SEPARATOR
-        )
-        source_names = {
-            name.removeprefix(source_prefix)
-            for name in table.column_names
-            if name.startswith(source_prefix)
-        }
-        record_names = {
-            name.removeprefix(record_prefix)
-            for name in table.column_names
-            if name.startswith(record_prefix)
-        }
-        if not source_names or source_names != record_names:
+        """Read and validate all origin system-tag pairs."""
+        try:
+            return read_stored_lineage(table)
+        except RowIdentifierError as exc:
             raise RowIdentifierError(
-                f"DerivedSource over {self._origin.label!r}: no complete system-tag "
-                "pair or unmatched source-id and record-id columns"
-            )
-        columns = [
-            (
-                record_prefix + name,
-                table[source_prefix + name].to_pylist(),
-                table[record_prefix + name].to_pylist(),
-            )
-            for name in sorted(record_names)
-        ]
-        result: list[tuple[str, ...]] = []
-        for i in range(table.num_rows):
-            lineage: list[str] = []
-            for column, source_ids, record_ids in columns:
-                source_id, record_id = source_ids[i], record_ids[i]
-                if not isinstance(source_id, str) or not isinstance(record_id, str):
-                    raise RowIdentifierError(
-                        f"DerivedSource over {self._origin.label!r}: null or non-text "
-                        f"system-tag pair for {column!r} in origin row {i}"
-                    )
-                lineage.extend((column, source_id, record_id))
-            result.append(tuple(lineage))
-        return result
+                f"DerivedSource over {self._origin.label!r}: {exc}"
+            ) from exc
 
     def _select_origin_rows(
         self, table: pa.Table

@@ -68,6 +68,7 @@ from orcapod.databases.utils import (
     sql_table_identifier,
 )
 from orcapod.errors import (
+    TableListingNotSupportedError,
     InputValidationError,
     OrcapodDatabaseError,
     OrcapodDatabaseReadError,
@@ -578,6 +579,16 @@ class ConnectorArrowDatabase:
                 name, column, input_ids, schema=schema
             )
         return self._connector.existing_record_ids(name, column, input_ids)
+
+    def list_exact_table_paths(
+        self, prefix: tuple[str, ...] = ()
+    ) -> list[tuple[str, ...]]:
+        """List the original paths from the connector's table catalog."""
+        if self._spiral_connector is None and self._sql_store is None:
+            raise TableListingNotSupportedError(
+                f"{type(self._connector).__name__} cannot list exact stored table paths."
+            )
+        return self.list_table_paths(prefix)
 
     @_one_spiral_operation
     def list_table_paths(self, prefix: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
@@ -1749,6 +1760,19 @@ class ConnectorArrowDatabase:
         if not parts:
             return None
         table = parts[0] if len(parts) == 1 else pa.concat_tables(_alike(parts))
+        return self._handle_record_id_column(table, record_id_column)
+
+    @_one_spiral_operation
+    def get_committed_records(
+        self, record_path: tuple[str, ...], record_id_column: str | None = None
+    ) -> pa.Table | None:
+        """Return committed records without reading the pending batch."""
+        key = self._get_record_key(record_path)
+        table = self._get_committed_table(
+            record_path, schema=self._schema_from_record_key(key)
+        )
+        if table is None or table.num_rows == 0:
+            return None
         return self._handle_record_id_column(table, record_id_column)
 
     @_one_spiral_operation

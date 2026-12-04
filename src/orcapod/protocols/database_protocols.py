@@ -122,6 +122,17 @@ class ArrowDatabaseProtocol(Protocol):
         """Retrieve all records for a given path as a stream."""
         ...
 
+    def get_committed_records(
+        self, record_path: tuple[str, ...], record_id_column: str | None = None
+    ) -> pa.Table | None:
+        """Return only committed records, without reading or flushing pending writes.
+
+        Raises:
+            OrcapodDatabaseReadError: If the backend cannot read committed records
+                separately from pending writes.
+        """
+        ...
+
     def get_records_by_ids(
         self,
         record_path: tuple[str, ...],
@@ -234,6 +245,8 @@ class ArrowDatabaseProtocol(Protocol):
           cannot be listed raises ``TableListingNotSupportedError``.
         - ``ConnectorArrowDatabase`` on SQLite or PostgreSQL: the original paths of
           registered record tables and pending batches, matched by exact components.
+        - ``ConnectorArrowDatabase`` with writable keyed SpiralDB: the original
+          components from the table identity records and pending paths.
         - ``ConnectorArrowDatabase`` on other connectors: the tables
           whose name in the backend starts with the name ``prefix`` maps to. A
           table name does not keep the path it was made from, so the components
@@ -243,6 +256,8 @@ class ArrowDatabaseProtocol(Protocol):
           table. The last component of a path is exact unless it holds ``__``.
         - ``ExtensionAwareDatabase``: what the database it wraps lists.
         - ``NoOpArrowDatabase``: nothing; it stores no table.
+
+        Use ``list_exact_table_paths`` when the original components are needed.
 
         Args:
             prefix: Leading path components, relative to ``self.base_path``. The
@@ -256,6 +271,17 @@ class ArrowDatabaseProtocol(Protocol):
                 tables.
             OrcapodDatabaseReadError: If the database can list its tables but the listing
                 failed.
+        """
+        ...
+
+    def list_exact_table_paths(
+        self, prefix: tuple[str, ...] = ()
+    ) -> list[tuple[str, ...]]:
+        """List paths as supplied to the store, relative to this database view.
+
+        Raises:
+            TableListingNotSupportedError: If this database cannot recover the
+                original path components.
         """
         ...
 
