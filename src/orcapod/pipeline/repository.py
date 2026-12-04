@@ -322,9 +322,7 @@ class PipelineRepository:
                 raise write_error
             raise RuntimeError(f"{location} is missing after publication.")
         row = rows.to_pylist()[0]
-        matches = (
-            row[_JOB_HASH] == publication.job_hash and row[_SAVED_JOB] == saved_text
-        )
+        matches = row[_JOB_HASH] == publication.job_hash
         if accepted or matches:
             _ = self._retries.pop(retry_key, None)
         if not matches:

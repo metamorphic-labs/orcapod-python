@@ -560,9 +560,9 @@ def _check_overlapping_publications(
     assert _totals(reader.load("weekly", database=results)) == [21, 22]
 
 
-@pytest.mark.parametrize("same_text", [True, False], ids=["same-text", "changed-text"])
-def test_overlapping_publications_with_matching_job_hash(
-    tmp_path: Path, same_text: bool
+@pytest.mark.parametrize("overlap_at_flush", [False, True], ids=["add", "flush"])
+def test_overlapping_publications_ignore_run_identity(
+    tmp_path: Path, overlap_at_flush: bool
 ) -> None:
     path = str(tmp_path / "pipelines.sqlite")
     with (
@@ -573,32 +573,42 @@ def test_overlapping_publications_with_matching_job_hash(
         first = PipelineRepository(ConnectorArrowDatabase(first_connector))
         second_database = ConnectorArrowDatabase(second_connector)
         second = PipelineRepository(second_database)
-        job = _run_job("daily", results, 10)
-        original = first.publish(job)
-        update = _run_job("daily", results, 20)
+        original = first.publish(_run_job("daily", results, 10))
+        completed = _run_job("daily", results, 20)
+        pending = _run_job("daily", results, 20, run=False)
+        assert completed._run_record()["run_id"] is not None
+        assert pending._run_record()["run_id"] is None
+        read_latest = second._latest
         flush_batch = second_database.flush_batch
         committed: list[PipelinePublication] = []
 
+        def read_before_first_write(
+            name: tuple[str, ...],
+        ) -> PipelinePublication | None:
+            latest = read_latest(name)
+            assert latest == original
+            committed.append(first.publish(completed, author="first"))
+            return latest
+
         def flush_after_first_write(path: tuple[str, ...]) -> None:
-            committed.append(first.publish(update, author="first"))
+            committed.append(first.publish(completed, author="first"))
             flush_batch(path)
 
-        saved = update._saved_text()
-        # JSON whitespace changes the saved bytes without affecting the canonical hash.
-        candidate = saved if same_text else saved + "\n"
-        with (
+        hook = (
             patch.object(
                 second_database, "flush_batch", side_effect=flush_after_first_write
-            ),
-            patch.object(update, "_saved_text", side_effect=[candidate, saved]),
-        ):
-            if same_text:
-                assert second.publish(update, author="second") == committed[0]
-            else:
-                with pytest.raises(PipelinePublicationConflictError, match="version 2"):
-                    _ = second.publish(update, author="second")
-        assert committed[0].author == "first"
-        assert first.list_versions("daily") == [original, *committed]
+            )
+            if overlap_at_flush
+            else patch.object(second, "_latest", side_effect=read_before_first_write)
+        )
+        with hook:
+            publication = second.publish(pending, author="second")
+
+        assert committed == [publication]
+        assert publication.version == 2
+        assert publication.author == "first"
+        assert second.publish(pending) == publication
+        assert first.list_versions("daily") == [original, publication]
 
 
 def test_publication_preserves_add_error_without_committed_record() -> None:
