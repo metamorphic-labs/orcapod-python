@@ -13,6 +13,7 @@ import datetime as dt
 import itertools
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -20,11 +21,15 @@ import pyarrow as pa
 import pytest
 
 from orcapod import PipelineJob, function_pod
-from orcapod.core.sources import DerivedSource, RootSource
+from orcapod.core.sources import CachedSource, DerivedSource, RootSource
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.utils.schema_utils import arrow_schema_identity
-from orcapod.errors import InputValidationError
-from orcapod.operators import Join
+from orcapod.errors import (
+    InputValidationError,
+    RowIdentifierError,
+    SourceSlotNameCollisionError,
+)
+from orcapod.operators import Join, SelectDataColumns
 from orcapod.pipeline import AsyncPipelineOrchestrator
 from orcapod.types import ColumnConfig
 from orcapod.sources import ArrowTableSource, DictSource, SQLiteTableSource
@@ -318,9 +323,10 @@ class TestProvenance:
         assert derived.source_id == full
         table = derived.as_table(all_info=True)
         (sid_col,) = _prefixed(table, "_tag_source_id")
+        (rid_col,) = _prefixed(table, "_tag_record_id")
         assert set(table[sid_col].to_pylist()) == {full}
         token = table["_source_session_start"][0].as_py()
-        assert token.split("::") == [full, "row_0", "session_start"]
+        assert token.split("::") == [full, table[rid_col][0].as_py(), "session_start"]
 
     def test_several_source_ids_give_several_sources(self):
         sources = [
@@ -379,13 +385,14 @@ class TestProvenance:
             "_source_task_id",
             "_source_session_start",
         }
+        (rid_col,) = _prefixed(table, "_tag_record_id")
         assert (
             table["_source_session_start"][0].as_py()
-            == f"{derived.source_id}::row_0::session_start"
+            == f"{derived.source_id}::{table[rid_col][0].as_py()}::session_start"
         )
         assert (
             table["_source_task_id"][4].as_py()
-            == f"{derived.source_id}::row_4::task_id"
+            == f"{derived.source_id}::{table[rid_col][4].as_py()}::task_id"
         )
 
     def test_record_id_column_gives_value_based_tokens(self):
@@ -411,7 +418,9 @@ class TestProvenance:
         recipe = ArrowTableSource(
             raw, tag_columns=EXPERIMENT_KEYS, tag_only_columns=True, source_id="exp"
         )
-        derived = DerivedSource(_experiment(), tags_as_data=COPY, source_id="exp")
+        derived = DerivedSource(
+            _experiment(), tags_as_data=COPY, source_id="exp", record_id_columns=()
+        )
         r_table = recipe.as_table(columns={"source": True, "system_tags": True})
         d_table = derived.as_table(columns={"source": True, "system_tags": True})
         assert d_table.column_names == r_table.column_names
@@ -429,7 +438,120 @@ class TestProvenance:
         assert derived.pipeline_hash() == recipe.pipeline_hash()
 
 
+class _SourceWithoutSystemTags(DictSource):
+    """An origin that returns user columns even when system tags are requested."""
+
+    def as_table(self, *, columns=None, all_info=False) -> pa.Table:
+        return super().as_table()
+
+    def head(self, n=10, *, columns=None, all_info=False):
+        return super().head(n)
+
+
+class _SourceWithRepeatedLineage(DictSource):
+    """An origin that presents both rows with the first row's record ID."""
+
+    @staticmethod
+    def _repeat_lineage(table: pa.Table) -> pa.Table:
+        names = _prefixed(table, "_tag_record_id")
+        if not names or table.num_rows == 0:
+            return table
+        (name,) = names
+        field = table.schema.field(name)
+        record_id = table[name][0].as_py()
+        return table.set_column(
+            table.schema.get_field_index(name),
+            field,
+            pa.array([record_id] * table.num_rows, type=field.type),
+        )
+
+    def as_table(self, *, columns=None, all_info=False) -> pa.Table:
+        return self._repeat_lineage(
+            super().as_table(columns=columns, all_info=all_info)
+        )
+
+    def head(self, n=10, *, columns=None, all_info=False):
+        view = super().head(n, columns=columns, all_info=all_info)
+        return replace(view, table=self._repeat_lineage(view.table))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route", ["table", "head", "column_only_head", "nested_head", "preview", "async"]
+)
+@pytest.mark.parametrize(
+    "key_columns",
+    [None, (), ("cohort",), ("cohort", "id"), ("id", "cohort")],
+    ids=["folded", "positional", "keyed", "cohort-id", "id-cohort"],
+)
+@pytest.mark.parametrize("problem", ["missing", "repeated"])
+async def test_source_lineage_is_required_for_every_key_policy(
+    problem: str, key_columns: tuple[str, ...] | None, route: str
+) -> None:
+    if problem == "missing":
+        origin = _SourceWithoutSystemTags(
+            [{"id": 1, "cohort": "a", "x": 5}],
+            tag_columns=["id", "cohort"],
+            tag_only_columns=True,
+        )
+        expected_error = "no complete system-tag pair"
+    else:
+        origin = _SourceWithRepeatedLineage(
+            [{"id": 1, "cohort": "a", "x": 5}, {"id": 2, "cohort": "b", "x": 7}],
+            record_id_columns=["id"],
+            source_id="history",
+            tag_columns=["id", "cohort"],
+            tag_only_columns=True,
+        )
+        history = origin.as_table(columns={"system_tags": True})
+        (record_column,) = _prefixed(history, "_tag_record_id")
+        assert history[record_column].to_pylist() == ['{"id":1}'] * 2
+        expected_error = "not uniquely identified by their system tags"
+
+    derived = DerivedSource(
+        origin,
+        tags_as_data={"cohort": "cohort_copy"},
+        source_id="derived",
+        record_id_columns=key_columns,
+    )
+    if route == "preview":
+        assert expected_error in derived._repr_html_()
+        return
+
+    with pytest.raises(RowIdentifierError, match=expected_error):
+        if route == "table":
+            derived.as_table()
+        elif route == "head":
+            derived.head(1)
+        elif route == "column_only_head":
+            derived.head(0)
+        elif route == "nested_head":
+            DerivedSource(
+                derived, source_id="nested", tags_as_data={"cohort": "cohort_again"}
+            ).head(1)
+        else:
+            await anext(derived.async_iter_data())
+
+
 class TestIdentity:
+    def test_explicit_position_has_a_distinct_content_identity(self):
+        origin = _experiment()
+        folded = DerivedSource(origin, tags_as_data=COPY, source_id="exp")
+        positional = DerivedSource(
+            origin, tags_as_data=COPY, source_id="exp", record_id_columns=()
+        )
+        assert folded.source_id == positional.source_id
+        assert folded.pipeline_hash() == positional.pipeline_hash()
+        assert folded.content_hash() != positional.content_hash()
+        database = InMemoryArrowDatabase()
+        assert CachedSource(folded, cache_database=database).cache_path != (
+            CachedSource(positional, cache_database=database).cache_path
+        )
+        with pytest.raises(SourceSlotNameCollisionError):
+            with PipelineJob(name="twice", database=database):
+                SelectDataColumns(["session_start"])(folded, label="folded")
+                SelectDataColumns(["session_start"])(positional, label="positional")
+
     def test_pipeline_hash_is_schema_only(self):
         a = DerivedSource(
             _experiment("a"), tags_as_data=COPY, source_id="with_tags_as_data"
@@ -477,6 +599,8 @@ class TestIdentity:
             schema_identity,
             (),  # the key columns: none, rows are named by position (ITL-1154)
             ("tags_as_data", tuple(sorted(COPY.items()))),
+            # the record ids are the lineage fold, a policy of its own (ITL-1564)
+            ("record_id_policy", "lineage_fold"),
         )
 
     def test_mappings_with_one_schema_have_different_content_hashes(self):
@@ -858,10 +982,14 @@ class TestNodeOrigin:
         assert empty.column_names == filled.column_names
         assert filled.schema.field("experiment_index").type == pa.uint32()
 
-    def test_as_source_needs_a_source_id_with_tags_as_data(self):
+    def test_as_source_uses_the_job_default_with_tags_as_data(self):
         node = _upper_job().nodes["upper"]
-        with pytest.raises(ValueError, match="needs a source_id"):
-            node.as_source(tags_as_data=COPY)
+        copied = node.as_source(tags_as_data=COPY)
+        assert copied.source_id == node.as_source().source_id
+        assert (
+            copied.source_id == f"derived_v1:stage1:{node.content_hash().to_string()}"
+        )
+        assert copied.to_config()["source_name_given"] is False
 
     def test_as_source_passes_the_source_id_through(self):
         node = _upper_job().nodes["upper"]
@@ -883,18 +1011,14 @@ class TestNodeOrigin:
         stage2.run()
         assert stage2.nodes["j"].as_table().num_rows == 5
 
-    def test_plain_as_source_is_unchanged(self):
+    def test_plain_as_source_reads_the_origin_schema(self):
         job = _upper_job()
         job.run()
         node = job.nodes["upper"]
         plain = node.as_source()
         assert plain.keys() == node.keys()
-        assert plain.identity_structure() == (node.content_hash(),)
-        # No source_id is passed: the plain form takes the DerivedSource default,
-        # ``derived_v1:<algorithm label>:<hex>`` of the node's content hash (ITL-957,
-        # ITL-1425).
-        assert plain.source_id == f"derived_v1:{node.content_hash().to_string()}"
-        assert _prefixed(plain.as_table(all_info=True), "_tag_") == []
+        assert plain.source_id == f"derived_v1:stage1:{node.content_hash().to_string()}"
+        assert len(_prefixed(plain.as_table(all_info=True), "_tag_")) == 2
 
 
 class TestZeroRowOrigin:
@@ -1018,11 +1142,7 @@ SEVERAL_REVERSED = dict(reversed(list(SEVERAL.items())))
 @pytest.mark.parametrize(
     "make_node", [_function_node, _operator_node], ids=["function", "operator"]
 )
-class TestRequiredSourceIdOnNodes:
-    def test_as_source_with_tags_as_data_needs_a_source_id(self, make_node):
-        with pytest.raises(ValueError, match="needs a source_id"):
-            make_node().as_source(tags_as_data=SEVERAL)
-
+class TestNamedSourceIdOnNodes:
     @pytest.mark.parametrize("given", ["first_name", "second.name"])
     def test_as_source_uses_the_source_id_as_given(self, make_node, given):
         node = make_node()
@@ -1047,11 +1167,6 @@ class TestRequiredSourceIdOnNodes:
         assert a.keys() == b.keys()
         assert a.content_hash() == b.content_hash()
         assert a.as_table(all_info=True).equals(b.as_table(all_info=True))
-
-    def test_plain_as_source_keeps_its_default(self, make_node):
-        node = make_node()
-        expected = f"derived_v1:{node.content_hash().to_string()}"
-        assert node.as_source().source_id == expected
 
 
 PROBE_COPIES = {"name": "name_copy", "probe_id": "probe_copy"}

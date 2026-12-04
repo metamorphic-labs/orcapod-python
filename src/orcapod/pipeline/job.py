@@ -513,6 +513,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._sources = {}
         for key, node in self._persistent_node_map.items():
             if isinstance(node, RunHoldingNode):
+                node.job_name = self.name
                 node._set_pipeline_job(self)  # pyright: ignore[reportPrivateUsage]  # compiled node provenance
             if isinstance(node, SourceJobNode):
                 if not self._loaded:
@@ -2835,6 +2836,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         job._publish_graph_keys(pipeline._graph_key_of)  # pyright: ignore[reportPrivateUsage]  # the loaded pipeline's graph keys
         for node in job._persistent_node_map.values():
             if isinstance(node, RunHoldingNode):
+                node.job_name = job.name
                 node._set_pipeline_job(job)  # pyright: ignore[reportPrivateUsage]  # restored node provenance
         persistent = job._persistent_node_map
         job_dag: OrcaDAG = _checked_compiled_dag(

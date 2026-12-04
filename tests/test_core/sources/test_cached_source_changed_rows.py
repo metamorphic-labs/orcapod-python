@@ -15,6 +15,7 @@ import subprocess
 import sys
 import textwrap
 import warnings
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
@@ -46,6 +47,7 @@ from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.sources import ArrowTableSource, CachedSource, CSVSource, DerivedSource
 from orcapod.system_constants import SOURCE_DB_SCHEMA_VERSION, constants
+from orcapod.types import ColumnConfig
 from tests.test_core.sources.cache_versions import with_custom_provenance
 from tests.test_databases import fake_spiral_sdk as fake
 from tests.test_databases.test_spiraldb_writable_mode import writable_connector
@@ -599,9 +601,14 @@ def test_plain_derived_source_redelivery_writes_nothing(tmp_path: Path) -> None:
     first = CachedSource(DerivedSource(job.nodes["summary"]), cache)
     presented = first.as_table(all_info=True)
     assert presented.num_rows == len(ROWS)
-    assert all(
-        not name.startswith(constants.SYSTEM_TAG_RECORD_ID_PREFIX)
+    (record_column,) = (
+        name
         for name in presented.column_names
+        if name.startswith(constants.SYSTEM_TAG_RECORD_ID_PREFIX)
+    )
+    assert all(
+        isinstance(record, str) and record.startswith("derived_row_v1:")
+        for record in presented[record_column].to_pylist()
     )
     before = _cache_rows(first, cache)
 
@@ -1247,6 +1254,27 @@ def _without_extra(value: int | None) -> int:
     return value or 0
 
 
+class _SchemaEvolutionSource(DerivedSource):
+    """Adapt derived rows to exercise storage evolution without generated tags.
+
+    The generated field names depend on the derived schema. This adapter lets
+    the tests vary the user schema while keeping the provenance layout fixed.
+    """
+
+    @property
+    def _generated_record_id_column(self) -> None:
+        return None
+
+    def as_table(
+        self,
+        *,
+        columns: ColumnConfig | dict[str, Any] | None = None,
+        all_info: bool = False,
+    ) -> pa.Table:
+        config = ColumnConfig.handle_config(columns, all_info=all_info)
+        return super().as_table(columns=replace(config, system_tags=False))
+
+
 @pytest.mark.parametrize("omit_on_append", [True, False], ids=["omitted", "added"])
 def test_a_nested_delta_cache_preserves_schema_evolution(
     tmp_path: Path, omit_on_append: bool
@@ -1266,7 +1294,7 @@ def test_a_nested_delta_cache_preserves_schema_evolution(
         with job:
             (_with_extra if extra else _without_extra).pod(origin, label="values")
         _ = job.run()
-        return DerivedSource(job.nodes["values"], source_id="plain")
+        return _SchemaEvolutionSource(job.nodes["values"], source_id="plain")
 
     database = DeltaTableDatabase(tmp_path)
     seed = source(1, extra=omit_on_append).cached(database, cache_path=("fixed",))
@@ -1293,7 +1321,7 @@ def _derived(table: pa.Table, pod: Any, tags: list[str]) -> DerivedSource:
     with job:
         pod.pod(origin, label="values")
     _ = job.run()
-    return DerivedSource(job.nodes["values"], source_id="plain")
+    return _SchemaEvolutionSource(job.nodes["values"], source_id="plain")
 
 
 @pytest.mark.parametrize("children", [("x", "y"), ("y", "x")])
@@ -1377,7 +1405,10 @@ def test_a_positional_derivation_uses_the_delta_caches_readback(
             tag_only_columns=True,
         ).cached(inner_db)
         derived = DerivedSource(
-            inner, source_id="derived", tags_as_data={"id": "copied_id"}
+            inner,
+            source_id="derived",
+            tags_as_data={"id": "copied_id"},
+            record_id_columns=(),
         )
         return inner, derived.cached(outer_db)
 
