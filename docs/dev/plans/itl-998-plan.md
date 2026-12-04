@@ -146,7 +146,7 @@ Run locally: the touched test files only, one pytest process; ruff, ruff format,
   section 5 table; the tests above cover each point (a restricted copy given a connector, tokens of a window,
   bounded views, async rows, spool staleness, certificates, repeated keys inside a window). Whichever lands
   after ITL-998 runs those tests on its own head.
-- 553 and 554 (other drafts of ITL-1457) conflict in `spiraldb_connector.py`, in the scan's predicate lines; the
+- 553 and 554 (other drafts of ITL-1457) conflict in `spiraldb_keyed/connector.py`, in the scan's predicate lines; the
   one that lands second resolves it.
 - 576 (ITL-1465): no text conflict; merged in only through `main`.
 

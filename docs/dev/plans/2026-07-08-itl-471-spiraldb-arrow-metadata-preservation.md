@@ -4,7 +4,7 @@
 
 **Goal:** Preserve Arrow table- and column-level metadata (including nested struct/list field metadata) across SpiralDB write/read cycles using the native KV store, and replace the blanket extension-type guard in `ConnectorArrowDatabase` with a per-connector `validate_records` hook.
 
-**Architecture:** Four private helpers in `spiraldb_connector.py` handle recursive metadata serialization/deserialization. `upsert_records` writes metadata to the SpiralDB KV store after each data write; `iter_batches` reads and restores it per scan. `DBConnectorProtocol` gains an abstract `validate_records` method; each connector implements it (rejecting for SQLite/PostgreSQL, no-op for SpiralDB); `ConnectorArrowDatabase` delegates to it instead of applying its own guard.
+**Architecture:** Four private helpers in `spiraldb_keyed/connector.py` handle recursive metadata serialization/deserialization. `upsert_records` writes metadata to the SpiralDB KV store after each data write; `iter_batches` reads and restores it per scan. `DBConnectorProtocol` gains an abstract `validate_records` method; each connector implements it (rejecting for SQLite/PostgreSQL, no-op for SpiralDB); `ConnectorArrowDatabase` delegates to it instead of applying its own guard.
 
 **Tech Stack:** PyArrow (`pa.Field`, `pa.DataType`, `pa.struct`, `pa.list_`, `pa.large_list`, `pa.fixed_size_list`), Python `base64` + `json` stdlib, pyspiral `Table.set_metadata` / `Table.get_metadata`, `unittest.mock`.
 
@@ -30,7 +30,7 @@
 
 - **Run all Python via `uv run`** — never call `python` or `pytest` directly.
 - **Branch:** `eywalker/itl-471-spiraldbconnector-preserve-arrow-table-and-column-level`
-- **`_ARROW_METADATA_KEY = "__arrow_metadata__"`** — the single reserved KV key; define it as a module-level constant in `spiraldb_connector.py`.
+- **`_ARROW_METADATA_KEY = "__arrow_metadata__"`** — the single reserved KV key; define it as a module-level constant in `spiraldb_keyed/connector.py`.
 - **`validate_records` inheritance:** Connectors do NOT inherit from `DBConnectorProtocol` (structural subtyping only). The abstract method on the Protocol is for documentation/type checking. Each connector must implement it explicitly. `MockDBConnector` in the test file also needs it.
 - **`field.with_type(new_type)`** — use this PyArrow method to create a new `pa.Field` with a different type but same name, nullability, and metadata. Check if it exists; if not, use `pa.field(f.name, new_type, f.nullable, f.metadata)`.
 - **`pa.fixed_size_list`** — `pa.fixed_size_list(value_type_or_field, list_size)`. Use `arrow_type.list_size` for the size.

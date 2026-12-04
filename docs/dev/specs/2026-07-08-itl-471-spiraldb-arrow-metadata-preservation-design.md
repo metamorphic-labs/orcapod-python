@@ -116,7 +116,7 @@ The value is a UTF-8–encoded JSON blob with this structure:
   called**. On read, absence of the key means no metadata to restore — backward
   compatible with tables written before this change.
 
-Four private module-level helpers live in `spiraldb_connector.py`:
+Four private module-level helpers live in `spiraldb_keyed/connector.py`:
 
 ```python
 def _serialize_arrow_metadata(table: pa.Table) -> dict[str, bytes] | None:

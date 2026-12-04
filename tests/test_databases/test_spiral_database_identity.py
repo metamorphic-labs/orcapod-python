@@ -415,7 +415,7 @@ class _ShiftingPath(Sequence[str]):
 
 
 def test_the_layout_is_the_last_component_of_the_path_recorded() -> None:
-    """Thread on spiral_database_identity.py:147: the layout is taken from the validated
+    """The keyed identity module takes the layout from the validated
     snapshot of the path, so a path that reads differently later records one path."""
     record = names.table_identity_metadata(_ShiftingPath(), "std:v1:default")
     found = names.read_table_identity_metadata(record)

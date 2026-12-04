@@ -106,7 +106,7 @@ the stored table fails, as `get_table_schema` already did. For example, a SQLite
 ## Finding a table, and what is kept
 
 - Every keyed table the store opens (by name or by id) or creates is opened or created by
-  `spiraldb_connector` (`_open_keyed_table`, `_open_keyed_table_by_id`,
+  `spiraldb_keyed.connector` (`_open_keyed_table`, `_open_keyed_table_by_id`,
   `_create_keyed_table`), handed to `StoreTables` as callables: spiral-sdk 0.16.79 and later
   warn on every keyed-table call, attributed to the calling module, and Orcapod ignores that
   warning for that module's own calls only (stage A, `_ignore_keyed_table_deprecation`).

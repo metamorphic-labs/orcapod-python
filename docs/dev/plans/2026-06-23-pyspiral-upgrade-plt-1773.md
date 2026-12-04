@@ -313,4 +313,4 @@ branch is pushed. Watch the Actions tab for the run. Expected outcome: all three
 If they fail with a different error (not the unsigned-headers `AccessDenied`), the
 pyspiral 0.14.9 API may have a breaking change not caught by the static inspection.
 In that case, read the new error, identify which API call broke, and update
-`spiraldb_connector.py` accordingly.
+`spiraldb_keyed/connector.py` accordingly.

@@ -44,6 +44,7 @@ EXTRA_TEXT = {
     Path(".github/workflows/run-tests.yml"),
     Path("site/astro.config.mjs"),
     Path("CLAUDE.md"),
+    Path("RELEASING.md"),
     Path(".zed/rules"),
 }
 BASELINE = Path(".basedpyright/baseline.json")
@@ -152,8 +153,8 @@ def replace_text(text: str) -> str:
             f"    {new} as {old},\n"
             ")\n",
         )
-        text = text.replace(f"``{old}``", f"``spiraldb_keyed.{new}``")
-        text = text.replace(f"``{old}.", f"``spiraldb_keyed.{new}.")
+        text = re.sub(rf"(?<=`){old}\.py(?=`)", f"spiraldb_keyed/{new}.py", text)
+        text = re.sub(rf"(?<=`){old}(?=[`\.])", f"spiraldb_keyed.{new}", text)
     text = re.sub(
         r"(?m)^from orcapod\.databases import \(\n(?P<imports>(?:    [\w ,]+\n)+)\)",
         replace_grouped_imports,

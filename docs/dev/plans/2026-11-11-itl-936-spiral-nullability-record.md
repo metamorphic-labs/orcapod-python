@@ -188,7 +188,7 @@ if read_nullability_record(table.get_metadata()) != read_nullability_record(kv):
   chunk; digest mismatch; 400-column table splits into chunks each ≤ 8 KiB; map item non-null
   raises; apply to schema; path absent from schema raises; enforce: null at top level, in a
   struct field, in a list item raises with the dotted column path; clean batch is cast.
-- [ ] Implement `spiraldb_nullability.py` and the errors. Commit.
+- [ ] Implement `spiraldb_keyed/nullability.py` and the errors. Commit.
 
 ### Task 2: Connector write path (TDD on the fake)
 
