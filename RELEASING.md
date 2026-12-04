@@ -197,7 +197,7 @@ on origin, and the ruleset `protect-release-tags` forbids deleting a `v*` tag, s
                                                  └─ linear-sync ──────────────────────┴─ linear-complete
    ```
 
-   - Pre-flight: branch validation, then tests on Python 3.11, 3.12 and 3.13 and license check (parallel after validation); the tests are skipped only with `skip_tests`
+   - Pre-flight: resolve the branch to an immutable commit and verify green full CI. Then run the locked main suite on Python 3.11, 3.12 and 3.13 and the license check in parallel. The test rerun is skipped only with `skip_tests`.
    - Build: classifies the version input (`check_golden_tags.py --classify-version`, the one normalization: it strips one leading `v`, says final or pre-release, and refuses a version not in its PEP 440 normal form; every later step uses its output), checks the golden release step (for a pre-release: that HEAD does not record it) and the release tags, creates the local tag, builds wheel + sdist with `uv build`, aborts if the tag already exists on origin, pushes the tag, uploads `dist/` as an artifact
    - TestPyPI: in the `testpypi` environment, `uv publish --publish-url https://test.pypi.org/legacy/ dist/*` with an OIDC token (`id-token: write`) — a staging upload
    - PyPI: in the `pypi` environment, after TestPyPI succeeds and a reviewer approves, `uv publish dist/*` with an OIDC token, then creates the GitHub Release for the tag with generated release notes and the dist files attached; a pre-release is marked as one, and its notes start with a paragraph saying that it freezes nothing
@@ -216,9 +216,11 @@ Release. Unchecked, the workflow is exactly what it was before the input existed
 This is an exception, for a pinch: the release tests take a long time and repeat what
 `Run Tests` already ran on the same commit. Use it only when all of these hold:
 
-- The exact commit being released (the tip of the **Branch** input) has green CI: the
-  `Run Tests` workflow on that commit passed on Python 3.11, 3.12 and 3.13 (checks
-  `Tests (3.11)`, `Tests (3.12)` and `Tests (3.13)`). Check the commit id, not the branch name.
+- The exact commit being released has successful full runs of **Run Tests**,
+  **Run Specification Tests**, and **Run PostgreSQL Tests** from a push or a manual
+  workflow dispatch. Release validation enforces this in both modes and pins
+  the test, license and build jobs to the SHA it checked. PR and merge-queue runs cannot
+  satisfy the gate.
 - The pre-release checklist above holds, the full suite included.
 - The developer chose it for this run. An agent never runs the Release workflow, with or
   without the option.

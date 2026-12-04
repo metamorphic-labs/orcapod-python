@@ -21,6 +21,8 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
+from tests.profiles import property_budget
+
 from orcapod.core.sources.arrow_table_source import ArrowTableSource
 from orcapod.core.sources.stream_builder import (
     _row_identifiers_per_row,
@@ -157,7 +159,7 @@ def _keyed_tables(draw: st.DrawFn) -> tuple[pa.Table, list[str]]:
 
 class TestByteIdentity:
     @settings(
-        max_examples=1500,
+        max_examples=property_budget(1500, 50),
         deadline=None,
         suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large],
     )
@@ -172,7 +174,7 @@ class TestByteIdentity:
         if expected[0] == "ok":
             assert all(type(i) is str for i in expected[1])
 
-    @settings(max_examples=500, deadline=None)
+    @settings(max_examples=property_budget(500, 25), deadline=None)
     @given(
         st.lists(
             st.tuples(_TEXT, st.integers(-(2**63), 2**63 - 1), st.booleans()),

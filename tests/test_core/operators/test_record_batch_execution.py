@@ -48,7 +48,7 @@ from orcapod.errors import PolarsFilterWarning, UpstreamFailedError
 from orcapod.protocols.core_protocols import StreamProtocol
 from tests.test_core.operators.test_async_sync_equivalence import (
     AFTER_OPERATOR_CASES,
-    CASES,
+    PROFILE_CASES,
     Case,
     _zero_row_cases,
     source_a,
@@ -187,7 +187,9 @@ def assert_equals_sync(case: Case, sizes: tuple[int, ...] | None) -> None:
 
 
 @pytest.mark.parametrize("layout", list(LAYOUTS))
-@pytest.mark.parametrize("case", CASES, ids=[case.label for case in CASES])
+@pytest.mark.parametrize(
+    "case", PROFILE_CASES, ids=[case.label for case in PROFILE_CASES]
+)
 def test_the_channel_result_is_the_sync_result(case: Case, layout: str) -> None:
     """Every operator, every way its input's record batches are cut."""
     assert_equals_sync(case, LAYOUTS[layout])
@@ -241,7 +243,7 @@ def test_inputs_with_no_rows_give_the_typed_zero_row_result(case: Case) -> None:
 
 def test_every_operator_is_in_the_matrix() -> None:
     """A new operator fails here until the matrix has a case for it."""
-    covered = {type(case.make_op()).__name__ for case in CASES}
+    covered = {type(case.make_op()).__name__ for case in PROFILE_CASES}
     exported = {
         name
         for name in operators.__all__
@@ -286,7 +288,11 @@ def _row_by_row_cases() -> list[Case]:
     (ITL-1296, tested in test_polars_filter_warning.py) is ignored for this block."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", PolarsFilterWarning)
-        return [case for case in CASES if type(case.make_op()).__name__ in ROW_BY_ROW]
+        return [
+            case
+            for case in PROFILE_CASES
+            if type(case.make_op()).__name__ in ROW_BY_ROW
+        ]
 
 
 @pytest.mark.parametrize("case", _row_by_row_cases(), ids=lambda case: case.label)

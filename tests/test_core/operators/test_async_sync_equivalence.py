@@ -25,6 +25,8 @@ from typing import Any, TypeAlias, cast
 import pyarrow as pa
 import pytest
 
+from tests.profiles import is_quick
+
 from orcapod.channels import Channel
 from orcapod.contexts import (
     get_default_arrow_hasher,
@@ -1019,7 +1021,27 @@ CASES = [
         lambda: (source_a(),),
     ),
 ]
-CASE = pytest.mark.parametrize("case", CASES, ids=[c.label for c in CASES])
+# Keep the distinct operator routes and explicit null, tied and exact-value
+# sentinels. The full matrix retains alternate layouts and case combinations.
+QUICK_OPERATOR_CASES = frozenset(
+    """
+    rejoin_differing_tag rejoin_equal_floats_of_different_bits rejoin_3_data_tags
+    join_2 join_3_rotated join_nullable_key ref_join_3_tied join_3_exact_values_data_tags
+    merge_join merge_join_nullable_key merge_join_exact_values_data_tags
+    semijoin semijoin_nested semijoin_left_nullable_key semijoin_right_nullable_key
+    batch_2 ref_batch_2_drop_partial batch_all group_by ref_group_by_after_demoted
+    polars_filter map_tags ref_map_tags_drop_unmapped map_data map_columns
+    select_tag_columns select_data_columns drop_tag_columns drop_data_columns
+    drop_columns select_columns index pick drop_nulls_many drop_nulls_all
+    filter_many filter_data_tags tag_by add_tags
+    """.split()
+)
+PROFILE_CASES = [
+    case for case in CASES if not is_quick() or case.label in QUICK_OPERATOR_CASES
+]
+CASE = pytest.mark.parametrize(
+    "case", PROFILE_CASES, ids=[c.label for c in PROFILE_CASES]
+)
 
 
 @CASE
@@ -1419,10 +1441,10 @@ def _first_after_operator_case(case: Case) -> Case:
 
 
 AFTER_OPERATOR_CASES = [
-    pytest.param(_after_operator_case(c), id=f"{c.label}-all") for c in CASES
+    pytest.param(_after_operator_case(c), id=f"{c.label}-all") for c in PROFILE_CASES
 ] + [
     pytest.param(_first_after_operator_case(c), id=f"{c.label}-first")
-    for c in CASES
+    for c in PROFILE_CASES
     if len(c.make_sources()) > 1
 ]
 
@@ -1547,7 +1569,7 @@ def test_async_execute_requires_input_pipeline_hashes(case: Case) -> None:
     "case",
     [
         c
-        for c in CASES
+        for c in PROFILE_CASES
         if c.label
         in (
             "join_2",
@@ -1597,7 +1619,7 @@ def no_rows(source: StreamProtocol) -> StreamProtocol:
 def _zero_row_cases() -> list[Any]:
     """Every case with all inputs empty, and each multi-input case with one input empty."""
     params: list[Any] = []
-    for case in CASES:
+    for case in PROFILE_CASES:
         if "exact_values" in case.label:
             # ``no_rows`` filters with ``PolarsFilter``, which carries every column
             # through Polars and panics on ``decimal256``; these cases' zero-row
@@ -1718,7 +1740,7 @@ def test_drop_nulls_without_tag_columns() -> None:
 
 # Every case: the async path carries the sync path's source info (ITL-838 / ITL-1040 fixed
 # the select and drop cases, whose dropped columns' source info used to survive).
-PROVENANCE_CASES = [pytest.param(c, id=c.label) for c in CASES]
+PROVENANCE_CASES = [pytest.param(c, id=c.label) for c in PROFILE_CASES]
 
 
 def test_group_by_keeps_only_key_tags_on_both_paths() -> None:
@@ -1861,7 +1883,7 @@ def _meta_case(case: Case) -> Case:
 
 # Every operator, with each input carrying its own meta columns. No operator keeps
 # them, on either path (ITL-1080; see ``test_no_operator_carries_raw_stream_meta``).
-META_CASES = [pytest.param(_meta_case(c), id=c.label) for c in CASES]
+META_CASES = [pytest.param(_meta_case(c), id=c.label) for c in PROFILE_CASES]
 
 
 @pytest.mark.parametrize("case", META_CASES)
@@ -2431,7 +2453,7 @@ def _assert_no_input_meta(rows: list[Row]) -> None:
 
 
 @pytest.mark.parametrize(
-    "case", [pytest.param(_meta_case(c), id=c.label) for c in CASES]
+    "case", [pytest.param(_meta_case(c), id=c.label) for c in PROFILE_CASES]
 )
 def test_no_operator_carries_raw_stream_meta(case: Case) -> None:
     """A raw ``ArrowTableStream``'s ``__`` columns reach no operator output, on either path.

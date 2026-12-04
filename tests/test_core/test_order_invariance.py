@@ -58,6 +58,8 @@ import pyarrow.csv as pa_csv
 import pytest
 
 import orcapod
+from tests.profiles import arrangements, is_quick
+
 from orcapod import (
     Pipeline,
     PipelineJob,
@@ -622,7 +624,7 @@ def test_an_operator_does_not_depend_on_the_arrangement_of_its_inputs(
 def _permutations(items: tuple[Any, ...]) -> list[tuple[Any, ...]]:
     """Every permutation of up to three items; else identity, reversed and a rotation."""
     if len(items) <= 3:
-        return list(itertools.permutations(items))
+        return list(arrangements(items))
     return [items, tuple(reversed(items)), items[1:] + items[:1]]
 
 
@@ -1652,25 +1654,31 @@ def test_restricted_job_order_is_independent_of_hash_seed_and_definition_order(
     """Compare the full summary and warning across processes and branch orders."""
     names = ("alpha3", "beta2", "gamma1")
     results: dict[str, dict[str, Any]] = {}
-    for seed in ("1", "7", "42"):
-        for order in (names, names[::-1]):
-            variant = f"{seed}-{order[0]}"
-            process = subprocess.run(
-                [
-                    sys.executable,
-                    "-c",
-                    f"from {__name__} import _restricted_job_run, Path; "
-                    "import sys; _restricted_job_run(Path(sys.argv[1]), sys.argv[2:])",
-                    str(tmp_path / variant),
-                    *order,
-                ],
-                env={**os.environ, "PYTHONHASHSEED": seed},
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-            assert process.returncode == 0, process.stderr
-            results[variant] = json.loads(process.stdout)
+    variants = (
+        (("1", names), ("42", names[::-1]))
+        if is_quick()
+        else [
+            (seed, order) for seed in ("1", "7", "42") for order in (names, names[::-1])
+        ]
+    )
+    for seed, order in variants:
+        variant = f"{seed}-{order[0]}"
+        process = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                f"from {__name__} import _restricted_job_run, Path; "
+                "import sys; _restricted_job_run(Path(sys.argv[1]), sys.argv[2:])",
+                str(tmp_path / variant),
+                *order,
+            ],
+            env={**os.environ, "PYTHONHASHSEED": seed},
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert process.returncode == 0, process.stderr
+        results[variant] = json.loads(process.stdout)
 
     assert_all_equal(results)
     for result in next(iter(results.values())).values():

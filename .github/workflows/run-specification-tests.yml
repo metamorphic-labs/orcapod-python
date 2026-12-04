@@ -4,6 +4,7 @@ on:
   push:
     branches: [main, dev, extension-type-system]
   pull_request:
+  merge_group:
   workflow_dispatch: # Allows manual triggering
 
 # Read-only token, whatever the repository default is (ITL-1193).
@@ -24,7 +25,7 @@ jobs:
       id-token: write
     strategy:
       matrix:
-        python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.13"]' || '["3.11", "3.12", "3.13"]') }}
+        python-version: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'merge_group') && '["3.13"]' || '["3.11", "3.12", "3.13"]') }}
 
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
@@ -41,7 +42,7 @@ jobs:
         run: uv sync --locked --all-extras --dev --python ${{ matrix.python-version }}
 
       - name: Run specification tests
-        run: uv run --python ${{ matrix.python-version }} pytest test-specification/ -v --cov=src --cov-report=term-missing --cov-report=xml
+        run: uv run --python ${{ matrix.python-version }} pytest test-specification/ -v --durations=20 --cov=src --cov-report=term-missing --cov-report=xml
 
       - name: Upload coverage reports to Codecov
         if: github.repository == 'metamorphic-labs/orcapod-python'

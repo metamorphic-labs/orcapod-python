@@ -17,6 +17,8 @@ import polars as pl
 import pyarrow as pa
 import pytest
 
+from tests.profiles import pairwise
+
 from orcapod.core.sources import ArrowTableSource
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.operators import (
@@ -113,12 +115,14 @@ def _cases(
 ) -> list[tuple[str, str, int]]:
     """Every (source kind, operator, rows) of ``source_cases`` with rows among
     ``row_counts``."""
-    return [
+    rows = [
         (source, operator, n_rows)
         for source, n_rows in source_cases
         if n_rows in row_counts
         for operator in OPERATORS
     ]
+    # Source kind, operator and row count. Preserve the empty and populated routes.
+    return list(pairwise(rows, axes=lambda row: row))
 
 
 def _job_tables(

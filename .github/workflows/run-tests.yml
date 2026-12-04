@@ -4,6 +4,7 @@ on:
   push:
     branches: [main, dev, extension-type-system]
   pull_request:
+  merge_group:
   workflow_dispatch: # Allows manual triggering
 
 # Read-only token, whatever the repository default is (ITL-1193).
@@ -23,12 +24,13 @@ jobs:
       contents: read
       id-token: write
     strategy:
-      # A pull request runs one job, on Python 3.13, whose coverage is the one reported; a
-      # push (main) runs all three versions (developer, November 16, 2026; ITL-1181). A
-      # failure only Python 3.11 or 3.12 shows is first seen on main.
+      # PRs and merge groups use the quick behavior profile on 3.13. Pushes and manual
+      # runs keep the full matrix and serve as the Codecov baseline.
       matrix:
-        python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.13"]' || '["3.11", "3.12", "3.13"]') }}
+        python-version: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'merge_group') && '["3.13"]' || '["3.11", "3.12", "3.13"]') }}
     env:
+      QUICK_PROFILE: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+      PYTHON_VERSION: ${{ matrix.python-version }}
       # sys.monitoring (Python 3.12+) measures coverage at a fraction of the default
       # tracer's cost; Python 3.11 has no sys.monitoring and keeps the C tracer.
       COVERAGE_CORE: ${{ matrix.python-version == '3.11' && 'ctrace' || 'sysmon' }}
@@ -50,6 +52,7 @@ jobs:
         run: uv sync --locked --all-extras --dev --python ${{ matrix.python-version }}
 
       - name: Check golden files against release tags
+        if: env.QUICK_PROFILE != 'true'
         # Every golden file and pin a release tag of the current data context shipped must
         # be unchanged in HEAD (ITL-946). Fails when git, the history or the tags are missing.
         run: uv run --python ${{ matrix.python-version }} python scripts/check_golden_tags.py
@@ -63,16 +66,76 @@ jobs:
         # signal, so a crash never ends the log silently.
         env:
           PYTHONFAULTHANDLER: "1"
-        run: uv run --python ${{ matrix.python-version }} pytest -n logical -v -rfEsxX --durations=20 -m "not postgres" --cov=src --cov-report=term-missing --cov-report=xml
+        run: |
+          profile=(--locked-hash-contract)
+          if [ "$QUICK_PROFILE" = true ]; then
+            profile=(--test-profile=quick)
+          fi
+          uv run --python "$PYTHON_VERSION" pytest -n logical -v -rfEsxX --durations=20 \
+            -m "not postgres" "${profile[@]}" --cov=src --cov-branch --cov-report=xml \
+            --cov-report=json --junitxml=test-results.xml --profile-metrics=profile-timings.json
+
+      - name: Upload profile measurements
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v7.0.0
+        with:
+          name: test-profile-${{ matrix.python-version }}
+          path: |
+            coverage.json
+            test-results.xml
+            profile-timings.json
+          retention-days: 7
 
       - name: Upload coverage reports to Codecov
-        if: github.repository == 'metamorphic-labs/orcapod-python'
+        if: github.repository == 'metamorphic-labs/orcapod-python' && env.QUICK_PROFILE != 'true'
         uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f  # v7.0.0
         with:
           use_oidc: true
           # A failed upload fails a push run, where it would otherwise go unseen; it never
           # fails a pull request, whose fork uploads are tokenless (ITL-1193).
           fail_ci_if_error: ${{ github.event_name != 'pull_request' }}
+
+  locked-hash-contract:
+    name: Locked golden and hash-label contract (3.13)
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    needs: license-check
+    runs-on: ubuntu-latest
+    env:
+      COVERAGE_CORE: sysmon
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          fetch-depth: 0
+
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d  # v10.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: uv sync --locked --all-extras --dev --python 3.13
+
+      - name: Check golden files against release tags
+        run: uv run --python 3.13 python scripts/check_golden_tags.py
+
+      - name: Run the whole locked hash contract
+        run: >-
+          uv run --python 3.13 pytest -n logical --locked-hash-contract --durations=20
+          --cov=src --cov-branch --cov-report=json --junitxml=test-results.xml --profile-metrics=profile-timings.json
+          tests/test_hashing/golden tests/test_hashing/test_hash_label_rule.py
+          tests/test_hashing/test_labelled_hash.py tests/test_hashing/test_type_annotation_golden.py
+          tests/test_check_golden_tags.py
+
+      - name: Upload hash contract measurements
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v7.0.0
+        with:
+          name: locked-hash-contract
+          path: |
+            coverage.json
+            test-results.xml
+            profile-timings.json
+          retention-days: 7
 
   dependency-range-hashing:
     name: Hashing tests (${{ matrix.resolution }}, Python ${{ matrix.python-version }})
@@ -110,7 +173,7 @@ jobs:
           --resolution ${{ matrix.resolution }} --with-editable .
           --with 'pytest>=8.3.5' --with 'pytest-asyncio>=1.3.0'
           --with 'psycopg[binary]>=3.1.17' --with 'testcontainers[postgres]>=4.0.0'
-          pytest -m 'not postgres' tests/test_hashing
+          pytest --durations=20 -m 'not postgres' tests/test_hashing
 
   spiral-integration:
     runs-on: ubuntu-latest
