@@ -231,6 +231,33 @@ class _Place:
         )
 
 
+def _matches_fixture(actual: pa.Table, expected: pa.Table, keys: list[str]) -> bool:
+    """Compare scanned rows in key order, treating identical floating-point bits as equal."""
+    if actual.num_rows != expected.num_rows or set(actual.column_names) != set(
+        expected.column_names
+    ):
+        return False
+    expected = expected.sort_by([(key, "ascending") for key in keys])
+    try:
+        actual = actual.select(expected.column_names).cast(expected.schema)
+    except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
+        return False
+    for scanned, written in zip(actual.columns, expected.columns, strict=True):
+        if pa.types.is_floating(written.type):
+            bits = {16: pa.uint16(), 32: pa.uint32(), 64: pa.uint64()}[
+                written.type.bit_width
+            ]
+            if (
+                not scanned.combine_chunks()
+                .view(bits)
+                .equals(written.combine_chunks().view(bits))
+            ):
+                return False
+        elif not scanned.equals(written):
+            return False
+    return True
+
+
 def _seed(client: Any, place: _Place) -> None:
     """Create the fixed read fixtures once, resuming an interrupted first seed."""
     project = client.project(place.project)
@@ -254,6 +281,13 @@ def _seed(client: Any, place: _Place) -> None:
         if found.names == keys:
             table = table.append(data)
             found = table.schema()
+        elif not _matches_fixture(
+            table.scan(limit=data.num_rows + 1).to_table(), data, keys
+        ):
+            raise ValueError(
+                f"Read fixture {name!r} in dataset {place.dataset!r} has unexpected rows. "
+                "Please choose a clean dataset using ORCAPOD_SPIRAL_CONFORMANCE_DATASET."
+            )
         metadata = data.schema.metadata
         presented = pa.schema(
             [_in_order(f, data.schema.field(f.name)) for f in found],
@@ -343,6 +377,54 @@ def test_reopening_a_seeded_fixture_keeps_its_snapshots(tmp_path: Path) -> None:
             client.keyed_table(place.project, place.dataset, name).version_id
             for name in names
         ] == versions
+
+
+@pytest.mark.parametrize("different", [False, True], ids=["matching", "mismatched"])
+def test_resuming_seed_checks_existing_fixture_rows(
+    tmp_path: Path, different: bool
+) -> None:
+    """Complete an interrupted seed only when the existing rows match."""
+    with fake.install(tmp_path):
+        client = fake.FakeClient()
+        place = _Place("p", "reused_fixture", None)
+        project = client.project(place.project)
+        registry = project.create_keyed_table(
+            place.dataset, st.SCHEMA_TABLE, st.KEY_SCHEMA
+        )
+        versions = {}
+        for name, keys, data in (
+            ("units", ("k2", "k1"), _ROWS),
+            ("typed", ("k",), _TYPED),
+            ("ranges", ("k",), _RANGES),
+        ):
+            if different and name == "ranges":
+                field = data.schema.field("int16")
+                data = data.set_column(
+                    data.column_names.index(field.name),
+                    field,
+                    pa.array([42] * data.num_rows, field.type),
+                )
+            table = project.create_keyed_table(
+                place.dataset, name, pa.schema([data.schema.field(key) for key in keys])
+            )
+            table = table.append(data)
+            versions[table.resource_id] = table.version_id
+
+        if different:
+            with pytest.raises(
+                ValueError, match=r"reused_fixture.*choose a clean dataset"
+            ):
+                _seed(client, place)
+            latest = client.keyed_table_by_id(registry.resource_id)
+            assert latest.version_id == registry.version_id
+        else:
+            _seed(client, place)
+            latest = client.keyed_table_by_id(registry.resource_id)
+            assert st.require_schema_table(latest)
+        assert {
+            table_id: client.keyed_table_by_id(table_id).version_id
+            for table_id in versions
+        } == versions
 
 
 def test_the_listing_holds_the_tables_and_not_the_schema_table(place: _Place) -> None:
