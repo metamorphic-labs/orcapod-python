@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -118,3 +119,25 @@ def test_load_only_function_node_retains_saved_tag_types(
     )
     assert actual_node.content_hash() == expected_node.content_hash()
     assert actual_node.pipeline_hash() == expected_node.pipeline_hash()
+
+
+def test_partial_function_schema_keeps_existing_fallback(
+    saved_job: tuple[PipelineJob, InMemoryArrowDatabase, Path, pa.Schema],
+) -> None:
+    """A descriptor missing a schema role still uses the existing derivation."""
+    job, database, path, _ = saved_job
+    _ = job.run(orchestrator=AsyncPipelineOrchestrator())
+    job.save(path)
+    payload = json.loads(path.read_text())
+    descriptor = next(
+        node
+        for node in payload["pipeline"]["nodes"].values()
+        if node["label"] == "transformed"
+    )
+    del descriptor["output_schema"]["data"]
+    _ = path.write_text(json.dumps(payload))
+
+    loaded = PipelineJob.load(path, database=database)
+    assert getattr(loaded.nodes["transformed"], "arrow_schemas", None) is None
+    view = PipelineJob.load(path, database=database, read_only=True)
+    assert view.nodes["transformed"].arrow_schemas[0].field("unit").type == pa.int64()

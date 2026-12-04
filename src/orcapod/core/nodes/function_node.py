@@ -882,6 +882,8 @@ class FunctionNodeBase(StreamBase):
     @property
     def arrow_schemas(self) -> "tuple[pa.Schema, pa.Schema] | None":
         """Return a loaded node's saved Arrow pair when both schemas can be restored."""
+        if "tag" not in self._stored_schema or "data" not in self._stored_schema:
+            return None
         tags = self._saved_arrow_schema("tag")
         data = self._saved_arrow_schema("data")
         if tags is None or data is None:
