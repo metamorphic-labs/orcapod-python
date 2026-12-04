@@ -2096,12 +2096,15 @@ class DeltaTableDatabase:
             # _local_root is the absolute filesystem root (for list_sources, mkdir, etc.)
             # NOTE: do NOT access self._local_root on cloud instances.
             self._local_root = Path(self._root_uri)
-            if create_base_path:
-                self._local_root.mkdir(parents=True, exist_ok=True)
-            elif not self._local_root.exists():
-                raise ValueError(
-                    f"Base path {self._local_root} does not exist and create_base_path=False"
-                )
+            # Scoped views share their root and never create it.
+            if _root is None:
+                if create_base_path:
+                    self._local_root.mkdir(parents=True, exist_ok=True)
+                elif not self._local_root.is_dir():
+                    raise ValueError(
+                        f"Base path {self._local_root} is not an existing directory "
+                        "and create_base_path=False"
+                    )
         # For cloud paths: create_base_path is silently ignored (no directory needed).
 
         # Shared state — when constructed via at(), these dicts are shared with the
@@ -4193,12 +4196,18 @@ class DeltaTableDatabase:
         return config
 
     @classmethod
-    def from_config(cls, config: dict[str, Any]) -> "DeltaTableDatabase":
+    def from_config(
+        cls, config: dict[str, Any], *, create_base_path: bool = True
+    ) -> "DeltaTableDatabase":
         """Reconstruct a DeltaTableDatabase from a config dict.
 
         Supports both the current format (``"root_uri"`` for the storage root,
         ``"base_path"`` as a list for the scoping prefix) and the legacy format
         produced before ENG-341 (``"base_path"`` as a URI string, no prefix).
+
+        Args:
+            config: A saved Delta database configuration.
+            create_base_path: Create the local storage root if it is missing.
         """
         if "root_uri" in config:
             # Current format (post-ENG-341)
@@ -4217,7 +4226,7 @@ class DeltaTableDatabase:
             storage_options={
                 name: value for name, value in options.items() if value is not None
             },
-            create_base_path=True,
+            create_base_path=create_base_path,
             batch_size=config.get("batch_size", 1000),
             max_hierarchy_depth=config.get("max_hierarchy_depth", 10),
             allow_schema_evolution=config.get("allow_schema_evolution", True),
