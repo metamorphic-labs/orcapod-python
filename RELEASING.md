@@ -305,9 +305,9 @@ Key) from the environment. It requests no GitHub OIDC token. The job fails at it
 first step, naming each missing setting, when one of the three below is not set or the key
 is not a private JWK naming its `kid`. No agent creates, reads or sets any of them.
 
-The tests read through Orcapod and write their fixed tables through spiral-sdk, in the dataset
-`orcapod_conformance` of the test project. spiral-sdk cannot drop a keyed table, so they stay;
-each run writes the same rows.
+The tests read through Orcapod and seed a fixed set of keyed tables through spiral-sdk in
+the test project. Later runs reuse the read fixture snapshots. The write tests still exercise
+their own fixed tables.
 
 On `metamorphic-labs/orcapod-python` and in SpiralDB, the developer sets:
 

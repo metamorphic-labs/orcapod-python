@@ -15,6 +15,7 @@ import pyarrow as pa
 from orcapod.contexts import get_default_context_key
 from orcapod.contexts.stored import keep_rows_of_data_context, with_data_context
 from orcapod.databases._pending_commits import PendingCommit, observe_records
+from orcapod.errors import SpiralDBWritePermissionError
 from orcapod.hashing.labelled_hash import canonical_json
 from orcapod.pipeline.job import PipelineJob
 from orcapod.pipeline.source_only_job import SourceOnlyPipelineJob
@@ -199,6 +200,8 @@ class PipelineRepository:
         Raises:
             PipelinePublicationConflictError: If another writer stored a
                 different job at the chosen version.
+            SpiralDBWritePermissionError: If SpiralDB refuses the write with a
+                response that suggests missing write access.
             ValueError: If the name is empty, the database discards records,
                 or the job cannot be saved.
         """
@@ -330,6 +333,11 @@ class PipelineRepository:
             self._database.refresh_table(_TABLE_PATH)
             rows = self._publication_rows(publication.name, publication.version)
         except Exception as read_error:
+            if isinstance(write_error, SpiralDBWritePermissionError):
+                write_error.add_note(
+                    f"Publication readback also failed ({type(read_error).__name__})."
+                )
+                raise write_error
             if write_error is not None:
                 if not accepted:
                     self._refused_versions[retry_key] = publication.version
