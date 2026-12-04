@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Set
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from io import StringIO
@@ -13,7 +14,7 @@ import pyarrow as pa
 
 from orcapod.contexts import get_default_context_key
 from orcapod.contexts.stored import keep_rows_of_data_context, with_data_context
-from orcapod.databases._pending_commits import PendingCommit
+from orcapod.databases._pending_commits import PendingCommit, observe_records
 from orcapod.hashing.labelled_hash import canonical_json
 from orcapod.pipeline.job import PipelineJob
 from orcapod.protocols.database_protocols import PublisherIdentityProtocol
@@ -266,17 +267,34 @@ class PipelineRepository:
         # when this call exits, so a later flush cannot publish it by accident.
         attempt = PendingCommit(committed=True)
         flush_error: Exception | None = None
+        accepted = False
+
+        def record_acceptance(
+            _key: str, added: set[bytes], _durable: Set[bytes]
+        ) -> None:
+            nonlocal accepted
+            accepted = accepted or record_id in added
+
         with self._database.guard_record(_TABLE_PATH, record_id, attempt):
+            had_retry = retry_key in self._retries
+            _ = self._retries.setdefault(retry_key, (publication, saved_text))
             try:
-                self._database.add_records(
-                    _TABLE_PATH, with_data_context(row, self._context_key), _RECORD_ID
-                )
-                self._retries[retry_key] = (publication, saved_text)
-                try:
-                    self._database.flush_batch(_TABLE_PATH)
-                except Exception as exc:
-                    flush_error = exc
+                # The database reports acceptance before an add can auto-flush.
+                with observe_records(record_acceptance):
+                    self._database.add_records(
+                        _TABLE_PATH,
+                        with_data_context(row, self._context_key),
+                        _RECORD_ID,
+                    )
+                accepted = True
+                self._database.flush_batch(_TABLE_PATH)
+            except Exception as exc:
+                if not accepted:
+                    raise
+                flush_error = exc
             finally:
+                if not accepted and not had_retry:
+                    _ = self._retries.pop(retry_key, None)
                 attempt.finish(committed=False)
 
         try:

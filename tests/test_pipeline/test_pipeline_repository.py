@@ -543,6 +543,57 @@ def test_publication_checks_committed_row_after_flush_raises() -> None:
     assert repository.list_versions(job.name) == [publication]
 
 
+@pytest.mark.parametrize("committed", [False, True], ids=["failed", "committed"])
+def test_delta_auto_flush_error_preserves_publication_candidate(
+    tmp_path: Path, committed: bool
+) -> None:
+    path = str(tmp_path / "repository")
+    store = DeltaTableDatabase(path, batch_size=1)
+    writer = PipelineRepository(store)
+    reader = PipelineRepository(DeltaTableDatabase(path))
+    job = _run_job("daily", InMemoryArrowDatabase(), 10)
+    original_text = job._saved_text()
+    original_time = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    flush = store.flush_batch
+
+    def fail_auto_flush(record_path: tuple[str, ...]) -> None:
+        if committed:
+            flush(record_path)
+        raise OSError("auto-flush failed")
+
+    publication = None
+    with (
+        patch.object(store, "flush_batch", side_effect=fail_auto_flush) as auto_flush,
+        patch("orcapod.pipeline.repository.datetime", wraps=datetime) as clock,
+        patch.object(job, "_saved_text", return_value=original_text),
+    ):
+        clock.now.return_value = original_time
+        if committed:
+            publication = writer.publish(job, author="Original author")
+        else:
+            with pytest.raises(OSError, match="auto-flush failed"):
+                _ = writer.publish(job, author="Original author")
+        auto_flush.assert_called_once()
+
+    if not committed:
+        assert reader.list_versions(job.name) == []
+        with (
+            patch("orcapod.pipeline.repository.datetime", wraps=datetime) as clock,
+            patch.object(job, "_saved_text", return_value=original_text + "\n"),
+        ):
+            clock.now.return_value = original_time + timedelta(days=1)
+            publication = writer.publish(job, author="Retry author")
+
+    assert publication is not None
+    assert publication.version == 1
+    assert publication.published_at == original_time
+    assert publication.author == "Original author"
+    assert reader.list_versions(job.name) == [publication]
+    stored = reader._publication_rows(job.name, 1)
+    assert stored is not None
+    assert stored["saved_job"].to_pylist() == [original_text]
+
+
 @pytest.mark.xfail(
     strict=True, raises=AssertionError, reason="ITL-1968: keyed payload reads"
 )
