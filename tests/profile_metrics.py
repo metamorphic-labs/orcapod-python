@@ -39,7 +39,7 @@ class ProfileMetrics:
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
         """Save setup, call and teardown separately, including aborted tests."""
-        if not hasattr(self.config, "workerinput"):
+        if report.when is not None and not hasattr(self.config, "workerinput"):
             self.phases[report.nodeid][report.when] = report.duration
 
     def pytest_sessionfinish(self, session: pytest.Session) -> None:

@@ -56,7 +56,7 @@ def pytest_configure(config: pytest.Config) -> None:
         )
         settings.load_profile("orcapod-quick")
     metrics_path = config.getoption("--profile-metrics")
-    if metrics_path:
+    if isinstance(metrics_path, str):
         from tests.profile_metrics import ProfileMetrics
 
         config.pluginmanager.register(ProfileMetrics(config, metrics_path))

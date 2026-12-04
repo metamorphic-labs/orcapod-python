@@ -219,7 +219,7 @@ This is an exception, for a pinch: the release tests take a long time and repeat
 - The exact commit being released has successful full runs of **Run Tests**,
   **Run Specification Tests**, and **Run PostgreSQL Tests** from a push or a manual
   workflow dispatch. Release validation enforces this in both modes and pins
-  all release checkouts to the SHA it checked. PR and merge-queue runs cannot
+  the test, license and build jobs to the SHA it checked. PR and merge-queue runs cannot
   satisfy the gate.
 - The pre-release checklist above holds, the full suite included.
 - The developer chose it for this run. An agent never runs the Release workflow, with or
