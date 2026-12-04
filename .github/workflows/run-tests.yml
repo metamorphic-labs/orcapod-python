@@ -114,6 +114,9 @@ jobs:
 
   spiral-integration:
     runs-on: ubuntu-latest
+    concurrency:
+      group: spiral-integration
+      cancel-in-progress: false
     # Only run on push/manual trigger — not on PRs — to avoid consuming SpiralDB
     # resources on every review cycle. Runs only on the development repository: the public
     # repository has no SpiralDB credentials, so the job is skipped there (ITL-1007).
