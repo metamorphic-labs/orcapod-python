@@ -69,6 +69,10 @@ class PipelineRepository:
   return the provisional `SourceOnlyPipelineJob` from the ITL-1966 loader,
   with stored sources, saved labels, and reasons for unavailable nodes.
   This works for the latest publication and for a pinned version.
+- Load only publications from publishers you would trust to give you a saved
+  job file. The file loader reconstructs the publisher's saved bindings under
+  the reader's authority. For example, opening a saved local Delta binding can
+  create its missing directory (ITL-1967).
 - Listings and `publish` return the labelled job hash, the sorted function node
   labels, author, and optional description. The optional `author` overrides
   the publishing identity, which defaults to `None` if unavailable. The

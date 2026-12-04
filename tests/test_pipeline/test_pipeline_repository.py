@@ -582,6 +582,57 @@ def test_publication_checks_committed_row_after_flush_raises() -> None:
     assert repository.list_versions(job.name) == [publication]
 
 
+@pytest.mark.parametrize(
+    "retry_at_new_version", [False, True], ids=["original-version", "new-version"]
+)
+def test_retry_returns_committed_publication_after_a_newer_version(
+    retry_at_new_version: bool,
+) -> None:
+    store = InMemoryArrowDatabase()
+    writer = PipelineRepository(store)
+    reader = PipelineRepository(store.at())
+    results = InMemoryArrowDatabase()
+    job = _run_job("daily", results, 10)
+    if retry_at_new_version:
+        with (
+            patch.object(store, "flush_batch", side_effect=OSError("commit failed")),
+            pytest.raises(OSError, match="commit failed"),
+        ):
+            _ = writer.publish(job, author="First author")
+        _ = reader.publish(_run_job(job.name, results, 20))
+
+    flush = store.flush_batch
+    with ExitStack() as patches:
+
+        def commit_then_fail_readback(path: tuple[str, ...]) -> None:
+            flush(path)
+            _ = patches.enter_context(
+                patch.object(
+                    store, "get_record_by_id", side_effect=OSError("readback failed")
+                )
+            )
+
+        _ = patches.enter_context(
+            patch.object(store, "flush_batch", side_effect=commit_then_fail_readback)
+        )
+        with pytest.raises(OSError, match="readback failed"):
+            _ = writer.publish(job, author="First author")
+
+    original = reader.list_versions(job.name)[-1]
+    assert original.version == (2 if retry_at_new_version else 1)
+    newer = reader.publish(_run_job(job.name, results, 30))
+    original_text = job._saved_text()
+    with patch.object(job, "_saved_text", return_value=original_text + "\n"):
+        assert writer.publish(job, author="Retry author") == original
+    assert original.author == "First author"
+    assert reader.list_versions(job.name)[-2:] == [original, newer]
+    assert _totals(reader.load(job.name, database=results)) == [31, 32]
+
+    republished = writer.publish(job)
+    assert republished.version == newer.version + 1
+    assert _totals(reader.load(job.name, database=results)) == [11, 12]
+
+
 @pytest.mark.parametrize("committed", [False, True], ids=["failed", "committed"])
 def test_delta_auto_flush_error_preserves_publication_candidate(
     tmp_path: Path, committed: bool

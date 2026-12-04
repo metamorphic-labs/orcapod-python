@@ -214,6 +214,12 @@ class PipelineRepository:
         retry = self._retries.get(retry_key)
         if retry is not None:
             original, original_text = retry
+            rows = self._publication_rows(name, original.version)
+            if rows is not None and rows.num_rows:
+                row = rows.to_pylist()[0]
+                if row[_JOB_HASH] == job_hash and row[_SAVED_JOB] == original_text:
+                    _ = self._retries.pop(retry_key, None)
+                    return _publication_from_row(row)
             return self._write_publication(
                 replace(original, version=version), original_text
             )
@@ -277,8 +283,8 @@ class PipelineRepository:
             accepted = accepted or record_id in added
 
         with self._database.guard_record(_TABLE_PATH, record_id, attempt):
-            had_retry = retry_key in self._retries
-            _ = self._retries.setdefault(retry_key, (publication, saved_text))
+            previous_retry = self._retries.get(retry_key)
+            self._retries[retry_key] = (publication, saved_text)
             try:
                 # The database reports acceptance before an add can auto-flush.
                 with observe_records(record_acceptance):
@@ -294,8 +300,11 @@ class PipelineRepository:
                     raise
                 flush_error = exc
             finally:
-                if not accepted and not had_retry:
-                    _ = self._retries.pop(retry_key, None)
+                if not accepted:
+                    if previous_retry is None:
+                        _ = self._retries.pop(retry_key, None)
+                    else:
+                        self._retries[retry_key] = previous_retry
                 attempt.finish(committed=False)
 
         try:

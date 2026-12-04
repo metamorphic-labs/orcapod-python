@@ -741,15 +741,22 @@ It returns the stored entry for identical saved snapshots and raises
 writer can retry to publish against the current version.
 If a flush fails before committing, retry the same publication on the same
 repository instance to reuse its original saved text and publication metadata.
+If the write committed and only readback failed, the retry returns that
+publication even if a newer version now exists.
 
 List and load use read-only operations on committed entries in the repository's
 own storage. For SpiralDB, a viewer opens the repository with
 `SpiralDBKeyedConnector(..., writable=True)` to select the keyed table format
-(ITL-1961, ITL-1962). Loading reconstructs the job's database bindings using
-the same rules as `PipelineJob.load`. Opening a saved local Delta binding can
-create its missing directory (ITL-1967). A loaded job can run in
-`load_only=True` mode, and nodes with stored results expose them through their
-stored views without importing the original function modules.
+(ITL-1961, ITL-1962).
+
+Load only publications from publishers you would trust to give you a saved job
+file. As with `PipelineJob.load`, loading a publication reconstructs its saved
+database bindings under the reader's authority. For example, opening a saved
+local Delta binding can create its missing directory (ITL-1967).
+
+A loaded job can run in `load_only=True` mode, and nodes with stored results
+expose them through their stored views without importing the original function
+modules.
 Pass `read_only=True` with either the latest or a pinned version to get a
 provisional `SourceOnlyPipelineJob` with stored sources, saved labels, and
 the reasons other nodes are unavailable.
