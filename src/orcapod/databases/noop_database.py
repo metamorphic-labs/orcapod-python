@@ -76,6 +76,12 @@ class NoOpArrowDatabase:
     ) -> "pa.Table | None":
         return None
 
+    def get_committed_records(
+        self, record_path: tuple[str, ...], record_id_column: str | None = None
+    ) -> pa.Table | None:
+        """Return None because this database discards records."""
+        return None
+
     def get_records_by_ids(
         self,
         record_path: tuple[str, ...],
@@ -134,6 +140,12 @@ class NoOpArrowDatabase:
     ) -> AbstractContextManager[None]:
         """Discard records without committing a table."""
         return nullcontext()
+
+    def list_exact_table_paths(
+        self, prefix: tuple[str, ...] = ()
+    ) -> list[tuple[str, ...]]:
+        """List the original stored paths relative to this view."""
+        return self.list_table_paths(prefix)
 
     def list_table_paths(self, prefix: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
         """Return no path: this no-op implementation never stores a table.

@@ -33,6 +33,7 @@ from .side_effects import (
     tap_pod,
 )
 from .core.nodes.source_node import SourceNode
+from .core.sources.discovery import discover_function_results
 from .pipeline import Pipeline, PipelineJob
 
 # Subpackage re-exports for clean public API
@@ -98,6 +99,7 @@ __all__ = [
     "side_effect_function_pod",
     "Pipeline",
     "PipelineJob",
+    "discover_function_results",
     "SourceNode",
     "databases",
     "nodes",

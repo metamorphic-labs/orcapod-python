@@ -31,6 +31,7 @@ from typing import Any, Literal, NamedTuple, cast
 
 import polars as pl
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from orcapod import contexts
 from orcapod.core.base import isolating_identity_hashes
@@ -156,6 +157,16 @@ logger = logging.getLogger(__name__)
 PIPELINE_RUN_ID_COL = "__pipeline_run_id"
 PIPELINE_RECORDED_AT_COL = "__recorded_at"
 
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class StoredFunctionTables:
+    """Listed paths and Arrow schemas for a read-only function node."""
+
+    pipeline_path: tuple[str, ...]
+    result_path: tuple[str, ...]
+    arrow_schemas: tuple[pa.Schema, pa.Schema]
+
+
 _PIPELINE_RECORDING_FIELDS = (
     pa.field(PIPELINE_RUN_ID_COL, pa.large_string()),
     pa.field(PIPELINE_RECORDED_AT_COL, pa.timestamp("us", tz="UTC"), nullable=False),
@@ -194,6 +205,36 @@ def _pipeline_meta_schema() -> pa.Schema:
             *_PIPELINE_RECORDING_FIELDS,
         ]
     )
+
+
+def require_discoverable_pipeline_records(
+    table: pa.Table, *, node_hash: bytes | None = None
+) -> None:
+    """Validate the table bookkeeping and read lineage for the selected node."""
+    from orcapod.core.sources.derived_source import read_stored_lineage
+
+    for field in _pipeline_meta_schema():
+        if field.name not in table.column_names:
+            raise InputValidationError(f"missing pipeline column {field.name!r}")
+        found = table.schema.field(field.name)
+        if (
+            arrow_utils.normalize_to_large_types(found.type, keep_null=True)
+            != field.type
+        ):
+            raise InputValidationError(
+                f"pipeline column {field.name!r} has type {found.type}; expected {field.type}"
+            )
+        if not field.nullable and table[field.name].null_count:
+            raise InputValidationError(
+                f"pipeline column {field.name!r} contains null values"
+            )
+    if node_hash is None:
+        read_stored_lineage(table)
+    else:
+        rows = pc.indices_nonzero(
+            pc.equal(table[constants.NODE_CONTENT_HASH_COL], pa.scalar(node_hash))
+        )
+        read_stored_lineage(table, rows=rows)
 
 
 def _large_layout(table: "pa.Table") -> "pa.Table":
@@ -429,6 +470,7 @@ class FunctionNodeBase(StreamBase):
     # ``as_table`` builds once.
     _cached_output_table: "pa.Table | None"
     _cached_content_hash_column: "pa.Array[Any] | None"
+    _discovered_storage: StoredFunctionTables | None = None
 
     def __init__(
         self,
@@ -593,6 +635,8 @@ class FunctionNodeBase(StreamBase):
 
     @property
     def upstreams(self) -> tuple[StreamProtocol, ...]:
+        if self._discovered_storage is not None:
+            return ()
         return (self._input_stream,)
 
     @upstreams.setter
@@ -648,6 +692,13 @@ class FunctionNodeBase(StreamBase):
             ValueError: If the node was loaded and a column's saved type cannot be
                 restored to a Python type (an unregistered logical type).
         """
+        if self._discovered_storage is not None:
+            tags, data = self._discovered_storage.arrow_schemas
+            converter = self.data_context.type_converter
+            return (
+                converter.arrow_schema_to_python_schema(tags),
+                converter.arrow_schema_to_python_schema(data),
+            )
         if self._function_pod is None:
             from orcapod.logical_types.identifier import LogicalTypeIdentifierError
             from orcapod.pipeline.serialization import (
@@ -690,6 +741,9 @@ class FunctionNodeBase(StreamBase):
         columns: ColumnConfig | dict[str, Any] | None = None,
         all_info: bool = False,
     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        if self._discovered_storage is not None:
+            tags, data = self._discovered_storage.arrow_schemas
+            return tuple(tags.names), tuple(data.names)
         if self._function_pod is None:
             tag_keys = tuple(self._stored_schema.get("tag", {}).keys())
             data_keys = tuple(self._stored_schema.get("data", {}).keys())
@@ -716,6 +770,8 @@ class FunctionNodeBase(StreamBase):
         In read-only/UNAVAILABLE mode (no pod) the path stored from the
         deserialized descriptor is returned (empty tuple when absent).
         """
+        if self._discovered_storage is not None:
+            return self._discovered_storage.pipeline_path[:-1]
         if self._data_function is None:
             if (
                 isinstance(self, FunctionJobNode)
@@ -808,6 +864,12 @@ class FunctionNodeBase(StreamBase):
 
     def _zero_row_output_table(self) -> "pa.Table | None":
         """This node's rows' table with no row; see ``function_zero_row_table``."""
+        if self._discovered_storage is not None:
+            tags, data = self._discovered_storage.arrow_schemas
+            return pa.schema(
+                [*tags, *(field for field in data if field.name not in tags.names)]
+            ).empty_table()
+
         from orcapod.core.function_pod import function_zero_row_table
 
         return function_zero_row_table(
@@ -1302,9 +1364,12 @@ class _ResultDatabaseReader:
         self,
         result_database: ArrowDatabaseProtocol,
         record_path: tuple[str, ...],
+        *,
+        versioned: bool = False,
     ) -> None:
         self.result_database = result_database
         self._record_path = record_path
+        self._versioned = versioned
 
     @property
     def record_path(self) -> tuple[str, ...]:
@@ -1316,8 +1381,8 @@ class _ResultDatabaseReader:
         saved uri, whose last part is the data function type and its major; the
         revision is the one this version of Orcapod declares for that type (ITL-1259).
         """
-        if not self._record_path:
-            return ()
+        if self._versioned or not self._record_path:
+            return self._record_path
         revision = declaration_for(self._record_path[-1]).revision_component
         return self._record_path + (revision, RESULT_DB_SCHEMA_VERSION)
 
@@ -1585,6 +1650,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         All pipeline DB reads and writes use this path (not ``node_identity_path``
         directly) so that v0 and v1 schema data live at physically separate locations.
         """
+        if self._discovered_storage is not None:
+            return self._discovered_storage.pipeline_path
         return self.node_identity_path + (PIPELINE_DB_SCHEMA_VERSION,)
 
     @property
@@ -1696,7 +1763,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             SideEffectLogDataContextError: If this node delivers side effects and
                 such rows exist; nothing has been delivered or written then.
         """
-        if self._stale_tables_checked or self._pipeline_database is None:
+        if (
+            self._discovered_storage is not None
+            or self._stale_tables_checked
+            or self._pipeline_database is None
+        ):
             return
         context_key = self._stored_data_context_key
         delivers = self._delivers_side_effects
@@ -1868,9 +1939,15 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 # Read-only stub path (loaded job without a live function pod).
                 # Use the record path stored from the descriptor so that
                 # get_all_records() / _load_cached_entries() can query the DB.
-                self._cached_function_pod = _ResultDatabaseReader(  # type: ignore[assignment]
+                storage = self._discovered_storage
+                self._cached_function_pod = _ResultDatabaseReader(  # pyright: ignore[reportAttributeAccessIssue]  # read-only stubs use only the reader's database and path
                     result_database=result_database,
-                    record_path=self._stored_result_record_path,
+                    record_path=(
+                        self._stored_result_record_path
+                        if storage is None
+                        else storage.result_path
+                    ),
+                    versioned=storage is not None,
                 )
                 # With a database attached, the stub can serve the results its saved
                 # run stored, though it still cannot compute.
@@ -1898,6 +1975,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         databases: dict[str, Any] | None = None,
         job_content_hash: str | None = None,
         expected_row_count: int | None = None,
+        *,
+        stored_tables: StoredFunctionTables | None = None,
     ) -> "FunctionJobNode":
         """Create a read-only ``FunctionJobNode`` stub from a serialized descriptor.
 
@@ -1929,6 +2008,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 job file's optional ``run.expected_rows``; ``None`` when not recorded.
                 Advisory: a read always returns what the database holds and only warns
                 (``OrcapodDatabaseContentWarning``) when the database holds another number.
+            stored_tables: Paths and schemas recovered directly from a database.
 
         Returns:
             A ``FunctionJobNode`` in read-only stub mode
@@ -1980,6 +2060,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         node._load_status = LoadStatus.UNAVAILABLE
         # A run hash names historical rows. An unbound branch has no run hash.
         node._stored_content_hash = job_content_hash
+        node._discovered_storage = stored_tables
         node._stored_pipeline_hash = descriptor.get("pipeline_hash")
         node._stored_schema = descriptor.get("output_schema", {})
         node._stored_node_uri = tuple(descriptor.get("node_uri") or ())
@@ -3884,7 +3965,14 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             return None
 
         self._account_for_stale_tables()
-        taginfo = self._pipeline_database.get_all_records(self._versioned_pipeline_path)
+        discovered = self._discovered_storage is not None
+        database = self._pipeline_database
+        pipeline_path = self._versioned_pipeline_path
+        taginfo = (
+            database.get_committed_records(pipeline_path)
+            if discovered
+            else database.get_all_records(pipeline_path)
+        )
 
         if taginfo is None:
             return None
@@ -3908,6 +3996,18 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         taginfo_columns = tuple(taginfo.column_names)
         taginfo_schema = taginfo.schema
+        own_hash = (
+            self.content_hash().to_prefixed_digest()
+            if discovered or self._table_scope == "pipeline_hash"
+            else None
+        )
+        if discovered:
+            try:
+                require_discoverable_pipeline_records(taginfo, node_hash=own_hash)
+            except InputValidationError as exc:
+                raise InputValidationError(
+                    f"Cannot read stored pipeline table {database.base_path + pipeline_path!r}: {exc}"
+                ) from exc
         data_tags = self._stored_data_tags(taginfo_schema)
 
         is_ephemeral_col = constants.IS_EPHEMERAL_COL
@@ -3916,8 +4016,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         # Per-node isolation: when sharing a pipeline table in pipeline_hash scope,
         # filter to rows written by this node to prevent cross-node contamination.
-        if self._table_scope == "pipeline_hash":
-            own_hash = self.content_hash().to_prefixed_digest()
+        if own_hash is not None:
             taginfo_df = taginfo_df.filter(
                 pl.col(constants.NODE_CONTENT_HASH_COL) == own_hash
             )
@@ -3948,14 +4047,24 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 self._cached_function_pod.result_database,
                 record_path,
                 record_id_column=constants.DATA_RECORD_ID,
+                committed_only=discovered,
             )
             if results is not None:
                 # A result row of another data context is not this entry's result,
                 # even when a current pipeline row names its record id: it is left
                 # out and the entry counts as having no stored result.
-                results = keep_rows_of_data_context(results, context_key).drop(
-                    [constants.DATA_CONTEXT_COL]
-                )
+                num_results = results.num_rows
+                results = keep_rows_of_data_context(results, context_key)
+                if (
+                    self._discovered_storage is not None
+                    and results.num_rows < num_results
+                ):
+                    result_db = self._cached_function_pod.result_database
+                    report_rows_of_other_data_contexts(
+                        result_db.base_path + record_path,
+                        num_results - results.num_rows,
+                    )
+                results = results.drop([constants.DATA_CONTEXT_COL])
                 if has_output_keys:
                     results = with_recorded_output_keys(results)
                 results_schema = results.schema

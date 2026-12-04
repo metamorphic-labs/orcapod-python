@@ -64,6 +64,16 @@ def test_each_class_defines_refresh_table(cls: type) -> None:
     assert callable(vars(cls)["refresh_table"])
 
 
+@pytest.mark.parametrize("cls", DATABASE_CLASSES, ids=lambda c: c.__name__)
+@pytest.mark.parametrize("method", ["get_committed_records", "list_exact_table_paths"])
+def test_discovery_methods_are_required_on_every_database(
+    cls: type, method: str
+) -> None:
+    """Both methods belong to the required protocol and every concrete backend."""
+    assert callable(vars(ArrowDatabaseProtocol)[method])
+    assert callable(vars(cls)[method])
+
+
 @pytest.mark.parametrize("kind", sorted(FACTORIES))
 def test_each_database_conforms_and_refreshes_any_path(
     tmp_path: Path, kind: str

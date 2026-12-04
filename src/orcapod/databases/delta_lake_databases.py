@@ -2408,6 +2408,16 @@ class DeltaTableDatabase:
             if appeared:
                 self._absent_tables.discard(record_key)
 
+    def list_exact_table_paths(
+        self, prefix: tuple[str, ...] = ()
+    ) -> list[tuple[str, ...]]:
+        """List the stored paths if the backend's encoding preserves each component."""
+        if sys.platform == "win32" and not self._is_cloud:
+            raise TableListingNotSupportedError(
+                "Local Delta on Windows cannot list exact stored table paths."
+            )
+        return self.list_table_paths(prefix)
+
     def list_table_paths(self, prefix: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
         """List the paths of the Delta tables stored under ``prefix``.
 
@@ -3854,6 +3864,14 @@ class DeltaTableDatabase:
         pending = self._pending_not_stored(record_path) if retrieve_pending else None
         stored = pa.concat_tables(tables_to_combine) if tables_to_combine else None
         return self._combine_stored_and_pending(stored, pending, record_id_column)
+
+    def get_committed_records(
+        self, record_path: tuple[str, ...], record_id_column: str | None = None
+    ) -> pa.Table | None:
+        """Return committed records without reading the pending batch."""
+        return self.get_all_records(
+            record_path, record_id_column, retrieve_pending=False
+        )
 
     def get_records_with_column_value(
         self,

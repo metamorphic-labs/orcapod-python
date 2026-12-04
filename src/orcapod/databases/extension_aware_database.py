@@ -150,6 +150,14 @@ class ExtensionAwareDatabase:
             self._db.get_all_records(record_path, record_id_column=record_id_column)
         )
 
+    def get_committed_records(
+        self, record_path: tuple[str, ...], record_id_column: str | None = None
+    ) -> pa.Table | None:
+        """Process extension types in committed records."""
+        return self._process(
+            self._db.get_committed_records(record_path, record_id_column)
+        )
+
     def get_records_by_ids(
         self,
         record_path: tuple[str, ...],
@@ -353,6 +361,12 @@ class ExtensionAwareDatabase:
             self._db.at(*path_components),
             converter=self._converter,
         )
+
+    def list_exact_table_paths(
+        self, prefix: tuple[str, ...] = ()
+    ) -> list[tuple[str, ...]]:
+        """List the original paths using the wrapped database."""
+        return self._db.list_exact_table_paths(prefix)
 
     def list_table_paths(self, prefix: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
         """List the paths of the tables stored under ``prefix``.
