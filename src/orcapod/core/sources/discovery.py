@@ -261,8 +261,11 @@ def _entry(
 
 def _list_function_paths(
     database: ArrowDatabaseProtocol,
+    *,
+    include_pipelines: bool = True,
+    include_results: bool = True,
 ) -> tuple[list[_PipelinePath], dict[tuple[bool, _Path], list[_Path]]]:
-    """Classify listed function paths, reporting layouts the reader cannot open."""
+    """Classify requested function paths, reporting layouts the reader cannot open."""
     pipelines = []
     results: dict[tuple[bool, _Path], list[_Path]] = defaultdict(list)
     old_layouts = []
@@ -270,14 +273,14 @@ def _list_function_paths(
         if not path:
             continue
         layout = path[-1]
-        if layout == PIPELINE_DB_SCHEMA_VERSION:
+        if include_pipelines and layout == PIPELINE_DB_SCHEMA_VERSION:
             pipeline = _pipeline_path(path)
             if pipeline is None:
                 raise InputValidationError(
                     f"Malformed function pipeline path {path!r}."
                 )
             pipelines.append(pipeline)
-        elif layout == RESULT_DB_SCHEMA_VERSION:
+        elif include_results and layout == RESULT_DB_SCHEMA_VERSION:
             function = _function_path(path[:-2], result=True)
             if function is None:
                 raise InputValidationError(f"Malformed function result path {path!r}.")
@@ -286,12 +289,20 @@ def _list_function_paths(
             else:
                 old_layouts.append(database.base_path + path)
         elif layout not in CURRENT_LAYOUTS and (
-            layout.startswith(("pdb_", "rdb_"))
-            or _pipeline_path(path) is not None
+            (
+                include_pipelines
+                and (layout.startswith("pdb_") or _pipeline_path(path) is not None)
+            )
             or (
-                len(path) >= 2
-                and re.fullmatch(r"rev[0-9]+", path[-2])
-                and _function_path(path[:-2], result=True) is not None
+                include_results
+                and (
+                    layout.startswith("rdb_")
+                    or (
+                        len(path) >= 2
+                        and re.fullmatch(r"rev[0-9]+", path[-2])
+                        and _function_path(path[:-2], result=True) is not None
+                    )
+                )
             )
         ):
             old_layouts.append(database.base_path + path)
@@ -371,7 +382,8 @@ def discover_function_results(
     Args:
         database: Database view containing the pipeline tables.
         result_database: Separate result database view, as in ``PipelineJob``.
-            Defaults to looking for matching results within ``database``.
+            When supplied as a separate view, each view is scanned for its own
+            table role. Defaults to looking for both roles within ``database``.
 
     Returns:
         The stored function results. The pipeline and result paths are relative
@@ -384,11 +396,12 @@ def discover_function_results(
             recovered from its stored schema.
     """
     context = contexts.get_default_context()
-    pipelines, results = _list_function_paths(database)
-    if result_database is None:
+    if result_database is None or result_database is database:
+        pipelines, results = _list_function_paths(database)
         result_database = database
-    elif result_database is not database:
-        _, results = _list_function_paths(result_database)
+    else:
+        pipelines, _ = _list_function_paths(database, include_results=False)
+        _, results = _list_function_paths(result_database, include_pipelines=False)
     # Digest validation must see storage schemas before a database view registers
     # their logical types. The backend of a scoped extension-aware view is scoped too.
     pipeline_reader = cast(ArrowDatabaseProtocol, unwrap_database_views(database))

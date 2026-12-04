@@ -453,6 +453,42 @@ def test_named_discovery_can_open_a_job_with_a_separate_result_database(
     _assert_equivalent(entry.as_source(), node, rows=2)
 
 
+def test_discovery_ignores_an_unsupported_result_in_the_pipeline_view() -> None:
+    database = InMemoryArrowDatabase()
+    results = InMemoryArrowDatabase()
+    job, (node,) = _job(database, _input("alpha", 10), result_database=results)
+    _run(job, asynchronous=False)
+    ((path, table),) = _stored_tables(results).items()
+    unsupported_path = (*path[:-3], "unknown.function.v1", *path[-2:])
+    database.add_records(unsupported_path, table, record_id_column=_ROW_ID, flush=True)
+
+    for shared_view in (None, database):
+        with pytest.raises(ValueError, match="Unknown data function type"):
+            discover_function_results(database, result_database=shared_view)
+
+    (entry,) = discover_function_results(database, result_database=results)
+    _assert_equivalent(entry.as_source(), node, rows=2)
+
+
+def test_discovery_ignores_a_malformed_pipeline_in_the_result_view() -> None:
+    database = InMemoryArrowDatabase()
+    results = InMemoryArrowDatabase()
+    job, (node,) = _job(database, _input("alpha", 10), result_database=results)
+    _run(job, asynchronous=False)
+    ((path, table),) = _stored_tables(database).items()
+    malformed_path = (*path[:-2], "schema:f", path[-1])
+    results.add_records(malformed_path, table, record_id_column=_ROW_ID, flush=True)
+
+    for shared_view in (None, results):
+        with pytest.raises(
+            InputValidationError, match="Malformed function pipeline path"
+        ):
+            discover_function_results(results, result_database=shared_view)
+
+    (entry,) = discover_function_results(database, result_database=results)
+    _assert_equivalent(entry.as_source(), node, rows=2)
+
+
 def test_discovery_preserves_exact_job_and_function_paths(
     open_database: Callable[[], ArrowDatabaseProtocol],
 ) -> None:
