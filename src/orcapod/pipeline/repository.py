@@ -218,7 +218,9 @@ class PipelineRepository:
             rows = self._publication_rows(name, attempted_version)
             if rows is not None and rows.num_rows:
                 row = rows.to_pylist()[0]
-                if row[_JOB_HASH] == job_hash:
+                committed_hash = cast(str, row[_JOB_HASH])
+                self._retire_refused_retries(name, attempted_version, committed_hash)
+                if committed_hash == job_hash:
                     _ = self._retries.pop(retry_key, None)
                     return _publication_from_row(row)
             if not isinstance(retry, int):
@@ -335,6 +337,9 @@ class PipelineRepository:
             if write_error is not None:
                 raise write_error
             raise RuntimeError(f"{location} is missing after publication.")
+        self._retire_refused_retries(
+            publication.name, publication.version, cast(str, row[_JOB_HASH])
+        )
         if accepted or matches:
             _ = self._retries.pop(retry_key, None)
         if not matches:
@@ -342,6 +347,21 @@ class PipelineRepository:
                 f"{location} was written by another publisher. Publish again to retry."
             )
         return _publication_from_row(row)
+
+    def _retire_refused_retries(
+        self, name: tuple[str, ...], version: int, committed_hash: str
+    ) -> None:
+        """Discard verification entries that the committed row rules out."""
+        obsolete = [
+            (retry_name, retry_hash)
+            for (retry_name, retry_hash), retry in self._retries.items()
+            if isinstance(retry, int)
+            and retry == version
+            and retry_name == name
+            and retry_hash != committed_hash
+        ]
+        for key in obsolete:
+            del self._retries[key]
 
     def _publication_rows(self, name: tuple[str, ...], version: int) -> pa.Table | None:
         rows = self._database.get_record_by_id(

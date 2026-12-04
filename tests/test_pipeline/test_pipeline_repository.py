@@ -863,7 +863,7 @@ def test_retry_recovers_winner_after_add_refusal_and_failed_readback(
 
         assert refusal.value.__cause__ is read_error
         committed = saved[0]
-        newer = winner.publish(_run_job("daily", results, 30))
+        newer = loser.publish(_run_job("daily", results, 30))
         assert loser.publish(pending) == committed
         assert not loser._retries
         assert winner.list_versions("daily") == [initial, committed, newer]
@@ -916,6 +916,37 @@ def test_retry_uses_fresh_inputs_after_refused_add(other_commits: bool) -> None:
     saved_run = json.loads(rows["saved_job"][0].as_py())["run"]
     assert saved_run["run_id"] == job._run_record()["run_id"]
     assert saved_run["status"] == "complete"
+
+
+def test_other_job_clears_refused_retry_at_resolved_version(
+    open_repository_database: Callable[[], ArrowDatabaseProtocol],
+) -> None:
+    store = open_repository_database()
+    repository = PipelineRepository(store)
+    results = InMemoryArrowDatabase()
+    refused = _run_job("daily", results, 20)
+    other = _run_job("daily", results, 30)
+
+    with (
+        patch.object(store, "add_records", side_effect=ValueError("refused")),
+        patch.object(store, "get_record_by_id", side_effect=OSError("readback failed")),
+        pytest.raises(ValueError, match="refused"),
+    ):
+        _ = repository.publish(
+            refused, author="refused", description="refused description"
+        )
+
+    assert len(repository._retries) == 1
+    saved = repository.publish(
+        other, author="different", description="different description"
+    )
+    assert (saved.version, saved.author, saved.description) == (
+        1,
+        "different",
+        "different description",
+    )
+    assert repository.list_versions("daily") == [saved]
+    assert not repository._retries
 
 
 @pytest.mark.parametrize("committed", [False, True], ids=["failed", "committed"])
