@@ -2842,6 +2842,82 @@ class _CountingEvents(_Events):
 
 
 @pytest.mark.parametrize("failure", ["function", "missing_input"])
+@pytest.mark.parametrize(
+    "hash_fails", [True, False], ids=["hash_fails", "hash_succeeds"]
+)
+def test_a_waiting_failed_row_crashes_when_a_held_result_cannot_be_hashed(
+    stored: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    hash_fails: bool,
+) -> None:
+    """A waiting failed row crashes once before the node ends."""
+    from orcapod import PipelineJob
+    from orcapod.core.sources import spiraldb_entries
+    from orcapod.databases import DeltaTableDatabase
+    from orcapod.sources import DictSource
+
+    entries = _entries(_table(_source()), "vector")
+    second_input = (
+        _missing_reference(entries[1]) if failure == "missing_input" else entries[1]
+    )
+    function_error = ValueError("synthetic function failure")
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise ValueError("synthetic scan failure")
+
+    @function_pod(output_keys="ref_out")
+    def pick(slot: int, ref_in: SpiralDBEntry) -> SpiralDBEntry:
+        if slot == 1:
+            raise function_error
+        if hash_fails:
+            monkeypatch.setattr(spiraldb_entries, "scan_keys", broken)
+        return entries[2]
+
+    rows: Any = [
+        {"id": 0, "slot": 0, "ref_in": entries[0]},
+        {"id": 1, "slot": 1, "ref_in": second_input},
+    ]
+    job = PipelineJob(name="held", database=DeltaTableDatabase(tmp_path / "db"))
+    with job:
+        source = DictSource(
+            rows, tag_columns=["id"], tag_only_columns=True, source_id="refs"
+        )
+        pick.pod(source, label="pick")
+
+    class CrashEvents(_CountingEvents):
+        def __init__(self) -> None:
+            super().__init__()
+            self.errors: list[Exception] = []
+
+        def on_data_crash(self, node: str, tag: Any, data: Any, exc: Exception) -> None:
+            self.__getattr__("on_data_crash")(node, tag, data, exc)
+            if node == "pick":
+                self.errors.append(exc)
+
+    events = CrashEvents()
+    if hash_fails:
+        with pytest.raises(RuntimeError, match="synthetic scan failure") as raised:
+            _run_observed(job, "sync", "continue", events)
+        assert events.errors[0] is raised.value
+    else:
+        _run_observed(job, "sync", "continue", events)
+
+    assert [event for event in events.events if event.split()[1] == "pick"] == [
+        "data_start pick 0",
+        "data_start pick 1",
+        "data_crash pick 0" if hash_fails else "data_end pick 0",
+        "data_crash pick 1",
+        "node_end pick -",
+    ]
+    if failure == "function":
+        assert events.errors[-1] is function_error
+    else:
+        assert isinstance(events.errors[-1], SpiralDBEntryMissingError)
+
+
+@pytest.mark.parametrize("failure", ["function", "missing_input"])
 def test_a_sync_crash_observer_cannot_discard_prior_held_rows(
     stored: dict[str, Any], tmp_path: Path, failure: str
 ) -> None:

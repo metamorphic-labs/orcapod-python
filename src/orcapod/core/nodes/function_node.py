@@ -3114,6 +3114,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         # The row whose database or identity error the run raises, while the rows held
         # before it are finished: its crash is reported before the node's end.
         fatal: tuple[TagProtocol, DataProtocol, Exception] | None = None
+        waiting_failure: tuple[TagProtocol, DataProtocol, Exception] | None = None
 
         def end_node(run_error: Exception) -> None:
             """Report the failed node's end once, preserving its error."""
@@ -3167,23 +3168,27 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         def abort(aborted: Sequence[_HeldRow], exc: Exception) -> None:
             """End the run for the observer: each started row held behind the failure
-            crashes with ``exc``, the fatal row (if one waits) with its own error, then
+            crashes with ``exc``, the waiting failed row with its own error, then
             the node ends, once. An observer that raises cannot interrupt the reports
             or replace the error the run raises."""
-            nonlocal fatal
+            nonlocal fatal, waiting_failure
             run_error = run_error_for(exc)
             for row in aborted:
                 with keep_run_error(run_error, "Observer on_data_crash"):
                     ctx_obs.on_data_crash(node_label, row.tag, row.data, exc)
-            if fatal is not None:
-                fatal_tag, fatal_data, fatal_exc = fatal
+            waiting = fatal if fatal is not None else waiting_failure
+            if waiting is not None:
+                failed_tag, failed_data, failed_exc = waiting
                 fatal = None
-                if isinstance(fatal_exc, OrcapodDatabaseError):
-                    fatal_exc.add_context(
-                        node_label=node_label, tag=fatal_tag.as_dict()
+                waiting_failure = None
+                if isinstance(failed_exc, OrcapodDatabaseError):
+                    failed_exc.add_context(
+                        node_label=node_label, tag=failed_tag.as_dict()
                     )
                 with keep_run_error(run_error, "Observer on_data_crash"):
-                    ctx_obs.on_data_crash(node_label, fatal_tag, fatal_data, fatal_exc)
+                    ctx_obs.on_data_crash(
+                        node_label, failed_tag, failed_data, failed_exc
+                    )
             end_node(run_error)
 
         def finish() -> None:
@@ -3244,14 +3249,29 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                             abort(rows[index + 1 :], exc)
                             raise
 
+        def finish_before_crash(
+            tag: TagProtocol, data: DataProtocol, exc: Exception
+        ) -> None:
+            """Report this row after finishing, or during abort if finishing fails."""
+            nonlocal waiting_failure
+            waiting_failure = (tag, data, exc)
+            try:
+                finish()
+            except Exception as finish_error:
+                if not node_ended:
+                    abort((), finish_error)
+                raise
+            finally:
+                waiting_failure = None
+            crash(tag, data, exc)
+
         self._deferred_records = []
         try:
             for tag, data, instance_id in upstream_entries:
                 ctx_obs.on_data_start(node_label, tag, data)
                 if isinstance(instance_id, SpiralDBEntryMissingError):
                     # No input hash: a failed row (see ``execute``).
-                    finish()
-                    crash(tag, data, instance_id)
+                    finish_before_crash(tag, data, instance_id)
                     failed += 1
                     continue
                 pending_result = pending_results.get(instance_id)
@@ -3292,9 +3312,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         stop(tag, data, exc)
                     raise
                 except Exception as exc:
-                    # An observer can raise while reporting the failed row.
-                    finish()
-                    crash(tag, data, exc)
+                    finish_before_crash(tag, data, exc)
                     failed += 1
                     continue
                 record = before if len(self._deferred_records) > before else None
