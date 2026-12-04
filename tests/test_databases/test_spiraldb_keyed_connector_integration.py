@@ -28,7 +28,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -237,11 +237,15 @@ def _matches_fixture(actual: pa.Table, expected: pa.Table, keys: list[str]) -> b
         expected.column_names
     ):
         return False
-    expected = expected.sort_by([(key, "ascending") for key in keys])
+    sort_keys: list[tuple[str, Literal["ascending", "descending"]]] = [
+        (key, "ascending") for key in keys
+    ]
+    expected = expected.sort_by(sort_keys)
     try:
         actual = actual.select(expected.column_names).cast(expected.schema)
     except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
         return False
+    actual = actual.sort_by(sort_keys)
     for scanned, written in zip(actual.columns, expected.columns, strict=True):
         if pa.types.is_floating(written.type):
             bits = {16: pa.uint16(), 32: pa.uint32(), 64: pa.uint64()}[
@@ -379,9 +383,13 @@ def test_reopening_a_seeded_fixture_keeps_its_snapshots(tmp_path: Path) -> None:
         ] == versions
 
 
-@pytest.mark.parametrize("different", [False, True], ids=["matching", "mismatched"])
+@pytest.mark.parametrize(
+    ("different", "reverse_scan"),
+    [(False, False), (True, False), (False, True)],
+    ids=["matching", "mismatched", "reversed-scan"],
+)
 def test_resuming_seed_checks_existing_fixture_rows(
-    tmp_path: Path, different: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, different: bool, reverse_scan: bool
 ) -> None:
     """Complete an interrupted seed only when the existing rows match."""
     with fake.install(tmp_path):
@@ -409,6 +417,16 @@ def test_resuming_seed_checks_existing_fixture_rows(
             )
             table = table.append(data)
             versions[table.resource_id] = table.version_id
+
+        if reverse_scan:
+            original_to_table = fake.FakeScan.to_table
+
+            def reversed_rows(scan: fake.FakeScan) -> pa.Table:
+                rows = original_to_table(scan)
+                indices = pa.array(range(rows.num_rows - 1, -1, -1), pa.int64())
+                return rows.take(indices)
+
+            monkeypatch.setattr(fake.FakeScan, "to_table", reversed_rows)
 
         if different:
             with pytest.raises(
