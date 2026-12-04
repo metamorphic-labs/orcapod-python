@@ -354,14 +354,14 @@ class PipelineRepository:
         """Discard verification entries disproved by committed version hashes."""
         obsolete = [
             (retry_name, retry_hash)
-            for (retry_name, retry_hash), retry in self._retries.items()
+            for (retry_name, retry_hash), retry in list(self._retries.items())
             if isinstance(retry, int)
             and retry_name == name
             and retry in committed_hashes
             and retry_hash != committed_hashes[retry]
         ]
         for key in obsolete:
-            del self._retries[key]
+            _ = self._retries.pop(key, None)
 
     def _publication_rows(self, name: tuple[str, ...], version: int) -> pa.Table | None:
         rows = self._database.get_record_by_id(

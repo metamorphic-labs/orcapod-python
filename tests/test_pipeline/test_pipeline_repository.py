@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -873,6 +873,7 @@ def test_retry_recovers_winner_after_add_refusal_and_failed_readback(
 
 @pytest.mark.parametrize("other_commits", [False, True], ids=["missing", "different"])
 def test_retry_uses_fresh_inputs_after_refused_add(other_commits: bool) -> None:
+    """Use fresh inputs when a refused version has no matching committed job."""
     store = InMemoryArrowDatabase()
     repository = PipelineRepository(store)
     results = InMemoryArrowDatabase()
@@ -923,6 +924,7 @@ def test_retry_uses_fresh_inputs_after_refused_add(other_commits: bool) -> None:
 def test_other_job_clears_refused_retry_at_resolved_version(
     open_repository_database: Callable[[], ArrowDatabaseProtocol],
 ) -> None:
+    """Retire verification when a different job commits at the attempted version."""
     store = open_repository_database()
     repository = PipelineRepository(store)
     results = InMemoryArrowDatabase()
@@ -955,6 +957,7 @@ def test_other_job_clears_refused_retry_at_resolved_version(
 def test_latest_read_retires_obsolete_verification(
     open_repository_database: Callable[[], ArrowDatabaseProtocol], append: bool
 ) -> None:
+    """Retire verification when publish reads a different job as latest."""
     store = open_repository_database()
     repository = PipelineRepository(store)
     other = PipelineRepository(open_repository_database())
@@ -984,6 +987,7 @@ def test_latest_read_retires_obsolete_verification(
 def test_publish_history_retires_obsolete_verification(
     open_repository_database: Callable[[], ArrowDatabaseProtocol],
 ) -> None:
+    """Retire obsolete verification for an older version only during publish."""
     store = open_repository_database()
     repository = PipelineRepository(store)
     other = PipelineRepository(open_repository_database())
@@ -1012,6 +1016,33 @@ def test_publish_history_retires_obsolete_verification(
         assert repository.publish(job) == latest
         reads.assert_called_once_with(("daily",))
     assert not repository._retries
+
+
+@pytest.mark.parametrize("remove_obsolete", [False, True], ids=["insert", "remove"])
+def test_retry_retirement_tolerates_map_changes_during_sweep(
+    remove_obsolete: bool,
+) -> None:
+    """Mutate retry state after the sweep starts comparing committed hashes."""
+    repository = PipelineRepository(InMemoryArrowDatabase())
+    name = ("daily",)
+    obsolete = (name, "refused")
+    unrelated = (("weekly",), "other")
+    repository._retries[obsolete] = 1
+
+    def read_committed_hash(version: int) -> str:
+        assert version == 1
+        if remove_obsolete:
+            del repository._retries[obsolete]
+        else:
+            repository._retries[unrelated] = 1
+        return "winner"
+
+    committed_hashes = MagicMock(spec=dict)
+    committed_hashes.__contains__.return_value = True
+    committed_hashes.__getitem__.side_effect = read_committed_hash
+    repository._retire_refused_retries(name, committed_hashes)
+
+    assert repository._retries == ({} if remove_obsolete else {unrelated: 1})
 
 
 @pytest.mark.parametrize("committed", [False, True], ids=["failed", "committed"])
