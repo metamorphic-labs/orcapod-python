@@ -6,10 +6,11 @@ The fake's runs are always on. The live runs need ``SPIRAL_INTEGRATION_TESTS=1``
 set, a missing sign-in fails the tests rather than skipping them. ``SPIRAL_SERVER_URL``
 names another address.
 
-spiral-sdk cannot drop a keyed table, so a live run creates nothing anew: it uses fixed
-tables in the dataset ``orcapod_conformance`` (``ORCAPOD_SPIRAL_CONFORMANCE_DATASET`` names
-another), made on the first run and written the same rows at each. It writes through
-spiral-sdk itself, never through Orcapod, which only reads.
+Spiral SDK cannot drop keyed tables. The reading cases use fixed tables, with
+``ORCAPOD_SPIRAL_CONFORMANCE_DATASET`` overriding their dataset, and seed the same rows
+through the SDK on every run. The discovery cases run Orcapod jobs with fixed names in a
+fixed writable dataset, overridable with ``ORCAPOD_SPIRAL_DISCOVERY_DATASET``. A repeat run
+reuses the stored results and checks that discovery makes no pod calls after the job run.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ import os
 import struct
 import uuid
 from collections.abc import Iterator
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -31,18 +33,64 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 
-from orcapod.databases import SpiralDBConnector
+from orcapod.databases import ConnectorArrowDatabase, SpiralDBConnector
 from orcapod.databases import spiraldb_connector as connector_module
 from orcapod.databases import spiraldb_schema_table as st
 from orcapod.databases.spiraldb_connector import SpiralDBTableNotFoundError
 from orcapod.sources import SpiralDBTableSource
 from orcapod.types import Condition, col
+from tests.test_core.sources.test_discovered_results import (
+    assert_discovery_without_function_module,
+)
 from tests.test_databases import fake_spiral_sdk as fake
 
 _LIVE = os.environ.get("SPIRAL_INTEGRATION_TESTS") == "1"
 _PROJECT = os.environ.get("SPIRAL_PROJECT_ID", "")
 _URL = os.environ.get("SPIRAL_SERVER_URL", "https://api.spiraldb.dev")
 _DATASET = os.environ.get("ORCAPOD_SPIRAL_CONFORMANCE_DATASET", "orcapod_conformance")
+_DISCOVERY_DATASET = os.environ.get(
+    "ORCAPOD_SPIRAL_DISCOVERY_DATASET", "orcapod_discovery_conformance"
+)
+
+
+@pytest.mark.skipif(
+    not (_LIVE and _PROJECT),
+    reason="Set SPIRAL_INTEGRATION_TESTS=1 and SPIRAL_PROJECT_ID",
+)
+@pytest.mark.parametrize(
+    ("scope", "job_name"),
+    [
+        ("string", "daily-run.v1__raw"),
+        ("tuple", ("samples-west.v2__stored", "daily-run.v1__raw")),
+    ],
+    ids=["string", "tuple"],
+)
+def test_live_discovery_recovers_an_ordinary_pipeline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scope: str,
+    job_name: str | tuple[str, ...],
+) -> None:
+    """Recover exact stored paths and open the results without the original pod module."""
+    with ExitStack() as connectors:
+
+        def open_database() -> ConnectorArrowDatabase:
+            connector = connectors.enter_context(
+                SpiralDBConnector(
+                    _PROJECT, _DISCOVERY_DATASET, {"server.url": _URL}, writable=True
+                )
+            )
+            return ConnectorArrowDatabase(connector).at(scope)
+
+        assert_discovery_without_function_module(
+            open_database,
+            ("spiral-live", "", _PROJECT, _DISCOVERY_DATASET, scope),
+            tmp_path,
+            monkeypatch,
+            job_name=job_name,
+            expect_all_calls=False,
+        )
+
 
 _INNER = pa.struct([pa.field("q", pa.int8()), pa.field("b", pa.large_string(), False)])
 _UNITS = pa.schema(

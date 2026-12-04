@@ -6,7 +6,7 @@ import logging
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pyarrow as pa
 
@@ -30,6 +30,7 @@ from orcapod.core.result_cache import (
 )
 from orcapod.core.sources.source_ids import derived_source_name
 from orcapod.core.sources.stream_builder import require_supported_nullable_types
+from orcapod.databases.extension_aware_database import unwrap_database_views
 from orcapod.errors import InputValidationError
 from orcapod.logical_types.canonical_form import declaration_form_schema
 from orcapod.logical_types.database_hooks import register_discovered_logical_types
@@ -126,7 +127,7 @@ def _pipeline_path(path: _Path) -> _PipelinePath | None:
         return None
     schema_component = path[first_suffix]
     digest = schema_component.removeprefix("schema:")
-    if digest == schema_component or not _HEX.fullmatch(digest):
+    if digest == schema_component or len(digest) % 2 or not _HEX.fullmatch(digest):
         return None
     function = _function_path(path[:first_suffix], result=False)
     if function is None:
@@ -181,9 +182,9 @@ def _current_rows(
 
 
 def _stored_schemas(
-    pipeline: pa.Table, results: pa.Schema, context: contexts.DataContext
-) -> tuple[pa.Schema, pa.Schema, pa.Schema]:
-    """Return the tag schema, full data schema and function-only output schema."""
+    pipeline: pa.Table, outputs: pa.Schema, context: contexts.DataContext
+) -> tuple[pa.Schema, pa.Schema]:
+    """Reconstruct the tag and data schemas after verifying the stored outputs."""
     pipeline_schema = without_tag_kind_marks(pipeline).schema
     tags = pa.schema(
         field
@@ -191,8 +192,6 @@ def _stored_schemas(
         if not field.name.startswith(constants.DATAGRAM_PREFIX)
     )
     data_tags = set(stored_data_tags(pipeline.schema))
-    output_names = stored_result_output_columns(results, constants.DATA_RECORD_ID)
-    outputs = pa.schema(results.field(name) for name in output_names)
     converter = context.type_converter
     if isinstance(converter, LogicalTypeConverterProtocol):
         register_discovered_logical_types(converter, pa.schema([*tags, *outputs]))
@@ -206,7 +205,7 @@ def _stored_schemas(
     require_supported_nullable_types(data)
     converter.arrow_schema_to_python_schema(tags)
     converter.arrow_schema_to_python_schema(data)
-    return tags, data, outputs
+    return tags, data
 
 
 def _entry(
@@ -365,6 +364,10 @@ def discover_function_results(
 ) -> tuple[StoredFunctionResult, ...]:
     """List readable function results in a database view in the current data context.
 
+    A discovered source shows the rows committed when it is first read. Call
+    ``discover_function_results`` again and open a new source to see rows the
+    original job commits later.
+
     Args:
         database: Database view containing the pipeline tables.
         result_database: Separate result database view, as in ``PipelineJob``.
@@ -386,6 +389,10 @@ def discover_function_results(
         result_database = database
     elif result_database is not database:
         _, results = _list_function_paths(result_database)
+    # Digest validation must see storage schemas before a database view registers
+    # their logical types. The backend of a scoped extension-aware view is scoped too.
+    pipeline_reader = cast(ArrowDatabaseProtocol, unwrap_database_views(database))
+    result_reader = cast(ArrowDatabaseProtocol, unwrap_database_views(result_database))
     entries: list[StoredFunctionResult] = []
     result_tables: dict[_Path, tuple[pa.Schema, set[bytes]] | None] = {}
     for pipeline in pipelines:
@@ -395,8 +402,8 @@ def discover_function_results(
         available = [(path, False) for path in results[False, uri]]
         if full_namespace[-1:] == (_CONTEXT_FUNCTION_FOLDER,):
             available.extend((path, True) for path in results[True, uri])
-        database.refresh_table(pipeline.path)
-        table = database.get_committed_records(pipeline.path)
+        pipeline_reader.refresh_table(pipeline.path)
+        table = pipeline_reader.get_committed_records(pipeline.path)
         if table is None:
             continue
         pipeline_location = database.base_path + pipeline.path
@@ -414,15 +421,18 @@ def discover_function_results(
             continue
         for path, _ in available:
             if path not in result_tables:
-                result_tables[path] = _result_index(result_database, path, context)
+                result_tables[path] = _result_index(result_reader, path, context)
 
         for node_hash, result_ids in by_node.items():
-            matches = [
-                (path, context_function, current)
-                for path, context_function in available
-                if (current := result_tables[path]) is not None
-                and result_ids <= current[1]
-            ]
+            matches = []
+            for path, context_function in available:
+                current = result_tables[path]
+                if current is None or not result_ids <= current[1]:
+                    # A result may have committed since the index was read.
+                    current = _result_index(result_reader, path, context)
+                    result_tables[path] = current
+                if current is not None and result_ids <= current[1]:
+                    matches.append((path, context_function, current))
             if len(matches) != 1:
                 logger.warning(
                     "Found %d result tables containing every result ID for node %s in %r. Expected one.",
@@ -434,7 +444,10 @@ def discover_function_results(
             path, context_function, (result_schema, _) = matches[0]
             folder = namespace[:-1] if context_function else namespace
             try:
-                tags, data, outputs = _stored_schemas(table, result_schema, context)
+                output_names = stored_result_output_columns(
+                    result_schema, constants.DATA_RECORD_ID
+                )
+                outputs = pa.schema(result_schema.field(name) for name in output_names)
                 if (
                     function_output_schema_hash(outputs, context)
                     != pipeline.function.uri[1]
@@ -442,6 +455,7 @@ def discover_function_results(
                     raise InputValidationError(
                         "The stored output schema differs from the declaration in the function path."
                     )
+                tags, data = _stored_schemas(table, outputs, context)
             except (
                 TypeError,
                 ValueError,

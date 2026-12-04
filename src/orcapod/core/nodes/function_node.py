@@ -31,6 +31,7 @@ from typing import Any, Literal, NamedTuple, cast
 
 import polars as pl
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from orcapod import contexts
 from orcapod.core.base import isolating_identity_hashes
@@ -201,8 +202,10 @@ def _pipeline_meta_schema() -> pa.Schema:
     )
 
 
-def require_discoverable_pipeline_records(table: pa.Table) -> None:
-    """Validate the declared bookkeeping and lineage of current pipeline rows."""
+def require_discoverable_pipeline_records(
+    table: pa.Table, *, node_hash: bytes | None = None
+) -> None:
+    """Validate the table bookkeeping and read lineage for the selected node."""
     from orcapod.core.sources.derived_source import read_stored_lineage
 
     for field in _pipeline_meta_schema():
@@ -220,7 +223,13 @@ def require_discoverable_pipeline_records(table: pa.Table) -> None:
             raise InputValidationError(
                 f"pipeline column {field.name!r} contains null values"
             )
-    read_stored_lineage(table)
+    if node_hash is None:
+        read_stored_lineage(table)
+    else:
+        rows = pc.indices_nonzero(
+            pc.equal(table[constants.NODE_CONTENT_HASH_COL], pa.scalar(node_hash))
+        )
+        read_stored_lineage(table, rows=rows)
 
 
 def _large_layout(table: "pa.Table") -> "pa.Table":
@@ -3945,9 +3954,14 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         taginfo_columns = tuple(taginfo.column_names)
         taginfo_schema = taginfo.schema
+        own_hash = (
+            self.content_hash().to_prefixed_digest()
+            if discovered or self._table_scope == "pipeline_hash"
+            else None
+        )
         if discovered:
             try:
-                require_discoverable_pipeline_records(taginfo)
+                require_discoverable_pipeline_records(taginfo, node_hash=own_hash)
             except InputValidationError as exc:
                 raise InputValidationError(
                     f"Cannot read stored pipeline table {database.base_path + pipeline_path!r}: {exc}"
@@ -3960,8 +3974,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         # Per-node isolation: when sharing a pipeline table in pipeline_hash scope,
         # filter to rows written by this node to prevent cross-node contamination.
-        if self._table_scope == "pipeline_hash" or self._discovered_storage is not None:
-            own_hash = self.content_hash().to_prefixed_digest()
+        if own_hash is not None:
             taginfo_df = taginfo_df.filter(
                 pl.col(constants.NODE_CONTENT_HASH_COL) == own_hash
             )

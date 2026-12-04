@@ -1210,7 +1210,9 @@ and data-tag markers. It uses exact table paths from in-memory, Delta on POSIX o
 cloud storage, SQLite, PostgreSQL, and writable keyed SpiralDB databases. Discovery
 refuses connectors whose listing only exposes sanitized names.
 The original job's database must also support writing its result schema.
-List the database again to find results from later runs.
+A discovered source shows the rows committed when it is first read. To see rows the
+original job commits after that first read, call `discover_function_results` again and
+open a new source from the returned entry.
 
 ```python
 from tempfile import TemporaryDirectory

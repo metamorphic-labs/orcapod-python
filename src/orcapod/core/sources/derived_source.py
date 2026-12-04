@@ -82,8 +82,15 @@ RECORD_ID_POLICY_POSITION = "position"
 """The identity marker of explicit positional record ids (``record_id_columns=()``)."""
 
 
-def read_stored_lineage(table: pa.Table) -> list[tuple[str, ...]]:
-    """Read the complete source and record pairs of each origin row."""
+def read_stored_lineage(
+    table: pa.Table, *, rows: pa.UInt64Array | None = None
+) -> list[tuple[str, ...]]:
+    """Read the complete source and record pairs of each selected origin row.
+
+    Args:
+        table: Origin rows with their system-tag columns.
+        rows: Optional indices limiting which rows are read after checking the columns.
+    """
     if table.num_rows == 0:
         return []
     source_prefix = constants.SYSTEM_TAG_SOURCE_ID_PREFIX + constants.BLOCK_SEPARATOR
@@ -106,13 +113,22 @@ def read_stored_lineage(table: pa.Table) -> list[tuple[str, ...]]:
         raise RowIdentifierError(
             f"no complete system-tag pair; missing columns {missing or [source_prefix + '<schema>', record_prefix + '<schema>']}"
         )
+    names = sorted(record_names)
+    if rows is not None:
+        table = table.select(
+            [
+                prefix + name
+                for name in names
+                for prefix in (source_prefix, record_prefix)
+            ]
+        ).take(rows)
     columns = [
         (
             record_prefix + name,
             table[source_prefix + name].to_pylist(),
             table[record_prefix + name].to_pylist(),
         )
-        for name in sorted(record_names)
+        for name in names
     ]
     result: list[tuple[str, ...]] = []
     for i in range(table.num_rows):
