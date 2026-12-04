@@ -22,7 +22,7 @@ import pyarrow as pa
 import pytest
 
 from orcapod import PipelineJob, function_pod
-from orcapod.databases import DeltaTableDatabase
+from orcapod.databases import DeltaTableDatabase, SpiralDBKeyedConnector
 from orcapod.errors import InconsistentSourceError, RestrictedAggregationWarning
 from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
 from orcapod.pipeline.restrictions import restrictions_in_force
@@ -2641,14 +2641,13 @@ class TestSummaryKeys:
         assert set(restrictions_in_force([second, first])) == {"a", "b"}
 
 
-class TestWhereTakesEqualitiesAndRanges:
-    """``where`` refuses every condition but equalities and ranges, pointing to
+class TestWhereRefusesUnsupportedConditions:
+    """``where`` refuses conditions it cannot apply, pointing to
     ``filter`` (ITL-1374, ITL-998)."""
 
     @pytest.mark.parametrize(
         "build",
         [
-            lambda: col("subject_id").is_in(["m1", "m2"]),
             lambda: col("note").is_null(),
             lambda: (col("subject_id") == "m1") | (col("subject_id") == "m2"),
             lambda: ~(col("subject_id") == "m1"),
@@ -2659,7 +2658,6 @@ class TestWhereTakesEqualitiesAndRanges:
             lambda: (col("timestamp") >= 3) & ~(col("timestamp") < 5),
         ],
         ids=[
-            "is_in",
             "null test",
             "or",
             "not",
@@ -2695,4 +2693,116 @@ class TestWhereTakesEqualitiesAndRanges:
 
     def test_the_constructor_refuses_it_too(self, project):
         with pytest.raises(TypeError, match=r"equalities .* and ranges"):
-            _source(where=col("timestamp").is_in([3]))
+            _source(where=col("note").is_null())
+
+
+class TestMembership:
+    def test_scan_pushes_membership_with_equality_range_and_limit(self, project):
+        source = _source(limit=2)
+        first = col("timestamp").is_in([5, 4, 2, 1])
+        second = col("timestamp").is_in([1, 2, 4, 5, 4])
+        restricted = [
+            source.where(condition, col("timestamp") > 1, subject_id="m2")
+            for condition in (first, second)
+        ]
+        whole = _rows_by_key(_source())
+        fake_spiral_sdk.scan_log.clear()
+
+        for member_source in restricted:
+            assert _rows_by_key(member_source) == {t: whole[t] for t in (4, 5)}
+            assert member_source.content_hash() == source.content_hash()
+            assert member_source.pipeline_hash() == source.pipeline_hash()
+            assert member_source.source_id == source.source_id
+        assert first == second
+        assert hash(first) == hash(second)
+        assert "timestamp in [" in first.text()
+        assert restricted[0].to_config()["where"] == restricted[1].to_config()["where"]
+        assert len(fake_spiral_sdk.scan_log) == 2
+        for scan in fake_spiral_sdk.scan_log:
+            assert scan.limit == 2
+            assert scan.filter.disjunctions
+            assert scan.filter.equalities == [("subject_id", "m2")]
+
+    def test_constructor_and_run_summary_keep_membership(self, project, tmp_path):
+        condition = col("subject_id").is_in(["m2", "m1"])
+        source = _source(where=condition, source_id="events", tag_only_columns=True)
+        job = TestRunsAndSavedJobs._job(tmp_path / "membership", source, [])
+        assert job.run().conditions == {"events": condition}
+        config = source.to_config()
+        assert Condition.from_config(config["where"]) == condition
+
+    @pytest.mark.parametrize(
+        ("column", "values", "error", "message"),
+        [
+            ("timestamp", [1, -1], TypeError, "unsigned"),
+            ("timestamp", [True], TypeError, "int"),
+            ("timestamp", [], ValueError, "at least one"),
+            ("timestamp", [1, None], ValueError, "None is refused"),
+            ("amplitude", [0.5, 0.1], TypeError, "exactly"),
+            ("amplitude", [0.0, -0.0], TypeError, "ITL-1480"),
+            ("amplitude", [-0.0, 0.0], TypeError, "ITL-1480"),
+            ("amplitude", [0.5, math.nan], TypeError, "ITL-1480"),
+        ],
+    )
+    def test_every_member_obeys_equality_rules(
+        self, project, column, values, error, message
+    ):
+        source = _source()
+        with pytest.raises(error, match=message):
+            source.where(col(column).is_in(values))
+        assert fake_spiral_sdk.scan_log == []
+
+    def test_combining_equal_memberships_cannot_hide_negative_zero(self, project):
+        positive = col("amplitude").is_in([0.0, 1.5])
+        negative = col("amplitude").is_in([1.5, -0.0])
+        with pytest.raises(TypeError, match="ITL-1480"):
+            _source(where=positive & negative)
+
+    @pytest.mark.parametrize("collection", [list, tuple, set, frozenset])
+    def test_mapping_and_keyword_collections_use_membership(self, project, collection):
+        source = _source()
+        values = collection([4, 2])
+        from_mapping = _source(where={"timestamp": values})
+        from_keywords = source.where(timestamp=values)
+        explicit = source.where(col("timestamp").is_in([2, 4]))
+
+        for restricted in (from_mapping, from_keywords):
+            assert _timestamps(restricted) == [2, 4]
+            assert restricted.condition == explicit.condition
+            assert restricted.to_config()["where"] == explicit.to_config()["where"]
+
+    def test_large_membership_bounds_the_scan_and_filters_before_limit(self, project):
+        source = _source(limit=2)
+        values = [1, 4, 5, *range(10, 1007)]
+        first, second = [
+            source.where(col("timestamp").is_in(members), col("timestamp") > 1)
+            for members in (values, list(reversed(values)))
+        ]
+
+        assert first.to_config()["where"] == second.to_config()["where"]
+        for restricted in (first, second):
+            assert _timestamps(restricted) == [4, 5]
+        assert len(fake_spiral_sdk.scan_log) == 2
+        for scan in fake_spiral_sdk.scan_log:
+            assert scan.limit is None
+            assert not scan.filter.disjunctions
+            assert [
+                (name, literal.value, op) for name, literal, op in scan.filter.terms
+            ] == [
+                ("timestamp", 1, ">="),
+                ("timestamp", 1006, "<="),
+                ("timestamp", 1, ">"),
+            ]
+
+    def test_large_membership_filters_an_unprojected_data_column(self, project):
+        values = ["n4", *(f"missing{i}" for i in range(999))]
+        condition = col("note").is_in(values)
+        with SpiralDBKeyedConnector(_PROJECT, "default") as connector:
+            table = connector.lookup_table("event")
+            (batch,) = list(
+                table.scan_batches(where=condition, columns=["timestamp"], limit=1)
+            )
+
+        assert batch.column("timestamp").to_pylist() == [4]
+        assert batch.schema.names == ["timestamp"]
+        assert set(fake_spiral_sdk.count_log[-1].columns or ()) == {"timestamp", "note"}

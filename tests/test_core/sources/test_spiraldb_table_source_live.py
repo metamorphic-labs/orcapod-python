@@ -186,7 +186,8 @@ def _first_prefix() -> tuple[SpiralDBTableSource, list[Any]]:
     first = _live_source(limit=1)
     row = first.as_table().to_pylist()[0]
     prefix_key = {c: row[c] for c in first.keys()[0] if c != _TIME_COLUMN}
-    prefix = _live_source(max_rows=None).where(prefix_key)
+    source = _live_source(max_rows=None)
+    prefix = source.where(prefix_key) if prefix_key else source
     times: list[Any] = sorted(
         t for t in prefix.as_table().column(_TIME_COLUMN).to_pylist() if t is not None
     )
@@ -246,3 +247,27 @@ def test_an_empty_window_reads_no_row_with_the_full_schema():
     table = empty.as_table(all_info=True)
     assert table.num_rows == 0
     assert table.schema == prefix.as_table(all_info=True).schema
+
+
+def test_membership_reads_the_same_rows_in_either_value_order():
+    prefix, times = _first_prefix()
+    members = [times[2], times[4], times[6]]
+    whole = prefix.as_table(all_info=True)
+    kind = whole.schema.field(_TIME_COLUMN).type
+    expected = whole.filter(
+        pc.is_in(whole[_TIME_COLUMN], value_set=pa.array(members, type=kind))
+    )
+    first, second = [
+        prefix.where(col(_TIME_COLUMN).is_in(values))
+        for values in (members, list(reversed(members)))
+    ]
+
+    assert expected.num_rows >= len(members)
+    assert first.condition == second.condition
+    assert hash(first.condition) == hash(second.condition)
+    assert first.to_config()["where"] == second.to_config()["where"]
+    for source in (first, second):
+        assert source.as_table(all_info=True).equals(expected)
+        assert source.content_hash() == prefix.content_hash()
+        assert source.pipeline_hash() == prefix.pipeline_hash()
+        assert source.source_id == prefix.source_id

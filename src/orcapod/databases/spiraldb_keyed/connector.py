@@ -24,7 +24,7 @@ import re
 import urllib.parse
 import urllib.request
 import warnings
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import copy
 from threading import Lock, local
@@ -72,6 +72,8 @@ from orcapod.utils import arrow_utils
 from orcapod.utils.warning_utils import outside_orcapod_stacklevel
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     import spiral as sp
 else:
     from orcapod.utils.lazy_module import LazyModule
@@ -82,6 +84,9 @@ logger = logging.getLogger(__name__)
 
 # The largest batch a scan hands out. SpiralDB's default is 1,024 rows.
 _SCAN_BATCH_ROWS = 8_192
+# ScanDAL accepts up to 4,096 expression nodes. One equality leaf and its OR
+# consume five nodes. Reserve additional space for regular and fallback predicates.
+_MAX_MEMBERSHIP_EQUALITIES = 512
 _LIST_TIMEOUT_S = 60
 _NO_WRITES = (
     "a plain SpiralDBKeyedConnector only reads SpiralDB tables; nothing was written. A job "
@@ -661,8 +666,8 @@ def _scan_terms(where: Condition | None) -> list[Term]:
     """Return the requirements of a scan's condition, refusing what a scan cannot apply.
 
     Raises:
-        ValueError: If a requirement is not a plain column equal to, or ordered against,
-            a value (``check_restriction`` refuses these before a source reads).
+        ValueError: If a requirement is not equality, membership or a range of a
+            plain column (``check_restriction`` refuses these before a source reads).
     """
     terms: list[Term] = []
     for node in () if where is None else where.root.children:
@@ -670,13 +675,51 @@ def _scan_terms(where: Condition | None) -> list[Term]:
             isinstance(node, Term)
             and not node.path.fields
             and not isinstance(node.value, ColumnOperand)
-            and (node.operator == EQUALS or node.operator in _COMPARE)
+            and (node.operator in (EQUALS, "is_in") or node.operator in _COMPARE)
         ):
             raise ValueError(
-                f"a scan applies equalities and ranges of a column only; got {where}"
+                f"a scan applies equalities, memberships and ranges of a column only; got {where}"
             )
         terms.append(node)
     return terms
+
+
+def _balanced_predicate(
+    predicates: list[Any], combine: Callable[[Any, Any], Any]
+) -> Any:
+    """Combine scan predicates in a tree of logarithmic depth."""
+    while len(predicates) > 1:
+        combined = [
+            combine(predicates[i], predicates[i + 1])
+            for i in range(0, len(predicates) - 1, 2)
+        ]
+        if len(predicates) % 2:
+            combined.append(predicates[-1])
+        predicates = combined
+    return predicates[0] if predicates else None
+
+
+def _membership_mask(array: Any, values: pa.Array[Any]) -> Any:
+    """Compare membership locally, using the same signed-zero rule as SpiralDB."""
+    compute: Any = pc
+    if pa.types.is_floating(array.type):
+        array = array.cast(pa.float64()).view(pa.uint64())
+    return compute.is_in(array, value_set=values)
+
+
+def _membership_values(
+    values: tuple[object, ...], arrow_type: pa.DataType
+) -> pa.Array[Any]:
+    """Build a local membership lookup using floating-point bits when needed."""
+    if pa.types.is_floating(arrow_type):
+        floats = [float(value) if isinstance(value, int) else value for value in values]
+        return pa.array(floats, type=pa.float64()).view(pa.uint64())
+    if isinstance(arrow_type, pa.TimestampType):
+        counts = [
+            timestamp_count(cast("datetime", value), arrow_type) for value in values
+        ]
+        return pa.array(counts, type=arrow_type)
+    return pa.array(values, type=arrow_type)
 
 
 def _equals(array: Any, value: Any) -> Any:
@@ -839,7 +882,7 @@ class SpiralDBTable:
         """Yield prepared Arrow batches from this resolved table in key order.
 
         Args:
-            where: Equalities and ranges of columns, all of which must hold
+            where: Equalities, memberships and ranges of columns, all of which must hold
                 (``SpiralDBKeyedConnector.scan_batches``).
             limit: Read at most this many matching rows.
             asof: Read this version.
@@ -856,20 +899,53 @@ class SpiralDBTable:
         reading = self._reading(table)
         wanted: list[str] | None = None
         scanned: list[str] | None = None
+        terms = _scan_terms(where)
         if columns is not None:
-            needed = set(columns) | {t.path.column for t in _scan_terms(where)}
+            needed = set(columns) | {t.path.column for t in terms}
             wanted = [n for n in reading.found.names if n in set(columns)]
             scanned = [n for n in reading.found.names if n in needed]
             reading = reading.projected(scanned)
-        predicate = None
+        predicates: list[Any] = []
+        membership_budget = max(0, _MAX_MEMBERSHIP_EQUALITIES - 2 * len(terms))
+        key_columns = self.key_columns
         # Every equality compared here, in the order given: two of one column both hold.
         local: list[tuple[str, object]] = []
-        for term in _scan_terms(where):
+        local_memberships: list[tuple[str, pa.Array[Any]]] = []
+        for term in terms:
             column, value = term.path.column, term.value
             column_type = reading.found.field(column).type
+            if term.operator == "is_in":
+                assert isinstance(value, tuple) and value
+                if len(value) <= membership_budget:
+                    literals = [_literal(member, column_type) for member in value]
+                    if all(literal is not None for literal in literals):
+                        field = sp.column(column)
+                        predicates.append(
+                            _balanced_predicate(
+                                [sp.eq(field, literal) for literal in literals], sp.or_
+                            )
+                        )
+                        membership_budget -= len(value)
+                        continue
+                local_memberships.append(
+                    (
+                        column,
+                        _membership_values(value, reading.schema.field(column).type),
+                    )
+                )
+                if column in key_columns and is_range_type(column_type):
+                    ordered = cast("tuple[Any, ...]", value)
+                    predicates.extend(
+                        (
+                            _range_predicate(column, ">=", min(ordered), column_type),
+                            _range_predicate(column, "<=", max(ordered), column_type),
+                        )
+                    )
+                continue
             if term.operator != EQUALS:
-                bound = _range_predicate(column, term.operator, value, column_type)
-                predicate = bound if predicate is None else sp.and_(predicate, bound)
+                predicates.append(
+                    _range_predicate(column, term.operator, value, column_type)
+                )
                 continue
             literal = _literal(value, column_type)
             if literal is None and pa.types.is_float32(column_type):
@@ -879,14 +955,15 @@ class SpiralDBTable:
             if literal is None:
                 local.append((column, value))
                 continue
-            equals = sp.eq(sp.column(column), literal)
-            predicate = equals if predicate is None else sp.and_(predicate, equals)
+            predicates.append(sp.eq(sp.column(column), literal))
+        predicate = _balanced_predicate(predicates, sp.and_)
+        has_local = bool(local or local_memberships)
         with connector._service_call("read", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
             reader = table.scan(
                 scanned,
                 filter=predicate,
                 # The limit counts rows that match every condition.
-                limit=None if local else limit,
+                limit=None if has_local else limit,
                 batch_rows=_SCAN_BATCH_ROWS,
             ).to_reader()
         left = limit
@@ -899,12 +976,14 @@ class SpiralDBTable:
                 batch = reading.prepare(batch)
                 for column, value in local:
                     batch = batch.filter(_equals(batch.column(column), value))
-                if local and left is not None:
+                for column, values in local_memberships:
+                    batch = batch.filter(_membership_mask(batch.column(column), values))
+                if has_local and left is not None:
                     batch = batch.slice(0, left)
                     left -= batch.num_rows
                 if wanted is not None and wanted != scanned:
                     batch = batch.select(wanted)
-                if batch.num_rows or not local:
+                if batch.num_rows or not has_local:
                     yield batch
         finally:
             reader.close()
@@ -1455,15 +1534,17 @@ class SpiralDBKeyedConnector:
         """Scan a table, optionally restricted, and yield prepared Arrow batches.
 
         The restrictions are applied by SpiralDB, before any row reaches this
-        process, except a condition on a column its literals do not cover (``float16``):
-        that one is applied here, to the rows the other conditions select, and ``limit``
-        after it, so rows are transferred that are not returned. Batches arrive in key order; their sizes are SpiralDB's. Each batch has
-        the types, metadata and nullability ``iter_batches`` documents.
+        process, except memberships too large for one expression and conditions
+        on columns its literals do not cover (``float16``):
+        those are applied here before ``limit``, so a scan may transfer additional rows.
+        For large memberships on integer, timestamp or date key columns, SpiralDB also
+        applies a range spanning the membership values. Batches arrive in key order
+        with the types, metadata and nullability ``iter_batches`` documents.
 
         Args:
             table_name: Plain table name (no dataset prefix).
             where: PROVISIONAL. Takes a ``Condition`` accepted by ``check_restriction``.
-                A row is read only if all equalities and ranges hold. SpiralDB applies
+                A row is read only if all equalities, memberships and ranges hold. SpiralDB applies
                 ranges of integer, timestamp or date columns.
             limit: Read at most this many rows, the first in key order.
             asof: Read the table as of this version (a ``get_table_version`` value).

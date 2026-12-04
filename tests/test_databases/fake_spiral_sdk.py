@@ -784,6 +784,7 @@ class FakePredicate:
     """Comparisons a row must all match: ``(column, literal, operator)``."""
 
     terms: tuple[tuple[str, _Literal, str], ...]
+    disjunctions: tuple[tuple[FakePredicate, FakePredicate], ...] = ()
 
     @property
     def equalities(self) -> list[tuple[str, Any]]:
@@ -846,7 +847,50 @@ def gte(left: _Column, right: _Literal) -> FakePredicate:
 
 def and_(left: FakePredicate, right: FakePredicate) -> FakePredicate:
     """Stand in for ``spiral.and_``."""
-    return FakePredicate(left.terms + right.terms)
+    return FakePredicate(
+        left.terms + right.terms, left.disjunctions + right.disjunctions
+    )
+
+
+def or_(left: FakePredicate, right: FakePredicate) -> FakePredicate:
+    """Stand in for the SDK's disjunction."""
+    return FakePredicate((), ((left, right),))
+
+
+def _predicate_mask(rows: pa.Table, predicate: FakePredicate) -> pa.BooleanArray:
+    """Evaluate the fake scan expression against the unprojected table."""
+    mask = pa.array([True] * rows.num_rows, pa.bool_())
+    for name, wanted, op in predicate.terms:
+        if rows.schema.field(name).type != wanted.type:
+            raise SpiralError(
+                "scan filter is unsupported: Comparison requires equal dtypes, got "
+                f"{rows.schema.field(name).type} and {wanted.type}"
+            )
+        # Temporal values as their counts: a date64 may be off midnight.
+        stored: Any = rows.column(name)
+        given: Any = pa.array([wanted.value], wanted.type)
+        if pa.types.is_temporal(wanted.type):
+            width = pa.int32() if pa.types.is_date32(wanted.type) else pa.int64()
+            stored, given = stored.cast(width), given.cast(width)
+        elif op == "==" and pa.types.is_floating(wanted.type):
+            # Read raw bits before to_pylist() can quiet a signaling NaN.
+            bits = {16: pa.uint16(), 32: pa.uint32(), 64: pa.uint64()}[
+                wanted.type.bit_width
+            ]
+            stored = pa.chunked_array(
+                [chunk.view(bits) for chunk in stored.chunks], bits
+            )
+            given = given.view(bits)
+        values, (value,) = stored.to_pylist(), given.to_pylist()
+        matches = pa.array(
+            [v is not None and _compares(v, op, value) for v in values], pa.bool_()
+        )
+        mask = pc.and_(mask, matches)
+    for left, right in predicate.disjunctions:
+        mask = pc.and_(
+            mask, pc.or_(_predicate_mask(rows, left), _predicate_mask(rows, right))
+        )
+    return mask
 
 
 # -------------------------------------------------------------------------------- the client
@@ -952,34 +996,8 @@ class FakeKeyedTable:
     ) -> FakeScan:
         """Plan a scan (``rows``, ``literal``, ``float-eq``, ``float-order``)."""
         rows = self._store.read(self.resource_id, self._version)
-        for name, wanted, op in filter.terms if filter else ():
-            if rows.schema.field(name).type != wanted.type:
-                raise SpiralError(
-                    "scan filter is unsupported: Comparison requires equal dtypes, got "
-                    f"{rows.schema.field(name).type} and {wanted.type}"
-                )
-            # Temporal values as their counts: a date64 may be off midnight.
-            stored: Any = rows.column(name)
-            given: Any = pa.array([wanted.value], wanted.type)
-            if pa.types.is_temporal(wanted.type):
-                width = pa.int32() if pa.types.is_date32(wanted.type) else pa.int64()
-                stored, given = stored.cast(width), given.cast(width)
-            elif op == "==" and pa.types.is_floating(wanted.type):
-                # Read raw bits before to_pylist() can quiet a signaling NaN.
-                bits = {16: pa.uint16(), 32: pa.uint32(), 64: pa.uint64()}[
-                    wanted.type.bit_width
-                ]
-                stored = pa.chunked_array(
-                    [chunk.view(bits) for chunk in stored.chunks], bits
-                )
-                given = given.view(bits)
-            values, (value,) = stored.to_pylist(), given.to_pylist()
-            rows = rows.filter(
-                pa.array(
-                    [v is not None and _compares(v, op, value) for v in values],
-                    pa.bool_(),
-                )
-            )
+        if filter is not None:
+            rows = rows.filter(_predicate_mask(rows, filter))
         if columns is not None:
             rows = rows.select(columns)
         if limit is not None:
@@ -1189,6 +1207,7 @@ fake_module = types.SimpleNamespace(
     gt=gt,
     gte=gte,
     and_=and_,
+    or_=or_,
 )
 
 

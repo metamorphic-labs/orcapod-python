@@ -28,7 +28,7 @@ import re
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import date, datetime, timedelta, timezone
 from types import MappingProxyType
-from typing import Literal, NamedTuple, Never, TypeAlias, TypeVar
+from typing import Any, Literal, NamedTuple, Never, TypeAlias, TypeVar
 
 import pyarrow as pa
 from typing_extensions import override
@@ -400,7 +400,7 @@ _EPOCH_MICROSECONDS = instant_microseconds(datetime(1970, 1, 1, tzinfo=timezone.
 _MICROSECONDS_PER_COUNT = {"s": 1_000_000, "ms": 1_000, "us": 1}
 
 
-def timestamp_count(value: datetime, arrow_type: pa.TimestampType) -> int:
+def timestamp_count(value: datetime, arrow_type: pa.TimestampType[Any, Any]) -> int:
     """Return the count of ``arrow_type``'s unit since the epoch that is ``value``.
 
     Computed from the value's instant (an aware value) or wall time (a naive one) in
@@ -803,7 +803,8 @@ def is_range_type(arrow_type: pa.DataType) -> bool:
 
 
 _RESTRICTION_FORMS = (
-    "where takes equalities (column=value) and ranges (col(c) >= a, col(c) < b, "
+    "where takes equalities (column=value), membership (col(c).is_in(values)), "
+    "and ranges (col(c) >= a, col(c) < b, "
     "col(c).between(a, b)), all of which must hold"
 )
 _TO_FILTER = (
@@ -816,7 +817,7 @@ def check_restriction(condition: Condition, schema: pa.Schema) -> None:
     """Check a source's restriction against its table's columns; convert nothing.
 
     A restriction is applied by the table system, so it takes only what the table
-    system tests as Orcapod would: a column equal to a value, and a range (``<``,
+    system tests as Orcapod would: equality, membership and a range (``<``,
     ``<=``, ``>``, ``>=``; ``between`` is two of them) of an integer, timestamp or date
     column (``is_range_type``). All must hold. A column equals one value; ranges add
     up and may select no row. Every value passes ``check_value_for_column``: exactly
@@ -840,7 +841,9 @@ def check_restriction(condition: Condition, schema: pa.Schema) -> None:
             isinstance(node, Term)
             and not node.path.fields
             and not isinstance(node.value, ColumnOperand)
-            and (node.operator == EQUALS or node.operator in ORDER_COMPARISONS)
+            and (
+                node.operator in (EQUALS, "is_in") or node.operator in ORDER_COMPARISONS
+            )
         ):
             raise TypeError(
                 f"{_RESTRICTION_FORMS}; {condition} has others. {_TO_FILTER}"
@@ -858,18 +861,23 @@ def check_restriction(condition: Condition, schema: pa.Schema) -> None:
     for term in terms:
         column, value = term.path.column, term.value
         field = schema.field(column)
-        if term.operator != EQUALS and not is_range_type(field.type):
+        if term.operator in ORDER_COMPARISONS and not is_range_type(field.type):
             raise TypeError(
                 f"column {column!r} holds {field.type}; where takes a range of an "
                 f"integer, timestamp or date column only. {_TO_FILTER}"
             )
-        try:
-            check_value_for_column(value, field, require_exact=True)
-        except TypeError as exc:
-            raise TypeError(f"column {column!r} {exc}") from exc
+        members = (
+            value if term.operator == "is_in" and isinstance(value, tuple) else (value,)
+        )
+        for member in members:
+            try:
+                check_value_for_column(member, field, require_exact=True)
+            except TypeError as exc:
+                raise TypeError(f"column {column!r} {exc}") from exc
+            if term.operator in (EQUALS, "is_in"):
+                _check_float_equality(column, member)
         if term.operator != EQUALS:
             continue
-        check_float_equalities({column: value})
         held = equal_to.setdefault(column, value)
         if not _same_condition_value(held, value):
             raise ValueError(
@@ -918,13 +926,18 @@ def check_float_equalities(
         elif isinstance(argument, Mapping):
             given.extend(argument.items())
     for column, value in given:
-        if _matched_by_bits(value):
-            raise TypeError(
-                f"column {column!r}: where takes no equality to {value!r}. SpiralDB "
-                "matches -0.0 and NaN by their bits, while Orcapod counts -0.0 equal "
-                "to 0.0 and NaN equal to NaN, so which rows are read would depend on "
-                f"which of two equal values was kept (ITL-1480). {_TO_FILTER}"
-            )
+        _check_float_equality(column, value)
+
+
+def _check_float_equality(column: object, value: object) -> None:
+    """Refuse a literal for which deduplication could change the scan's matches."""
+    if _matched_by_bits(value):
+        raise TypeError(
+            f"column {column!r}: where takes no equality to {value!r}. SpiralDB "
+            "matches -0.0 and NaN by their bits, while Orcapod counts -0.0 equal "
+            "to 0.0 and NaN equal to NaN, so which rows are read would depend on "
+            f"which of two equal values was kept (ITL-1480). {_TO_FILTER}"
+        )
 
 
 # -----------------------------------------------------------------------------
@@ -1025,29 +1038,30 @@ class ColumnRef:
                 f"column {name!r}: is_in takes a collection of values, such as "
                 f"[3, 7], not {values!r}"
             )
-        unique: list[object] = []
-        seen: set[object] = set()  # hash keys consistent with _same_condition_value
+        unique: dict[object, object] = {}  # keys consistent with _same_condition_value
+        member_type = None
         for given in values:
             value = _checked_value(name, given)
-            if unique and type(value) is not type(unique[0]):
+            member_type = member_type or type(value)
+            if type(value) is not member_type:
+                first = next(iter(unique.values()))
                 raise TypeError(
                     f"column {name!r}: is_in values are of one type; got "
-                    f"{unique[0]!r} ({type(unique[0]).__name__}) and {value!r} "
+                    f"{first!r} ({member_type.__name__}) and {value!r} "
                     f"({type(value).__name__})"
                 )
             key = _condition_hash_key(value)
-            if key not in seen:
-                seen.add(key)
-                # One zero whatever was given first: -0.0 and 0.0 are one member, and
-                # the member kept (shown, saved) is 0.0, as the canonical form encodes it.
-                unique.append(0.0 if type(value) is float and value == 0.0 else value)
+            # A source must be able to refuse -0.0 even when 0.0 was given first.
+            # Equality, hashing, display and config still treat both zeros alike.
+            if key not in unique or (value == 0.0 and _matched_by_bits(value)):
+                unique[key] = value
         if not unique:
             raise ValueError(
                 f"column {name!r}: is_in needs at least one value (no value matches "
                 "no row)"
             )
         return Condition._of_children(  # pyright: ignore[reportPrivateUsage]  # one module
-            (Term(self._path, "is_in", tuple(unique)),)
+            (Term(self._path, "is_in", tuple(unique.values())),)
         )
 
     def between(self, low: object, high: object) -> Condition:
@@ -1266,7 +1280,7 @@ class Condition:
     not. ``Condition.of`` builds the equalities ``where()`` takes; ``col(name)`` builds
     the rest; ``&``, ``|`` and ``~`` combine conditions. It knows nothing of a source, a
     limit or an identity. A source uses one to choose which of its rows are read
-    (``SpiralDBTableSource.where``: equalities and ranges), a restriction in no hash;
+    (``SpiralDBTableSource.where``: equalities, memberships and ranges), a restriction in no hash;
     the ``Filter`` operator takes one as a step of the pipeline, its identity the
     condition's ``canonical_form()`` (ITL-1374).
 
@@ -1519,14 +1533,18 @@ class Condition:
         children = list(self._root.children)
         # Kept nodes by their hash key (consistent with ``same_node``), so each new node
         # is compared only with the kept nodes of its key, not with every kept node.
-        kept_by_key: dict[object, list[Node]] = {}
-        for kept in children:
-            kept_by_key.setdefault(_node_hash_key(kept), []).append(kept)
+        kept_by_key: dict[object, list[int]] = {}
+        for index, kept in enumerate(children):
+            kept_by_key.setdefault(_node_hash_key(kept), []).append(index)
         for node in other._root.children:
             bucket = kept_by_key.setdefault(_node_hash_key(node), [])
-            if any(same_node(node, kept) for kept in bucket):
+            duplicate = next((i for i in bucket if same_node(node, children[i])), None)
+            if duplicate is not None:
+                # Keep a signed-zero membership available for source validation.
+                if _membership_has_negative_zero(node):
+                    children[duplicate] = node
                 continue
-            bucket.append(node)
+            bucket.append(len(children))
             children.append(node)
         return Condition._of_children(tuple(children))
 
@@ -1773,6 +1791,16 @@ def _same_term(a: Term, b: Term) -> bool:
     return _same_condition_value(a.value, b.value)
 
 
+def _membership_has_negative_zero(node: Node) -> bool:
+    """Return whether the membership includes a negative zero supplied by the caller."""
+    return (
+        isinstance(node, Term)
+        and node.operator == "is_in"
+        and isinstance(node.value, tuple)
+        and any(v == 0.0 and _matched_by_bits(v) for v in node.value)
+    )
+
+
 def _terms_of(node: Node) -> Iterator[Term]:
     """Yield the terms of ``node``, depth first, in the order given."""
     if isinstance(node, Term):
@@ -1895,13 +1923,10 @@ def _node_text(node: Node, canonical: bool = False) -> str:
             return f"{path} {node.operator} {value.path.text()}"
         if node.operator == "is_in" and isinstance(value, tuple):
             if canonical:
-                value = tuple(
-                    _canonical_display(v)
-                    for v in sorted(
-                        value, key=lambda v: json.dumps(_canonical_value(v))
-                    )
-                )
-            return f"{path} in [{', '.join(repr(v) for v in value)}]"
+                value = sorted(value, key=lambda v: json.dumps(_canonical_value(v)))
+            return (
+                f"{path} in [{', '.join(repr(_canonical_display(v)) for v in value)}]"
+            )
         if canonical:
             value = _canonical_display(value)
         if node.operator == EQUALS:
