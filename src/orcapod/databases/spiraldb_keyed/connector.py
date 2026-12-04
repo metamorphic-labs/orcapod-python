@@ -8,8 +8,7 @@ The connector is dataset-scoped: all tables are read from and written to
 a single ``(project_id, dataset)`` pair. They are SpiralDB's keyed tables. The schema each
 is read with is in the dataset's schema table (``spiraldb_keyed.schema_table``).
 
-Example::
-
+Examples:
     connector = SpiralDBKeyedConnector(project_id="my-project-123456", dataset="default")
     rows = pa.Table.from_batches(connector.scan_batches("units"))
 """

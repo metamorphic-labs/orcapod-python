@@ -628,6 +628,40 @@ def test_a_failed_row_keeps_the_same_results_and_run_counts(
 # ------------------------------------------------------------------ load only
 
 
+@pytest.mark.parametrize("nested", [False, True], ids=["direct", "nested"])
+def test_load_refuses_the_retired_connector_type_in_a_cache(
+    root: Path, nested: bool
+) -> None:
+    database = SpiralDatabase("p", "d")
+    job = _job(database)
+    if nested:
+        (source_node,) = (
+            node for node in job.nodes.values() if isinstance(node, SourceJobNode)
+        )
+        assert isinstance(source_node.bound_source, CachedSource)
+        job.bind(
+            sources={
+                source_node.name: CachedSource(
+                    source_node.bound_source, cache_database=database
+                )
+            }
+        )
+    saved = root / "job.json"
+    job.save(saved)
+    contents = json.loads(saved.read_text())
+    (source,) = (
+        source
+        for source in contents["bindings"]["sources"].values()
+        if source["source_type"] == "cached"
+    )
+    cache_owner = source["inner_source"] if nested else source
+    cache_owner["cache_database"]["connector"]["connector_type"] = "spiraldb"
+    saved.write_text(json.dumps(contents))
+
+    with pytest.raises(ValueError, match=r"cache_database.*spiraldb_keyed"):
+        PipelineJob.load(saved, database=database)
+
+
 def test_spiral_database_job_round_trip_records_the_concrete_backend(
     root: Path,
 ) -> None:

@@ -8,9 +8,8 @@ deduplication and flush.
 Connector implementations (SQLiteConnector, PostgreSQLConnector, SpiralDBKeyedConnector)
 need only satisfy DBConnectorProtocol; they do not implement ArrowDatabaseProtocol.
 
-Example::
-
-    connector = SQLiteConnector(":memory:")   # PLT-1076
+Examples:
+    connector = SQLiteConnector(":memory:")
     db = ConnectorArrowDatabase(connector)
     db.add_record(("results", "my_fn"), record_id=b"sha256:abc", record=table)
     db.flush()

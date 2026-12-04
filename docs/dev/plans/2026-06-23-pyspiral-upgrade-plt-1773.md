@@ -155,7 +155,7 @@ using ``httpx``) resolved the issue. If these tests start failing with a similar
 - [ ] **Step 2: Verify the file still imports cleanly**
 
 ```bash
-uv run python -c "import tests.test_databases.test_spiraldb_connector_integration" 2>&1 || \
+uv run python -c "import tests.test_databases.test_spiraldb_keyed_connector_integration" 2>&1 || \
 uv run python -c "
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location(

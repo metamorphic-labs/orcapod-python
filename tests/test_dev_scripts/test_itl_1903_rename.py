@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import runpy
 from collections.abc import Callable
+from importlib.util import find_spec
 from pathlib import Path
 from typing import cast
 
@@ -30,3 +31,24 @@ def test_rename_updates_release_guide_references() -> None:
     assert Path("RELEASING.md") in extra_text
     guide = (ROOT / "RELEASING.md").read_text(encoding="utf-8")
     assert all(reference in guide for reference in expected.splitlines())
+
+
+def test_rename_updates_dotted_test_module_references() -> None:
+    script = runpy.run_path(str(ROOT / "docs/dev/scripts/itl_1903/rename.py"))
+    replace_text = cast("Callable[[str], str]", script["replace_text"])
+    old_module = "test_spiraldb_connector_integration"
+    previous = f"import tests.test_databases.{old_module}"
+    expected = "import tests.test_databases.test_spiraldb_keyed_connector_integration"
+
+    assert replace_text(previous) == expected
+    assert replace_text(expected) == expected
+
+
+def test_developer_import_recipe_uses_an_existing_module() -> None:
+    plan = ROOT / "docs/dev/plans/2026-06-23-pyspiral-upgrade-plt-1773.md"
+    step = plan.read_text(encoding="utf-8").split(
+        "Verify the file still imports cleanly", 1
+    )[1]
+    module = step.split('uv run python -c "import ', 1)[1].split('"', 1)[0]
+
+    assert find_spec(module) is not None

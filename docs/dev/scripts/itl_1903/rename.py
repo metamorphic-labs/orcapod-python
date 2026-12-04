@@ -77,6 +77,10 @@ REPLACEMENTS = (
         "test_spiraldb_connector_integration.py",
         "test_spiraldb_keyed_connector_integration.py",
     ),
+    (
+        "tests.test_databases.test_spiraldb_connector_integration",
+        "tests.test_databases.test_spiraldb_keyed_connector_integration",
+    ),
     ("from .spiraldb_connector import ", "from .spiraldb_keyed.connector import "),
     (
         "from orcapod.databases import SpiralDBKeyedConnector, spiraldb_connector",
