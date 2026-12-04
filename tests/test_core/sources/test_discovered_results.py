@@ -10,10 +10,11 @@ import subprocess
 import sys
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from types import ModuleType
 from typing import Literal, Protocol
+from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
@@ -29,6 +30,7 @@ from orcapod.databases import (
     InMemoryArrowDatabase,
     SpiralDBConnector,
 )
+from orcapod.databases.write_lock import NoWriteLock
 from orcapod.errors import (
     InputValidationError,
     ProvisionalHashWarning,
@@ -476,14 +478,57 @@ def test_discovery_preserves_exact_job_and_function_paths(
     _assert_equivalent(entry.as_source(), node, rows=2)
 
 
-def test_discovery_refuses_a_connector_without_original_paths(tmp_path: Path) -> None:
-    """A connector's sanitized names cannot serve as stored function identities."""
+@pytest.mark.parametrize("writable", [True, False], ids=["writable", "plain"])
+def test_spiral_discovery_and_source_reads_do_not_write(
+    tmp_path: Path, writable: bool
+) -> None:
+    """Read stored results or refuse plain mode without attempting any write."""
     with fake_spiral_sdk.install(tmp_path):
-        database = ConnectorArrowDatabase(SpiralDBConnector("p", "d"))
-        with pytest.raises(
-            TableListingNotSupportedError, match="exact stored table paths"
-        ):
-            discover_function_results(database)
+        writer = SpiralDBConnector("p", "results", writable=True)
+        job, _ = _job(ConnectorArrowDatabase(writer), _input("reader", 10))
+        _run(job, asynchronous=False)
+        writer.close()
+
+        mutators = (
+            (fake_spiral_sdk.FakeProject, "create_keyed_table"),
+            (fake_spiral_sdk.FakeKeyedTable, "set_metadata"),
+            (fake_spiral_sdk.FakeKeyedTable, "append"),
+            (fake_spiral_sdk.FakeKeyedTable, "writer"),
+            (fake_spiral_sdk.FakeWriter, "append"),
+            (fake_spiral_sdk.FakeWriter, "finish"),
+            (fake_spiral_sdk.FakeWriter, "abort"),
+            (NoWriteLock, "acquire"),
+        )
+        with ExitStack() as spies:
+            calls = {
+                f"{owner.__name__}.{method}": spies.enter_context(
+                    patch.object(
+                        owner, method, autospec=True, side_effect=getattr(owner, method)
+                    )
+                )
+                for owner, method in mutators
+            }
+            database = ConnectorArrowDatabase(
+                SpiralDBConnector("p", "results", writable=writable)
+            )
+            if writable:
+                (entry,) = discover_function_results(database)
+                assert entry.pipeline_record_count == 2
+                source = entry.as_source()
+                assert source.head(1).table.num_rows == 1
+                table = source.as_table().sort_by([("trial", "ascending")])
+                assert table["trial"].to_pylist() == [1, 2]
+                assert table["ratio"].null_count == 1
+                assert len(list(entry.as_source().iter_data())) == 2
+                assert not source.check_for_new_data()
+            else:
+                with pytest.raises(
+                    TableListingNotSupportedError, match="exact stored table paths"
+                ):
+                    discover_function_results(database)
+            assert {
+                name: spy.call_count for name, spy in calls.items() if spy.called
+            } == {}
 
 
 @pytest.mark.parametrize("backend", ["memory", "delta", "spiral"])
