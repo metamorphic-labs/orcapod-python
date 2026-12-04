@@ -220,6 +220,26 @@ def test_load_source_only_matches_file_loader_for_latest_and_pinned_versions(
             assert actual.equals(expected.sort_by("trial"), check_metadata=True)
 
 
+def test_read_only_rejects_non_object_result_database(tmp_path: Path) -> None:
+    database = InMemoryArrowDatabase()
+    job = _run_job(
+        "daily", database, 10, result_database=InMemoryArrowDatabase(), run=False
+    )
+    saved = tmp_path / "job.json"
+    job.save(saved)
+    document = json.loads(saved.read_text())
+    document["bindings"]["result_database"] = ["malformed"]
+    saved.write_text(json.dumps(document))
+
+    with pytest.raises(ValueError, match=r"bindings\.result_database"):
+        PipelineJob.load(saved, database, read_only=True)
+
+    assert isinstance(
+        PipelineJob.load(saved, database, result_database=database, read_only=True),
+        SourceOnlyPipelineJob,
+    )
+
+
 @pytest.mark.parametrize("loader", ["file", "repository"])
 @pytest.mark.parametrize("binding", ["database", "result_database"])
 @pytest.mark.parametrize("read_only", [False, True])

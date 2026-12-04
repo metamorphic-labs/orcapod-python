@@ -790,9 +790,10 @@ own storage. For SpiralDB, a viewer opens the repository with
 
 Load only publications from publishers you would trust to give you a saved job
 file. As with `PipelineJob.load`, loading a publication reconstructs its saved
-database bindings under the reader's authority. A saved local Delta binding
-opens an existing root directory. If the directory is missing, loading logs a
-warning and leaves the binding unresolved.
+database bindings under the reader's authority. When reopening the job's
+`database` or `result_database` binding from a saved local Delta configuration,
+the root directory must already exist. If the directory is missing, loading logs a
+warning and leaves that binding unresolved.
 
 A loaded job can run in `load_only=True` mode, and nodes with stored results
 expose them through their stored views without importing the original function

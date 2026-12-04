@@ -2713,6 +2713,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         unresolved_result_database: dict[str, Any] | None = None
         if effective_result_database is None:
             result_config = data.get("bindings", {}).get("result_database")
+            if result_config is not None and not isinstance(result_config, dict):
+                raise ValueError(f"{path}: bindings.result_database must be an object.")
             if result_config and read_only:
                 # The function nodes need an explicit handle to their separate store.
                 unresolved_result_database = result_config
