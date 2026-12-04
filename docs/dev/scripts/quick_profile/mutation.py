@@ -244,6 +244,25 @@ def injected(root: Path, mutant: Mutant) -> Iterator[None]:
         path.write_bytes(original)
 
 
+def pytest_detected_fault(exit_code: int, output: str) -> bool:
+    """Recognize test, collection and mutation-caused import failures."""
+    if exit_code == 1:
+        return True
+    if exit_code == 2:
+        return any(
+            marker in output
+            for marker in (
+                "ERROR collecting",
+                "xdist.dsession.Interrupted: stopping after",
+            )
+        )
+    return (
+        exit_code == 4
+        and "while parsing the following warning configuration" in output
+        and "/src/orcapod/" in output
+    )
+
+
 def run_suite(
     root: Path, profile: str, workers: int, timeout: float, *, baseline: bool = False
 ) -> dict[str, Any]:
@@ -275,7 +294,15 @@ def run_suite(
         "PYTHONHASHSEED": "1",
         "HYPOTHESIS_STORAGE_DIRECTORY": str(root / ".hypothesis"),
     }
-    for name in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "SPIRAL_INTEGRATION_TESTS"):
+    for name in (
+        "PYTEST_ADDOPTS",
+        "PYTEST_PLUGINS",
+        "SPIRAL_INTEGRATION_TESTS",
+        "ORCAPOD_SPIRALDB_TEST_PROJECT",
+        "ORCAPOD_SPIRALDB_TEST_DATASET",
+        "ORCAPOD_SPIRALDB_TEST_TABLE",
+        "MINIO_ENDPOINT",
+    ):
         env.pop(name, None)
     started = time.monotonic()
     with tempfile.TemporaryFile() as log:
@@ -301,10 +328,7 @@ def run_suite(
             tail = log.read().decode(errors="replace")
             if exit_code == 0:
                 outcome = "survived"
-            elif baseline or (
-                exit_code not in (1, 2)
-                or (exit_code == 2 and "ERROR collecting" not in tail)
-            ):
+            elif baseline or not pytest_detected_fault(exit_code, tail):
                 raise RuntimeError(f"{profile} pytest exited {exit_code}\n{tail}")
             else:
                 outcome = "killed"
