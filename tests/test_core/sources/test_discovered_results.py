@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
+import json
+import os
+import subprocess
+import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Literal
@@ -19,9 +24,13 @@ from orcapod.databases import (
     InMemoryArrowDatabase,
     SpiralDBConnector,
 )
-from orcapod.errors import InputValidationError, ProvisionalHashWarning
+from orcapod.errors import (
+    InputValidationError,
+    ProvisionalHashWarning,
+    TableListingNotSupportedError,
+)
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
-from orcapod.sources import ArrowTableSource, DerivedSource
+from orcapod.sources import ArrowTableSource, DerivedSource, DictSource
 from orcapod.utils.provisional import reset_provisional_use_warnings
 from tests.test_databases import fake_spiral_sdk
 
@@ -44,19 +53,22 @@ def _discover(database: ArrowDatabaseProtocol) -> list[tuple[str, DerivedSource]
 
 
 def _open_discovered(
-    database: ArrowDatabaseProtocol, node: FunctionJobNode, *, name: str | None = None
+    database: ArrowDatabaseProtocol,
+    node: FunctionJobNode,
+    *,
+    pipeline_name: str | None = None,
 ) -> DerivedSource:
     """Select and open the stored content for this reference node."""
     (entry,) = (
         entry
-        for entry in discover_function_results(database, name=name)
+        for entry in discover_function_results(database)
         if entry.node_content_hash == node.content_hash()
     )
     assert entry.function_name == "summarize"
     assert entry.function_major == 0
     assert entry.function_type == "python.function.v1"
     assert entry.pipeline_record_count > 0
-    source = entry.as_source()
+    source = entry.as_source(pipeline_name=pipeline_name)
     assert entry.arrow_schemas == source.arrow_schemas
     return source
 
@@ -268,7 +280,7 @@ def test_surrogate_pipeline_name_changes_only_source_identity_and_provenance() -
     job, (node,) = _job(database, _input("alpha", 10))
     _run(job, asynchronous=False)
     _assert_equivalent(
-        _open_discovered(database, node, name="surrogate"),
+        _open_discovered(database, node, pipeline_name="surrogate"),
         node,
         rows=2,
         expected_differences=frozenset(EXPECTED_DIFFERENCES),
@@ -352,37 +364,39 @@ def test_discovery_keeps_the_stored_order_when_a_later_job_reorders_tags() -> No
 
 
 @pytest.mark.parametrize("name", ["daily", "side_effect_function"])
-def test_discovery_uses_the_full_pipeline_folder_from_any_view(
+def test_discovery_recovers_pipeline_folder_relative_to_its_view(
     open_database: Callable[[], ArrowDatabaseProtocol], name: str
 ) -> None:
-    """Ordinary job folders include the writer's scope and survive reader scoping."""
+    """An ordinary job name is relative even when it resembles a layout marker."""
     database = open_database()
     job, (node,) = _job(database.at("shared"), _input("alpha", 10), name=name)
     _run(job, asynchronous=False)
     (root_entry,) = discover_function_results(database)
-    (scoped_entry,) = discover_function_results(database.at("shared", name))
+    (scoped_entry,) = discover_function_results(database.at("shared"))
 
-    assert root_entry.pipeline_name == scoped_entry.pipeline_name == ("shared", name)
-    assert root_entry.as_source().source_id == scoped_entry.as_source().source_id
+    assert root_entry.pipeline_name == ("shared", name)
+    assert scoped_entry.pipeline_name == (name,)
     assert node.job_name == (name,)
-    assert root_entry.as_source().source_name.startswith(f"shared/{name}:")
-    (chosen,) = discover_function_results(database.at("shared"), name=name)
-    assert chosen.as_source().source_id == node.as_source().source_id
+    _assert_equivalent(scoped_entry.as_source(), node, rows=2)
+    _assert_equivalent(
+        root_entry.as_source(),
+        node,
+        rows=2,
+        expected_differences=frozenset(EXPECTED_DIFFERENCES),
+    )
 
 
-def test_discovery_reports_a_pipeline_at_the_root_without_a_folder(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """An empty job name leaves no folder for the default derived source ID."""
+def test_unnamed_pipeline_is_listed_and_requires_a_surrogate_to_open() -> None:
+    """An empty job name leaves the entry available under an explicit source name."""
     database = InMemoryArrowDatabase()
     job, _ = _job(database, _input("alpha", 10), name=())
     _run(job, asynchronous=False)
 
-    assert discover_function_results(database) == ()
-    assert "has no usable pipeline folder name" in caplog.text
-    (named,) = discover_function_results(database, name="from-root")
-    assert named.pipeline_name == ("from-root",)
-    assert named.as_source().as_table().num_rows == 2
+    (entry,) = discover_function_results(database)
+    assert entry.pipeline_name is None
+    with pytest.raises(ValueError, match="unnamed.*pipeline_name="):
+        entry.as_source()
+    assert entry.as_source(pipeline_name="from-root").as_table().num_rows == 2
 
 
 def test_discovery_reads_a_separately_scoped_result_view_under_the_root() -> None:
@@ -406,28 +420,202 @@ def test_named_discovery_can_open_a_job_with_a_separate_result_database() -> Non
     _run(job, asynchronous=False)
 
     assert discover_function_results(database) == ()
-    (entry,) = discover_function_results(
-        database, name=job.name, result_database=results
-    )
+    (entry,) = discover_function_results(database, result_database=results)
     assert entry.pipeline_name == job.name
     _assert_equivalent(entry.as_source(), node, rows=2)
 
 
-def test_name_selects_a_stored_pipeline_and_surrogates_require_an_unambiguous_scope() -> (
-    None
-):
-    """Select one named folder or scope the database before renaming it."""
-    database = InMemoryArrowDatabase()
-    for name in ("daily", "weekly"):
-        job, _ = _job(database, _input(name, 10), name=name)
-        _run(job, asynchronous=False)
-    (named,) = discover_function_results(database, name="weekly")
-    assert named.pipeline_name == ("weekly",)
-    assert named.as_source().as_table()["unit"].to_pylist() == ["weekly", "weekly"]
-    with pytest.raises(ValueError, match="ambiguous"):
-        discover_function_results(database, name="surrogate")
-    (scoped,) = discover_function_results(database.at("weekly"), name="surrogate")
-    assert scoped.pipeline_name == ("surrogate",)
+def test_discovery_preserves_exact_job_and_function_paths(
+    open_database: Callable[[], ArrowDatabaseProtocol],
+) -> None:
+    """Punctuation and repeated underscores survive every discovery backend."""
+    job_name = ("samples-west.v2__stored", "daily-run.v1__raw")
+    function_name = "summary-step.v3__values"
+
+    @function_pod(output_keys=_OUTPUTS, function_name=function_name)
+    def calculate(x: int, y: int) -> tuple[Path, float | None]:
+        return Path("artifacts") / f"{x}.txt", x / y if y else None
+
+    job = PipelineJob(name=job_name, database=open_database())
+    with job:
+        _ = calculate.pod(_input("alpha", 10), label="calculate")
+    _run(job, asynchronous=False)
+    node = job.nodes["calculate"]
+    assert isinstance(node, FunctionJobNode)
+    (entry,) = discover_function_results(open_database())
+    assert entry.pipeline_name == job_name
+    assert entry.function_name == function_name
+    assert entry.pipeline_path == (*job_name, *node.node_identity_path, "pdb_v2")
+    assert entry.result_path == (*job_name, "_result", *node.node_uri, "rev1", "rdb_v1")
+    _assert_equivalent(entry.as_source(), node, rows=2)
+
+
+def test_discovery_refuses_a_connector_without_original_paths(tmp_path: Path) -> None:
+    """A connector's sanitized names cannot serve as stored function identities."""
+    with fake_spiral_sdk.install(tmp_path):
+        database = ConnectorArrowDatabase(SpiralDBConnector("p", "d"))
+        with pytest.raises(
+            TableListingNotSupportedError, match="exact stored table paths"
+        ):
+            discover_function_results(database)
+
+
+def test_discovery_recovers_an_ordinary_pipeline_without_its_function_module(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Recover each function result, including in a process without the pod module."""
+    module_file = tmp_path / "discovery_example_pods.py"
+    module_file.write_text(
+        """\
+from orcapod import function_pod
+
+calls = []
+
+@function_pod(output_keys=["scaled", "offset"])
+def normalize(x: int, y: int) -> tuple[int, int]:
+    calls.append("normalize")
+    return x * 2, y + 1
+
+@function_pod(output_keys=["total", "difference"])
+def combine(scaled: int, offset: int) -> tuple[int, int]:
+    calls.append("combine")
+    return scaled + offset, scaled - offset
+
+@function_pod(output_keys=["area", "perimeter"])
+def measure(x: int, y: int) -> tuple[int, int]:
+    calls.append("measure")
+    return x * y, 2 * (x + y)
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    pods = importlib.import_module(module_file.stem)
+    database_path = tmp_path / "results"
+    database = DeltaTableDatabase(database_path)
+    first = DictSource(
+        [
+            {"unit": "north", "trial": 2, "x": 3, "y": 5, "unused": 100},
+            {"unit": "north", "trial": 1, "x": 2, "y": 4, "unused": 200},
+        ],
+        tag_columns=_TAGS,
+        tag_only_columns=True,
+        source_id="north",
+    )
+    second = DictSource(
+        [
+            {"unit": "south", "trial": 2, "x": 7, "y": 3},
+            {"unit": "south", "trial": 1, "x": 4, "y": 2},
+            {"unit": "other", "trial": 1, "x": 8, "y": 4},
+        ],
+        tag_columns=_TAGS,
+        tag_only_columns=True,
+        source_id="south",
+    )
+    job = PipelineJob(name="measurements", database=database)
+    with job:
+        normalized = pods.normalize.pod(first.select_data_columns(["x", "y"]))
+        _ = pods.combine.pod(normalized)
+        _ = pods.measure.pod(second.filter(unit="south"))
+    _ = job.run()
+    calls = tuple(pods.calls)
+    assert sorted(calls) == [
+        "combine",
+        "combine",
+        "measure",
+        "measure",
+        "normalize",
+        "normalize",
+    ]
+
+    function_nodes = {
+        node.content_hash(): node
+        for node in job.nodes.values()
+        if isinstance(node, FunctionJobNode)
+    }
+    entries = discover_function_results(DeltaTableDatabase(database_path))
+    assert {entry.node_content_hash for entry in entries} == set(function_nodes)
+    assert {entry.function_name for entry in entries} == {
+        "normalize",
+        "combine",
+        "measure",
+    }
+    sort_keys: list[tuple[str, Literal["ascending", "descending"]]] = [
+        (key, "ascending") for key in _TAGS
+    ]
+    expected = {}
+    for entry in entries:
+        node = function_nodes[entry.node_content_hash]
+        live = node.as_source()
+        opened = entry.as_source()
+        assert opened.source_id == live.source_id
+        assert opened.content_hash() == live.content_hash()
+        assert opened.pipeline_hash() == live.pipeline_hash()
+        assert opened.keys(all_info=True) == live.keys(all_info=True)
+        for stored, declared in zip(
+            opened.arrow_schemas, live.arrow_schemas, strict=True
+        ):
+            assert stored.equals(declared, check_metadata=True)
+        assert (
+            opened.as_table()
+            .sort_by(sort_keys)
+            .equals(node.as_table().sort_by(sort_keys), check_metadata=True)
+        )
+        table = opened.as_table(all_info=True).sort_by(sort_keys)
+        assert table.equals(
+            live.as_table(all_info=True).sort_by(sort_keys), check_metadata=True
+        )
+        expected[entry.function_name] = {
+            "source_id": opened.source_id,
+            "content_hash": opened.content_hash().to_string(),
+            "pipeline_hash": opened.pipeline_hash().to_string(),
+            "rows": table.to_pylist(),
+        }
+    assert tuple(pods.calls) == calls
+
+    module_file.unlink()
+    reader = """\
+import importlib.util
+import json
+import sys
+
+from orcapod import discover_function_results
+from orcapod.databases import DeltaTableDatabase
+
+assert importlib.util.find_spec("discovery_example_pods") is None
+found = {}
+for entry in discover_function_results(DeltaTableDatabase(sys.argv[1], create_base_path=False)):
+    source = entry.as_source()
+    table = source.as_table(all_info=True).sort_by([("unit", "ascending"), ("trial", "ascending")])
+    found[entry.function_name] = {
+        "source_id": source.source_id,
+        "content_hash": source.content_hash().to_string(),
+        "pipeline_hash": source.pipeline_hash().to_string(),
+        "rows": table.to_pylist(),
+    }
+assert "discovery_example_pods" not in sys.modules
+print(json.dumps(found))
+"""
+    package = Path(__file__).resolve().parents[3] / "src"
+    result = subprocess.run(
+        [
+            "uv",
+            "run",
+            "--no-project",
+            "--python",
+            sys.executable,
+            "python",
+            "-c",
+            reader,
+            str(database_path),
+        ],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(package)},
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=45,
+    )
+    assert json.loads(result.stdout) == expected
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])

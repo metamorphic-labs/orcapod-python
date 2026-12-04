@@ -2,14 +2,15 @@
 
 ## Public API
 
-`orcapod.discover_function_results(database, *, name=None, result_database=None) -> tuple[StoredFunctionResult, ...]`
+`orcapod.discover_function_results(database, *, result_database=None) -> tuple[StoredFunctionResult, ...]`
 lists committed function results for the current default data context in the supplied
-database view. An entry exposes `pipeline_name` (the name used by its source), `function_name`,
+database view. An entry exposes `pipeline_name` (the name relative to the supplied database, or `None`),
+exact `pipeline_path` and `result_path` relative to their database views, `function_name`,
 `function_major` (integer), `function_type` (full type ID), `node_content_hash`
 (labelled `ContentHash`), and `arrow_schemas` (the tag and data schema pair). An optional
 `pipeline_record_count` counts persistent pipeline records for that node and context when
 already available from the listing read. This can include earlier revisions of an input.
-`entry.as_source() -> DerivedSource` opens the result as a root source. The listing is
+`entry.as_source(*, pipeline_name=None) -> DerivedSource` opens the result as a root source. The listing is
 ordered by pipeline name, function path and node content hash. A result table without
 pipeline records cannot identify which inputs a job processed, so it cannot yield a source
 entry. Pass the same `result_database` view when the job wrote results in a different
@@ -28,20 +29,29 @@ the running job's name and its database view. `PipelineJob._database_views` call
 `database.at(*name)` for the pipeline tables, then `.at("_result")` for results
 unless `result_database` is supplied. An explicit result database is used as given.
 
-Discovery uses the pipeline table's folder under the store root by default. The
-same folder names the source from the root or a scoped view. The caller can pass
-`name=` to select a matching folder, relative to the supplied view or to the
-store root. An explicit name is also the name used in the opened source. If it
-matches no folder and the visible results belong to a single stored pipeline, it
-is a surrogate for that pipeline name. Scope the supplied database view to a single
-pipeline when using a surrogate in a store with several pipelines. A surrogate can
-also name an unscoped pipeline whose paths contain no folder name.
+Discovery takes the same database view the job was given and recovers the name from
+the stored folder relative to that view. Different pipelines can use identical
+relative function table paths within their respective job folders. The enclosing
+job folder distinguishes them. A job named `daily` written through
+`database.at("shared")` is named `daily` from that view and `shared/daily` from the
+root. Opening from the original writer view with the default name reproduces the
+live source exactly. A caller can use `entry.as_source(pipeline_name=...)` for a
+surrogate. A root entry with `pipeline_name=None` requires a surrogate to open.
 
 ## Find and read the stored tables
 
 Use `ArrowDatabaseProtocol.list_table_paths()`, relative to the database supplied. Parse
 positioned path components from the right, preserving arbitrary namespace depth and any
-optional `instance:<node digest>` component. The ordinary shapes are:
+optional `instance:<node digest>` component. Both public paths are the exact listed
+tuples. In-memory and supported Delta paths round-trip directly. The SQLite and
+PostgreSQL catalogs store path components as registered, and the writable keyed
+SpiralDB store returns the original paths from table identity records. These
+capabilities preserve names containing `-`, `.` and `__`. Discovery rejects a
+backend that cannot enumerate exact paths. This includes connector fallback
+listings based on sanitized table names and local Windows Delta listings whose
+directory encoding cannot distinguish literal exclamation marks from escaped
+colons. Each database's existing ability to store the required Arrow fields
+still applies. The ordinary shapes are:
 
 ```text
 <namespace...>/<function>/<output schema digest>/v<major>/<type>/schema:<node pipeline digest>[/instance:<node digest>]/pdb_v2
@@ -114,7 +124,7 @@ covered by the existing `PROVISIONAL_SOURCES` rules.
 | Attribute | Source and recoverability |
 | --- | --- |
 | Function and node information | Function name, declared output schema digest, function major and function type ID are in both paths. The node content hash is labelled binary in `__node_content_hash` and decoded by `ContentHash.from_prefixed_digest`. The job's step label is display information and is unnecessary for a source. |
-| `source_id` | `DerivedSource.source_name` calls `derived_source_name(job_name, node_content_hash)`, and `RootSource.source_id` adds the versioned derived kind. The job name is supplied by `PipelineJob._compile_job` or the saved job loader. Discovery passes the full pipeline folder or the explicitly supplied name to the same naming code. The boundary between a database prefix and the original job name is ambiguous in the stored path. |
+| `source_id` | `DerivedSource.source_name` calls `derived_source_name(job_name, node_content_hash)`, and `RootSource.source_id` adds the versioned derived kind. The job name is supplied by `PipelineJob._compile_job` or the saved job loader. Discovery passes the pipeline folder relative to the supplied view, or the explicitly supplied surrogate to the same naming code. The boundary between a database prefix and the original job name is ambiguous in the stored path. |
 | `content_hash` | `RootSource.identity_structure` hashes the full source ID, the pair of labelled Arrow schema hashes and empty key tuple. `DerivedSource.identity_structure` adds its default lineage-fold policy. Recover the schema inputs by reading the validated, typed tables. Use the shared identity code and the selected pipeline name. |
 | `pipeline_hash` | A root source hashes its tag and data schema pair only. The path's `schema:` component belongs to the original function node and its upstream topology. It is available for stub setup but does not become the source hash. |
 | Arrow schemas and roles | For a live node, `DerivedSource._empty_origin_table` gets the node's typed zero-row output. That takes tag fields from the input stream, result fields from the declared outputs, and the fall-through data-tag fields from the tags. For discovery use the same fields from the typed pipeline/result read and the stored marker for shared roles. Preserve the backend's reconstructed logical types, nested fields and large variants. Avoid inferring types from Python row values. |
@@ -141,12 +151,12 @@ source based on guesses.
 ## Recover the pipeline folder from the table path
 
 The folder is the prefix before the function URI in the listed pipeline table path,
-with `database.base_path` prepended to put it in store coordinates. The special
-`side_effect_function` component belongs to the URI when the matched result uses the
-context-function layout. Function-table layout versions, node hashes and record keys
-stay the same. Discovery uses the existing table paths alone. If the prefix is empty
-or cannot be used in a default derived source ID, discovery reports the path and omits
-the entry unless the caller supplies a valid explicit name.
+relative to the database supplied. The special `side_effect_function` component
+belongs to the URI when the matched result uses the context-function layout. The
+database view's base path can locate that marker when it lies at the view boundary;
+it contributes nothing to the recovered name. Function-table layout versions, node
+hashes and record keys stay the same. When the prefix is empty, discovery lists
+the entry with `pipeline_name=None` and opening requires a surrogate.
 
 The probe verified these cases on InMemory and Delta. `U` below denotes the existing
 four-component function URI, `S` is the existing `schema:<digest>` component and
@@ -155,20 +165,23 @@ four-component function URI, `S` is the existing `schema:<digest>` component and
 | Job or store configuration | Pipeline table path from the store root | Result table placement | Recoverable name and availability |
 | --- | --- | --- | --- |
 | `PipelineJob(name="daily", database=db)` on the root | `daily/U/S/pdb_v2` | `daily/_result/U/rev1/rdb_v1` | The folder is `daily`, which equals the job name. |
-| Job `daily` through `db.at("shared")` | `shared/daily/U/S/pdb_v2` | `shared/daily/_result/U/rev1/rdb_v1` | The folder is `shared/daily`. It is the same through a reader scoped to that folder. The boundary between the database prefix and job name is absent from the path. |
+| Job `daily` through `db.at("shared")` | `shared/daily/U/S/pdb_v2` | `shared/daily/_result/U/rev1/rdb_v1` | The root recovers `shared/daily`. `db.at("shared")` recovers `daily` and matches the live source. `db.at("shared", "daily")` lists an unnamed entry. |
 | Explicit result view in the same root | `daily/U/S/pdb_v2` | `result_pool/U/rev1/rdb_v1` | The pipeline folder is `daily`. The root can see both tables, and the result view alone cannot find the job. |
 | Explicit result database in a different store | `daily/U/S/pdb_v2` | `U/rev1/rdb_v1` in the separate store | The pipeline store contains `daily`. The result-only store contains no job name. Pass both original views as `database` and `result_database` to open it. |
 | Named jobs sharing the root database | `daily/U/S/pdb_v2` and `weekly/U/S/pdb_v2` | `<job>/_result/U/rev1/rdb_v1` | Job names still scope all pipeline tables, even with no common prefix. |
-| `PipelineJob(name=())` or a standalone `FunctionJobNode` attached to the root | `U/S/pdb_v2` | `_result/U/rev1/rdb_v1` | The pipeline folder is absent. Pass a surrogate `name` to discover it. The live node needs an explicit source ID. |
+| `PipelineJob(name=())` or a standalone `FunctionJobNode` attached to the root | `U/S/pdb_v2` | `_result/U/rev1/rdb_v1` | The pipeline folder is absent. The entry is listed and needs `as_source(pipeline_name=...)`. The live node needs an explicit source ID. |
 | Named job with legacy `table_scope="content_hash"` | `daily/U/S/I/pdb_v2` | `daily/_result/U/rev1/rdb_v1` | The folder is still `daily`. The `instance:` suffix holds the node content digest; it carries no additional naming information. |
 
 Unlike `database.at(...)`, opening a Delta database directly at a physical
 subdirectory makes that directory the database root. The probe then recovers
 `daily` when opened at the physical `shared` directory. When opened at the physical
-`shared/daily` directory, no pipeline folder remains in the listed paths or
-`base_path`. Pass an explicit name to discover results from the latter view.
+`shared/daily` directory, no pipeline folder remains in the listed paths.
+Discovery lists the latter entry as unnamed.
 
-Listing and opening a source perform only reads. User docs show a named job, a fresh
+Listing and opening a source perform only reads. The read-only stub never resolves
+or imports the original function. The end-to-end test compares every function node
+of an ordinary pipeline and reads the same identities, rows, and provenance in a
+fresh process after removing the pod module. User docs show a named job, a fresh
 database reader and a listing/open example.
 
 ## Evidence

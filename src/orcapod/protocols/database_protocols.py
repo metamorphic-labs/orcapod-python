@@ -261,6 +261,8 @@ class ArrowDatabaseProtocol(Protocol):
           cannot be listed raises ``TableListingNotSupportedError``.
         - ``ConnectorArrowDatabase`` on SQLite or PostgreSQL: the original paths of
           registered record tables and pending batches, matched by exact components.
+        - ``ConnectorArrowDatabase`` with writable keyed SpiralDB: the original
+          components from the table identity records and pending paths.
         - ``ConnectorArrowDatabase`` on other connectors: the tables
           whose name in the backend starts with the name ``prefix`` maps to. A
           table name does not keep the path it was made from, so the components
@@ -270,6 +272,9 @@ class ArrowDatabaseProtocol(Protocol):
           table. The last component of a path is exact unless it holds ``__``.
         - ``ExtensionAwareDatabase``: what the database it wraps lists.
         - ``NoOpArrowDatabase``: nothing; it stores no table.
+
+        A backend with an exact listing can declare ``lists_exact_table_paths = True``
+        so function result discovery can use its table paths as identities.
 
         Args:
             prefix: Leading path components, relative to ``self.base_path``. The

@@ -29,6 +29,7 @@ class NoOpArrowDatabase:
     """
 
     stores_records = False
+    lists_exact_table_paths = True
 
     def __init__(
         self,

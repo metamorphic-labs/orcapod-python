@@ -345,6 +345,11 @@ class ExtensionAwareDatabase:
             converter=self._converter,
         )
 
+    @property
+    def lists_exact_table_paths(self) -> bool:
+        """Whether the wrapped database can enumerate original paths."""
+        return getattr(self._db, "lists_exact_table_paths", False) is True
+
     def list_table_paths(self, prefix: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
         """List the paths of the tables stored under ``prefix``.
 

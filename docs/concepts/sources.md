@@ -1193,19 +1193,23 @@ holds, so use a new cache path for the updated results.
 
 **Discovering results in a database.** Use `discover_function_results(database)` when
 you have the database and want to find its stored function results. Each entry identifies
-the pipeline, function, and node content hash and exposes the tag and data Arrow
-schemas. Opening an entry returns a provisional `DerivedSource` you can pass to another
+the pipeline, function and node content hash, and exposes the stored table paths and
+tag and data Arrow schemas. Opening an entry returns a provisional `DerivedSource` you can pass to another
 job. Discovery reads the current layout and data context. It needs access to both the
 pipeline records and the function results and performs no writes or computation.
-Discovery uses the full stored pipeline folder as the pipeline name. A database
-prefix becomes part of that name and of the derived source ID. Pass `name=` to
-select a stored pipeline by folder or to give a single pipeline a surrogate name.
-A surrogate name changes the source ID, content hash and provenance values that
-contain the source ID. Use it for a job stored at the root without a pipeline folder.
+Discovery recovers the pipeline name relative to the database view. A job named
+`"daily"` written through `database.at("shared")` is named `daily` from that view
+and `shared/daily` from the root. Use the same database view as the job to recover
+the identity of `node.as_source()`. Pass `entry.as_source(pipeline_name="alias")`
+to open it under a surrogate name. A surrogate changes the source ID, content hash
+and provenance values that contain the source ID. A job with no enclosing pipeline
+folder is listed with `pipeline_name=None` and needs a surrogate to open.
 For a job that used a separate result store, pass its `result_database=` as well.
 Discovery relies on the stored field declarations, including Arrow types, nullability
-and data-tag markers. When opening a Delta database by directory, start at the store
-root that contains the job folders.
+and data-tag markers. It uses exact table paths from in-memory, Delta on POSIX or
+cloud storage, SQLite, PostgreSQL, and writable keyed SpiralDB databases. Discovery
+refuses connectors whose listing only exposes sanitized names.
+The original job's database must also support writing its result schema.
 List the database again to find results from later runs.
 
 ```python

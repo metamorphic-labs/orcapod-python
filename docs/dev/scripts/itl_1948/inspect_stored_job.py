@@ -212,7 +212,7 @@ def demonstrate(
 def show_case(
     title: str,
     database: ArrowDatabaseProtocol,
-    names: set[tuple[str, ...]],
+    names: set[tuple[str, ...] | None],
     *,
     name: str | None = None,
     result_database: ArrowDatabaseProtocol | None = None,
@@ -221,14 +221,16 @@ def show_case(
     print(f"--- {title} (view {database.base_path!r}) ---")
     for path in database.list_table_paths():
         print("/".join(path))
-    discovered = {
-        entry.pipeline_name
-        for entry in discover_function_results(
-            database, name=name, result_database=result_database
-        )
-    }
+    entries = discover_function_results(database, result_database=result_database)
+    discovered = {entry.pipeline_name for entry in entries}
     assert discovered == names
-    print("discovered names:", sorted(discovered))
+    if name is not None:
+        assert entries
+        for entry in entries:
+            source = entry.as_source(pipeline_name=name)
+            assert source.as_table().num_rows > 0
+            print("opened source:", source.source_id)
+    print("discovered names:", sorted(discovered, key=repr))
 
 
 def demonstrate_names(open_store: Callable[[str], ArrowDatabaseProtocol]) -> None:
@@ -241,9 +243,14 @@ def demonstrate_names(open_store: Callable[[str], ArrowDatabaseProtocol]) -> Non
     write_job(root.at("shared"), "daily")
     show_case("explicit pipeline prefix", root, {("shared", "daily")})
     show_case(
+        "reader scoped to the database supplied to the job",
+        root.at("shared"),
+        {("daily",)},
+    )
+    show_case(
         "reader scoped to the job folder",
         root.at("shared", "daily"),
-        {("shared", "daily")},
+        {None},
     )
 
     root = open_store("explicit")
@@ -271,11 +278,11 @@ def demonstrate_names(open_store: Callable[[str], ArrowDatabaseProtocol]) -> Non
 
     root = open_store("empty-name")
     write_job(root, ())
-    show_case("job with an empty name", root, set())
+    show_case("job with an empty name", root, {None})
     show_case(
         "job with an empty name and a surrogate",
         root,
-        {("recovered",)},
+        {None},
         name="recovered",
     )
 
@@ -286,7 +293,7 @@ def demonstrate_names(open_store: Callable[[str], ArrowDatabaseProtocol]) -> Non
         pipeline_database=root,
     )
     node.run()
-    show_case("standalone root node", root, set())
+    show_case("standalone root node", root, {None})
 
     root = open_store("instance")
     write_job(root, "daily", job_class=InstanceScopedJob)
@@ -314,7 +321,7 @@ def main() -> None:
         show_case(
             "independent reader rooted at the physical job directory",
             DeltaTableDatabase(scoped_root / "daily"),
-            set(),
+            {None},
         )
 
 

@@ -51,6 +51,7 @@ class InMemoryArrowDatabase:
     """
 
     stores_records = True
+    lists_exact_table_paths = True
 
     RECORD_ID_COLUMN = "__record_id"
 

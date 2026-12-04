@@ -28,9 +28,9 @@ from orcapod.core.result_cache import (
     read_stored_result_table,
     stored_result_output_columns,
 )
-from orcapod.core.sources.source_ids import derived_source_job_path
+from orcapod.core.sources.source_ids import derived_source_name
 from orcapod.core.sources.stream_builder import require_supported_nullable_types
-from orcapod.errors import InputValidationError
+from orcapod.errors import InputValidationError, TableListingNotSupportedError
 from orcapod.logical_types.canonical_form import declaration_form_schema
 from orcapod.logical_types.database_hooks import register_discovered_logical_types
 from orcapod.logical_types.protocols import (
@@ -61,7 +61,9 @@ _CONTEXT_FUNCTION_FOLDER = "side_effect_function"
 class StoredFunctionResult:
     """A stored node's results, identified by its function, folder and node hash."""
 
-    pipeline_name: tuple[str, ...]
+    pipeline_name: tuple[str, ...] | None
+    pipeline_path: tuple[str, ...]
+    result_path: tuple[str, ...]
     function_name: str
     function_major: int
     function_type: str
@@ -70,9 +72,29 @@ class StoredFunctionResult:
     pipeline_record_count: int
     _node: FunctionJobNode = field(repr=False, compare=False)
 
-    def as_source(self) -> DerivedSource:
-        """Return the provisional derived source over these committed results."""
-        return self._node.as_source()
+    def as_source(
+        self, *, pipeline_name: str | tuple[str, ...] | None = None
+    ) -> DerivedSource:
+        """Open the provisional derived source over these committed results.
+
+        Args:
+            pipeline_name: Optional surrogate name for this source. Required when
+                the listed pipeline table has no enclosing folder.
+
+        Raises:
+            ValueError: If an unnamed pipeline is opened without a surrogate name.
+        """
+        if pipeline_name is None:
+            if self.pipeline_name is None:
+                raise ValueError(
+                    f"Stored pipeline table {self.pipeline_path!r} is unnamed. "
+                    "Pass pipeline_name= to as_source()."
+                )
+            return self._node.as_source()
+        name = (pipeline_name,) if isinstance(pipeline_name, str) else pipeline_name
+        return self._node.as_source(
+            source_id=derived_source_name(name, self.node_content_hash)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,7 +220,7 @@ def _entry(
     result_path: _Path,
     schemas: tuple[pa.Schema, pa.Schema],
     node_hash: ContentHash,
-    pipeline_name: _Path,
+    pipeline_name: _Path | None,
     context_function: bool,
     count: int,
 ) -> StoredFunctionResult:
@@ -228,7 +250,16 @@ def _entry(
     )
     node.job_name = pipeline_name
     return StoredFunctionResult(
-        pipeline_name, name, int(major[1:]), type_id, node_hash, schemas, count, node
+        pipeline_name,
+        pipeline.path,
+        result_path,
+        name,
+        int(major[1:]),
+        type_id,
+        node_hash,
+        schemas,
+        count,
+        node,
     )
 
 
@@ -236,6 +267,10 @@ def _list_function_paths(
     database: ArrowDatabaseProtocol,
 ) -> tuple[list[_PipelinePath], dict[tuple[bool, _Path], list[_Path]]]:
     """Classify listed function paths, reporting layouts the reader cannot open."""
+    if getattr(database, "lists_exact_table_paths", False) is not True:
+        raise TableListingNotSupportedError(
+            f"{type(database).__name__} cannot list exact stored table paths for discovery."
+        )
     pipelines = []
     results: dict[tuple[bool, _Path], list[_Path]] = defaultdict(list)
     old_layouts = []
@@ -333,29 +368,24 @@ def _result_index(
 def discover_function_results(
     database: ArrowDatabaseProtocol,
     *,
-    name: str | tuple[str, ...] | None = None,
     result_database: ArrowDatabaseProtocol | None = None,
 ) -> tuple[StoredFunctionResult, ...]:
     """List readable function results in a database view in the current data context.
 
     Args:
         database: Database view containing the pipeline tables.
-        name: Pipeline name in the supplied view. Use the stored folder when
-            omitted. If the supplied name matches neither a store-root folder nor
-            one relative to this view, use it as the surrogate name of a single
-            stored pipeline. Scope the view if it contains several pipelines.
         result_database: Separate result database view, as in ``PipelineJob``.
             Defaults to looking for matching results within ``database``.
 
     Returns:
-        The stored function results. Each entry opens as a read-only derived source.
+        The stored function results. The pipeline and result paths are relative
+        to their respective database views. Each entry opens as a read-only
+        derived source.
 
     Raises:
         TableListingNotSupportedError: If the database cannot enumerate tables.
         InputValidationError: If a function table's column roles or types cannot be
             recovered from its stored schema.
-        ValueError: If the name cannot identify a source or would rename several
-            stored pipelines.
     """
     context = contexts.get_default_context()
     pipelines, results = _list_function_paths(database)
@@ -363,30 +393,14 @@ def discover_function_results(
         result_database = database
     elif result_database is not database:
         _, results = _list_function_paths(result_database)
-    requested = (name,) if isinstance(name, str) else name
-    selected_folders: set[_Path] = set()
-    if requested is not None:
-        derived_source_job_path(requested)
-        candidates = {requested, database.base_path + requested}
-        selected_pipelines = []
-        for pipeline in pipelines:
-            namespace = database.base_path + pipeline.function.namespace
-            folders = {namespace}
-            if namespace[-1:] == (_CONTEXT_FUNCTION_FOLDER,):
-                folders.add(namespace[:-1])
-            if matched := candidates & folders:
-                selected_folders.update(matched)
-                selected_pipelines.append(pipeline)
-        if selected_pipelines:
-            pipelines = selected_pipelines
-
-    entries: list[tuple[_Path, StoredFunctionResult]] = []
+    entries: list[StoredFunctionResult] = []
     result_tables: dict[_Path, tuple[pa.Schema, set[bytes]] | None] = {}
     for pipeline in pipelines:
-        namespace = database.base_path + pipeline.function.namespace
+        namespace = pipeline.function.namespace
+        full_namespace = database.base_path + namespace
         uri = pipeline.function.uri
         available = [(path, False) for path in results[False, uri]]
-        if namespace[-1:] == (_CONTEXT_FUNCTION_FOLDER,):
+        if full_namespace[-1:] == (_CONTEXT_FUNCTION_FOLDER,):
             available.extend((path, True) for path in results[True, uri])
         database.refresh_table(pipeline.path)
         table = read_committed_records(database, pipeline.path)
@@ -426,8 +440,6 @@ def discover_function_results(
                 continue
             path, context_function, (result_schema, _) = matches[0]
             folder = namespace[:-1] if context_function else namespace
-            if selected_folders and folder not in selected_folders:
-                continue
             try:
                 tags, data, outputs = _stored_schemas(table, result_schema, context)
                 if (
@@ -447,16 +459,6 @@ def discover_function_results(
                     f"Cannot discover stored results from {'/'.join(pipeline_location)!r} "
                     f"and {'/'.join(result_database.base_path + path)!r}: {exc}"
                 ) from exc
-            pipeline_name = folder if requested is None else requested
-            try:
-                derived_source_job_path(pipeline_name)
-            except ValueError:
-                logger.warning(
-                    "Stored pipeline table %r has no usable pipeline folder name %r.",
-                    "/".join(pipeline_location),
-                    folder,
-                )
-                continue
             entry = _entry(
                 database,
                 result_database,
@@ -465,21 +467,16 @@ def discover_function_results(
                 path,
                 (tags, data),
                 node_hash,
-                pipeline_name,
+                folder or None,
                 context_function,
                 counts[node_hash],
             )
-            entries.append((folder, entry))
-    if requested is not None and len({folder for folder, _ in entries}) > 1:
-        raise ValueError(
-            f"Pipeline name {requested!r} is ambiguous across several stored pipelines. "
-            "Scope the database to one pipeline folder."
-        )
+            entries.append(entry)
     return tuple(
         sorted(
-            (entry for _, entry in entries),
+            entries,
             key=lambda entry: (
-                entry.pipeline_name,
+                entry.pipeline_name or (),
                 entry.function_name,
                 entry.function_major,
                 entry.function_type,
