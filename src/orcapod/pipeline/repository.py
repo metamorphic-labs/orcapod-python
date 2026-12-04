@@ -208,9 +208,11 @@ class PipelineRepository:
         job_hash = _publication_hash(document).to_string()
         latest = self._latest(name)
         retry_key = (name, job_hash)
-        if latest is not None and latest.job_hash == job_hash:
-            _ = self._retries.pop(retry_key, None)
-            return latest
+        if latest is not None:
+            self._retire_refused_retries(name, latest.version, latest.job_hash)
+            if latest.job_hash == job_hash:
+                _ = self._retries.pop(retry_key, None)
+                return latest
         version = 1 if latest is None else latest.version + 1
         retry = self._retries.get(retry_key)
         if retry is not None:

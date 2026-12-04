@@ -949,6 +949,36 @@ def test_other_job_clears_refused_retry_at_resolved_version(
     assert not repository._retries
 
 
+@pytest.mark.parametrize("append", [False, True], ids=["no-op", "append"])
+def test_latest_read_retires_obsolete_verification(
+    open_repository_database: Callable[[], ArrowDatabaseProtocol], append: bool
+) -> None:
+    store = open_repository_database()
+    repository = PipelineRepository(store)
+    other = PipelineRepository(open_repository_database())
+    results = InMemoryArrowDatabase()
+    refused = _run_job("daily", results, 20)
+    different = _run_job("daily", results, 30)
+
+    with (
+        patch.object(store, "add_records", side_effect=ValueError("refused")),
+        patch.object(store, "get_record_by_id", side_effect=OSError("readback failed")),
+        pytest.raises(ValueError, match="refused"),
+    ):
+        _ = repository.publish(refused)
+    assert len(repository._retries) == 1
+
+    committed = other.publish(different, author="winner")
+    assert committed.version == 1
+    if append:
+        after = repository.publish(_run_job("daily", results, 40), author="later")
+        assert (after.version, after.author) == (2, "later")
+        assert repository.list_versions("daily") == [committed, after]
+    else:
+        assert repository.publish(different) == committed
+    assert not repository._retries
+
+
 @pytest.mark.parametrize("committed", [False, True], ids=["failed", "committed"])
 def test_delta_auto_flush_error_preserves_publication_candidate(
     tmp_path: Path, committed: bool
