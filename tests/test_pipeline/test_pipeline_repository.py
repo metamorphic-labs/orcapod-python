@@ -32,6 +32,7 @@ from orcapod.databases import (
     SQLiteConnector,
 )
 from orcapod.pipeline.repository import PIPELINE_JSON_HASH_LABEL
+from orcapod.pipeline.serialization import reuse_repository_database
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.sources import DictSource
 from tests.test_databases import fake_spiral_sdk
@@ -291,23 +292,53 @@ def test_load_reuses_only_matching_connector_bindings(
                 PipelineJob.load(saved, read_only=read_only)
 
 
-@pytest.mark.parametrize("read_only", [False, True])
-def test_load_reuses_file_backed_sqlite_connector(
-    tmp_path: Path, read_only: bool
+@pytest.mark.parametrize("difference", ["depth", "empty_overrides"])
+def test_same_spiral_scope_loads_with_equivalent_settings(
+    tmp_path: Path, difference: str
 ) -> None:
-    path = tmp_path / "repository.sqlite"
-    with SQLiteConnector(path) as writer, SQLiteConnector(path) as reader:
-        database = ConnectorArrowDatabase(writer)
-        job = PipelineJob(name="daily", database=database)
-        job.compile()
-        _ = PipelineRepository(database).publish(job)
-        reader_database = ConnectorArrowDatabase(reader)
-        loaded = PipelineRepository(reader_database).load("daily", read_only=read_only)
-        assert loaded.name == ("daily",)
-        if isinstance(loaded, SourceOnlyPipelineJob):
-            assert read_only
-        else:
-            assert loaded.database is reader_database
+    with (
+        fake_spiral_sdk.install(tmp_path),
+        SpiralDBKeyedConnector("p", "d", writable=True) as writer,
+        SpiralDBKeyedConnector(
+            "p",
+            "d",
+            overrides={} if difference == "empty_overrides" else None,
+            writable=True,
+        ) as reader,
+    ):
+        write_db = ConnectorArrowDatabase(writer)
+        _ = PipelineRepository(write_db).publish(_run_job("daily", write_db, 10))
+        read_db = ConnectorArrowDatabase(
+            reader,
+            max_hierarchy_depth=20 if difference == "depth" else 10,
+        )
+        assert _totals(PipelineRepository(read_db).load("daily")) == [11, 12]
+
+
+def test_spiral_identity_changes_are_refused(tmp_path: Path) -> None:
+    with (
+        fake_spiral_sdk.install(tmp_path),
+        SpiralDBKeyedConnector("p", "d", writable=True) as reference,
+        SpiralDBKeyedConnector("q", "d", writable=True) as other_project,
+        SpiralDBKeyedConnector("p", "e", writable=True) as other_dataset,
+        SpiralDBKeyedConnector("p", "d", writable=False) as other_layout,
+        SpiralDBKeyedConnector(
+            "p",
+            "d",
+            overrides={"server.url": "https://different.invalid"},
+            writable=True,
+        ) as other_endpoint,
+    ):
+        database = ConnectorArrowDatabase(reference)
+        saved = database.to_config()
+        for different in (
+            ConnectorArrowDatabase(other_project),
+            ConnectorArrowDatabase(other_dataset),
+            ConnectorArrowDatabase(other_layout),
+            ConnectorArrowDatabase(other_endpoint),
+            database.at("different"),
+        ):
+            assert reuse_repository_database(saved, different) is None
 
 
 def test_publish_under_multiple_names_preserves_job_name_and_saved_text(

@@ -407,8 +407,8 @@ class PipelineRepository:
     ) -> PipelineJob | SourceOnlyPipelineJob:
         """Load a published job with the same rules as `PipelineJob.load`.
 
-        An omitted connector binding can reuse the repository database when
-        its saved configuration identifies the same connector and table scope.
+        An omitted keyed SpiralDB binding can reuse the repository database when
+        its saved identity identifies the same database and table scope.
         This applies independently to the job and separate result databases.
 
         Args:
