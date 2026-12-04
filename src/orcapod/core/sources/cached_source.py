@@ -5,7 +5,7 @@ import logging
 import re
 from contextvars import ContextVar
 from datetime import datetime, timezone
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from typing import Any, ClassVar, TYPE_CHECKING, cast
 
 import pyarrow as pa
@@ -22,6 +22,7 @@ from orcapod.core.output_bindings import (
 )
 from orcapod.config import OrcapodConfig
 from orcapod.core.sources.base import RootSource
+from orcapod.core.sources.source_proxy import SourceProxy
 from orcapod.core.sources.source_ids import parse_source_id
 from orcapod.core.sources.stream_builder import (
     require_supported_nullable_types,
@@ -49,6 +50,7 @@ from orcapod.core.streams.view import (
 from orcapod.contexts.stored import (
     data_context_field,
     require_storable,
+    require_storable_record_path,
     keep_rows_of_data_context,
     require_same_data_context,
     account_for_stale_tables,
@@ -216,6 +218,7 @@ class CachedSource(RootSource):
         self._cache_database = cache_database
         self._cache_path_prefix = cache_path_prefix
         self._explicit_cache_path = cache_path
+        self._cache_path_given: bool | None = cache_path is not None
         self._cached_stream: ArrowTableStream | None = None
         # The wrapped source's modified time when the cache last took in its rows, or
         # last found it had them all (ITL-1102): a check compares it with the wrapped
@@ -245,7 +248,9 @@ class CachedSource(RootSource):
 
         Returns:
             Dict containing the inner source config, cache database config,
-            cache path prefix, and resolved cache path (for cache-only loading).
+            cache path prefix, the base path (for cache-only loading) and
+            whether that path was given (``cache_path_given``) or follows the
+            source's content hash.
         """
         db_config = self._cache_database.to_config()
         if db_registry is not None:
@@ -262,8 +267,16 @@ class CachedSource(RootSource):
             "inner_source": inner_source_config,
             "cache_database": cache_db_ref,
             "cache_path_prefix": list(self._cache_path_prefix),
-            # The path without its layout component, as ``cache_path`` takes it.
+            # Save the base path as the constructor takes it. The table path
+            # adds the tag-copy scope when needed, then the layout version.
             "cache_path": list(self._unversioned_cache_path),
+            # A legacy automatic path loaded without its live source still has
+            # to be recognized as legacy when the source can be rebuilt.
+            **(
+                {"cache_path_given": self._cache_path_given}
+                if self._cache_path_given is not None
+                else {}
+            ),
             # Note: identity fields (content_hash, pipeline_hash, etc.) intentionally
             # omitted: a cache has its wrapped source's identity, which the inner
             # source's config carries; a proxy for a cache config that cannot be
@@ -304,6 +317,16 @@ class CachedSource(RootSource):
         ``SourceProxy`` preserving the original source's identity.  The
         CachedSource can still serve data from its cache database.
 
+        The saved cache path is kept, with one exception: a config saved before
+        ``cache_path_given`` existed, whose path followed the content hash of a
+        ``DerivedSource`` (directly or through another cache) with lineage-fold
+        record ids, follows the rebuilt source's content hash, because that
+        policy wrote positional ids before the fold. A path matching the saved
+        hash is inferred to be automatic. Cache-only sources and a change of
+        source id keep the saved path, so the source-id check can refuse rows
+        written under the old id. Every other source reads the path it was
+        saved with, and a cache there that no longer fits it is refused.
+
         Args:
             config: Dict as produced by ``to_config``.
             db_registry: Optional registry. When ``cache_database`` is a
@@ -317,6 +340,7 @@ class CachedSource(RootSource):
         from orcapod.pipeline.serialization import (
             resolve_database_from_config,
             resolve_source_from_config,
+            saved_source_identifiers,
         )
 
         # An invalid saved config cannot fall back to a proxy that replays its cache.
@@ -343,12 +367,43 @@ class CachedSource(RootSource):
             config["inner_source"], fallback_to_proxy=True, db_registry=db_registry
         )
 
-        return cls(
+        prefix = tuple(config.get("cache_path_prefix", ()))
+        saved_path = tuple(config["cache_path"]) if "cache_path" in config else None
+        identities = dict(saved_source_identifiers(config["inner_source"]))
+        legacy = "cache_path_given" not in config
+        given = config.get("cache_path_given")
+        if given is None:
+            saved_hash = identities.get("content_hash", "")
+            _, separator, digest = saved_hash.partition(":")
+            given = saved_path is not None and (
+                not separator or saved_path != _automatic_cache_path(prefix, digest)
+            )
+        live_source = inner_source
+        while isinstance(live_source, CachedSource):
+            live_source = live_source.cached_source
+        # Only a derivation whose record-id policy changed under its automatic path
+        # moves to its new path; every other source reads the path it was saved with.
+        if (
+            legacy
+            and not given
+            and isinstance(live_source, RootSource)
+            and live_source._automatic_cache_path_moved_with_policy
+            and identities.get("source_id", inner_source.source_id)
+            == inner_source.source_id
+        ):
+            saved_path = None
+        cache = cls(
             source=inner_source,
             cache_database=cache_db,
-            cache_path_prefix=tuple(config.get("cache_path_prefix", ())),
-            cache_path=tuple(config["cache_path"]) if "cache_path" in config else None,
+            cache_path_prefix=prefix,
+            cache_path=saved_path,
         )
+        cache._cache_path_given = (
+            None
+            if legacy and not given and isinstance(live_source, SourceProxy)
+            else given
+        )
+        return cache
 
     # -------------------------------------------------------------------------
     # Identity — delegate to wrapped source
@@ -397,6 +452,21 @@ class CachedSource(RootSource):
         return None
 
     @override
+    def _foreign_record_id(self, record_ids: pa.ChunkedArray[Any]) -> str | None:
+        """Use the policy of the wrapped source whose rows the cache holds."""
+        if isinstance(self._source, RootSource):
+            return self._source._foreign_record_id(record_ids)
+        return None
+
+    @property
+    @override
+    def _cache_tag_copies(self) -> Mapping[str, str]:
+        """Use the tag copies of the source these cached rows represent."""
+        if isinstance(self._source, RootSource):
+            return self._source._cache_tag_copies
+        return {}
+
+    @override
     def _identity_pipeline_hash(self, hasher: SemanticHasherProtocol) -> ContentHash:
         """Use the wrapped source's schema guard before inspecting cached structure."""
         if isinstance(self._source, RootSource) and schema_requires_io(
@@ -429,25 +499,86 @@ class CachedSource(RootSource):
 
     @property
     def _unversioned_cache_path(self) -> tuple[str, ...]:
-        """The cache path without its layout component.
+        """The base path stored in the cache config.
 
-        This is where Orcapod up to v0.2 stored the cache table (the old layout).
+        This path precedes the tag-copy scope and layout components.
         """
         if self._explicit_cache_path is not None:
             return self._explicit_cache_path
-        return self._cache_path_prefix + (
-            "source",
-            f"node:{self._source.content_hash().to_hex()}",
+        return _automatic_cache_path(
+            self._cache_path_prefix, self._source.content_hash().to_hex()
         )
+
+    def _cache_table_base_path(self, path: tuple[str, ...]) -> tuple[str, ...]:
+        """Scope a fixed path by its tag-copy mapping before adding the layout."""
+        # A loaded automatic cache also has a saved path, but its content hash
+        # already distinguishes tag-copy mappings.
+        if self._cache_path_given and (copies := self._cache_tag_copies):
+            digest = self.data_context.semantic_hasher.hash_object(
+                tuple(sorted(copies.items()))
+            )
+            return (*path, f"tag_copies_{digest.to_hex()}")
+        return path
+
+    def _cache_table_path(self, base_path: tuple[str, ...]) -> tuple[str, ...]:
+        """Build the stored path from a known or pending base path."""
+        return self._cache_table_base_path(base_path) + (SOURCE_DB_SCHEMA_VERSION,)
 
     @property
     def cache_path(self) -> tuple[str, ...]:
-        """Cache table path: scoped to the source's content hash, then the layout version.
+        """Cache table path ending in the layout version.
 
-        The layout version (``sdb_v2``) is always the last component, also when an
-        explicit ``cache_path`` was given.
+        An automatic path is scoped to the source's content hash. An explicit
+        path adds a component for a nonempty tag-copy mapping.
         """
-        return self._unversioned_cache_path + (SOURCE_DB_SCHEMA_VERSION,)
+        return self._cache_table_path(self._unversioned_cache_path)
+
+    def require_storable_cache(self) -> None:
+        """Refuse a cache database that cannot store this source's cache table.
+
+        Called by a run before it takes a lease or writes anything
+        (``node_run.preflight_run_writes``). The cache table's path is checked on every
+        database that declares a path limit (a connector database, whatever its
+        backend; ITL-1871); a writable SpiralDB cache is also checked against the
+        source's Arrow types when they are known without reading rows. Nothing is read
+        or written.
+
+        Raises:
+            ValueError: If the cache table's path is deeper than the database allows,
+                naming this source.
+            UnstorableColumnError: If the database cannot store a column, naming this
+                source.
+        """
+        from orcapod.databases.spiraldb_keyed.write_scope import writable_connectors
+
+        database = self._cache_database
+        # As every read of this source does first: a rebound wrapped source sets its
+        # earlier cache path aside.
+        _ = self._refresh_source_bindings()
+        schema_needs_io = schema_requires_io(self._source, ColumnConfig())
+        if self._explicit_cache_path is None and schema_needs_io:
+            # An unpolled source may have to fetch rows to compute its hash.
+            # The hash is one path component regardless of its value.
+            path = self._cache_table_path(
+                _automatic_cache_path(self._cache_path_prefix, "<pending>")
+            )
+        else:
+            path = self._cache_path_unless_set_aside()
+            if path is None:
+                # The run serves the live rows and writes no cache table.
+                return
+        try:
+            require_storable_record_path(database, lambda: path)
+        except ValueError as exc:
+            raise ValueError(f"Cached source {self.label!r}: {exc}") from exc
+        if schema_needs_io or not writable_connectors((database,)):
+            return
+        try:
+            for schema in typed_arrow_schemas(self._source):
+                require_storable(database, schema)
+        except UnstorableColumnError as exc:
+            exc.add_context(node_label=self.label)
+            raise
 
     def _account_for_stale_tables(self) -> None:
         """Report, once per source object, cache tables of another layout.
@@ -456,7 +587,8 @@ class CachedSource(RootSource):
         builds, so caches of another layout are looked for anywhere under
         ``<cache_path_prefix>/source`` (ITL-954): those are caches of any source stored
         there, and they are reported without a number of rows. With an explicit path,
-        list the layouts under that path. Older layouts are left untouched.
+        list the layouts under its tag-copy scope when present. Older layouts are left
+        untouched.
         """
         if self._stale_tables_checked:
             return
@@ -464,7 +596,7 @@ class CachedSource(RootSource):
         account_for_stale_tables(
             find_stale_tables(
                 self._cache_database,
-                name_path=self._unversioned_cache_path
+                name_path=self._cache_table_base_path(self._explicit_cache_path)
                 if self._explicit_cache_path is not None
                 else self._cache_path_prefix + ("source",),
             ),
@@ -837,6 +969,14 @@ class CachedSource(RootSource):
         }
 
     @override
+    def snapshot_batch_streams(self) -> "Iterator[StreamProtocol] | None":
+        """``None``: a ``CachedSource`` has no per-batch snapshot read of its own, so a job's
+        async route reads it whole (ITL-1347, stage 5a). It answers for itself, never
+        by asking what it wraps.
+        """
+        return None
+
+    @override
     def check_for_new_data(self) -> bool:
         """Check the wrapped source; move only if the next read shows new rows (ITL-1102).
 
@@ -911,10 +1051,19 @@ class CachedSource(RootSource):
         self._update_modified_time()
         return True
 
+    def _cache_path_unless_set_aside(self) -> tuple[str, ...] | None:
+        """The cache path a read or write uses now, or ``None`` when an earlier binding
+        of the wrapped source owns it: the live rows are then used and no cache table
+        is read or written. Read by ``_cache_path_for_io`` and by the run's preflight
+        (``require_storable_cache``), so both decide alike.
+        """
+        path = self.cache_path
+        return None if path in self._previous_cache_paths else path
+
     def _cache_path_for_io(self) -> tuple[str, ...] | None:
         """Use live rows when a fixed path would mix two bindings in storage."""
-        path = self.cache_path
-        if path in self._previous_cache_paths:
+        path = self._cache_path_unless_set_aside()
+        if path is None:
             return None
         if self._source_bindings:
             self._active_cache_path = path
@@ -1067,20 +1216,24 @@ class CachedSource(RootSource):
         self._require_declared_types(records)
         return records
 
-    def _require_rows_of_this_source(self) -> None:
-        """Refuse a cache table holding rows of another source id (ITL-1425).
+    def _require_rows_of_this_source(self, seen: datetime | None) -> None:
+        """Refuse cached rows of another source ID or record-ID policy.
 
         Called before the wrapped source's rows are read, so once a cache is found to
-        hold another id no row of the wrapped source is read or returned and nothing
-        is written. Building the wrapped source
-        (``from_config``) may read it before the first check. The cache table is read once per
-        source object, until it is found to hold this source's rows; a table not yet
-        written holds no other id.
+        hold incompatible IDs no row of the wrapped source is read or returned and
+        nothing is written. A fixed path is checked again when the source changes:
+        an unbound proxy may have served cached rows before its live policy was available.
+
+        Args:
+            seen: The current modification time of the wrapped source, if known.
 
         Raises:
-            CachedSourceIdMismatchError: If a stored row names another source id.
+            CachedSourceIdMismatchError: If a stored row uses a foreign ID or policy.
         """
-        if self._source_ids_checked:
+        if self._source_ids_checked and (
+            self._explicit_cache_path is None
+            or (seen is not None and seen == self._source_seen)
+        ):
             return
         records = self._read_cache_table()
         if records is None:
@@ -1119,8 +1272,23 @@ class CachedSource(RootSource):
                 "cache database), or the reader's version pinned to the one that "
                 "wrote it."
             )
+        if self._explicit_cache_path is not None:
+            self._require_record_id_policy(records)
         if stored_ids:
             self._source_ids_checked = True
+
+    def _require_record_id_policy(self, records: pa.Table) -> None:
+        """Refuse incompatible record identifiers at a fixed path before ingest."""
+        for name in records.column_names:
+            if not name.startswith(constants.SYSTEM_TAG_RECORD_ID_PREFIX):
+                continue
+            foreign = self._foreign_record_id(records.column(name))
+            if foreign is not None:
+                raise CachedSourceIdMismatchError(
+                    f"CachedSource at {'/'.join(self.cache_path)!r} reads "
+                    f"{self.source_id!r}, but its cache holds record id {foreign!r} "
+                    "from another record-id policy. Use a new cache_path for this source."
+                )
 
     def _build_merged_stream(self) -> ArrowTableStream:
         """Ingest live data and present the rows read back from the database."""
@@ -1128,8 +1296,7 @@ class CachedSource(RootSource):
         seen = self._source_modified_time()
         stored = None
         try:
-            # Refuse another source's cache before reading any live rows (ITL-1425).
-            self._require_rows_of_this_source()
+            self._require_rows_of_this_source(seen)
             delivery = self._live_records()
         except NotImplementedError:
             logger.info(
@@ -1352,3 +1519,8 @@ def memoized_polling_content_hash(
     if digest is None:
         digest = stream._content_hash_cache.get(hasher.hasher_id)
     return digest
+
+
+def _automatic_cache_path(prefix: tuple[str, ...], digest: str) -> tuple[str, ...]:
+    """Build the unversioned path for a cache scoped to a source's content hash."""
+    return (*prefix, "source", f"node:{digest}")

@@ -475,7 +475,9 @@ def release(client: _Client, lease: Lease) -> None:
         LeaseError: If the claim's identity or release cannot be verified.
         RuntimeError: If the lease belongs to a different process.
     """
-    _mark_released(client, _held_table(client, lease), lease.key)
+    # The table ID and claim key identify this generation. Upserting the
+    # same release marker again leaves the owner and release state intact.
+    _write_release(client, _held_table(client, lease), lease.key)
 
 
 def clear(

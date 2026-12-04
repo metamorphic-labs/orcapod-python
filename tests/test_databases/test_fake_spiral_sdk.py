@@ -11,6 +11,26 @@ import pytest
 from tests.test_databases import fake_spiral_sdk as fake
 
 
+@pytest.mark.parametrize("kind", [pa.large_string(), pa.large_binary()])
+def test_keyed_append_refuses_a_sliced_list_child(
+    tmp_path: Path, kind: pa.DataType
+) -> None:
+    ignored = b"prefix" if pa.types.is_large_binary(kind) else "prefix"
+    empty_child = pa.array([ignored], type=kind).slice(1)
+    lists = pa.LargeListArray.from_arrays(pa.array([0, 0, 0], pa.int64()), empty_child)
+    rows = pa.table({"k": [1, 2], "lists": lists})
+    with fake.install(tmp_path):
+        table = (
+            fake.FakeClient()
+            .project("p")
+            .create_keyed_table(
+                "d", "lists", pa.schema([pa.field("k", pa.int64(), nullable=False)])
+            )
+        )
+        with pytest.raises(fake.SpiralError, match="sliced list child"):
+            _ = table.append(rows)
+
+
 def test_a_run_end_encoded_slice_expands_only_its_own_rows() -> None:
     """Every slice decodes to its own values, and a slice of one row of a run of two
     billion values builds one index, not one per value of the run."""

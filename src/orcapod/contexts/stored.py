@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import logging
 import warnings
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple, Protocol, cast
 
@@ -43,6 +43,7 @@ from orcapod.errors import (
     OrcapodDatabaseContentWarning,
     TableListingNotSupportedError,
 )
+from orcapod.protocols.spiraldb_run import SpiralDBRunLookupProtocol
 from orcapod.system_constants import (
     OPERATOR_DB_SCHEMA_VERSION,
     PIPELINE_DB_SCHEMA_VERSION,
@@ -466,8 +467,11 @@ def find_stale_tables(
     Args:
         database: The database the paths belong to.
         current: The table's current path and the current data context key, to also
-            look for rows of another data context in the current table (this reads
-            the whole table). ``None`` skips that search.
+            look for rows of another data context in the current table. This reads
+            the whole table, except on a writable SpiralDB database
+            whose table records the current data context and whose pending rows hold
+            it too (``spiral_records_match_context``): its metadata answers, and no
+            row is read. ``None`` skips that search.
         name_path: The beginning of the table's path up to the name of its function
             or pod, the part that holds no hash. ``None`` skips the listing.
         result_revision: For a result cache, the revision of its data function type's
@@ -503,6 +507,12 @@ def find_stale_tables(
             )
     if current is not None:
         current_path, current_context = current
+        # SpiralDB records a single data context for the table. Read rows only
+        # when the report needs to count them under another context.
+        if isinstance(
+            database, SpiralDBRunLookupProtocol
+        ) and database.spiral_records_match_context(current_path, current_context):
+            return found
         for key, rows in sorted(stored_data_contexts(database, current_path).items()):
             if key != current_context:
                 found.tables.append(
@@ -611,3 +621,37 @@ def require_storable(database: object, schema: pa.Schema) -> None:
     check = getattr(database, "require_storable", None)
     if callable(check):
         _ = check(schema)
+
+
+def require_storable_record_path(
+    database: object, record_path: Callable[[], tuple[str, ...]]
+) -> None:
+    """Check a table path on a database that declares a path limit.
+
+    A database states its limit with ``require_storable_path`` (a connector database,
+    whatever its backend); any other database accepts every path. ``record_path`` is
+    called only when the database declares a limit.
+
+    Args:
+        database: The database the table would be written to.
+        record_path: Gives the table's path, relative to the database's base path.
+
+    Raises:
+        ValueError: If the full path is deeper than the database's limit.
+    """
+    check = getattr(database, "require_storable_path", None)
+    if callable(check):
+        _ = check(record_path())
+
+
+def require_storable_path(
+    database: object, record_path: Callable[[], tuple[str, ...]], *, node_label: str
+) -> None:
+    """Check a node's table path on databases that declare a path limit.
+
+    As ``require_storable_record_path``, with the refusal naming the node.
+    """
+    try:
+        require_storable_record_path(database, record_path)
+    except ValueError as exc:
+        raise ValueError(f"Node {node_label!r}: {exc}") from exc

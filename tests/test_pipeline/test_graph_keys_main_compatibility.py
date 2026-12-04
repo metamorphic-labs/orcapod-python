@@ -452,7 +452,23 @@ def custom_operator_case(directory: Path, kind: str, mode: str) -> dict[str, Any
         label: caught(lambda label=label: job.nodes[label].node_hash())
         for label in ("ab", "ab_total")
     }
-    outcome["summary"] = run(job, mode)
+    summary = run(job, mode)
+    if mode == "async":
+        # The two function nodes share one function, so one result store: which of
+        # them computes an input and which reuses it follows the async scheduling
+        # (ITL-1874), on main as here. Each node's rows handled (computed plus
+        # reused), failed and held, and the run's total computed, do not; the
+        # split is left out (``None``), the failed and held counts keep their places.
+        outcome["summary"] = {
+            label: [None, None, counts[2], counts[3]]
+            for label, counts in summary.items()
+        }
+        outcome["handled"] = {
+            label: counts[0] + counts[1] for label, counts in summary.items()
+        }
+        outcome["computed"] = sum(counts[0] for counts in summary.values())
+    else:
+        outcome["summary"] = summary
     outcome["rows"] = rows(job)
     return outcome
 
@@ -938,7 +954,7 @@ def dispatch(args: list[str]) -> Any:
     raise ValueError(name)
 
 
-def no_failed_rows(summary: dict[str, list[int]]) -> bool:
+def no_failed_rows(summary: dict[str, list[int | None]]) -> bool:
     """Whether no node of a run summary (``run``'s counts) reports a failed row."""
     return all(counts[2] == 0 for counts in summary.values())
 

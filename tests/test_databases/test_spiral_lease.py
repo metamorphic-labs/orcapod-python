@@ -803,9 +803,28 @@ def test_on_claim_is_given_the_lease_acquire_returns(client: fake.FakeClient) ->
     check(client, lease)
 
 
-@pytest.mark.parametrize("operation", ["release", "clear"])
-def test_a_failed_state_read_before_release_is_a_lease_error(
-    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, operation: str
+def test_release_appends_the_claim_marker_without_reading_state(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    holder = acquire(client, _PROJECT, _DATASET, owner="holder")
+    append = fake.FakeKeyedTable.append
+    markers: list[pa.Table] = []
+
+    def counted(table: fake.FakeKeyedTable, data: pa.Table) -> fake.FakeKeyedTable:
+        markers.append(data)
+        return append(table, data)
+
+    monkeypatch.setattr(fake.FakeKeyedTable, "append", counted)
+    fake.scan_log.clear()
+    release(client, holder)
+    assert fake.scan_log == []
+    assert len(markers) == 1
+    assert markers[0][holder.key].to_pylist() == ["released"]
+    assert markers[0]["owner"].to_pylist() == [None]
+
+
+def test_a_failed_state_read_before_clear_is_a_lease_error(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An ordinary failure reading the state before a release marker is a chained
     ``LeaseError`` naming the table ID; an interruption propagates unchanged."""
@@ -814,12 +833,7 @@ def test_a_failed_state_read_before_release_is_a_lease_error(
     interrupted = KeyboardInterrupt("scan interrupted")
 
     def run() -> None:
-        if operation == "release":
-            release(client, holder)
-        else:
-            clear(
-                client, _PROJECT, _DATASET, holder.table_id, confirm_writer_stopped=True
-            )
+        clear(client, _PROJECT, _DATASET, holder.table_id, confirm_writer_stopped=True)
 
     def unavailable(*_args: object, **_kwargs: object) -> None:
         raise cause

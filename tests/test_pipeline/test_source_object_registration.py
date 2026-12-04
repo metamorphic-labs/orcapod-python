@@ -855,14 +855,14 @@ def test_capture_reports_both_uses_of_slots_with_the_same_name(tmp_path: Path) -
     assert "step 'first'" in message and "step 'second'" in message
 
 
-def test_plain_derived_collision_only_suggests_reusing_the_object(
+def test_plain_derived_sources_with_different_names_can_be_captured(
     tmp_path: Path,
 ) -> None:
     job = _job(tmp_path, ("a",))
     job.run()
     first = job.result_a.as_source(source_id="left")
     second = job.result_a.as_source(source_id="right")
-    assert first.content_hash() == second.content_hash()
+    assert first.content_hash() != second.content_hash()
     assert first.source_id != second.source_id
 
     @function_pod(output_keys="answer")
@@ -871,9 +871,7 @@ def test_plain_derived_collision_only_suggests_reusing_the_object(
 
     with Pipeline("diagnostics"):
         consume.pod(first, label="first")
-        with pytest.raises(InconsistentSourceError, match="reuse the object") as error:
-            consume.pod(second, label="second")
-    assert "source_id" not in str(error.value)
+        consume.pod(second, label="second")
 
 
 def test_compile_refuses_schema_conflict_introduced_through_live_slot() -> None:
@@ -1140,20 +1138,18 @@ def test_swapping_or_rotating_slots_blocks_capture_but_preserves_rows(
     assert sorted(job.added.as_table()["out"].to_pylist()) == [-1, -1]
 
 
-def test_cached_derived_collision_only_suggests_reusing_the_object(
+def test_cached_derived_sources_with_different_names_can_be_captured(
     tmp_path: Path,
 ) -> None:
     job = _job(tmp_path, ("a",))
     job.run()
     first = job.result_a.as_source(source_id="left").cached(InMemoryArrowDatabase())
     second = job.result_a.as_source(source_id="right").cached(InMemoryArrowDatabase())
-    assert first.content_hash() == second.content_hash()
+    assert first.content_hash() != second.content_hash()
     assert first.source_id != second.source_id
     with Pipeline("diagnostics"):
         first.map_data({"out": "first_out"}, label="first")
-        with pytest.raises(InconsistentSourceError, match="reuse the object") as error:
-            second.map_data({"out": "second_out"}, label="second")
-    assert "source_id" not in str(error.value)
+        second.map_data({"out": "second_out"}, label="second")
 
 
 @pytest.mark.parametrize("setter", [False, True])
@@ -1587,6 +1583,11 @@ def test_live_derived_source_refuses_a_wrapped_foreign_slot(
             return None
 
         def pinned_snapshot(self) -> SourceProtocol | None:
+            return None
+
+        def snapshot_batch_streams(self) -> Iterator[StreamProtocol] | None:
+            """None: this slot implements the source protocol for the test, with no
+            per-batch snapshot read."""
             return None
 
         def to_config(

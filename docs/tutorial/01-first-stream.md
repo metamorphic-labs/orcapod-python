@@ -24,7 +24,7 @@ A **source** is where data enters Orcapod. `CSVSource` reads a CSV file:
 from orcapod.sources import CSVSource
 
 subjects = CSVSource(
-    str(data_dir / "subjects.csv"),
+    data_dir / "subjects.csv",
     tag_columns=["subject_id"], tag_only_columns=True,
     source_id="subjects",
 )
@@ -38,7 +38,7 @@ print(subjects.as_pandas_df())
 
 
 
-- The file path is a string, so a `pathlib.Path` needs `str(...)`.
+- The file path can be a string or a `pathlib.Path`.
 - `tag_columns` names the columns that identify a row.
 - `tag_only_columns=True` makes those columns tags only, as the next section explains.
 - `source_id` names the source. Orcapod uses it when it records where a value came from.
@@ -81,7 +81,7 @@ session is identified by the mouse and the session name together:
 
 ```python
 sessions = CSVSource(
-    str(data_dir / "sessions.csv"),
+    data_dir / "sessions.csv",
     tag_columns=["subject_id", "session"], tag_only_columns=True,
     source_id="sessions",
 )
@@ -174,7 +174,7 @@ every probe, probe names repeat in every session, and session names repeat for e
 
     ```python
     units = CSVSource(
-        str(data_dir / "units.csv"),
+        data_dir / "units.csv",
         tag_columns=["subject_id", "session", "probe", "unit"], tag_only_columns=True,
         source_id="units",
     )
@@ -196,14 +196,14 @@ column of `subjects.csv` a tag.
 
     ```python
     try:
-        CSVSource(str(data_dir / "subjects.csv"), tag_columns=["mouse"], tag_only_columns=True)
+        CSVSource(data_dir / "subjects.csv", tag_columns=["mouse"], tag_only_columns=True)
     except ValueError as err:
         print(err)
     # tag_columns not found in table: {'mouse'}. Available columns: ['subject_id', 'sex', 'age_weeks', 'genotype']
 
     try:
         CSVSource(
-            str(data_dir / "subjects.csv"),
+            data_dir / "subjects.csv",
             tag_columns=["subject_id", "sex", "age_weeks", "genotype"], tag_only_columns=True,
         )
     except ValueError as err:

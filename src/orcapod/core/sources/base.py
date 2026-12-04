@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import os
+import re
 import warnings
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterator, Mapping
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, cast
 
 from orcapod import contexts
@@ -35,6 +38,52 @@ if TYPE_CHECKING:
     from orcapod.protocols.core_protocols import SourceProtocol
     from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
     from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
+
+
+def source_path_text(path: str | bytes | os.PathLike[str] | os.PathLike[bytes]) -> str:
+    """Return the filesystem representation of a source path as text.
+
+    Raises:
+        TypeError: If the path is bytes or its filesystem representation is bytes.
+    """
+    text = os.fspath(path)
+    if isinstance(text, bytes):
+        raise TypeError("Source paths must be str or os.PathLike[str], not bytes")
+    return text
+
+
+_URI_START = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+
+
+def is_uri(text: str) -> bool:
+    """Return whether a source path text is a URI (a scheme followed by ``://``).
+
+    A Windows drive (``C://data``) is a path, not a URI.
+    """
+    return bool(_URI_START.match(text)) and not os.path.splitdrive(text)[0]
+
+
+def resolved_local_path(text: str) -> str:
+    """Return the location a local source path names, resolved once.
+
+    Symbolic links are followed before ``..`` is applied, as the operating system
+    does when it opens the path, so the result names the file the text names now,
+    whatever the working directory is later.
+    """
+    return str(Path(text).resolve())
+
+
+def require_local_path(text: str) -> None:
+    """Refuse a URI where only a local file-system path is read.
+
+    Raises:
+        ValueError: If the text starts with a scheme followed by ``://``.
+    """
+    if is_uri(text):
+        raise ValueError(
+            f"{text!r} is a URI; this source reads a local file-system path. "
+            "Pass the path of a local file"
+        )
 
 
 def saved_tag_only_columns(config: dict[str, Any]) -> bool | list[str]:
@@ -446,6 +495,19 @@ class RootSource(StreamBase):
         """
         return None
 
+    def snapshot_batch_streams(self) -> "Iterator[StreamProtocol] | None":
+        """This source's whole rows as streams of record batches, or ``None``.
+
+        See ``SourceProtocol.snapshot_batch_streams`` (ITL-1347, stage 5a). Every
+        source kind answers for itself, a wrapper too.
+
+        Returns:
+            ``None``: this kind has no per-batch snapshot read; a job's async route
+            reads it whole (``open_channel``). ``SpiralDBTableSource`` returns its
+            batches.
+        """
+        return None
+
     def pinned_snapshot(self) -> "SourceProtocol | None":
         """A source that reads this source's current version, or ``None``.
 
@@ -506,6 +568,29 @@ class RootSource(StreamBase):
         when that is unknown (an unbound proxy).
         """
         return self._key_columns
+
+    @property
+    def _automatic_cache_path_moved_with_policy(self) -> bool:
+        """Whether an automatic cache path saved before ``cache_path_given`` moves.
+
+        True only for a source whose record-id policy changed under the same
+        source id, so a cache written at its earlier automatic path holds rows of
+        another policy. Every other source's saved cache reloads at its saved path.
+        """
+        return False
+
+    def _foreign_record_id(self, record_ids: pa.ChunkedArray[Any]) -> str | None:
+        """Return a cached record id incompatible with this source, if any.
+
+        Sources that keep the same record-id policy for a given source id rely
+        on the cache's source-id check.
+        """
+        return None
+
+    @property
+    def _cache_tag_copies(self) -> Mapping[str, str]:
+        """Tag-to-data copies that scope an explicit cache path."""
+        return {}
 
     def identity_structure(self) -> Any:
         """Identity from the ``source_id``, the Arrow schema and the key columns.

@@ -1107,21 +1107,41 @@ def test_sources_built_in_threads_share_one_client_and_read_alike(
 def test_a_forked_child_keeps_no_client_or_rows_of_its_parent(
     calls: collections.Counter[str],
 ) -> None:
-    """The fork hook itself (``os.register_at_fork``): the child starts empty."""
-    source = _source("plain")
-    assert len(connector_module._clients) == 1  # pyright: ignore[reportPrivateUsage]
-    assert connector_module._kept_rows  # pyright: ignore[reportPrivateUsage]
-    clients, kept = connector_module._clients, connector_module._kept_rows  # pyright: ignore[reportPrivateUsage]
-    lock = connector_module._registry_lock  # pyright: ignore[reportPrivateUsage]
+    """The fork hook itself (``os.register_at_fork``): the child starts empty.
+
+    The test starts from empty registries of its own, so clients that earlier tests
+    in the process still hold do not count (the registries are restored after)."""
+    before = (
+        connector_module._clients,  # pyright: ignore[reportPrivateUsage]
+        connector_module._kept_rows,  # pyright: ignore[reportPrivateUsage]
+        connector_module._registry_lock,  # pyright: ignore[reportPrivateUsage]
+    )
+    connector_module._forget_in_child()  # pyright: ignore[reportPrivateUsage]
     try:
-        connector_module._forget_in_child()  # pyright: ignore[reportPrivateUsage]
-        assert len(connector_module._clients) == 0  # pyright: ignore[reportPrivateUsage]
-        assert connector_module._kept_rows == {}  # pyright: ignore[reportPrivateUsage]
-        calls.clear()
-        _source("plain")
-        assert calls["client"] == 1 and calls["read_schemas"] == 1
+        source = _source("plain")
+        assert len(connector_module._clients) == 1  # pyright: ignore[reportPrivateUsage]
+        assert connector_module._kept_rows  # pyright: ignore[reportPrivateUsage]
+        clients, kept = connector_module._clients, connector_module._kept_rows  # pyright: ignore[reportPrivateUsage]
+        lock = connector_module._registry_lock  # pyright: ignore[reportPrivateUsage]
+        try:
+            connector_module._forget_in_child()  # pyright: ignore[reportPrivateUsage]
+            assert len(connector_module._clients) == 0  # pyright: ignore[reportPrivateUsage]
+            assert connector_module._kept_rows == {}  # pyright: ignore[reportPrivateUsage]
+            calls.clear()
+            _source("plain")
+            assert calls["client"] == 1 and calls["read_schemas"] == 1
+        finally:
+            connector_module._clients = clients  # pyright: ignore[reportPrivateUsage]
+            connector_module._kept_rows = kept  # pyright: ignore[reportPrivateUsage]
+            connector_module._registry_lock = lock  # pyright: ignore[reportPrivateUsage]
+        assert sorted(cast("list[int]", source.as_table()["k"].to_pylist())) == [
+            0,
+            1,
+            2,
+        ]
     finally:
-        connector_module._clients = clients  # pyright: ignore[reportPrivateUsage]
-        connector_module._kept_rows = kept  # pyright: ignore[reportPrivateUsage]
-        connector_module._registry_lock = lock  # pyright: ignore[reportPrivateUsage]
-    assert sorted(cast("list[int]", source.as_table()["k"].to_pylist())) == [0, 1, 2]
+        (
+            connector_module._clients,  # pyright: ignore[reportPrivateUsage]
+            connector_module._kept_rows,  # pyright: ignore[reportPrivateUsage]
+            connector_module._registry_lock,  # pyright: ignore[reportPrivateUsage]
+        ) = before

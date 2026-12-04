@@ -14,18 +14,21 @@ from itertools import chain
 from typing import TYPE_CHECKING, Any, cast
 
 import orcapod
-from orcapod.core.database_writes import DatabaseWrites, collect_database_writes
+from orcapod.core.database_writes import (
+    DatabaseWrites,
+    collect_database_writes,
+    shared_database_queue,
+)
 from orcapod.core.identity_chains import graph_hash
 from orcapod.core.nodes import JobNode
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
-from orcapod.core.nodes.source_node import SourceJobNode
+from orcapod.core.nodes.source_node import SourceJobNode, prospective_source_bindings
 from orcapod.core.nodes.staleness import RunHoldingNode
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.derived_source import DerivedSource
 from orcapod.core.streams.base import StreamBase
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
-from orcapod.databases._pending_commits import observe_queue
 from orcapod.databases.utils import as_table_committing
 from orcapod.errors import (
     InconsistentSourceError,
@@ -45,6 +48,7 @@ from orcapod.pipeline.graph_keys import (
     shared_node_hash_error,
 )
 from orcapod.pipeline.node_run import (
+    DEFAULT_COMMIT_EVERY_ROWS,
     RunPlan,
     check_sources,
     clear_run_rows,
@@ -91,7 +95,6 @@ if TYPE_CHECKING:
     from orcapod.core.nodes.source_node import (
         _DeclaredForm,  # pyright: ignore[reportPrivateUsage]  # shared binding transaction
     )
-    from orcapod.databases._pending_commits import PendingCommits
     from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
     from orcapod.pipeline.execution_context import ExecutionContext
     from orcapod.pipeline.graph import Pipeline
@@ -142,13 +145,6 @@ def _supports_attachment_enrollment(database: WriteDatabase) -> bool:
             orcapod.databases.ConnectorArrowDatabase,
         ),
     )
-
-
-def _shared_queue(database: WriteDatabase) -> PendingCommits | None:
-    """Identify an owned view's queue through its forwarded path property."""
-    with observe_queue() as queues:
-        _ = database.base_path
-    return queues[0] if len(queues) == 1 else None
 
 
 class _Unchanged(enum.Enum):
@@ -518,6 +514,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._sources = {}
         for key, node in self._persistent_node_map.items():
             if isinstance(node, RunHoldingNode):
+                node.job_name = self.name
                 node._set_pipeline_job(self)  # pyright: ignore[reportPrivateUsage]  # compiled node provenance
             if isinstance(node, SourceJobNode):
                 if not self._loaded:
@@ -722,8 +719,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         bindings and database as they were.
 
         When *database* or *result_database* is provided and differs from the
-        current one, ``_distribute_databases()`` is called (once a database is set)
-        so that all job nodes receive live DB references immediately.
+        current one, storage paths and schemas are checked with the proposed source
+        bindings. Once the checks pass, all job nodes receive live database references
+        immediately.
 
         Args:
             sources: Mapping of ``SourceNode.name`` → concrete source.
@@ -775,10 +773,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     f"Known slot names: {sorted(source_names)}"
                 )
 
-        # A database that cannot store a node's tables is refused before anything
-        # changes too (ITL-1162), and so is a caching operator over a restricted
-        # source, one this bind binds or one already bound (ITL-1218): a bind of a
-        # database alone would otherwise set it and fail while distributing it.
         # The slots this bind changes are the job's own, matched by object: a source
         # being bound may itself be a slot of another job with the same name.
         to_bind = sources or {}
@@ -794,8 +788,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             if isinstance(result_database, _Unchanged)
             else result_database
         )
+        database_views = None
         if database_changed and new_database is not None:
-            self._require_storable_tables(new_database, new_result_database)
+            database_views = self._database_views(new_database, new_result_database)
+            # A replacement can change content-scoped paths and reveal Arrow types.
+            # Check the candidate graph before committing any bindings.
+            with prospective_source_bindings(prepared):
+                self._require_storable_tables(*database_views)
 
         # Every source is validated before anything changes: a refused source leaves
         # the job as it was, its database included (ITL-1112).
@@ -811,8 +810,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         if execution_context is not None:
             self._execution_context = execution_context
 
-        if database_changed and self._database is not None:
-            self._distribute_databases()
+        if database_views is not None:
+            self._attach_database_views(*database_views)
 
     def _replace_source_binding(
         self, slot: SourceJobNode, source: cp.StreamProtocol | None
@@ -900,8 +899,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
     def _require_storable_tables(
         self,
-        database: "ArrowDatabaseProtocol",
-        result_database: "ArrowDatabaseProtocol | None",
+        pipeline_db: "ArrowDatabaseProtocol",
+        result_db: "ArrowDatabaseProtocol",
     ) -> None:
         """Refuse databases that cannot store a table of one of the job's nodes.
 
@@ -909,14 +908,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         changes (ITL-1162).
 
         Args:
-            database: The job database to check.
-            result_database: The separate function-result database to check, if any.
+            pipeline_db: The scoped database for pipeline records.
+            result_db: The scoped database for function results.
 
         Raises:
             UnstorableColumnError: For the first node whose table a database
                 cannot store, naming the node.
         """
-        pipeline_db, result_db = self._database_views(database, result_database)
         for node in (self._persistent_node_map or {}).values():
             if isinstance(node, FunctionJobNode):
                 # Checked against the candidate databases only, never the job's
@@ -932,8 +930,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
     def _distribute_databases(self) -> None:
         """Wire live DB references to all FunctionJobNode and OperatorJobNode objects.
 
-        Called by ``compile()`` when a database is already set, and by ``bind()``
-        when *database* is changed.
+        Called when compiling or restoring a job with a database already set.
 
         Raises:
             RuntimeError: If ``_database`` is not set.
@@ -948,30 +945,33 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # leaves every node as it was (ITL-1162), and so is a caching operator over
         # a restricted source (ITL-1218).
         refuse_restricted_operator_caches((self._persistent_node_map or {}).values())
-        self._require_storable_tables(self._database, self._result_database)
         pipeline_db, result_db = self._database_views(
             self._database, self._result_database
         )
+        self._require_storable_tables(pipeline_db, result_db)
+        self._attach_database_views(pipeline_db, result_db)
 
+    def _attach_database_views(
+        self, pipeline_db: "ArrowDatabaseProtocol", result_db: "ArrowDatabaseProtocol"
+    ) -> None:
+        """Install the validated views on the job's nodes."""
         nodes = (self._persistent_node_map or {}).values()
         for node in nodes:
             if isinstance(node, FunctionJobNode):
                 if self._unresolved_result_database is not None:
                     # Left without a database (see ``load``), never given ``_result``.
                     continue
-                node.attach_databases(
+                node._attach_databases(  # pyright: ignore[reportPrivateUsage]  # checked for all nodes before attaching any
                     pipeline_database=pipeline_db,
                     result_database=result_db,
                 )
             elif isinstance(node, OperatorJobNode):
-                node.attach_databases(
+                node._attach_databases(  # pyright: ignore[reportPrivateUsage]  # checked for all nodes before attaching any
                     pipeline_database=pipeline_db,
                     cache_mode=node.cache_mode,
                 )
             elif isinstance(node, SideEffectJobNode):
-                node.attach_databases(
-                    pipeline_database=pipeline_db,
-                )
+                node._attach_database(pipeline_db)  # pyright: ignore[reportPrivateUsage]  # checked for all nodes before attaching any
         self._node_database_views = (pipeline_db, result_db)
 
     # ------------------------------------------------------------------
@@ -1304,7 +1304,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         orchestrator: "SyncPipelineOrchestrator | AsyncPipelineOrchestrator | None" = None,
         observer: "ExecutionObserverProtocol | None" = None,
         materialize_results: bool = True,
-        commit_every_rows: int = 100,
+        commit_every_rows: int = DEFAULT_COMMIT_EVERY_ROWS,
         *,
         load_only: bool = False,
     ) -> RunSummary:
@@ -1357,8 +1357,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 process) loses at most the rows of the running node since its
                 last commit; re-running the job recomputes only those. A larger
                 value commits less often (faster, fewer files); ``1`` commits
-                after every row. A node run on its own, outside ``run()``,
-                commits after every row. It must be smaller than the database's
+                after every row. A node run on its own commits every 100 rows
+                and at node end when writing to SpiralDB, and otherwise commits
+                after every row. It must be smaller than the database's
                 ``batch_size`` when the database has one (``DeltaTableDatabase``,
                 default 1000): the database commits every pending table by itself
                 once one table's pending rows reach that size, which would
@@ -1494,7 +1495,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         orchestrator: "AsyncPipelineOrchestrator | None" = None,
         observer: "ExecutionObserverProtocol | None" = None,
         materialize_results: bool = True,
-        commit_every_rows: int = 100,
+        commit_every_rows: int = DEFAULT_COMMIT_EVERY_ROWS,
         *,
         load_only: bool = False,
     ) -> RunSummary:
@@ -1843,7 +1844,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             (pipeline_db, result_db, *self._node_database_views, self._database)
             if plan.to_run and not load_only
             else (),
-            shared_queue=_shared_queue,
+            shared_queue=shared_database_queue,
             supports_enrollment=_supports_attachment_enrollment,
             retry_log_queues={
                 queue
@@ -2844,6 +2845,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         job._publish_graph_keys(pipeline._graph_key_of)  # pyright: ignore[reportPrivateUsage]  # the loaded pipeline's graph keys
         for node in job._persistent_node_map.values():
             if isinstance(node, RunHoldingNode):
+                node.job_name = job.name
                 node._set_pipeline_job(job)  # pyright: ignore[reportPrivateUsage]  # restored node provenance
         persistent = job._persistent_node_map
         job_dag: OrcaDAG = _checked_compiled_dag(

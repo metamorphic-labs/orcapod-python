@@ -26,6 +26,7 @@ from orcapod.contexts.stored import (
     StaleTables,
     data_context_field,
     require_storable,
+    require_storable_record_path,
 )
 from orcapod.core.result_cache import (
     ResultCache,
@@ -95,6 +96,9 @@ class CachedFunctionPod(WrappedFunctionPod):
     def require_storable_results(self) -> None:
         """Refuse a result database that cannot store this pod's result table (ITL-1162).
 
+        Each result database the pod writes (its own, its function's
+        ``function_pod(result_database=)``, a wrapped pod's ``pod_cache_database``)
+        is checked for the depth of the table's path (ITL-1871) and for its columns.
         The result table holds the input data hash, the function's variation and
         execution columns (``__pf_var_*``, ``__pf_exec_*``), its output columns,
         the ``__pod_ts`` timestamp and ``__data_context``, typed from their declared
@@ -103,11 +107,18 @@ class CachedFunctionPod(WrappedFunctionPod):
         refuses here, before the function runs; any other database accepts.
 
         Raises:
+            ValueError: If a result table's path is deeper than its database allows.
             UnstorableColumnError: If the result database cannot store a column.
         """
         import pyarrow as pa
 
         pf = self._function_pod.data_function
+        require_storable_record_path(
+            self._cache.result_database, lambda: self.record_path
+        )
+        if isinstance(pf, CachedDataFunction):
+            require_storable_record_path(pf.result_database, lambda: pf.record_path)
+
         python_schema = {
             **{
                 f"{constants.PF_VARIATION_PREFIX}{name}": hint

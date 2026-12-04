@@ -13,6 +13,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 from collections.abc import Iterator
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
 
@@ -326,7 +327,7 @@ def test_stored_ids_are_answered_by_one_key_column_read(asked: list[bytes]) -> N
         RESULT, rows(["r0", "r1", "r2", "r3"]), record_id_column="__record_id"
     )
     db.flush()
-    tables = tables_of(connector)
+    tables = tables_of(writable_connector(held=False))
     name = tables.table_name(RESULT)
     fake.scan_log.clear()
     fake.count_log.clear()
@@ -399,6 +400,57 @@ def test_a_column_the_codec_cannot_keep_is_named_by_require_storable() -> None:
     with pytest.raises(UnstorableColumnError, match="d"):
         db.require_storable(pa.schema([pa.field("d", pa.duration("s"))]))
     db.require_storable(rows(["r0"]).schema)
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize(
+    "logical",
+    [
+        pa.decimal32(9, 2),
+        pa.decimal64(18, 2),
+        pa.decimal128(38, 2),
+        pa.decimal256(76, 2),
+    ],
+)
+@pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize("nested", [False, True], ids=["column", "list-item"])
+def test_stored_decimal_precision_edges(logical: Any, sign: int, nested: bool) -> None:
+    db = ConnectorArrowDatabase(writable_connector())
+    boundary = 10**logical.precision
+    value = Decimal(f"{sign * (boundary - 1)}e-2")
+    expected = [[value]] if nested else [value]
+    logical_column = pa.array(
+        expected,
+        type=pa.large_list(logical) if nested else logical,
+    )
+    db.add_records(
+        RESULT,
+        rows(["edge"]).append_column("amount", logical_column),
+        record_id_column="__record_id",
+        flush=True,
+    )
+    read = db.get_all_records(RESULT, record_id_column="__record_id")
+    assert read is not None and read["amount"].to_pylist() == expected
+
+    table = _table(identity.spiral_table_name(RESULT))
+    physical = table.schema().field("amount").type
+    stored = physical.value_type if nested else physical
+    raw = (sign * boundary).to_bytes(stored.byte_width, "little", signed=True)
+    from_buffers: Any = pa.Array.from_buffers
+    bad = from_buffers(stored, 1, [None, pa.py_buffer(raw)])
+    if nested:
+        bad = pa.ListArray.from_arrays(pa.array([0, 1], pa.int32()), bad, type=physical)
+    table.append(
+        pa.table(
+            {
+                "__record_id": pa.array([b"edge"], pa.large_binary()),
+                "amount": bad,
+            }
+        )
+    )
+    with pytest.raises(OrcapodDatabaseReadError, match="column 'amount'") as raised:
+        _ = db.get_all_records(RESULT, record_id_column="__record_id")
+    assert isinstance(raised.value.__cause__, codec.StoredRowsError)
 
 
 def _make_table(name: str, metadata: dict[str, bytes], *, with_rows: bool) -> None:
@@ -753,6 +805,36 @@ def test_stale_layouts_are_found_by_their_recorded_paths() -> None:
 
 
 @pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("kind", ["absent", "empty", "pending", "stored"])
+def test_stale_context_counts_match_the_rows(kind: str) -> None:
+    db = ConnectorArrowDatabase(writable_connector())
+    if kind == "empty":
+        _make_table(
+            identity.spiral_table_name(RESULT),
+            identity.table_identity_metadata(RESULT, CONTEXT),
+            with_rows=False,
+        )
+    if kind in {"pending", "stored"}:
+        _add(db, rows(["r0", "r1"]), flush=kind == "stored")
+    fake.scan_log.clear()
+
+    assert find_stale_tables(db, current=(RESULT, CONTEXT)).tables == []
+    assert not [scan for scan in fake.scan_log if scan.limit is None]
+
+    found = find_stale_tables(db, current=(RESULT, "other"))
+    if kind in {"pending", "stored"}:
+        assert len(found.tables) == 1
+        stale = found.tables[0]
+        assert (stale.record_path, stale.data_context, stale.rows) == (
+            RESULT,
+            CONTEXT,
+            2,
+        )
+    else:
+        assert found.tables == []
+
+
+@pytest.mark.usefixtures("root")
 def test_a_listed_table_recording_a_path_of_another_name_is_refused() -> None:
     _make_table(
         "o1_my_fn_" + "0" * 64,
@@ -760,7 +842,9 @@ def test_a_listed_table_recording_a_path_of_another_name_is_refused() -> None:
         with_rows=True,
     )
     with pytest.raises(SpiralTableCollisionError, match="another name"):
-        _ = ConnectorArrowDatabase(writable_connector()).list_table_paths(("my_fn",))
+        _ = ConnectorArrowDatabase(writable_connector(held=False)).list_table_paths(
+            ("my_fn",)
+        )
 
 
 OTHER_FORMAT = "orcapod.spiral_database.v1"
@@ -1000,8 +1084,10 @@ def _rename(table_name: str, new_name: str) -> None:
 
 @pytest.mark.usefixtures("root")
 def test_a_listed_table_renamed_since_its_record_was_read_is_refused() -> None:
-    db = ConnectorArrowDatabase(writable_connector())
-    db.add_records(RESULT, rows(["r0"]), record_id_column="__record_id", flush=True)
+    # Listed outside a run: a run lists the dataset once, with its lease.
+    db = ConnectorArrowDatabase(writable_connector(held=False))
+    with database_writes([db], owner="seed"):
+        db.add_records(RESULT, rows(["r0"]), record_id_column="__record_id", flush=True)
     assert db.list_table_paths(("my_fn",)) == [RESULT]
     other = (*RESULT[:-1], "rdb_v9")
     _rename(
@@ -1011,7 +1097,9 @@ def test_a_listed_table_renamed_since_its_record_was_read_is_refused() -> None:
     with pytest.raises(SpiralTableCollisionError, match="another name"):
         _ = db.list_table_paths(("my_fn",))
     with pytest.raises(SpiralTableCollisionError, match="another name"):
-        _ = ConnectorArrowDatabase(writable_connector()).list_table_paths(("my_fn",))
+        _ = ConnectorArrowDatabase(writable_connector(held=False)).list_table_paths(
+            ("my_fn",)
+        )
 
 
 # ------------------------------------------------------ concurrent first writers
@@ -1440,6 +1528,41 @@ def test_a_failed_first_append_leaves_no_table_known(
 
 
 @pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("mark_succeeds", [True, False])
+def test_first_append_marks_that_the_table_holds_rows(
+    monkeypatch: pytest.MonkeyPatch, mark_succeeds: bool
+) -> None:
+    mark = "orcapod.holds_rows"
+    set_metadata = fake.FakeKeyedTable.set_metadata
+    sets: list[dict[str, bytes]] = []
+
+    def recorded(table: fake.FakeKeyedTable, metadata: dict[str, bytes]) -> None:
+        sets.append(metadata)
+        if mark in metadata and not mark_succeeds:
+            raise fake.SpiralError("metadata write failed")
+        set_metadata(table, metadata)
+
+    monkeypatch.setattr(fake.FakeKeyedTable, "set_metadata", recorded)
+    db = ConnectorArrowDatabase(writable_connector())
+    _add(db, rows(["r0", "r1"]), flush=True)
+    _add(db, rows(["r3", "r2"]), flush=True)
+    assert len(sets) == 2
+    assert mark not in sets[0]
+    assert sets[1] == {mark: b"1"}
+
+    fake.count_log.clear()
+    by_name = ConnectorArrowDatabase(writable_connector(held=False))
+    by_listing = ConnectorArrowDatabase(writable_connector(held=False))
+    assert by_name.get_table_schema(RESULT) is not None
+    assert by_listing.list_table_paths(("my_fn",)) == [RESULT]
+    assert len([scan for scan in fake.count_log if scan.limit == 1]) == (
+        0 if mark_succeeds else 2
+    )
+    got = _get(by_name)
+    assert got is not None and len(got) == 4
+
+
+@pytest.mark.usefixtures("root")
 def test_a_failed_first_append_lets_another_writer_record_the_table_anew(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1577,12 +1700,10 @@ def test_an_older_identifier_found_only_at_flush_is_refused(
 
 @pytest.mark.usefixtures("root")
 @pytest.mark.parametrize("through", ["read", "write"])
-def test_a_table_renamed_away_is_never_used_through_its_earlier_name(
+def test_a_resolved_table_is_read_and_written_by_its_id(
     through: str,
 ) -> None:
-    """Finding 4: after the table is renamed and a foreign table made under its name,
-    the handle that knew it refuses the foreign table on read and on write, as a fresh
-    handle does: the name is resolved on every call."""
+    """A connection keeps the original ID. A fresh connection checks the current name."""
     db = ConnectorArrowDatabase(writable_connector())
     _add(db, rows(["r0"]), flush=True)
     name = identity.spiral_table_name(RESULT)
@@ -1593,17 +1714,18 @@ def test_a_table_renamed_away_is_never_used_through_its_earlier_name(
     with pytest.raises(SpiralTableCollisionError):
         _get(ConnectorArrowDatabase(writable_connector()))
     db.refresh_table(RESULT)
-    with pytest.raises(SpiralTableCollisionError):
-        if through == "read":
-            _get(db)
-        else:
-            _add(db, rows(["r1"]), flush=True)
+    if through == "write":
+        _add(db, rows(["r1"]), flush=True)
+    got = _get(db)
+    assert got is not None
+    assert sorted(_record_ids(got)) == (
+        [b"r0", b"r1"] if through == "write" else [b"r0"]
+    )
 
 
 @pytest.mark.usefixtures("root")
-def test_a_table_replaced_under_its_name_is_read_as_the_replacement() -> None:
-    """Finding 4: what a table records is kept by its id, never by its name: another
-    database table of the same path made under the name is read as itself."""
+def test_a_fresh_connection_resolves_a_replacement_by_name() -> None:
+    """Only a fresh connection resolves the name to the replacement."""
     db = ConnectorArrowDatabase(writable_connector())
     _add(db, rows(["r0"]), flush=True)
     name = identity.spiral_table_name(RESULT)
@@ -1612,7 +1734,9 @@ def test_a_table_replaced_under_its_name_is_read_as_the_replacement() -> None:
         ConnectorArrowDatabase(writable_connector()), rows(["r5"], offset=5), flush=True
     )
     got = _get(db)
-    assert got is not None and got.column("__record_id").to_pylist() == [b"r5"]
+    assert got is not None and _record_ids(got) == [b"r0"]
+    fresh = _get(ConnectorArrowDatabase(writable_connector()))
+    assert fresh is not None and _record_ids(fresh) == [b"r5"]
 
 
 @pytest.mark.usefixtures("root")
@@ -1786,14 +1910,19 @@ def test_rows_with_the_same_older_identifier_append(
 
 
 def _counted(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
-    """Count the fake's name opens and full key reads."""
-    counts = {"opens": 0, "key_reads": 0}
+    """Count the fake's name opens, ID opens and full key reads."""
+    counts = {"names": 0, "ids": 0, "key_reads": 0}
     keyed_table = fake.FakeClient.keyed_table
+    keyed_table_by_id = fake.FakeClient.keyed_table_by_id
     scan = fake.FakeKeyedTable.scan
 
     def open_by_name(self: Any, *args: Any, **kwargs: Any) -> Any:
-        counts["opens"] += 1
+        counts["names"] += 1
         return keyed_table(self, *args, **kwargs)
+
+    def open_by_id(self: Any, *args: Any, **kwargs: Any) -> Any:
+        counts["ids"] += 1
+        return keyed_table_by_id(self, *args, **kwargs)
 
     def counted_scan(self: Any, *args: Any, **kwargs: Any) -> Any:
         if args and kwargs.get("limit") is None:
@@ -1801,28 +1930,28 @@ def _counted(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
         return scan(self, *args, **kwargs)
 
     monkeypatch.setattr(fake.FakeClient, "keyed_table", open_by_name)
+    monkeypatch.setattr(fake.FakeClient, "keyed_table_by_id", open_by_id)
     monkeypatch.setattr(fake.FakeKeyedTable, "scan", counted_scan)
     return counts
 
 
 @pytest.mark.usefixtures("root")
-def test_one_operation_opens_the_name_once(
+def test_flush_reuses_keys_and_opens_by_id_after_resolving_the_name(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Round 2, P2: an add opens the table's name once and reads its keys once. The
-    flush that follows opens it once to check the rows and once more at the write,
-    after the caller's schema check, and reads the keys again from that last
-    snapshot (another writer may have stored one since: an append would replace its
-    row)."""
-    db = ConnectorArrowDatabase(writable_connector())
-    _add(db, rows(["r0", "r1"]), flush=True)
-    counts = _counted(monkeypatch)
-    _add(db, rows(["r2", "r3"], offset=2))
-    assert counts == {"opens": 1, "key_reads": 1}
-    db.flush()
-    assert counts == {"opens": 3, "key_reads": 2}
-    _add(db, rows(["r3", "r4"], offset=3), skip_duplicates=True, flush=True)
-    assert counts == {"opens": 5, "key_reads": 3}
+    """The first add indexes stored keys. Later flushes reuse and update the index."""
+    db = ConnectorArrowDatabase(writable_connector(held=False))
+    with database_writes([db], owner="seed"):
+        _add(db, rows(["r0", "r1"]), flush=True)
+    db = ConnectorArrowDatabase(writable_connector(held=False))
+    with database_writes([db], owner="append"):
+        counts = _counted(monkeypatch)
+        _add(db, rows(["r2", "r3"], offset=2))
+        assert counts == {"names": 1, "ids": 0, "key_reads": 1}
+        db.flush()
+        assert counts == {"names": 1, "ids": 3, "key_reads": 1}
+        _add(db, rows(["r3", "r4"], offset=3), skip_duplicates=True, flush=True)
+        assert counts == {"names": 1, "ids": 5, "key_reads": 1}
     got = _get(db)
     assert got is not None
     assert sorted(_record_ids(got)) == [
@@ -1835,13 +1964,30 @@ def test_one_operation_opens_the_name_once(
 
 
 @pytest.mark.usefixtures("root")
+def test_name_misses_are_retried_until_the_table_exists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = ConnectorArrowDatabase(writable_connector(held=False))
+    with monkeypatch.context() as patch:
+        counts = _counted(patch)
+        assert _get(reader) is None
+        assert _get(reader) is None
+        assert counts["names"] == 2 and counts["ids"] == 0
+
+    writer = ConnectorArrowDatabase(writable_connector())
+    _add(writer, rows(["r1", "r0"]), flush=True)
+    counts = _counted(monkeypatch)
+    assert _get(reader) is not None
+    assert _get(reader) is not None
+    assert counts["names"] == 1 and counts["ids"] == 1
+
+
+@pytest.mark.usefixtures("root")
 def test_ids_checked_by_two_handles_are_written_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Round 2, P2: two databases on one connector both find an id absent; the first
-    flush writes it, and the second reads the keys again and keeps the first row,
-    never replacing it (the handle reused within an operation is never an earlier
-    operation's)."""
+    """Two databases on one connector both find an ID absent. The second flush sees
+    the ID written by the first in the shared lease index and keeps its value."""
     connector = writable_connector()
     first, second = ConnectorArrowDatabase(connector), ConnectorArrowDatabase(connector)
     _add(first, rows(["r0"]), flush=True)
@@ -1919,10 +2065,8 @@ def test_a_key_committed_during_the_schema_check_is_kept() -> None:
 
 
 @pytest.mark.usefixtures("root")
-def test_a_table_replaced_during_the_schema_check_is_refused() -> None:
-    """Round 3, finding 2: the table is renamed away and a foreign table made under
-    its name while the caller's schema check runs; the flush refuses the replacement
-    and never appends to the table renamed away."""
+def test_a_schema_check_does_not_change_the_resolved_table_id() -> None:
+    """A replacement made in a schema check does not redirect a flush."""
     db = ConnectorArrowDatabase(writable_connector())
     _add(db, rows(["r0"]), flush=True)
     _add(db, rows(["r1"], offset=1))
@@ -1931,32 +2075,74 @@ def test_a_table_replaced_during_the_schema_check_is_refused() -> None:
         _replace_with_a_foreign_table()
 
     with db.guard_table_schema(RESULT, replace_table):
-        with pytest.raises(SpiralTableCollisionError):
-            db.flush()
+        db.flush()
     old = fake.FakeClient().keyed_table("p", "d", "renamed_away")
-    assert old.scan().to_table().num_rows == 1
+    assert old.scan().to_table().num_rows == 2
 
 
 @pytest.mark.usefixtures("root")
-def test_a_read_inside_the_schema_check_looks_the_name_up_again() -> None:
-    """Round 3, finding 3: a public read made by the caller's schema check never
-    reuses the enclosing flush's handle: after the table is replaced it refuses the
-    replacement, as a read after the flush does."""
+def test_a_read_inside_a_schema_check_uses_the_resolved_table_id() -> None:
+    """Reads in schema checks also open the resolved ID."""
     db = ConnectorArrowDatabase(writable_connector())
     _add(db, rows(["r0"]), flush=True)
     _add(db, rows(["r1"], offset=1))
 
     def read_after_replacing(_schema: pa.Schema) -> None:
         _replace_with_a_foreign_table()
-        with pytest.raises(SpiralTableCollisionError):
-            _ = _get(db)
+        got = _get(db)
+        assert got is not None and _record_ids(got) == [b"r0"]
         raise RuntimeError("stop before the write")
 
     with db.guard_table_schema(RESULT, read_after_replacing):
         with pytest.raises(RuntimeError, match="stop before the write"):
             db.flush()
-    with pytest.raises(SpiralTableCollisionError):
-        _ = _get(db)
+    got = _get(db)
+    assert got is not None and _record_ids(got) == [b"r0"]
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("order", ["forward", "reversed"])
+def test_append_copies_sliced_empty_string_and_binary_list_children(
+    monkeypatch: pytest.MonkeyPatch, order: str
+) -> None:
+    base = rows(["unused", "r1", "r2", "after"])
+    strings = pa.array(
+        [["prefix"], [], [], ["suffix"]], pa.large_list(pa.large_string())
+    )
+    blobs = pa.array(
+        [[b"prefix"], [], [], [b"suffix"]], pa.large_list(pa.large_binary())
+    )
+    nullable = pa.array([["prefix"], None, [], None], pa.large_list(pa.large_string()))
+    nested = pa.StructArray.from_arrays([blobs, nullable], names=["blobs", "optional"])
+    given = (
+        base.append_column("texts", strings).append_column("nested", nested).slice(1, 2)
+    )
+    if order == "reversed":
+        given = _reordered(given)
+
+    append = fake.FakeKeyedTable.append
+    written: list[pa.Table] = []
+
+    def captured(table: fake.FakeKeyedTable, batch: pa.Table) -> fake.FakeKeyedTable:
+        if "__record_id" in batch.column_names:
+            written.append(batch)
+        return append(table, batch)
+
+    monkeypatch.setattr(fake.FakeKeyedTable, "append", captured)
+    connector = writable_connector()
+    tables = tables_of(connector)
+    # Exercise the store boundary with the slice intact. An Arrow database's
+    # multirow deduplication can copy the batch before forwarding it here.
+    tables.write(tables.table_name(RESULT), given)
+    assert len(written) == 1
+    before = {buf.address for buf in given["__record_id"].chunks[0].buffers() if buf}
+    after = {
+        buf.address for buf in written[0]["__record_id"].chunks[0].buffers() if buf
+    }
+    assert not before & after
+    got = _get(ConnectorArrowDatabase(connector))
+    assert got is not None
+    assert by_id(got.select(given.column_names)).equals(by_id(given))
 
 
 # ------------------------------------------------- review of 6fb1b6e16
@@ -2221,13 +2407,11 @@ def test_a_table_left_empty_by_a_failed_first_write_is_not_listed(
     """Recorded, then its first append failed: no rows, so nothing stored there."""
     db = ConnectorArrowDatabase(writable_connector())
 
-    def failing(
-        self: SpiralDBTables, table: Any, found: Any, encoded: pa.Table
-    ) -> None:
+    def failing(table: fake.FakeKeyedTable, batch: pa.Table) -> fake.FakeKeyedTable:
         raise RuntimeError("the append failed")
 
     with monkeypatch.context() as patched:
-        patched.setattr(SpiralDBTables, "_append", failing)
+        patched.setattr(fake.FakeKeyedTable, "append", failing)
         with pytest.raises(Exception, match="the append failed"):
             db.add_records(
                 RESULT, rows(["r0"]), record_id_column="__record_id", flush=True
@@ -2279,6 +2463,104 @@ def test_the_commit_guard_is_given_the_recorded_schema_with_its_metadata() -> No
     recorded = db.get_table_schema(RESULT)
     assert recorded is not None
     assert seen[0].equals(recorded, check_metadata=True)
+
+
+@pytest.mark.usefixtures("root")
+def test_a_partial_flush_releases_only_the_written_rows() -> None:
+    """A blocked result and the whole table remain pending after a partial flush."""
+    from orcapod.databases._pending_commits import PendingCommit
+
+    db = ConnectorArrowDatabase(writable_connector())
+    fresh = ConnectorArrowDatabase(writable_connector())
+    prerequisite = PendingCommit()
+    with db.guard_record(RESULT, b"blocked", prerequisite):
+        _add(db, rows(["ready", "blocked"]))
+    ready = db.pending_result(RESULT, b"ready")
+    blocked = db.pending_result(RESULT, b"blocked")
+    assert ready is not None and blocked is not None
+    # The whole-table attempt has no public factory on this backend.
+    key = db._get_record_key(RESULT)  # pyright: ignore[reportPrivateUsage]
+    whole = db._pending_commits.attempt(key)  # pyright: ignore[reportPrivateUsage]
+
+    db.flush_batch(RESULT)
+    assert ready.committed
+    assert not blocked.committed
+    assert not whole.committed
+    assert (stored := _get(fresh)) is not None
+    assert stored["__record_id"].to_pylist() == [b"ready"]
+
+    prerequisite.finish(committed=True)
+    db.flush_batch(RESULT)
+    assert blocked.committed
+    assert whole.committed
+    assert (stored := _get(fresh)) is not None
+    assert by_id(stored)["__record_id"].to_pylist() == [b"blocked", b"ready"]
+
+
+@pytest.mark.usefixtures("root")
+def test_the_schema_guard_checks_each_ordered_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A schema guard can reject the next retry after the first row commits."""
+    db = ConnectorArrowDatabase(writable_connector())
+    _add(db, rows(["first", "second", "third"]))
+    first = db.pending_result(RESULT, b"first")
+    second = db.pending_result(RESULT, b"second")
+    assert first is not None and second is not None
+    append = fake.FakeKeyedTable.append
+
+    def refuse_batch(table: fake.FakeKeyedTable, batch: pa.Table) -> Any:
+        if batch.num_rows > 1:
+            raise fake.SpiralError("retry each row")
+        return append(table, batch)
+
+    monkeypatch.setattr(fake.FakeKeyedTable, "append", refuse_batch)
+
+    def check(schema: pa.Schema) -> None:
+        if first.committed:
+            raise ValueError("schema guard refused the second retry")
+
+    with (
+        db.guard_table_schema(RESULT, check),
+        pytest.raises(ValueError, match="schema guard refused the second retry"),
+    ):
+        db.flush_result_batch_in_order(RESULT, publish_records=True)
+    assert first.committed
+    assert not second.committed
+    fresh = ConnectorArrowDatabase(writable_connector())
+    assert (stored := _get(fresh)) is not None
+    assert stored["__record_id"].to_pylist() == [b"first"]
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("ids", [["first", "second"], ["second", "first"]])
+def test_an_ordered_flush_propagates_a_schema_guard_read_failure(
+    ids: list[str],
+) -> None:
+    """A transient pre-write read error still aborts the flush without appending."""
+    db = ConnectorArrowDatabase(writable_connector())
+    _add(db, rows(ids))
+    read_error = OrcapodDatabaseReadError("result", RESULT)
+    attempted: list[pa.Schema] = []
+
+    def check(schema: pa.Schema) -> None:
+        attempted.append(schema)
+        if len(attempted) == 1:
+            raise read_error
+
+    with (
+        db.guard_table_schema(RESULT, check),
+        pytest.raises(OrcapodDatabaseReadError) as raised,
+    ):
+        db.flush_result_batch_in_order(RESULT, publish_records=True)
+
+    assert raised.value is read_error
+    assert len(attempted) == 1
+    assert _get(ConnectorArrowDatabase(writable_connector())) is None
+    _add(db, rows(ids))
+    db.flush_result_batch_in_order(RESULT, publish_records=True)
+    assert (stored := _get(ConnectorArrowDatabase(writable_connector()))) is not None
+    assert sorted(_record_ids(stored)) == sorted(item.encode() for item in ids)
 
 
 # ------------------------------------- review round 7 (PR 692): CodeRabbit, final head
@@ -2370,3 +2652,218 @@ def test_a_first_write_refuses_an_empty_table_recorded_meanwhile_under_another_c
     kept = identity.read_table_identity_metadata(_table(name).get_metadata())
     assert kept is not None and kept.data_context_key == other_context
     assert _table(name).scan().to_table().num_rows == 0
+
+
+# ----------------------------------------------- independent review of 48aa8c871
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("order", ["forward", "reversed"])
+def test_an_ambiguous_append_never_lets_another_connector_overwrite_its_key(
+    monkeypatch: pytest.MonkeyPatch, order: str
+) -> None:
+    """Review B1: connector B checks a key from a snapshot opened before connector A,
+    under the same lease, appended it and lost the reply. B's check and flush read
+    the keys again under the lease's lock, so A's stored row is kept, as on main.
+
+    The pause is placed before B's key check through ``existing_record_ids``, the
+    timing hook the reviewer's reproduction used; every act is a public call.
+    """
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    first = ConnectorArrowDatabase(writable_connector(held=False))
+    second = ConnectorArrowDatabase(writable_connector(held=False))
+    ready, appended = threading.Event(), threading.Event()
+    append = fake.FakeKeyedTable.append
+    check = SpiralDBTables.existing_record_ids
+
+    def lost_reply(table: fake.FakeKeyedTable, batch: pa.Table) -> Any:
+        """Store the rows before losing the reply for the selected append."""
+        result = append(table, batch)
+        if b"r1" in batch.column("__record_id").to_pylist():
+            raise fake.SpiralError("the reply was lost")
+        return result
+
+    def paused(tables: SpiralDBTables, name: str, ids: Any) -> set[bytes]:
+        if b"r1" in ids:
+            ready.set()
+            assert appended.wait(10)
+        return check(tables, name, ids)
+
+    def peer() -> str:
+        given = rows(["r1"], offset=99)
+        try:
+            _add(second, _reordered(given) if order == "reversed" else given)
+        except ValueError:
+            return "refused"
+        return "accepted"
+
+    with database_writes([first, second], owner="test"):
+        _add(first, rows(["r0"]), flush=True)
+        _add(first, rows(["r1"], offset=10), skip_duplicates=True)
+        with monkeypatch.context() as patch, ThreadPoolExecutor(1) as threads:
+            patch.setattr(SpiralDBTables, "existing_record_ids", paused)
+            future = threads.submit(peer)
+            assert ready.wait(10)
+            try:
+                with monkeypatch.context() as lost:
+                    lost.setattr(fake.FakeKeyedTable, "append", lost_reply)
+                    with pytest.raises(Exception, match="reply was lost"):
+                        first.flush()
+            finally:
+                appended.set()
+            _ = future.result()
+        second.flush()
+    got = _get(ConnectorArrowDatabase(writable_connector(held=False)))
+    assert got is not None
+    assert sorted(zip(_record_ids(got), got["a.b"].to_pylist())) == [
+        (b"r0", 0),
+        (b"r1", 10),
+    ]
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("revisions", [("rev0",), ("rev0", "rev2")])
+def test_a_table_written_from_another_thread_is_reported_stale_at_once(
+    revisions: tuple[str, ...],
+) -> None:
+    """Review B3: the run's dataset listing is kept with its lease, so a table that
+    another connector of the run writes from a plain thread is in the next stale
+    report, as main reports it."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    first = ConnectorArrowDatabase(writable_connector(held=False))
+    second = ConnectorArrowDatabase(writable_connector(held=False))
+    paths = [(*RESULT[:-2], revision, "rdb_v1") for revision in revisions]
+
+    def stale() -> list[tuple[str, ...]]:
+        found = find_stale_tables(first, name_path=RESULT[:1], result_revision="rev1")
+        return sorted(entry.record_path for entry in found.tables)
+
+    with database_writes([first, second], owner="test"):
+        assert stale() == []
+        with ThreadPoolExecutor(1) as threads:
+            for path in reversed(paths):
+                threads.submit(
+                    second.add_records,
+                    path,
+                    rows(["key"]),
+                    record_id_column="__record_id",
+                    flush=True,
+                ).result()
+        assert stale() == sorted(paths)
+    assert stale() == sorted(paths)
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("order", ["forward", "reversed"])
+def test_sliced_nested_lists_are_written_and_read_through_the_database(
+    order: str,
+) -> None:
+    """The public form of ``test_append_copies_sliced_empty_string_and_binary_list_children``:
+    the same logical values, a slice with empty and null lists of strings and binary
+    nested in lists and structs, added and read back through the database."""
+    base = rows(["unused", "r1", "r2", "after"])
+    strings = pa.array(
+        [["prefix"], [], [], ["suffix"]], pa.large_list(pa.large_string())
+    )
+    blobs = pa.array(
+        [[b"prefix"], [], [], [b"suffix"]], pa.large_list(pa.large_binary())
+    )
+    nullable = pa.array([["prefix"], None, [], None], pa.large_list(pa.large_string()))
+    nested = pa.StructArray.from_arrays([blobs, nullable], names=["blobs", "optional"])
+    lists = pa.array(
+        [[["prefix"]], [[]], [], [["suffix"]]],
+        pa.large_list(pa.large_list(pa.large_string())),
+    )
+    given = (
+        base.append_column("texts", strings)
+        .append_column("nested", nested)
+        .append_column("lists", lists)
+        .slice(1, 2)
+    )
+    if order == "reversed":
+        given = _reordered(given)
+    db = ConnectorArrowDatabase(writable_connector())
+    _add(db, given, flush=True)
+    got = _get(ConnectorArrowDatabase(writable_connector()))
+    assert got is not None
+    assert by_id(got.select(given.column_names)).equals(by_id(given))
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("order", ["forward", "reversed"])
+def test_an_ambiguous_first_append_is_reported_stale_at_once(
+    monkeypatch: pytest.MonkeyPatch, order: str
+) -> None:
+    """Delta review of 1c7e53036: after the run's listing is taken, another connector
+    of the run makes the first append to a new table from a thread; the service
+    stores the rows and the reply is lost. The next stale report lists the table,
+    as main does, and so does a report after another table is written."""
+    import asyncio
+
+    first, second, third = (
+        ConnectorArrowDatabase(writable_connector(held=False)) for _ in range(3)
+    )
+    paths = [(*RESULT[:-2], revision, "rdb_v1") for revision in ("rev0", "rev2")]
+    append = fake.FakeKeyedTable.append
+
+    def lost_reply(table: fake.FakeKeyedTable, batch: pa.Table) -> Any:
+        """Store the rows before losing the reply for a database table append."""
+        result = append(table, batch)
+        if "__record_id" in batch.column_names:
+            raise fake.SpiralError("the reply was lost")
+        return result
+
+    def stale() -> list[tuple[str, ...]]:
+        found = find_stale_tables(first, name_path=RESULT[:1], result_revision="rev1")
+        return sorted(entry.record_path for entry in found.tables)
+
+    def write(db: ConnectorArrowDatabase, path: tuple[str, ...]) -> None:
+        given = rows(["key"])
+        _ = db.add_records(
+            path,
+            _reordered(given) if order == "reversed" else given,
+            record_id_column="__record_id",
+            flush=True,
+        )
+
+    async def exercise() -> None:
+        assert stale() == []
+        with monkeypatch.context() as lost:
+            lost.setattr(fake.FakeKeyedTable, "append", lost_reply)
+            with pytest.raises(Exception, match="reply was lost"):
+                await asyncio.to_thread(write, second, paths[0])
+        assert stale() == [paths[0]]
+        assert (got := first.get_all_records(paths[0])) is not None
+        assert got.num_rows == 1
+        await asyncio.create_task(asyncio.to_thread(write, third, paths[1]))
+        assert stale() == sorted(paths)
+
+    with database_writes([first, second, third], owner="test"):
+        asyncio.run(exercise())
+    assert stale() == sorted(paths)
+
+
+@pytest.mark.usefixtures("root")
+def test_reused_connector_resolves_replaced_table_on_next_write_scope() -> None:
+    """A replacement between write scopes receives the next scope's writes."""
+    database = ConnectorArrowDatabase(writable_connector(held=False))
+    with database_writes([database], owner="initial write"):
+        _add(database, rows(["old"]), flush=True)
+
+    name = identity.spiral_table_name(RESULT)
+    client = fake.FakeClient()
+    retired_id = client.keyed_table("p", "d", name).resource_id
+    _rename(name, "retired")
+    replacement = ConnectorArrowDatabase(writable_connector(held=False))
+    with database_writes([replacement], owner="replace table"):
+        _add(replacement, rows(["replacement"]), flush=True)
+    with database_writes([database], owner="write to replacement"):
+        _add(database, rows(["new"]), flush=True)
+
+    retired = client.keyed_table_by_id(retired_id).scan().to_table()
+    current = client.keyed_table("p", "d", name).scan().to_table()
+    assert _record_ids(retired) == [b"old"]
+    assert sorted(_record_ids(current)) == [b"new", b"replacement"]

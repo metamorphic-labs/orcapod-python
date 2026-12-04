@@ -668,8 +668,10 @@ algorithm produced it.**
   hex digest: `to_hex()`. A name later fed into a hash (the function `uri` in a pod's
   identity, system-tag column names in an entry-id table) is still a name.
 - Source ids: every source id is `<kind>_v<N>:<name>` (ITL-1425). A default name built from
-  a hash is `<label>:<hex>` (`derived_v1:semantic_v1:<hex>`, via `to_string()`, never a
-  label literal; built by `hash_source_name`). A value folded by an operation is
+  a hash is `<label>:<hex>` (via `to_string()`, never a label literal; built by
+  `hash_source_name`). A job-backed derived source prefixes the labelled node hash with the
+  job path, giving `derived_v1:<job path>:<label>:<hex>` (`derived_source_name`, ITL-1564).
+  A value folded by an operation is
   `<operation label>:<hex>` (`batch_v1:` / `group_v1:`, for the folded source id and record id
   alike).
 - Record ids (developer, November 16, 2026, ITL-1154): the record-id system tag holds the row
@@ -679,6 +681,7 @@ algorithm produced it.**
   `row_identifiers` writes the same text for whole columns, and a property test in CI checks
   that the two agree byte for byte over generated keys. Never format a record id by hand
   or build it with `uuid5`. It is not a hash, holds no source id and carries no label.
+  Derived sources also use the labelled lineage fold (ITL-1564).
   A source-info token is `<source id>::<record id>::<column>`.
 - A hash stored as a value in its own column or field carries its label: `to_string()` as
   text, `to_prefixed_digest()` in a binary column.
@@ -952,15 +955,34 @@ element come from a tag value, or from anywhere other than the input's data elem
 the step is not an operator: it is a derived source. So a tag's value is offered as data only
 by a source, `DerivedSource(origin, tags_as_data={tag: data_name})` (ITL-939), never by an
 operator. That form is a new root: fresh provenance through `SourceStreamBuilder`, schema-only
-`pipeline_hash`, and a `source_id` the user must give (developer, November 21, 2026, ITL-1313:
-"simply make them throw an error if source id is not provided"): it has no default, and
-`DerivedSource(..., tags_as_data=...)` and `node.as_source(tags_as_data=...)` raise
-`ValueError` without one, before the origin is read; a saved config without one is refused
-too. The given string is its name (`derived_v1:<name>` in system-tag values and source-info
+`pipeline_hash`, and a full source id. A derivation over another root source requires an explicit
+source_id and refuses its absence before reading the origin, including when loaded
+from a saved config (ITL-1313). A job-backed derivation uses the same default id with
+or without tag copies (ITL-1564). The given string is its name (`derived_v1:<name>` in system-tag values and source-info
 tokens, ITL-1425), and with the sorted mapping the source id is the source's identity (the
 origin enters only through the schema). The
 config type key stays `derived`. `DerivedSource` without `tags_as_data` (a job node's stored records)
-keeps its old identity; do not change it (ITL-956).
+uses the root source identity: full source id, Arrow schema identity and an empty key
+tuple. The default source id carries the job path and the node's labelled content hash
+(ITL-1564). A given source name also enters the content hash. Both forms put the
+record-id policy into the content hash when it is not key columns: the marker
+`("record_id_policy", "lineage_fold")` for the default fold, `"position"` for explicit
+`record_id_columns=()`, so a cache kept under the hash never mixes two policies' rows.
+A derived source keeps its origin's user-column order and appends tag copies in sorted
+new-name order.
+
+Both forms stamp one pair and fresh tokens through SourceStreamBuilder. The default
+record id folds all upstream pairs with arrow_utils.fold_system_tag_values, sorting by
+full record-id column name and flattening each triple (record-id column name, source-id
+value, record-id value). DerivedSource defines the derived_row_v1 label once. An explicit
+record_id_columns for tags_as_data keeps its configured key policy. A job node serves the
+most recent readable stored record per lineage, breaking a function recording-time tie by
+the greater result UUIDv7. Rows still tied (an operator's rows of one recording time, a
+function's rows sharing the recording time and the result id) are refused, naming the
+lineage fold and both candidates' stored row indices, recording times, and result IDs
+when available. Other selection rules are planned. The source refuses missing
+or incomplete pairs and repeated lineages that survive selection.
+
 The `tags_as_data` argument is provisional and may be removed (ITL-1020), so when in
 doubt start with a data-tag, or start with data and promote it to a data-tag if needed.
 
@@ -1275,9 +1297,9 @@ are defined in one module, `core/row_ids.py`; never build one of these preimages
   The type rule is the pure function
   `schema_utils.token_layers_fit`; `token_shape_violations` lists the violating columns and
   `token_shape_error` words the `InputValidationError`, which names the token column, the
-  data column and both types. Never loosen it. NOT covered: a record batch sent into an
-  `OutputChannel` (the channels are not wired into nodes; the stream `result()` builds is
-  checked; the follow-up is ITL-1526), and a `Data` built by hand outside a stream. The null check reads the
+  data column and both types. Never loosen it. A record batch sent into an
+  `OutputChannel` is checked by the same rule, per batch, after its token types are settled
+  (ITL-1845, in part ITL-1526). NOT covered: a `Data` built by hand outside a stream. The null check reads the
   validity of EVERY list level of a list-typed token column (`schema_utils.null_list_level`:
   the null count of each level's arrays, no value), and the error says at which level (0 is the
   token itself). A typed zero-row table and a plain string token are unaffected. No
@@ -1670,7 +1692,7 @@ data. The rules:
   datagrams' Arrow tables (`as_table()`), never from `as_dict()` values, and take the data
   context from those datagrams (`data_context_key`). Add new async operators to
   `tests/test_core/operators/test_async_sync_equivalence.py`.
-- Record-batch channels (ITL-1347, ITL-1362; not wired into nodes or orchestrators yet):
+- Record-batch channels (ITL-1347, ITL-1362; wired into the async batch region, ITL-1845):
   `InputChannel` (`core/streams/record_batch_input.py`) and `OutputChannel`
   (`core/record_batch_channels.py`) carry a stream's rows as Arrow record batches; operators
   see them only through the protocols `RecordBatchInput` / `RecordBatchOutput` of
@@ -1696,6 +1718,31 @@ data. The rules:
   input (`to_stream()`); `Batch` with a size has its own form, grouping rows by arrival. A new
   operator whose output rows each come from one input row declares `ROW_BY_ROW`; write no
   other per-operator batch code.
+  The async orchestrator's batch region (stage 5a, ITL-1845; `_batch_region`): bound
+  snapshot source job nodes (the `StreamBase` default `async_iter_data`, or a source that
+  answers `snapshot_batch_streams()`, a required `SourceProtocol` member every source kind
+  and wrapper answers for itself: never probe it) and library unary operator job nodes whose
+  one input is a region node with declared Arrow types send record batches
+  (`async_execute_batches` of `SourceNodeBase` and `OperatorJobNode`, with `main`'s hook
+  placement, `LOG`, `REPLAY`, zero-row keep and failure handling). Every other node (joins,
+  function, side-effect, held, polling) keeps the row form and gets rows from the boundary
+  adapter `_rows_from_batches`, batch by batch, which turns an `UpstreamFailedError` into a
+  normal row-channel close. A region producer that fails calls `output.fail(error)`, so its
+  readers raise at the failure point and a region `LOG` node never stores a partial
+  result; failure selection skips `UpstreamFailedError`. An output channel and its readers
+  share one `BatchStreams` (`static_output_pod.py`): the description is derived once per
+  channel, never per batch; read it when wiring, inside `shared_zero_row_memo()`.
+  A source with its own `async_iter_data` joins only where its batches are read exactly as
+  `snapshot_batch_streams` gives them, asked once when the region is decided, before it is
+  wired (`SourceJobNode.region_snapshot_batches`; the streams are what it sends), and only
+  when one class defines both its `async_iter_data` and its `snapshot_batch_streams`; `None`
+  keeps it on main's row route, its own reader; never read it whole in place of that reader. Every region
+  output holds its end (`OutputChannel(hold_end=True)`) until its node's work after the last
+  batch (kept output, `LOG` store, modified time, end hook) returned; the orchestrator then
+  calls `release_end()`, so a failure there reaches readers as `UpstreamFailedError`, never
+  as a normal end. A region node that sent no row is collected as the sync route collects
+  it (`rows_on_read([], node)`). A source keeps the whole batches of a narrowed whole read
+  only when the run collects results (`keep_whole`).
 - A Python declaration with a `float32` or `float16` dict key or set element raises
   `NarrowFloatKeyError` (ITL-1591, D16, D25 and D41). Narrowing can turn two distinct
   keys or elements into one stored value and lose an entry. The check in
@@ -1764,7 +1811,9 @@ data. The rules:
   `source_ids.build_source_id` and parsed only by `source_ids.parse_source_id` (split at the
   first `:`; the kind part never holds `:`, the name may). Bump a kind's version when a row
   read before a change could read differently after it (other values, Arrow types or record
-  id). A saved config holds `source_name`, `source_name_given` (given or default:
+  id). The provisional `DerivedSource` is an exception. It retains `derived_v1` when its
+  default record IDs move from positional IDs to folded upstream lineage (ITL-1564).
+  A saved config holds `source_name`, `source_name_given` (given or default:
   read back, never guessed, by `RootSource._from_saved_name`) and `source_version` apart (the kind is
   `source_type`); loaded where the class declares another version, the source has the
   installed version's id (`SourceVersionWarning`), never a rewritten one. A slot (a
@@ -1781,7 +1830,9 @@ data. The rules:
   by `PipelineJob.load`. The name-shaped-like-an-id warning is for a given name only, not a
   default location. Tokens,
   system tags and `source_id` show the full id; a record id never holds the source id. A
-  `DerivedSource` with `tags_as_data` has no default: it requires a `source_id` (ITL-1313).
+  job-backed derivation takes the job path from PipelineJob.name, joining its components with
+  `/`. A missing or empty name or a component containing `/` or `:` requires an explicit
+  source_id. The database location does not enter the id (ITL-1564).
   A default name built from a hash is `<algorithm label>:<hex>`, built
   only by `core/sources/source_ids.hash_source_name` (an in-memory source hashes its table as
   given; `hash_in_key_order=True`, refused without key columns or with a `source_id`, hashes
@@ -1817,8 +1868,8 @@ data. The rules:
   origin's source id is never written into a default id. `SourceStreamBuilder.build` needs
   the kind part (`kind_part`) and takes the name (`source_name`) or makes the hash default.
 - `ArrowTableStream` requires at least one data column; raises `ValueError` otherwise.
-- A job node shows its current run; `node.as_source()` shows everything stored for it
-  (developer, November 13, 2026, ITL-1095). After a run, a `FunctionJobNode` returns exactly
+- A job node shows its current run. `node.as_source()` reads the most recent readable
+  stored row for each lineage (ITL-1564). After a run, a `FunctionJobNode` returns exactly
   the rows of that run's inputs, sync or async (ITL-1093). Before a run in this process (a
   fresh or loaded job), after a run that raised, after `clear_cache()`, and while stale, every
   function and operator job node reads empty (zero typed rows; `head()` is `not_computed` and
