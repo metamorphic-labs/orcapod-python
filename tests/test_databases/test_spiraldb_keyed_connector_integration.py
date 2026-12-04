@@ -6,6 +6,9 @@ The fake's runs are always on. The live runs need ``SPIRAL_INTEGRATION_TESTS=1``
 set, a missing sign-in fails the tests rather than skipping them. ``SPIRAL_SERVER_URL``
 names another address.
 
+The viewer-only check also needs ``SPIRAL_VIEWER_CLIENT_ID`` and
+``SPIRAL_VIEWER_KEY_FILE`` for a workload with viewer access to the test project.
+
 Spiral SDK cannot drop keyed tables. The reading cases use fixed tables, with
 ``ORCAPOD_SPIRAL_CONFORMANCE_DATASET`` overriding their dataset, and seed the same rows
 through the SDK on every run. The discovery cases run Orcapod jobs with fixed names in a
@@ -33,16 +36,23 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 
-from orcapod.databases import ConnectorArrowDatabase, SpiralDBKeyedConnector
+from orcapod import PipelineRepository
+from orcapod.databases import (
+    ConnectorArrowDatabase,
+    InMemoryArrowDatabase,
+    SpiralDBKeyedConnector,
+)
 from orcapod.databases.spiraldb_keyed import connector as connector_module
 from orcapod.databases.spiraldb_keyed import schema_table as st
 from orcapod.databases.spiraldb_keyed.connector import SpiralDBTableNotFoundError
+from orcapod.errors import SpiralDBWritePermissionError
 from orcapod.sources import SpiralDBTableSource
 from orcapod.types import Condition, col
 from tests.test_core.sources.test_discovered_results import (
     assert_discovery_without_function_module,
 )
 from tests.test_databases import fake_spiral_sdk as fake
+from tests.test_pipeline.test_pipeline_repository import _run_job
 
 _LIVE = os.environ.get("SPIRAL_INTEGRATION_TESTS") == "1"
 _PROJECT = os.environ.get("SPIRAL_PROJECT_ID", "")
@@ -90,6 +100,38 @@ def test_live_discovery_recovers_an_ordinary_pipeline(
             job_name=job_name,
             expect_all_calls=False,
         )
+
+
+@pytest.mark.skipif(
+    not (_LIVE and _PROJECT),
+    reason="Set SPIRAL_INTEGRATION_TESTS=1 and SPIRAL_PROJECT_ID",
+)
+def test_live_viewer_cannot_publish(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise the store's refusal to create a publication table as a viewer."""
+    viewer = os.environ.get("SPIRAL_VIEWER_CLIENT_ID")
+    key_file = os.environ.get("SPIRAL_VIEWER_KEY_FILE")
+    if not viewer or not key_file or not Path(key_file).is_file():
+        pytest.skip("Set SPIRAL_VIEWER_CLIENT_ID and SPIRAL_VIEWER_KEY_FILE")
+    monkeypatch.setenv("SPIRAL_CLIENT_ID", viewer)
+    monkeypatch.setenv("SPIRAL_PRIVATE_KEY", Path(key_file).read_text())
+    dataset = f"{_DISCOVERY_DATASET}_{uuid.uuid4().hex}"
+    overrides = {"server.url": _URL}
+    with (
+        SpiralDBKeyedConnector(
+            _PROJECT, dataset, overrides, writable=True
+        ) as connector,
+        SpiralDBKeyedConnector(_PROJECT, dataset, overrides) as reader,
+    ):
+        assert connector.get_publisher_identity() == f"workload:{viewer}"
+        assert reader.get_table_names() == []
+        repository = PipelineRepository(ConnectorArrowDatabase(connector))
+        job = _run_job("viewer-check", InMemoryArrowDatabase(), 10, run=False)
+        with pytest.raises(
+            SpiralDBWritePermissionError, match="likely no write access"
+        ) as raised:
+            repository.publish(job)
+        assert isinstance(raised.value.__cause__, connector_module.sp.SpiralError)
+        assert reader.get_table_names() == []
 
 
 _INNER = pa.struct([pa.field("q", pa.int8()), pa.field("b", pa.large_string(), False)])

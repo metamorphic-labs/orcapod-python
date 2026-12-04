@@ -31,6 +31,7 @@ from orcapod.databases import (
     SpiralDBKeyedConnector,
     SQLiteConnector,
 )
+from orcapod.errors import SpiralDBWritePermissionError
 from orcapod.pipeline.repository import PIPELINE_JSON_HASH_LABEL
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.sources import DictSource
@@ -836,6 +837,44 @@ def test_spiral_repository_reads_do_not_write(tmp_path: Path) -> None:
             assert _totals(repository.load(job.name, database=results)) == [11, 12]
             for spy in spies:
                 spy.assert_not_called()
+
+
+@pytest.mark.parametrize("seeded", [False, True], ids=["create", "append"])
+def test_spiral_publish_refusal_leaves_repository_unchanged(
+    tmp_path: Path, seeded: bool
+) -> None:
+    with (
+        fake_spiral_sdk.install(tmp_path),
+        SpiralDBKeyedConnector("p", "pipelines", writable=True) as connector,
+    ):
+        database = ConnectorArrowDatabase(connector)
+        repository = PipelineRepository(database)
+        results = InMemoryArrowDatabase()
+        if seeded:
+            original = repository.publish(_run_job("daily", results, 10))
+            expected = [original]
+            owner, method = fake_spiral_sdk.FakeKeyedTable, "append"
+            message = (
+                "Scandal:Internal (message: remote service returned an unknown error "
+                "(status 404))"
+            )
+        else:
+            expected = []
+            owner, method = fake_spiral_sdk.FakeProject, "create_keyed_table"
+            message = "remote service returned an unknown error (status 404)"
+
+        job = _run_job("daily", results, 20)
+        refusal = fake_spiral_sdk.SpiralError(message)
+        with (
+            patch.object(owner, method, side_effect=refusal) as write,
+            pytest.raises(PermissionError, match="likely no write access") as raised,
+        ):
+            repository.publish(job)
+        write.assert_called_once()
+        assert isinstance(raised.value, SpiralDBWritePermissionError)
+        assert raised.value.__cause__ is refusal
+        database.flush()
+        assert repository.list_versions(job.name) == expected
 
 
 def test_spiral_repository_records_authenticated_author(tmp_path: Path) -> None:

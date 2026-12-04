@@ -15,6 +15,7 @@ import pyarrow as pa
 from orcapod.contexts import get_default_context_key
 from orcapod.contexts.stored import keep_rows_of_data_context, with_data_context
 from orcapod.databases._pending_commits import PendingCommit, observe_records
+from orcapod.errors import SpiralDBWritePermissionError
 from orcapod.hashing.labelled_hash import canonical_json
 from orcapod.pipeline.job import PipelineJob
 from orcapod.pipeline.source_only_job import SourceOnlyPipelineJob
@@ -196,6 +197,8 @@ class PipelineRepository:
         Raises:
             PipelinePublicationConflictError: If another writer stored a
                 different job at the chosen version.
+            SpiralDBWritePermissionError: If SpiralDB refuses the write with a
+                response that suggests missing write access.
             ValueError: If the name is empty, the database discards records,
                 or the job cannot be saved.
         """
@@ -295,6 +298,8 @@ class PipelineRepository:
                     )
                 accepted = True
                 self._database.flush_batch(_TABLE_PATH)
+            except SpiralDBWritePermissionError:
+                raise
             except Exception as exc:
                 if not accepted:
                     raise
