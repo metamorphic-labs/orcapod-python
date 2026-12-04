@@ -1197,6 +1197,10 @@ the pipeline, function, and node content hash and exposes the tag and data Arrow
 schemas. Opening an entry returns a provisional `DerivedSource` you can pass to another
 job. Discovery reads the current layout and data context. It needs access to both the
 pipeline records and the function results and performs no writes or computation.
+Discovery uses the full stored pipeline folder as the pipeline name. A database
+prefix becomes part of that name and of the derived source ID. A job stored at the
+root without a pipeline folder is skipped. When opening a Delta database by
+directory, use the store root that contains the job folders.
 List the database again to find results from later runs.
 
 ```python

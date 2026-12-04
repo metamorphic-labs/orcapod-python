@@ -134,10 +134,13 @@ def _input(
 
 
 def _job(
-    database: ArrowDatabaseProtocol, *sources: ArrowTableSource
+    database: ArrowDatabaseProtocol,
+    *sources: ArrowTableSource,
+    name: str | tuple[str, ...] = ("examples", "summaries"),
+    result_database: ArrowDatabaseProtocol | None = None,
 ) -> tuple[PipelineJob, tuple[FunctionJobNode, ...]]:
     """Attach the same pod to each input in one job."""
-    job = PipelineJob(name=("examples", "summaries"), database=database)
+    job = PipelineJob(name=name, database=database, result_database=result_database)
     labels = [f"summary_{index}" for index in range(len(sources))]
     with job:
         for label, source in zip(labels, sources, strict=True):
@@ -343,6 +346,46 @@ def test_discovery_keeps_the_stored_order_when_a_later_job_reorders_tags() -> No
     assert first.content_hash() == reference.content_hash()
     assert len(_CALLS) == 2
     _assert_equivalent(source, reference, rows=2, stored_column_order=True)
+
+
+@pytest.mark.parametrize("name", ["daily", "side_effect_function"])
+def test_discovery_uses_the_full_pipeline_folder_from_any_view(name: str) -> None:
+    """Ordinary job folders include the writer's scope and survive reader scoping."""
+    database = InMemoryArrowDatabase()
+    job, (node,) = _job(database.at("shared"), _input("alpha", 10), name=name)
+    _run(job, asynchronous=False)
+    (root_entry,) = discover_function_results(database)
+    (scoped_entry,) = discover_function_results(database.at("shared", name))
+
+    assert root_entry.pipeline_name == scoped_entry.pipeline_name == ("shared", name)
+    assert root_entry.as_source().source_id == scoped_entry.as_source().source_id
+    assert node.job_name == (name,)
+    assert root_entry.as_source().source_name.startswith(f"shared/{name}:")
+
+
+def test_discovery_reports_a_pipeline_at_the_root_without_a_folder(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An empty job name leaves no folder for the default derived source ID."""
+    database = InMemoryArrowDatabase()
+    job, _ = _job(database, _input("alpha", 10), name=())
+    _run(job, asynchronous=False)
+
+    assert discover_function_results(database) == ()
+    assert "has no usable pipeline folder name" in caplog.text
+
+
+def test_discovery_reads_a_separately_scoped_result_view_under_the_root() -> None:
+    """The pipeline folder supplies the name when results live in a shared view."""
+    database = InMemoryArrowDatabase()
+    results = database.at("shared_results")
+    job, (node,) = _job(database, _input("alpha", 10), result_database=results)
+    _run(job, asynchronous=False)
+
+    (entry,) = discover_function_results(database)
+    assert entry.pipeline_name == job.name
+    assert discover_function_results(results) == ()
+    _assert_equivalent(entry.as_source(), node, rows=2)
 
 
 def test_discovery_rejects_an_output_type_that_disagrees_with_the_path(

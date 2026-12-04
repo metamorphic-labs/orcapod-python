@@ -29,6 +29,7 @@ from orcapod.core.result_cache import (
     stored_result_output_columns,
 )
 from orcapod.core.row_ids import INSTANCE_ID_COL
+from orcapod.core.sources.source_ids import derived_source_job_path
 from orcapod.core.sources.stream_builder import require_supported_nullable_types
 from orcapod.errors import InputValidationError
 from orcapod.logical_types.canonical_form import declaration_form_schema
@@ -51,11 +52,12 @@ logger = logging.getLogger(__name__)
 
 _Path = tuple[str, ...]
 _HEX = re.compile(r"[0-9a-f]+")
+_CONTEXT_FUNCTION_FOLDER = "side_effect_function"
 
 
 @dataclass(frozen=True, slots=True)
 class StoredFunctionResult:
-    """A stored node's results, identified by its function, team and node hash."""
+    """A stored node's results, identified by its function, folder and node hash."""
 
     pipeline_name: tuple[str, ...]
     function_name: str
@@ -115,8 +117,10 @@ def _function_path(path: _Path, *, result: bool) -> _FunctionPath | None:
     """Parse the URI at the end of a pipeline stem or result table prefix."""
     if len(path) < 4:
         return None
-    context_function = path[-4] == "side_effect_function" and ":ctx:" in path[-2]
-    if result and context_function:
+    context_function = (
+        result and path[-4] == _CONTEXT_FUNCTION_FOLDER and ":ctx:" in path[-2]
+    )
+    if context_function:
         name, combined, type_id = path[-3], path[-2], path[-1]
         # The context-taking result omits one URI component to keep its path shallow.
         schema, separator, suffix = combined.partition(":")
@@ -126,8 +130,7 @@ def _function_path(path: _Path, *, result: bool) -> _FunctionPath | None:
         namespace = path[:-4]
     else:
         name, schema, major, type_id = path[-4:]
-        context_function = len(path) >= 5 and path[-5] == "side_effect_function"
-        namespace = path[:-5] if context_function else path[:-4]
+        namespace = path[:-4]
     if not _HEX.fullmatch(schema) or not re.fullmatch(r"v[0-9]+", major):
         return None
     return _FunctionPath(namespace, (name, schema, major, type_id), context_function)
@@ -192,51 +195,38 @@ def _entry(
     result_path: _Path,
     schemas: tuple[pa.Schema, pa.Schema],
     node_hash: ContentHash,
-    pipeline_names: tuple[tuple[str, ...], ...],
+    pipeline_name: _Path,
+    context_function: bool,
     count: int,
-) -> list[StoredFunctionResult]:
+) -> StoredFunctionResult:
     """Set up the same read-only function node used by the saved-job loader."""
     from orcapod.pipeline.serialization import FALL_THROUGH_TAGS_KEY
 
     name, _, major, type_id = pipeline.function.uri
     tags, data = schemas
-    entries = []
-    for pipeline_name in pipeline_names:
-        node = FunctionJobNode.from_descriptor(
-            {
-                "label": name,
-                "node_type": "side_effect_function"
-                if pipeline.function.context_function
-                else "function",
-                "node_uri": pipeline.function.uri,
-                "data_context_key": context.context_key,
-                "table_scope": "pipeline_hash",
-                "pipeline_hash": ContentHash(
-                    context.semantic_hasher.hasher_id,
-                    bytes.fromhex(pipeline.pipeline_digest),
-                ).to_string(),
-                FALL_THROUGH_TAGS_KEY: tuple(
-                    key for key in tags.names if key in data.names
-                ),
-            },
-            databases={"pipeline": database, "result": database},
-            job_content_hash=node_hash.to_string(),
-            stored_tables=StoredFunctionTables(pipeline.path, result_path, schemas),
-        )
-        node.job_name = pipeline_name
-        entries.append(
-            StoredFunctionResult(
-                pipeline_name,
-                name,
-                int(major[1:]),
-                type_id,
-                node_hash,
-                schemas,
-                count,
-                node,
-            )
-        )
-    return entries
+    node = FunctionJobNode.from_descriptor(
+        {
+            "label": name,
+            "node_type": "side_effect_function" if context_function else "function",
+            "node_uri": pipeline.function.uri,
+            "data_context_key": context.context_key,
+            "table_scope": "pipeline_hash",
+            "pipeline_hash": ContentHash(
+                context.semantic_hasher.hasher_id,
+                bytes.fromhex(pipeline.pipeline_digest),
+            ).to_string(),
+            FALL_THROUGH_TAGS_KEY: tuple(
+                key for key in tags.names if key in data.names
+            ),
+        },
+        databases={"pipeline": database, "result": database},
+        job_content_hash=node_hash.to_string(),
+        stored_tables=StoredFunctionTables(pipeline.path, result_path, schemas),
+    )
+    node.job_name = pipeline_name
+    return StoredFunctionResult(
+        pipeline_name, name, int(major[1:]), type_id, node_hash, schemas, count, node
+    )
 
 
 def _list_function_paths(
@@ -368,7 +358,11 @@ def discover_function_results(
     entries = []
     result_tables: dict[_Path, tuple[pa.Schema, set[bytes]] | None] = {}
     for pipeline in pipelines:
-        available = results[pipeline.function.context_function, pipeline.function.uri]
+        namespace = database.base_path + pipeline.function.namespace
+        uri = pipeline.function.uri
+        available = [(path, False) for path in results[False, uri]]
+        if namespace[-1:] == (_CONTEXT_FUNCTION_FOLDER,):
+            available.extend((path, True) for path in results[True, uri])
         table = database.get_all_records(pipeline.path)
         if table is None:
             continue
@@ -384,14 +378,14 @@ def discover_function_results(
             ) from exc
         if not by_node:
             continue
-        for path in available:
+        for path, _ in available:
             if path not in result_tables:
                 result_tables[path] = _result_index(database, path, context)
 
         for node_hash, result_ids in by_node.items():
             matches = [
-                (path, current)
-                for path in available
+                (path, context_function, current)
+                for path, context_function in available
                 if (current := result_tables[path]) is not None
                 and result_ids & current[1]
             ]
@@ -403,7 +397,7 @@ def discover_function_results(
                     "/".join(pipeline_location),
                 )
                 continue
-            path, (result_schema, _) = matches[0]
+            path, context_function, (result_schema, _) = matches[0]
             try:
                 tags, data, outputs = _stored_schemas(table, result_schema, context)
                 if (
@@ -423,10 +417,17 @@ def discover_function_results(
                     f"Cannot discover stored results from {'/'.join(pipeline_location)!r} "
                     f"and {'/'.join(database.base_path + path)!r}: {exc}"
                 ) from exc
-            pipeline_name = database.base_path + pipeline.function.namespace
-            if not pipeline_name:
+            pipeline_name = namespace[:-1] if context_function else namespace
+            try:
+                derived_source_job_path(pipeline_name)
+            except ValueError:
+                logger.warning(
+                    "Stored pipeline table %r has no usable pipeline folder name %r.",
+                    "/".join(pipeline_location),
+                    pipeline_name,
+                )
                 continue
-            entries.extend(
+            entries.append(
                 _entry(
                     database,
                     context,
@@ -434,7 +435,8 @@ def discover_function_results(
                     path,
                     (tags, data),
                     node_hash,
-                    (pipeline_name,),
+                    pipeline_name,
+                    context_function,
                     counts[node_hash],
                 )
             )
