@@ -10,7 +10,7 @@ from typing import Literal
 import pyarrow as pa
 import pytest
 
-from orcapod import PipelineJob, function_pod
+from orcapod import PipelineJob, discover_function_results, function_pod
 from orcapod.contexts.stored import CURRENT_LAYOUTS
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.databases import (
@@ -19,10 +19,9 @@ from orcapod.databases import (
     InMemoryArrowDatabase,
     SpiralDBConnector,
 )
-from orcapod.errors import ProvisionalHashWarning
-from orcapod.protocols.core_protocols.sources import SourceProtocol
+from orcapod.errors import InputValidationError, ProvisionalHashWarning
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
-from orcapod.sources import ArrowTableSource
+from orcapod.sources import ArrowTableSource, DerivedSource
 from orcapod.utils.provisional import reset_provisional_use_warnings
 from tests.test_databases import fake_spiral_sdk
 
@@ -36,16 +35,30 @@ EXPECTED_DIFFERENCES = {
 }
 
 
-def _discover(_database: ArrowDatabaseProtocol) -> list[tuple[str, SourceProtocol]]:
+def _discover(database: ArrowDatabaseProtocol) -> list[tuple[str, DerivedSource]]:
     """List the discovery labels and open their stored sources."""
-    pytest.skip("ITL-1948 API not wired yet")
+    return [
+        (entry.function_name, entry.as_source())
+        for entry in discover_function_results(database)
+    ]
 
 
 def _open_discovered(
-    _database: ArrowDatabaseProtocol, _node: FunctionJobNode
-) -> SourceProtocol:
+    database: ArrowDatabaseProtocol, node: FunctionJobNode
+) -> DerivedSource:
     """Select and open the stored content for this reference node."""
-    pytest.skip("ITL-1948 API not wired yet")
+    (entry,) = (
+        entry
+        for entry in discover_function_results(database)
+        if entry.node_content_hash == node.content_hash()
+    )
+    assert entry.function_name == "summarize"
+    assert entry.function_major == 0
+    assert entry.function_type == "python.function.v1"
+    assert entry.pipeline_record_count > 0
+    source = entry.as_source()
+    assert entry.arrow_schemas == source.arrow_schemas
+    return source
 
 
 _TAGS = ("unit", "trial")
@@ -166,7 +179,12 @@ def _assert_unchanged(
 
 
 def _assert_equivalent(
-    actual: SourceProtocol, node: FunctionJobNode, *, rows: int
+    actual: DerivedSource,
+    node: FunctionJobNode,
+    *,
+    rows: int,
+    expected_differences: frozenset[str] = frozenset(),
+    stored_column_order: bool = False,
 ) -> None:
     """Compare with the default source and verify every value under the new name."""
     expected = node.as_source()
@@ -175,6 +193,14 @@ def _assert_equivalent(
     assert actual.source_id == renamed.source_id
     assert actual.content_hash() == renamed.content_hash()
     assert actual.pipeline_hash() == renamed.pipeline_hash() == expected.pipeline_hash()
+    for stored, declared in zip(
+        actual.arrow_schemas, expected.arrow_schemas, strict=True
+    ):
+        if not stored_column_order:
+            assert stored.names == declared.names
+        assert set(stored.names) == set(declared.names)
+        for name in stored.names:
+            assert stored.field(name).equals(declared.field(name), check_metadata=True)
     differences: set[str] = set()
     if actual.source_id != expected.source_id:
         differences.add("source_id")
@@ -190,7 +216,12 @@ def _assert_equivalent(
     system_tags, _ = expected.keys(columns={"system_tags": True})
     assert set(system_tags) - set(_TAGS)
     actual_system_tags, _ = actual.keys(columns={"system_tags": True})
-    assert actual_system_tags == system_tags
+    if stored_column_order:
+        assert tuple(name for name in actual_system_tags if name not in _TAGS) == tuple(
+            name for name in system_tags if name not in _TAGS
+        )
+    else:
+        assert actual_system_tags == system_tags
 
     sort_keys: list[tuple[str, Literal["ascending", "descending"]]] = [
         (name, "ascending") for name in _TAGS
@@ -199,6 +230,11 @@ def _assert_equivalent(
         reference = expected.as_table(columns=columns).sort_by(sort_keys)
         renamed_table = renamed.as_table(columns=columns).sort_by(sort_keys)
         found = actual.as_table(columns=columns).sort_by(sort_keys)
+        if stored_column_order:
+            assert set(found.column_names) == set(reference.column_names)
+            assert set(found.column_names) == set(renamed_table.column_names)
+            reference = reference.select(found.column_names)
+            renamed_table = renamed_table.select(found.column_names)
         assert found.schema.equals(reference.schema, check_metadata=True)
         assert found.equals(renamed_table, check_metadata=True)
         assert found.num_rows == reference.num_rows == rows
@@ -213,7 +249,24 @@ def _assert_equivalent(
                     differences.add("source_info_tokens")
                 else:
                     differences.add(name)
-    assert differences == EXPECTED_DIFFERENCES
+    assert differences == expected_differences
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="ITL-1948 is awaiting the decision on supplying a separate team name",
+)
+def test_different_team_name_changes_only_source_identity_and_provenance() -> None:
+    """Pin the exact differences once the writer can supply a separate team name."""
+    database = InMemoryArrowDatabase()
+    job, (node,) = _job(database, _input("alpha", 10))
+    _run(job, asynchronous=False)
+    _assert_equivalent(
+        _open_discovered(database, node),
+        node,
+        rows=2,
+        expected_differences=frozenset(EXPECTED_DIFFERENCES),
+    )
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
@@ -276,6 +329,45 @@ def test_discovery_reads_rows_added_by_a_rerun(
     assert len(_CALLS) == 3
 
 
+def test_discovery_keeps_the_stored_order_when_a_later_job_reorders_tags() -> None:
+    """A reused pipeline keeps its first stored order despite a reordered declaration."""
+    database = InMemoryArrowDatabase()
+    job, (first,) = _job(database, _input("alpha", 10))
+    _run(job, asynchronous=False)
+    later, (reference,) = _job(database, _input("alpha", 10, interleaved=True))
+    _run(later, asynchronous=False)
+    source = _open_discovered(database, reference)
+
+    assert source.arrow_schemas[0].names == list(_TAGS)
+    assert reference.as_source().arrow_schemas[0].names == list(reversed(_TAGS))
+    assert first.content_hash() == reference.content_hash()
+    assert len(_CALLS) == 2
+    _assert_equivalent(source, reference, rows=2, stored_column_order=True)
+
+
+def test_discovery_rejects_an_output_type_that_disagrees_with_the_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mismatched stored type cannot produce an apparently valid source identity."""
+    database = InMemoryArrowDatabase()
+    job, _ = _job(database, _input("alpha", 10))
+    _run(job, asynchronous=False)
+    read = database.get_all_records
+
+    def read_wrong_output_type(
+        record_path: tuple[str, ...], record_id_column: str | None = None
+    ) -> pa.Table | None:
+        table = read(record_path, record_id_column)
+        if table is None or record_path[-1] != "rdb_v1":
+            return table
+        index = table.schema.get_field_index("ratio")
+        return table.set_column(index, "ratio", pa.nulls(table.num_rows, pa.string()))
+
+    monkeypatch.setattr(database, "get_all_records", read_wrong_output_type)
+    with pytest.raises(InputValidationError, match="stored output schema differs"):
+        discover_function_results(database)
+
+
 def _copy_stale_tables(
     source: ArrowDatabaseProtocol,
     target: ArrowDatabaseProtocol,
@@ -304,7 +396,9 @@ def _copy_stale_tables(
 @pytest.mark.parametrize(
     "old_layout", [False, True], ids=["other-context", "old-layout"]
 )
-def test_stale_records_are_not_offered_as_current(old_layout: bool) -> None:
+def test_stale_records_are_not_offered_as_current(
+    old_layout: bool, caplog: pytest.LogCaptureFixture
+) -> None:
     """Only the current node is discoverable alongside stale function pod records."""
     written = InMemoryArrowDatabase()
     job, (historical, matching) = _job(
@@ -317,6 +411,9 @@ def test_stale_records_are_not_offered_as_current(old_layout: bool) -> None:
     stale = _stored_tables(database)
     assert len(stale) == 2
     assert _discover(database) == []
+    assert (
+        "older table layout" if old_layout else "another data context"
+    ) in caplog.text
     _assert_unchanged(stale, database)
 
     job, (node,) = _job(database, _input("current", 10))

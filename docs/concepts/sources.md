@@ -1191,6 +1191,46 @@ With the default lineage-based record IDs, a
 `CachedSourceChangedRowError` if a newer stored result changes a lineage the cache already
 holds, so use a new cache path for the updated results.
 
+**Discovering results in a database.** Use `discover_function_results(database)` when
+you have the database and want to find its stored function results. Each entry identifies
+the pipeline, function, and node content hash and exposes the tag and data Arrow
+schemas. Opening an entry returns a provisional `DerivedSource` you can pass to another
+job. Discovery reads the current layout and data context. It needs access to both the
+pipeline records and the function results and performs no writes or computation.
+List the database again to find results from later runs.
+
+```python
+from tempfile import TemporaryDirectory
+
+from orcapod import PipelineJob, discover_function_results, function_pod
+from orcapod.databases import DeltaTableDatabase
+from orcapod.sources import DictSource
+
+
+@function_pod(output_keys="meters")
+def to_meters(centimeters: int) -> float:
+    return centimeters / 100
+
+
+with TemporaryDirectory() as directory:
+    job = PipelineJob(name="measurements", database=DeltaTableDatabase(directory))
+    readings = DictSource(
+        [{"sample": "a", "centimeters": 160}, {"sample": "b", "centimeters": 180}],
+        tag_columns=["sample"],
+        tag_only_columns=True,
+        source_id="readings",
+    )
+    with job:
+        to_meters.pod(readings)
+    job.run()
+
+    (entry,) = discover_function_results(DeltaTableDatabase(directory))
+    print(entry.function_name)
+    print(entry.as_source().as_table().sort_by("sample").to_pylist())
+# to_meters
+# [{'sample': 'a', 'meters': 1.6}, {'sample': 'b', 'meters': 1.8}]
+```
+
 **Using a tag value as an input to a computation.** Tags identify a row and data is what a
 function computes on. A data-tag (the default for a declared tag) is both: a function
 reads it through its data role, under the same name (see

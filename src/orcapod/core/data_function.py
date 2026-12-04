@@ -268,14 +268,9 @@ class DataFunctionBase(TraceableBase, Generic[E]):
             arrow_schema = schema_utils.declared_arrow_schema(
                 self.output_data_schema, context.type_converter
             )
-            # The labelled schema hash is fed into the semantic hasher as a one-schema
-            # tuple (a hash fed into a hash carries its label; a source's system-tag
-            # names hash the tag and data pair the same way), and the name holds the
-            # bare digest.
-            schema_hash = context.arrow_hasher.hash_schema(arrow_schema)
-            self._output_data_schema_hash = context.semantic_hasher.hash_object(
-                (schema_hash,)
-            ).to_hex()
+            self._output_data_schema_hash = function_output_schema_hash(
+                arrow_schema, context
+            )
         return self._output_data_schema_hash
 
     @property
@@ -775,6 +770,12 @@ DECLARATIONS: dict[str, DataFunctionTypeDeclaration] = {
     declaration.type_id: declaration for declaration in (PYTHON_FUNCTION,)
 }
 """Every data function type this version of Orcapod knows, by type id."""
+
+
+def function_output_schema_hash(schema: pa.Schema, context: DataContext) -> str:
+    """Return the bare output schema digest embedded in a function's URI."""
+    schema_hash = context.arrow_hasher.hash_schema(schema)
+    return context.semantic_hasher.hash_object((schema_hash,)).to_hex()
 
 
 def declaration_for(type_id: str) -> DataFunctionTypeDeclaration:
