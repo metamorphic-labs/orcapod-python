@@ -21,6 +21,8 @@ import polars as pl
 import pyarrow as pa
 import pytest
 
+from tests.profiles import is_quick
+
 from orcapod import PipelineJob, function_pod
 from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.sources import ArrowTableSource, DictSource
@@ -420,7 +422,7 @@ def test_a_held_source_feeds_a_region_node_rows(batch_nodes: list[str]) -> None:
 def test_a_many_batch_source_shows_the_sync_runs_rows(batch_nodes: list[str]) -> None:
     """A source of 70,000 rows in many record batches, through a chain of region
     operators and a function node: the async run shows the sync run's rows, in order."""
-    count = 70_000
+    count, chunk_size = (960, 64) if is_quick() else (70_000, 4096)
     schema = pa.schema(
         [
             pa.field("unit", pa.large_string(), nullable=False),
@@ -438,7 +440,7 @@ def test_a_many_batch_source_shows_the_sync_runs_rows(batch_nodes: list[str]) ->
         },
         schema=schema,
     )
-    table = pa.Table.from_batches(table.to_batches(max_chunksize=4096))
+    table = pa.Table.from_batches(table.to_batches(max_chunksize=chunk_size))
 
     def build() -> PipelineJob:
         source = ArrowTableSource(

@@ -18,6 +18,7 @@ from orcapod.sources import ArrowTableSource
 
 @pytest.mark.parametrize("kind", ["pipeline", "job", "job_with_database"])
 @pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.full_only
 def test_capture_and_hash_2000_node_unary_chain(kind: str, warm: bool) -> None:
     graph: Pipeline | PipelineJob
     if kind == "pipeline":
@@ -66,6 +67,7 @@ def test_capture_and_hash_2000_node_unary_chain(kind: str, warm: bool) -> None:
             _ = previous.content_hash()
 
 
+@pytest.mark.full_only
 def test_capture_and_hash_deep_diamond_ladder() -> None:
     graph = Pipeline("depth")
     stream: StreamProtocol = ArrowTableStream(
@@ -87,3 +89,25 @@ def test_capture_and_hash_deep_diamond_ladder() -> None:
     )
     with pytest.raises(UnboundSourceError, match="ArrowTableStream"):
         _ = last.content_hash()
+
+
+def test_short_chain_preserves_identity_and_runs() -> None:
+    """A compact graph runs through its captured entry point with the same identity."""
+    source = ArrowTableSource(
+        pa.table({"k": [1, 2], "v": [3, 4]}),
+        tag_columns=["k"],
+        source_id="short_chain_source",
+    )
+    job = PipelineJob("short_chain", database=InMemoryArrowDatabase())
+    with job:
+        stream: StreamProtocol = source
+        for index in range(12):
+            stream = stream.select_tag_columns(["k"], label=f"s{index}")
+
+    last = job.nodes["s11"]
+    assert last.pipeline_hash() == stream.pipeline_hash()
+    job.run()
+    assert last.as_table().select(["k", "v"]).to_pylist() == [
+        {"k": 1, "v": 3},
+        {"k": 2, "v": 4},
+    ]

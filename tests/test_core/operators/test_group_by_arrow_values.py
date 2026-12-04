@@ -24,6 +24,8 @@ import pyarrow as pa
 import pytest
 
 import orcapod as op
+from tests.profiles import arrangements, is_quick
+
 from orcapod.core.operators import GroupBy
 from orcapod.core.operators.arrow_keys import part_without_rule, polars_ready
 from orcapod.core.operators.group_by import (
@@ -176,7 +178,7 @@ def test_keys_that_differ_below_python_precision_are_separate_groups(
         "v": pa.array([0, 1, 2, 3, 4], pa.int64()),
     }
     seen: dict[str, Any] = {}
-    for order in itertools.permutations(range(5)):
+    for order in arrangements(range(5)):
         source = _source(
             _permuted(columns, order), ["k", "t"], plain=None if plain else ["t"]
         )
@@ -209,7 +211,7 @@ def test_two_exact_keys_group_by_both_values_in_every_row_order(
     }
     plain = {"plain": None, "data_tags": ["t"], "mixed": ["a", "t"]}[roles]
     seen: dict[str, Any] = {}
-    for order in itertools.permutations(range(5)):
+    for order in arrangements(range(5)):
         grouped = _source(
             _permuted(columns, order), ["a", "b", "t"], plain=plain
         ).group_by(by)
@@ -257,7 +259,7 @@ def _expected_lists(name: str) -> list[Any]:
 def test_data_lists_hold_the_input_values_bit_for_bit(roles: str) -> None:
     """Every data list equals the input's values in member order, read exactly."""
     plain = {"plain": None, "data_tags": [], "mixed": ["t"]}[roles]
-    for order in itertools.permutations(range(5)):
+    for order in arrangements(range(5)):
         source = _source(_permuted(DATA_COLUMNS, order), ["g", "t"], plain=plain)
         table = source.group_by("g").as_table()
         for name in DATA_NAMES:
@@ -320,7 +322,7 @@ def test_members_are_ordered_by_the_exact_value_of_a_tag(
         "rid": pa.array(["r2", "r3", "r0", "r1"], pa.large_string()),
         "v": pa.array([0, 1, 2, 3], pa.int64()),
     }
-    for order in itertools.permutations(range(4)):
+    for order in arrangements(range(4)):
         source = _source(_permuted(columns, order), ["g", "t", "u"])
         grouped = source.group_by("g", member_order=member_order)
         assert grouped.as_table().column("v").to_pylist() == [[1, 0, 3, 2]]
@@ -333,7 +335,7 @@ def test_members_are_ordered_by_a_decimal256_tag() -> None:
         "rid": pa.array(["r0", "r1", "r2", "r3"], pa.large_string()),
         "v": pa.array([0, 1, 2, 3], pa.int64()),
     }
-    for order in itertools.permutations(range(4)):
+    for order in arrangements(range(4)):
         grouped = _source(_permuted(columns, order), ["g", "t"]).group_by("g")
         assert grouped.as_table().column("v").to_pylist() == [[0, 2, 1, 3]]
 
@@ -353,7 +355,9 @@ def test_a_list_valued_tag_orders_by_exact_elements_with_nulls_last_at_every_dep
     }
     # [] < [1] < [1, 2] < [1, null] < [2] < [null] < null; on main [1] and [2] tied.
     expected = [[4, 5, 6, 0, 1, 3, 2]]
-    for order in itertools.islice(itertools.permutations(range(7)), 0, 5040, 97):
+    for order in itertools.islice(
+        arrangements(range(7)), 0, 5040, 1 if is_quick() else 97
+    ):
         grouped = _source(_permuted(columns, order), ["g", "t"]).group_by("g")
         assert grouped.as_table().column("v").to_pylist() == expected
 
@@ -496,7 +500,7 @@ def _list_kind_columns(t1: Column) -> dict[str, Column]:
 def test_every_list_kind_orders_members_element_by_element(name: str) -> None:
     t1, by_name, t2_first = LIST_KIND_CASES[name]
     columns = _list_kind_columns(t1)
-    for order in itertools.permutations(range(5)):
+    for order in arrangements(range(5)):
         source = _source(_permuted(columns, order), ["g", "t1", "t2"])
         for member_order, expected in ((None, by_name), (["t2"], t2_first)):
             grouped = source.group_by("g", member_order=member_order)
@@ -622,7 +626,7 @@ def test_every_list_and_fold_follows_one_member_order(roles: str) -> None:
     }
     row_of_a = {10 + i: f"r{i}" for i in range(6)}
     plain = {"plain": None, "data_tags": [], "mixed": ["u"]}[roles]
-    for order in itertools.permutations(range(6)):
+    for order in arrangements(range(6)):
         source = _source(_permuted(columns, order), ["g", "t", "u"], plain=plain)
         for member_order in (None, ["u"]):
             table = source.group_by("g", member_order=member_order).as_table(

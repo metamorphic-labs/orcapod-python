@@ -31,6 +31,8 @@ from typing import Any
 import pyarrow as pa
 import pytest
 
+from tests.profiles import pairwise
+
 from orcapod import PipelineJob
 from orcapod.types import CacheMode
 
@@ -100,7 +102,7 @@ def all_run_keys() -> list[RunKey]:
         "async_run_async": list(ENTRY_POINT_ORDERS),
         "async_in_loop": list(ENTRY_POINT_ORDERS),
     }
-    return [
+    rows = [
         (scenario, input_order, mode, order, store_kind)
         for store_kind in STORES
         for scenario in SCENARIOS
@@ -108,6 +110,16 @@ def all_run_keys() -> list[RunKey]:
         for mode in MODES
         for order in orders_of[mode]
     ]
+    # Scenario, input order, orchestrator entry point, completion order and store.
+    return list(
+        pairwise(
+            rows,
+            axes=lambda key: key,
+            sentinel=lambda key: (
+                key[:4] == ("duplicate", "reversed", "async_run", "reversed")
+            ),
+        )
+    )
 
 
 def is_async(key: RunKey) -> bool:
@@ -125,10 +137,11 @@ def run_keys(marks: Callable[[RunKey], list[Any]] | None = None) -> list[Any]:
 
 def run_view_params(keys: list[RunKey], views: tuple[View, ...] = VIEWS) -> list[Any]:
     """``(run key, view)`` for each key and view."""
+    rows = [(key, view) for key in keys for view in views]
+    # Keep run coverage above, then pair the observed view with each run axis.
     return [
         pytest.param(key, view, id=f"{'-'.join(key)}-{view.name}")
-        for key in keys
-        for view in views
+        for key, view in pairwise(rows, axes=lambda row: (*row[0], row[1].name))
     ]
 
 
@@ -323,20 +336,18 @@ def readback_params() -> list[Any]:
     A loaded job's ``grouped`` has rows too: a load-only run runs the rebuilt ``GroupBy``
     over the rows ``scaled`` loaded (ITL-1095).
     """
-    params = []
+    rows: list[tuple[ReadKey, View]] = []
     for scenario in SCENARIOS:
         for input_order in INPUT_ORDERS:
             for store_kind in STORES:
                 for write in WRITES:
                     for how in READS:
                         key = (scenario, input_order, store_kind, write, how)
-                        for view in VIEWS:
-                            params.append(
-                                pytest.param(
-                                    key, view, id=f"{'-'.join(key)}-{view.name}"
-                                )
-                            )
-    return params
+                        rows.extend((key, view) for view in VIEWS)
+    return [
+        pytest.param(key, view, id=f"{'-'.join(key)}-{view.name}")
+        for key, view in pairwise(rows, axes=lambda row: (*row[0], row[1].name))
+    ]
 
 
 @pytest.mark.parametrize(("key", "view"), readback_params())

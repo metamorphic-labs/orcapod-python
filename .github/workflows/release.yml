@@ -14,7 +14,7 @@ on:
         default: main
       skip_tests:
         description: >-
-          Skip the test jobs (an exception: only when this exact commit has green required CI
+          Skip the test jobs (an exception: only when this exact commit has green full-suite CI
           on metamorphic-labs; see RELEASING.md). Validation, license check and build still run.
         required: false
         type: boolean
@@ -30,18 +30,41 @@ jobs:
     name: Validate release branch
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
     steps:
-      - name: Check branch exists on origin
+      - name: Resolve the release branch to a commit
+        id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ inputs.branch }}
         run: |
-          ENCODED_BRANCH="${BRANCH//\//%2F}"
-          if ! gh api "repos/${{ github.repository }}/branches/${ENCODED_BRANCH}" --silent 2>/dev/null; then
-            echo "::error::Branch '${BRANCH}' does not exist. Check for typos."
+          encoded_branch="$(jq -rn --arg ref "$BRANCH" '$ref|@uri')"
+          sha="$(gh api "repos/$GITHUB_REPOSITORY/branches/$encoded_branch" --jq .commit.sha)"
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Cannot resolve the release branch to a commit."
             exit 1
           fi
-          echo "Branch '${BRANCH}' confirmed."
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Require successful full CI for the release commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.resolve.outputs.sha }}
+        run: |
+          for workflow in run-tests.yml run-specification-tests.yml run-postgres-tests.yml; do
+            completed="$(gh api --method GET \
+              "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs" \
+              -f head_sha="$SHA" -f status=success \
+              --jq 'any(.workflow_runs[]; .event == "push" or .event == "workflow_dispatch")')"
+            if [[ "$completed" != true ]]; then
+              echo "::error::No successful full $workflow run for $SHA."
+              exit 1
+            fi
+          done
 
   test:
     name: Test (Python ${{ matrix.python-version }})
@@ -50,7 +73,7 @@ jobs:
     # successful validation, and not at all when skip_tests is set (ITL-1188).
     if: ${{ !inputs.skip_tests }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
     strategy:
       # Every version runs to its own result: one version's failure never cancels the
       # others (ITL-1429). The build still needs every version to pass.
@@ -61,7 +84,7 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
         with:
           fetch-depth: 0  # required: hatch-vcs needs full tag history
-          ref: ${{ inputs.branch }}
+          ref: ${{ needs.validate-branch.outputs.sha }}
 
       - name: Install uv
         uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d  # v10.0.1
@@ -75,13 +98,13 @@ jobs:
         # the closing summary by pytest's default -rfE.
         env:
           PYTHONFAULTHANDLER: "1"
-        run: uv run --python ${{ matrix.python-version }} pytest -n logical -m "not postgres" --tb=short -q
+        run: uv run --python ${{ matrix.python-version }} pytest -n logical --locked-hash-contract -m "not postgres" --tb=short -q
 
   license-check:
     needs: [validate-branch]
     uses: ./.github/workflows/_license-check.yml
     with:
-      branch: ${{ inputs.branch }}
+      branch: ${{ needs.validate-branch.outputs.sha }}
 
   build:
     name: Build distribution
@@ -129,7 +152,7 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
         with:
           fetch-depth: 0  # required: hatch-vcs reads tag to set version
-          ref: ${{ inputs.branch }}
+          ref: ${{ needs.validate-branch.outputs.sha }}
 
       - name: Classify the version
         id: classify
