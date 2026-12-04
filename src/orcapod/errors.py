@@ -740,7 +740,7 @@ class TableSchemaError(ValueError):
 
 
 class SpiralDBWritePermissionError(PermissionError):
-    """SpiralDB refused a keyed write in a way that suggests missing write access."""
+    """SpiralDB refused a keyed create or append, suggesting missing write access."""
 
 
 class SpiralDBWriteNotSupportedError(NotImplementedError):

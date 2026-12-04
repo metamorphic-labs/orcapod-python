@@ -298,8 +298,6 @@ class PipelineRepository:
                     )
                 accepted = True
                 self._database.flush_batch(_TABLE_PATH)
-            except SpiralDBWritePermissionError:
-                raise
             except Exception as exc:
                 if not accepted:
                     raise
@@ -316,6 +314,11 @@ class PipelineRepository:
             self._database.refresh_table(_TABLE_PATH)
             rows = self._publication_rows(publication.name, publication.version)
         except Exception as read_error:
+            if isinstance(flush_error, SpiralDBWritePermissionError):
+                flush_error.add_note(
+                    f"Publication readback also failed ({type(read_error).__name__})."
+                )
+                raise flush_error
             if flush_error is not None:
                 raise flush_error from read_error
             raise

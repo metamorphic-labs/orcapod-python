@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
 
+import pyarrow as pa
 import pytest
 
 from orcapod import (
@@ -875,6 +876,55 @@ def test_spiral_publish_refusal_leaves_repository_unchanged(
         assert raised.value.__cause__ is refusal
         database.flush()
         assert repository.list_versions(job.name) == expected
+
+
+@pytest.mark.parametrize("seeded", [False, True], ids=["first", "existing"])
+def test_reconcile_publication_committed_before_opaque_append_reply(
+    tmp_path: Path, seeded: bool
+) -> None:
+    append = fake_spiral_sdk.FakeKeyedTable.append
+
+    def append_then_fail(
+        table: fake_spiral_sdk.FakeKeyedTable, batch: pa.Table
+    ) -> None:
+        _ = append(table, batch)
+        raise fake_spiral_sdk.SpiralError(
+            "Scandal:Internal (message: remote service returned an unknown error "
+            "(status 404))"
+        )
+
+    with (
+        fake_spiral_sdk.install(tmp_path),
+        SpiralDBKeyedConnector("p", "pipelines", writable=True) as connector,
+    ):
+        repository = PipelineRepository(ConnectorArrowDatabase(connector))
+        results = InMemoryArrowDatabase()
+        if seeded:
+            _ = repository.publish(_run_job("daily", results, 10, run=False))
+        job = _run_job("daily", results, 20, run=False)
+        with patch.object(fake_spiral_sdk.FakeKeyedTable, "append", append_then_fail):
+            entry = repository.publish(job)
+        assert entry.version == (2 if seeded else 1)
+        assert repository.list_versions(job.name)[-1] == entry
+
+
+def test_publication_readback_failure_preserves_sdk_cause() -> None:
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    job = _run_job("daily", database, 10, run=False)
+    sdk_error = fake_spiral_sdk.SpiralError("opaque 404")
+    refusal = SpiralDBWritePermissionError("keyed write refused")
+    refusal.__cause__ = sdk_error
+    read_error = OSError("readback failed")
+    with (
+        patch.object(database, "flush_batch", side_effect=refusal),
+        patch.object(database, "get_record_by_id", side_effect=read_error) as readback,
+        pytest.raises(SpiralDBWritePermissionError) as raised,
+    ):
+        repository.publish(job)
+    readback.assert_called_once()
+    assert raised.value.__cause__ is sdk_error
+    assert raised.value.__context__ is read_error
 
 
 def test_spiral_repository_records_authenticated_author(tmp_path: Path) -> None:

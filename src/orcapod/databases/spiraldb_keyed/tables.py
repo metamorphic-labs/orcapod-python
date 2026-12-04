@@ -79,6 +79,14 @@ _HOLDS_ROWS = "orcapod.holds_rows"
 logger = logging.getLogger(__name__)
 
 
+def _sdk_error_message(error: BaseException) -> str | None:
+    """Read a message for classification without masking the SDK error."""
+    try:
+        return str(error)
+    except Exception:  # noqa: BLE001  # an unprintable error cannot be classified
+        return None
+
+
 @dataclass
 class _Catalog:
     """One run's view of a dataset, updated as the run creates and writes tables.
@@ -1280,14 +1288,13 @@ class SpiralDBTables:
                 yield
         except self._sdk.SpiralError as err:  # pyright: ignore[reportAny]
             opaque_404 = "remote service returned an unknown error (status 404)"
-            if str(err) not in (  # pyright: ignore[reportAny]
+            if _sdk_error_message(err) not in (  # pyright: ignore[reportAny]
                 opaque_404,
                 f"Scandal:Internal (message: {opaque_404})",
             ):
                 raise
             raise SpiralDBWritePermissionError(
-                "The store refused the write (status 404); likely no write access "
-                "to the repository's database."
+                "The store refused the write (status 404); likely no write access to the database."
             ) from err
 
     def _create_or_open(self, table_name: str) -> tuple[_KeyedTable, bool]:
@@ -1315,7 +1322,7 @@ class SpiralDBTables:
             with self._write_call(f"create {table_name}"):
                 created = self._create_table(table_name, key)
         except self._sdk.SpiralError as exc:  # pyright: ignore[reportAny]
-            if "status 409" not in str(exc):  # pyright: ignore[reportAny]
+            if "status 409" not in (_sdk_error_message(exc) or ""):  # pyright: ignore[reportAny]
                 raise
             # Made meanwhile: the caller compares it with what it judged.
         else:
