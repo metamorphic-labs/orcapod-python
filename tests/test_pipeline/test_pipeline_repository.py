@@ -34,7 +34,7 @@ from orcapod.databases import (
 )
 from orcapod.errors import SpiralDBWritePermissionError
 from orcapod.pipeline.repository import PIPELINE_JSON_HASH_LABEL
-from orcapod.pipeline.serialization import LoadStatus
+from orcapod.pipeline.serialization import LoadStatus, reuse_repository_database
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.sources import DictSource
 from tests.test_databases import fake_spiral_sdk
@@ -220,6 +220,127 @@ def test_load_source_only_matches_file_loader_for_latest_and_pinned_versions(
             expected = job.nodes[label].as_source().as_table(all_info=True)
             assert actual.num_rows == expected.num_rows > 0
             assert actual.equals(expected.sort_by("trial"), check_metadata=True)
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+@pytest.mark.parametrize(
+    ("binding", "missing"),
+    [
+        ("same_dataset", None),
+        ("same_result_dataset", None),
+        ("other_dataset", "database"),
+        ("other_result_dataset", "result_database"),
+        ("other_table_root", "database"),
+        ("missing_dataset", "database"),
+    ],
+)
+def test_load_reuses_only_matching_connector_bindings(
+    tmp_path: Path, read_only: bool, binding: str, missing: str | None
+) -> None:
+    with (
+        fake_spiral_sdk.install(tmp_path),
+        SpiralDBKeyedConnector("p", "pipelines", writable=True) as writer,
+        SpiralDBKeyedConnector("p", "pipelines", writable=True) as reader,
+        SpiralDBKeyedConnector("p", "other", writable=True) as other,
+    ):
+        common_database = ConnectorArrowDatabase(writer)
+        other_database = ConnectorArrowDatabase(other)
+        database = {
+            "other_dataset": other_database,
+            "other_table_root": common_database.at("other"),
+        }.get(binding, common_database)
+        result_database = {
+            "same_result_dataset": common_database,
+            "other_result_dataset": other_database,
+        }.get(binding)
+        job = _run_job("daily", database, 10, result_database=result_database)
+        publisher = PipelineRepository(common_database)
+        if binding == "missing_dataset":
+            config = common_database.to_config()
+            del config["connector"]["dataset"]
+            with patch.object(common_database, "to_config", return_value=config):
+                _ = publisher.publish(job)
+        else:
+            _ = publisher.publish(job)
+
+        repository = PipelineRepository(ConnectorArrowDatabase(reader))
+        if missing:
+            with pytest.raises(
+                ValueError, match="a database connector is not rebuilt from a saved job"
+            ) as error:
+                repository.load("daily", read_only=read_only)
+            assert f"pass {missing}=" in str(error.value)
+            if missing == "result_database":
+                assert "pass database=" not in str(error.value)
+
+        loaded = repository.load(
+            "daily",
+            read_only=read_only,
+            database=database if missing == "database" else None,
+            result_database=result_database if missing == "result_database" else None,
+        )
+        if isinstance(loaded, SourceOnlyPipelineJob):
+            assert read_only
+            table = loaded.nodes["total"].as_table().sort_by("trial")
+            assert table["total"].to_pylist() == [11, 12]
+        else:
+            assert not read_only
+            assert _totals(loaded) == [11, 12]
+
+        if binding == "same_dataset":
+            saved = tmp_path / "job.json"
+            job.save(saved)
+            with pytest.raises(ValueError, match="pass database="):
+                PipelineJob.load(saved, read_only=read_only)
+
+
+@pytest.mark.parametrize("difference", ["depth", "empty_overrides"])
+def test_same_spiral_scope_loads_with_equivalent_settings(
+    tmp_path: Path, difference: str
+) -> None:
+    with (
+        fake_spiral_sdk.install(tmp_path),
+        SpiralDBKeyedConnector("p", "d", writable=True) as writer,
+        SpiralDBKeyedConnector(
+            "p",
+            "d",
+            overrides={} if difference == "empty_overrides" else None,
+            writable=True,
+        ) as reader,
+    ):
+        write_db = ConnectorArrowDatabase(writer)
+        _ = PipelineRepository(write_db).publish(_run_job("daily", write_db, 10))
+        read_db = ConnectorArrowDatabase(
+            reader,
+            max_hierarchy_depth=20 if difference == "depth" else 10,
+        )
+        assert _totals(PipelineRepository(read_db).load("daily")) == [11, 12]
+
+
+def test_spiral_identity_changes_are_refused(tmp_path: Path) -> None:
+    with (
+        fake_spiral_sdk.install(tmp_path),
+        SpiralDBKeyedConnector("p", "d", writable=True) as reference,
+        SpiralDBKeyedConnector("q", "d", writable=True) as other_project,
+        SpiralDBKeyedConnector("p", "e", writable=True) as other_dataset,
+        SpiralDBKeyedConnector("p", "d", writable=False) as other_layout,
+        SpiralDBKeyedConnector(
+            "p",
+            "d",
+            overrides={"server.url": "https://different.invalid"},
+            writable=True,
+        ) as other_endpoint,
+    ):
+        database = ConnectorArrowDatabase(reference)
+        saved = database.to_config()
+        for different in (
+            ConnectorArrowDatabase(other_project),
+            ConnectorArrowDatabase(other_dataset),
+            ConnectorArrowDatabase(other_layout),
+            ConnectorArrowDatabase(other_endpoint),
+            database.at("different"),
+        ):
+            assert reuse_repository_database(saved, different) is None
 
 
 def test_read_only_rejects_non_object_result_database(tmp_path: Path) -> None:

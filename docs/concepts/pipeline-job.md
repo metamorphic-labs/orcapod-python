@@ -800,8 +800,9 @@ expose them through their stored views without importing the original function
 modules.
 Pass `read_only=True` with either the latest or a pinned version to get a
 provisional `SourceOnlyPipelineJob` with stored sources, saved labels, and
-the reasons other nodes are unavailable. Pass `result_database=` to read
-function results from a saved separate result database.
+the reasons other nodes are unavailable. To read function results from a saved
+separate result database, pass `result_database=` or load from a keyed SpiralDB
+repository whose database matches the saved result binding.
 
 ## How it connects to other concepts
 
