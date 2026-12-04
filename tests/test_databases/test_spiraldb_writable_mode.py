@@ -12,6 +12,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 from collections.abc import Iterator
+from contextlib import nullcontext
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
@@ -1954,18 +1955,23 @@ def test_name_misses_are_retried_until_the_table_exists(
 
 
 @pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("shared_scope", [False, True], ids=["direct", "shared"])
 def test_ids_checked_by_two_handles_are_written_once(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, shared_scope: bool
 ) -> None:
-    """Two databases on one connector both find an ID absent. The second flush sees
-    the ID written by the first in the shared key index and keeps its value."""
+    """Keep the first value for a duplicate ID and reuse keys in a shared scope."""
     connector = writable_connector()
     first, second = ConnectorArrowDatabase(connector), ConnectorArrowDatabase(connector)
     _add(first, rows(["r0"]), flush=True)
-    _add(first, rows(["r1"], offset=1))
-    _add(second, rows(["r1"], offset=50))
-    first.flush()
-    second.flush()
+    counts = _counted(monkeypatch)
+    with database_writes([first, second]) if shared_scope else nullcontext():
+        _add(first, rows(["r1"], offset=1))
+        _add(second, rows(["r1"], offset=50))
+        first.flush()
+        key_reads_before_second_flush = counts["key_reads"]
+        second.flush()
+        if shared_scope:
+            assert counts["key_reads"] == key_reads_before_second_flush == 1
     got = _get(ConnectorArrowDatabase(writable_connector()))
     assert got is not None
     assert {r["__record_id"]: r["a.b"] for r in got.to_pylist()} == {
@@ -2861,6 +2867,11 @@ def test_a_table_written_from_another_thread_is_reported_stale_at_once(
         assert state is not None
 
         def write_in_run(path: tuple[str, ...]) -> None:
+            """Verify the worker reuses the caller's run state before writing.
+
+            Args:
+                path: Record path to write from the worker.
+            """
             assert tables_of(connector)._run_state is state  # pyright: ignore[reportPrivateUsage]
             second.add_records(
                 path, rows(["key"]), record_id_column="__record_id", flush=True
