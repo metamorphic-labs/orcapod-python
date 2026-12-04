@@ -1028,7 +1028,10 @@ class SpiralDBTables:
                 manifest,
                 schema=pa.schema(
                     [manifest.schema.field(i) for i in positions],
-                    metadata=manifest.schema.metadata,
+                    metadata=cast(
+                        "dict[bytes | str, bytes | str] | None",
+                        manifest.schema.metadata,
+                    ),
                 ),
                 physical=pa.schema([manifest.physical.field(i) for i in positions]),
             )

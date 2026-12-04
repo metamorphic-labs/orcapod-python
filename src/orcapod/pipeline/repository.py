@@ -76,7 +76,7 @@ def _publication_hash(document: dict[str, Any]) -> ContentHash:
     )
 
 
-def _name_tuple(name: str | tuple[str, ...]) -> tuple[str, ...]:
+def _name_tuple(name: object) -> tuple[str, ...]:
     """Normalize a name in the same form as `PipelineJob.name`."""
     parts = (name,) if isinstance(name, str) else name
     if (
@@ -85,9 +85,10 @@ def _name_tuple(name: str | tuple[str, ...]) -> tuple[str, ...]:
         or any(not isinstance(part, str) or not part for part in parts)
     ):
         raise ValueError("A pipeline name must have one or more non-empty strings.")
-    for part in parts:
-        part.encode("utf-8")
-    return parts
+    components = cast(tuple[str, ...], parts)
+    for part in components:
+        _ = part.encode("utf-8")
+    return components
 
 
 @dataclass(frozen=True)
@@ -123,8 +124,8 @@ class PipelineRepository:
 
     def __init__(self, database: ArrowDatabaseProtocol) -> None:
         """Open a repository relative to the supplied database view."""
-        self._database = database
-        self._context_key = get_default_context_key()
+        self._database: ArrowDatabaseProtocol = database
+        self._context_key: str = get_default_context_key()
 
     def _record_id(self, name: tuple[str, ...], version: int) -> bytes:
         """Encode a unique key across data contexts, names and versions."""

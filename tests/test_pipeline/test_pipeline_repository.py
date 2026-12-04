@@ -258,7 +258,9 @@ def test_spiral_repository_reads_do_not_write(tmp_path: Path) -> None:
             assert not fake_spiral_sdk.scan_log
             assert len(fake_spiral_sdk.count_log) == 2
             assert all(
-                scan.columns is not None and len(scan.columns) == 9
+                scan.columns is not None
+                and len(scan.columns) == 9
+                and "saved_job" not in scan.columns
                 for scan in fake_spiral_sdk.count_log
             )
             assert _totals(repository.load(job.name, results)) == [11, 12]
