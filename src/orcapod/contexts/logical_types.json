@@ -14,6 +14,7 @@
         "orcapod.pandas.series",
         "orcapod.polars.dataframe",
         "orcapod.polars.series",
+        "orcapod.spiraldb.entry",
         "orcapod.torch.tensor"
     ],
     "logical_type_registry": {
@@ -38,6 +39,10 @@
                 },
                 {
                     "_class": "orcapod.logical_types.directory_type.LogicalDirectory",
+                    "_config": {}
+                },
+                {
+                    "_class": "orcapod.logical_types.spiraldb_entry_type.LogicalSpiralDBEntry",
                     "_config": {}
                 },
                 {
@@ -172,6 +177,15 @@
                         "_ref": "directory_hasher"
                     }
                 }
+            }
+        ],
+        [
+            {
+                "_type": "orcapod.logical_types.spiraldb_entry_type.SpiralDBEntry"
+            },
+            {
+                "_class": "orcapod.hashing.semantic_hashing.builtin_handlers.SpiralDBEntryHandler",
+                "_config": {}
             }
         ],
         [

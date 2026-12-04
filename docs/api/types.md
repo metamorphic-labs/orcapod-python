@@ -84,6 +84,10 @@ Core type definitions used throughout Orcapod.
 
 ::: orcapod.enable_file_hash_caching
 
+## SpiralDB entries
+
+::: orcapod.SpiralDBEntry
+
 ## Custom types and extensions
 
 ::: orcapod.dataclass

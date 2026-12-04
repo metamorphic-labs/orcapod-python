@@ -1054,7 +1054,8 @@ whose schema is known without a scan.
 #### The schema of a Spiral table
 
 SpiralDB reports every column as nullable, key columns included, and every field of a struct
-column too, whatever nullability the data was written with; and it keeps no Arrow metadata.
+column too, whatever nullability the data was written with; and it keeps no Arrow metadata
+(except a Vortex encoding's, see [below](#columns-stored-in-a-vortex-encoding)).
 Orcapod therefore reads each table with a schema that is recorded in one more table of its
 dataset, `__orcapod_schemas__`: a row per table, with its column names, types, nullability at
 every depth and metadata. The name is reserved, and listings leave it out.
@@ -1091,6 +1092,173 @@ which spiral-sdk does not read. Until their dataset is migrated they read as not
 `scripts/migrate_spiral_schemas.py` migrates a dataset once: it records for every table the
 schema that release read it with, so schemas, hashes and source ids stay the same
 ([the steps](https://github.com/metamorphic-labs/orcapod-python/blob/main/RELEASING.md#migrating-a-spiraldb-dataset-from-pyspiral)).
+
+#### Columns stored in a Vortex encoding
+
+SpiralDB can store a column in an encoding of its own, such as `vortex.turboquant`, a lossy
+quantized form of a float vector. SpiralDB reports such a column with its encoding's Arrow
+extension name and parameters on the field, at the top level or on a field of a struct
+column. Orcapod does not decode such a value, and does not copy it. It presents the column
+as **references** to its entries, one per row:
+
+- The column keeps its name and position, and its type is `orcapod.SpiralDBEntry` (Arrow
+  extension `orcapod.spiraldb.entry`), never null. A struct column with an encoded field
+  becomes one reference column: the reference names the whole struct column, because
+  Orcapod puts no logical type inside a struct field.
+- A reference names exactly one entry: the table's id (`table_id`), the version the source
+  read (`version`, the snapshot SpiralDB resolved the source's `pinned_version` to), the
+  row's primary-key values (`key`, the canonical JSON of the key columns in key order, the
+  form of a record ID), the column (`column`) and the address of the SpiralDB service the source read from (`service`, such
+  as `https://spiral.example.invalid`; never a credential). The entry it names may itself
+  hold a null.
+- The scan does not read the encoded columns. Every other column, and every record ID, is
+  read exactly as from the same table without them.
+- `entry.read()` returns the entry: a `pyarrow.Table` of one row and one column, the value
+  as SpiralDB stores it, with its encoding's extension name and parameters on the field.
+  It reads the table by its id at exactly the reference's version, so it returns the same
+  value whenever it is called. While the process still holds an entry it hashed or read
+  (a value is held up to a budget of 512 MiB, least recently used first), it is not read
+  again; otherwise it is read again at that version. The table returned is yours:
+  changing it changes nothing the process holds. `entry.scan()` returns spiral-sdk's
+  own scan of that one key and that one column, to use the SDK's functions on it. Both
+  take an optional `client` (a `spiral.Client`); without one they connect to the
+  reference's service address and sign in as spiral-sdk does (the `SPIRAL_*` environment
+  variables, or a saved `spiral login`), and never ask a person to sign in. A read through
+  a given `client` always goes to SpiralDB and computes no hash, and entries are held per
+  sign-in.
+- A reference's service address is data, and can name any host. Without a `client`,
+  Orcapod signs in only to an address this process reached through a `SpiralDBConnector`
+  or a SpiralDB source it built (compared without regard to the case of the scheme and
+  host, a default port or a trailing `/`). Reading, scanning or hashing a reference to
+  any other address raises `orcapod.errors.SpiralDBUntrustedServiceError` before a client
+  is made or a credential taken (`SpiralDBEntry.prefetch` included): build a source of
+  that service first, or pass a client of it (`entry.read(client=...)`). A process forked
+  from one that reached an address trusts it too, as the same program with the same
+  credentials, but holds none of its parent's clients or entries. The address check controls
+  where Orcapod uses the worker's sign-in. Accept references only from producers you trust
+  to select data the worker can read, including the table, version, key, and column.
+- When the version no longer holds a row with the key, or the table or that exact
+  version no longer exists, `entry.read()` raises `orcapod.errors.SpiralDBEntryMissingError`
+  (a `LookupError`) naming the reference; a newer version is never read in its place.
+  `entry.scan()` raises it only when the table or the version does not exist: the scan
+  is lazy, and for a key the version does not hold it yields no row, which its caller
+  must handle. A failure to reach the service or to sign in is not a missing entry: it
+  is raised as itself, by `read()`, `scan()` and hashing alike.
+- A function pod over the source receives `SpiralDBEntry` objects, and can return one: it is
+  stored as the reference. An encoded column cannot be a tag or key column, and `where`
+  cannot name it.
+
+<!-- docs-test: skip -->
+```python
+import orcapod as op
+from orcapod import function_pod
+from orcapod.sources import SpiralDBTableSource
+
+# The encoded cells and their block_0, norms, and count fields must be non-null.
+# "rate" is a nullable plain column.
+items = SpiralDBTableSource("my-project-123456", "items")
+
+
+@function_pod(output_keys=("first_norm", "count"))
+def summarize(
+    vector: op.SpiralDBEntry, embeddings: op.SpiralDBEntry, rate: float | None
+) -> tuple[float, int]:
+    vector_value = vector.read().column("vector")[0].as_py()
+    embedding_value = embeddings.read().column("embeddings")[0].as_py()
+    if vector_value is None:
+        raise ValueError("vector must be non-null")
+    if embedding_value is None:
+        raise ValueError("embeddings must be non-null")
+    block = vector_value["block_0"]
+    if block is None:
+        raise ValueError("vector.block_0 must be non-null")
+    norm = block["norms"]
+    if norm is None:
+        raise ValueError("vector.block_0.norms must be non-null")
+    count = embedding_value["count"]
+    if count is None:
+        raise ValueError("embeddings.count must be non-null")
+    return norm * (1.0 if rate is None else rate), count
+
+
+summaries = summarize.pod(items.select_data_columns(["vector", "embeddings", "rate"]))
+```
+
+This sample needs a SpiralDB service. The test suite runs it against a fake SpiralDB
+(`test_the_documented_sample_runs` in
+`tests/test_core/sources/test_spiraldb_table_source_encoded.py`).
+
+**A reference is hashed by its entry's content.** The hash of a reference is the hash of
+the entry it names (its value, bit for bit, and its encoding's extension name and
+parameters), not of the reference's fields. When a run's check (`check_for_new_data()`)
+pins a newer table version, unchanged entry content keeps the same hash. The function pod
+can reuse a stored result when all inputs used for cache lookup also match, including plain
+inputs such as `rate`. References with equal content can reuse a result across different
+keys, versions, or columns. If the result depends on a locator field such as `entry.key`,
+pass that locator field as a separate plain input so it participates in cache lookup.
+Hashing needs the content, so a job first reads the entries it is
+about to hash, together: one SpiralDB scan per table version for the rows a function node
+takes at once (all its input rows on the synchronous path and in a load-only run,
+`run(load_only=True)`, on either path; when an asynchronous run executes, the rows that
+have arrived, at most 256 at a time, so 257 rows waiting in one version take two scans,
+of 256 and 1 keys), and hashes those rows from what that scan read. The
+bound is per function-node batch, not per batch a source reads. The references a
+function returns are read the same way before its results are recorded (each result's
+hash is part of its record): one scan per table version for the results a node holds at
+once. Synchronous runs can hold up to 256 results under `continue`. Under `fail_fast`
+or for a function that takes an invocation context to deliver side effects, a synchronous
+run finishes one row before computing the next. An asynchronous run reads up to 256
+results that have arrived under either policy. Under `fail_fast`, this can include
+results computed beside a failing one. A row is reported as ended only
+once its result is hashed and recorded. A node whose inputs hold no reference takes its
+rows one by one, as before. The entries read also stay in a cache for the process, per sign-in (up to a
+million hashes and 256 MiB charged for them, and 512 MiB of values, least recently used
+first; each charged its key, its missing reason or its bytes with their field metadata).
+An entry that is no longer held is read again on its own, at its version, when it is
+hashed outside such a batch or read; when the process's sign-in cannot be told apart,
+nothing is kept after the batch. Building the source, a plain read (`as_table()`, `iter_data()`), `head()` and
+the preview read no entry; a read that asks for row hashes
+(`as_table(columns={"content_hash": True})`) hashes the references, and so reads their
+entries.
+
+Entries are kept per sign-in as Orcapod sees it when a read starts and ends: the
+environment and the saved login. What a batch read serves only that sign-in: after a
+change, an entry is read again under the new one. A kept entry is served without asking
+the service again (a table version never changes), so a change of permissions under the
+same sign-in is not seen while the process keeps it. Changing the sign-in while reads run in other threads of
+the same process is not supported: spiral-sdk does not say which sign-in a client used, so
+a read that saw the sign-in change and change back could keep what it read under the
+earlier one.
+
+In a job, an entry that cannot be read (`SpiralDBEntryMissingError`) fails its own input
+row, under the node's error policy (`continue` records it and goes on; `fail_fast` stops
+the run); so does a returned reference whose entry cannot be read. Any other error (a
+failed scan, a refused service address, a reference to a column the table's version does
+not have, which concerns that reference only) stops the run, whatever the policy: for an input,
+at the first row whose hash needs that entry, with the column named; for a returned
+reference, at the row whose result names it. The run keeps results recorded before it
+stops. On the asynchronous path, results reach the recorder in arrival order, so an
+earlier input row can still be computing when a later row stops the run.
+
+**A source over references needs a source id.** A source built from a table, rows or
+Python values that hold `SpiralDBEntry` references (an `ArrowTableSource`, `DictSource`,
+`ListSource` and the like), also inside a list, has no default source id, because the
+default hashes every value, which would read every entry: give it a `source_id`. The error
+names the columns.
+
+**A reference lives in a column of its own.** A `SpiralDBEntry` is supported as a column's
+type, and inside `list[...]` there. It is refused anywhere else: as a field of a dataclass,
+a pydantic model or an `orcapod.dataclass` (at any depth, also in a list field), raised
+where the class is declared for a source or a function pod
+(`NestedTypeNotStorableError`, a `ValueError`); as a dict key or value or a tuple field,
+as any logical type there; and inside an Arrow struct or map column, raised when the source
+is built (`InputValidationError`). A class is stored and hashed as its fields are stored,
+so a reference inside one would be hashed by its fields, not by its entry's content.
+
+References are [provisional](arrays.md#provisional-value-hashes): their value hash and stored
+identity may change in a later release, and using them issues `ProvisionalHashWarning`. Any
+other stored extension type that is not a Vortex encoding is still refused when the source
+is built (`InputValidationError`).
 
 ### `CachedSource`: a record id names one row
 

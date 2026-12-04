@@ -36,6 +36,10 @@ class _NativeTable:
 class _NativeClient:
     """A native client that answers an open of table ``t`` and nothing else."""
 
+    # The connector reads its service address when built (ITL-1789), as on the real
+    # native client.
+    api_url = "https://api.stub.invalid"
+
     def keyed_table(
         self, project: str, dataset: str, name: str, *, asof: int | None = None
     ) -> _NativeTable:

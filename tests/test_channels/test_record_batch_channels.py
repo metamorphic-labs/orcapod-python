@@ -2520,6 +2520,21 @@ def test_unbound_slot_settles_only_its_provisional_token_type() -> None:
     run(write)
 
 
+@pytest.mark.asyncio
+async def test_take_ready_takes_nothing_and_leaves_the_channel_unread() -> None:
+    """An input channel pulls each batch from its feed on ``receive``: nothing is ever
+    waiting, and ``take_ready`` changes nothing (ITL-1789)."""
+    stream = source()
+    channel = stream.open_channel()
+
+    assert channel.take_ready(10) == []
+    assert channel.unread
+    assert sum(batch.num_rows for batch in await channel.collect()) == (
+        stream.as_table().num_rows
+    )
+    assert channel.take_ready(10) == []
+
+
 # --- The token-shape rule on every batch sent (ITL-1845, in part ITL-1526) -----------
 
 

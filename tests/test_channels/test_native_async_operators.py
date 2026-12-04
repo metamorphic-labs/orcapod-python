@@ -1099,6 +1099,10 @@ class _ReaderWithStream:
         """Read every remaining row from the wrapped channel."""
         return await self._reader.collect()
 
+    def take_ready(self, max_items: int) -> list[_Row]:
+        """Take the rows already waiting in the wrapped channel."""
+        return self._reader.take_ready(max_items)
+
 
 @pytest.mark.parametrize("validated", [False, True], ids=["unknown", "validated"])
 @pytest.mark.parametrize(
@@ -1190,6 +1194,9 @@ class _FailingChannel:
     async def collect(self) -> list[_Row]:
         return [await self.receive()]
 
+    def take_ready(self, max_items: int) -> list[_Row]:
+        return []
+
 
 class _SignallingReader:
     """Reads a channel and sets ``waiting`` when the given receive call starts."""
@@ -1217,6 +1224,9 @@ class _SignallingReader:
 
     async def collect(self) -> list[_Row]:
         return [row async for row in self]
+
+    def take_ready(self, max_items: int) -> list[_Row]:
+        return self._reader.take_ready(max_items)
 
 
 # Guards a wait that must end at once; a timeout means the operator hung.

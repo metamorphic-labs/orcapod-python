@@ -266,6 +266,9 @@ class _ReaderThatSignals:
     async def collect(self) -> list[tuple[TagProtocol, DataProtocol]]:
         return [row async for row in self]
 
+    def take_ready(self, max_items: int) -> list[tuple[TagProtocol, DataProtocol]]:
+        return self._reader.take_ready(max_items)
+
 
 class _FailingOutput:
     """A writable channel whose sends fail: it stands for a failed downstream node.

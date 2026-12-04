@@ -189,6 +189,13 @@ class _InputTap:
         self._keep(item)
         return item
 
+    def take_ready(self, max_items: int) -> list[tuple[TagProtocol, DataProtocol]]:
+        """Take the rows already waiting in the wrapped reader, keeping them if needed."""
+        items = self._reader.take_ready(max_items)
+        for item in items:
+            self._keep(item)
+        return items
+
     def __aiter__(self) -> "_InputTap":
         return self
 

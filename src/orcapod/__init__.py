@@ -58,6 +58,9 @@ from uuid import UUID
 from orcapod.logical_types.file_type import File
 from orcapod.logical_types.directory_type import Directory
 
+# A reference to one entry of a SpiralDB table (ITL-1789)
+from orcapod.logical_types.spiraldb_entry_type import SpiralDBEntry
+
 # Extension registration API (ITL-473)
 from .extensions import OrcapodExtension, register_extension
 
@@ -112,6 +115,8 @@ __all__ = [
     "Path",
     "UPath",
     "UUID",
+    # A reference to one entry of a SpiralDB table (ITL-1789)
+    "SpiralDBEntry",
     # Extension registration API (ITL-473)
     "OrcapodExtension",
     "register_extension",
