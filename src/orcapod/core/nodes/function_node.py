@@ -3115,6 +3115,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         # before it are finished: its crash is reported before the node's end.
         fatal: tuple[TagProtocol, DataProtocol, Exception] | None = None
         waiting_failure: tuple[TagProtocol, DataProtocol, Exception] | None = None
+        active_row: tuple[TagProtocol, DataProtocol] | None = None
+        finishing_after_error: Exception | None = None
 
         def end_node(run_error: Exception) -> None:
             """Report the failed node's end once, preserving its error."""
@@ -3141,30 +3143,12 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 raise exc
             ctx_obs.on_data_crash(node_label, tag, data, exc)
 
-        def stop(
-            tag: TagProtocol,
-            data: DataProtocol,
-            exc: Exception,
-            aborted: Sequence[_HeldRow] = (),
-        ) -> None:
-            """Report a row whose database read or write failed, whose stored result
-            cannot be decoded, or whose result's hash raised another error than a
-            missing entry: the run stops whatever the policy. The ``aborted`` rows,
-            started and held behind it, are reported as crashed with the same error
-            before the node's end, so every started row has a terminal event."""
-            if isinstance(exc, OrcapodDatabaseError):
-                exc.add_context(node_label=node_label, tag=tag.as_dict())
-            # Each report is isolated, as in the async cleanup: an observer that
-            # raises is noted on the error the run raises, and the remaining reports
-            # and the node's end still run.
-            with keep_run_error(run_error_for(exc), "Observer on_data_crash"):
-                ctx_obs.on_data_crash(node_label, tag, data, exc)
-            abort(aborted, exc)
-
         def run_error_for(exc: Exception) -> Exception:
             """The error the run raises when ``exc`` ends it: the fatal row's, when
             one waits (finishing the rows held before it raised), else ``exc``."""
-            return fatal[2] if fatal is not None else exc
+            if fatal is not None:
+                return fatal[2]
+            return finishing_after_error if finishing_after_error is not None else exc
 
         def abort(aborted: Sequence[_HeldRow], exc: Exception) -> None:
             """End the run for the observer: each started row held behind the failure
@@ -3182,9 +3166,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 fatal = None
                 waiting_failure = None
                 if isinstance(failed_exc, OrcapodDatabaseError):
-                    failed_exc.add_context(
-                        node_label=node_label, tag=failed_tag.as_dict()
-                    )
+                    with keep_run_error(run_error, "Adding row context"):
+                        failed_exc.add_context(
+                            node_label=node_label, tag=failed_tag.as_dict()
+                        )
                 with keep_run_error(run_error, "Observer on_data_crash"):
                     ctx_obs.on_data_crash(
                         node_label, failed_tag, failed_data, failed_exc
@@ -3202,11 +3187,16 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             pending_results.clear()
             # The instances whose held result names a missing entry, with the error.
             missing: dict[bytes, SpiralDBEntryMissingError] = {}
-            with prefetched_rows(
-                [record.output_data for record in pending],
-                self.data_context.type_converter,
-                self.data_context.semantic_hasher,
-            ):
+            reported = 0
+            prefetch = contextlib.ExitStack()
+            try:
+                _ = prefetch.enter_context(
+                    prefetched_rows(
+                        [record.output_data for record in pending],
+                        self.data_context.type_converter,
+                        self.data_context.semantic_hasher,
+                    )
+                )
                 for index, row in enumerate(rows):
                     row_error = missing.get(row.instance_id)
                     if row.record is not None:
@@ -3216,38 +3206,43 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                                 output_data_hash=deferred.output_data.content_hash()
                             )
                         except SpiralDBEntryMissingError as exc:
-                            # Not reused: a repeat of this input fails with it.
+                            # A repeat of this input fails with the same error.
                             missing[row.instance_id] = exc
                             row_error = exc
-                        except Exception as exc:
-                            stop(row.tag, row.data, exc, rows[index + 1 :])
+                        except OrcapodDatabaseError as exc:
+                            with keep_run_error(
+                                run_error_for(exc), "Adding row context"
+                            ):
+                                exc.add_context(
+                                    node_label=node_label, tag=row.tag.as_dict()
+                                )
                             raise
                         else:
                             self._cache_output_data(
                                 row.instance_id, row.tag_out, row.result
                             )
-                    try:
-                        if row_error is not None:
-                            crash(row.tag, row.data, row_error)
-                            failed += 1
-                            continue
-                        ctx_obs.on_data_end(
-                            node_label, row.tag, row.data, row.result, cached=row.cached
-                        )
-                    except Exception as exc:
-                        # The current row was already reported to the observer.
-                        abort(rows[index + 1 :], exc)
-                        raise
+                    # A terminal callback that raises may have already reported.
+                    reported = index + 1
+                    if row_error is not None:
+                        crash(row.tag, row.data, row_error)
+                        failed += 1
+                        continue
+                    ctx_obs.on_data_end(
+                        node_label, row.tag, row.data, row.result, cached=row.cached
+                    )
                     emitted_entry_ids.append(row.instance_id)
                     if row.result is not None:
                         output.append((row.tag_out, row.result))
                     if not row.cached:
-                        try:
-                            self._row_processed()
-                        except OrcapodDatabaseError as exc:
-                            # As ``_commit_or_end_node``, after the rows held behind it.
-                            abort(rows[index + 1 :], exc)
-                            raise
+                        self._row_processed()
+                prefetch.close()
+            except Exception as exc:
+                with keep_run_error(run_error_for(exc), "Closing the output prefetch"):
+                    prefetch.close()
+                abort(rows[reported:], exc)
+                raise
+            finally:
+                prefetch.close()
 
         def finish_before_crash(
             tag: TagProtocol, data: DataProtocol, exc: Exception
@@ -3257,10 +3252,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             waiting_failure = (tag, data, exc)
             try:
                 finish()
-            except Exception as finish_error:
-                if not node_ended:
-                    abort((), finish_error)
-                raise
             finally:
                 waiting_failure = None
             crash(tag, data, exc)
@@ -3269,8 +3260,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         try:
             for tag, data, instance_id in upstream_entries:
                 ctx_obs.on_data_start(node_label, tag, data)
+                active_row = (tag, data)
                 if isinstance(instance_id, SpiralDBEntryMissingError):
                     # No input hash: a failed row (see ``execute``).
+                    active_row = None
                     finish_before_crash(tag, data, instance_id)
                     failed += 1
                     continue
@@ -3287,6 +3280,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     held.append(
                         _HeldRow(tag, data, instance_id, tag_out, result, None, True)
                     )
+                    active_row = None
                     if finish_each_row or len(held) >= _PREFETCH_ROWS:
                         finish()
                     continue
@@ -3304,25 +3298,40 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     # The rows held before it are recorded first; this error is the
                     # one the run raises. When finishing them ends the run, this row's
                     # crash is reported there, before the node's end.
+                    active_row = None
                     fatal = (tag, data, exc)
                     with keep_database_error(exc, "Finishing the rows held before it"):
                         finish()
                     if fatal is not None:
-                        fatal = None
-                        stop(tag, data, exc)
+                        abort((), exc)
                     raise
                 except Exception as exc:
+                    active_row = None
                     finish_before_crash(tag, data, exc)
                     failed += 1
                     continue
                 record = before if len(self._deferred_records) > before else None
                 row = _HeldRow(tag, data, instance_id, tag_out, result, record, False)
                 held.append(row)
+                active_row = None
                 if record is not None:
                     pending_results[instance_id] = row
                 if finish_each_row or len(held) >= _PREFETCH_ROWS:
                     finish()
             finish()
+        except Exception as exc:
+            if not node_ended:
+                # A failure outside row processing still owes the held rows their
+                # records and terminal events. A secondary failure cannot replace it.
+                finishing_after_error = exc
+                if active_row is not None:
+                    waiting_failure = (*active_row, exc)
+                if held:
+                    with keep_run_error(exc, "Finishing the held rows"):
+                        finish()
+                if not node_ended:
+                    abort((), exc)
+            raise
         finally:
             self._deferred_records = None
         return failed

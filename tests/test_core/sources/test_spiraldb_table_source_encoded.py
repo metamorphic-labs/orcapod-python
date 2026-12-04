@@ -3280,6 +3280,154 @@ def test_a_hash_that_aborts_a_sync_batch_ends_every_row_held_behind_it(
     assert events.ends_last("pick")
 
 
+@pytest.mark.parametrize("callback", ["on_data_start", "create_data_logger"])
+def test_a_sync_observer_failure_finishes_earlier_held_rows(
+    stored: dict[str, Any], tmp_path: Path, callback: str
+) -> None:
+    """An observer failure on the next input leaves earlier results loadable."""
+    from orcapod.databases import DeltaTableDatabase
+
+    entries = _entries(_table(_source()), "vector")
+    calls: list[int] = []
+    job = _picking_job(tmp_path, entries, calls)
+    failure = RuntimeError("synthetic observer failure")
+
+    class FailingObserver(_CountingEvents):
+        def on_data_start(self, node: str, tag: Any, data: Any) -> None:
+            if (
+                callback == "on_data_start"
+                and node == "pick"
+                and tag.as_dict()["id"] == 1
+            ):
+                raise failure
+            self.__getattr__("on_data_start")(node, tag, data)
+
+        def create_data_logger(self, *args: Any) -> None:
+            if callback == "create_data_logger" and args[0].as_dict()["id"] == 1:
+                raise failure
+
+    events = FailingObserver()
+    with pytest.raises(RuntimeError, match="synthetic observer failure") as raised:
+        _run_observed(job, "sync", "continue", events)
+    assert raised.value is failure
+    assert calls == [0]
+    terminal = {"0": ["data_end"]}
+    if callback == "create_data_logger":
+        terminal["1"] = ["data_crash"]
+    assert events.terminal("pick") == terminal
+    assert events.ends_last("pick")
+
+    reopened = DeltaTableDatabase(tmp_path / "db")
+    [path] = [
+        p
+        for p in reopened.list_table_paths()
+        if p[1] == "pick" and p[-1].startswith("pdb")
+    ]
+    written = reopened.get_all_records(path)
+    assert written is not None
+    assert _values(written, "id") == [0]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        job.run(load_only=True)
+    remaining = job.nodes["pick"].as_table()
+    assert _values(remaining, "id") == [0]
+    assert _entries(remaining, "ref") == [entries[0]]
+    assert calls == [0]
+
+
+@pytest.mark.parametrize("start_fails", [False, True], ids=["normal", "after_callback"])
+def test_a_sync_prefetch_setup_failure_aborts_unreported_held_rows(
+    stored: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    start_fails: bool,
+) -> None:
+    """A prefetch setup failure closes held rows even during observer recovery."""
+    from orcapod.core.nodes import function_node
+
+    entries = _entries(_table(_source()), "vector")
+    calls: list[int] = []
+    job = _picking_job(tmp_path, entries, calls)
+    original = RuntimeError("synthetic start failure")
+    prefetch_error = RuntimeError("synthetic prefetch setup failure")
+    real_prefetch = function_node.prefetched_rows
+
+    @contextlib.contextmanager
+    def fail_output_prefetch(rows: Any, *args: Any) -> Iterator[None]:
+        if rows and "ref" in rows[0]:
+            raise prefetch_error
+        with real_prefetch(rows, *args):
+            yield
+
+    monkeypatch.setattr(function_node, "prefetched_rows", fail_output_prefetch)
+
+    class FailingObserver(_CountingEvents):
+        def on_data_start(self, node: str, tag: Any, data: Any) -> None:
+            if start_fails and node == "pick" and tag.as_dict()["id"] == 1:
+                raise original
+            self.__getattr__("on_data_start")(node, tag, data)
+
+    events = FailingObserver()
+    with pytest.raises(RuntimeError, match="synthetic .* failure") as raised:
+        _run_observed(job, "sync", "continue", events)
+    assert raised.value is (original if start_fails else prefetch_error)
+    assert calls == ([0] if start_fails else [0, 1, 2])
+    assert events.terminal("pick") == {str(slot): ["data_crash"] for slot in calls}
+    assert events.ends_last("pick")
+    if start_fails:
+        assert any(
+            "synthetic prefetch setup failure" in note for note in original.__notes__
+        )
+
+
+@pytest.mark.parametrize("end_fails", [False, True], ids=["normal", "with_callback"])
+def test_a_sync_prefetch_teardown_failure_preserves_terminal_reports(
+    stored: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    end_fails: bool,
+) -> None:
+    """End the node once and keep any earlier failure while releasing the batch."""
+    from orcapod.core.nodes import function_node
+
+    entries = _entries(_table(_source()), "vector")
+    calls: list[int] = []
+    job = _picking_job(tmp_path, entries, calls)
+    original = RuntimeError("synthetic end failure")
+    prefetch_error = RuntimeError("synthetic prefetch teardown failure")
+    real_prefetch = function_node.prefetched_rows
+
+    @contextlib.contextmanager
+    def fail_output_teardown(rows: Any, *args: Any) -> Iterator[None]:
+        with real_prefetch(rows, *args):
+            try:
+                yield
+            finally:
+                if rows and "ref" in rows[0]:
+                    raise prefetch_error
+
+    monkeypatch.setattr(function_node, "prefetched_rows", fail_output_teardown)
+
+    class FailingObserver(_CountingEvents):
+        def on_data_end(self, node: str, tag: Any, *args: Any, **kwargs: Any) -> None:
+            self.__getattr__("on_data_end")(node, tag, *args, **kwargs)
+            if end_fails and node == "pick" and tag.as_dict()["id"] == 0:
+                raise original
+
+    events = FailingObserver()
+    with pytest.raises(RuntimeError, match="synthetic .* failure") as raised:
+        _run_observed(job, "sync", "continue", events)
+    assert raised.value is (original if end_fails else prefetch_error)
+    assert calls == [0, 1, 2]
+    tail_event = "data_crash" if end_fails else "data_end"
+    assert events.terminal("pick") == {
+        "0": ["data_end"],
+        "1": [tail_event],
+        "2": [tail_event],
+    }
+    assert events.ends_last("pick")
+
+
 @pytest.mark.parametrize("callback", ["on_data_end", "on_data_crash"])
 def test_a_sync_observer_failure_ends_the_held_tail(
     stored: dict[str, Any], tmp_path: Path, callback: str
