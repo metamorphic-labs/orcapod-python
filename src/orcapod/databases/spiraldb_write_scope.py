@@ -17,10 +17,13 @@ lease is refuse-only: no waiting, no taking over, no expiry (``spiraldb_lease``)
 from __future__ import annotations
 
 import contextlib
+import threading
 from collections.abc import Callable, Iterable, Iterator
 from typing import TYPE_CHECKING, Any
 
 from orcapod.databases import spiraldb_lease
+from orcapod.databases.spiraldb_connector import require_same_process
+from orcapod.databases.spiraldb_tables import WriterLease
 
 if TYPE_CHECKING:
     from orcapod.databases.spiraldb_connector import SpiralDBConnector
@@ -83,7 +86,7 @@ def database_writes(databases: Iterable[object], *, owner: str) -> Iterator[None
     groups: dict[tuple[str, str, str], list[SpiralDBConnector]] = {}
     for connector in writable_connectors(databases):
         groups.setdefault(connector._writer_lease_key(), []).append(connector)  # pyright: ignore[reportPrivateUsage]  # the lease is taken by this module only
-    held: list[tuple[list[Any], Callable[[], None], Callable[[], None]]] = []  # pyright: ignore[reportExplicitAny]  # SpiralDBTables
+    held: list[tuple[list[Any], WriterLease, Callable[[], None]]] = []  # pyright: ignore[reportExplicitAny]  # SpiralDBTables
     try:
         for connectors in groups.values():
             # The database tables holding this lease, each once (every writable
@@ -92,7 +95,7 @@ def database_writes(databases: Iterable[object], *, owner: str) -> Iterator[None
             holding: list[Any] = []  # pyright: ignore[reportExplicitAny]  # SpiralDBTables
 
             def register(
-                check: Callable[[], None],
+                check: WriterLease,
                 release: Callable[[], None],
                 holding: list[Any] = holding,  # pyright: ignore[reportExplicitAny]  # SpiralDBTables
             ) -> None:
@@ -123,38 +126,47 @@ def take_lease(
     connector: SpiralDBConnector,
     owner: str,
     *,
-    on_taken: Callable[[Callable[[], None], Callable[[], None]], None] | None = None,
-) -> tuple[Callable[[], None], Callable[[], None]]:
+    on_taken: Callable[[WriterLease, Callable[[], None]], None] | None = None,
+) -> tuple[WriterLease, Callable[[], None]]:
     """Acquire the writer lease of a writable connector's dataset (``spiraldb_lease``).
 
     Args:
         connector: A writable SpiralDB connector.
         owner: Who holds it, shown to a refused second writer.
-        on_taken: Optional: given ``(check, release)`` once the claim is verified,
+        on_taken: Optional: given ``(check, release)`` once the claim is acquired,
             inside the acquisition's guard (``spiraldb_lease.acquire``'s ``on_claim``):
             if it raises or is interrupted, the claim is released before the error
             propagates.
 
     Returns:
-        ``(check, release)``: verifies the lease is still held; releases it.
+        ``(check, release)``: verifies the lease on first use; releases it.
 
     Raises:
         LeaseBusyError: If another writer holds the dataset.
         LeaseError: If the claim cannot be verified.
     """
     client, project_id, dataset = connector._writer_lease_target()  # pyright: ignore[reportPrivateUsage]  # the lease is taken by this module only
-    taken: list[tuple[Callable[[], None], Callable[[], None]]] = []
+    taken: list[tuple[WriterLease, Callable[[], None]]] = []
 
     def claimed(lease: spiraldb_lease.Lease) -> None:
+        checked = False
+        lock = threading.Lock()
+
         def check() -> None:
-            spiraldb_lease.check(client, lease)
+            nonlocal checked
+            require_same_process(lease.pid)
+            with lock:
+                if not checked:
+                    spiraldb_lease.check(client, lease)
+                    checked = True
 
         def release() -> None:
             spiraldb_lease.release(client, lease)
 
-        taken.append((check, release))
+        writer = WriterLease(check)
+        taken.append((writer, release))
         if on_taken is not None:
-            on_taken(check, release)
+            on_taken(writer, release)
 
     _ = spiraldb_lease.acquire(
         client, project_id, dataset, owner=owner, on_claim=claimed
@@ -170,7 +182,7 @@ def _tables(connector: SpiralDBConnector) -> Any:  # pyright: ignore[reportExpli
 
 
 def _release_all(
-    held: list[tuple[list[Any], Callable[[], None], Callable[[], None]]],  # pyright: ignore[reportExplicitAny]  # SpiralDBTables
+    held: list[tuple[list[Any], WriterLease, Callable[[], None]]],  # pyright: ignore[reportExplicitAny]  # SpiralDBTables
     error: BaseException | None,
 ) -> None:
     """Let go of and release every lease in ``held``, each attempted whatever failed.

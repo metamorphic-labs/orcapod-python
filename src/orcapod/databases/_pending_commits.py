@@ -46,6 +46,7 @@ class PendingCommits:
         self._ids = ids
         self._on_empty = on_empty
         self._attempts: dict[str, PendingCommit] = {}
+        self._row_attempts: dict[str, dict[bytes, PendingCommit]] = {}
         self._guards: dict[str, dict[bytes, PendingCommit]] = {}
         self._schema_checks: dict[str, Callable[[pa.Schema], None]] = {}
         self._receipts: dict[str, set[bytes]] = {}
@@ -114,18 +115,52 @@ class PendingCommits:
         """Return whether any of the given IDs are still queued."""
         return not ids.isdisjoint(self._ids.get(key, ()))
 
-    def attempt(self, key: str) -> PendingCommit:
-        """Get the attempt shared by all rows currently pending for a table."""
+    def attempt(self, key: str, record_id: bytes | None = None) -> PendingCommit:
+        """Get the attempt to commit a table's pending rows.
+
+        Args:
+            key: The table's record key.
+            record_id: A pending row whose own commit the attempt follows: a database
+                that can commit a batch's rows one at a time (``finish`` with ``ids``)
+                gives each row its own attempt. ``None`` for the attempt shared by
+                every row pending for the table.
+        """
+        if record_id is not None:
+            rows = self._row_attempts.setdefault(key, {})
+            attempt = rows.get(record_id)
+            if attempt is None:
+                attempt = rows[record_id] = PendingCommit()
+            return attempt
         attempt = self._attempts.get(key)
         if attempt is None:
             attempt = self._attempts[key] = PendingCommit()
         return attempt
 
-    def finish(self, key: str, *, committed: bool) -> None:
-        """Resolve an attempt before another flush can consider its dependents."""
+    def finish(
+        self, key: str, *, committed: bool, ids: Set[bytes] | None = None
+    ) -> None:
+        """Resolve an attempt before another flush can consider its dependents.
+
+        Args:
+            key: The table's record key.
+            committed: Whether the rows committed.
+            ids: Resolve only these rows' own attempts (``attempt`` with a record id);
+                ``None`` resolves every attempt of the table.
+        """
+        rows = self._row_attempts.get(key, {})
+        if ids is not None:
+            for record_id in ids:
+                row = rows.pop(record_id, None)
+                if row is not None:
+                    row.finish(committed=committed)
+            if not rows:
+                _ = self._row_attempts.pop(key, None)
+            return
         attempt = self._attempts.pop(key, None)
         if attempt is not None:
             attempt.finish(committed=committed)
+        for row in self._row_attempts.pop(key, {}).values():
+            row.finish(committed=committed)
 
     @contextmanager
     def guard(
@@ -148,6 +183,19 @@ class PendingCommits:
         guards = self._guards.get(key, {})
         ids = {record_id for record_id in ids if guards.get(record_id) is attempt}
         self.forget(key, ids)
+        self._remove_pending(key, ids)
+
+    def withdraw_pending(self, key: str, ids: set[bytes]) -> None:
+        """Withdraw still-pending rows enqueued by an interrupted caller."""
+        pending = ids.intersection(self._ids.get(key, ()))
+        if not pending:
+            return
+        self.forget(key, pending)
+        self._remove_pending(key, pending)
+        self.finish(key, committed=False, ids=pending if key in self._batches else None)
+
+    def _remove_pending(self, key: str, ids: set[bytes]) -> None:
+        """Remove queued rows and clear table-level state if the queue is empty."""
         held_ids = self._ids.get(key)
         if held_ids is None or not held_ids.intersection(ids):
             return
@@ -186,8 +234,17 @@ class PendingCommits:
         self._batches[key] = batch if held is None else pa.concat_tables([batch, held])
         self._ids.setdefault(key, set()).update(ids)
 
-    def forget(self, key: str, ids: set[bytes]) -> None:
-        """Forget dependencies for records that are leaving the queue."""
+    def forget(
+        self, key: str, ids: set[bytes], *, keep_schema_check: bool = False
+    ) -> None:
+        """Forget dependencies for records leaving the queue.
+
+        Args:
+            key: The table's record key.
+            ids: The rows leaving the queue.
+            keep_schema_check: Keep the check while more rows from a taken batch
+                are still being retried.
+        """
         with self._receipt_lock:
             receipts = self._receipts.get(key)
             if receipts is not None:
@@ -200,7 +257,7 @@ class PendingCommits:
                     _ = evidence.pop(record_id, None)
                 if not evidence:
                     del self._peer_receipts[key]
-        if key not in self._batches:
+        if not keep_schema_check and key not in self._batches:
             self._schema_checks.pop(key, None)
         guards = self._guards.get(key)
         if guards is not None:

@@ -14,7 +14,11 @@ from itertools import chain
 from typing import TYPE_CHECKING, Any, cast
 
 import orcapod
-from orcapod.core.database_writes import DatabaseWrites, collect_database_writes
+from orcapod.core.database_writes import (
+    DatabaseWrites,
+    collect_database_writes,
+    shared_database_queue,
+)
 from orcapod.core.identity_chains import graph_hash
 from orcapod.core.nodes import JobNode
 from orcapod.core.nodes.function_node import FunctionJobNode
@@ -25,7 +29,6 @@ from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.derived_source import DerivedSource
 from orcapod.core.streams.base import StreamBase
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
-from orcapod.databases._pending_commits import observe_queue
 from orcapod.databases.utils import as_table_committing
 from orcapod.errors import (
     InconsistentSourceError,
@@ -45,6 +48,7 @@ from orcapod.pipeline.graph_keys import (
     shared_node_hash_error,
 )
 from orcapod.pipeline.node_run import (
+    DEFAULT_COMMIT_EVERY_ROWS,
     RunPlan,
     check_sources,
     clear_run_rows,
@@ -91,7 +95,6 @@ if TYPE_CHECKING:
     from orcapod.core.nodes.source_node import (
         _DeclaredForm,  # pyright: ignore[reportPrivateUsage]  # shared binding transaction
     )
-    from orcapod.databases._pending_commits import PendingCommits
     from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
     from orcapod.pipeline.execution_context import ExecutionContext
     from orcapod.pipeline.graph import Pipeline
@@ -142,13 +145,6 @@ def _supports_attachment_enrollment(database: WriteDatabase) -> bool:
             orcapod.databases.ConnectorArrowDatabase,
         ),
     )
-
-
-def _shared_queue(database: WriteDatabase) -> PendingCommits | None:
-    """Identify an owned view's queue through its forwarded path property."""
-    with observe_queue() as queues:
-        _ = database.base_path
-    return queues[0] if len(queues) == 1 else None
 
 
 class _Unchanged(enum.Enum):
@@ -518,6 +514,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._sources = {}
         for key, node in self._persistent_node_map.items():
             if isinstance(node, RunHoldingNode):
+                node.job_name = self.name
                 node._set_pipeline_job(self)  # pyright: ignore[reportPrivateUsage]  # compiled node provenance
             if isinstance(node, SourceJobNode):
                 if not self._loaded:
@@ -1307,7 +1304,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         orchestrator: "SyncPipelineOrchestrator | AsyncPipelineOrchestrator | None" = None,
         observer: "ExecutionObserverProtocol | None" = None,
         materialize_results: bool = True,
-        commit_every_rows: int = 100,
+        commit_every_rows: int = DEFAULT_COMMIT_EVERY_ROWS,
         *,
         load_only: bool = False,
     ) -> RunSummary:
@@ -1360,8 +1357,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 process) loses at most the rows of the running node since its
                 last commit; re-running the job recomputes only those. A larger
                 value commits less often (faster, fewer files); ``1`` commits
-                after every row. A node run on its own, outside ``run()``,
-                commits after every row. It must be smaller than the database's
+                after every row. A node run on its own commits every 100 rows
+                and at node end when writing to SpiralDB, and otherwise commits
+                after every row. It must be smaller than the database's
                 ``batch_size`` when the database has one (``DeltaTableDatabase``,
                 default 1000): the database commits every pending table by itself
                 once one table's pending rows reach that size, which would
@@ -1497,7 +1495,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         orchestrator: "AsyncPipelineOrchestrator | None" = None,
         observer: "ExecutionObserverProtocol | None" = None,
         materialize_results: bool = True,
-        commit_every_rows: int = 100,
+        commit_every_rows: int = DEFAULT_COMMIT_EVERY_ROWS,
         *,
         load_only: bool = False,
     ) -> RunSummary:
@@ -1846,7 +1844,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             (pipeline_db, result_db, *self._node_database_views, self._database)
             if plan.to_run and not load_only
             else (),
-            shared_queue=_shared_queue,
+            shared_queue=shared_database_queue,
             supports_enrollment=_supports_attachment_enrollment,
             retry_log_queues={
                 queue
@@ -2848,6 +2846,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         job._publish_graph_keys(pipeline._graph_key_of)  # pyright: ignore[reportPrivateUsage]  # the loaded pipeline's graph keys
         for node in job._persistent_node_map.values():
             if isinstance(node, RunHoldingNode):
+                node.job_name = job.name
                 node._set_pipeline_job(job)  # pyright: ignore[reportPrivateUsage]  # restored node provenance
         persistent = job._persistent_node_map
         job_dag: OrcaDAG = _checked_compiled_dag(

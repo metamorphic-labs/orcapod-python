@@ -77,6 +77,45 @@ source it reads. A run takes one lease per dataset of one service: writable conn
 whose client reaches the same service share it, whether their address was left to the
 default or given (`overrides={"server.url": ...}`).
 
+The run checks for stored keys using an index shared by its writable connectors.
+Every write any of them commits, from any thread, updates it, and so does the run's
+listing of the dataset's tables: a side-effect receipt or a table written during the
+run is seen at once by every later lookup of the run. After an append whose outcome
+is unknown (a lost reply), the index is read again from the table as it is then.
+Every writer must respect the dataset's lease. Writes from outside the lease can
+invalidate the index and are unsupported.
+
+A function job node's `run()` can commit every 100 rows and at the end of the node.
+Batching requires an attached pipeline database and a pod that takes no invocation
+context. The node must commit only to writable SpiralDB databases or
+`InMemoryArrowDatabase` instances, including at least one writable SpiralDB database.
+Other node runs commit after each row. This includes a standalone function node
+with only an ephemeral result database and a node writing to a store such as Delta
+or PostgreSQL, where another reader can see each result as it is stored. A
+context-taking function node commits each result before starting the next call.
+
+If a batched result append fails, the node retries the rows one at a time in order.
+It stops at the first failing row and raises that row's error. A read or validation
+failure before the append stops the run immediately. After a definite
+append failure, the results and pipeline records for the successful prefix stay
+stored, as they do with per-row commits. After an ambiguous reply (the service may
+have accepted some of the batch's rows), the ordered retry publishes a pipeline record
+for every row before the first failing row, including a row the service had already
+accepted (the retry finds it stored and does not append it again). Only a row the
+service accepted beyond that prefix, from the failing row on, can stay stored with
+no pipeline record pointing to it; a later run finds it by input hash as a cached
+result. No pipeline record ever points to a result that is not stored.
+
+A failed batched pipeline-record append also retries the records in order. The
+records before the first permanent failure stay published. The results were
+committed first, so later runs can reuse them even if publishing their records
+failed. An interrupted node run withdraws its still-pending results and pipeline
+records. Results and records already committed stay stored.
+
+A connection resolves a table by name and checks its recorded path when it finds
+the table. Later operations use the resolved table ID. Each new write scope
+resolves the names it uses again, so a replacement between runs is picked up.
+
 ### A lease left behind
 
 A process that stops in the middle of a run (killed, or a lost connection) leaves its
@@ -105,9 +144,10 @@ make the client for that same address, with a sign-in allowed to update the data
 a client of another service does not find the table id. Only the dataset's newest lease
 table can be cleared: any other table id is refused and nothing is written.
 
-Clearing the lease of a writer that is still running lets a second writer in while the
-first is still writing. Each lease is a small keyed table of the dataset; keep every
-one, also released ones: removing one by hand can let two writers in.
+The run verifies each acquired lease at its first write. Clearing a lease while its
+writer is still running is unsupported and can let a second writer in while the first
+is still writing. Each lease is a small keyed table of the dataset. Keep all generations,
+including released ones, because removing a generation by hand can let two writers in.
 
 ## Saving and loading a job
 
@@ -132,9 +172,11 @@ read different tables.
 
 ## Limits
 
-- Each check of which rows a table holds reads the table's whole key column, and each
-  read of stored rows reads the whole table, so the cost of a run grows with the
-  table's history.
+- In a writable run, the first key check for an existing table reads its whole
+  key column if the lease has yet to index it. The next check after index
+  invalidation scans it again. Routine checks use the lease's key index, which
+  successful appends update without a rescan. Each read of stored rows reads the
+  whole table, so these reads grow with the table's history.
 - Only a job run writes the SpiralDB database: a cached source over it is read within a
   run. A
   way to hold the lease outside a run is planned (ITL-1849).

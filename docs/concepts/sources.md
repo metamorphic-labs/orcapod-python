@@ -217,6 +217,8 @@ A kind's version moves when a row read before a change of its implementation cou
 differently after it (other values, other Arrow types, another record id). Saved jobs keep
 each source's name and version apart; a job loaded where a kind's version moved rebuilds the
 source with the new version's id and warns (`SourceVersionWarning`).
+The provisional `DerivedSource` is an exception. It retains `derived_v1` when its default
+record IDs move from positional IDs to folded upstream lineage (ITL-1564).
 
 Two construction rules apply to every source and are the most common first errors:
 
@@ -728,8 +730,8 @@ names them. To see more rows, use `as_df()` with a `limit=` or `where=` source.
 same table, so two sources on one table have the same `source_id` and `content_hash`
 whatever their restrictions, and a row's result is computed once and shared. One
 consequence: with a shared store, reading a job node's stored records back
-(`get_all_records()`, `node.as_source()`) returns every row that any job with the same
-pipeline has read from that table, not only the rows of the latest restriction. The rows
+with `get_all_records()` includes rows from all restrictions read by jobs with that
+same pipeline. `node.as_source()` keeps the most recent readable version of each lineage. The rows
 sent downstream during a run are only the rows that run read.
 
 #### Restricting a source versus filtering in the pipeline
@@ -987,7 +989,7 @@ print(Condition.of(day=day, started=started, recorded=recorded))
   `RestrictedAggregationWarning` listing each source and step in alphabetical order by slot
   name or direct source label, then by step label.
 - **Stored rows stay.** A run over a restricted source deletes nothing: a job node shows the
-  rows of its current run, and `node.as_source()` shows everything stored for it.
+  rows of its current run, and `node.as_source()` reads the latest stored row per lineage.
 
 `where()` copies the source and applies the restriction to the copy. ITL-1219 tracks exposing
 the two steps separately and extending restrictions to other source types.
@@ -1326,11 +1328,36 @@ forms: its identity may change in a later release.
 [`PipelineJob`](function-pods.md#pipelinejob-database-backed-cached-execution) that has run
 and presents them as a new source. You get one by calling `as_source()` on the node, for
 example `job.nodes["bmi"].as_source()`. This is useful for chaining pipeline stages: run a
-job, then use one of its outputs as the input of a new pipeline. The `as_source()` of a node
-downstream of a `Join` or `MergeJoin` of two sources cannot yet be bound as a source of a new
-`PipelineJob`: its schema is the node's, which declares a pair of system tags for each joined
-source, and binding accepts exactly one pair, so it is refused with `SourceSpecMismatchError`
-(support is planned, ITL-1127).
+job, then use one of its outputs as the input of a new pipeline.
+
+The default source id includes the job's name and the node's content hash, for example
+`derived_v1:analysis/nightly:content_hash_v1:<hex>`. Job name components are joined with `/`.
+A missing or empty job name, or a name component containing `/` or `:`, requires an
+explicit `source_id`. Jobs with the same name and node content hash get the same default
+id across databases.
+
+The origin's stored tables keep their provenance. The derived source creates one system-tag
+pair from its own source id and the row's folded upstream system tags. Every data column
+gets a fresh source-info token from that pair. This also lets a source derived from a
+`Join` or `MergeJoin` bind to a new job as a source with one pair.
+
+When a node has stored several versions of the same input lineage, the default is to read
+the most recent readable version. A function node breaks recording-time ties by the greater
+result UUIDv7. Rows that still tie are refused. The error gives the lineage fold and
+both candidates' stored row indices, recording times, and result IDs when available:
+
+- an operator's rows of one lineage with one recording time, as can happen when one batch
+  repeats those tags;
+- a function's rows of one lineage that share both the recording time and the result id
+  (one result stored for two versions of the lineage in the same instant).
+
+Older rows of other lineages still appear. Other selection rules are planned. A nonempty
+origin read must supply complete, non-null source/record pairs.
+
+With the default lineage-based record IDs, a
+`CachedSource` over `node.as_source()` refuses the entire delivery with
+`CachedSourceChangedRowError` if a newer stored result changes a lineage the cache already
+holds, so use a new cache path for the updated results.
 
 **Using a tag value as an input to a computation.** Tags identify a row and data is what a
 function computes on. A data-tag (the default for a declared tag) is both: a function
@@ -1389,14 +1416,29 @@ print(onsets.as_table().select(["subject_id", "experiment_index", "onset_s"]).to
 ```
 
 The result still has `session_start` as a tag, so it joins with other tables on that key as
-before. Things to know:
+before. The mapping may copy several tags at once; the copies are placed in the order of their
+new names, whatever order the mapping lists them in:
+
+```python
+with_keys = DerivedSource(
+    experiments,
+    tags_as_data={"session_start": "session_start_value", "experiment_index": "index_value"},
+    source_id="experiments_with_keys",
+)
+print(with_keys.keys()[1])
+# ('experiment_start', 'index_value', 'session_start_value')
+print(with_keys.as_table().select(["experiment_index", "index_value"]).to_pylist())
+# [{'experiment_index': 0, 'index_value': 0}, {'experiment_index': 1, 'index_value': 1}, {'experiment_index': 0, 'index_value': 0}]
+```
+
+Things to know:
 
 - The mapping is `{tag column: new data column}`. The new name must not already be a column
   and must not start with `_`; a wrong name raises `InputValidationError` when the source is
   built.
-- The copies follow the origin's data columns, in the order of their new names. The mapping
-  names a set of copies: the order you give it in changes neither the columns, their order,
-  nor any hash.
+- The origin's tag and data columns keep the origin's layout, and the copies follow them, in
+  the order of their new names. The mapping names a set of copies: the order you give it in
+  changes neither the columns, their order, nor any hash.
 - The copy has exactly the tag's type, including whether it may be null. If the tag may be
   null, annotate the function parameter as optional (`datetime | None`).
 - The copy equals the tag when the source is read. After that it is ordinary data: a function
@@ -1405,11 +1447,28 @@ before. Things to know:
   (`job.nodes["bmi"].as_source(tags_as_data=...)`).
 - It is a **new source**, not a step in the origin's pipeline: `upstreams` is empty, and it
   has provenance columns of its own, like the result of handing the same rows to
-  `ArrowTableSource`. Use it in place of the origin. It needs a `source_id`: there is no
-  default, and building one without it raises `ValueError` before the origin is read
-  (ITL-1313); `as_source(tags_as_data=..., source_id=...)` takes it too. The source is
+  `ArrowTableSource`. Use it in place of the origin. Pass `source_id` when deriving from another source
+  (ITL-1313). When deriving from a job node, the default is the same with or without
+  tag copies. Give sources distinct explicit names if you use different copy mappings
+  from the same node in one job. The source is
   identified by that name and the mapping, like any named source: the mapping is part of its
-  `content_hash`, so two mappings never share one.
+  `content_hash`, so two mappings never share one. Its record id folds the upstream
+  system tags by default, just like the plain form. Set `record_id_columns` to choose key
+  columns, or pass `()` to keep positional IDs. The record-id policy is part of the
+  `content_hash` (folded, positional or the key columns), so each has its own default cache
+  path. A `CachedSource` config saved before its path was recorded as automatic or
+  given, whose automatic path followed a derived source with default record IDs, opens
+  the path of the rebuilt source's content hash when the source ID is unchanged; every
+  other saved cache, and a cache-only reconstruction, keeps the saved base path.
+  For a nonempty copy mapping, an explicit cache path adds a component based on the sorted
+  tag-copy pairs before the layout version. Changing the mapping opens a different table.
+  A cache-only reconstruction uses the mapping from the saved source config. At the resulting
+  path, stored derived record IDs in the current data context are checked before ingest.
+  If their encoding indicates a different policy, use a new cache path. The pipeline hash
+  is schema-only.
+- When the origin source holds several rows with the same lineage, derived reads refuse
+  them under every key policy. `head()` and the notebook preview validate all held rows
+  before showing any, even when the repeated row falls outside the displayed slice.
 - A saved job reloads a derived source whenever its origin can be reloaded (a CSV file, a
   Delta table, a database table). Over an in-memory source it is saved but not reloaded, like
   the in-memory source itself.
@@ -1443,7 +1502,7 @@ print(sorted(PROVISIONAL_SOURCES))
 | Source | What is still open |
 |---|---|
 | `PollingSource` | its default source id hashes the implementation's own identity, and its content hash leaves out the declared schema (ITL-1316); it holds the source id (ITL-1425) |
-| `DerivedSource`, both forms | the plain form (`node.as_source()`) hashes only its origin's content hash and accepts a `source_id` its identity does not use; the `tags_as_data` form changed just before this release (ITL-1317) |
+| `DerivedSource`, both forms | the plain form (`node.as_source()`) hashes its full source id, Arrow schema identity, empty key tuple and record-id policy (ITL-1564); the `tags_as_data` form changed just before this release (ITL-1317) |
 
 So everything built on a `DerivedSource`, whether it came from `node.as_source()` or from
 `DerivedSource(origin, tags_as_data=...)`, is provisional too: every step downstream of it
@@ -1635,9 +1694,12 @@ print(len({s.source_id for s in as_given}))
 # 3
 ```
 
-A source given a `source_id` is an address: its content hash is built from its class, schema,
-`source_id` and key columns, never from its rows, so changing the rows changes it only when the
-schema changes (a column of another type). This holds for `ListSource` too (developer,
+A named root source uses the base content hash recipe `(full source id, Arrow schema identity, key columns)`.
+The full ID includes the source kind and implementation version. With the same name and key
+columns, a change to the rows affects the content hash only if it changes the Arrow schema.
+See [`DerivedSource`](#derivedsource) for how the tag-copy mapping and record-ID policy
+extend this recipe.
+This recipe applies to `ListSource` too (developer,
 November 21, 2026, ITL-1272): its elements and its tag function enter its identity only through
 its default `source_id` and its output schema.
 

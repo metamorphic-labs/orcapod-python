@@ -24,6 +24,108 @@ REFERENCE = PROJECT_ROOT / "docs" / "reference" / "hashing.md"
 SITE = re.compile(r"`([\w/]+\.py:[\w.<>]+)`")
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "docs/concepts/sources.md",
+        "docs/reference/hashing.md",
+        "CLAUDE.md",
+        ".zed/rules",
+    ],
+)
+def test_source_version_guidance_documents_provisional_derived_exception(
+    path: str,
+) -> None:
+    """The approved fold changes record IDs under the same provisional source version."""
+    guidance = (PROJECT_ROOT / path).read_text(encoding="utf-8").replace("`", "")
+    assert (
+        "The provisional DerivedSource is an exception. It retains derived_v1 "
+        "when its default record IDs move from positional IDs to folded upstream lineage"
+    ) in " ".join(guidance.split())
+
+
+@pytest.mark.parametrize(
+    "path", ["docs/concepts/sources.md", "docs/concepts/identity.md"]
+)
+def test_named_root_source_identity_guidance_uses_qualified_id(path: str) -> None:
+    """The qualified ID already gives the kind and version of a named root source."""
+    guidance = " ".join((PROJECT_ROOT / path).read_text(encoding="utf-8").split())
+    assert "(full source id, Arrow schema identity, key columns)" in guidance
+
+
+def test_named_root_source_recipe_links_to_derived_identity_extensions() -> None:
+    guidance = (PROJECT_ROOT / "docs/concepts/sources.md").read_text(encoding="utf-8")
+    paragraphs = guidance.split("\n\n")
+    (recipe,) = [
+        " ".join(paragraph.split())
+        for paragraph in paragraphs
+        if "(full source id, Arrow schema identity, key columns)" in paragraph
+    ]
+    assert "base content hash recipe" in recipe
+    assert "](#derivedsource)" in recipe
+    assert "tag-copy mapping and record-ID policy" in recipe
+
+
+def test_saved_derived_source_name_validator_documents_job_exception() -> None:
+    from orcapod.core.sources import DerivedSource
+
+    docstring = " ".join((DerivedSource.require_saved_source_id.__doc__ or "").split())
+    assert "job-backed" in docstring
+    assert "``source_name=None``" in docstring
+    assert "``source_name_given=False``" in docstring
+    assert "no embedded ``origin``" in docstring
+    assert "``from_config`` cannot reconstruct the job node" in docstring
+
+
+def test_tagged_derived_source_identity_table_documents_policy_markers() -> None:
+    """The identity table lists both record-id policy markers and what adds each."""
+    identity_table = (
+        REFERENCE.read_text(encoding="utf-8")
+        .split("### 1a. ", 1)[1]
+        .split("### 1b. ", 1)[0]
+    )
+    (row,) = [
+        line
+        for line in identity_table.splitlines()
+        if line.startswith("| `DerivedSource` with `tags_as_data` |")
+    ]
+    recipe = row.split("|")[2]
+    assert '("record_id_policy", "position")' in recipe
+    assert "record_id_columns=()" in recipe
+    assert '("record_id_policy", "lineage_fold")' in recipe
+    (plain,) = [
+        line
+        for line in identity_table.splitlines()
+        if line.startswith("| `DerivedSource` over stored job records |")
+    ]
+    assert '("record_id_policy", "lineage_fold")' in plain.split("|")[2]
+
+
+def test_derived_source_docstring_documents_policy_markers() -> None:
+    """The class docstring gives the tagged form's identity as the reference table does."""
+    from orcapod.core.sources import DerivedSource
+
+    docstring = " ".join((DerivedSource.__doc__ or "").split())
+    assert (
+        'the default lineage fold appends ``("record_id_policy", "lineage_fold")`` '
+        'and explicit ``record_id_columns=()`` appends ``("record_id_policy", '
+        '"position")``'
+    ) in docstring
+
+
+def test_job_guide_says_which_stored_records_a_derived_source_reads() -> None:
+    """``as_source()`` reads the latest record per lineage, not every stored record."""
+    guide = (PROJECT_ROOT / "docs" / "concepts" / "pipeline-job.md").read_text(
+        encoding="utf-8"
+    )
+    (entry,) = [
+        part for part in guide.split("\n- ") if part.startswith("**`as_source()`**")
+    ]
+    entry = " ".join(entry.split())
+    assert "the most recent readable stored record per input lineage" in entry
+    assert "over the same stored records" not in entry
+
+
 def _documented_sites() -> set[str]:
     """The call sites named in the inventory section of the hashing reference."""
     text = REFERENCE.read_text(encoding="utf-8")

@@ -43,6 +43,7 @@ from orcapod.errors import (
     OrcapodDatabaseContentWarning,
     TableListingNotSupportedError,
 )
+from orcapod.protocols.spiraldb_run import SpiralDBRunLookupProtocol
 from orcapod.system_constants import (
     OPERATOR_DB_SCHEMA_VERSION,
     PIPELINE_DB_SCHEMA_VERSION,
@@ -466,8 +467,11 @@ def find_stale_tables(
     Args:
         database: The database the paths belong to.
         current: The table's current path and the current data context key, to also
-            look for rows of another data context in the current table (this reads
-            the whole table). ``None`` skips that search.
+            look for rows of another data context in the current table. This reads
+            the whole table, except on a writable SpiralDB database
+            whose table records the current data context and whose pending rows hold
+            it too (``spiral_records_match_context``): its metadata answers, and no
+            row is read. ``None`` skips that search.
         name_path: The beginning of the table's path up to the name of its function
             or pod, the part that holds no hash. ``None`` skips the listing.
         result_revision: For a result cache, the revision of its data function type's
@@ -503,6 +507,12 @@ def find_stale_tables(
             )
     if current is not None:
         current_path, current_context = current
+        # SpiralDB records a single data context for the table. Read rows only
+        # when the report needs to count them under another context.
+        if isinstance(
+            database, SpiralDBRunLookupProtocol
+        ) and database.spiral_records_match_context(current_path, current_context):
+            return found
         for key, rows in sorted(stored_data_contexts(database, current_path).items()):
             if key != current_context:
                 found.tables.append(

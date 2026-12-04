@@ -21,6 +21,11 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from orcapod.core.database_writes import (
+    DatabaseWrites,
+    collect_database_writes,
+    shared_database_queue,
+)
 from orcapod.errors import (
     CachedSourceChangedRowError,
     OrcapodDatabaseError,
@@ -38,6 +43,8 @@ from orcapod.utils.database_errors import flush_best_effort
 
 if TYPE_CHECKING:
     from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
+
+DEFAULT_COMMIT_EVERY_ROWS = 100
 
 
 def _is_job_node(stream: Any) -> bool:
@@ -723,6 +730,84 @@ def commit_run(databases: Sequence[ArrowDatabaseProtocol], ran: Sequence[Any]) -
             raise
 
 
+def batches_node_commits(node: Any) -> bool:
+    """Whether a node run (a job node's ``run()``, outside ``job.run()``) commits this
+    node's writes in batches; the one place this is decided.
+
+    A function job node with a pipeline database and without an invocation context
+    batches when every store it commits to is a writable SpiralDB database or an
+    ``InMemoryArrowDatabase``, and at least one is a writable SpiralDB
+    database. Each SpiralDB append is a service request, and an in-memory store has
+    no reader outside the process. Every other node keeps committing after every row.
+    A Delta, SQL, PostgreSQL or read-only store anywhere among its databases keeps
+    its rows visible to another reader as each is stored.
+
+    Args:
+        node: A node the run executes.
+
+    Returns:
+        Whether to run it inside ``FunctionJobNode._batched_commits``.
+    """
+    from orcapod.core.nodes.function_node import FunctionJobNode
+    from orcapod.databases.extension_aware_database import unwrap_database_views
+    from orcapod.databases.in_memory_databases import InMemoryArrowDatabase
+    from orcapod.databases.spiraldb_writable_registry import any_writable_connector
+    from orcapod.databases.spiraldb_write_scope import writable_connectors
+
+    if not isinstance(node, FunctionJobNode) or not any_writable_connector():
+        return False
+    if node._pipeline_database is None:  # pyright: ignore[reportPrivateUsage]  # batched commits publish pipeline records
+        return False
+    if node._delivers_side_effects:  # pyright: ignore[reportPrivateUsage]  # the run sets the commit cadence
+        return False
+    databases = node._committed_databases()  # pyright: ignore[reportPrivateUsage]  # the run sets the commit cadence
+    spiral = [bool(writable_connectors([database])) for database in databases]
+    return any(spiral) and all(
+        is_spiral or isinstance(unwrap_database_views(database), InMemoryArrowDatabase)
+        for database, is_spiral in zip(databases, spiral)
+    )
+
+
+@contextlib.contextmanager
+def batch_node_commits(nodes: Sequence[Any], *, load_only: bool) -> Iterator[None]:
+    """Commit in batches the writes of the nodes ``batches_node_commits`` names.
+
+    Failed appends can retry in order. On interruption, withdraw still-pending
+    function writes from this run before relinquishing the write scope.
+
+    Args:
+        nodes: The nodes the run executes.
+        load_only: Whether the run is load-only: it writes nothing, so nothing is
+            batched.
+    """
+    batched = (
+        [] if load_only else [node for node in nodes if batches_node_commits(node)]
+    )
+    if not batched:
+        yield
+        return
+    writes = DatabaseWrites(
+        (),
+        shared_queue=shared_database_queue,
+        supports_enrollment=lambda _: True,
+        retry_log_queues=(),
+    )
+    with contextlib.ExitStack() as stack:
+        for node in batched:
+            stack.enter_context(
+                node._batched_commits(  # pyright: ignore[reportPrivateUsage]  # the run sets the commit cadence
+                    DEFAULT_COMMIT_EVERY_ROWS, results_in_order=True
+                )
+            )
+        stack.enter_context(collect_database_writes(writes))
+        try:
+            yield
+        except BaseException as error:
+            if not isinstance(error, Exception):
+                writes.withdraw_pending_function_writes()
+            raise
+
+
 def run_with_dependencies(
     target: Any, *, load_only: bool, unchecked_sources: Sequence[str] = ()
 ) -> RunSummary:
@@ -785,9 +870,10 @@ def run_with_dependencies(
     databases = _databases(plan.to_run)
     counter = RunCountingObserver()
     try:
-        _ = SyncPipelineOrchestrator().run(
-            plan.dag, observer=counter, load_only=load_only, held=plan.held
-        )
+        with batch_node_commits(plan.to_run, load_only=load_only):
+            _ = SyncPipelineOrchestrator().run(
+                plan.dag, observer=counter, load_only=load_only, held=plan.held
+            )
     except BaseException as run_error:
         if isinstance(run_error, Exception) and not load_only:
             # Commit the writes that succeeded before the failure, as job.run() does;

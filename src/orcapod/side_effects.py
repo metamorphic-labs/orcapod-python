@@ -65,6 +65,7 @@ from orcapod.system_constants import (
     TRACKING_DB_SCHEMA_VERSION,
     constants,
 )
+from orcapod.protocols.spiraldb_run import SpiralDBRunLookupProtocol
 from orcapod.types import ColumnConfig
 from orcapod.utils import arrow_utils
 from orcapod.utils.database_errors import flush_best_effort
@@ -421,6 +422,7 @@ def _execute_side_effect_row(
     ctx_arg_name: str = "ctx",
     pipeline_database: ArrowDatabaseProtocol | None = None,
     table_path: tuple[str, ...] | None = None,
+    completion_lookup: Callable[[bytes], bool] | None = None,
 ) -> tuple[TagProtocol, DataProtocol] | None:
     """Execute delivery for one (tag, data) row.
 
@@ -447,6 +449,7 @@ def _execute_side_effect_row(
         data_context_key: Key of the pod's data context, stored on the log row.
         pipeline_database: Attached DB (or ``None`` for standalone mode).
         table_path: Path tuple for the invocation log table.
+        completion_lookup: Optional execution-scoped lookup for a SpiralDB log.
 
     Returns:
         ``(tag, data)`` to emit downstream, or ``None`` to drop the row.
@@ -465,12 +468,17 @@ def _execute_side_effect_row(
     ):
         try:
             with track_completion_lookup(pipeline_database, table_path):
-                prior = pipeline_database.get_record_by_id(table_path, entry_id)
+                completed = (
+                    completion_lookup(entry_id)
+                    if completion_lookup is not None
+                    else pipeline_database.get_record_by_id(table_path, entry_id)
+                    is not None
+                )
         except OrcapodDatabaseError as exc:
             # A failed lookup fails the run like a failed write: name pod and row.
             exc.add_context(node_label=pod_name, tag=tag.as_dict())
             raise
-        if prior is not None:
+        if completed:
             return (tag, data)  # already completed — re-emit without re-delivery
 
     # 3. Build InvocationContext (invocation_hash derived lazily via format_id()).
@@ -1297,6 +1305,7 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
     ) -> list[tuple[TagProtocol, DataProtocol]]:
         """Deliver every row of ``input_stream``; return the rows passed on."""
         self._refuse_log_of_another_data_context()
+        lookup = self._completion_lookup()
         results: list[tuple[TagProtocol, DataProtocol]] = []
         for tag, data in input_stream.iter_data():
             result = _execute_side_effect_row(
@@ -1312,10 +1321,20 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
                 ctx_arg_name=self._pod.ctx_arg_name,
                 pipeline_database=self._pipeline_database,
                 table_path=self._table_path,
+                completion_lookup=lookup,
             )
             if result is not None:
                 results.append(result)
         return results
+
+    def _completion_lookup(self) -> Callable[[bytes], bool] | None:
+        """Index a writable SpiralDB invocation log for this execution."""
+        if not self._pod.pod_config.track_completion or self._table_path is None:
+            return None
+        database = self._pipeline_database
+        if isinstance(database, SpiralDBRunLookupProtocol):
+            return database.spiral_completion_lookup(self._table_path)
+        return None
 
     def _hold(
         self, rows: list[tuple[TagProtocol, DataProtocol]], *, load_only: bool = False
@@ -1557,6 +1576,7 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
         send_lock = asyncio.Lock()
         try:
             self._refuse_log_of_another_data_context()
+            lookup = self._completion_lookup()
 
             async def process_one(tag: TagProtocol, data: DataProtocol) -> None:
                 try:
@@ -1573,6 +1593,7 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
                         ctx_arg_name=self._pod.ctx_arg_name,
                         pipeline_database=self._pipeline_database,
                         table_path=self._table_path,
+                        completion_lookup=lookup,
                     )
                     if result is not None:
                         async with send_lock:

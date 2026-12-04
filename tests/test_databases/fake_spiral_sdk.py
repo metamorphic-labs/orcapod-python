@@ -610,10 +610,41 @@ class _Store:
         return version
 
 
+def _check_list_child_offsets(array: Any) -> None:
+    """Model the keyed append bug for list children with sliced offsets."""
+    t = array.type
+    if isinstance(array, pa.ExtensionArray):
+        _check_list_child_offsets(array.storage)
+    elif pa.types.is_struct(t):
+        for i in range(t.num_fields):
+            _check_list_child_offsets(array.field(i))
+    elif pa.types.is_map(t):
+        _check_list_child_offsets(array.keys)
+        _check_list_child_offsets(array.items)
+    elif pa.types.is_dictionary(t):
+        _check_list_child_offsets(array.dictionary)
+    elif pa.types.is_run_end_encoded(t):
+        _check_list_child_offsets(array.values)
+    elif (
+        pa.types.is_list(t)
+        or pa.types.is_large_list(t)
+        or pa.types.is_fixed_size_list(t)
+    ):
+        if array.values.offset:
+            raise SpiralError(
+                "Scandal:Internal: the offset of the new Buffer cannot exceed "
+                "the existing length (sliced list child)"
+            )
+        _check_list_child_offsets(array.values)
+
+
 def _staged(rows: pa.Table, keys: list[str], stored: pa.Schema) -> pa.Table:
     """Validate ``rows`` and return them as they are stored (``stage``)."""
     names = [name.split("\0")[0] for name in rows.column_names]  # nul
     rows = rows.rename_columns(names)
+    for column in rows.columns:
+        for chunk in column.chunks:
+            _check_list_child_offsets(chunk)
     for i, field in enumerate(rows.schema):  # nul, at every depth
         if _needs_decoding(field.type):
             # Stored as its values (``types``): decoded first, so its names are cut.
