@@ -417,20 +417,18 @@ def discover_function_results(
             raise InputValidationError(
                 f"Cannot read stored pipeline table {'/'.join(pipeline_location)!r}: {exc}"
             ) from exc
-        if not by_node:
-            continue
-        for path, _ in available:
-            if path not in result_tables:
-                result_tables[path] = _result_index(result_reader, path, context)
-
+        indexed_after_pipeline_read: set[_Path] = set()
         for node_hash, result_ids in by_node.items():
             matches = []
             for path, context_function in available:
-                current = result_tables[path]
-                if current is None or not result_ids <= current[1]:
+                current = result_tables.get(path)
+                if path not in indexed_after_pipeline_read and (
+                    current is None or not result_ids <= current[1]
+                ):
                     # A result may have committed since the index was read.
                     current = _result_index(result_reader, path, context)
                     result_tables[path] = current
+                    indexed_after_pipeline_read.add(path)
                 if current is not None and result_ids <= current[1]:
                     matches.append((path, context_function, current))
             if len(matches) != 1:

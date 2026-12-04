@@ -136,8 +136,9 @@ def read_stored_lineage(
         for column, source_ids, record_ids in columns:
             source_id, record_id = source_ids[i], record_ids[i]
             if not isinstance(source_id, str) or not isinstance(record_id, str):
+                origin_row = i if rows is None else rows[i].as_py()
                 raise RowIdentifierError(
-                    f"null or non-text system-tag pair for {column!r} in origin row {i}"
+                    f"null or non-text system-tag pair for {column!r} in origin row {origin_row}"
                 )
             lineage.extend((column, source_id, record_id))
         result.append(tuple(lineage))

@@ -837,11 +837,12 @@ def test_opened_discovery_validates_lineage_of_its_own_rows(
         ]
         field = table.schema.field(name)
         hashes = table[constants.NODE_CONTENT_HASH_COL].to_pylist()
-        assert invalid_hash in hashes
-        values = [
-            None if node_hash == invalid_hash else value
-            for node_hash, value in zip(hashes, table[name].to_pylist(), strict=True)
-        ]
+        # Put the invalid node's two rows last so selection moves row 2 to row 0.
+        order = sorted(range(table.num_rows), key=lambda i: hashes[i] == invalid_hash)
+        assert [hashes[i] == invalid_hash for i in order] == [False, False, True, True]
+        table = table.take(order)
+        values = table[name].to_pylist()
+        values[2] = None
         return table.set_column(
             table.schema.get_field_index(name), field, pa.array(values, type=field.type)
         )
@@ -849,7 +850,7 @@ def test_opened_discovery_validates_lineage_of_its_own_rows(
     monkeypatch.setattr(database, "get_committed_records", read_null_lineage)
     if own_rows:
         with pytest.raises(
-            InputValidationError, match="null or non-text system-tag pair"
+            InputValidationError, match="null or non-text system-tag pair.*origin row 2"
         ):
             entry.as_source().as_table()
     else:
@@ -932,6 +933,38 @@ def test_discovery_retries_an_index_when_a_missing_result_commits(
     assert first_entry.pipeline_name == ("first",)
     assert second_entry.node_content_hash == second_node.content_hash()
     assert second_entry.as_source().as_table().num_rows == 2
+
+
+def test_discovery_reads_a_missing_result_index_once_per_pipeline_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database = InMemoryArrowDatabase()
+    written_results = InMemoryArrowDatabase()
+    for name, start in [("first", 10), ("second", 20)]:
+        job, _ = _job(
+            database,
+            *(_input(f"{name}_{i}", start + i) for i in range(3)),
+            name=name,
+            result_database=written_results,
+        )
+        _run(job, asynchronous=False)
+    ((result_path, all_results),) = _stored_tables(written_results).items()
+    results = InMemoryArrowDatabase()
+    results.add_records(
+        result_path, all_results.slice(0, 1), record_id_column=_ROW_ID, flush=True
+    )
+    read_result = results.get_committed_records
+    result_reads = []
+
+    def count_result_reads(
+        record_path: tuple[str, ...], record_id_column: str | None = None
+    ) -> pa.Table | None:
+        result_reads.append(record_path)
+        return read_result(record_path, record_id_column)
+
+    monkeypatch.setattr(results, "get_committed_records", count_result_reads)
+    assert discover_function_results(database, result_database=results) == ()
+    assert result_reads == [result_path, result_path]
 
 
 @pytest.mark.parametrize(
