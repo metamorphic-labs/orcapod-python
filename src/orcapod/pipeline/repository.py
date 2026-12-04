@@ -273,7 +273,7 @@ class PipelineRepository:
         # The candidate is ready immediately. The guard owns any copy still queued
         # when this call exits, so a later flush cannot publish it by accident.
         attempt = PendingCommit(committed=True)
-        flush_error: Exception | None = None
+        write_error: Exception | None = None
         accepted = False
 
         def record_acceptance(
@@ -296,9 +296,11 @@ class PipelineRepository:
                 accepted = True
                 self._database.flush_batch(_TABLE_PATH)
             except Exception as exc:
-                if not accepted:
+                # A backend can refuse an already committed ID before staging it.
+                # Check the committed row before classifying that ValueError.
+                if not accepted and not isinstance(exc, ValueError):
                     raise
-                flush_error = exc
+                write_error = exc
             finally:
                 if not accepted:
                     if previous_retry is None:
@@ -311,17 +313,21 @@ class PipelineRepository:
             self._database.refresh_table(_TABLE_PATH)
             rows = self._publication_rows(publication.name, publication.version)
         except Exception as read_error:
-            if flush_error is not None:
-                raise flush_error from read_error
+            if write_error is not None:
+                raise write_error from read_error
             raise
         location = f"Pipeline {publication.name!r} at version {publication.version}"
         if rows is None or not rows.num_rows:
-            if flush_error is not None:
-                raise flush_error
+            if write_error is not None:
+                raise write_error
             raise RuntimeError(f"{location} is missing after publication.")
-        _ = self._retries.pop(retry_key, None)
         row = rows.to_pylist()[0]
-        if row[_JOB_HASH] != publication.job_hash or row[_SAVED_JOB] != saved_text:
+        matches = (
+            row[_JOB_HASH] == publication.job_hash and row[_SAVED_JOB] == saved_text
+        )
+        if accepted or matches:
+            _ = self._retries.pop(retry_key, None)
+        if not matches:
             raise PipelinePublicationConflictError(
                 f"{location} was written by another publisher. Publish again to retry."
             )

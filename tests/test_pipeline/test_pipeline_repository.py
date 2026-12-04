@@ -476,12 +476,14 @@ def test_publication_names_and_prefixes_preserve_component_order(reverse: bool) 
 
 
 @pytest.mark.parametrize("overlap_at_flush", [False, True], ids=["add", "flush"])
+@pytest.mark.parametrize("same_job", [False, True], ids=["different-job", "same-job"])
 def test_overlapping_publications_of_one_name(
     open_repository_database: Callable[[], ArrowDatabaseProtocol],
     overlap_at_flush: bool,
+    same_job: bool,
 ) -> None:
     _check_overlapping_publications(
-        open_repository_database, overlap_at_flush=overlap_at_flush
+        open_repository_database, overlap_at_flush=overlap_at_flush, same_job=same_job
     )
 
 
@@ -489,6 +491,7 @@ def _check_overlapping_publications(
     open_repository_database: Callable[[], ArrowDatabaseProtocol],
     *,
     overlap_at_flush: bool,
+    same_job: bool = False,
 ) -> None:
     results = InMemoryArrowDatabase()
     first = PipelineRepository(open_repository_database())
@@ -497,7 +500,7 @@ def _check_overlapping_publications(
     original = first.publish(_run_job("daily", results, 10))
     unrelated = first.publish(_run_job("weekly", results, 20))
     first_update = _run_job("daily", results, 30)
-    second_update = _run_job("daily", results, 40)
+    second_update = first_update if same_job else _run_job("daily", results, 40)
     read_latest = second._latest
     flush_batch = second_database.flush_batch
     shared_queue = isinstance(second_database, InMemoryArrowDatabase)
@@ -508,7 +511,7 @@ def _check_overlapping_publications(
         latest = read_latest(name)
         assert latest == original
         if not overlap_at_flush:
-            winner = first.publish(first_update)
+            winner = first.publish(first_update, author="first")
         return latest
 
     def flush_after_first_write(path: tuple[str, ...]) -> None:
@@ -521,34 +524,38 @@ def _check_overlapping_publications(
                     ):
                         _ = first.publish(first_update)
                 else:
-                    winner = first.publish(first_update)
+                    winner = first.publish(first_update, author="first")
         flush_batch(path)
 
     with (
+        patch.object(
+            first_update, "_saved_text", return_value=first_update._saved_text()
+        ),
         patch.object(second, "_latest", side_effect=read_before_first_write),
         patch.object(
             second_database, "flush_batch", side_effect=flush_after_first_write
         ),
     ):
-        if not overlap_at_flush:
-            with pytest.raises(ValueError, match="already exist in the stored"):
-                _ = second.publish(second_update)
-        elif shared_queue:
-            winner = second.publish(second_update)
+        if overlap_at_flush and shared_queue:
+            winner = second.publish(second_update, author="second")
+        elif same_job:
+            published = second.publish(second_update, author="second")
+            assert published == winner
         else:
             with pytest.raises(
                 PipelinePublicationConflictError,
                 match=r"daily.*version 2.*another publisher",
             ):
-                _ = second.publish(second_update)
+                _ = second.publish(second_update, author="second")
 
     assert winner is not None and winner.version == 2
+    assert winner.author == ("second" if overlap_at_flush and shared_queue else "first")
     reader = PipelineRepository(open_repository_database())
     assert reader.list_versions("daily") == [original, winner]
     assert reader.list_versions("weekly") == [unrelated]
     assert _totals(reader.load("daily", 1, database=results)) == [11, 12]
     assert _totals(reader.load("daily", database=results)) == (
-        [41, 42] if overlap_at_flush and shared_queue else [31, 32]
+        [41, 42] if overlap_at_flush and shared_queue and not same_job else [31, 32]
     )
     assert _totals(reader.load("weekly", database=results)) == [21, 22]
 
@@ -592,6 +599,26 @@ def test_overlapping_publications_with_matching_job_hash(
                     _ = second.publish(update, author="second")
         assert committed[0].author == "first"
         assert first.list_versions("daily") == [original, *committed]
+
+
+def test_publication_preserves_add_error_without_committed_record() -> None:
+    store = InMemoryArrowDatabase()
+    repository = PipelineRepository(store)
+    results = InMemoryArrowDatabase()
+    original = repository.publish(_run_job("daily", results, 10))
+    candidate = _run_job("daily", results, 20)
+    refusal = ValueError("invalid publication batch")
+
+    with (
+        patch.object(store, "add_records", side_effect=refusal),
+        pytest.raises(ValueError) as caught,
+    ):
+        _ = repository.publish(candidate, author="first attempt")
+
+    assert caught.value is refusal
+    published = repository.publish(candidate, author="second attempt")
+    assert published.author == "second attempt"
+    assert repository.list_versions("daily") == [original, published]
 
 
 @pytest.mark.parametrize("has_version", [False, True], ids=["first", "update"])
