@@ -66,6 +66,8 @@ class NoOpArrowDatabase:
         record_id: str | bytes,
         record_id_column: str | None = None,
         flush: bool = False,
+        *,
+        committed_only: bool = False,
     ) -> "pa.Table | None":
         return None
 
@@ -99,6 +101,7 @@ class NoOpArrowDatabase:
         flush: bool = False,
         *,
         columns: Collection[str] | None = None,
+        committed_only: bool = False,
     ) -> "pa.Table | None":
         return None
 

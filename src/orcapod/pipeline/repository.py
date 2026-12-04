@@ -30,7 +30,7 @@ _VERSION = "version"
 _PUBLISHED_AT = "published_at"
 _JOB_HASH = "job_hash"
 _FUNCTION_NODES = "function_nodes"
-_PUBLISHER = "publisher"
+_AUTHOR = "author"
 _DESCRIPTION = "description"
 _SAVED_JOB = "saved_job"
 _METADATA_COLUMNS = (
@@ -39,7 +39,7 @@ _METADATA_COLUMNS = (
     _PUBLISHED_AT,
     _JOB_HASH,
     _FUNCTION_NODES,
-    _PUBLISHER,
+    _AUTHOR,
     _DESCRIPTION,
 )
 _PUBLICATION_SCHEMA = pa.schema(
@@ -50,7 +50,7 @@ _PUBLICATION_SCHEMA = pa.schema(
         pa.field(_PUBLISHED_AT, pa.large_string(), nullable=False),
         pa.field(_JOB_HASH, pa.large_string(), nullable=False),
         pa.field(_FUNCTION_NODES, pa.large_string(), nullable=False),
-        pa.field(_PUBLISHER, pa.large_string()),
+        pa.field(_AUTHOR, pa.large_string()),
         pa.field(_DESCRIPTION, pa.large_string()),
         pa.field(_SAVED_JOB, pa.large_string(), nullable=False),
     ]
@@ -96,12 +96,12 @@ class PipelinePublication:
     """Metadata for a saved job in a pipeline repository.
 
     Attributes:
-        name: The pipeline's name components.
+        name: The publication's repository name components.
         version: The publication number for this name, starting at 1.
         published_at: The publication time in UTC.
         job_hash: The labelled whole-job hash.
         function_nodes: Sorted labels of the saved function nodes.
-        publisher: The authenticated identity when available, or `None`.
+        author: The supplied author or authenticated identity, if available.
         description: The optional description supplied at publication time.
     """
 
@@ -110,8 +110,25 @@ class PipelinePublication:
     published_at: datetime
     job_hash: str
     function_nodes: tuple[str, ...]
-    publisher: str | None
+    author: str | None
     description: str | None
+
+
+class PipelinePublicationConflictError(RuntimeError):
+    """Another writer published a different job at the same name and version."""
+
+
+def _publication_from_row(row: dict[str, object]) -> PipelinePublication:
+    """Decode a row written with the repository schema."""
+    return PipelinePublication(
+        name=tuple(json.loads(cast(str, row[_NAME]))),
+        version=cast(int, row[_VERSION]),
+        published_at=datetime.fromisoformat(cast(str, row[_PUBLISHED_AT])),
+        job_hash=cast(str, row[_JOB_HASH]),
+        function_nodes=tuple(json.loads(cast(str, row[_FUNCTION_NODES]))),
+        author=cast(str | None, row[_AUTHOR]),
+        description=cast(str | None, row[_DESCRIPTION]),
+    )
 
 
 class PipelineRepository:
@@ -134,7 +151,7 @@ class PipelineRepository:
         ).encode("utf-8")
 
     def _publications(
-        self, name: tuple[str, ...] | None = None
+        self, name: tuple[str, ...] | None = None, *, committed_only: bool = True
     ) -> list[PipelinePublication]:
         """Read publication metadata in the current data context."""
         filters = {constants.DATA_CONTEXT_COL: self._context_key}
@@ -142,51 +159,58 @@ class PipelineRepository:
             filters[_NAME] = json.dumps(name, separators=(",", ":"))
         self._database.refresh_table(_TABLE_PATH)
         rows = self._database.get_records_with_column_value(
-            _TABLE_PATH, filters, columns=_METADATA_COLUMNS
+            _TABLE_PATH,
+            filters,
+            columns=_METADATA_COLUMNS,
+            committed_only=committed_only,
         )
         if rows is None:
             return []
-        return [
-            PipelinePublication(
-                name=tuple(json.loads(cast(str, row[_NAME]))),
-                version=cast(int, row[_VERSION]),
-                published_at=datetime.fromisoformat(cast(str, row[_PUBLISHED_AT])),
-                job_hash=cast(str, row[_JOB_HASH]),
-                function_nodes=tuple(json.loads(cast(str, row[_FUNCTION_NODES]))),
-                publisher=cast(str | None, row[_PUBLISHER]),
-                description=cast(str | None, row[_DESCRIPTION]),
-            )
-            for row in rows.to_pylist()
-        ]
+        return [_publication_from_row(row) for row in rows.to_pylist()]
 
     def publish(
-        self, job: PipelineJob, *, description: str | None = None
+        self,
+        job: PipelineJob,
+        name: str | tuple[str, ...] | None = None,
+        author: str | None = None,
+        description: str | None = None,
     ) -> PipelinePublication:
-        """Publish a saved snapshot under `job.name` and return its publication.
+        """Publish a saved snapshot and return its publication.
 
         Identical job content to the latest publication returns that publication
-        and preserves its version, timestamp, publisher and description.
+        and preserves its version, timestamp, author and description.
 
         Args:
             job: The compiled job to publish.
+            name: Repository name. Defaults to the job's pipeline name.
+            author: Publication author. Defaults to the authenticated identity
+                when available, or `None`.
             description: Optional free text for the new publication.
 
         Raises:
+            PipelinePublicationConflictError: If another writer stored a
+                different job at the chosen version.
             ValueError: If the name is empty, the database discards records,
                 or the job cannot be saved.
         """
-        name = _name_tuple(job.name)
+        name = _name_tuple(job.name if name is None else name)
         if not self._database.stores_records:
             raise ValueError("Publishing requires a database that stores records.")
         saved_text = job._saved_text()
         document = json.loads(saved_text)
         job_hash = _publication_hash(document).to_string()
-        latest = self._latest(name)
+        latest = self._latest(name, committed_only=False)
         if latest is not None and latest.job_hash == job_hash:
             # A retry may see the row that its database queued before a failed flush.
             record_id = self._record_id(name, latest.version)
             if self._database.pending_result(_TABLE_PATH, record_id) is not None:
-                self._database.flush_batch(_TABLE_PATH)
+                pending = self._publication_rows(
+                    name, latest.version, committed_only=False
+                )
+                queued_text = saved_text
+                if pending is not None and pending.num_rows:
+                    queued_text = cast(str, pending[_SAVED_JOB][0].as_py())
+                return self._flush_publication(latest, queued_text)
             return latest
         function_nodes = tuple(
             sorted(
@@ -195,18 +219,15 @@ class PipelineRepository:
                 if node["node_type"] in ("function", "side_effect_function")
             )
         )
-        publisher = (
-            self._database.get_publisher_identity()
-            if isinstance(self._database, PublisherIdentityProtocol)
-            else None
-        )
+        if author is None and isinstance(self._database, PublisherIdentityProtocol):
+            author = self._database.get_publisher_identity()
         publication = PipelinePublication(
             name=name,
             version=1 if latest is None else latest.version + 1,
             published_at=datetime.now(timezone.utc),
             job_hash=job_hash,
             function_nodes=function_nodes,
-            publisher=publisher,
+            author=author,
             description=description,
         )
         row = pa.Table.from_pylist(
@@ -220,7 +241,7 @@ class PipelineRepository:
                     ),
                     _JOB_HASH: job_hash,
                     _FUNCTION_NODES: json.dumps(function_nodes, separators=(",", ":")),
-                    _PUBLISHER: publisher,
+                    _AUTHOR: author,
                     _DESCRIPTION: description,
                     _SAVED_JOB: saved_text,
                 }
@@ -232,8 +253,33 @@ class PipelineRepository:
             with_data_context(row, self._context_key),
             _RECORD_ID,
         )
+        return self._flush_publication(publication, saved_text)
+
+    def _publication_rows(
+        self, name: tuple[str, ...], version: int, *, committed_only: bool = True
+    ) -> pa.Table | None:
+        rows = self._database.get_record_by_id(
+            _TABLE_PATH, self._record_id(name, version), committed_only=committed_only
+        )
+        return (
+            None if rows is None else keep_rows_of_data_context(rows, self._context_key)
+        )
+
+    def _flush_publication(
+        self, publication: PipelinePublication, saved_text: str
+    ) -> PipelinePublication:
         self._database.flush_batch(_TABLE_PATH)
-        return publication
+        self._database.refresh_table(_TABLE_PATH)
+        rows = self._publication_rows(publication.name, publication.version)
+        location = f"Pipeline {publication.name!r} at version {publication.version}"
+        if rows is None or not rows.num_rows:
+            raise RuntimeError(f"{location} is missing after publication.")
+        row = rows.to_pylist()[0]
+        if row[_JOB_HASH] != publication.job_hash or row[_SAVED_JOB] != saved_text:
+            raise PipelinePublicationConflictError(
+                f"{location} was written by another publisher. Publish again to retry."
+            )
+        return _publication_from_row(row)
 
     def list_pipelines(
         self, *, prefix: str | tuple[str, ...] = ()
@@ -255,24 +301,30 @@ class PipelineRepository:
             self._publications(_name_tuple(name)), key=lambda row: row.version
         )
 
-    def _latest(self, name: tuple[str, ...]) -> PipelinePublication | None:
+    def _latest(
+        self, name: tuple[str, ...], *, committed_only: bool = True
+    ) -> PipelinePublication | None:
         """Return the highest-numbered publication of this name, if any."""
-        return max(self._publications(name), key=lambda row: row.version, default=None)
+        return max(
+            self._publications(name, committed_only=committed_only),
+            key=lambda row: row.version,
+            default=None,
+        )
 
     def load(
         self,
         name: str | tuple[str, ...],
-        database: ArrowDatabaseProtocol | None = None,
+        ver: int | None = None,
         *,
-        version: int | None = None,
+        database: ArrowDatabaseProtocol | None = None,
         result_database: ArrowDatabaseProtocol | None = None,
     ) -> PipelineJob:
         """Load a published job with the same rules as `PipelineJob.load`.
 
         Args:
             name: Pipeline name as a string or tuple of name components.
+            ver: Publication to load. Defaults to the latest version.
             database: Optional override for the job's database binding.
-            version: Publication to load. Defaults to the latest version.
             result_database: Optional override for the job's result database binding.
 
         Raises:
@@ -280,30 +332,24 @@ class PipelineRepository:
             ValueError: If the name or version is invalid, or the job cannot be loaded.
         """
         name = _name_tuple(name)
-        if version is None:
+        if ver is None:
             latest = self._latest(name)
             if latest is None:
                 raise KeyError(f"Pipeline {name!r} has no publications.")
-            version = latest.version
-        elif not isinstance(version, int) or isinstance(version, bool) or version < 1:
+            ver = latest.version
+        elif not isinstance(ver, int) or isinstance(ver, bool) or ver < 1:
             raise ValueError("A publication version must be a positive integer.")
         else:
             self._database.refresh_table(_TABLE_PATH)
 
-        rows = self._database.get_record_by_id(
-            _TABLE_PATH, self._record_id(name, version)
-        )
-        if rows is not None:
-            rows = keep_rows_of_data_context(rows, self._context_key)
+        rows = self._publication_rows(name, ver)
         if rows is None or not rows.num_rows:
-            raise KeyError(
-                f"Pipeline {name!r} has no publication at version {version}."
-            )
+            raise KeyError(f"Pipeline {name!r} has no publication at version {ver}.")
         saved_text = cast(str, rows[_SAVED_JOB][0].as_py())
         try:
             return PipelineJob._load_saved_job(
                 StringIO(saved_text), database=database, result_database=result_database
             )
         except ValueError as exc:
-            exc.add_note(f"Loading pipeline {name!r} at version {version}.")
+            exc.add_note(f"Loading pipeline {name!r} at version {ver}.")
             raise

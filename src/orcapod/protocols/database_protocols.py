@@ -112,7 +112,11 @@ class ArrowDatabaseProtocol(Protocol):
         record_id: bytes,
         record_id_column: str | None = None,
         flush: bool = False,
-    ) -> pa.Table | None: ...
+        *,
+        committed_only: bool = False,
+    ) -> pa.Table | None:
+        """Read one record, excluding pending rows when ``committed_only`` is set."""
+        ...
 
     def get_all_records(
         self,
@@ -149,11 +153,13 @@ class ArrowDatabaseProtocol(Protocol):
         flush: bool = False,
         *,
         columns: Collection[str] | None = None,
+        committed_only: bool = False,
     ) -> pa.Table | None:
         """Read matching rows, projecting only the requested data columns if given.
 
-        Column names in the filter refer to the stored schema. The database's
-        record id is returned separately when ``record_id_column`` is supplied.
+        Set ``committed_only`` to exclude pending rows. Column names in the filter
+        refer to the stored schema. The database's record id is returned
+        separately when ``record_id_column`` is supplied.
         """
         ...
 

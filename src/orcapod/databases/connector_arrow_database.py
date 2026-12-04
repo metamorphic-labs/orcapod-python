@@ -1687,6 +1687,8 @@ class ConnectorArrowDatabase:
         record_id: str | bytes,
         record_id_column: str | None = None,
         flush: bool = False,
+        *,
+        committed_only: bool = False,
     ) -> pa.Table | None:
         if flush:
             self.flush()
@@ -1695,7 +1697,9 @@ class ConnectorArrowDatabase:
         schema = self._schema_from_record_key(record_key)
 
         # Check pending first
-        if record_id in self._pending_record_ids.get(record_key, set()):
+        if not committed_only and record_id in self._pending_record_ids.get(
+            record_key, set()
+        ):
             pending = self._pending_batches[record_key]
             filtered = pending.filter(pc.field(self.RECORD_ID_COLUMN) == record_id)
             if filtered.num_rows > 0:
@@ -1809,6 +1813,7 @@ class ConnectorArrowDatabase:
         flush: bool = False,
         *,
         columns: Collection[str] | None = None,
+        committed_only: bool = False,
     ) -> pa.Table | None:
         if flush:
             self.flush()
@@ -1819,7 +1824,10 @@ class ConnectorArrowDatabase:
         )
 
         if columns is None:
-            all_records = self.get_all_records(
+            read_records = (
+                self.get_committed_records if committed_only else self.get_all_records
+            )
+            all_records = read_records(
                 record_path, record_id_column=self.RECORD_ID_COLUMN
             )
         else:
@@ -1830,7 +1838,7 @@ class ConnectorArrowDatabase:
             committed = self._get_committed_table(
                 record_path, schema=self._schema_from_record_key(key), columns=required
             )
-            pending = self._pending_batches.get(key)
+            pending = None if committed_only else self._pending_batches.get(key)
             parts = [
                 part.select(required)
                 for part in (committed, pending)

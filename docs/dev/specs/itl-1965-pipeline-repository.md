@@ -19,13 +19,17 @@ class PipelinePublication:
     published_at: datetime
     job_hash: str
     function_nodes: tuple[str, ...]
-    publisher: str | None
+    author: str | None
     description: str | None
 
 class PipelineRepository:
     def __init__(self, database: ArrowDatabaseProtocol) -> None: ...
     def publish(
-        self, job: PipelineJob, *, description: str | None = None
+        self,
+        job: PipelineJob,
+        name: str | tuple[str, ...] | None = None,
+        author: str | None = None,
+        description: str | None = None,
     ) -> PipelinePublication: ...
     def list_pipelines(
         self, *, prefix: str | tuple[str, ...] = ()
@@ -34,14 +38,16 @@ class PipelineRepository:
     def load(
         self,
         name: str | tuple[str, ...],
-        database: ArrowDatabaseProtocol | None = None,
+        ver: int | None = None,
         *,
-        version: int | None = None,
+        database: ArrowDatabaseProtocol | None = None,
         result_database: ArrowDatabaseProtocol | None = None,
     ) -> PipelineJob: ...
 ```
 
-- `publish(job)` uses the job's current `name`. It raises `ValueError` if the
+- `publish(job)` uses the job's current `name`. An explicit name overrides
+  the repository entry's name while preserving the saved job text and the
+  pipeline name it contains. It raises `ValueError` if the
   name has no components or an empty component. The usual default `("pipeline",)`
   is a name. Save errors propagate and leave the repository untouched. A database
   that explicitly discards records is refused on publication.
@@ -51,18 +57,19 @@ class PipelineRepository:
   matches `("sales", "daily")` and `("sales",)`. The empty tuple lists all names.
   `list_versions(name)` returns that name's publications in ascending version
   order, or `[]` if the name is unknown.
-- `load(name)` loads the highest version. `load(name, version=N)` loads that
+- `load(name)` loads the highest version. `load(name, ver=N)` loads that
   version. An unknown name or version raises `KeyError` identifying the requested
   name and version where applicable. An explicit version must be a positive
   integer. Invalid names and version arguments raise `ValueError`.
 - `load` uses the same database overrides, binding rules and validation as
   `PipelineJob.load`. Pass the original in-memory results database or the
   appropriate connector database explicitly when needed. Loaded jobs read stored
-  results and may run only with `load_only=True`.
+  results and may run only with `load_only=True`. ITL-1966 adds a separate
+  strict source-only mode via `load(name, ver=None, read_only=True)`.
 - Listings and `publish` return the labelled job hash, the sorted function node
-  labels, the publishing identity when available, and the optional description.
-  The identical-job no-op keeps the existing publication's metadata, including
-  its description and publisher.
+  labels, author, and optional description. The optional `author` overrides
+  the publishing identity, which defaults to `None` if unavailable. The
+  identical-job no-op preserves the existing metadata.
 
 ## Stored table
 
@@ -79,7 +86,7 @@ it in `contexts.stored.CURRENT_LAYOUTS`. Open only the current layout path.
 | `published_at` | `large_string` | UTC time in ISO 8601 with microseconds and `+00:00`, decoded as a timezone-aware `datetime` |
 | `job_hash` | `large_string` | Labelled whole-job hash text |
 | `function_nodes` | `large_string` | JSON array of sorted function node labels |
-| `publisher` | `large_string`, nullable | Authenticated publisher identity when exposed by the backend |
+| `author` | `large_string`, nullable | Explicit author or authenticated publishing identity when available |
 | `description` | `large_string`, nullable | Optional free text supplied by the publisher |
 | `saved_job` | `large_string` | Full text produced by `PipelineJob.save` |
 | `__data_context` | `large_string` | Repository writer's current default data context key |
@@ -101,16 +108,29 @@ node labels from the saved blueprint during publication, including function node
 that take an invocation context. Listing never parses or reconstructs a job.
 The keyed SpiralDB adapter requests only the physical columns needed for the
 projection and its predicates. An exact load uses the database record key and checks the row's
-context. Listing and loading use read-only database operations, including when the
+context. Listing and loading read only committed entries, including when the
 table has never been created. They perform no flush, table creation, or metadata
-write. The table is created by the first successful insert. Publish reads the
+write against repository storage. A failed flush can be retried by publishing the
+same job to the same name. The table is created by the first successful insert.
+Reconstructing the job's own bindings follows `PipelineJob.load` and can create
+a missing local Delta directory (ITL-1967). Publish reads the
 highest version for the name, adds one row through the database protocol, and
 flushes it before returning. Version order determines the latest publication even
 when publication clocks tie or move backwards.
 
-Each name has a single publisher at a time. Concurrent publication of the same
-name is outside the first version of this API. The database protocol allocates
-no atomic per-name sequence.
+V1 assumes one publisher per name because the database protocol allocates
+no atomic per-name sequence. Two writers that both observe version N pick the
+same record key for N+1. The add step rejects a committed duplicate on
+in-memory, Delta Lake, SQLite, and keyed SpiralDB (verified with the fake SDK).
+The in-memory backend also rejects a duplicate in its shared pending queue.
+If two independent queues accept the key before either commits, Delta Lake,
+SQLite, and the fake keyed SpiralDB backend keep the first committed row and
+skip the other. PostgreSQL uses the same commit-time rule with
+`ON CONFLICT DO NOTHING`. In the tested interleavings, the earlier version and
+entries under other names are preserved. After flushing, `publish` reads the
+committed row. If the saved text and job hash match, it returns the stored
+metadata. Otherwise it raises `PipelinePublicationConflictError` so the
+caller can publish again against the current version.
 
 ## Shared saved-job format
 
@@ -192,10 +212,10 @@ labelled-value write site.
 | Let a viewer identity list and load with no writable flag | v1 for viewer access, later for flag-free opening | A fake-backed reproduction confirmed that the plain connector uses a different naming rule. The v1 viewer uses `writable=True` to select the keyed database format. Listing and loading issue only reads. ITL-1961 and ITL-1962 cover the opening modes. |
 | Cheap listing of name, version, date, hash, function names and output schemas | v1 for metadata and function labels, later for output schemas | Project one column per field. Labels come directly from the saved blueprint. A stable public schema type would require choices about Arrow types, nullable fields and unavailable custom types. Retaining schema descriptors also duplicates potentially wide metadata. |
 | Keep tuple names and filter by component prefix | v1 | Match tuple components in the projected listing. Backend-side prefix matching would need more than equality predicates or a separate index. |
-| Record the verified publishing identity | v1 | An optional backend lookup uses PostgreSQL's `SESSION_USER` or the pinned Spiral SDK's `authorization.read_caller()` response. SpiralDB stores the verified principal type and stable ID as `<type>:<id>`. SQLite, in-memory and Delta have no identity accessor and store `None`. |
+| Default the author to the verified publishing identity | v1 | When no author is supplied, PostgreSQL uses `SESSION_USER` and SpiralDB uses the pinned SDK's `authorization.read_caller()` response as `<type>:<id>`. SQLite, in-memory and Delta have no identity accessor and default to `None`. |
 | Allocate distinct versions to concurrent publishers and make the identical-hash no-op race-safe | later | In-memory stores share queues within a handle family, SQLite and PostgreSQL can ignore a conflicting primary key, Delta can merge on the record id, and keyed SpiralDB uses a single writer. None of those operations atomically couples the latest hash check with sequence allocation through `ArrowDatabaseProtocol`. This requires a new concurrency contract and backend-specific support. |
 | Pin by version or select the latest as of a time | v1 for exact version, later for time lookup | Exact version uses the record key. Time lookup adds decisions about ties, clock skew and backdated publications. Callers can inspect recorded times through `list_versions`. |
-| Show an optional publication description in listings | v1 | Store a nullable text column and take a keyword argument. The no-op rule preserves the existing publication and its metadata. |
+| Show an optional publication description in listings | v1 | Store a nullable text column and take an optional argument. The no-op rule preserves the existing publication and its metadata. |
 | Unpublish or retire a version | later | Keep earlier versions by default. Removal needs a portable delete capability or a retirement marker and rules for latest-version selection and existing pins. |
 
 ## Verification

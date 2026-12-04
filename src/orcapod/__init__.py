@@ -34,7 +34,13 @@ from .side_effects import (
 )
 from .core.nodes.source_node import SourceNode
 from .core.sources.discovery import discover_function_results
-from .pipeline import Pipeline, PipelineJob, PipelinePublication, PipelineRepository
+from .pipeline import (
+    Pipeline,
+    PipelineJob,
+    PipelinePublication,
+    PipelinePublicationConflictError,
+    PipelineRepository,
+)
 
 # Subpackage re-exports for clean public API
 from . import databases  # noqa: F401
@@ -100,6 +106,7 @@ __all__ = [
     "Pipeline",
     "PipelineJob",
     "PipelinePublication",
+    "PipelinePublicationConflictError",
     "PipelineRepository",
     "discover_function_results",
     "SourceNode",

@@ -7,7 +7,11 @@ from .graph import Pipeline
 from .job import PipelineJob
 from .logging_observer import LoggingObserver, DataLogger
 from .observer_losses import LostObserverEvents
-from .repository import PipelinePublication, PipelineRepository
+from .repository import (
+    PipelinePublication,
+    PipelinePublicationConflictError,
+    PipelineRepository,
+)
 from .run_summary import NodeRunSummary, RunSummary
 from .serialization import (
     LoadStatus,
@@ -34,6 +38,7 @@ __all__ = [
     "PipelineDiagram",
     "PipelineJob",
     "PipelinePublication",
+    "PipelinePublicationConflictError",
     "PipelineRepository",
     "RunSummary",
     "StatusObserver",

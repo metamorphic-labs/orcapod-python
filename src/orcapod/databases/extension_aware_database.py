@@ -140,6 +140,8 @@ class ExtensionAwareDatabase:
         record_id: bytes,
         record_id_column: str | None = None,
         flush: bool = False,
+        *,
+        committed_only: bool = False,
     ) -> pa.Table | None:
         return self._process(
             self._db.get_record_by_id(
@@ -147,6 +149,7 @@ class ExtensionAwareDatabase:
                 record_id,
                 record_id_column=record_id_column,
                 flush=flush,
+                committed_only=committed_only,
             )
         )
 
@@ -191,6 +194,7 @@ class ExtensionAwareDatabase:
         flush: bool = False,
         *,
         columns: Collection[str] | None = None,
+        committed_only: bool = False,
     ) -> pa.Table | None:
         return self._process(
             self._db.get_records_with_column_value(
@@ -198,6 +202,7 @@ class ExtensionAwareDatabase:
                 column_values,
                 record_id_column=record_id_column,
                 flush=flush,
+                committed_only=committed_only,
                 **({"columns": columns} if columns is not None else {}),
             )
         )

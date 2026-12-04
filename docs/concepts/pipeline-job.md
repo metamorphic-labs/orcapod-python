@@ -696,37 +696,52 @@ from orcapod import PipelineRepository
 
 repository_database = InMemoryArrowDatabase()
 repository = PipelineRepository(repository_database)
-publication = repository.publish(job, description="Daily BMI calculation")
+publication = repository.publish(
+    job, name=("examples", "daily"), description="Daily BMI calculation"
+)
 
 reader = PipelineRepository(repository_database)
 print([(entry.name, entry.version) for entry in reader.list_pipelines()])
-# [(('bmi',), 1)]
+# [(('examples', 'daily'), 1)]
 
-published_job = reader.load("bmi", database=database, version=publication.version)
+published_job = reader.load(publication.name, ver=publication.version, database=database)
 rows = published_job.nodes["bmi"].as_source().as_table().sort_by("subject_id")
 print(rows["subject_id"].to_pylist())
 # ['mouse_02', 'mouse_03', 'mouse_11']
 ```
 
-Publish a changed job with the same name to create the next version. If the
-job matches the latest publication's whole-job hash, `publish` returns that
-publication with its original metadata. Use `list_versions(name)` for the
-history and `load(name, version=...)` for a specific version.
+The repository name defaults to the job's pipeline name. Supply `name` to
+publish the same saved job under another name. The loaded job keeps its
+original pipeline name. Publish a changed job under the same repository name
+to create the next version. If the job matches the latest publication's
+whole-job hash, `publish` returns that publication with its original metadata.
+Use `list_versions(name)` for the history and `load(name, ver=...)` for a
+specific version. Omitting `ver` loads the latest version.
 Publishing saves the job's recorded bindings and identities. Changes to input
 rows that leave the saved job's identities unchanged keep the same version.
 
 `list_pipelines(prefix=("measurements",))` matches whole leading name components.
 A string such as `"bmi"` is equivalent to the one-component tuple `("bmi",)`.
 Listings include the version, UTC publication time, job hash, function node
-labels, and optional description. `publisher` is the PostgreSQL session user or
-the authenticated SpiralDB principal, when available. Backends with no publisher
-identity return `None`.
+labels, author, and optional description. Set `author` explicitly or let it
+default to the PostgreSQL session user or authenticated SpiralDB principal.
+When the backend cannot report an identity, the default is `None`.
 
-List and load use read-only operations. For SpiralDB, a viewer opens the repository
-with `SpiralDBConnector(..., writable=True)` to select the keyed table format
-(ITL-1961, ITL-1962). Only publishing needs write access. A loaded job can run in
+Publish to each repository name from one writer at a time. If two writers
+choose the same version, the store can reject the duplicate while adding it.
+If both reach the commit step, `publish` verifies the committed version.
+It returns the stored entry for identical saved snapshots and raises
+`PipelinePublicationConflictError` if a different snapshot won. The losing
+writer can retry to publish against the current version.
+
+List and load use read-only operations on committed entries in the repository's
+own storage. For SpiralDB, a viewer opens the repository with
+`SpiralDBConnector(..., writable=True)` to select the keyed table format
+(ITL-1961, ITL-1962). Loading reconstructs the job's database bindings using
+the same rules as `PipelineJob.load`. Opening a saved local Delta binding can
+create its missing directory (ITL-1967). A loaded job can run in
 `load_only=True` mode, and nodes with stored results expose them through their
-stored views without importing the publisher's function modules.
+stored views without importing the original function modules.
 
 ## How it connects to other concepts
 

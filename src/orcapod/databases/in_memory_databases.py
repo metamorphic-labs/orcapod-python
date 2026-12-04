@@ -616,6 +616,8 @@ class InMemoryArrowDatabase:
         record_id: str | bytes,
         record_id_column: str | None = None,
         flush: bool = False,
+        *,
+        committed_only: bool = False,
     ) -> "pa.Table | None":
         if flush:
             self.flush()
@@ -624,7 +626,7 @@ class InMemoryArrowDatabase:
         record_key = self._get_record_key(record_path)
 
         # Check pending first
-        if record_id in self._pending_record_ids[record_key]:
+        if not committed_only and record_id in self._pending_record_ids[record_key]:
             pending = self._pending_batches[record_key]
             filtered = pending.filter(pc.field(self.RECORD_ID_COLUMN) == record_id)
             if filtered.num_rows > 0:
@@ -731,6 +733,7 @@ class InMemoryArrowDatabase:
         flush: bool = False,
         *,
         columns: Collection[str] | None = None,
+        committed_only: bool = False,
     ) -> "pa.Table | None":
         if flush:
             self.flush()
@@ -739,7 +742,7 @@ class InMemoryArrowDatabase:
         committed = self._tables.get(record_key)
         if committed is not None and committed.num_rows == 0:
             committed = None
-        pending = self._pending_batches.get(record_key)
+        pending = None if committed_only else self._pending_batches.get(record_key)
         if pending is not None and pending.num_rows == 0:
             pending = None
         if committed is None and pending is None:

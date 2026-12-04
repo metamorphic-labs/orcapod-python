@@ -3881,6 +3881,7 @@ class DeltaTableDatabase:
         flush: bool = False,
         *,
         columns: Collection[str] | None = None,
+        committed_only: bool = False,
     ) -> "pa.Table | None":
         if flush:
             self.flush_batch(record_path)
@@ -3905,9 +3906,10 @@ class DeltaTableDatabase:
                 pair_list,
                 combined_expression,
                 record_id_column,
+                committed_only=committed_only,
             )
 
-        pending = self._pending_rows(record_path)
+        pending = None if committed_only else self._pending_rows(record_path)
         if pending is not None:
             # Rows are pending: the stored ids decide which of them a read returns.
             self._stored_ids(record_path)
@@ -3949,12 +3951,14 @@ class DeltaTableDatabase:
         pairs: list[tuple[str, Any]],
         expression: pc.Expression,
         record_id_column: str | None,
+        *,
+        committed_only: bool,
     ) -> pa.Table | None:
         """Scan just the selected and predicate columns, without loading the row index."""
         projection = list(columns)
         if record_id_column is not None:
             projection.append(self.RECORD_ID_COLUMN)
-        pending = self._pending_not_stored(record_path)
+        pending = None if committed_only else self._pending_not_stored(record_path)
         pending_schema = pending.schema if pending is not None else pa.schema([])
         predicate_columns = {name for name, _ in pairs}
         stored_schema = pa.schema([])
@@ -4047,6 +4051,8 @@ class DeltaTableDatabase:
         record_id: str | bytes,
         record_id_column: str | None = None,
         flush: bool = False,
+        *,
+        committed_only: bool = False,
     ) -> "pa.Table | None":
         """
         Get a specific record by record_id with schema preservation.
@@ -4066,9 +4072,11 @@ class DeltaTableDatabase:
         # Serve a pending record only if its id is not stored: a flush keeps the
         # stored row and drops the pending one.
         record_key = self._get_record_key(record_path)
-        if record_id in self._pending_record_ids[
-            record_key
-        ] and record_id not in self._stored_ids(record_path):
+        if (
+            not committed_only
+            and record_id in self._pending_record_ids[record_key]
+            and record_id not in self._stored_ids(record_path)
+        ):
             # Return the pending record after removing the entry id column
             pending = self._pending_rows(record_path)
             assert pending is not None, "Pending batch should not be None"
