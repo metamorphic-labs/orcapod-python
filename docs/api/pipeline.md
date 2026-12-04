@@ -13,6 +13,8 @@ blueprint; `PipelineJob` binds a pipeline to sources and a database and runs it.
 
 ::: orcapod.pipeline.PipelineJob
 
+::: orcapod.pipeline.SourceOnlyPipelineJob
+
 ::: orcapod.pipeline.PipelineDiagram
 
 ::: orcapod.pipeline.LoadStatus
