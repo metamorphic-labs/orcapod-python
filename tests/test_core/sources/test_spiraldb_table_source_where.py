@@ -3285,3 +3285,45 @@ def test_mixed_where_shorthand_keeps_conflicting_equality_diagnostics(project):
         source.where({"subject_id": "m1", "timestamp": [2, 3]}, subject_id="m2")
     with pytest.raises(ValueError, match="named twice in one call.*in two mappings"):
         source.where({"subject_id": "m1", "timestamp": [2, 3]}, {"subject_id": "m2"})
+
+
+def test_where_keeps_positional_conditions_on_either_side_of_mapping(project):
+    source = _source()
+    mapping = {"note": ["n4"]}
+    explicit = col("channel").is_in([0])
+    first = source.where(mapping, explicit)
+    second = source.where(explicit, mapping)
+
+    assert first.condition.text() == "note in ['n4'], channel in [0]"
+    assert second.condition.text() == "channel in [0], note in ['n4']"
+    assert first.condition == second.condition
+    assert hash(first.condition) == hash(second.condition)
+    assert first.condition.canonical_form() == second.condition.canonical_form()
+    assert first.content_hash() == second.content_hash() == source.content_hash()
+    assert first.pipeline_hash() == second.pipeline_hash() == source.pipeline_hash()
+    assert first.source_id == second.source_id == source.source_id
+    assert first.to_config() == second.to_config()
+
+
+@pytest.mark.parametrize(
+    ("mapping_first", "pushed_column"),
+    [(True, "note"), (False, "channel")],
+    ids=["mapping-first", "explicit-first"],
+)
+def test_where_positional_order_selects_membership_pushdown(
+    project, mapping_first, pushed_column
+):
+    source = _source()
+    mapping = {"flag": True, "note": ["n4", *(f"miss{i}" for i in range(299))]}
+    explicit = col("channel").is_in([0, *range(1000, 1299)])
+    arguments = (mapping, explicit) if mapping_first else (explicit, mapping)
+    assert source.where(*arguments).as_table()["timestamp"].to_pylist() == [4]
+
+    (scan,) = fake_spiral_sdk.scan_log
+    pending = [scan.filter]
+    pushed = set()
+    while pending:
+        predicate = pending.pop()
+        pushed.update(name for name, _, _ in predicate.terms)
+        pending.extend(child for pair in predicate.disjunctions for child in pair)
+    assert pushed == {"flag", pushed_column}

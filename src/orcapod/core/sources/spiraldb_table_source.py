@@ -211,10 +211,10 @@ def _where_condition(
     *conditions: Mapping[str, object] | Condition | ColumnRef | None,
     **columns: object,
 ) -> Condition:
-    """Translate shorthand in mapping-then-keyword order, retaining its equality checks."""
-    explicit: list[Condition | ColumnRef | None] = []
+    """Expand mappings at their argument positions, followed by keywords."""
     scalar_mappings: list[dict[str, object]] = []
-    ordered: list[str | Condition] = []
+    scalar_positions: dict[int, str] = {}
+    ordered: list[Condition | ColumnRef | None] = []
 
     def split(mapping: Mapping[str, object]) -> dict[str, object]:
         scalar: dict[str, object] = {}
@@ -223,30 +223,25 @@ def _where_condition(
                 ordered.append(col(column).is_in(value))
             else:
                 scalar[column] = value
-                ordered.append(column)
+                scalar_positions[len(ordered)] = column
+                ordered.append(None)
         return scalar
 
     for argument in conditions:
         if isinstance(argument, Mapping):
             scalar_mappings.append(split(argument))
         else:
-            explicit.append(argument)
+            ordered.append(argument)
     keywords = split(columns)
-    if all(isinstance(part, str) for part in ordered):
+    if all(part is None for part in ordered):
         return Condition.of(*conditions, **columns)
 
-    # Let Condition.of compare repeated scalar values across mappings and keywords.
-    # Then place the resulting equalities alongside membership in shorthand order.
-    equalities = (
-        Condition.of(*scalar_mappings, **keywords).equalities
-        if any(scalar_mappings) or keywords
-        else {}
-    )
-    shorthand = [
-        col(part) == equalities[part] if isinstance(part, str) else part
-        for part in ordered
-    ]
-    return Condition.of(*explicit, *shorthand)
+    if scalar_positions:
+        # Check repeated scalar values across all mappings and keywords together.
+        equalities = Condition.of(*scalar_mappings, **keywords).equalities
+        for index, column in scalar_positions.items():
+            ordered[index] = col(column) == equalities[column]
+    return Condition.of(*ordered)
 
 
 class SpiralDBTableSource(RootSource):
