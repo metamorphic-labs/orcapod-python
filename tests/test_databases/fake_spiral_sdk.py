@@ -632,6 +632,24 @@ def _check_list_child_offsets(array: Any) -> None:
         _check_list_child_offsets(array.values)
 
 
+def _physical_key_array(array: Any) -> Any:
+    """Keep temporal values as their stored counts, including off-midnight dates."""
+    if pa.types.is_temporal(array.type):
+        width = pa.int32() if array.type.bit_width == 32 else pa.int64()
+        return array.cast(width)
+    return array
+
+
+def _physical_keys(table: pa.Table, keys: Sequence[str]) -> list[tuple[Any, ...]]:
+    """Read physical key tuples for duplicate checks, ordering, and range lookup."""
+    return list(
+        zip(
+            *(_physical_key_array(table.column(k)).to_pylist() for k in keys),
+            strict=True,
+        )
+    )
+
+
 def _staged(rows: pa.Table, keys: list[str], stored: pa.Schema) -> pa.Table:
     """Validate ``rows`` and return them as they are stored (``stage``)."""
     names = [name.split("\0")[0] for name in rows.column_names]  # nul
@@ -661,7 +679,7 @@ def _staged(rows: pa.Table, keys: list[str], stored: pa.Schema) -> pa.Table:
             raise _refuse(f"Key field '{key}' contains null values")
     if set(names) <= set(keys):
         raise _refuse("Write contains no data columns")
-    tuples = list(zip(*(rows.column(k).to_pylist() for k in keys)))
+    tuples = _physical_keys(rows, keys)
     if len(set(tuples)) != len(tuples):
         raise _refuse("Duplicate keys found in input batch")
     fields, arrays = [], []
@@ -733,12 +751,9 @@ def _upserted(stored: pa.Table, rows: pa.Table, keys: list[str]) -> pa.Table:
     values = _order([f for name, f in fields.items() if name not in keys])
     schema = pa.schema([*(fields[k] for k in keys), *values])
 
-    def key_of(table: pa.Table) -> list[tuple[Any, ...]]:
-        return list(zip(*(table.column(k).to_pylist() for k in keys)))
-
-    old = {key: i for i, key in enumerate(key_of(stored))}
-    new = {key: i for i, key in enumerate(key_of(rows))}
-    # Python's order of these key values is the service's: text by code point.
+    old = {key: i for i, key in enumerate(_physical_keys(stored, keys))}
+    new = {key: i for i, key in enumerate(_physical_keys(rows, keys))}
+    # Order by the stored values, including temporal counts and text code points.
     ordered = sorted({**old, **new})
     columns = []
     for field in schema:
@@ -815,9 +830,8 @@ def _range_endpoint(
                 "range endpoint literal type differs from the primary key"
             )
         value = item.value
-        if pa.types.is_date(kind):
-            width = pa.int32() if pa.types.is_date32(kind) else pa.int64()
-            value = pa.array([value], type=kind).cast(width)[0].as_py()
+        if pa.types.is_temporal(kind):
+            value = _physical_key_array(pa.array([value], type=kind))[0].as_py()
         counts.append(value)
     search = bisect_left if start == bound.inclusive else bisect_right
     return search(keys, tuple(counts), key=lambda row: row[: len(values)])
@@ -828,13 +842,7 @@ def _replay_key_ranges(
 ) -> pa.Table:
     """Replay the given ranges in request order, retaining overlaps."""
     key_types = [rows.schema.field(column).type for column in key_columns]
-    columns: list[list[Any]] = []
-    for column, kind in zip(key_columns, key_types, strict=True):
-        array = rows.column(column)
-        if pa.types.is_temporal(kind):
-            array = array.cast(pa.int32() if pa.types.is_date32(kind) else pa.int64())
-        columns.append(array.to_pylist())
-    keys = list(zip(*columns, strict=True))
+    keys = _physical_keys(rows, key_columns)
     selected: list[pa.Table] = []
     for bounds in key_ranges:
         start = (
@@ -943,8 +951,7 @@ def _predicate_mask(rows: pa.Table, predicate: FakePredicate) -> pa.BooleanArray
         stored: Any = rows.column(name)
         given: Any = pa.array([wanted.value], wanted.type)
         if pa.types.is_temporal(wanted.type):
-            width = pa.int32() if pa.types.is_date32(wanted.type) else pa.int64()
-            stored, given = stored.cast(width), given.cast(width)
+            stored, given = _physical_key_array(stored), _physical_key_array(given)
         elif op == "==" and pa.types.is_floating(wanted.type):
             # Read raw bits before to_pylist() can quiet a signaling NaN.
             bits = {16: pa.uint16(), 32: pa.uint32(), 64: pa.uint64()}[

@@ -697,6 +697,31 @@ def _physical_key_value(value: object, arrow_type: pa.DataType) -> Any:
     return value
 
 
+def _intersect_point_members(
+    member_sets: Sequence[tuple[object, ...]], kind: pa.DataType
+) -> dict[Any, Any] | None:
+    """Build typed literals for every member before discarding any nonmatch."""
+    points: dict[Any, Any] | None = None
+    for members in member_sets:
+        typed: dict[Any, Any] = {}
+        for member in members:
+            value = _physical_key_value(member, kind)
+            literal = (
+                sp.literal(value, kind)
+                if pa.types.is_timestamp(kind)
+                else _literal(member, kind)
+            )
+            if literal is None:
+                return None  # The point route does not support literals of this type.
+            typed[value] = literal
+        points = (
+            typed
+            if points is None
+            else {value: literal for value, literal in points.items() if value in typed}
+        )
+    return points
+
+
 def _key_point_ranges(
     terms: Sequence[Term], key_columns: Sequence[str], schema: pa.Schema
 ) -> tuple[list[Any] | None, set[str]]:
@@ -729,29 +754,18 @@ def _key_point_ranges(
         equality = equalities.get(column)
         literal = _literal(equality, kind) if equality is not None else None
         if member_sets := memberships.get(column):
-            # Compare, deduplicate and sort in the stored key representation.
-            values = {_physical_key_value(value, kind) for value in member_sets[0]}
-            for members in member_sets[1:]:
-                values.intersection_update(
-                    _physical_key_value(value, kind) for value in members
-                )
-            if literal is not None:
-                values.intersection_update((_physical_key_value(equality, kind),))
-            if not values:
-                return [], handled
-
-            points = sorted(values)
-            point_literals = [
-                sp.literal(point, kind)
-                if pa.types.is_timestamp(kind)
-                else _literal(point, kind)
-                for point in points
-            ]
-            if all(point is not None for point in point_literals):
-                ranges = []
-                for point in point_literals:
-                    bound = sp.KeyBound((*prefix, point))
-                    ranges.append(sp.KeyRange(bound, bound))
+            points = _intersect_point_members(member_sets, kind)
+            if points is not None:
+                values = points.keys()
+                if literal is not None:
+                    values = values & {_physical_key_value(equality, kind)}
+                if ranges != []:
+                    # Keep a contradiction from any earlier field, while still
+                    # validating eligible members on later fields.
+                    ranges = []
+                    for value in sorted(values):
+                        bound = sp.KeyBound((*prefix, points[value]))
+                        ranges.append(sp.KeyRange(bound, bound))
                 handled.add(column)
         if literal is None:
             break

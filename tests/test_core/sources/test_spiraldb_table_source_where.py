@@ -3072,3 +3072,56 @@ def test_point_ranges_require_each_preceding_key_equality(project):
     gap = source.where(member, group="a")
     assert gap.as_table()["payload"].to_pylist() == [10, 20, 30]
     assert fake_spiral_sdk.scan_log[-1].key_ranges is None
+
+
+def test_date64_prefix_point_uses_physical_key_order(project):
+    rows = pa.table(
+        {
+            "day": pa.array([3_600_000, 0], pa.int64()).view(pa.date64()),
+            "suffix": ["a", "z"],
+            "payload": [10, 20],
+        }
+    )
+    keys = pa.schema([rows.schema.field(name) for name in ("day", "suffix")])
+    project.create_table("default.temporal", key_schema=keys).write(rows)
+    source = SpiralDBTableSource(_PROJECT, "temporal")
+    midnight = dt.date(1970, 1, 1)
+    result = source.where(col("day").is_in([midnight])).as_table()
+    assert result["payload"].to_pylist() == [20]
+
+    sp = fake_spiral_sdk.fake_module
+    day = sp.column("day")
+    predicate = sp.or_(
+        sp.eq(day, sp.literal(midnight, pa.date64())),
+        sp.eq(day, sp.literal(dt.date(1970, 1, 2), pa.date64())),
+    )
+    table = fake_spiral_sdk.FakeClient().keyed_table(_PROJECT, "default", "temporal")
+    assert table.scan(filter=predicate).to_table()["payload"].to_pylist() == [20]
+
+
+def test_date64_keys_on_the_same_day_keep_distinct_counts(project):
+    rows = pa.table(
+        {
+            "day": pa.array([3_600_000, 0], pa.int64()).view(pa.date64()),
+            "suffix": ["a", "a"],
+            "payload": [10, 20],
+        }
+    )
+    keys = pa.schema([rows.schema.field(name) for name in ("day", "suffix")])
+    table = project.create_table("default.temporal", key_schema=keys)
+    table.write(rows)
+    table.write(rows.slice(1).set_column(2, "payload", pa.array([30], pa.int64())))
+    stored = fake_spiral_sdk.FakeClient().keyed_table(_PROJECT, "default", "temporal")
+    scanned = stored.scan().to_table()
+    assert scanned["day"].cast(pa.int64()).to_pylist() == [0, 3_600_000]
+    assert scanned["payload"].to_pylist() == [30, 10]
+
+
+def test_point_intersection_does_not_hide_an_invalid_uint8_member(project):
+    rows = pa.table({"k": pa.array([0, 2], pa.uint8()), "payload": [10, 20]})
+    keys = pa.schema([rows.schema.field("k")])
+    project.create_table("default.small_key", key_schema=keys).write(rows)
+    where = Condition.of(col("k").is_in([2, 256]), k=2)
+    with SpiralDBKeyedConnector(_PROJECT, "default") as connector:
+        with pytest.raises((TypeError, ValueError, pa.ArrowInvalid)):
+            list(connector.scan_batches("small_key", where=where))
