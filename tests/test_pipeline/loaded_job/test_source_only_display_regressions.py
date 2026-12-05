@@ -270,3 +270,73 @@ def test_normal_job_diagram_preserves_schema_formatter_errors(
     monkeypatch.setattr(diagram_module, "schema_pairs", fail)
     with pytest.raises(ValueError, match="schema formatter failed"):
         _ = normal.diagram()
+
+
+def test_collapse_does_not_visit_other_operator_metaclasses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    touched: list[str] = []
+
+    class Naming(type(SelectDataColumns)):
+        def __getattribute__(cls, name: str) -> object:
+            touched.append(name)
+            return super().__getattribute__(name)
+
+    class ReviewSelect(SelectDataColumns, metaclass=Naming):
+        pass
+
+    class ReviewSemiJoin(SemiJoin):
+        def to_config(self) -> dict[str, Any]:
+            return {**super().to_config(), "class_name": "ReviewSemiJoin"}
+
+    monkeypatch.setitem(OPERATOR_REGISTRY, "ReviewSelect", ReviewSelect)
+    monkeypatch.setitem(OPERATOR_REGISTRY, "ReviewSemiJoin", ReviewSemiJoin)
+    db = InMemoryArrowDatabase()
+    job = PipelineJob("review", database=db)
+    with job:
+        measures = DictSource(
+            [{"unit": "a", "trial": 1, "x": 7, "y": 3}],
+            source_id="measures",
+            tag_columns=["unit", "trial"],
+            tag_only_columns=True,
+        )
+        approvals = DictSource(
+            [{"unit": "a", "trial": 1, "approval": 1, "detail": "checked"}],
+            source_id="approvals",
+            tag_columns=["unit", "trial"],
+            tag_only_columns=True,
+        )
+        kept = ReviewSemiJoin(label="kept")(measures, approvals)
+        _ = summarize.pod(kept, label="summary")
+    assert job.run().ok
+    path = tmp_path / "job.json"
+    job.save(path)
+    view = PipelineJob.load(path, db, read_only=True)
+    touched.clear()
+    assert "kept" in view.diagram().to_text()
+    assert "kept" in view.diagram(collapse=True).to_text()
+    assert touched == []
+
+
+def test_ordinary_diagram_keeps_operator_metaclass_name() -> None:
+    class Naming(type(SelectDataColumns)):
+        def __getattribute__(cls, name: str) -> object:
+            if name == "__name__":
+                return "RenderedSelect"
+            return super().__getattribute__(name)
+
+    class ReviewSelect(SelectDataColumns, metaclass=Naming):
+        pass
+
+    job = PipelineJob("name-test", database=InMemoryArrowDatabase())
+    with job:
+        source = DictSource(
+            [{"unit": "a", "trial": 1, "x": 7, "y": 3}],
+            source_id="input",
+            tag_columns=["unit", "trial"],
+            tag_only_columns=True,
+        )
+        selected = ReviewSelect(("x", "y"), label="chosen")(source)
+        _ = summarize.pod(selected, label="summary")
+    node = next(n for n in job.diagram().to_dict()["nodes"] if n["label"] == "chosen")
+    assert node["detail"] == "RenderedSelect"

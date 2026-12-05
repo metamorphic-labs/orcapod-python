@@ -116,19 +116,19 @@ _TYPE_MRO: Any = type.__dict__["__mro__"]
 _TYPE_DICT: Any = type.__dict__["__dict__"]
 
 
-def _mro(cls: type) -> tuple[type, ...]:
+def class_mro(cls: type) -> tuple[type, ...]:
     """Return a class and its bases, read past any metaclass hook."""
     return _TYPE_MRO.__get__(cls)
 
 
 def class_dicts(cls: type) -> list[Mapping[str, Any]]:
     """Return the dictionaries of a class and its bases, read past any metaclass hook."""
-    return [_TYPE_DICT.__get__(base) for base in _mro(cls)]
+    return [_TYPE_DICT.__get__(base) for base in class_mro(cls)]
 
 
 def _is_a(source: object, cls: type) -> bool:
     """Whether ``source`` is an instance of ``cls`` by its real type."""
-    return any(b is cls for b in _mro(type(source)))
+    return any(b is cls for b in class_mro(type(source)))
 
 
 def _stored(source: object) -> Mapping[str, Any]:

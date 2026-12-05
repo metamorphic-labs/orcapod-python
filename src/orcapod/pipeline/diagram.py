@@ -42,6 +42,7 @@ from typing_extensions import override
 from orcapod.core.sources.display_names import (
     SavedSchemaDisplay,
     class_dicts,
+    class_mro,
     node_display_names,
     node_kind_text,
     schema_pairs,
@@ -125,19 +126,19 @@ class _Edge:
 # ---------------------------------------------------------------------------
 
 
-def _node_detail(node: Any, operator_type: type | None) -> str:
+def _node_detail(node: Any) -> str:
     """What the node is beyond its label: a source's class, an operator's or function's name."""
     if node.node_type == "source":
         bound = getattr(node, "bound_source", None)
         return type(bound).__name__ if bound is not None else ""
-    if node.node_type == "operator":
-        name: object = (
-            None
-            if operator_type is None
-            else type.__getattribute__(operator_type, "__name__")
-        )
-    else:
-        name = getattr(getattr(node, "producer", None), "label", None)
+    producer = getattr(node, "producer", None)
+    if producer is None:
+        return ""
+    name = (
+        type(producer).__name__
+        if node.node_type == "operator"
+        else getattr(producer, "label", None)
+    )
     return _producer_detail(node.label, name)
 
 
@@ -170,7 +171,7 @@ def _operator_type(node: Any, *, saved_name: str | None) -> type | None:
     return None if producer is None else type(producer)
 
 
-def _collapsible(operator_type: type | None) -> bool:
+def _collapsible(node: Any, *, saved: bool, operator_type: type | None) -> bool:
     """Whether a node's operator only joins, chooses or renames columns.
 
     ``collapse=True`` folds such a node into the edge it lies on. Decided by the
@@ -189,21 +190,28 @@ def _collapsible(operator_type: type | None) -> bool:
         SelectTagColumns,
     )
 
-    return operator_type is not None and issubclass(
-        operator_type,
-        (
-            Join,
-            SelectDataColumns,
-            SelectTagColumns,
-            SelectColumns,
-            DropDataColumns,
-            DropTagColumns,
-            DropColumns,
-            MapData,
-            MapTags,
-            MapColumns,
-        ),
+    if node.node_type != "operator":
+        return False
+    foldable_bases = (
+        Join,
+        SelectDataColumns,
+        SelectTagColumns,
+        SelectColumns,
+        DropDataColumns,
+        DropTagColumns,
+        DropColumns,
+        MapData,
+        MapTags,
+        MapColumns,
     )
+    if saved:
+        # ABC subclass checks can visit unrelated classes and invoke metaclass hooks.
+        return operator_type is not None and any(
+            ancestor is base
+            for ancestor in class_mro(operator_type)
+            for base in foldable_bases
+        )
+    return isinstance(getattr(node, "producer", None), foldable_bases)
 
 
 def _upstream_labels(node: Any, label_of: Mapping[int, str]) -> list[str | None]:
@@ -466,7 +474,11 @@ def _build_model(
         folded = {
             label
             for label, operator_type in operator_types.items()
-            if _collapsible(operator_type)
+            if _collapsible(
+                by_label[label],
+                saved=read_only is not None,
+                operator_type=operator_type,
+            )
             and len(succs[label]) == 1
             and not any(constrains for _, constrains in roles[label])
         }
@@ -560,7 +572,7 @@ def _build_model(
         if steps:
             facts = (*facts, ("folded steps", ", ".join(steps)))
         if read_only is None:
-            detail = _node_detail(node, operator_type)
+            detail = _node_detail(node)
         elif node.node_type == "source":
             detail = source_details.get(label, "")
         else:
