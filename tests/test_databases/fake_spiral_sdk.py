@@ -22,11 +22,12 @@ import types
 import urllib.parse
 import uuid
 import warnings
-from collections.abc import Iterator
+from bisect import bisect_left, bisect_right
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -128,6 +129,7 @@ class ScanRecord:
     limit: int | None
     batches_read: int = 0
     closed: bool = False
+    key_ranges: Sequence[FakeKeyRange] | None = None
 
     @property
     def kwargs(self) -> dict[str, Any]:
@@ -779,6 +781,77 @@ class _Literal:
     type: pa.DataType
 
 
+class FakeKeyBound(NamedTuple):
+    """An inclusive or exclusive prefix bound, like the SDK."""
+
+    values: tuple[_Literal, ...]
+    inclusive: bool = True
+
+
+class FakeKeyRange(NamedTuple):
+    """A pair of prefix bounds. An absent bound leaves the endpoint open."""
+
+    start: FakeKeyBound | None = None
+    end: FakeKeyBound | None = None
+
+
+def _range_endpoint(
+    keys: Sequence[tuple[Any, ...]],
+    key_types: Sequence[pa.DataType],
+    bound: FakeKeyBound,
+    *,
+    start: bool,
+) -> int:
+    """Find a prefix endpoint in the fake snapshot's key order."""
+    values = bound.values
+    if not 0 < len(values) <= len(key_types):
+        raise SpiralError("range endpoints require a nonempty key prefix")
+    counts: list[Any] = []
+    for item, kind in zip(values, key_types):
+        if not isinstance(item, _Literal) or item.value is None:
+            raise SpiralError("range endpoints require non-null typed literals")
+        if item.type != kind:
+            raise SpiralError(
+                "range endpoint literal type differs from the primary key"
+            )
+        value = item.value
+        if pa.types.is_date(kind):
+            width = pa.int32() if pa.types.is_date32(kind) else pa.int64()
+            value = pa.array([value], type=kind).cast(width)[0].as_py()
+        counts.append(value)
+    search = bisect_left if start == bound.inclusive else bisect_right
+    return search(keys, tuple(counts), key=lambda row: row[: len(values)])
+
+
+def _replay_key_ranges(
+    rows: pa.Table, key_columns: Sequence[str], key_ranges: Sequence[FakeKeyRange]
+) -> pa.Table:
+    """Replay the given ranges in request order, retaining overlaps."""
+    key_types = [rows.schema.field(column).type for column in key_columns]
+    columns: list[list[Any]] = []
+    for column, kind in zip(key_columns, key_types, strict=True):
+        array = rows.column(column)
+        if pa.types.is_temporal(kind):
+            array = array.cast(pa.int32() if pa.types.is_date32(kind) else pa.int64())
+        columns.append(array.to_pylist())
+    keys = list(zip(*columns, strict=True))
+    selected: list[pa.Table] = []
+    for bounds in key_ranges:
+        start = (
+            0
+            if bounds.start is None
+            else _range_endpoint(keys, key_types, bounds.start, start=True)
+        )
+        end = (
+            len(keys)
+            if bounds.end is None
+            else _range_endpoint(keys, key_types, bounds.end, start=False)
+        )
+        if end > start:
+            selected.append(rows.slice(start, end - start))
+    return pa.concat_tables(selected) if selected else rows.slice(0, 0)
+
+
 @dataclass(frozen=True)
 class FakePredicate:
     """Comparisons a row must all match: ``(column, literal, operator)``."""
@@ -993,11 +1066,14 @@ class FakeKeyedTable:
         filter: FakePredicate | None = None,
         limit: int | None = None,
         batch_rows: int | None = None,
+        key_ranges: Sequence[FakeKeyRange] | None = None,
     ) -> FakeScan:
         """Plan a scan (``rows``, ``literal``, ``float-eq``, ``float-order``)."""
         rows = self._store.read(self.resource_id, self._version)
         if filter is not None:
             rows = rows.filter(_predicate_mask(rows, filter))
+        if key_ranges is not None:
+            rows = _replay_key_ranges(rows, self.key_columns, key_ranges)
         if columns is not None:
             rows = rows.select(columns)
         if limit is not None:
@@ -1008,6 +1084,7 @@ class FakeKeyedTable:
             columns,
             filter,
             limit,
+            key_ranges=key_ranges,
         )
         size = (
             scan_batch_rows if batch_rows is None else min(batch_rows, scan_batch_rows)
@@ -1198,6 +1275,8 @@ def fake_http_get_json(url: str, token: str | None) -> dict[str, Any]:
 
 fake_module = types.SimpleNamespace(
     Client=FakeClient,
+    KeyBound=FakeKeyBound,
+    KeyRange=FakeKeyRange,
     SpiralError=SpiralError,
     column=column,
     literal=literal,

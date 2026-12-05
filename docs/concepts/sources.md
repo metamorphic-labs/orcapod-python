@@ -921,12 +921,16 @@ print(Condition.of(day=day, started=started, recorded=recorded))
   frozensets, such as `where(sensor_id=[106, 107])`. The collection must contain at least
   one value and cannot contain `None`. The equality type and exactness rules apply to every
   member. Duplicate values and value order have no effect on the selected rows or how
-  the membership is displayed or saved. The SDK
-  has no `IN` predicate, so Orcapod sends a balanced OR of equalities in one scan,
-  with a shared budget of up to 512 membership equalities. For larger memberships
-  or literals the SDK cannot represent, such as `float16` values, Orcapod checks
-  membership locally before applying the limit. On an integer, timestamp or date
-  key, it can also push the range from the least to greatest member into the scan.
+  the membership is displayed or saved. On the leading primary-key column, or on a
+  later key column with an equality on every preceding key column, Orcapod sends sorted
+  exact point ranges in one scan at every list size. Other pushed predicates still apply.
+  Float keys and prefixes containing float keys use the existing scan filters while
+  signed-zero behavior in point ranges remains unverified. For other memberships,
+  Orcapod can send a balanced OR of equalities, with a shared budget of up to 512
+  membership equalities. For larger memberships or literals the SDK cannot represent,
+  such as `float16` values, Orcapod checks membership locally before applying the limit.
+  On an integer, timestamp or date key, it can also push the range from the least to
+  greatest member into the scan.
   A wide range can transfer many nonmatching rows. When a locally checked membership
   has no usable range or other pushed predicate, the source may scan the entire table.
   `max_rows` caps matching output rows. It does not cap the rows SpiralDB transfers.

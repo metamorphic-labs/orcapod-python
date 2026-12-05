@@ -2726,8 +2726,9 @@ class TestMembership:
         assert len(fake_spiral_sdk.scan_log) == 2
         for scan in fake_spiral_sdk.scan_log:
             assert scan.limit == 2
-            assert scan.filter.disjunctions
+            assert not scan.filter.disjunctions
             assert scan.filter.equalities == [("subject_id", "m2")]
+            assert _point_keys(scan) == [("m2", 1), ("m2", 2), ("m2", 4), ("m2", 5)]
 
     def test_constructor_and_run_summary_keep_membership(self, project, tmp_path):
         condition = col("subject_id").is_in(["m2", "m1"])
@@ -2952,3 +2953,122 @@ def test_constructor_float_equality_retains_schema_validation(project, bad):
     for condition in ({"timestamp": bad}, col("timestamp") == bad):
         with pytest.raises(TypeError, match=r"holds uint64 .*the value .* is a float"):
             _source(where=condition)
+
+
+def _point_keys(scan) -> list[tuple[object, ...]]:
+    """Return the inclusive point keys passed to the fake SDK."""
+    assert scan.key_ranges is not None
+    assert all(
+        point.start == point.end and point.start.inclusive for point in scan.key_ranges
+    )
+    return [
+        tuple(value.value for value in point.start.values) for point in scan.key_ranges
+    ]
+
+
+@pytest.mark.parametrize("size", [0, 1000], ids=["small", "large"])
+def test_leading_membership_sorts_distinct_prefix_points(project, size):
+    source = _source()
+    absent = ["absent", *(f"missing{i}" for i in range(size))]
+    first = source.where(col("subject_id").is_in(["m2", "m1", "m2", *absent]))
+    second = source.where(col("subject_id").is_in([*reversed(absent), "m1", "m2"]))
+    first_rows, second_rows = (view.as_table(all_info=True) for view in (first, second))
+    assert first_rows.equals(second_rows)
+    assert first_rows["timestamp"].to_pylist() == [1, 2, 3, 4, 5]
+    assert first.condition == second.condition
+    assert hash(first.condition) == hash(second.condition)
+    assert first.condition.canonical_form() == second.condition.canonical_form()
+    assert first.condition.text() == second.condition.text()
+    assert first.to_config()["where"] == second.to_config()["where"]
+    assert first.content_hash() == second.content_hash() == source.content_hash()
+    assert first.pipeline_hash() == second.pipeline_hash() == source.pipeline_hash()
+    assert first.source_id == second.source_id == source.source_id
+    assert len(fake_spiral_sdk.scan_log) == 2
+    for scan in fake_spiral_sdk.scan_log:
+        assert _point_keys(scan) == [
+            (value,) for value in sorted(["m1", "m2", *absent])
+        ]
+        assert scan.filter is None
+
+
+def test_key_memberships_intersect_at_the_longest_fixed_prefix(project):
+    source = _source()
+    restricted = source.where(
+        col("timestamp").is_in([999, 5, 4]),
+        col("subject_id").is_in(["m1", "m2"]),
+        col("timestamp").is_in([2, 4, 5, 4]),
+        subject_id="m2",
+    )
+    assert _timestamps(restricted) == [4, 5]
+    (scan,) = fake_spiral_sdk.scan_log
+    assert _point_keys(scan) == [("m2", 4), ("m2", 5)]
+    assert scan.filter.equalities == [("subject_id", "m2")]
+
+    empty = source.where(col("subject_id").is_in(["m1"]), subject_id="m2")
+    assert _timestamps(empty) == []
+    assert fake_spiral_sdk.scan_log == [scan]
+
+
+def test_membership_without_fixed_prefix_uses_scan_filter(project):
+    source = _source().where(col("timestamp").is_in([4, 2, 4]))
+    assert _timestamps(source) == [2, 4]
+    (scan,) = fake_spiral_sdk.scan_log
+    assert scan.key_ranges is None
+    assert scan.filter.disjunctions
+
+
+def test_point_scan_applies_limit_after_local_membership(project):
+    source = _source(limit=1).where(
+        subject_id=["m2", "m1"],
+        note=["n4", "n3", *(f"missing{i}" for i in range(513))],
+    )
+    assert _timestamps(source) == [3]
+    (scan,) = fake_spiral_sdk.scan_log
+    assert _point_keys(scan) == [("m1",), ("m2",)]
+    assert scan.limit is None
+
+
+def test_float_key_memberships_keep_the_existing_scan_filter(project):
+    keys = pa.schema([("f", pa.float64()), ("k", pa.int64())])
+    project.create_table("default.float_keys", key_schema=keys).write(
+        pa.table({"f": [-2.0, 1.5, 4.0], "k": [1, 2, 3], "payload": [10, 20, 30]})
+    )
+    source = SpiralDBTableSource(_PROJECT, "float_keys", record_id_columns=("k",))
+    for restricted, expected in (
+        (source.where(f=[4.0, -2.0]), [1, 3]),
+        (source.where(f=-2.0, k=[1, 3]), [1]),
+    ):
+        assert restricted.as_table()["k"].to_pylist() == expected
+    for scan in fake_spiral_sdk.scan_log:
+        assert scan.key_ranges is None
+        assert scan.filter.disjunctions
+    for bad in (math.nan, -0.0):
+        with pytest.raises(TypeError, match="ITL-1480"):
+            source.where(col("f").is_in([0.0, bad]))
+
+
+def test_point_ranges_require_each_preceding_key_equality(project):
+    keys = pa.schema([("group", pa.string()), ("shard", pa.int32()), ("k", pa.int64())])
+    project.create_table("default.compound_keys", key_schema=keys).write(
+        pa.table(
+            {
+                "group": ["a", "a", "a", "b"],
+                "shard": pa.array([0, 0, 1, 0], pa.int32()),
+                "k": [-3, 2, -3, 2],
+                "payload": [10, 20, 30, 40],
+            }
+        )
+    )
+    source = SpiralDBTableSource(_PROJECT, "compound_keys")
+    member = col("k").is_in([2, -3, 99, 2])
+    exact = source.where(col("shard") == 0, member, col("group") == "a")
+    assert exact.as_table()["payload"].to_pylist() == [10, 20]
+    assert _point_keys(fake_spiral_sdk.scan_log[-1]) == [
+        ("a", 0, -3),
+        ("a", 0, 2),
+        ("a", 0, 99),
+    ]
+
+    gap = source.where(member, group="a")
+    assert gap.as_table()["payload"].to_pylist() == [10, 20, 30]
+    assert fake_spiral_sdk.scan_log[-1].key_ranges is None

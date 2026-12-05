@@ -617,14 +617,15 @@ class SpiralDBTableSource(RootSource):
         (``is_null()``, ``!=``, two columns, ``|``, or negation of a comparison) is refused.
 
         Membership uses the equality rules for each value. None and empty sets are
-        refused. Order and duplicates have no effect. SpiralDB's SDK has no IN
-        predicate, so Orcapod sends a balanced OR of equalities to the scan when the
-        SDK supports the literals and the expression has room. The scan has a shared
-        budget of up to 512 membership equalities. For larger memberships or
-        unsupported literals (for example, ``float16``), Orcapod checks membership
-        locally before applying ``limit``. An integer, timestamp or date key can also
-        use a scan range from its least to greatest member. When no predicate can push
-        down, the scan may transfer the entire table. ``max_rows`` caps matching output.
+        refused. Order and duplicates have no effect. A leading key or a later key
+        with every preceding key fixed by equality uses exact point ranges at every
+        list size, unless a key in the prefix is floating-point. Other memberships
+        use a balanced OR of equalities when the SDK supports the literals and the
+        scan has room in its shared budget of up to 512 membership equalities.
+        Larger memberships or unsupported literals are checked locally before
+        applying ``limit``. An integer, timestamp or date key can also use a scan range
+        from its least to greatest member. With no pushed predicate, the scan may
+        transfer the entire table. ``max_rows`` caps matching output.
 
         For now, ``where()`` refuses float equality values that the column's Arrow
         type cannot hold exactly. For example, a plain float32 column accepts

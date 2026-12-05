@@ -801,6 +801,69 @@ def test_a_range_of_every_type_reads_pyarrows_rows(place: _Place, name: str) -> 
     assert _keys_where(place, col(name).between(low, high)) == expected
 
 
+@pytest.mark.parametrize("members", [[1, -1, 0, 1], [0, 1, -1]])
+def test_point_ranges_read_integer_key_prefixes(
+    place: _Place, members: list[int]
+) -> None:
+    source = place.source("units")
+    restricted = source.where(col("k2").is_in(members), col("zz") >= 1).head(2)
+    rows = restricted.as_table()
+    assert list(zip(rows["k2"].to_pylist(), rows["k1"].to_pylist(), strict=True)) == [
+        (0, "c"),
+        (1, "a"),
+    ]
+    with pytest.raises(TypeError, match="int"):
+        source.where(col("k2").is_in([0, 1.0]))
+
+
+@pytest.mark.parametrize("members", [["c", "absent", "b", "c"], ["b", "c", "absent"]])
+def test_point_ranges_read_later_keys_with_projection_and_limit(
+    place: _Place, members: list[str]
+) -> None:
+    condition = Condition.of(col("k1").is_in(members), col("zz") >= 1, k2=0)
+    with place.connector() as connector:
+        table = connector.lookup_table("units")
+        batches = list(table.scan_batches(where=condition, columns=["zz"], limit=1))
+    rows = pa.Table.from_batches(batches)
+    assert rows.column_names == ["zz"]
+    assert rows["zz"].to_pylist() == [2]
+
+
+def test_point_ranges_and_local_filter_apply_limit_to_matching_rows(
+    place: _Place,
+) -> None:
+    source = place.source("typed", limit=1)
+    restricted = source.where(
+        k=[3, 1, 2, 2, 100],
+        s=["é", *(f"absent{i}" for i in range(513))],
+    )
+    assert restricted.as_table()["k"].to_pylist() == [2]
+
+
+def test_sdk_point_ranges_replay_request_order_and_overlaps(place: _Place) -> None:
+    sp: Any = connector_module.sp
+    with place.connector() as connector:
+        table = connector.lookup_table("units")._at(None)  # pyright: ignore[reportPrivateUsage]  # SDK conformance
+        leading = sp.KeyBound((sp.literal(0, pa.int32()),))
+        later = sp.KeyBound((sp.literal(0, pa.int32()), sp.literal("c", pa.string())))
+        full_range = sp.KeyRange(later, later)
+        prefix_range = sp.KeyRange(leading, leading)
+        replay = [full_range, prefix_range, full_range]
+        assert table.scan(["k1"], key_ranges=replay).to_table()["k1"].to_pylist() == [
+            "c",
+            "b",
+            "c",
+            "c",
+        ]
+        selected = table.scan(
+            ["k1"],
+            key_ranges=replay,
+            filter=sp.gte(sp.column("zz"), sp.literal(1, pa.int64())),
+            limit=2,
+        ).to_table()
+        assert selected["k1"].to_pylist() == ["c", "c"]
+
+
 def test_the_service_orders_floats_by_total_order(place: _Place) -> None:
     """Why a float range is refused (ITL-998, D14; ITL-1477): through the SDK alone, a
     positive NaN is above every number, the negative NaN below, and -0.0 below 0.0."""

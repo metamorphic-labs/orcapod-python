@@ -690,6 +690,75 @@ def _scan_terms(where: Condition | None) -> list[Term]:
     return terms
 
 
+def _physical_key_value(value: object, arrow_type: pa.DataType) -> Any:
+    """Return a point key in its stored order, using counts for timestamps."""
+    if isinstance(arrow_type, pa.TimestampType):
+        return timestamp_count(cast("datetime", value), arrow_type)
+    return value
+
+
+def _key_point_ranges(
+    terms: Sequence[Term], key_columns: Sequence[str], schema: pa.Schema
+) -> tuple[list[Any] | None, set[str]]:
+    """Return disjoint sorted point ranges and the memberships they enforce.
+
+    A deeper membership can replace a shallower one only if earlier fields have
+    fixed equalities. Those fixed fields must also satisfy any memberships on them.
+    An empty range list means the restriction matches no row.
+    """
+    memberships: dict[str, list[tuple[object, ...]]] = {}
+    equalities: dict[str, object] = {}
+    for term in terms:
+        if term.operator == "is_in":
+            assert isinstance(term.value, tuple)
+            memberships.setdefault(term.path.column, []).append(term.value)
+        elif term.operator == EQUALS:
+            equalities[term.path.column] = term.value
+    handled: set[str] = set()
+    if not memberships:
+        return None, handled
+
+    ranges: list[Any] | None = None
+    prefix: list[Any] = []
+    for column in key_columns:
+        kind = schema.field(column).type
+        # The float equality rule distinguishes the signs of zero. Key-bound
+        # behavior has not been verified for float fields, including in a prefix.
+        if pa.types.is_floating(kind):
+            break
+        equality = equalities.get(column)
+        literal = _literal(equality, kind) if equality is not None else None
+        if member_sets := memberships.get(column):
+            # Compare, deduplicate and sort in the stored key representation.
+            values = {_physical_key_value(value, kind) for value in member_sets[0]}
+            for members in member_sets[1:]:
+                values.intersection_update(
+                    _physical_key_value(value, kind) for value in members
+                )
+            if literal is not None:
+                values.intersection_update((_physical_key_value(equality, kind),))
+            if not values:
+                return [], handled
+
+            points = sorted(values)
+            point_literals = [
+                sp.literal(point, kind)
+                if pa.types.is_timestamp(kind)
+                else _literal(point, kind)
+                for point in points
+            ]
+            if all(point is not None for point in point_literals):
+                ranges = []
+                for point in point_literals:
+                    bound = sp.KeyBound((*prefix, point))
+                    ranges.append(sp.KeyRange(bound, bound))
+                handled.add(column)
+        if literal is None:
+            break
+        prefix.append(literal)
+    return ranges, handled
+
+
 def _balanced_predicate(
     predicates: list[Any], combine: Callable[[Any, Any], Any]
 ) -> Any:
@@ -905,6 +974,15 @@ class SpiralDBTable:
         connector = self._connector
         table = self._at(asof)
         reading = self._reading(table)
+        key_columns = self.key_columns
+        key_ranges, handled = _key_point_ranges(terms, key_columns, reading.found)
+        if key_ranges == []:
+            return
+        terms = [
+            term
+            for term in terms
+            if term.operator != "is_in" or term.path.column not in handled
+        ]
         wanted: list[str] | None = None
         scanned: list[str] | None = None
         if columns is not None:
@@ -916,7 +994,6 @@ class SpiralDBTable:
         membership_budget = max(0, _MAX_SCAN_COMPARISONS - 2 * len(terms))
         pushed_comparisons = sum(term.operator != "is_in" for term in terms)
         fallback_bounds: dict[str, tuple[Any, Any]] = {}
-        key_columns = self.key_columns
         # Every equality compared here, in the order given: two of one column both hold.
         local: list[tuple[str, object]] = []
         local_memberships: list[tuple[str, pa.Array[Any]]] = []
@@ -987,6 +1064,7 @@ class SpiralDBTable:
                 # The limit counts rows that match every condition.
                 limit=None if has_local else limit,
                 batch_rows=_SCAN_BATCH_ROWS,
+                **({"key_ranges": key_ranges} if key_ranges is not None else {}),
             ).to_reader()
         left = limit
         try:
