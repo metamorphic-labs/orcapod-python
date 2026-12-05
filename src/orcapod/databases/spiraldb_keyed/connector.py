@@ -24,11 +24,11 @@ import re
 import urllib.parse
 import urllib.request
 import warnings
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import copy
 from threading import Lock, local
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 from weakref import WeakValueDictionary, proxy
 
 import pyarrow as pa
@@ -64,7 +64,10 @@ from orcapod.types.condition import (
     EQUALS,
     ColumnOperand,
     Condition,
+    Operator,
     Term,
+    check_float_equality,
+    check_value_for_column,
     is_range_type,
     timestamp_count,
 )
@@ -72,6 +75,8 @@ from orcapod.utils import arrow_utils
 from orcapod.utils.warning_utils import outside_orcapod_stacklevel
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     import spiral as sp
 else:
     from orcapod.utils.lazy_module import LazyModule
@@ -82,6 +87,9 @@ logger = logging.getLogger(__name__)
 
 # The largest batch a scan hands out. SpiralDB's default is 1,024 rows.
 _SCAN_BATCH_ROWS = 8_192
+# ScanDAL accepts up to 4,096 expression nodes. One equality leaf and its OR
+# consume five nodes. Reserve additional space for regular and fallback predicates.
+_MAX_SCAN_COMPARISONS = 512
 _LIST_TIMEOUT_S = 60
 _NO_WRITES = (
     "a plain SpiralDBKeyedConnector only reads SpiralDB tables; nothing was written. A job "
@@ -607,7 +615,7 @@ def _literal(value: Any, arrow_type: pa.DataType) -> Any:
         arrow_type = pa.string()
     elif pa.types.is_large_binary(arrow_type):
         arrow_type = pa.binary()
-    if pa.types.is_float64(arrow_type):
+    if pa.types.is_float32(arrow_type) or pa.types.is_float64(arrow_type):
         return sp.literal(value, arrow_type)
     if pa.types.is_timestamp(arrow_type):
         # As a count of the unit: the SDK takes no datetime between two of them.
@@ -620,10 +628,6 @@ def _literal(value: Any, arrow_type: pa.DataType) -> Any:
         or pa.types.is_date(arrow_type)
     ):
         return sp.literal(value, arrow_type)
-    if pa.types.is_float32(arrow_type):
-        scalar_value = float(value) if type(value) is int else value
-        if math.isnan(value) or pa.scalar(scalar_value, arrow_type).as_py() == value:
-            return sp.literal(value, arrow_type)
     return None
 
 
@@ -631,52 +635,165 @@ _COMPARE = {"<": "lt", "<=": "lte", ">": "gt", ">=": "gte"}
 """The SDK function of each order comparison."""
 
 
-def _range_predicate(
-    column: str, operator: str, value: object, arrow_type: pa.DataType
-) -> Any:  # pyright: ignore[reportExplicitAny]  # an SDK expression, untyped
-    """Return the scan predicate ``column operator value``, applied by SpiralDB.
+class _ScanTerm(NamedTuple):
+    """A scan requirement with validated values and its available SDK literals."""
 
-    Only a column whose values SpiralDB orders as Orcapod does (``is_range_type``:
-    integers, timestamps, dates); a range is never read and compared here, since it
-    exists to bound the read.
-
-    Args:
-        column: The column's name.
-        operator: ``<``, ``<=``, ``>`` or ``>=``.
-        value: A bound checked against the column (``check_restriction``).
-        arrow_type: The column's type as SpiralDB stores it.
-
-    Raises:
-        ValueError: If the column's type takes no range.
-    """
-    literal = _literal(value, arrow_type) if is_range_type(arrow_type) else None
-    if literal is None:
-        raise ValueError(
-            f"column {column!r} holds {arrow_type}, which takes no range in a scan"
-        )
-    return getattr(sp, _COMPARE[operator])(sp.column(column), literal)
+    column: str
+    operator: Operator
+    values: tuple[object, ...]
+    literals: tuple[Any, ...]
 
 
-def _scan_terms(where: Condition | None) -> list[Term]:
-    """Return the requirements of a scan's condition, refusing what a scan cannot apply.
-
-    Raises:
-        ValueError: If a requirement is not a plain column equal to, or ordered against,
-            a value (``check_restriction`` refuses these before a source reads).
-    """
-    terms: list[Term] = []
+def _scan_terms(where: Condition | None, schema: pa.Schema) -> list[_ScanTerm]:
+    """Validate and encode all scan literals before deciding how to read."""
+    terms: list[_ScanTerm] = []
     for node in () if where is None else where.root.children:
         if not (
             isinstance(node, Term)
             and not node.path.fields
             and not isinstance(node.value, ColumnOperand)
-            and (node.operator == EQUALS or node.operator in _COMPARE)
+            and (node.operator in (EQUALS, "is_in") or node.operator in _COMPARE)
         ):
             raise ValueError(
-                f"a scan applies equalities and ranges of a column only; got {where}"
+                f"a scan applies equalities, memberships and ranges of a column only; got {where}"
             )
-        terms.append(node)
+        column = node.path.column
+        field = schema.field(column)
+        if node.operator in _COMPARE and not is_range_type(field.type):
+            raise ValueError(
+                f"column {column!r} holds {field.type}, which takes no range in a scan"
+            )
+        values: tuple[object, ...] = (node.value,)
+        if node.operator == "is_in":
+            assert isinstance(node.value, tuple) and node.value
+            values = node.value
+
+        literals: list[Any] = []
+        for value in values:
+            if node.operator == "is_in":
+                check_float_equality(column, value)
+            try:
+                check_value_for_column(value, field, require_exact=True)
+                literals.append(_literal(value, field.type))
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise TypeError(f"column {column!r} {exc}") from exc
+        terms.append(_ScanTerm(column, node.operator, values, tuple(literals)))
     return terms
+
+
+def _physical_key_value(value: object, arrow_type: pa.DataType) -> Any:
+    """Return a point key in its stored order, using counts for timestamps."""
+    if isinstance(arrow_type, pa.TimestampType):
+        return timestamp_count(cast("datetime", value), arrow_type)
+    return value
+
+
+def _intersect_point_members(
+    member_sets: Sequence[_ScanTerm], kind: pa.DataType
+) -> dict[Any, Any] | None:
+    """Intersect the previously validated membership literals in physical key order."""
+    points: dict[Any, Any] | None = None
+    for term in member_sets:
+        if any(literal is None for literal in term.literals):
+            return None
+        typed = {
+            _physical_key_value(value, kind): literal
+            for value, literal in zip(term.values, term.literals, strict=True)
+        }
+        points = (
+            typed
+            if points is None
+            else {value: literal for value, literal in points.items() if value in typed}
+        )
+    return points
+
+
+def _key_point_ranges(
+    terms: Sequence[_ScanTerm], key_columns: Sequence[str], schema: pa.Schema
+) -> tuple[list[Any] | None, set[str]]:
+    """Return disjoint sorted point ranges and the memberships they enforce.
+
+    A deeper membership can replace a shallower one only if earlier fields have
+    fixed equalities. Those fixed fields must also satisfy any memberships on them.
+    An empty range list means the restriction matches no row.
+    """
+    memberships: dict[str, list[_ScanTerm]] = {}
+    equalities: dict[str, _ScanTerm] = {}
+    for term in terms:
+        if term.operator == "is_in":
+            memberships.setdefault(term.column, []).append(term)
+        elif term.operator == EQUALS:
+            equalities[term.column] = term
+    handled: set[str] = set()
+    if not memberships:
+        return None, handled
+
+    ranges: list[Any] | None = None
+    prefix: list[Any] = []
+    for column in key_columns:
+        kind = schema.field(column).type
+        # The float equality rule distinguishes the signs of zero. Key-bound
+        # behavior has not been verified for float fields, including in a prefix.
+        if pa.types.is_floating(kind):
+            break
+        equality = equalities.get(column)
+        literal = equality.literals[0] if equality is not None else None
+        if member_sets := memberships.get(column):
+            points = _intersect_point_members(member_sets, kind)
+            if points is not None:
+                values = points.keys()
+                if equality is not None and literal is not None:
+                    values = values & {_physical_key_value(equality.values[0], kind)}
+                if ranges != []:
+                    # Keep a contradiction from any earlier field, while still
+                    # planning the remaining fixed key fields.
+                    ranges = []
+                    for value in sorted(values):
+                        bound = sp.KeyBound((*prefix, points[value]))
+                        ranges.append(sp.KeyRange(bound, bound))
+                handled.add(column)
+        if literal is None:
+            break
+        prefix.append(literal)
+    return ranges, handled
+
+
+def _balanced_predicate(
+    predicates: list[Any], combine: Callable[[Any, Any], Any]
+) -> Any:
+    """Combine scan predicates in a tree of logarithmic depth."""
+    while len(predicates) > 1:
+        combined = [
+            combine(predicates[i], predicates[i + 1])
+            for i in range(0, len(predicates) - 1, 2)
+        ]
+        if len(predicates) % 2:
+            combined.append(predicates[-1])
+        predicates = combined
+    return predicates[0] if predicates else None
+
+
+def _membership_mask(array: Any, values: pa.Array[Any]) -> Any:
+    """Compare membership locally, using the same signed-zero rule as SpiralDB."""
+    compute: Any = pc
+    if pa.types.is_floating(array.type):
+        array = array.cast(pa.float64()).view(pa.uint64())
+    return compute.is_in(array, value_set=values)
+
+
+def _membership_values(
+    values: tuple[object, ...], arrow_type: pa.DataType
+) -> pa.Array[Any]:
+    """Build a local membership lookup using floating-point bits when needed."""
+    if pa.types.is_floating(arrow_type):
+        floats = [float(value) if isinstance(value, int) else value for value in values]
+        return pa.array(floats, type=pa.float64()).view(pa.uint64())
+    if isinstance(arrow_type, pa.TimestampType):
+        counts = [
+            timestamp_count(cast("datetime", value), arrow_type) for value in values
+        ]
+        return pa.array(counts, type=arrow_type)
+    return pa.array(values, type=arrow_type)
 
 
 def _equals(array: Any, value: Any) -> Any:
@@ -839,7 +956,7 @@ class SpiralDBTable:
         """Yield prepared Arrow batches from this resolved table in key order.
 
         Args:
-            where: Equalities and ranges of columns, all of which must hold
+            where: Equalities, memberships and ranges of columns, all of which must hold
                 (``SpiralDBKeyedConnector.scan_batches``).
             limit: Read at most this many matching rows.
             asof: Read this version.
@@ -850,44 +967,97 @@ class SpiralDBTable:
         Raises:
             ValueError: If ``where`` holds anything else, or a range of a column whose
                 type takes none.
+            TypeError: If a literal does not fit its stored type exactly, or a
+                membership contains NaN or negative zero.
         """
         connector = self._connector
         table = self._at(asof)
         reading = self._reading(table)
+        terms = _scan_terms(where, reading.found)
+        key_columns = self.key_columns
+        key_ranges, handled = _key_point_ranges(terms, key_columns, reading.found)
+        if key_ranges == []:
+            return
+        terms = [
+            term
+            for term in terms
+            if term.operator != "is_in" or term.column not in handled
+        ]
         wanted: list[str] | None = None
         scanned: list[str] | None = None
         if columns is not None:
-            needed = set(columns) | {t.path.column for t in _scan_terms(where)}
+            needed = set(columns) | {t.column for t in terms}
             wanted = [n for n in reading.found.names if n in set(columns)]
             scanned = [n for n in reading.found.names if n in needed]
             reading = reading.projected(scanned)
-        predicate = None
+        predicates: list[Any] = []
+        membership_budget = max(0, _MAX_SCAN_COMPARISONS - 2 * len(terms))
+        pushed_comparisons = sum(term.operator != "is_in" for term in terms)
+        fallback_bounds: dict[str, tuple[tuple[Any, Any], tuple[Any, Any]]] = {}
         # Every equality compared here, in the order given: two of one column both hold.
         local: list[tuple[str, object]] = []
-        for term in _scan_terms(where):
-            column, value = term.path.column, term.value
+        local_memberships: list[tuple[str, pa.Array[Any]]] = []
+        for term in terms:
+            column, values, literals = term.column, term.values, term.literals
             column_type = reading.found.field(column).type
-            if term.operator != EQUALS:
-                bound = _range_predicate(column, term.operator, value, column_type)
-                predicate = bound if predicate is None else sp.and_(predicate, bound)
+            if term.operator == "is_in":
+                if len(values) <= membership_budget:
+                    if all(literal is not None for literal in literals):
+                        field = sp.column(column)
+                        predicates.append(
+                            _balanced_predicate(
+                                [sp.eq(field, literal) for literal in literals], sp.or_
+                            )
+                        )
+                        membership_budget -= len(values)
+                        pushed_comparisons += len(values)
+                        continue
+                local_memberships.append(
+                    (
+                        column,
+                        _membership_values(values, reading.schema.field(column).type),
+                    )
+                )
+                if column in key_columns and is_range_type(column_type):
+                    ordered = [
+                        (_physical_key_value(member, column_type), literal)
+                        for member, literal in zip(values, literals, strict=True)
+                    ]
+                    low = min(ordered, key=lambda item: item[0])
+                    high = max(ordered, key=lambda item: item[0])
+                    if column in fallback_bounds:
+                        previous_low, previous_high = fallback_bounds[column]
+                        low = max(low, previous_low, key=lambda item: item[0])
+                        high = min(high, previous_high, key=lambda item: item[0])
+                    fallback_bounds[column] = low, high
                 continue
-            literal = _literal(value, column_type)
-            if literal is None and pa.types.is_float32(column_type):
-                # No float32 is exactly this value. The SDK would round it, so 0.1 would
-                # match the float32 nearest to it; a comparison of the values does not.
-                return
-            if literal is None:
-                local.append((column, value))
-                continue
-            equals = sp.eq(sp.column(column), literal)
-            predicate = equals if predicate is None else sp.and_(predicate, equals)
+            (literal,) = literals
+            if term.operator in _COMPARE:
+                predicates.append(
+                    getattr(sp, _COMPARE[term.operator])(sp.column(column), literal)
+                )
+            elif literal is None:
+                local.append((column, values[0]))
+            else:
+                predicates.append(sp.eq(sp.column(column), literal))
+        # The bounds only narrow the candidate scan. Skip them if the required
+        # comparisons already use the budget, and still check every membership locally.
+        for column, (low, high) in fallback_bounds.items():
+            if pushed_comparisons + 2 > _MAX_SCAN_COMPARISONS:
+                break
+            field = sp.column(column)
+            predicates.extend((sp.gte(field, low[1]), sp.lte(field, high[1])))
+            pushed_comparisons += 2
+        predicate = _balanced_predicate(predicates, sp.and_)
+        has_local = bool(local or local_memberships)
         with connector._service_call("read", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
             reader = table.scan(
                 scanned,
                 filter=predicate,
                 # The limit counts rows that match every condition.
-                limit=None if local else limit,
+                limit=None if has_local else limit,
                 batch_rows=_SCAN_BATCH_ROWS,
+                **({"key_ranges": key_ranges} if key_ranges is not None else {}),
             ).to_reader()
         left = limit
         try:
@@ -896,15 +1066,17 @@ class SpiralDBTable:
                     batch = next(reader, None)
                 if batch is None:
                     return
-                batch = reading.prepare(batch)
-                for column, value in local:
-                    batch = batch.filter(_equals(batch.column(column), value))
-                if local and left is not None:
-                    batch = batch.slice(0, left)
+                batch = reading.prepare(
+                    batch,
+                    memberships=local_memberships,
+                    equalities=local,
+                    limit=left if has_local else None,
+                )
+                if has_local and left is not None:
                     left -= batch.num_rows
                 if wanted is not None and wanted != scanned:
                     batch = batch.select(wanted)
-                if batch.num_rows or not local:
+                if batch.num_rows or not has_local:
                     yield batch
         finally:
             reader.close()
@@ -1007,8 +1179,21 @@ class _Reading:
         duplicate._accepted = duplicate.found
         return duplicate
 
-    def prepare(self, batch: pa.RecordBatch) -> pa.RecordBatch:
-        """Return a scanned batch under ``schema``, its non-null columns checked.
+    def prepare(
+        self,
+        batch: pa.RecordBatch,
+        *,
+        memberships: Sequence[tuple[str, pa.Array[Any]]] = (),
+        equalities: Sequence[tuple[str, object]] = (),
+        limit: int | None = None,
+    ) -> pa.RecordBatch:
+        """Check layout, filter and limit the batch, then validate the returned rows.
+
+        Args:
+            batch: A batch as returned by the SDK.
+            memberships: Local membership conditions and their Arrow value sets.
+            equalities: Local equality conditions and their literals.
+            limit: The remaining number of matching rows to return.
 
         Raises:
             TableSchemaError: If the batch's columns are not the snapshot's.
@@ -1025,6 +1210,12 @@ class _Reading:
                     table=self._table,
                 )
             self._accepted = batch.schema
+        for column, values in memberships:
+            batch = batch.filter(_membership_mask(batch.column(column), values))
+        for column, value in equalities:
+            batch = batch.filter(_equals(batch.column(column), value))
+        if limit is not None:
+            batch = batch.slice(0, limit)
         with _about_table(self._table):
             check_no_nulls(batch, self._paths)
         if batch.schema.equals(self.schema, check_metadata=True):
@@ -1455,15 +1646,17 @@ class SpiralDBKeyedConnector:
         """Scan a table, optionally restricted, and yield prepared Arrow batches.
 
         The restrictions are applied by SpiralDB, before any row reaches this
-        process, except a condition on a column its literals do not cover (``float16``):
-        that one is applied here, to the rows the other conditions select, and ``limit``
-        after it, so rows are transferred that are not returned. Batches arrive in key order; their sizes are SpiralDB's. Each batch has
-        the types, metadata and nullability ``iter_batches`` documents.
+        process, except memberships too large for one expression and conditions
+        on columns its literals do not cover (``float16``):
+        those are applied here before ``limit``, so a scan may transfer additional rows.
+        For large memberships on integer, timestamp or date key columns, SpiralDB can
+        also apply a range spanning the membership values. Batches arrive in key order
+        with the types, metadata and nullability ``iter_batches`` documents.
 
         Args:
             table_name: Plain table name (no dataset prefix).
             where: PROVISIONAL. Takes a ``Condition`` accepted by ``check_restriction``.
-                A row is read only if all equalities and ranges hold. SpiralDB applies
+                A row is read only if all equalities, memberships and ranges hold. SpiralDB applies
                 ranges of integer, timestamp or date columns.
             limit: Read at most this many rows, the first in key order.
             asof: Read the table as of this version (a ``get_table_version`` value).

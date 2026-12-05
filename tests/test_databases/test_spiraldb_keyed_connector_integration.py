@@ -10,7 +10,8 @@ The viewer-only check also needs ``SPIRAL_VIEWER_CLIENT_ID`` and
 ``SPIRAL_VIEWER_KEY_FILE`` for a workload with viewer access to the test project.
 
 Spiral SDK cannot drop keyed tables. The reading cases seed a fixed set of tables once
-and reuse their snapshots to avoid overlapping fragments on each run. Advance the default
+and reuse their snapshots to avoid overlapping fragments on each run. Live point-range
+cases open and verify the existing fixtures without seeding. Advance the default
 dataset version when the seed data changes. Use ``ORCAPOD_SPIRAL_CONFORMANCE_DATASET``
 to select another dataset for that version. The discovery cases run Orcapod jobs with
 fixed names in a fixed writable dataset, overridable with
@@ -30,7 +31,9 @@ import uuid
 from collections.abc import Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass
+from importlib import import_module
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal
 from unittest.mock import patch
 
@@ -369,6 +372,20 @@ def _require_fixture_snapshots(client: Any, schema_table: Any, scope: st.Scope) 
             )
 
 
+def _open_existing_fixture(client: Any, place: _Place) -> None:
+    """Require a complete fixture without creating or modifying any table."""
+    scope = st.Scope(place.project, place.dataset, "0" * 64)
+    registry = connector_module._open_keyed_table(  # pyright: ignore[reportPrivateUsage]  # SDK read-only lookup
+        client, place.project, place.dataset, st.SCHEMA_TABLE
+    )
+    try:
+        if registry is None or not st.require_schema_table(registry):
+            raise st.TableSchemaError("the fixture has no completed schema registry")
+        _require_fixture_snapshots(client, registry, scope)
+    except st.TableSchemaError as exc:
+        pytest.skip(f"Read-only SpiralDB conformance fixture unavailable: {exc.reason}")
+
+
 def _seed(client: Any, place: _Place) -> None:
     """Create the fixed read fixtures once, resuming an interrupted first seed."""
     project = client.project(place.project)
@@ -443,23 +460,23 @@ def _in_order(found: Any, written: Any) -> Any:
     )
 
 
-@pytest.fixture(
-    scope="module",
-    params=[
-        "fake",
-        pytest.param(
-            "live",
-            marks=pytest.mark.skipif(
-                not (_LIVE and _PROJECT),
-                reason="Set SPIRAL_INTEGRATION_TESTS=1 and SPIRAL_PROJECT_ID",
-            ),
-        ),
-    ],
+_LIVE_ONLY = pytest.mark.skipif(
+    not (_LIVE and _PROJECT),
+    reason="Set SPIRAL_INTEGRATION_TESTS=1 and SPIRAL_PROJECT_ID",
 )
+_READ_ONLY_FIXTURE = pytest.mark.parametrize(
+    "place",
+    ["fake", pytest.param("live-read-only", marks=_LIVE_ONLY)],
+    indirect=True,
+    scope="module",
+)
+
+
+@pytest.fixture(scope="module", params=["fake", pytest.param("live", marks=_LIVE_ONLY)])
 def place(
     request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
 ) -> Iterator[_Place]:
-    """The seeded tables, on the fake or on SpiralDB."""
+    """Seed a fake or writable fixture, or verify an existing live fixture."""
     if request.param == "fake":
         root: Path = tmp_path_factory.mktemp("spiral")
         with fake.install(root):
@@ -469,8 +486,43 @@ def place(
         return
     made = _Place(_PROJECT, _DATASET, {"server.url": _URL})
     with made.connector() as connector:
-        _seed(connector._client, made)  # pyright: ignore[reportPrivateUsage]  # the SDK's client, for the test's own writes
+        client = connector._client  # pyright: ignore[reportPrivateUsage]  # direct SDK fixture access
+        if request.param == "live-read-only":
+            _open_existing_fixture(client, made)
+        else:
+            _seed(client, made)
     yield made
+
+
+@pytest.mark.parametrize("complete", [True, False], ids=["existing", "incomplete"])
+def test_existing_live_fixture_opens_without_create(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, complete: bool
+) -> None:
+    with fake.install(tmp_path):
+        client = fake.FakeClient()
+        if complete:
+            _seed(client, _Place("p", _DATASET, None))
+        else:
+            client.project("p").create_keyed_table(
+                _DATASET, st.SCHEMA_TABLE, st.KEY_SCHEMA
+            )
+        monkeypatch.setattr(import_module(__name__), "_PROJECT", "p")
+
+        def refuse_write(*args: Any, **kwargs: Any) -> None:
+            raise AssertionError("read-only fixture attempted a create or write")
+
+        monkeypatch.setattr(fake.FakeProject, "create_keyed_table", refuse_write)
+        monkeypatch.setattr(fake.FakeKeyedTable, "append", refuse_write)
+        monkeypatch.setattr(fake.FakeKeyedTable, "writer", refuse_write)
+        fixture = place.__wrapped__(SimpleNamespace(param="live-read-only"), None)  # pyright: ignore[reportFunctionMemberAccess]  # pytest's decorated fixture wrapper
+        try:
+            if complete:
+                assert next(fixture).project == "p"
+            else:
+                with pytest.raises(pytest.skip.Exception, match="fixture unavailable"):
+                    next(fixture)
+        finally:
+            fixture.close()
 
 
 def test_reopening_a_seeded_fixture_keeps_its_snapshots(tmp_path: Path) -> None:
@@ -678,10 +730,8 @@ def test_limit_reads_the_first_keys(place: _Place, limit: int) -> None:
         ({"h": 0.5}, [1]),
         ({"h": -0.0}, [2]),
         ({"h": math.nan}, [3]),
-        ({"f": 0.1}, []),
         ({"f": -0.0}, [2]),
         ({"f": math.nan}, [3]),
-        ({"f": 1e300}, []),
         ({"d": 0.1}, [1]),
         ({"d": 0.0}, []),
         ({"s": "é"}, [2]),
@@ -702,6 +752,15 @@ def test_limit_reads_the_first_keys(place: _Place, limit: int) -> None:
 def test_where(place: _Place, where: dict[str, Any], expected: list[int]) -> None:
     batches = place.connector().scan_batches("typed", where=Condition.of(where))
     assert [k for b in batches for k in b.column("k").to_pylist()] == expected
+
+
+@pytest.mark.parametrize("value", [0.1, 1e300])
+def test_direct_scan_refuses_inexact_float32_equality(
+    place: _Place, value: float
+) -> None:
+    with place.connector() as connector:
+        with pytest.raises(TypeError, match="cannot hold .* exactly"):
+            list(connector.scan_batches("typed", where=Condition.of(f=value)))
 
 
 def test_counts(place: _Place) -> None:
@@ -799,6 +858,73 @@ def test_a_range_of_every_type_reads_pyarrows_rows(place: _Place, name: str) -> 
         pc.less_equal(column, pa.scalar(high, arrow_type)),
     )
     assert _keys_where(place, col(name).between(low, high)) == expected
+
+
+@_READ_ONLY_FIXTURE
+@pytest.mark.parametrize("members", [[1, -1, 0, 1], [0, 1, -1]])
+def test_point_ranges_read_integer_key_prefixes(
+    place: _Place, members: list[int]
+) -> None:
+    source = place.source("units")
+    restricted = source.where(col("k2").is_in(members), col("zz") >= 1).head(2)
+    rows = restricted.as_table()
+    assert list(zip(rows["k2"].to_pylist(), rows["k1"].to_pylist(), strict=True)) == [
+        (0, "c"),
+        (1, "a"),
+    ]
+    with pytest.raises(TypeError, match="int"):
+        source.where(col("k2").is_in([0, 1.0]))
+
+
+@_READ_ONLY_FIXTURE
+@pytest.mark.parametrize("members", [["c", "absent", "b", "c"], ["b", "c", "absent"]])
+def test_point_ranges_read_later_keys_with_projection_and_limit(
+    place: _Place, members: list[str]
+) -> None:
+    condition = Condition.of(col("k1").is_in(members), col("zz") >= 1, k2=0)
+    with place.connector() as connector:
+        table = connector.lookup_table("units")
+        batches = list(table.scan_batches(where=condition, columns=["zz"], limit=1))
+    rows = pa.Table.from_batches(batches)
+    assert rows.column_names == ["zz"]
+    assert rows["zz"].to_pylist() == [2]
+
+
+@_READ_ONLY_FIXTURE
+def test_point_ranges_and_local_filter_apply_limit_to_matching_rows(
+    place: _Place,
+) -> None:
+    source = place.source("typed", limit=1)
+    restricted = source.where(
+        k=[3, 1, 2, 2, 100],
+        s=["é", *(f"absent{i}" for i in range(513))],
+    )
+    assert restricted.as_table()["k"].to_pylist() == [2]
+
+
+@_READ_ONLY_FIXTURE
+def test_sdk_point_ranges_replay_request_order_and_overlaps(place: _Place) -> None:
+    sp: Any = connector_module.sp
+    with place.connector() as connector:
+        table = connector.lookup_table("units")._at(None)  # pyright: ignore[reportPrivateUsage]  # SDK conformance
+        leading = sp.KeyBound((sp.literal(0, pa.int32()),))
+        later = sp.KeyBound((sp.literal(0, pa.int32()), sp.literal("c", pa.string())))
+        full_range = sp.KeyRange(later, later)
+        prefix_range = sp.KeyRange(leading, leading)
+        replay = [full_range, prefix_range, full_range]
+        assert table.scan(["k1"], key_ranges=replay).to_table()["k1"].to_pylist() == [
+            "c",
+            "b",
+            "c",
+            "c",
+        ]
+        selected = table.scan(
+            ["k1"],
+            key_ranges=replay,
+            filter=sp.gte(sp.column("zz"), sp.literal(1, pa.int64())),
+            limit=2,
+        ).to_table()
+        assert selected["k1"].to_pylist() == ["c", "c"]
 
 
 def test_the_service_orders_floats_by_total_order(place: _Place) -> None:

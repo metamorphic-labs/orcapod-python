@@ -36,7 +36,7 @@ from orcapod.errors import (
 )
 from orcapod.nodes import FunctionJobNode
 from orcapod.sources import DictSource, SpiralDBTableSource
-from orcapod.types import ColumnInfo, Condition
+from orcapod.types import ColumnInfo, Condition, col
 from tests.test_databases import fake_spiral_sdk as fake
 
 _ITEM = pa.field("item", pa.float32(), False)
@@ -160,6 +160,53 @@ def test_a_null_in_a_recorded_column_is_refused(project: Any) -> None:
     fake.migrate("p", {"units": _WRITTEN})
     with pytest.raises(NullInNonNullableColumnError, match="units.*z|z.*units"):
         list(SpiralDBKeyedConnector("p").scan_batches("units"))
+
+
+def test_local_membership_checks_nullability_only_on_matching_rows(
+    project: Any,
+) -> None:
+    nulls = _rows().slice(0, 1)
+    nulls = nulls.set_column(
+        nulls.schema.get_field_index("z"),
+        pa.field("z", pa.float64()),
+        pa.array([None], pa.float64()),
+    )
+    project.table("default.units").write(nulls)
+    fake.migrate("p", {"units": _WRITTEN})
+    misses = [f"absent{i}" for i in range(513)]
+    with SpiralDBKeyedConnector("p") as connector:
+        rows = pa.Table.from_batches(
+            connector.scan_batches("units", where=col("k1").is_in(["b", *misses]))
+        )
+        assert rows["k1"].to_pylist() == ["b"]
+        assert rows.schema.field("z").nullable is False
+
+        with pytest.raises(NullInNonNullableColumnError, match="units.*z|z.*units"):
+            list(connector.scan_batches("units", where=col("k1").is_in(["a", *misses])))
+
+
+def test_local_membership_checks_nullability_after_remaining_limit(
+    project: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(fake, "scan_batch_rows", 10)
+    later = _rows().slice(0, 1)
+    later = later.set_column(
+        later.schema.get_field_index("z"),
+        pa.field("z", pa.float64()),
+        pa.array([None], pa.float64()),
+    )
+    project.table("default.units").write(later)
+    fake.migrate("p", {"units": _WRITTEN})
+    condition = col("k1").is_in(["a", *(f"absent{i}" for i in range(513))])
+    with SpiralDBKeyedConnector("p") as connector:
+        rows = pa.Table.from_batches(
+            connector.scan_batches("units", where=condition, limit=1)
+        )
+        assert rows["k2"].to_pylist() == [1]
+        assert rows["z"].to_pylist() == [3.0]
+
+        with pytest.raises(NullInNonNullableColumnError, match="units.*z|z.*units"):
+            list(connector.scan_batches("units", where=condition, limit=2))
 
 
 # ------------------------------------------------------------ a table that is not recorded
@@ -330,13 +377,9 @@ _TYPED = pa.table(
         ("h", 0.0, []),
         ("h", -0.0, [2]),
         ("h", math.nan, [3]),
-        ("h", 0.1, []),
-        ("h", 1e300, []),
-        ("f", 0.1, []),
         ("f", 0.0, []),
         ("f", -0.0, [2]),
         ("f", math.nan, [3]),
-        ("f", 1e300, []),
         ("f", math.inf, []),
         ("n", 0.0, [1]),
         ("n", -0.0, []),
@@ -369,6 +412,17 @@ def test_where_matches_as_the_service_does(
         "typed", where=Condition.of({column: value})
     )
     assert [k for b in batches for k in b.column("k").to_pylist()] == expected
+
+
+@pytest.mark.parametrize("column", ["h", "f"])
+@pytest.mark.parametrize("value", [0.1, 1e300])
+def test_where_refuses_inexact_stored_float_types(
+    project: Any, column: str, value: float
+) -> None:
+    project.create_table("default.typed", key_schema=[("k", pa.int64())]).write(_TYPED)
+    with SpiralDBKeyedConnector("p") as connector:
+        with pytest.raises(TypeError, match="cannot hold .* exactly"):
+            list(connector.scan_batches("typed", where=Condition.of({column: value})))
 
 
 @pytest.mark.parametrize("limit", [1, 2, 3])
