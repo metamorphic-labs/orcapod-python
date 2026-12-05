@@ -383,9 +383,9 @@ class SpiralDBTableSource(RootSource):
                     f"{name} must be a positive integer or None, got {value!r}"
                 )
         location = f"SpiralDB project {project_id!r}, dataset {dataset!r}"
-        # Check the original literals before merging or connecting to the table.
+        # Check membership before merging. Scalar equalities need the table schema.
         try:
-            check_float_equalities(where)
+            check_float_equalities((where,), memberships_only=True)
         except TypeError as exc:
             raise TypeError(f"{location}, table {table_name!r}: {exc}") from exc
         if isinstance(where, Condition):
@@ -670,7 +670,7 @@ class SpiralDBTableSource(RootSource):
         """
         try:
             # Check the original equality and membership values before merging.
-            check_float_equalities(*conditions, **columns)
+            check_float_equalities(conditions, columns)
         except TypeError as exc:
             raise TypeError(f"SpiralDB table {self._qualified!r}: {exc}") from exc
         condition = _where_condition(*conditions, **columns)

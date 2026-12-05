@@ -895,7 +895,10 @@ def _matched_by_bits(value: object) -> bool:
 
 
 def check_float_equalities(
-    *conditions: Mapping[str, object] | Condition | ColumnRef | None, **columns: object
+    conditions: Iterable[Mapping[str, object] | Condition | ColumnRef | None],
+    columns: Mapping[str, object] | None = None,
+    *,
+    memberships_only: bool = False,
 ) -> None:
     """Refuse equality or membership with ``-0.0`` or NaN before merging (ITL-1480).
 
@@ -908,28 +911,30 @@ def check_float_equalities(
     Float ranges are refused for now by ``check_restriction`` (ITL-1477).
 
     Args:
-        *conditions: The mappings and conditions given to ``where``.
-        **columns: The keywords given to ``where``.
+        conditions: The mappings and conditions given to ``where``.
+        columns: The keywords given to ``where``.
+        memberships_only: Defer scalar equalities to schema validation.
 
     Raises:
         TypeError: If an equality or membership uses ``-0.0`` or a NaN.
     """
-    given: list[tuple[object, object]] = list(columns.items())
+    operators = ("is_in",) if memberships_only else (EQUALS, "is_in")
+    given: list[tuple[object, object]] = list(columns.items()) if columns else []
     for argument in conditions:
         if isinstance(argument, Condition):
             given.extend(
                 (node.path.column, node.value)
                 for node in argument.root.children
-                if isinstance(node, Term) and node.operator in (EQUALS, "is_in")
+                if isinstance(node, Term) and node.operator in operators
             )
         elif isinstance(argument, Mapping):
             given.extend(argument.items())
     for column, value in given:
-        members = (
-            value if isinstance(value, (list, tuple, set, frozenset)) else (value,)
-        )
-        for member in members:
-            check_float_equality(column, member)
+        if isinstance(value, (list, tuple, set, frozenset)):
+            for member in value:
+                check_float_equality(column, member)
+        elif not memberships_only:
+            check_float_equality(column, value)
 
 
 def check_float_equality(column: object, value: object) -> None:

@@ -2939,3 +2939,16 @@ def test_where_checks_float_members_before_validating_other_literals(project, ba
     ):
         _source(where={"amplitude": [0.1, 0.0, bad]})
     assert fake_spiral_sdk.scan_log == []
+
+
+@pytest.mark.parametrize("bad", [math.nan, -0.0])
+def test_constructor_float_equality_retains_schema_validation(project, bad):
+    for condition in ({"missing_column": bad}, col("missing_column") == bad):
+        with pytest.raises(
+            ValueError, match="where names columns that the table does not have"
+        ):
+            _source(where=condition)
+
+    for condition in ({"timestamp": bad}, col("timestamp") == bad):
+        with pytest.raises(TypeError, match=r"holds uint64 .*the value .* is a float"):
+            _source(where=condition)
