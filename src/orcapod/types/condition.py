@@ -875,7 +875,7 @@ def check_restriction(condition: Condition, schema: pa.Schema) -> None:
             except TypeError as exc:
                 raise TypeError(f"column {column!r} {exc}") from exc
             if term.operator in (EQUALS, "is_in"):
-                _check_float_equality(column, member)
+                check_float_equality(column, member)
         if term.operator != EQUALS:
             continue
         held = equal_to.setdefault(column, value)
@@ -897,23 +897,22 @@ def _matched_by_bits(value: object) -> bool:
 def check_float_equalities(
     *conditions: Mapping[str, object] | Condition | ColumnRef | None, **columns: object
 ) -> None:
-    """For now, refuse equality to ``-0.0`` or NaN before merging (ITL-1480).
+    """Refuse equality or membership with ``-0.0`` or NaN before merging (ITL-1480).
 
     Orcapod counts ``-0.0`` equal to ``0.0`` and NaN equal to NaN, so ``Condition.of``
     and ``combined`` keep one of two such values; SpiralDB matches a float by its bits
     (``-0.0`` only ``-0.0``, a NaN only its own bit pattern). The rows read would then
     depend on which of two equal values was kept, so neither is taken. Checked on the
-    arguments as given (each mapping, each condition's top-level equalities, the
-    keywords), since merging may already have dropped one; every other float
-    equality is handled as before. Float ranges are refused for now by
-    ``check_restriction`` (ITL-1477).
+    arguments as given (each mapping, each condition's top-level equalities and
+    memberships, and the keywords), before merging can drop or obscure a value.
+    Float ranges are refused for now by ``check_restriction`` (ITL-1477).
 
     Args:
         *conditions: The mappings and conditions given to ``where``.
         **columns: The keywords given to ``where``.
 
     Raises:
-        TypeError: If a column is to equal ``-0.0`` or a NaN.
+        TypeError: If an equality or membership uses ``-0.0`` or a NaN.
     """
     given: list[tuple[object, object]] = list(columns.items())
     for argument in conditions:
@@ -921,15 +920,19 @@ def check_float_equalities(
             given.extend(
                 (node.path.column, node.value)
                 for node in argument.root.children
-                if isinstance(node, Term) and node.operator == EQUALS
+                if isinstance(node, Term) and node.operator in (EQUALS, "is_in")
             )
         elif isinstance(argument, Mapping):
             given.extend(argument.items())
     for column, value in given:
-        _check_float_equality(column, value)
+        members = (
+            value if isinstance(value, (list, tuple, set, frozenset)) else (value,)
+        )
+        for member in members:
+            check_float_equality(column, member)
 
 
-def _check_float_equality(column: object, value: object) -> None:
+def check_float_equality(column: object, value: object) -> None:
     """Refuse a literal for which deduplication could change the scan's matches."""
     if _matched_by_bits(value):
         raise TypeError(

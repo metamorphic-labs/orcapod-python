@@ -65,6 +65,7 @@ from orcapod.types.condition import (
     ColumnOperand,
     Condition,
     Term,
+    check_float_equality,
     is_range_type,
     timestamp_count,
 )
@@ -668,6 +669,7 @@ def _scan_terms(where: Condition | None) -> list[Term]:
     Raises:
         ValueError: If a requirement is not equality, membership or a range of a
             plain column (``check_restriction`` refuses these before a source reads).
+        TypeError: If a membership contains NaN or negative zero.
     """
     terms: list[Term] = []
     for node in () if where is None else where.root.children:
@@ -680,6 +682,10 @@ def _scan_terms(where: Condition | None) -> list[Term]:
             raise ValueError(
                 f"a scan applies equalities, memberships and ranges of a column only; got {where}"
             )
+        if node.operator == "is_in":
+            assert isinstance(node.value, tuple) and node.value
+            for member in node.value:
+                check_float_equality(node.path.column, member)
         terms.append(node)
     return terms
 
@@ -893,13 +899,14 @@ class SpiralDBTable:
         Raises:
             ValueError: If ``where`` holds anything else, or a range of a column whose
                 type takes none.
+            TypeError: If a membership contains NaN or negative zero.
         """
+        terms = _scan_terms(where)
         connector = self._connector
         table = self._at(asof)
         reading = self._reading(table)
         wanted: list[str] | None = None
         scanned: list[str] | None = None
-        terms = _scan_terms(where)
         if columns is not None:
             needed = set(columns) | {t.path.column for t in terms}
             wanted = [n for n in reading.found.names if n in set(columns)]
@@ -988,11 +995,13 @@ class SpiralDBTable:
                     batch = next(reader, None)
                 if batch is None:
                     return
-                batch = reading.prepare(batch, memberships=local_memberships)
-                for column, value in local:
-                    batch = batch.filter(_equals(batch.column(column), value))
+                batch = reading.prepare(
+                    batch,
+                    memberships=local_memberships,
+                    equalities=local,
+                    limit=left if has_local else None,
+                )
                 if has_local and left is not None:
-                    batch = batch.slice(0, left)
                     left -= batch.num_rows
                 if wanted is not None and wanted != scanned:
                     batch = batch.select(wanted)
@@ -1104,12 +1113,16 @@ class _Reading:
         batch: pa.RecordBatch,
         *,
         memberships: Sequence[tuple[str, pa.Array[Any]]] = (),
+        equalities: Sequence[tuple[str, object]] = (),
+        limit: int | None = None,
     ) -> pa.RecordBatch:
-        """Filter a scanned batch, validate the kept rows and return them under ``schema``.
+        """Check layout, filter and limit the batch, then validate the returned rows.
 
         Args:
             batch: A batch as returned by the SDK.
             memberships: Local membership conditions and their Arrow value sets.
+            equalities: Local equality conditions and their literals.
+            limit: The remaining number of matching rows to return.
 
         Raises:
             TableSchemaError: If the batch's columns are not the snapshot's.
@@ -1128,6 +1141,10 @@ class _Reading:
             self._accepted = batch.schema
         for column, values in memberships:
             batch = batch.filter(_membership_mask(batch.column(column), values))
+        for column, value in equalities:
+            batch = batch.filter(_equals(batch.column(column), value))
+        if limit is not None:
+            batch = batch.slice(0, limit)
         with _about_table(self._table):
             check_no_nulls(batch, self._paths)
         if batch.schema.equals(self.schema, check_metadata=True):

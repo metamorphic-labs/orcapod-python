@@ -2887,3 +2887,55 @@ def test_non_range_membership_cap_counts_matching_rows(project):
     assert scan.filter is None and scan.limit is None
     with pytest.raises(SourceTooLargeError):
         _timestamps(_source(max_rows=1).where(note=["n4", "n5", *misses]))
+
+
+@pytest.mark.parametrize("large", [False, True], ids=["pushed", "local"])
+@pytest.mark.parametrize(
+    "values",
+    [(math.nan,), (-0.0,), (1.5, math.nan), (0.0, 1.5, -0.0)],
+    ids=["nan", "negative-zero", "mixed-nan", "mixed-negative-zero"],
+)
+def test_connector_refuses_unsafe_float_members_on_both_scan_paths(
+    project, large, values
+):
+    extras = [float(i) for i in range(1000, 1513)] if large else []
+    where = col("amplitude").is_in([*values, *extras])
+    with SpiralDBKeyedConnector(_PROJECT, "default") as connector:
+        with pytest.raises(
+            TypeError, match=r"where takes no equality to (nan|-0\.0).*ITL-1480"
+        ):
+            list(connector.scan_batches("event", where=where))
+    assert fake_spiral_sdk.scan_log == []
+
+
+@pytest.mark.parametrize("large", [False, True], ids=["pushed", "local"])
+def test_connector_accepts_ordinary_float_members_on_both_scan_paths(project, large):
+    extras = [float(i) for i in range(1000, 1513)] if large else []
+    where = col("amplitude").is_in([1.5, 4.5, *extras])
+    with SpiralDBKeyedConnector(_PROJECT, "default") as connector:
+        rows = pa.Table.from_batches(connector.scan_batches("event", where=where))
+    assert rows["timestamp"].to_pylist() == [1, 4]
+
+
+@pytest.mark.parametrize("bad", [math.nan, -0.0], ids=["nan", "negative-zero"])
+def test_where_checks_float_members_before_validating_other_literals(project, bad):
+    source = _source()
+    with pytest.raises(
+        TypeError, match=r"where takes no equality to (nan|-0\.0).*ITL-1480"
+    ) as equality:
+        source.where(amplitude=bad)
+
+    for args, keywords in [
+        ((col("amplitude").is_in([0.1, 0.0, bad]),), {}),
+        (({"amplitude": [0.1, 0.0, bad]},), {}),
+        ((), {"amplitude": [0.1, 0.0, bad]}),
+    ]:
+        with pytest.raises(TypeError) as membership:
+            source.where(*args, **keywords)
+        assert str(membership.value) == str(equality.value)
+
+    with pytest.raises(
+        TypeError, match=r"where takes no equality to (nan|-0\.0).*ITL-1480"
+    ):
+        _source(where={"amplitude": [0.1, 0.0, bad]})
+    assert fake_spiral_sdk.scan_log == []

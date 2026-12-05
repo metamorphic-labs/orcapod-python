@@ -382,7 +382,12 @@ class SpiralDBTableSource(RootSource):
                 raise ValueError(
                     f"{name} must be a positive integer or None, got {value!r}"
                 )
-        # What needs no table (the values' types, None) is checked before connecting.
+        location = f"SpiralDB project {project_id!r}, dataset {dataset!r}"
+        # Check the original literals before merging or connecting to the table.
+        try:
+            check_float_equalities(where)
+        except TypeError as exc:
+            raise TypeError(f"{location}, table {table_name!r}: {exc}") from exc
         if isinstance(where, Condition):
             requested = where
         else:
@@ -413,8 +418,6 @@ class SpiralDBTableSource(RootSource):
         self._tags_as_data: dict[str, str] = dict(tags_as_data) if tags_as_data else {}
         if self._tags_as_data:
             warn_provisional_tags_as_data("SpiralDBTableSource")
-        location = f"SpiralDB project {project_id!r}, dataset {dataset!r}"
-
         try:
             try:
                 table = self._connector().lookup_table(table_name)
@@ -627,8 +630,8 @@ class SpiralDBTableSource(RootSource):
         type cannot hold exactly. For example, a plain float32 column accepts
         ``0.5`` and ``1`` and raises ``TypeError`` for ``0.1`` at the call.
         An equality sent to SpiralDB uses the service's own comparison. For a float column,
-        ``0.0`` does not select the ``-0.0`` rows. An equality to ``-0.0`` or a NaN is
-        refused for now (``TypeError``). SpiralDB matches them by their bits, while Orcapod
+        ``0.0`` does not select the ``-0.0`` rows. Equalities and memberships containing
+        ``-0.0`` or a NaN raise ``TypeError``. SpiralDB matches them by their bits, while Orcapod
         counts ``-0.0`` equal to ``0.0`` and NaN equal to NaN, so the rows read would
         depend on which of two equal values a condition kept. ITL-1480 tracks revisiting
         the float refusals. Use ``filter`` to compare these values by Orcapod's rules.
@@ -660,14 +663,13 @@ class SpiralDBTableSource(RootSource):
                 scalar or a date given as a string) or cannot be held exactly by the
                 column's Arrow type (for example, ``-1`` for an unsigned column).
                 Values are never converted, rounded or clamped. This error also
-                applies to unsupported conditions. For now, float equalities with
-                ``-0.0``, NaN, or values the column cannot hold exactly raise this
+                applies to unsupported conditions. For now, float equalities and
+                memberships with ``-0.0``, NaN, or inexact values raise this
                 error (ITL-1480).
                 Use ``filter`` for unsupported conditions.
         """
         try:
-            # As given, before merging: merging may keep 0.0 of 0.0 and -0.0, or
-            # refuse -0.0 beside another value as two values (ITL-1480).
+            # Check the original equality and membership values before merging.
             check_float_equalities(*conditions, **columns)
         except TypeError as exc:
             raise TypeError(f"SpiralDB table {self._qualified!r}: {exc}") from exc

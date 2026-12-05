@@ -942,7 +942,8 @@ print(Condition.of(day=day, started=started, recorded=recorded))
 - **The table system's equality.** Each equality or membership value uses SpiralDB's
   own equality. For a float column,
   `0.0` does not select the `-0.0` rows (seen on the service, not documented by it). An
-  equality to `-0.0` or a NaN raises `TypeError` for now and points to `filter`. SpiralDB matches
+  equality or membership containing `-0.0` or a NaN raises `TypeError` and points to
+  `filter`. SpiralDB matches
   them by their bits, while Orcapod counts `-0.0` equal to `0.0` and NaN equal to NaN, so
   the rows read would depend on which of two equal values a condition kept. ITL-1480 tracks
   revisiting the float refusals. SpiralDB cannot compare a `float16` column, so Orcapod reads the rows the

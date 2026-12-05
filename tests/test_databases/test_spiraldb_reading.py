@@ -185,6 +185,30 @@ def test_local_membership_checks_nullability_only_on_matching_rows(
             list(connector.scan_batches("units", where=col("k1").is_in(["a", *misses])))
 
 
+def test_local_membership_checks_nullability_after_remaining_limit(
+    project: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(fake, "scan_batch_rows", 10)
+    later = _rows().slice(0, 1)
+    later = later.set_column(
+        later.schema.get_field_index("z"),
+        pa.field("z", pa.float64()),
+        pa.array([None], pa.float64()),
+    )
+    project.table("default.units").write(later)
+    fake.migrate("p", {"units": _WRITTEN})
+    condition = col("k1").is_in(["a", *(f"absent{i}" for i in range(513))])
+    with SpiralDBKeyedConnector("p") as connector:
+        rows = pa.Table.from_batches(
+            connector.scan_batches("units", where=condition, limit=1)
+        )
+        assert rows["k2"].to_pylist() == [1]
+        assert rows["z"].to_pylist() == [3.0]
+
+        with pytest.raises(NullInNonNullableColumnError, match="units.*z|z.*units"):
+            list(connector.scan_batches("units", where=condition, limit=2))
+
+
 # ------------------------------------------------------------ a table that is not recorded
 
 
