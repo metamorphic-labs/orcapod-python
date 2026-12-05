@@ -211,24 +211,42 @@ def _where_condition(
     *conditions: Mapping[str, object] | Condition | ColumnRef | None,
     **columns: object,
 ) -> Condition:
-    """Translate collection-valued source arguments to membership terms."""
-    terms: list[Mapping[str, object] | Condition | ColumnRef | None] = []
+    """Translate shorthand in mapping-then-keyword order, retaining its equality checks."""
+    explicit: list[Condition | ColumnRef | None] = []
+    scalar_mappings: list[dict[str, object]] = []
+    ordered: list[str | Condition] = []
 
-    def equalities(mapping: Mapping[str, object]) -> dict[str, object]:
+    def split(mapping: Mapping[str, object]) -> dict[str, object]:
         scalar: dict[str, object] = {}
         for column, value in mapping.items():
             if isinstance(value, (list, tuple, set, frozenset)):
-                terms.append(col(column).is_in(value))
+                ordered.append(col(column).is_in(value))
             else:
                 scalar[column] = value
+                ordered.append(column)
         return scalar
 
     for argument in conditions:
-        terms.append(
-            equalities(argument) if isinstance(argument, Mapping) else argument
-        )
-    keywords = equalities(columns)
-    return Condition.of(*terms, **keywords)
+        if isinstance(argument, Mapping):
+            scalar_mappings.append(split(argument))
+        else:
+            explicit.append(argument)
+    keywords = split(columns)
+    if all(isinstance(part, str) for part in ordered):
+        return Condition.of(*conditions, **columns)
+
+    # Let Condition.of compare repeated scalar values across mappings and keywords.
+    # Then place the resulting equalities alongside membership in shorthand order.
+    equalities = (
+        Condition.of(*scalar_mappings, **keywords).equalities
+        if any(scalar_mappings) or keywords
+        else {}
+    )
+    shorthand = [
+        col(part) == equalities[part] if isinstance(part, str) else part
+        for part in ordered
+    ]
+    return Condition.of(*explicit, *shorthand)
 
 
 class SpiralDBTableSource(RootSource):

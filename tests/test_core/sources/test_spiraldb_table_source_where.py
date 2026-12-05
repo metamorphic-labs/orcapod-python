@@ -3234,9 +3234,10 @@ def test_fake_date64_point_literal_retains_milliseconds(project):
 def test_uint8_scan_validation_agrees_with_sdk_encoder(project, bad):
     sdk = pytest.importorskip("spiral")
     members = [0, 2, bad, 17]
+    for control in (0, 2, 17):
+        sdk.literal(control, pa.uint8())
     with pytest.raises((TypeError, ValueError)):
-        for member in members:
-            sdk.literal(member, pa.uint8())
+        sdk.literal(bad, pa.uint8())
 
     rows = pa.table({"k": pa.array([0, 2], pa.uint8()), "payload": [10, 20]})
     keys = pa.schema([rows.schema.field("k")])
@@ -3245,3 +3246,42 @@ def test_uint8_scan_validation_agrees_with_sdk_encoder(project, bad):
         with pytest.raises(TypeError, match="column 'k' holds uint8"):
             list(connector.scan_batches("small_key", where=col("k").is_in(members)))
     assert fake_spiral_sdk.scan_log == []
+
+
+def test_mixed_where_shorthand_displays_mapping_then_keyword_order(project, tmp_path):
+    source = _source(source_id="events", tag_only_columns=True)
+    first = source.where(
+        {"subject_id": "m1", "timestamp": [3, 2]}, flag=True, note=["n3", "n2"]
+    )
+    second = source.where(
+        {"timestamp": [2, 3], "subject_id": "m1"}, note=["n2", "n3"], flag=True
+    )
+    expected = (
+        "subject_id='m1', timestamp in [2, 3], flag=True, note in ['n2', 'n3']",
+        "timestamp in [2, 3], subject_id='m1', note in ['n2', 'n3'], flag=True",
+    )
+
+    for index, (restricted, text) in enumerate(
+        zip((first, second), expected, strict=True)
+    ):
+        assert restricted.condition.text() == text
+        summary = TestRunsAndSavedJobs._job(
+            tmp_path / f"store{index}", restricted, []
+        ).run()
+        assert text in repr(summary)
+        assert restricted.content_hash() == source.content_hash()
+        assert restricted.pipeline_hash() == source.pipeline_hash()
+        assert restricted.source_id == source.source_id
+
+    assert first.condition == second.condition
+    assert hash(first.condition) == hash(second.condition)
+    assert first.condition.canonical_form() == second.condition.canonical_form()
+    assert first.to_config() == second.to_config()
+
+
+def test_mixed_where_shorthand_keeps_conflicting_equality_diagnostics(project):
+    source = _source()
+    with pytest.raises(ValueError, match="named twice in one call.*as a keyword"):
+        source.where({"subject_id": "m1", "timestamp": [2, 3]}, subject_id="m2")
+    with pytest.raises(ValueError, match="named twice in one call.*in two mappings"):
+        source.where({"subject_id": "m1", "timestamp": [2, 3]}, {"subject_id": "m2"})
