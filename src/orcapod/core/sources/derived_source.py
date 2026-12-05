@@ -754,10 +754,11 @@ class DerivedSource(RootSource):
     @override
     def __repr__(self) -> str:
         """Describe a saved job's stored source without reading its rows."""
-        origin = self._origin
         schema = self._saved_display_schema
-        if schema is None or isinstance(origin, RootSource):
+        if schema is None:
             return super().__repr__()
+        # The read-only loader only provides display metadata for saved job nodes.
+        origin = cast("FunctionJobNode | OperatorJobNode", self._origin)
         name = ".".join(origin.job_name or ())
         header = f"Stored results from job {name!r} · {origin.label!r} ({node_kind_text(origin.node_type)})"
         lines = [header]

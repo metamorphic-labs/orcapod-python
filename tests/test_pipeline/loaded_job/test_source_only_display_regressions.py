@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import dataclasses
+from abc import ABC
 from pathlib import Path
 from typing import Any, Never
 
 import pytest
 
 from orcapod import PipelineJob, function_pod
+from orcapod.core.streams import base as stream_base
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.operators import SelectDataColumns, SemiJoin
 from orcapod.pipeline import diagram as diagram_module
@@ -340,3 +342,52 @@ def test_ordinary_diagram_keeps_operator_metaclass_name() -> None:
         _ = summarize.pod(selected, label="summary")
     node = next(n for n in job.diagram().to_dict()["nodes"] if n["label"] == "chosen")
     assert node["detail"] == "RenderedSelect"
+
+
+@pytest.mark.parametrize("display", ["repr", "str", "html"])
+def test_saved_source_display_never_visits_registered_source_classes(
+    saved_job: tuple[Path, InMemoryArrowDatabase],
+    monkeypatch: pytest.MonkeyPatch,
+    display: str,
+) -> None:
+    path, db = saved_job
+    touched: list[str] = []
+    watch = False
+
+    class Observed(type(CSVSource)):
+        def __getattribute__(cls, name: str) -> object:
+            if watch:
+                touched.append(name)
+            return super().__getattribute__(name)
+
+    class RegisteredCSV(CSVSource, metaclass=Observed):
+        pass
+
+    monkeypatch.setitem(SOURCE_REGISTRY, "csv", RegisteredCSV)
+    source = PipelineJob.load(path, db, read_only=True).nodes["accepted_results"]
+
+    class UnrelatedABC(ABC):
+        pass
+
+    class Virtual:
+        pass
+
+    # Invalidate negative ABC results before exercising the display.
+    _ = UnrelatedABC.register(Virtual)
+    # Exercise the HTML header independently of the existing stored-row preview.
+    monkeypatch.setattr(stream_base, "preview_html", lambda _source: "<p>Preview</p>")
+    methods = {
+        "repr": lambda: repr(source),
+        "str": lambda: str(source),
+        "html": source._repr_html_,
+    }
+    watch = True
+    try:
+        value = methods[display]()
+    finally:
+        watch = False
+
+    assert touched == []
+    assert "accepted_results" in value
+    if display == "html":
+        assert value.endswith("<p>Preview</p>")
