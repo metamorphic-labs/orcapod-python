@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Set
+from collections.abc import Mapping, Set
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from io import StringIO
@@ -150,6 +150,9 @@ class PipelineRepository:
         self._retries: dict[
             tuple[tuple[str, ...], str], tuple[PipelinePublication, str]
         ] = {}
+        # A refused restage can need verification while the accepted candidate
+        # remains eligible for another attempt.
+        self._refused_versions: dict[tuple[tuple[str, ...], str], int] = {}
 
     def _record_id(self, name: tuple[str, ...], version: int) -> bytes:
         """Encode a unique key across data contexts, names and versions."""
@@ -208,21 +211,31 @@ class PipelineRepository:
         saved_text = job._saved_text()
         document = json.loads(saved_text)
         job_hash = _publication_hash(document).to_string()
-        latest = self._latest(name)
+        latest = self._latest(name, for_publish=True)
         retry_key = (name, job_hash)
         if latest is not None and latest.job_hash == job_hash:
             _ = self._retries.pop(retry_key, None)
+            _ = self._refused_versions.pop(retry_key, None)
             return latest
         version = 1 if latest is None else latest.version + 1
         retry = self._retries.get(retry_key)
-        if retry is not None:
-            original, original_text = retry
-            rows = self._publication_rows(name, original.version)
+        accepted_version = retry[0].version if retry is not None else None
+        refused_version = self._refused_versions.get(retry_key)
+        for attempted_version in dict.fromkeys((accepted_version, refused_version)):
+            if attempted_version is None:
+                continue
+            rows = self._publication_rows(name, attempted_version)
             if rows is not None and rows.num_rows:
                 row = rows.to_pylist()[0]
-                if row[_JOB_HASH] == job_hash and row[_SAVED_JOB] == original_text:
+                committed_hash = cast(str, row[_JOB_HASH])
+                self._retire_refused_retries(name, {attempted_version: committed_hash})
+                if committed_hash == job_hash:
                     _ = self._retries.pop(retry_key, None)
+                    _ = self._refused_versions.pop(retry_key, None)
                     return _publication_from_row(row)
+        _ = self._refused_versions.pop(retry_key, None)
+        if retry is not None:
+            original, original_text = retry
             return self._write_publication(
                 replace(original, version=version), original_text
             )
@@ -276,7 +289,7 @@ class PipelineRepository:
         # The candidate is ready immediately. The guard owns any copy still queued
         # when this call exits, so a later flush cannot publish it by accident.
         attempt = PendingCommit(committed=True)
-        flush_error: Exception | None = None
+        write_error: Exception | None = None
         accepted = False
 
         def record_acceptance(
@@ -285,8 +298,15 @@ class PipelineRepository:
             nonlocal accepted
             accepted = accepted or record_id in added
 
+        previous_retry = self._retries.get(retry_key)
+
+        def restore_previous_retry() -> None:
+            if previous_retry is None:
+                _ = self._retries.pop(retry_key, None)
+            else:
+                self._retries[retry_key] = previous_retry
+
         with self._database.guard_record(_TABLE_PATH, record_id, attempt):
-            previous_retry = self._retries.get(retry_key)
             self._retries[retry_key] = (publication, saved_text)
             try:
                 # The database reports acceptance before an add can auto-flush.
@@ -299,41 +319,64 @@ class PipelineRepository:
                 accepted = True
                 self._database.flush_batch(_TABLE_PATH)
             except Exception as exc:
-                if not accepted:
+                # A backend can refuse an already committed ID before staging it.
+                # Check the committed row before classifying that ValueError.
+                if not accepted and not isinstance(exc, ValueError):
                     raise
-                flush_error = exc
+                write_error = exc
             finally:
                 if not accepted:
-                    if previous_retry is None:
-                        _ = self._retries.pop(retry_key, None)
-                    else:
-                        self._retries[retry_key] = previous_retry
+                    restore_previous_retry()
                 attempt.finish(committed=False)
 
         try:
             self._database.refresh_table(_TABLE_PATH)
             rows = self._publication_rows(publication.name, publication.version)
         except Exception as read_error:
-            if isinstance(flush_error, SpiralDBWritePermissionError):
-                flush_error.add_note(
+            if isinstance(write_error, SpiralDBWritePermissionError):
+                write_error.add_note(
                     f"Publication readback also failed ({type(read_error).__name__})."
                 )
-                raise flush_error
-            if flush_error is not None:
-                raise flush_error from read_error
+                raise write_error
+            if write_error is not None:
+                if not accepted:
+                    self._refused_versions[retry_key] = publication.version
+                raise write_error from read_error
             raise
+        row = rows.to_pylist()[0] if rows is not None and rows.num_rows else None
+        matches = row is not None and row[_JOB_HASH] == publication.job_hash
         location = f"Pipeline {publication.name!r} at version {publication.version}"
-        if rows is None or not rows.num_rows:
-            if flush_error is not None:
-                raise flush_error
+        if row is None:
+            if write_error is not None:
+                raise write_error
             raise RuntimeError(f"{location} is missing after publication.")
-        _ = self._retries.pop(retry_key, None)
-        row = rows.to_pylist()[0]
-        if row[_JOB_HASH] != publication.job_hash or row[_SAVED_JOB] != saved_text:
+        self._retire_refused_retries(
+            publication.name, {publication.version: cast(str, row[_JOB_HASH])}
+        )
+        if accepted or matches:
+            _ = self._retries.pop(retry_key, None)
+            _ = self._refused_versions.pop(retry_key, None)
+        if not matches:
             raise PipelinePublicationConflictError(
                 f"{location} was written by another publisher. Publish again to retry."
             )
         return _publication_from_row(row)
+
+    def _retire_refused_retries(
+        self, name: tuple[str, ...], committed_hashes: Mapping[int, str]
+    ) -> None:
+        """Discard verification entries disproved by committed version hashes."""
+        obsolete = [
+            (retry_name, retry_hash)
+            for (retry_name, retry_hash), version in list(
+                self._refused_versions.items()
+            )
+            if retry_name == name
+            and version in committed_hashes
+            and retry_hash != committed_hashes[version]
+        ]
+        for key in obsolete:
+            _ = self._refused_versions.pop(key, None)
 
     def _publication_rows(self, name: tuple[str, ...], version: int) -> pa.Table | None:
         rows = self._database.get_record_by_id(
@@ -363,13 +406,16 @@ class PipelineRepository:
             self._publications(_name_tuple(name)), key=lambda row: row.version
         )
 
-    def _latest(self, name: tuple[str, ...]) -> PipelinePublication | None:
-        """Return the highest-numbered publication of this name, if any."""
-        return max(
-            self._publications(name),
-            key=lambda row: row.version,
-            default=None,
-        )
+    def _latest(
+        self, name: tuple[str, ...], *, for_publish: bool = False
+    ) -> PipelinePublication | None:
+        """Read the highest version and reconcile verification entries on publish."""
+        publications = self._publications(name)
+        if for_publish and self._refused_versions:
+            self._retire_refused_retries(
+                name, {row.version: row.job_hash for row in publications}
+            )
+        return max(publications, key=lambda row: row.version, default=None)
 
     @overload
     def load(

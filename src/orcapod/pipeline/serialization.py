@@ -558,6 +558,36 @@ def saved_source_kind(config: Any) -> str:
     return "unknown source kind"
 
 
+_SAVED_SOURCE_DISPLAY_NAMES = {
+    "cached": "CachedSource",
+    "csv": "CSVSource",
+    "delta_table": "DeltaTableSource",
+    "derived": "DerivedSource",
+    "postgresql_table": "PostgreSQLTableSource",
+    "spiraldb_table": "SpiralDBTableSource",
+    "sqlite_table": "SQLiteTableSource",
+}
+
+
+def saved_source_display_class(config: dict[str, Any]) -> str:
+    """Name a reconstructible source from its saved kind, without inspecting its class."""
+    kind = config.get("source_type")
+    if not isinstance(kind, str) or kind in {
+        "dict",
+        "list",
+        "arrow_table",
+        "data_frame",
+    }:
+        return ""
+    if kind == "derived":
+        origin = config.get("origin")
+        if not isinstance(origin, dict) or not saved_source_display_class(origin):
+            return ""
+    return (
+        _SAVED_SOURCE_DISPLAY_NAMES.get(kind, kind) if kind in SOURCE_REGISTRY else ""
+    )
+
+
 def saved_connector_kind(config: Any) -> str | None:
     """The kind of connector a saved database configuration is over, or ``None``.
 

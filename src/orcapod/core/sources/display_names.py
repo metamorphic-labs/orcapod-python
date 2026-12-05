@@ -8,9 +8,89 @@ source is called, so showing a pipeline runs no user code.
 from __future__ import annotations
 
 from collections.abc import Collection, Iterable, Mapping
+import re
 from dataclasses import dataclass
 from types import GetSetDescriptorType
 from typing import Any
+
+
+_NODE_KIND_TEXT = {
+    "source": "source",
+    "operator": "operator",
+    "function": "function pod",
+    "side_effect_function": "function pod with side effects",
+    "side_effect": "side-effect pod",
+}
+
+
+def node_kind_text(kind: str) -> str:
+    """Return the display name of a node's kind."""
+    return _NODE_KIND_TEXT.get(kind, kind)
+
+
+def schema_pairs(schema: Mapping[str, object]) -> tuple[tuple[str, str], ...]:
+    """Format the column names and types of a live schema."""
+    return tuple((name, _schema_type_text(tp)) for name, tp in schema.items())
+
+
+def _schema_type_text(tp: object) -> str:
+    """Format a Python type as it appears in a pipeline diagram."""
+    if isinstance(tp, type) and not getattr(tp, "__args__", None):
+        return tp.__name__
+    return str(tp).replace("typing.", "")
+
+
+_SAVED_EXTENSION = re.compile(r"extension<([^;<>]+);[0-9a-f]*>")
+
+
+@dataclass(frozen=True)
+class SavedSchemaDisplay:
+    """The displayable columns of a saved node, independent of registered classes."""
+
+    tags: tuple[tuple[str, str], ...]
+    data: tuple[tuple[str, str], ...]
+    has_logical_types: bool
+
+    @classmethod
+    def from_descriptor(cls, schema: Mapping[str, Any]) -> SavedSchemaDisplay:
+        """Build display text from the Arrow type declarations stored in a job."""
+        from orcapod.pipeline.serialization import parse_arrow_type_string
+        from orcapod.semantic_types.universal_converter import UniversalTypeConverter
+
+        converter = UniversalTypeConverter()
+        has_logical_types = False
+
+        def columns(group: str) -> tuple[tuple[str, str], ...]:
+            nonlocal has_logical_types
+            declarations: dict[str, str] = schema.get(group, {})
+            nullable = set(schema.get("nullable", {}).get(group, ()))
+            descriptions: list[tuple[str, str]] = []
+            for name, text in declarations.items():
+                if "extension<" in text:
+                    has_logical_types = True
+                    description = _SAVED_EXTENSION.sub(r"\1", text)
+                else:
+                    try:
+                        arrow_type = parse_arrow_type_string(text)
+                        description = _schema_type_text(
+                            converter.arrow_type_to_python_type(arrow_type)
+                        )
+                    except (ValueError, TypeError, NotImplementedError):
+                        description = text
+                descriptions.append(
+                    (name, f"{description} | None" if name in nullable else description)
+                )
+            return tuple(descriptions)
+
+        tags, data = columns("tag"), columns("data")
+        return cls(tags, data, has_logical_types)
+
+
+def stored_result_access(reason: str | None) -> str:
+    """Describe a saved node's reader without making a claim about stored rows."""
+    if reason is not None:
+        return f"no reader ({reason})"
+    return "reader configured (matching rows checked on read)"
 
 
 @dataclass(frozen=True)
@@ -36,19 +116,19 @@ _TYPE_MRO: Any = type.__dict__["__mro__"]
 _TYPE_DICT: Any = type.__dict__["__dict__"]
 
 
-def _mro(cls: type) -> tuple[type, ...]:
+def class_mro(cls: type) -> tuple[type, ...]:
     """Return a class and its bases, read past any metaclass hook."""
     return _TYPE_MRO.__get__(cls)
 
 
 def class_dicts(cls: type) -> list[Mapping[str, Any]]:
     """Return the dictionaries of a class and its bases, read past any metaclass hook."""
-    return [_TYPE_DICT.__get__(base) for base in _mro(cls)]
+    return [_TYPE_DICT.__get__(base) for base in class_mro(cls)]
 
 
 def _is_a(source: object, cls: type) -> bool:
     """Whether ``source`` is an instance of ``cls`` by its real type."""
-    return any(b is cls for b in _mro(type(source)))
+    return any(b is cls for b in class_mro(type(source)))
 
 
 def _stored(source: object) -> Mapping[str, Any]:
