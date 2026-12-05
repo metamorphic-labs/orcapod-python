@@ -730,10 +730,8 @@ def test_limit_reads_the_first_keys(place: _Place, limit: int) -> None:
         ({"h": 0.5}, [1]),
         ({"h": -0.0}, [2]),
         ({"h": math.nan}, [3]),
-        ({"f": 0.1}, []),
         ({"f": -0.0}, [2]),
         ({"f": math.nan}, [3]),
-        ({"f": 1e300}, []),
         ({"d": 0.1}, [1]),
         ({"d": 0.0}, []),
         ({"s": "é"}, [2]),
@@ -754,6 +752,15 @@ def test_limit_reads_the_first_keys(place: _Place, limit: int) -> None:
 def test_where(place: _Place, where: dict[str, Any], expected: list[int]) -> None:
     batches = place.connector().scan_batches("typed", where=Condition.of(where))
     assert [k for b in batches for k in b.column("k").to_pylist()] == expected
+
+
+@pytest.mark.parametrize("value", [0.1, 1e300])
+def test_direct_scan_refuses_inexact_float32_equality(
+    place: _Place, value: float
+) -> None:
+    with place.connector() as connector:
+        with pytest.raises(TypeError, match="cannot hold .* exactly"):
+            list(connector.scan_batches("typed", where=Condition.of(f=value)))
 
 
 def test_counts(place: _Place) -> None:

@@ -3125,3 +3125,93 @@ def test_point_intersection_does_not_hide_an_invalid_uint8_member(project):
     with SpiralDBKeyedConnector(_PROJECT, "default") as connector:
         with pytest.raises((TypeError, ValueError, pa.ArrowInvalid)):
             list(connector.scan_batches("small_key", where=where))
+
+
+@pytest.mark.parametrize("route", ["points", "or", "span", "local"])
+@pytest.mark.parametrize(
+    "bad", [256, -1, 2.5], ids=["overflow", "negative", "fraction"]
+)
+@pytest.mark.parametrize(
+    "equality", [False, True], ids=["no-equality", "with-equality"]
+)
+def test_direct_scan_rejects_invalid_literals_before_routing(
+    project, monkeypatch, route, bad, equality
+):
+    from orcapod.databases.spiraldb_keyed import connector as connector_module
+
+    rows = pa.table(
+        {"prefix": ["a", "b"], "k": pa.array([0, 2], pa.uint8()), "payload": [10, 20]}
+    )
+    keys = {
+        "points": ["k"],
+        "or": ["prefix", "k"],
+        "span": ["prefix", "k"],
+        "local": ["prefix"],
+    }
+    project.create_table(
+        "default.small_key",
+        key_schema=pa.schema([rows.schema.field(k) for k in keys[route]]),
+    ).write(rows)
+    if route in ("span", "local"):
+        monkeypatch.setattr(connector_module, "_MAX_SCAN_COMPARISONS", 0)
+
+    where = col("k").is_in([0, 2, bad, 17])
+    if equality:
+        where = where & (col("k") == 2)
+    with SpiralDBKeyedConnector(_PROJECT, "default") as connector:
+        table = connector.lookup_table("small_key")
+        with pytest.raises(TypeError, match="column 'k' holds uint8"):
+            list(table.scan_batches(where=where))
+        if equality:
+            invalid_equality = col("k").is_in([0, 2]) & (col("k") == bad)
+            with pytest.raises(TypeError, match="column 'k' holds uint8"):
+                list(table.scan_batches(where=invalid_equality))
+    assert fake_spiral_sdk.scan_log == []
+
+
+@pytest.mark.parametrize(
+    "bad", [256, -1, 2.5], ids=["overflow", "negative", "fraction"]
+)
+def test_empty_point_intersection_still_validates_non_key_members(project, bad):
+    rows = pa.table(
+        {"k": pa.array([0, 2], pa.uint8()), "other": pa.array([0, 2], pa.uint8())}
+    )
+    project.create_table(
+        "default.small_key", key_schema=pa.schema([rows.schema.field("k")])
+    ).write(rows)
+    where = Condition.of(col("k").is_in([0]), k=2) & col("other").is_in([0, 2, bad, 17])
+    with SpiralDBKeyedConnector(_PROJECT, "default") as connector:
+        with pytest.raises(TypeError, match="column 'other' holds uint8"):
+            list(connector.scan_batches("small_key", where=where))
+    assert fake_spiral_sdk.scan_log == []
+
+
+def test_fake_date64_point_literal_retains_milliseconds(project):
+    rows = pa.table(
+        {
+            "day": pa.array([3_600_000, 0], pa.int64()).view(pa.date64()),
+            "suffix": ["a", "a"],
+            "payload": [10, 20],
+        }
+    )
+    keys = pa.schema([rows.schema.field(name) for name in ("day", "suffix")])
+    project.create_table("default.temporal", key_schema=keys).write(rows)
+    sp = fake_spiral_sdk.fake_module
+    table = fake_spiral_sdk.FakeClient().keyed_table(_PROJECT, "default", "temporal")
+    literal = sp.literal(3_600_000, pa.date64())
+    point = sp.KeyBound((literal,))
+    assert table.scan(key_ranges=[sp.KeyRange(point, point)]).to_table()[
+        "payload"
+    ].to_pylist() == [10]
+    assert table.scan(filter=sp.eq(sp.column("day"), literal)).to_table()[
+        "payload"
+    ].to_pylist() == [10]
+
+
+@pytest.mark.parametrize(
+    "bad", [256, -1, 2.5], ids=["overflow", "negative", "fraction"]
+)
+def test_uint8_scan_validation_agrees_with_sdk_encoder(bad):
+    sdk = pytest.importorskip("spiral")
+    with pytest.raises((TypeError, ValueError)):
+        sdk.literal(bad, pa.uint8())

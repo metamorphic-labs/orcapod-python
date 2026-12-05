@@ -377,13 +377,9 @@ _TYPED = pa.table(
         ("h", 0.0, []),
         ("h", -0.0, [2]),
         ("h", math.nan, [3]),
-        ("h", 0.1, []),
-        ("h", 1e300, []),
-        ("f", 0.1, []),
         ("f", 0.0, []),
         ("f", -0.0, [2]),
         ("f", math.nan, [3]),
-        ("f", 1e300, []),
         ("f", math.inf, []),
         ("n", 0.0, [1]),
         ("n", -0.0, []),
@@ -416,6 +412,17 @@ def test_where_matches_as_the_service_does(
         "typed", where=Condition.of({column: value})
     )
     assert [k for b in batches for k in b.column("k").to_pylist()] == expected
+
+
+@pytest.mark.parametrize("column", ["h", "f"])
+@pytest.mark.parametrize("value", [0.1, 1e300])
+def test_where_refuses_inexact_stored_float_types(
+    project: Any, column: str, value: float
+) -> None:
+    project.create_table("default.typed", key_schema=[("k", pa.int64())]).write(_TYPED)
+    with SpiralDBKeyedConnector("p") as connector:
+        with pytest.raises(TypeError, match="cannot hold .* exactly"):
+            list(connector.scan_batches("typed", where=Condition.of({column: value})))
 
 
 @pytest.mark.parametrize("limit", [1, 2, 3])

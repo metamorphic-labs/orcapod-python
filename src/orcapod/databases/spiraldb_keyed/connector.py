@@ -28,7 +28,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import copy
 from threading import Lock, local
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 from weakref import WeakValueDictionary, proxy
 
 import pyarrow as pa
@@ -64,8 +64,10 @@ from orcapod.types.condition import (
     EQUALS,
     ColumnOperand,
     Condition,
+    Operator,
     Term,
     check_float_equality,
+    check_value_for_column,
     is_range_type,
     timestamp_count,
 )
@@ -613,7 +615,7 @@ def _literal(value: Any, arrow_type: pa.DataType) -> Any:
         arrow_type = pa.string()
     elif pa.types.is_large_binary(arrow_type):
         arrow_type = pa.binary()
-    if pa.types.is_float64(arrow_type):
+    if pa.types.is_float32(arrow_type) or pa.types.is_float64(arrow_type):
         return sp.literal(value, arrow_type)
     if pa.types.is_timestamp(arrow_type):
         # As a count of the unit: the SDK takes no datetime between two of them.
@@ -626,10 +628,6 @@ def _literal(value: Any, arrow_type: pa.DataType) -> Any:
         or pa.types.is_date(arrow_type)
     ):
         return sp.literal(value, arrow_type)
-    if pa.types.is_float32(arrow_type):
-        scalar_value = float(value) if type(value) is int else value
-        if math.isnan(value) or pa.scalar(scalar_value, arrow_type).as_py() == value:
-            return sp.literal(value, arrow_type)
     return None
 
 
@@ -637,41 +635,18 @@ _COMPARE = {"<": "lt", "<=": "lte", ">": "gt", ">=": "gte"}
 """The SDK function of each order comparison."""
 
 
-def _range_predicate(
-    column: str, operator: str, value: object, arrow_type: pa.DataType
-) -> Any:  # pyright: ignore[reportExplicitAny]  # an SDK expression, untyped
-    """Return the scan predicate ``column operator value``, applied by SpiralDB.
+class _ScanTerm(NamedTuple):
+    """A scan requirement with validated values and its available SDK literals."""
 
-    Only a column whose values SpiralDB orders as Orcapod does (``is_range_type``:
-    integers, timestamps, dates); a range is never read and compared here, since it
-    exists to bound the read.
-
-    Args:
-        column: The column's name.
-        operator: ``<``, ``<=``, ``>`` or ``>=``.
-        value: A bound checked against the column (``check_restriction``).
-        arrow_type: The column's type as SpiralDB stores it.
-
-    Raises:
-        ValueError: If the column's type takes no range.
-    """
-    literal = _literal(value, arrow_type) if is_range_type(arrow_type) else None
-    if literal is None:
-        raise ValueError(
-            f"column {column!r} holds {arrow_type}, which takes no range in a scan"
-        )
-    return getattr(sp, _COMPARE[operator])(sp.column(column), literal)
+    column: str
+    operator: Operator
+    values: tuple[object, ...]
+    literals: tuple[Any, ...]
 
 
-def _scan_terms(where: Condition | None) -> list[Term]:
-    """Return the requirements of a scan's condition, refusing what a scan cannot apply.
-
-    Raises:
-        ValueError: If a requirement is not equality, membership or a range of a
-            plain column (``check_restriction`` refuses these before a source reads).
-        TypeError: If a membership contains NaN or negative zero.
-    """
-    terms: list[Term] = []
+def _scan_terms(where: Condition | None, schema: pa.Schema) -> list[_ScanTerm]:
+    """Validate and encode all scan literals before deciding how to read."""
+    terms: list[_ScanTerm] = []
     for node in () if where is None else where.root.children:
         if not (
             isinstance(node, Term)
@@ -682,11 +657,27 @@ def _scan_terms(where: Condition | None) -> list[Term]:
             raise ValueError(
                 f"a scan applies equalities, memberships and ranges of a column only; got {where}"
             )
+        column = node.path.column
+        field = schema.field(column)
+        if node.operator in _COMPARE and not is_range_type(field.type):
+            raise ValueError(
+                f"column {column!r} holds {field.type}, which takes no range in a scan"
+            )
+        values: tuple[object, ...] = (node.value,)
         if node.operator == "is_in":
             assert isinstance(node.value, tuple) and node.value
-            for member in node.value:
-                check_float_equality(node.path.column, member)
-        terms.append(node)
+            values = node.value
+
+        literals: list[Any] = []
+        for value in values:
+            if node.operator == "is_in":
+                check_float_equality(column, value)
+            try:
+                check_value_for_column(value, field, require_exact=True)
+                literals.append(_literal(value, field.type))
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise TypeError(f"column {column!r} {exc}") from exc
+        terms.append(_ScanTerm(column, node.operator, values, tuple(literals)))
     return terms
 
 
@@ -698,22 +689,17 @@ def _physical_key_value(value: object, arrow_type: pa.DataType) -> Any:
 
 
 def _intersect_point_members(
-    member_sets: Sequence[tuple[object, ...]], kind: pa.DataType
+    member_sets: Sequence[_ScanTerm], kind: pa.DataType
 ) -> dict[Any, Any] | None:
-    """Build typed literals for every member before discarding any nonmatch."""
+    """Intersect the previously validated membership literals in physical key order."""
     points: dict[Any, Any] | None = None
-    for members in member_sets:
-        typed: dict[Any, Any] = {}
-        for member in members:
-            value = _physical_key_value(member, kind)
-            literal = (
-                sp.literal(value, kind)
-                if pa.types.is_timestamp(kind)
-                else _literal(member, kind)
-            )
-            if literal is None:
-                return None  # The point route does not support literals of this type.
-            typed[value] = literal
+    for term in member_sets:
+        if any(literal is None for literal in term.literals):
+            return None
+        typed = {
+            _physical_key_value(value, kind): literal
+            for value, literal in zip(term.values, term.literals, strict=True)
+        }
         points = (
             typed
             if points is None
@@ -723,7 +709,7 @@ def _intersect_point_members(
 
 
 def _key_point_ranges(
-    terms: Sequence[Term], key_columns: Sequence[str], schema: pa.Schema
+    terms: Sequence[_ScanTerm], key_columns: Sequence[str], schema: pa.Schema
 ) -> tuple[list[Any] | None, set[str]]:
     """Return disjoint sorted point ranges and the memberships they enforce.
 
@@ -731,14 +717,13 @@ def _key_point_ranges(
     fixed equalities. Those fixed fields must also satisfy any memberships on them.
     An empty range list means the restriction matches no row.
     """
-    memberships: dict[str, list[tuple[object, ...]]] = {}
-    equalities: dict[str, object] = {}
+    memberships: dict[str, list[_ScanTerm]] = {}
+    equalities: dict[str, _ScanTerm] = {}
     for term in terms:
         if term.operator == "is_in":
-            assert isinstance(term.value, tuple)
-            memberships.setdefault(term.path.column, []).append(term.value)
+            memberships.setdefault(term.column, []).append(term)
         elif term.operator == EQUALS:
-            equalities[term.path.column] = term.value
+            equalities[term.column] = term
     handled: set[str] = set()
     if not memberships:
         return None, handled
@@ -752,16 +737,16 @@ def _key_point_ranges(
         if pa.types.is_floating(kind):
             break
         equality = equalities.get(column)
-        literal = _literal(equality, kind) if equality is not None else None
+        literal = equality.literals[0] if equality is not None else None
         if member_sets := memberships.get(column):
             points = _intersect_point_members(member_sets, kind)
             if points is not None:
                 values = points.keys()
-                if literal is not None:
-                    values = values & {_physical_key_value(equality, kind)}
+                if equality is not None and literal is not None:
+                    values = values & {_physical_key_value(equality.values[0], kind)}
                 if ranges != []:
                     # Keep a contradiction from any earlier field, while still
-                    # validating eligible members on later fields.
+                    # planning the remaining fixed key fields.
                     ranges = []
                     for value in sorted(values):
                         bound = sp.KeyBound((*prefix, points[value]))
@@ -982,12 +967,13 @@ class SpiralDBTable:
         Raises:
             ValueError: If ``where`` holds anything else, or a range of a column whose
                 type takes none.
-            TypeError: If a membership contains NaN or negative zero.
+            TypeError: If a literal does not fit its stored type exactly, or a
+                membership contains NaN or negative zero.
         """
-        terms = _scan_terms(where)
         connector = self._connector
         table = self._at(asof)
         reading = self._reading(table)
+        terms = _scan_terms(where, reading.found)
         key_columns = self.key_columns
         key_ranges, handled = _key_point_ranges(terms, key_columns, reading.found)
         if key_ranges == []:
@@ -995,29 +981,27 @@ class SpiralDBTable:
         terms = [
             term
             for term in terms
-            if term.operator != "is_in" or term.path.column not in handled
+            if term.operator != "is_in" or term.column not in handled
         ]
         wanted: list[str] | None = None
         scanned: list[str] | None = None
         if columns is not None:
-            needed = set(columns) | {t.path.column for t in terms}
+            needed = set(columns) | {t.column for t in terms}
             wanted = [n for n in reading.found.names if n in set(columns)]
             scanned = [n for n in reading.found.names if n in needed]
             reading = reading.projected(scanned)
         predicates: list[Any] = []
         membership_budget = max(0, _MAX_SCAN_COMPARISONS - 2 * len(terms))
         pushed_comparisons = sum(term.operator != "is_in" for term in terms)
-        fallback_bounds: dict[str, tuple[Any, Any]] = {}
+        fallback_bounds: dict[str, tuple[tuple[Any, Any], tuple[Any, Any]]] = {}
         # Every equality compared here, in the order given: two of one column both hold.
         local: list[tuple[str, object]] = []
         local_memberships: list[tuple[str, pa.Array[Any]]] = []
         for term in terms:
-            column, value = term.path.column, term.value
+            column, values, literals = term.column, term.values, term.literals
             column_type = reading.found.field(column).type
             if term.operator == "is_in":
-                assert isinstance(value, tuple) and value
-                if len(value) <= membership_budget:
-                    literals = [_literal(member, column_type) for member in value]
+                if len(values) <= membership_budget:
                     if all(literal is not None for literal in literals):
                         field = sp.column(column)
                         predicates.append(
@@ -1025,49 +1009,44 @@ class SpiralDBTable:
                                 [sp.eq(field, literal) for literal in literals], sp.or_
                             )
                         )
-                        membership_budget -= len(value)
-                        pushed_comparisons += len(value)
+                        membership_budget -= len(values)
+                        pushed_comparisons += len(values)
                         continue
                 local_memberships.append(
                     (
                         column,
-                        _membership_values(value, reading.schema.field(column).type),
+                        _membership_values(values, reading.schema.field(column).type),
                     )
                 )
                 if column in key_columns and is_range_type(column_type):
-                    ordered = cast("tuple[Any, ...]", value)
-                    low, high = min(ordered), max(ordered)
+                    ordered = [
+                        (_physical_key_value(member, column_type), literal)
+                        for member, literal in zip(values, literals, strict=True)
+                    ]
+                    low = min(ordered, key=lambda item: item[0])
+                    high = max(ordered, key=lambda item: item[0])
                     if column in fallback_bounds:
                         previous_low, previous_high = fallback_bounds[column]
-                        low, high = max(low, previous_low), min(high, previous_high)
+                        low = max(low, previous_low, key=lambda item: item[0])
+                        high = min(high, previous_high, key=lambda item: item[0])
                     fallback_bounds[column] = low, high
                 continue
-            if term.operator != EQUALS:
+            (literal,) = literals
+            if term.operator in _COMPARE:
                 predicates.append(
-                    _range_predicate(column, term.operator, value, column_type)
+                    getattr(sp, _COMPARE[term.operator])(sp.column(column), literal)
                 )
-                continue
-            literal = _literal(value, column_type)
-            if literal is None and pa.types.is_float32(column_type):
-                # No float32 is exactly this value. The SDK would round it, so 0.1 would
-                # match the float32 nearest to it; a comparison of the values does not.
-                return
-            if literal is None:
-                local.append((column, value))
-                continue
-            predicates.append(sp.eq(sp.column(column), literal))
+            elif literal is None:
+                local.append((column, values[0]))
+            else:
+                predicates.append(sp.eq(sp.column(column), literal))
         # The bounds only narrow the candidate scan. Skip them if the required
         # comparisons already use the budget, and still check every membership locally.
         for column, (low, high) in fallback_bounds.items():
             if pushed_comparisons + 2 > _MAX_SCAN_COMPARISONS:
                 break
-            column_type = reading.found.field(column).type
-            predicates.extend(
-                (
-                    _range_predicate(column, ">=", low, column_type),
-                    _range_predicate(column, "<=", high, column_type),
-                )
-            )
+            field = sp.column(column)
+            predicates.extend((sp.gte(field, low[1]), sp.lte(field, high[1])))
             pushed_comparisons += 2
         predicate = _balanced_predicate(predicates, sp.and_)
         has_local = bool(local or local_memberships)

@@ -829,10 +829,7 @@ def _range_endpoint(
             raise SpiralError(
                 "range endpoint literal type differs from the primary key"
             )
-        value = item.value
-        if pa.types.is_temporal(kind):
-            value = _physical_key_array(pa.array([value], type=kind))[0].as_py()
-        counts.append(value)
+        counts.append(item.value)
     search = bisect_left if start == bound.inclusive else bisect_right
     return search(keys, tuple(counts), key=lambda row: row[: len(values)])
 
@@ -886,12 +883,11 @@ def literal(value: Any, type: Any = None) -> _Literal:
     """Stand in for ``spiral.literal`` (``literal``): an explicit scalar type."""
     if type is None or pa.types.is_large_string(type) or pa.types.is_large_binary(type):
         raise TypeError(f"unsupported literal Arrow type {type}")
-    if pa.types.is_timestamp(type):
-        scalar = pa.scalar(value, type)
-        # Kept as its integer count, never a Python value: an instant at either end of
-        # a count (year 1 east of UTC, the ends of timestamp[ns]) has no datetime or
-        # pandas Timestamp in its zone. The scan reads the count as the same type.
-        return _Literal(scalar.value, type)
+    if pa.types.is_temporal(type):
+        # Keep physical counts, including off-midnight date64 literals and
+        # timestamp counts outside the Python datetime range.
+        scalar = _physical_key_array(pa.array([value], type=type))[0]
+        return _Literal(scalar.as_py(), type)
     if (
         pa.types.is_floating(type)
         and isinstance(value, int)
