@@ -4270,12 +4270,21 @@ def test_a_sync_observer_failure_ends_the_held_tail(
         assert sorted(_values(table, "id")) == [0, 1, 2]
 
 
-def test_sync_crash_observer_recovery_uses_the_active_output_prefetch(
-    stored: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("orchestrator", "failing_hook"),
+    [("sync", "crash"), ("async", "crash"), ("async", "node_end")],
+)
+def test_record_write_failure_recovery_reuses_fetched_output_hashes(
+    stored: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    orchestrator: str,
+    failing_hook: str,
 ) -> None:
     """Recover valid siblings with the batch digests when the service goes offline."""
     from collections.abc import Sequence
 
+    from orcapod.core.nodes import function_node
     from orcapod.core.nodes.function_node import FunctionJobNode
     from orcapod.core.sources import spiraldb_entries
     from orcapod.databases import DeltaTableDatabase
@@ -4284,11 +4293,16 @@ def test_sync_crash_observer_recovery_uses_the_active_output_prefetch(
     entries = _entries(_table(_source()), "vector")
     calls: list[int] = []
     writes: list[int] = []
+    ends: list[int] = []
     crashes: list[int] = []
+    node_ends: list[str] = []
+    sends: list[int] = []
     fetches: list[int] = []
     job = _picking_job(tmp_path, entries, calls)
     original = OrcapodDatabaseWriteError(("pipeline-records",))
     unavailable = False
+    asynchronous = orchestrator == "async"
+    crash_row = 1 if asynchronous else 0
     fetch = spiraldb_entries._fetch  # pyright: ignore[reportPrivateUsage]
     add_record = FunctionJobNode._add_pipeline_record  # pyright: ignore[reportPrivateUsage]
 
@@ -4311,7 +4325,12 @@ def test_sync_crash_observer_recovery_uses_the_active_output_prefetch(
         add_record(self, tag, *args, **kwargs)
 
     class Observer(_Events):
-        """Bring the entry service down during the first cleanup crash report."""
+        """Bring the entry service down during the selected cleanup callback."""
+
+        def on_data_end(self, node: str, tag: Any, *args: Any, **kwargs: Any) -> None:
+            """Track the async end callback before the first failed record."""
+            if node == "pick":
+                ends.append(tag.as_dict()["id"])
 
         def on_data_crash(self, node: str, tag: Any, *args: Any, **kwargs: Any) -> None:
             """Fail cleanup for the first row while tracking every crash report."""
@@ -4319,19 +4338,63 @@ def test_sync_crash_observer_recovery_uses_the_active_output_prefetch(
             if node == "pick":
                 row = tag.as_dict()["id"]
                 crashes.append(row)
-                if row == 0:
+                if failing_hook == "crash" and row == crash_row:
                     unavailable = True
                     raise RuntimeError("cleanup crash observer failed")
+
+        def on_node_end(self, node: str, *args: Any, **kwargs: Any) -> None:
+            """Optionally fail after the async node has reported the crashes."""
+            nonlocal unavailable
+            if node == "pick":
+                node_ends.append(node)
+                if failing_hook == "node_end":
+                    unavailable = True
+                    raise RuntimeError("cleanup node-end observer failed")
+
+    if asynchronous:
+        execute = FunctionJobNode.async_execute
+
+        class TraceWriter:
+            """Capture each send attempt by the producer."""
+
+            def __init__(self, writer: Any) -> None:
+                self.writer = writer
+
+            async def send(self, item: Any) -> None:
+                """Track the send before invoking the real channel."""
+                sends.append(item[0].as_dict()["id"])
+                await self.writer.send(item)
+
+            async def close(self) -> None:
+                """Close the actual output channel."""
+                await self.writer.close()
+
+        async def trace_output(
+            self: FunctionJobNode, inputs: Any, output: Any, **kwargs: Any
+        ) -> None:
+            """Wrap the async producer's output."""
+            await execute(self, inputs, TraceWriter(output), **kwargs)
+
+        async def grouped(reader: Any, first: Any) -> list[Any]:
+            """Ensure the whole batch is held and row zero is recorded first."""
+            batch = [first, await reader.receive(), await reader.receive()]
+            return sorted(batch, key=lambda row: row[0].as_dict()["id"])
+
+        monkeypatch.setattr(FunctionJobNode, "async_execute", trace_output)
+        monkeypatch.setattr(function_node, "_with_waiting_rows", grouped)
 
     # Unknown sign-in keeps the three digests only in the active prefetch.
     monkeypatch.setattr(spiraldb_entries, "sign_in_scope", lambda: None)
     monkeypatch.setattr(spiraldb_entries, "_fetch", fetch_entries)
     monkeypatch.setattr(FunctionJobNode, "_add_pipeline_record", record)
     with pytest.raises(OrcapodDatabaseWriteError) as raised:
-        _run_observed(job, "sync", "continue", Observer())
+        _run_observed(job, orchestrator, "continue", Observer())
     assert raised.value is original
-    assert calls == [0, 1, 2]
-    assert crashes == [0, 1, 2]
+    assert sorted(calls) == [0, 1, 2]
+    assert ends == ([0] if asynchronous else [])
+    assert sorted(crashes) == list(range(crash_row, 3))
+    assert node_ends == ["pick"]
+    assert sends == []
 
     # A fresh handle can see only the sibling records committed after recovery.
     store = DeltaTableDatabase(tmp_path / "db")

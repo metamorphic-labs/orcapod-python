@@ -5779,6 +5779,20 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 # reported once its result is hashed, before recording: the end
                 # events held meanwhile, by correlation key.
                 outputs_fetch = self._outputs_fetch()
+                # Keep fetched hash outcomes with the node's pending rows. The
+                # record task's prefetch can close before node cleanup runs.
+                result_hashes: dict[bytes, ContentHash | Exception] = {}
+
+                def take_result_hash(
+                    key: bytes, output_data: DataProtocol
+                ) -> ContentHash:
+                    """Consume a saved outcome, or hash a result that was never prefetched."""
+                    outcome = result_hashes.pop(key, None)
+                    if isinstance(outcome, Exception):
+                        raise outcome
+                    if outcome is not None:
+                        return outcome
+                    return output_data.content_hash()
 
                 def write_result_record(
                     key: bytes,
@@ -5822,17 +5836,19 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         for key, (_, _, out, _) in held_ends.items()
                         if key in input_store
                     ]
+                    unhashed = [out for key, out in pending if key not in result_hashes]
                     with contextlib.ExitStack() as prefetch:
-                        with keep_run_error(
-                            error, "Prefetching held rows", interrupted=True
-                        ):
-                            _ = prefetch.enter_context(
-                                prefetched_rows(
-                                    [out for _, out in pending],
-                                    self.data_context.type_converter,
-                                    self.data_context.semantic_hasher,
+                        if unhashed:
+                            with keep_run_error(
+                                error, "Prefetching held rows", interrupted=True
+                            ):
+                                _ = prefetch.enter_context(
+                                    prefetched_rows(
+                                        unhashed,
+                                        self.data_context.type_converter,
+                                        self.data_context.semantic_hasher,
+                                    )
                                 )
-                            )
                         for key, out in pending:
                             original_tag, inp, instance = input_store.pop(key)
                             with keep_run_error(
@@ -5841,7 +5857,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                                 interrupted=True,
                             ):
                                 try:
-                                    output_hash = out.content_hash()
+                                    output_hash = take_result_hash(key, out)
                                 except SpiralDBEntryMissingError:
                                     continue
                                 write_result_record(
@@ -6066,7 +6082,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         else (original_tag, input_data)
                     )
                     try:
-                        output_hash = output_data.content_hash()
+                        output_hash = take_result_hash(correlation_key, output_data)
                     except Exception as exc:
                         # A result that names a missing entry: a failed row under
                         # the row failure policy, as on the sync path; any other
@@ -6141,6 +6157,16 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                             self.data_context.type_converter,
                             self.data_context.semantic_hasher,
                         ):
+                            # Save the whole batch before any record write or observer
+                            # can fail. Report hash errors in the original row order.
+                            for batch_tag, batch_data in batch:
+                                key = cast(
+                                    bytes, batch_tag.get_meta_value(_TAG_NODE_INPUT_REF)
+                                )
+                                try:
+                                    result_hashes[key] = batch_data.content_hash()
+                                except Exception as exc:
+                                    result_hashes[key] = exc
                             for batch_tag, batch_data in batch:
                                 await record_one(batch_tag, batch_data)
 
