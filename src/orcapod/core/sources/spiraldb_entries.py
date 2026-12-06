@@ -727,6 +727,52 @@ _Outcome = ContentHash | str | Exception
 error fetching it raised."""
 
 
+class RetainedOutputHashes:
+    """Keep output entry hash outcomes available to a node's failure recovery."""
+
+    def __init__(self) -> None:
+        self.pid = os.getpid()
+        self.outcomes: dict[_EntryKey, _Outcome] = {}
+
+    def remember(self, key: _EntryKey, outcome: _Outcome) -> None:
+        """Keep a successful outcome across later transient read errors."""
+        previous = self.outcomes.get(key)
+        if previous is None or isinstance(previous, Exception):
+            self.outcomes[key] = outcome
+
+    @contextmanager
+    def active(self, *, recovering: bool = False) -> Iterator[None]:
+        """Capture digests, or reuse them and permit only grouped recovery reads."""
+        opened = [True]
+        token = _OUTPUT_HASHES.set(_OutputHashContext(self, recovering, opened))
+        try:
+            yield
+        finally:
+            opened[0] = False
+            _OUTPUT_HASHES.reset(token)
+
+
+class _OutputHashContext(NamedTuple):
+    """The node's retained output hashes and the current operation's read policy."""
+
+    retained: RetainedOutputHashes
+    recovering: bool
+    opened: list[bool]
+
+
+_OUTPUT_HASHES: ContextVar[_OutputHashContext | None] = ContextVar(
+    "orcapod_retained_output_hashes", default=None
+)
+
+
+def _output_hash_context() -> _OutputHashContext | None:
+    """Return a live retention scope belonging to this process."""
+    active = _OUTPUT_HASHES.get()
+    if active is not None and active.opened[0] and active.retained.pid == os.getpid():
+        return active
+    return None
+
+
 class _Batch(NamedTuple):
     """The outcomes fetched for a batch, and what they hold for: the sign-in they were
     fetched under, the process that fetched them, and whether the block is still open
@@ -813,28 +859,51 @@ def prefetched_entries(entries: Iterable[SpiralDBEntry]) -> Iterator[None]:
     # ``entries`` is consumed leaves the child a batch that serves it nothing.
     pid = os.getpid()
     sign_in = sign_in_scope()
+    retained = _output_hash_context()
     batch: dict[SpiralDBEntry, _Outcome] = dict(_batch_outcomes(sign_in))
     todo: list[SpiralDBEntry] = []
-    for entry in dict.fromkeys(entries):
-        if entry in batch:
-            continue
-        known = None if sign_in is None else _CACHE.known(_entry_key(entry, sign_in))
+    requested = dict.fromkeys(entries)
+    for entry in requested:
+        key = _entry_key(entry, sign_in)
+        known = batch.get(entry)
+        if (
+            retained is not None
+            and retained.recovering
+            and (known is None or isinstance(known, Exception))
+        ):
+            known = retained.retained.outcomes.get(key, known)
+        if known is None and sign_in is not None:
+            known = _CACHE.known(key)
         if known is None:
             todo.append(entry)
         else:
             batch[entry] = known
-    if todo:
-        publish = None if sign_in is None else _publisher(sign_in)
+    try:
+        if todo:
+            publish = None if sign_in is None else _publisher(sign_in)
 
-        def found(entry: SpiralDBEntry, fetched: _Fetched) -> None:
-            batch[entry] = fetched.known
-            if publish is not None:
-                _ = publish(entry, fetched)
+            def found(entry: SpiralDBEntry, fetched: _Fetched) -> None:
+                batch[entry] = fetched.known
+                if publish is not None:
+                    _ = publish(entry, fetched)
 
-        def failed(entry: SpiralDBEntry, exc: Exception) -> None:
-            _ = batch.setdefault(entry, _detached(exc))
+            def failed(entry: SpiralDBEntry, exc: Exception) -> None:
+                _ = batch.setdefault(entry, _detached(exc))
 
-        _fetch(todo, None, found, failed=failed)
+            try:
+                _fetch(todo, None, found, failed=failed)
+            except Exception as exc:
+                if retained is None:
+                    raise
+                for entry in todo:
+                    failed(entry, exc)
+                if not retained.recovering:
+                    raise
+    finally:
+        if retained is not None:
+            for entry in requested:
+                if entry in batch:
+                    retained.retained.remember(_entry_key(entry, sign_in), batch[entry])
     is_open = [True]
     token = _BATCH.set(_Batch(sign_in, batch, pid, is_open))
     try:
@@ -881,17 +950,30 @@ def cached_content_hash(entry: SpiralDBEntry) -> ContentHash:
             has no column of its name.
     """
     sign_in = sign_in_scope()
+    retained = _output_hash_context()
+    key = _entry_key(entry, sign_in)
     known: _Outcome | None = _batch_outcomes(sign_in).get(entry)
+    if (
+        retained is not None
+        and retained.recovering
+        and (known is None or isinstance(known, Exception))
+    ):
+        known = retained.retained.outcomes.get(key, known)
     if known is None:
-        key = None if sign_in is None else _entry_key(entry, sign_in)
-        known = None if key is None else _CACHE.known(key)
+        known = None if sign_in is None else _CACHE.known(key)
         if known is None:
+            if retained is not None and retained.recovering:
+                raise RuntimeError(
+                    "The SpiralDB entry hash is unavailable during recovery"
+                )
             known = _one(
                 entry,
                 None,
                 digest=True,
                 publish=None if sign_in is None else _publisher(sign_in),
             ).known
+    if retained is not None:
+        retained.retained.remember(key, known)
     if isinstance(known, Exception):
         raise _fresh(known)
     if isinstance(known, str):

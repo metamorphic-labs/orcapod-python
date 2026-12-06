@@ -2569,17 +2569,29 @@ def test_a_fetching_output_is_committed_at_the_configured_row_interval(
     assert committed == [[], [0], [0, 1]]
 
 
-def test_an_interrupted_output_batch_keeps_earlier_pipeline_records(
-    stored: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("commit_every_rows", [1, 10])
+def test_raw_interruption_commits_only_submitted_pipeline_records(
+    stored: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    commit_every_rows: int,
 ) -> None:
     """Read committed records through a fresh handle after an interrupted batch."""
     from orcapod.core.nodes.function_node import FunctionJobNode
+    from orcapod.core.sources import spiraldb_entries
     from orcapod.databases import DeltaTableDatabase
 
     entries = _entries(_table(_source()), "vector")
     job = _picking_job(tmp_path, entries, [])
     original = FunctionJobNode._process_data_internal  # pyright: ignore[reportPrivateUsage]
+    fetch = spiraldb_entries._fetch  # pyright: ignore[reportPrivateUsage]
     stop = KeyboardInterrupt("synthetic interruption")
+    fetches: list[int] = []
+
+    def fetch_entries(batch: Any, *args: Any, **kwargs: Any) -> None:
+        """Count any entry reads attempted before or during interruption."""
+        fetches.append(len(batch))
+        fetch(batch, *args, **kwargs)
 
     def interrupt(self: Any, tag: Any, data: Any, **kwargs: Any) -> Any:
         """Interrupt the third computation while earlier results are still held."""
@@ -2588,20 +2600,23 @@ def test_an_interrupted_output_batch_keeps_earlier_pipeline_records(
         return original(self, tag, data, **kwargs)
 
     monkeypatch.setattr(FunctionJobNode, "_process_data_internal", interrupt)
+    monkeypatch.setattr(spiraldb_entries, "sign_in_scope", lambda: None)
+    monkeypatch.setattr(spiraldb_entries, "_fetch", fetch_entries)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         with pytest.raises(KeyboardInterrupt) as raised:
-            job.run(commit_every_rows=10)
+            job.run(commit_every_rows=commit_every_rows)
     assert raised.value is stop
     store = DeltaTableDatabase(tmp_path / "db")
-    (path,) = [
-        p
-        for p in store.list_table_paths()
-        if p[1] == "pick" and p[-1].startswith("pdb")
+    committed = [
+        row
+        for path in store.list_table_paths()
+        if path[1] == "pick" and path[-1].startswith("pdb")
+        if (table := store.get_all_records(path)) is not None
+        for row in _values(table, "id")
     ]
-    table = store.get_all_records(path)
-    assert table is not None
-    assert sorted(_values(table, "id")) == [0, 1]
+    assert sorted(committed) == ([0, 1] if commit_every_rows == 1 else [])
+    assert fetches == ([1, 1] if commit_every_rows == 1 else [])
 
 
 @pytest.mark.parametrize("observer_error", [RuntimeError, KeyboardInterrupt])
@@ -2617,18 +2632,11 @@ def test_interrupted_batch_records_prior_rows_if_an_end_observer_fails(
 
     entries = _entries(_table(_source()), "vector")
     job = _picking_job(tmp_path, entries, [])
-    process = FunctionJobNode._process_data_internal  # pyright: ignore[reportPrivateUsage]
     write = FunctionJobNode._write_pipeline_record  # pyright: ignore[reportPrivateUsage]
     original = KeyboardInterrupt("third row interrupted")
     ended: list[int] = []
     written: list[int] = []
     writes_seen_at_end: list[list[int]] = []
-
-    def interrupt(self: Any, tag: Any, data: Any, **kwargs: Any) -> Any:
-        """Interrupt computation so the observer runs during cleanup."""
-        if tag.as_dict()["id"] == 2:
-            raise original
-        return process(self, tag, data, **kwargs)
 
     def record(self: FunctionJobNode, key: bytes, table: pa.Table, *args: Any) -> None:
         """Track queued writes; a fresh database later verifies the commit."""
@@ -2637,6 +2645,11 @@ def test_interrupted_batch_records_prior_rows_if_an_end_observer_fails(
 
     class Observer(_Events):
         """Record submission order and fail on the first row's end."""
+
+        def on_data_start(self, label: str, tag: Any, data: Any) -> None:
+            """Interrupt at an observer hook while two completed rows are held."""
+            if label == "pick" and tag.as_dict()["id"] == 2:
+                raise original
 
         def on_data_end(self, label: str, tag: Any, *args: Any, **kwargs: Any) -> None:
             """Observe queued records before failing during interruption cleanup."""
@@ -2647,7 +2660,6 @@ def test_interrupted_batch_records_prior_rows_if_an_end_observer_fails(
                 if row_id == 0:
                     raise observer_error("observer failed during cleanup")
 
-    monkeypatch.setattr(FunctionJobNode, "_process_data_internal", interrupt)
     monkeypatch.setattr(FunctionJobNode, "_write_pipeline_record", record)
     with pytest.raises(KeyboardInterrupt) as raised:
         job.run(commit_every_rows=10, observer=Observer())
@@ -4272,7 +4284,14 @@ def test_a_sync_observer_failure_ends_the_held_tail(
 
 @pytest.mark.parametrize(
     ("orchestrator", "failing_hook"),
-    [("sync", "crash"), ("async", "crash"), ("async", "node_end")],
+    [
+        ("sync", "crash"),
+        ("sync", "node_end"),
+        ("async", "crash"),
+        ("async", "node_end"),
+        ("async", "queued"),
+        ("async", "queued-new"),
+    ],
 )
 def test_record_write_failure_recovery_reuses_fetched_output_hashes(
     stored: dict[str, Any],
@@ -4282,21 +4301,31 @@ def test_record_write_failure_recovery_reuses_fetched_output_hashes(
     failing_hook: str,
 ) -> None:
     """Recover valid siblings with the batch digests when the service goes offline."""
+    import asyncio
     from collections.abc import Sequence
 
+    from orcapod.channels import _ChannelWriter  # pyright: ignore[reportPrivateUsage]
     from orcapod.core.nodes import function_node
     from orcapod.core.nodes.function_node import FunctionJobNode
     from orcapod.core.sources import spiraldb_entries
     from orcapod.databases import DeltaTableDatabase
     from orcapod.errors import OrcapodDatabaseWriteError
 
-    entries = _entries(_table(_source()), "vector")
+    table = _table(_source())
+    entries = _entries(table, "vector")
+    queued = failing_hook in {"queued", "queued-new"}
+    if queued:
+        entries.append(
+            entries[1] if failing_hook == "queued" else _entries(table, "embeddings")[1]
+        )
+    row_ids = list(range(len(entries)))
     calls: list[int] = []
     writes: list[int] = []
     ends: list[int] = []
     crashes: list[int] = []
     node_ends: list[str] = []
     sends: list[int] = []
+    hashes: dict[int, ContentHash] = {}
     fetches: list[int] = []
     job = _picking_job(tmp_path, entries, calls)
     original = OrcapodDatabaseWriteError(("pipeline-records",))
@@ -4320,6 +4349,7 @@ def test_record_write_failure_recovery_reuses_fetched_output_hashes(
         if self.label == "pick":
             row = tag.as_dict()["id"]
             writes.append(row)
+            hashes[row] = kwargs["output_data_hash"]
             if row == 0:
                 raise original
         add_record(self, tag, *args, **kwargs)
@@ -4338,7 +4368,7 @@ def test_record_write_failure_recovery_reuses_fetched_output_hashes(
             if node == "pick":
                 row = tag.as_dict()["id"]
                 crashes.append(row)
-                if failing_hook == "crash" and row == crash_row:
+                if (failing_hook == "crash" or queued) and row == crash_row:
                     unavailable = True
                     raise RuntimeError("cleanup crash observer failed")
 
@@ -4352,6 +4382,7 @@ def test_record_write_failure_recovery_reuses_fetched_output_hashes(
                     raise RuntimeError("cleanup node-end observer failed")
 
     if asynchronous:
+        fourth_queued = asyncio.Event()
         execute = FunctionJobNode.async_execute
 
         class TraceWriter:
@@ -4375,11 +4406,26 @@ def test_record_write_failure_recovery_reuses_fetched_output_hashes(
             """Wrap the async producer's output."""
             await execute(self, inputs, TraceWriter(output), **kwargs)
 
+        send = _ChannelWriter.send
+
+        async def mark_fourth_queued(self: Any, item: Any) -> None:
+            """Signal when the fourth output is in the actual result channel."""
+            await send(self, item)
+            if isinstance(item, tuple) and len(item) == 2:
+                tag, data = item
+                if tag.as_dict().get("id") == 3 and "ref" in data:
+                    fourth_queued.set()
+
         async def grouped(reader: Any, first: Any) -> list[Any]:
             """Ensure the whole batch is held and row zero is recorded first."""
             batch = [first, await reader.receive(), await reader.receive()]
+            if queued:
+                await asyncio.wait_for(fourth_queued.wait(), timeout=5)
+                assert sorted(tag.as_dict()["id"] for tag, _ in batch) == [0, 1, 2]
             return sorted(batch, key=lambda row: row[0].as_dict()["id"])
 
+        if queued:
+            monkeypatch.setattr(_ChannelWriter, "send", mark_fourth_queued)
         monkeypatch.setattr(FunctionJobNode, "async_execute", trace_output)
         monkeypatch.setattr(function_node, "_with_waiting_rows", grouped)
 
@@ -4390,9 +4436,9 @@ def test_record_write_failure_recovery_reuses_fetched_output_hashes(
     with pytest.raises(OrcapodDatabaseWriteError) as raised:
         _run_observed(job, orchestrator, "continue", Observer())
     assert raised.value is original
-    assert sorted(calls) == [0, 1, 2]
+    assert sorted(calls) == row_ids
     assert ends == ([0] if asynchronous else [])
-    assert sorted(crashes) == list(range(crash_row, 3))
+    assert sorted(crashes) == row_ids[crash_row:]
     assert node_ends == ["pick"]
     assert sends == []
 
@@ -4409,9 +4455,111 @@ def test_record_write_failure_recovery_reuses_fetched_output_hashes(
         if (table := store.get_all_records(path)) is not None
         for row in _values(table, "id")
     ]
-    assert sorted(committed) == [1, 2]
-    assert writes == [0, 1, 2]
+    expected_writes = row_ids[:-1] if failing_hook == "queued-new" else row_ids
+    assert sorted(committed) == expected_writes[1:]
+    assert sorted(writes) == expected_writes
+    assert fetches == ([3, 1] if failing_hook == "queued-new" else [3])
+    if failing_hook == "queued":
+        # Row 3 shares the reference with row 1 but has a different scalar column.
+        assert hashes[1] != hashes[3]
+
+
+def test_async_cancellation_commits_only_submitted_pipeline_records(
+    stored: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancel a blocked producer after its first write and leave the held tail alone."""
+    import asyncio
+    from collections.abc import Sequence
+
+    from orcapod.core.nodes import function_node
+    from orcapod.core.nodes.function_node import FunctionJobNode
+    from orcapod.core.sources import spiraldb_entries
+    from orcapod.databases import DeltaTableDatabase
+    from orcapod.sources import DictSource
+
+    entries = _entries(_table(_source()), "vector")
+    calls: list[int] = []
+    writes: list[int] = []
+    sends: list[int] = []
+    fetches: list[int] = []
+    blocked = asyncio.Event()
+    never = asyncio.Event()
+    original = RuntimeError("sibling node failed")
+    job = _picking_job(tmp_path, entries, calls)
+    add_record = FunctionJobNode._add_pipeline_record  # pyright: ignore[reportPrivateUsage]
+    fetch = spiraldb_entries._fetch  # pyright: ignore[reportPrivateUsage]
+    execute = FunctionJobNode.async_execute
+
+    @function_pod(output_keys="result")
+    async def sibling(value: int) -> int:
+        """Fail the job only after the producer has submitted its first record."""
+        await asyncio.wait_for(blocked.wait(), timeout=5)
+        raise original
+
+    with job:
+        sibling.pod(DictSource([{"value": 9}]), label="sibling")
+
+    def fetch_entries(
+        batch: Sequence[SpiralDBEntry], *args: Any, **kwargs: Any
+    ) -> None:
+        """Count all entry reads, including any attempted during cancellation."""
+        fetches.append(len(batch))
+        fetch(batch, *args, **kwargs)
+
+    def record(self: FunctionJobNode, tag: Any, *args: Any, **kwargs: Any) -> None:
+        """Track the producer's pipeline submissions."""
+        if self.label == "pick":
+            writes.append(tag.as_dict()["id"])
+        add_record(self, tag, *args, **kwargs)
+
+    class BlockedWriter:
+        """Hold delivery until the sibling fails and cancels the producer."""
+
+        def __init__(self, writer: Any) -> None:
+            self.writer = writer
+
+        async def send(self, item: Any) -> None:
+            """Block the first producer send."""
+            sends.append(item[0].as_dict()["id"])
+            blocked.set()
+            await never.wait()
+
+        async def close(self) -> None:
+            """Close the real writer when cancellation unwinds the producer."""
+            await self.writer.close()
+
+    async def block_pick_delivery(
+        self: FunctionJobNode, inputs: Any, output: Any, **kwargs: Any
+    ) -> None:
+        """Block only the reference producer's output."""
+        writer = BlockedWriter(output) if self.label == "pick" else output
+        await execute(self, inputs, writer, **kwargs)
+
+    async def grouped(reader: Any, first: Any) -> list[Any]:
+        """Make all three computed outputs available to the record stage."""
+        batch = [first, await reader.receive(), await reader.receive()]
+        return sorted(batch, key=lambda row: row[0].as_dict()["id"])
+
+    monkeypatch.setattr(spiraldb_entries, "sign_in_scope", lambda: None)
+    monkeypatch.setattr(spiraldb_entries, "_fetch", fetch_entries)
+    monkeypatch.setattr(FunctionJobNode, "_add_pipeline_record", record)
+    monkeypatch.setattr(FunctionJobNode, "async_execute", block_pick_delivery)
+    monkeypatch.setattr(function_node, "_with_waiting_rows", grouped)
+    with pytest.raises(RuntimeError) as raised:
+        _run_observed(job, "async", "fail_fast", _Events())
+    assert raised.value is original
+    assert sorted(calls) == [0, 1, 2]
+    assert sends == writes == [0]
     assert fetches == [3]
+    store = DeltaTableDatabase(tmp_path / "db")
+    committed = [
+        row
+        for path in store.list_table_paths()
+        if path[1] == "pick" and path[-1].startswith("pdb")
+        if (table := store.get_all_records(path)) is not None
+        for row in _values(table, "id")
+    ]
+    assert committed == [0]
 
 
 @pytest.mark.parametrize("orchestrator", ["sync", "async"])
