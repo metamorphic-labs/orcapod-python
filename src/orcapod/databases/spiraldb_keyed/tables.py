@@ -61,7 +61,7 @@ import orcapod.databases.spiral_database_codec as codec
 import orcapod.databases.spiraldb_keyed.identity as identity
 from orcapod.databases.spiraldb_keyed.identity import SpiralTableCollisionError
 from orcapod.databases.store_table_names import require_store_path_domain
-from orcapod.errors import InputValidationError
+from orcapod.errors import InputValidationError, SpiralDBWritePermissionError
 from orcapod.logical_types.canonical_form import (
     EXTENSION_METADATA_KEY,
     EXTENSION_NAME_KEY,
@@ -77,6 +77,14 @@ DATA_CONTEXT_COLUMN = constants.DATA_CONTEXT_COL
 
 _HOLDS_ROWS = "orcapod.holds_rows"
 logger = logging.getLogger(__name__)
+
+
+def _sdk_error_message(error: BaseException) -> str | None:
+    """Read a message for classification without masking the SDK error."""
+    try:
+        return str(error)
+    except Exception:  # noqa: BLE001  # an unprintable error cannot be classified
+        return None
 
 
 @dataclass
@@ -1272,6 +1280,23 @@ class SpiralDBTables:
         assert state is not None  # ``write`` runs in a scope
         state.acquire_lock()
 
+    @contextmanager
+    def _write_call(self, doing: str) -> Iterator[None]:
+        """Translate the SDK's opaque 404 response to a keyed create or append."""
+        try:
+            with self._service_call(doing):
+                yield
+        except self._sdk.SpiralError as err:  # pyright: ignore[reportAny]
+            opaque_404 = "remote service returned an unknown error (status 404)"
+            if _sdk_error_message(err) not in (  # pyright: ignore[reportAny]
+                opaque_404,
+                f"Scandal:Internal (message: {opaque_404})",
+            ):
+                raise
+            raise SpiralDBWritePermissionError(
+                "The store refused the write (status 404); likely no write access to the database."
+            ) from err
+
     def _create_or_open(self, table_name: str) -> tuple[_KeyedTable, bool]:
         """The table at a computed name, created now if absent.
 
@@ -1294,10 +1319,10 @@ class SpiralDBTables:
             return table, False
         key = pa.schema([pa.field(codec.KEY_COLUMN, pa.large_binary(), nullable=False)])
         try:
-            with self._service_call(f"create {table_name}"):
+            with self._write_call(f"create {table_name}"):
                 created = self._create_table(table_name, key)
         except self._sdk.SpiralError as exc:  # pyright: ignore[reportAny]
-            if "status 409" not in str(exc):  # pyright: ignore[reportAny]
+            if "status 409" not in (_sdk_error_message(exc) or ""):  # pyright: ignore[reportAny]
                 raise
             # Made meanwhile: the caller compares it with what it judged.
         else:
@@ -1590,7 +1615,7 @@ class SpiralDBTables:
         _ = run.rows_by_table.pop(found.table_id, None)
         run.commits += 1  # odd while the append is in flight
         try:
-            with self._service_call("write a database table"):
+            with self._write_call("write a database table"):
                 _ = table.append(batch)
         except BaseException:
             # The service may hold the rows, some, or none: judged again next call.

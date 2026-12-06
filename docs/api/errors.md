@@ -132,6 +132,8 @@ These exceptions and warnings report storage, schema, and connector problems.
 
 ::: orcapod.errors.NullabilityRecordMismatchError
 
+::: orcapod.errors.SpiralDBWritePermissionError
+
 ::: orcapod.errors.SpiralDBWriteNotSupportedError
 
 ::: orcapod.errors.SpiralDBObserverNotSupportedError

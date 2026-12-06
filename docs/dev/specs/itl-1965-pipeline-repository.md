@@ -119,9 +119,9 @@ context. Listing and loading read only committed entries, including when the
 table has never been created. They perform no flush, table creation, or metadata
 write against repository storage. After a flush attempt, the writer withdraws
 its candidate from the pending queue if it is still there and checks committed
-storage for the outcome. Publishing the same job to the same name on the same
-repository instance restages a failed candidate with its original saved text
-and metadata. The table is created by the first successful insert.
+storage for the outcome. If a retry on the same repository instance restages
+a failed candidate, it reuses the original saved text and metadata. The table
+is created by the first successful insert.
 Reconstructing the job's own bindings follows `PipelineJob.load` and can create
 a missing local Delta directory (ITL-1967). Publish reads the
 highest version for the name, adds one row through the database protocol, and
@@ -137,10 +137,18 @@ If two independent queues accept the key before either commits, Delta Lake,
 SQLite, and the fake keyed SpiralDB backend keep the first committed row and
 skip the other. PostgreSQL uses the same commit-time rule with
 `ON CONFLICT DO NOTHING`. In the tested interleavings, the earlier version and
-entries under other names are preserved. After flushing, `publish` reads the
-committed row. If the saved text and job hash match, it returns the stored
-metadata. Otherwise it raises `PipelinePublicationConflictError` so the
-caller can publish again against the current version.
+entries under other names are preserved. If the add raises `ValueError` or
+the write reaches the flush step, `publish` checks the committed row at the
+chosen version. A matching job hash returns the stored metadata. A different
+job hash raises `PipelinePublicationConflictError` so the caller can publish
+again against the current version. If the add was refused and no row is
+committed at that version, `publish` raises the original error. After a
+failed readback, a retry also checks the original attempted version for a
+matching job hash if the latest publication's hash differs. If the add was
+refused and readback failed, the repository keeps the attempted version
+for verification and preserves any earlier accepted candidate. A retry that
+finds no matching committed row restages that candidate if present. Otherwise,
+it publishes using the new call's saved state, author, description, and timestamp.
 
 ## Shared saved-job format
 

@@ -16,6 +16,7 @@ from contextlib import nullcontext
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
@@ -38,6 +39,7 @@ from orcapod.errors import (
     InputValidationError,
     OrcapodDatabaseReadError,
     SideEffectLogDataContextError,
+    SpiralDBWritePermissionError,
     SpiralDBWriteNotSupportedError,
 )
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
@@ -125,6 +127,40 @@ def test_rows_round_trip() -> None:
     assert some is not None and set(some["a.b"].to_pylist()) == {1, 2}
     schema = db.get_table_schema(RESULT)
     assert schema is not None and schema.names == written.schema.names
+
+
+@pytest.mark.usefixtures("root")
+def test_generic_keyed_write_refusal_uses_database_wording() -> None:
+    refusal = fake.SpiralError("remote service returned an unknown error (status 404)")
+    with writable_connector() as connector:
+        database = ConnectorArrowDatabase(connector)
+        database.add_records(RESULT, rows(["one"]), "__record_id")
+        with (
+            patch.object(fake.FakeProject, "create_keyed_table", side_effect=refusal),
+            pytest.raises(
+                SpiralDBWritePermissionError, match="no write access to the database"
+            ) as raised,
+        ):
+            database.flush()
+    assert raised.value.__cause__ is refusal
+
+
+@pytest.mark.usefixtures("root")
+def test_unprintable_sdk_append_failure_preserves_original() -> None:
+    class Unprintable(fake.SpiralError):
+        def __str__(self) -> str:
+            raise RuntimeError("cannot format SDK error")
+
+    refusal = Unprintable()
+    with writable_connector() as connector:
+        database = ConnectorArrowDatabase(connector)
+        database.add_records(RESULT, rows(["one"]), "__record_id")
+        with (
+            patch.object(fake.FakeKeyedTable, "append", side_effect=refusal),
+            pytest.raises(fake.SpiralError) as raised,
+        ):
+            database.flush()
+    assert raised.value is refusal
 
 
 @pytest.mark.usefixtures("root")

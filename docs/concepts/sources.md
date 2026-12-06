@@ -741,9 +741,8 @@ rows in which every named column equals its value. Several conditions can be giv
 call, as keywords or as a mapping, or across chained calls:
 `readings.where(sensor_id=106, site_id=2)` and
 `readings.where(sensor_id=106).where(site_id=2)` are the same restriction, reading the
-same rows. The conditions are a `Condition` (`orcapod.types`): `where(...)` builds one with
-`Condition.of(...)`, which takes the same arguments, and a `Condition` built beforehand can be
-given instead (`readings.where(Condition.of(sensor_id=106, site_id=2))`). A source
+same rows. `where(...)` builds a `Condition` (`orcapod.types`) or accepts one built
+beforehand (`readings.where(Condition.of(sensor_id=106, site_id=2))`). A source
 restricted by a condition, a `limit=`, or both is **restricted**. Every source states its
 restriction through two read-only properties: `condition` (the empty `Condition` when it
 reads every row) and `row_limit` (`None` without a limit).
@@ -767,7 +766,7 @@ second_hour = readings.where(col("timestamp") >= hour, col("timestamp") < 2 * ho
 one_sensor = first_hour.where(sensor_id=106)  # a range and an equality
 ```
 
-Ranges and equalities all must hold, on one column or several, given in one call or across
+Ranges, equalities and memberships all must hold, on one column or several, given in one call or across
 chained calls in any order: the order never changes the rows, the condition or how it is
 saved. Ranges that cannot all hold are kept and read no row. A null meets no range. SpiralDB
 applies a range in the scan, so only the window's rows are transferred, and the row cap
@@ -775,8 +774,8 @@ counts them. A bound is checked as an equality value is: exactly of the column's
 (`int`, `datetime`, `date`), held exactly by its Arrow type (`-1` is refused for an unsigned
 column, a microsecond for `timestamp[s]`, a naive `datetime` for a zoned column), never
 converted, rounded or clamped. Ranges of strings, binary values, booleans and other
-unsupported types are refused, as are conditions such as `is_in`, null tests, `!=`,
-comparisons between columns, `|`, and `~`.
+unsupported types are refused. The source also refuses null tests, `!=`, comparisons
+between columns, `|` and negation of a comparison.
 
 Use `filter` for float ranges. Orcapod evaluates `filter` after the read, treating `0.0` and
 `-0.0` as equal and all NaNs as one value ordered after every number. `where` pushes the
@@ -829,14 +828,16 @@ explore = readings.where(sensor_id=106, site_id=2)
 # The pipeline: the same selection as a step, part of every downstream identity.
 kept = readings.filter(sensor_id=106, site_id=2)
 
-# Use a filter for conditions such as is_in that where cannot apply.
-late = readings.filter(col("timestamp") >= 1_000_000, col("sensor_id").is_in([106, 107]))
+# Restrict the read to several sensors and a time window.
+late = readings.where(col("sensor_id").is_in([106, 107]), col("timestamp") >= 1_000_000)
 ```
 
 A filter directly over a source reads every row the source reads (the whole table, or what
 the source's own `where` and `limit` select) and then filters them; its condition is never
-pushed into the source. `where` reads only the matching rows. On a large table, keep `where` on the source for speed and put the same
-`filter` in the pipeline for its identity: the rows are the same, and the restriction rules
+pushed into the source. `where` returns only matching rows. A pushed predicate can
+reduce transfer, while a locally checked membership can transfer nonmatching rows.
+For an equality that SpiralDB can push down on a large table, use `where` at the source and
+the same `filter` in the pipeline for its identity: the rows are the same, and the restriction rules
 above apply to the source. This holds for equalities on integer, string, bytes, bool, date and
 timestamp columns, on a source without a `limit`. With a `limit` it does not: the source
 reads the first rows that match the `where`, so the `filter` sees other rows than it would
@@ -914,6 +915,25 @@ print(Condition.of(day=day, started=started, recorded=recorded))
   `where()` with no condition. Everything else of the source is carried over: the pinned
   table version, `limit`, `max_rows`, the tags and data-tags, `tags_as_data`, the key
   columns, the source id and the label. The original source is not changed.
+- **Set membership.** Use `where(col("sensor_id").is_in([106, 107]))` to read rows
+  with any of the named values. You can combine membership with equalities, ranges or
+  other memberships. Mapping and keyword values can also be lists, tuples, sets or
+  frozensets, such as `where(sensor_id=[106, 107])`. The collection must contain at least
+  one value and cannot contain `None`. The equality type and exactness rules apply to every
+  member. Duplicate values and value order have no effect on the selected rows or how
+  the membership is displayed or saved. On the leading primary-key column, or on a
+  later key column with an equality on every preceding key column, Orcapod sends sorted
+  exact point ranges in one scan at every list size. Other pushed predicates still apply.
+  Float keys and prefixes containing float keys use the existing scan filters while
+  signed-zero behavior in point ranges remains unverified. For other memberships,
+  Orcapod can send a balanced OR of equalities, with a shared budget of up to 512
+  membership equalities. For larger memberships or literals the SDK cannot represent,
+  such as `float16` values, Orcapod checks membership locally before applying the limit.
+  On an integer, timestamp or date key, it can also push the range from the least to
+  greatest member into the scan.
+  A wide range can transfer many nonmatching rows. When a locally checked membership
+  has no usable range or other pushed predicate, the source may scan the entire table.
+  `max_rows` caps matching output rows. It does not cap the rows SpiralDB transfers.
 - **Exact values.** An integer column takes a Python `int`, a float column takes a Python
   `float`, a date column takes a `datetime.date`, and a timestamp column takes a
   `datetime.datetime`. A float column without a logical type also takes a Python `int`.
@@ -923,10 +943,11 @@ print(Condition.of(day=day, started=started, recorded=recorded))
   call if the column's Arrow type cannot hold the value exactly. For example, on a
   `float32` column, `where(x=0.5)` is valid and `where(x=0.1)` raises. ITL-1480 tracks
   revisiting this refusal. Lists and structs take no condition.
-- **The table system's equality.** Each condition is sent to SpiralDB as `column == value`,
-  and which rows it selects is SpiralDB's own equality, not Orcapod's. For a float column,
+- **The table system's equality.** Each equality or membership value uses SpiralDB's
+  own equality. For a float column,
   `0.0` does not select the `-0.0` rows (seen on the service, not documented by it). An
-  equality to `-0.0` or a NaN raises `TypeError` for now and points to `filter`. SpiralDB matches
+  equality or membership containing `-0.0` or a NaN raises `TypeError` and points to
+  `filter`. SpiralDB matches
   them by their bits, while Orcapod counts `-0.0` equal to `0.0` and NaN equal to NaN, so
   the rows read would depend on which of two equal values a condition kept. ITL-1480 tracks
   revisiting the float refusals. SpiralDB cannot compare a `float16` column, so Orcapod reads the rows the

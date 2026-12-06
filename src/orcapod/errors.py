@@ -739,6 +739,10 @@ class TableSchemaError(ValueError):
         super().__init__(_in_table(f"table schema: {reason}", table))
 
 
+class SpiralDBWritePermissionError(PermissionError):
+    """SpiralDB refused a keyed create or append, suggesting missing write access."""
+
+
 class SpiralDBWriteNotSupportedError(NotImplementedError):
     """A plain SpiralDB connector was asked to write: it only reads (ITL-1186).
 

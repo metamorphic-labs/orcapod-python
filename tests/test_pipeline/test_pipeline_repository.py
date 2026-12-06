@@ -12,8 +12,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+import pyarrow as pa
 import pytest
 
 from orcapod import (
@@ -31,8 +32,9 @@ from orcapod.databases import (
     SpiralDBKeyedConnector,
     SQLiteConnector,
 )
-from orcapod.pipeline.repository import PIPELINE_JSON_HASH_LABEL
-from orcapod.pipeline.serialization import LoadStatus
+from orcapod.errors import SpiralDBWritePermissionError
+from orcapod.pipeline.repository import PIPELINE_JSON_HASH_LABEL, _publication_hash
+from orcapod.pipeline.serialization import LoadStatus, reuse_repository_database
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.sources import DictSource
 from tests.test_databases import fake_spiral_sdk
@@ -218,6 +220,127 @@ def test_load_source_only_matches_file_loader_for_latest_and_pinned_versions(
             expected = job.nodes[label].as_source().as_table(all_info=True)
             assert actual.num_rows == expected.num_rows > 0
             assert actual.equals(expected.sort_by("trial"), check_metadata=True)
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+@pytest.mark.parametrize(
+    ("binding", "missing"),
+    [
+        ("same_dataset", None),
+        ("same_result_dataset", None),
+        ("other_dataset", "database"),
+        ("other_result_dataset", "result_database"),
+        ("other_table_root", "database"),
+        ("missing_dataset", "database"),
+    ],
+)
+def test_load_reuses_only_matching_connector_bindings(
+    tmp_path: Path, read_only: bool, binding: str, missing: str | None
+) -> None:
+    with (
+        fake_spiral_sdk.install(tmp_path),
+        SpiralDBKeyedConnector("p", "pipelines", writable=True) as writer,
+        SpiralDBKeyedConnector("p", "pipelines", writable=True) as reader,
+        SpiralDBKeyedConnector("p", "other", writable=True) as other,
+    ):
+        common_database = ConnectorArrowDatabase(writer)
+        other_database = ConnectorArrowDatabase(other)
+        database = {
+            "other_dataset": other_database,
+            "other_table_root": common_database.at("other"),
+        }.get(binding, common_database)
+        result_database = {
+            "same_result_dataset": common_database,
+            "other_result_dataset": other_database,
+        }.get(binding)
+        job = _run_job("daily", database, 10, result_database=result_database)
+        publisher = PipelineRepository(common_database)
+        if binding == "missing_dataset":
+            config = common_database.to_config()
+            del config["connector"]["dataset"]
+            with patch.object(common_database, "to_config", return_value=config):
+                _ = publisher.publish(job)
+        else:
+            _ = publisher.publish(job)
+
+        repository = PipelineRepository(ConnectorArrowDatabase(reader))
+        if missing:
+            with pytest.raises(
+                ValueError, match="a database connector is not rebuilt from a saved job"
+            ) as error:
+                repository.load("daily", read_only=read_only)
+            assert f"pass {missing}=" in str(error.value)
+            if missing == "result_database":
+                assert "pass database=" not in str(error.value)
+
+        loaded = repository.load(
+            "daily",
+            read_only=read_only,
+            database=database if missing == "database" else None,
+            result_database=result_database if missing == "result_database" else None,
+        )
+        if isinstance(loaded, SourceOnlyPipelineJob):
+            assert read_only
+            table = loaded.nodes["total"].as_table().sort_by("trial")
+            assert table["total"].to_pylist() == [11, 12]
+        else:
+            assert not read_only
+            assert _totals(loaded) == [11, 12]
+
+        if binding == "same_dataset":
+            saved = tmp_path / "job.json"
+            job.save(saved)
+            with pytest.raises(ValueError, match="pass database="):
+                PipelineJob.load(saved, read_only=read_only)
+
+
+@pytest.mark.parametrize("difference", ["depth", "empty_overrides"])
+def test_same_spiral_scope_loads_with_equivalent_settings(
+    tmp_path: Path, difference: str
+) -> None:
+    with (
+        fake_spiral_sdk.install(tmp_path),
+        SpiralDBKeyedConnector("p", "d", writable=True) as writer,
+        SpiralDBKeyedConnector(
+            "p",
+            "d",
+            overrides={} if difference == "empty_overrides" else None,
+            writable=True,
+        ) as reader,
+    ):
+        write_db = ConnectorArrowDatabase(writer)
+        _ = PipelineRepository(write_db).publish(_run_job("daily", write_db, 10))
+        read_db = ConnectorArrowDatabase(
+            reader,
+            max_hierarchy_depth=20 if difference == "depth" else 10,
+        )
+        assert _totals(PipelineRepository(read_db).load("daily")) == [11, 12]
+
+
+def test_spiral_identity_changes_are_refused(tmp_path: Path) -> None:
+    with (
+        fake_spiral_sdk.install(tmp_path),
+        SpiralDBKeyedConnector("p", "d", writable=True) as reference,
+        SpiralDBKeyedConnector("q", "d", writable=True) as other_project,
+        SpiralDBKeyedConnector("p", "e", writable=True) as other_dataset,
+        SpiralDBKeyedConnector("p", "d", writable=False) as other_layout,
+        SpiralDBKeyedConnector(
+            "p",
+            "d",
+            overrides={"server.url": "https://different.invalid"},
+            writable=True,
+        ) as other_endpoint,
+    ):
+        database = ConnectorArrowDatabase(reference)
+        saved = database.to_config()
+        for different in (
+            ConnectorArrowDatabase(other_project),
+            ConnectorArrowDatabase(other_dataset),
+            ConnectorArrowDatabase(other_layout),
+            ConnectorArrowDatabase(other_endpoint),
+            database.at("different"),
+        ):
+            assert reuse_repository_database(saved, different) is None
 
 
 def test_read_only_rejects_non_object_result_database(tmp_path: Path) -> None:
@@ -476,12 +599,14 @@ def test_publication_names_and_prefixes_preserve_component_order(reverse: bool) 
 
 
 @pytest.mark.parametrize("overlap_at_flush", [False, True], ids=["add", "flush"])
+@pytest.mark.parametrize("same_job", [False, True], ids=["different-job", "same-job"])
 def test_overlapping_publications_of_one_name(
     open_repository_database: Callable[[], ArrowDatabaseProtocol],
     overlap_at_flush: bool,
+    same_job: bool,
 ) -> None:
     _check_overlapping_publications(
-        open_repository_database, overlap_at_flush=overlap_at_flush
+        open_repository_database, overlap_at_flush=overlap_at_flush, same_job=same_job
     )
 
 
@@ -489,6 +614,7 @@ def _check_overlapping_publications(
     open_repository_database: Callable[[], ArrowDatabaseProtocol],
     *,
     overlap_at_flush: bool,
+    same_job: bool = False,
 ) -> None:
     results = InMemoryArrowDatabase()
     first = PipelineRepository(open_repository_database())
@@ -497,18 +623,20 @@ def _check_overlapping_publications(
     original = first.publish(_run_job("daily", results, 10))
     unrelated = first.publish(_run_job("weekly", results, 20))
     first_update = _run_job("daily", results, 30)
-    second_update = _run_job("daily", results, 40)
+    second_update = first_update if same_job else _run_job("daily", results, 40)
     read_latest = second._latest
     flush_batch = second_database.flush_batch
     shared_queue = isinstance(second_database, InMemoryArrowDatabase)
     winner: PipelinePublication | None = None
 
-    def read_before_first_write(name: tuple[str, ...]) -> PipelinePublication | None:
+    def read_before_first_write(
+        name: tuple[str, ...], *, for_publish: bool
+    ) -> PipelinePublication | None:
         nonlocal winner
-        latest = read_latest(name)
+        latest = read_latest(name, for_publish=for_publish)
         assert latest == original
         if not overlap_at_flush:
-            winner = first.publish(first_update)
+            winner = first.publish(first_update, author="first")
         return latest
 
     def flush_after_first_write(path: tuple[str, ...]) -> None:
@@ -521,41 +649,45 @@ def _check_overlapping_publications(
                     ):
                         _ = first.publish(first_update)
                 else:
-                    winner = first.publish(first_update)
+                    winner = first.publish(first_update, author="first")
         flush_batch(path)
 
     with (
+        patch.object(
+            first_update, "_saved_text", return_value=first_update._saved_text()
+        ),
         patch.object(second, "_latest", side_effect=read_before_first_write),
         patch.object(
             second_database, "flush_batch", side_effect=flush_after_first_write
         ),
     ):
-        if not overlap_at_flush:
-            with pytest.raises(ValueError, match="already exist in the stored"):
-                _ = second.publish(second_update)
-        elif shared_queue:
-            winner = second.publish(second_update)
+        if overlap_at_flush and shared_queue:
+            winner = second.publish(second_update, author="second")
+        elif same_job:
+            published = second.publish(second_update, author="second")
+            assert published == winner
         else:
             with pytest.raises(
                 PipelinePublicationConflictError,
                 match=r"daily.*version 2.*another publisher",
             ):
-                _ = second.publish(second_update)
+                _ = second.publish(second_update, author="second")
 
     assert winner is not None and winner.version == 2
+    assert winner.author == ("second" if overlap_at_flush and shared_queue else "first")
     reader = PipelineRepository(open_repository_database())
     assert reader.list_versions("daily") == [original, winner]
     assert reader.list_versions("weekly") == [unrelated]
     assert _totals(reader.load("daily", 1, database=results)) == [11, 12]
     assert _totals(reader.load("daily", database=results)) == (
-        [41, 42] if overlap_at_flush and shared_queue else [31, 32]
+        [41, 42] if overlap_at_flush and shared_queue and not same_job else [31, 32]
     )
     assert _totals(reader.load("weekly", database=results)) == [21, 22]
 
 
-@pytest.mark.parametrize("same_text", [True, False], ids=["same-text", "changed-text"])
-def test_overlapping_publications_with_matching_job_hash(
-    tmp_path: Path, same_text: bool
+@pytest.mark.parametrize("overlap_at_flush", [False, True], ids=["add", "flush"])
+def test_overlapping_publications_ignore_run_identity(
+    tmp_path: Path, overlap_at_flush: bool
 ) -> None:
     path = str(tmp_path / "pipelines.sqlite")
     with (
@@ -566,32 +698,62 @@ def test_overlapping_publications_with_matching_job_hash(
         first = PipelineRepository(ConnectorArrowDatabase(first_connector))
         second_database = ConnectorArrowDatabase(second_connector)
         second = PipelineRepository(second_database)
-        job = _run_job("daily", results, 10)
-        original = first.publish(job)
-        update = _run_job("daily", results, 20)
+        original = first.publish(_run_job("daily", results, 10))
+        completed = _run_job("daily", results, 20)
+        pending = _run_job("daily", results, 20, run=False)
+        assert completed._run_record()["run_id"] is not None
+        assert pending._run_record()["run_id"] is None
+        read_latest = second._latest
         flush_batch = second_database.flush_batch
         committed: list[PipelinePublication] = []
 
+        def read_before_first_write(
+            name: tuple[str, ...], *, for_publish: bool
+        ) -> PipelinePublication | None:
+            latest = read_latest(name, for_publish=for_publish)
+            assert latest == original
+            committed.append(first.publish(completed, author="first"))
+            return latest
+
         def flush_after_first_write(path: tuple[str, ...]) -> None:
-            committed.append(first.publish(update, author="first"))
+            committed.append(first.publish(completed, author="first"))
             flush_batch(path)
 
-        saved = update._saved_text()
-        # JSON whitespace changes the saved bytes without affecting the canonical hash.
-        candidate = saved if same_text else saved + "\n"
-        with (
+        hook = (
             patch.object(
                 second_database, "flush_batch", side_effect=flush_after_first_write
-            ),
-            patch.object(update, "_saved_text", side_effect=[candidate, saved]),
-        ):
-            if same_text:
-                assert second.publish(update, author="second") == committed[0]
-            else:
-                with pytest.raises(PipelinePublicationConflictError, match="version 2"):
-                    _ = second.publish(update, author="second")
-        assert committed[0].author == "first"
-        assert first.list_versions("daily") == [original, *committed]
+            )
+            if overlap_at_flush
+            else patch.object(second, "_latest", side_effect=read_before_first_write)
+        )
+        with hook:
+            publication = second.publish(pending, author="second")
+
+        assert committed == [publication]
+        assert publication.version == 2
+        assert publication.author == "first"
+        assert second.publish(pending) == publication
+        assert first.list_versions("daily") == [original, publication]
+
+
+def test_publication_preserves_add_error_without_committed_record() -> None:
+    store = InMemoryArrowDatabase()
+    repository = PipelineRepository(store)
+    results = InMemoryArrowDatabase()
+    original = repository.publish(_run_job("daily", results, 10))
+    candidate = _run_job("daily", results, 20)
+    refusal = ValueError("invalid publication batch")
+
+    with (
+        patch.object(store, "add_records", side_effect=refusal),
+        pytest.raises(ValueError) as caught,
+    ):
+        _ = repository.publish(candidate, author="first attempt")
+
+    assert caught.value is refusal
+    published = repository.publish(candidate, author="second attempt")
+    assert published.author == "second attempt"
+    assert repository.list_versions("daily") == [original, published]
 
 
 @pytest.mark.parametrize("has_version", [False, True], ids=["first", "update"])
@@ -738,6 +900,349 @@ def test_retry_returns_committed_publication_after_a_newer_version(
     republished = writer.publish(job)
     assert republished.version == newer.version + 1
     assert _totals(reader.load(job.name, database=results)) == [11, 12]
+
+
+def test_retry_recognizes_identical_race_winner_with_different_saved_run(
+    tmp_path: Path,
+) -> None:
+    path = str(tmp_path / "pipelines.sqlite")
+    with SQLiteConnector(path) as first, SQLiteConnector(path) as second:
+        winner = PipelineRepository(ConnectorArrowDatabase(first))
+        store = ConnectorArrowDatabase(second)
+        loser = PipelineRepository(store)
+        results = InMemoryArrowDatabase()
+        initial = winner.publish(_run_job("daily", results, 10))
+        completed = _run_job("daily", results, 20)
+        pending = _run_job("daily", results, 20, run=False)
+        flush = store.flush_batch
+        saved: list[PipelinePublication] = []
+
+        with ExitStack() as patches:
+
+            def win_during_flush(key: tuple[str, ...]) -> None:
+                saved.append(winner.publish(completed, author="winner"))
+                flush(key)
+                _ = patches.enter_context(
+                    patch.object(
+                        store,
+                        "get_record_by_id",
+                        side_effect=OSError("readback failed"),
+                    )
+                )
+
+            _ = patches.enter_context(
+                patch.object(store, "flush_batch", side_effect=win_during_flush)
+            )
+            with pytest.raises(OSError, match="readback failed"):
+                _ = loser.publish(pending, author="loser")
+
+        committed = saved[0]
+        assert len(loser._retries) == 1
+        pending_text = pending._saved_text()
+        assert pending_text != completed._saved_text()
+        assert (
+            _publication_hash(json.loads(pending_text)).to_string()
+            == committed.job_hash
+        )
+        newer = winner.publish(_run_job("daily", results, 30))
+
+        assert loser.publish(pending) == committed
+        assert loser._retries == {}
+        assert winner.list_versions("daily") == [initial, committed, newer]
+
+        republished = loser.publish(pending, author="new publisher")
+        assert (republished.version, republished.author) == (4, "new publisher")
+        assert winner.list_versions("daily") == [initial, committed, newer, republished]
+
+
+def test_retry_recovers_winner_after_add_refusal_and_failed_readback(
+    tmp_path: Path,
+) -> None:
+    path = str(tmp_path / "pipelines.sqlite")
+    with SQLiteConnector(path) as first, SQLiteConnector(path) as second:
+        winner = PipelineRepository(ConnectorArrowDatabase(first))
+        store = ConnectorArrowDatabase(second)
+        loser = PipelineRepository(store)
+        results = InMemoryArrowDatabase()
+        initial = winner.publish(_run_job("daily", results, 10))
+        completed = _run_job("daily", results, 20)
+        pending = _run_job("daily", results, 20, run=False)
+        read_latest = loser._latest
+        saved: list[PipelinePublication] = []
+
+        def read_before_winner_commits(
+            name: tuple[str, ...], *, for_publish: bool
+        ) -> PipelinePublication | None:
+            latest = read_latest(name, for_publish=for_publish)
+            assert latest == initial
+            saved.append(winner.publish(completed, author="winner"))
+            return latest
+
+        read_error = OSError("readback failed")
+        with (
+            patch.object(loser, "_latest", side_effect=read_before_winner_commits),
+            patch.object(store, "get_record_by_id", side_effect=read_error),
+            pytest.raises(ValueError) as refusal,
+        ):
+            _ = loser.publish(pending, author="loser")
+
+        assert refusal.value.__cause__ is read_error
+        committed = saved[0]
+        newer = loser.publish(_run_job("daily", results, 30))
+        assert loser.publish(pending) == committed
+        assert not loser._refused_versions
+        assert winner.list_versions("daily") == [initial, committed, newer]
+
+
+@pytest.mark.parametrize("other_commits", [False, True], ids=["missing", "different"])
+def test_retry_uses_fresh_inputs_after_refused_add(other_commits: bool) -> None:
+    """Use fresh inputs when a refused version has no matching committed job."""
+    store = InMemoryArrowDatabase()
+    repository = PipelineRepository(store)
+    results = InMemoryArrowDatabase()
+    job = _run_job("daily", results, 20, run=False)
+    refused_time = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    published_time = refused_time + timedelta(days=1)
+    read_error = OSError("readback failed")
+    with (
+        patch("orcapod.pipeline.repository.datetime", wraps=datetime) as clock,
+        patch.object(store, "add_records", side_effect=ValueError("add refused")),
+        patch.object(store, "get_record_by_id", side_effect=read_error),
+        pytest.raises(ValueError, match="add refused") as refusal,
+    ):
+        clock.now.return_value = refused_time
+        _ = repository.publish(
+            job, author="Refused author", description="Refused description"
+        )
+    assert refusal.value.__cause__ is read_error
+
+    if other_commits:
+        other = PipelineRepository(store.at())
+        _ = other.publish(_run_job("daily", results, 30))
+    job.run()
+    with (
+        patch("orcapod.pipeline.repository.datetime", wraps=datetime) as clock,
+        patch.object(
+            store,
+            "get_publisher_identity",
+            create=True,
+            return_value="Current identity",
+        ) as identity,
+    ):
+        clock.now.return_value = published_time
+        publication = repository.publish(job, description="Current description")
+
+    identity.assert_called_once_with()
+    assert publication.version == (2 if other_commits else 1)
+    assert publication.author == "Current identity"
+    assert publication.description == "Current description"
+    assert publication.published_at == published_time
+    rows = repository._publication_rows(job.name, publication.version)
+    assert rows is not None
+    saved_run = json.loads(rows["saved_job"][0].as_py())["run"]
+    assert saved_run["run_id"] == job._run_record()["run_id"]
+    assert saved_run["status"] == "complete"
+
+
+def test_other_job_clears_refused_retry_at_resolved_version(
+    open_repository_database: Callable[[], ArrowDatabaseProtocol],
+) -> None:
+    """Retire verification when a different job commits at the attempted version."""
+    store = open_repository_database()
+    repository = PipelineRepository(store)
+    results = InMemoryArrowDatabase()
+    refused = _run_job("daily", results, 20)
+    other = _run_job("daily", results, 30)
+
+    with (
+        patch.object(store, "add_records", side_effect=ValueError("refused")),
+        patch.object(store, "get_record_by_id", side_effect=OSError("readback failed")),
+        pytest.raises(ValueError, match="refused"),
+    ):
+        _ = repository.publish(
+            refused, author="refused", description="refused description"
+        )
+
+    assert len(repository._refused_versions) == 1
+    saved = repository.publish(
+        other, author="different", description="different description"
+    )
+    assert (saved.version, saved.author, saved.description) == (
+        1,
+        "different",
+        "different description",
+    )
+    assert repository.list_versions("daily") == [saved]
+    assert not repository._refused_versions
+
+
+@pytest.mark.parametrize("append", [False, True], ids=["no-op", "append"])
+def test_latest_read_retires_obsolete_verification(
+    open_repository_database: Callable[[], ArrowDatabaseProtocol], append: bool
+) -> None:
+    """Retire verification when publish reads a different job as latest."""
+    store = open_repository_database()
+    repository = PipelineRepository(store)
+    other = PipelineRepository(open_repository_database())
+    results = InMemoryArrowDatabase()
+    refused = _run_job("daily", results, 20)
+    different = _run_job("daily", results, 30)
+
+    with (
+        patch.object(store, "add_records", side_effect=ValueError("refused")),
+        patch.object(store, "get_record_by_id", side_effect=OSError("readback failed")),
+        pytest.raises(ValueError, match="refused"),
+    ):
+        _ = repository.publish(refused)
+    assert len(repository._refused_versions) == 1
+
+    committed = other.publish(different, author="winner")
+    assert committed.version == 1
+    if append:
+        after = repository.publish(_run_job("daily", results, 40), author="later")
+        assert (after.version, after.author) == (2, "later")
+        assert repository.list_versions("daily") == [committed, after]
+    else:
+        assert repository.publish(different) == committed
+    assert not repository._refused_versions
+
+
+def test_publish_history_retires_obsolete_verification(
+    open_repository_database: Callable[[], ArrowDatabaseProtocol],
+) -> None:
+    """Retire obsolete verification for an older version only during publish."""
+    store = open_repository_database()
+    repository = PipelineRepository(store)
+    other = PipelineRepository(open_repository_database())
+    results = InMemoryArrowDatabase()
+    refused = _run_job("daily", results, 20)
+
+    with (
+        patch.object(store, "add_records", side_effect=ValueError("refused")),
+        patch.object(store, "get_record_by_id", side_effect=OSError("readback failed")),
+        pytest.raises(ValueError, match="refused"),
+    ):
+        _ = repository.publish(refused)
+    assert len(repository._refused_versions) == 1
+
+    first = other.publish(_run_job("daily", results, 30))
+    job = _run_job("daily", results, 40)
+    latest = other.publish(job)
+    assert (first.version, latest.version) == (1, 2)
+    assert repository.list_versions("daily") == [first, latest]
+    assert _totals(repository.load("daily", database=results)) == [41, 42]
+    assert len(repository._refused_versions) == 1
+
+    with patch.object(
+        repository, "_publications", wraps=repository._publications
+    ) as reads:
+        assert repository.publish(job) == latest
+        reads.assert_called_once_with(("daily",))
+    assert not repository._refused_versions
+
+
+@pytest.mark.parametrize("remove_obsolete", [False, True], ids=["insert", "remove"])
+def test_retry_retirement_tolerates_map_changes_during_sweep(
+    remove_obsolete: bool,
+) -> None:
+    """Mutate retry state after the sweep starts comparing committed hashes."""
+    repository = PipelineRepository(InMemoryArrowDatabase())
+    name = ("daily",)
+    obsolete = (name, "refused")
+    unrelated = (("weekly",), "other")
+    repository._refused_versions[obsolete] = 1
+
+    def read_committed_hash(version: int) -> str:
+        assert version == 1
+        if remove_obsolete:
+            del repository._refused_versions[obsolete]
+        else:
+            repository._refused_versions[unrelated] = 1
+        return "winner"
+
+    committed_hashes = MagicMock(spec=dict)
+    committed_hashes.__contains__.return_value = True
+    committed_hashes.__getitem__.side_effect = read_committed_hash
+    repository._retire_refused_retries(name, committed_hashes)
+
+    assert repository._refused_versions == ({} if remove_obsolete else {unrelated: 1})
+
+
+@pytest.mark.parametrize(
+    "scenario", ["same-version", "next-version", "matched-restage"]
+)
+def test_accepted_retry_survives_refused_restage_with_failed_readback(
+    open_repository_database: Callable[[], ArrowDatabaseProtocol],
+    scenario: str,
+) -> None:
+    """Keep accepted metadata while checking a refused restage for a winner."""
+    store = open_repository_database()
+    repository = PipelineRepository(store)
+    results = InMemoryArrowDatabase()
+    candidate = _run_job("daily", results, 20, run=False)
+    original_text = candidate._saved_text()
+    original_time = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    with (
+        patch.object(store, "flush_batch", side_effect=OSError("initial flush failed")),
+        patch("orcapod.pipeline.repository.datetime", wraps=datetime) as clock,
+        patch.object(candidate, "_saved_text", return_value=original_text),
+        pytest.raises(OSError, match="initial flush failed"),
+    ):
+        clock.now.return_value = original_time
+        _ = repository.publish(
+            candidate, author="original", description="first description"
+        )
+    assert repository.list_versions("daily") == []
+
+    other = PipelineRepository(open_repository_database())
+    history: list[PipelinePublication] = []
+    restage_version = 1
+    if scenario != "same-version":
+        history.append(other.publish(_run_job("daily", results, 30)))
+        restage_version = 2
+
+    committed_original = repository._publication_rows(candidate.name, 1)
+    read_error = OSError("restage readback failed")
+    with (
+        patch.object(store, "add_records", side_effect=ValueError("restage refused")),
+        patch.object(
+            repository,
+            "_publication_rows",
+            side_effect=[committed_original, read_error],
+        ),
+        pytest.raises(ValueError, match="restage refused") as refusal,
+    ):
+        _ = repository.publish(
+            candidate, author="second", description="second description"
+        )
+    assert refusal.value.__cause__ is read_error
+    assert repository.list_versions("daily") == history
+
+    candidate.run()
+    if scenario == "matched-restage":
+        winner = other.publish(candidate, author="winner")
+        newer = other.publish(_run_job("daily", results, 40))
+        assert winner.version == restage_version
+        assert repository.publish(candidate, author="third") == winner
+        assert repository.list_versions("daily") == [*history, winner, newer]
+    else:
+        with patch("orcapod.pipeline.repository.datetime", wraps=datetime) as clock:
+            clock.now.return_value = original_time + timedelta(days=1)
+            saved = repository.publish(
+                candidate, author="third", description="third description"
+            )
+        assert saved.version == restage_version
+        assert (saved.author, saved.description, saved.published_at) == (
+            "original",
+            "first description",
+            original_time,
+        )
+        found = repository._publication_rows(candidate.name, restage_version)
+        assert found is not None
+        assert found["saved_job"][0].as_py() == original_text
+        assert repository.list_versions("daily") == [*history, saved]
+    assert not repository._retries
+    assert not repository._refused_versions
 
 
 @pytest.mark.parametrize("committed", [False, True], ids=["failed", "committed"])
@@ -943,6 +1448,93 @@ def test_spiral_repository_reads_do_not_write(tmp_path: Path) -> None:
             assert _totals(repository.load(job.name, database=results)) == [11, 12]
             for spy in spies:
                 spy.assert_not_called()
+
+
+@pytest.mark.parametrize("seeded", [False, True], ids=["create", "append"])
+def test_spiral_publish_refusal_leaves_repository_unchanged(
+    tmp_path: Path, seeded: bool
+) -> None:
+    with (
+        fake_spiral_sdk.install(tmp_path),
+        SpiralDBKeyedConnector("p", "pipelines", writable=True) as connector,
+    ):
+        database = ConnectorArrowDatabase(connector)
+        repository = PipelineRepository(database)
+        results = InMemoryArrowDatabase()
+        if seeded:
+            original = repository.publish(_run_job("daily", results, 10))
+            expected = [original]
+            owner, method = fake_spiral_sdk.FakeKeyedTable, "append"
+            message = (
+                "Scandal:Internal (message: remote service returned an unknown error "
+                "(status 404))"
+            )
+        else:
+            expected = []
+            owner, method = fake_spiral_sdk.FakeProject, "create_keyed_table"
+            message = "remote service returned an unknown error (status 404)"
+
+        job = _run_job("daily", results, 20)
+        refusal = fake_spiral_sdk.SpiralError(message)
+        with (
+            patch.object(owner, method, side_effect=refusal) as write,
+            pytest.raises(PermissionError, match="likely no write access") as raised,
+        ):
+            repository.publish(job)
+        write.assert_called_once()
+        assert isinstance(raised.value, SpiralDBWritePermissionError)
+        assert raised.value.__cause__ is refusal
+        database.flush()
+        assert repository.list_versions(job.name) == expected
+
+
+@pytest.mark.parametrize("seeded", [False, True], ids=["first", "existing"])
+def test_reconcile_publication_committed_before_opaque_append_reply(
+    tmp_path: Path, seeded: bool
+) -> None:
+    append = fake_spiral_sdk.FakeKeyedTable.append
+
+    def append_then_fail(
+        table: fake_spiral_sdk.FakeKeyedTable, batch: pa.Table
+    ) -> None:
+        _ = append(table, batch)
+        raise fake_spiral_sdk.SpiralError(
+            "Scandal:Internal (message: remote service returned an unknown error "
+            "(status 404))"
+        )
+
+    with (
+        fake_spiral_sdk.install(tmp_path),
+        SpiralDBKeyedConnector("p", "pipelines", writable=True) as connector,
+    ):
+        repository = PipelineRepository(ConnectorArrowDatabase(connector))
+        results = InMemoryArrowDatabase()
+        if seeded:
+            _ = repository.publish(_run_job("daily", results, 10, run=False))
+        job = _run_job("daily", results, 20, run=False)
+        with patch.object(fake_spiral_sdk.FakeKeyedTable, "append", append_then_fail):
+            entry = repository.publish(job)
+        assert entry.version == (2 if seeded else 1)
+        assert repository.list_versions(job.name)[-1] == entry
+
+
+def test_publication_readback_failure_preserves_sdk_cause() -> None:
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    job = _run_job("daily", database, 10, run=False)
+    sdk_error = fake_spiral_sdk.SpiralError("opaque 404")
+    refusal = SpiralDBWritePermissionError("keyed write refused")
+    refusal.__cause__ = sdk_error
+    read_error = OSError("readback failed")
+    with (
+        patch.object(database, "flush_batch", side_effect=refusal),
+        patch.object(database, "get_record_by_id", side_effect=read_error) as readback,
+        pytest.raises(SpiralDBWritePermissionError) as raised,
+    ):
+        repository.publish(job)
+    readback.assert_called_once()
+    assert raised.value.__cause__ is sdk_error
+    assert raised.value.__context__ is read_error
 
 
 def test_spiral_repository_records_authenticated_author(tmp_path: Path) -> None:

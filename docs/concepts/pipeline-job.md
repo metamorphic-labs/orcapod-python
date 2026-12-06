@@ -144,6 +144,17 @@ with TemporaryDirectory() as directory:
     saved = Path(directory) / "bmi.json"
     job.save(saved)
     view = PipelineJob.load(saved, database=database, read_only=True)
+    print(view)
+    # Read-only job 'bmi' (provisional) — 1 stored-result source, 1 without a reader
+    #   See .nodes for stored sources, .unavailable for reasons and .diagram() for the graph.
+    print(view.nodes)
+    # Stored node sources
+    #   'mice' (source) — no reader (source slots do not store their original data)
+    #   'bmi' (function pod) — reader configured (matching rows checked on read)
+    print(view.nodes["bmi"])
+    # Stored results from job 'bmi' · 'bmi' (function pod)
+    #   Tags (subject_id: str)
+    #   Data (bmi: float)
     print(sorted(view.labels))
     # ['bmi', 'mice']
     print(sorted(view.nodes))
@@ -152,7 +163,19 @@ with TemporaryDirectory() as directory:
     # ['mice']
     print(view.nodes["bmi"].as_table().sort_by("subject_id").to_pylist())
     # [{'subject_id': 'mouse_01', 'bmi': 1756.9444444444446}, {'subject_id': 'mouse_02', 'bmi': 2209.9999999999995}]
+    print(view.diagram())
+    # Job 'bmi': 2 nodes
+    #   mice (source)
+    #   bmi (function pod) <- mice
 ```
+
+In a notebook, put `view` or `view.diagram()` at the end of a cell to see the saved
+graph. Select a node to see its schema and whether a stored-result reader is
+configured. Drawing the diagram uses saved source and schema metadata. Readers
+check for matching rows when used.
+Display a stored source such as `view.nodes["bmi"]` to see its columns and the same
+stored-row preview as `head()`. For columns with logical types, the notebook shows the
+saved schema and leaves row previews to an explicit `head()` call.
 
 `view.labels` lists every saved label. `view.nodes` holds the stored sources for
 function nodes with a saved run key and a result database and operators with an
@@ -773,15 +796,21 @@ default to the PostgreSQL session user or authenticated SpiralDB principal.
 When the backend cannot report an identity, the default is `None`.
 
 Publish to each repository name from one writer at a time. If two writers
-choose the same version, the store can reject the duplicate while adding it.
-If both reach the commit step, `publish` verifies the committed version.
-It returns the stored entry for identical saved snapshots and raises
-`PipelinePublicationConflictError` if a different snapshot won. The losing
-writer can retry to publish against the current version.
+choose the same version, `publish` checks the committed row whether the
+duplicate is detected during the add or at commit. A matching job hash
+returns the stored publication with its original metadata, including when
+the saved run IDs differ. A different job hash raises
+`PipelinePublicationConflictError`. The losing writer can publish again
+against the current version.
 If a flush fails before committing, retry the same publication on the same
 repository instance to reuse its original saved text and publication metadata.
-If the write committed and only readback failed, the retry returns that
-publication even if a newer version now exists.
+If readback fails and a newer job has a different hash, the retry can
+still return the originally attempted version if its committed job hash
+matches. When the add is refused and readback fails, the repository keeps
+the attempted version for verification. If the retry finds no matching
+publication, it uses an earlier accepted candidate if one exists. Otherwise,
+it publishes using the new call's saved state, author, description, and
+timestamp.
 
 List and load use read-only operations on committed entries in the repository's
 own storage. For SpiralDB, a viewer opens the repository with
@@ -800,8 +829,9 @@ expose them through their stored views without importing the original function
 modules.
 Pass `read_only=True` with either the latest or a pinned version to get a
 provisional `SourceOnlyPipelineJob` with stored sources, saved labels, and
-the reasons other nodes are unavailable. Pass `result_database=` to read
-function results from a saved separate result database.
+the reasons other nodes are unavailable. To read function results from a saved
+separate result database, pass `result_database=` or load from a keyed SpiralDB
+repository whose database matches the saved result binding.
 
 ## How it connects to other concepts
 

@@ -22,11 +22,12 @@ import types
 import urllib.parse
 import uuid
 import warnings
-from collections.abc import Iterator
+from bisect import bisect_left, bisect_right
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -128,6 +129,7 @@ class ScanRecord:
     limit: int | None
     batches_read: int = 0
     closed: bool = False
+    key_ranges: Sequence[FakeKeyRange] | None = None
 
     @property
     def kwargs(self) -> dict[str, Any]:
@@ -630,6 +632,24 @@ def _check_list_child_offsets(array: Any) -> None:
         _check_list_child_offsets(array.values)
 
 
+def _physical_key_array(array: Any) -> Any:
+    """Keep temporal values as their stored counts, including off-midnight dates."""
+    if pa.types.is_temporal(array.type):
+        width = pa.int32() if array.type.bit_width == 32 else pa.int64()
+        return array.cast(width)
+    return array
+
+
+def _physical_keys(table: pa.Table, keys: Sequence[str]) -> list[tuple[Any, ...]]:
+    """Read physical key tuples for duplicate checks, ordering, and range lookup."""
+    return list(
+        zip(
+            *(_physical_key_array(table.column(k)).to_pylist() for k in keys),
+            strict=True,
+        )
+    )
+
+
 def _staged(rows: pa.Table, keys: list[str], stored: pa.Schema) -> pa.Table:
     """Validate ``rows`` and return them as they are stored (``stage``)."""
     names = [name.split("\0")[0] for name in rows.column_names]  # nul
@@ -659,7 +679,7 @@ def _staged(rows: pa.Table, keys: list[str], stored: pa.Schema) -> pa.Table:
             raise _refuse(f"Key field '{key}' contains null values")
     if set(names) <= set(keys):
         raise _refuse("Write contains no data columns")
-    tuples = list(zip(*(rows.column(k).to_pylist() for k in keys)))
+    tuples = _physical_keys(rows, keys)
     if len(set(tuples)) != len(tuples):
         raise _refuse("Duplicate keys found in input batch")
     fields, arrays = [], []
@@ -731,12 +751,9 @@ def _upserted(stored: pa.Table, rows: pa.Table, keys: list[str]) -> pa.Table:
     values = _order([f for name, f in fields.items() if name not in keys])
     schema = pa.schema([*(fields[k] for k in keys), *values])
 
-    def key_of(table: pa.Table) -> list[tuple[Any, ...]]:
-        return list(zip(*(table.column(k).to_pylist() for k in keys)))
-
-    old = {key: i for i, key in enumerate(key_of(stored))}
-    new = {key: i for i, key in enumerate(key_of(rows))}
-    # Python's order of these key values is the service's: text by code point.
+    old = {key: i for i, key in enumerate(_physical_keys(stored, keys))}
+    new = {key: i for i, key in enumerate(_physical_keys(rows, keys))}
+    # Order by the stored values, including temporal counts and text code points.
     ordered = sorted({**old, **new})
     columns = []
     for field in schema:
@@ -779,11 +796,73 @@ class _Literal:
     type: pa.DataType
 
 
+class FakeKeyBound(NamedTuple):
+    """An inclusive or exclusive prefix bound, like the SDK."""
+
+    values: tuple[_Literal, ...]
+    inclusive: bool = True
+
+
+class FakeKeyRange(NamedTuple):
+    """A pair of prefix bounds. An absent bound leaves the endpoint open."""
+
+    start: FakeKeyBound | None = None
+    end: FakeKeyBound | None = None
+
+
+def _range_endpoint(
+    keys: Sequence[tuple[Any, ...]],
+    key_types: Sequence[pa.DataType],
+    bound: FakeKeyBound,
+    *,
+    start: bool,
+) -> int:
+    """Find a prefix endpoint in the fake snapshot's key order."""
+    values = bound.values
+    if not 0 < len(values) <= len(key_types):
+        raise SpiralError("range endpoints require a nonempty key prefix")
+    counts: list[Any] = []
+    for item, kind in zip(values, key_types):
+        if not isinstance(item, _Literal) or item.value is None:
+            raise SpiralError("range endpoints require non-null typed literals")
+        if item.type != kind:
+            raise SpiralError(
+                "range endpoint literal type differs from the primary key"
+            )
+        counts.append(item.value)
+    search = bisect_left if start == bound.inclusive else bisect_right
+    return search(keys, tuple(counts), key=lambda row: row[: len(values)])
+
+
+def _replay_key_ranges(
+    rows: pa.Table, key_columns: Sequence[str], key_ranges: Sequence[FakeKeyRange]
+) -> pa.Table:
+    """Replay the given ranges in request order, retaining overlaps."""
+    key_types = [rows.schema.field(column).type for column in key_columns]
+    keys = _physical_keys(rows, key_columns)
+    selected: list[pa.Table] = []
+    for bounds in key_ranges:
+        start = (
+            0
+            if bounds.start is None
+            else _range_endpoint(keys, key_types, bounds.start, start=True)
+        )
+        end = (
+            len(keys)
+            if bounds.end is None
+            else _range_endpoint(keys, key_types, bounds.end, start=False)
+        )
+        if end > start:
+            selected.append(rows.slice(start, end - start))
+    return pa.concat_tables(selected) if selected else rows.slice(0, 0)
+
+
 @dataclass(frozen=True)
 class FakePredicate:
     """Comparisons a row must all match: ``(column, literal, operator)``."""
 
     terms: tuple[tuple[str, _Literal, str], ...]
+    disjunctions: tuple[tuple[FakePredicate, FakePredicate], ...] = ()
 
     @property
     def equalities(self) -> list[tuple[str, Any]]:
@@ -804,12 +883,11 @@ def literal(value: Any, type: Any = None) -> _Literal:
     """Stand in for ``spiral.literal`` (``literal``): an explicit scalar type."""
     if type is None or pa.types.is_large_string(type) or pa.types.is_large_binary(type):
         raise TypeError(f"unsupported literal Arrow type {type}")
-    if pa.types.is_timestamp(type):
-        scalar = pa.scalar(value, type)
-        # Kept as its integer count, never a Python value: an instant at either end of
-        # a count (year 1 east of UTC, the ends of timestamp[ns]) has no datetime or
-        # pandas Timestamp in its zone. The scan reads the count as the same type.
-        return _Literal(scalar.value, type)
+    if pa.types.is_temporal(type):
+        # Keep physical counts, including off-midnight date64 literals and
+        # timestamp counts outside the Python datetime range.
+        scalar = _physical_key_array(pa.array([value], type=type))[0]
+        return _Literal(scalar.as_py(), type)
     if (
         pa.types.is_floating(type)
         and isinstance(value, int)
@@ -846,7 +924,49 @@ def gte(left: _Column, right: _Literal) -> FakePredicate:
 
 def and_(left: FakePredicate, right: FakePredicate) -> FakePredicate:
     """Stand in for ``spiral.and_``."""
-    return FakePredicate(left.terms + right.terms)
+    return FakePredicate(
+        left.terms + right.terms, left.disjunctions + right.disjunctions
+    )
+
+
+def or_(left: FakePredicate, right: FakePredicate) -> FakePredicate:
+    """Stand in for the SDK's disjunction."""
+    return FakePredicate((), ((left, right),))
+
+
+def _predicate_mask(rows: pa.Table, predicate: FakePredicate) -> pa.BooleanArray:
+    """Evaluate the fake scan expression against the unprojected table."""
+    mask = pa.array([True] * rows.num_rows, pa.bool_())
+    for name, wanted, op in predicate.terms:
+        if rows.schema.field(name).type != wanted.type:
+            raise SpiralError(
+                "scan filter is unsupported: Comparison requires equal dtypes, got "
+                f"{rows.schema.field(name).type} and {wanted.type}"
+            )
+        # Temporal values as their counts: a date64 may be off midnight.
+        stored: Any = rows.column(name)
+        given: Any = pa.array([wanted.value], wanted.type)
+        if pa.types.is_temporal(wanted.type):
+            stored, given = _physical_key_array(stored), _physical_key_array(given)
+        elif op == "==" and pa.types.is_floating(wanted.type):
+            # Read raw bits before to_pylist() can quiet a signaling NaN.
+            bits = {16: pa.uint16(), 32: pa.uint32(), 64: pa.uint64()}[
+                wanted.type.bit_width
+            ]
+            stored = pa.chunked_array(
+                [chunk.view(bits) for chunk in stored.chunks], bits
+            )
+            given = given.view(bits)
+        values, (value,) = stored.to_pylist(), given.to_pylist()
+        matches = pa.array(
+            [v is not None and _compares(v, op, value) for v in values], pa.bool_()
+        )
+        mask = pc.and_(mask, matches)
+    for left, right in predicate.disjunctions:
+        mask = pc.and_(
+            mask, pc.or_(_predicate_mask(rows, left), _predicate_mask(rows, right))
+        )
+    return mask
 
 
 # -------------------------------------------------------------------------------- the client
@@ -949,37 +1069,14 @@ class FakeKeyedTable:
         filter: FakePredicate | None = None,
         limit: int | None = None,
         batch_rows: int | None = None,
+        key_ranges: Sequence[FakeKeyRange] | None = None,
     ) -> FakeScan:
         """Plan a scan (``rows``, ``literal``, ``float-eq``, ``float-order``)."""
         rows = self._store.read(self.resource_id, self._version)
-        for name, wanted, op in filter.terms if filter else ():
-            if rows.schema.field(name).type != wanted.type:
-                raise SpiralError(
-                    "scan filter is unsupported: Comparison requires equal dtypes, got "
-                    f"{rows.schema.field(name).type} and {wanted.type}"
-                )
-            # Temporal values as their counts: a date64 may be off midnight.
-            stored: Any = rows.column(name)
-            given: Any = pa.array([wanted.value], wanted.type)
-            if pa.types.is_temporal(wanted.type):
-                width = pa.int32() if pa.types.is_date32(wanted.type) else pa.int64()
-                stored, given = stored.cast(width), given.cast(width)
-            elif op == "==" and pa.types.is_floating(wanted.type):
-                # Read raw bits before to_pylist() can quiet a signaling NaN.
-                bits = {16: pa.uint16(), 32: pa.uint32(), 64: pa.uint64()}[
-                    wanted.type.bit_width
-                ]
-                stored = pa.chunked_array(
-                    [chunk.view(bits) for chunk in stored.chunks], bits
-                )
-                given = given.view(bits)
-            values, (value,) = stored.to_pylist(), given.to_pylist()
-            rows = rows.filter(
-                pa.array(
-                    [v is not None and _compares(v, op, value) for v in values],
-                    pa.bool_(),
-                )
-            )
+        if filter is not None:
+            rows = rows.filter(_predicate_mask(rows, filter))
+        if key_ranges is not None:
+            rows = _replay_key_ranges(rows, self.key_columns, key_ranges)
         if columns is not None:
             rows = rows.select(columns)
         if limit is not None:
@@ -990,6 +1087,7 @@ class FakeKeyedTable:
             columns,
             filter,
             limit,
+            key_ranges=key_ranges,
         )
         size = (
             scan_batch_rows if batch_rows is None else min(batch_rows, scan_batch_rows)
@@ -1180,6 +1278,8 @@ def fake_http_get_json(url: str, token: str | None) -> dict[str, Any]:
 
 fake_module = types.SimpleNamespace(
     Client=FakeClient,
+    KeyBound=FakeKeyBound,
+    KeyRange=FakeKeyRange,
     SpiralError=SpiralError,
     column=column,
     literal=literal,
@@ -1189,6 +1289,7 @@ fake_module = types.SimpleNamespace(
     gt=gt,
     gte=gte,
     and_=and_,
+    or_=or_,
 )
 
 

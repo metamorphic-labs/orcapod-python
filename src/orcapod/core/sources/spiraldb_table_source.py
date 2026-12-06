@@ -92,7 +92,7 @@ from orcapod.databases.spiraldb_keyed.connector import (
 from orcapod.errors import InputValidationError, RowIdentifierError, SourceTooLargeError
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, ColumnRef, Condition
-from orcapod.types.condition import check_float_equalities, check_restriction
+from orcapod.types.condition import check_float_equalities, check_restriction, col
 from orcapod.utils import arrow_utils
 from orcapod.utils.schema_utils import _normalize_column_list
 
@@ -207,6 +207,43 @@ def spiraldb_table_address(
     return address
 
 
+def _where_condition(
+    *conditions: Mapping[str, object] | Condition | ColumnRef | None,
+    **columns: object,
+) -> Condition:
+    """Expand mappings at their argument positions, followed by keywords."""
+    scalar_mappings: list[dict[str, object]] = []
+    scalar_positions: dict[int, str] = {}
+    ordered: list[Condition | ColumnRef | None] = []
+
+    def split(mapping: Mapping[str, object]) -> dict[str, object]:
+        scalar: dict[str, object] = {}
+        for column, value in mapping.items():
+            if isinstance(value, (list, tuple, set, frozenset)):
+                ordered.append(col(column).is_in(value))
+            else:
+                scalar[column] = value
+                scalar_positions[len(ordered)] = column
+                ordered.append(None)
+        return scalar
+
+    for argument in conditions:
+        if isinstance(argument, Mapping):
+            scalar_mappings.append(split(argument))
+        else:
+            ordered.append(argument)
+    keywords = split(columns)
+    if all(part is None for part in ordered):
+        return Condition.of(*conditions, **columns)
+
+    if scalar_positions:
+        # Check repeated scalar values across all mappings and keywords together.
+        equalities = Condition.of(*scalar_mappings, **keywords).equalities
+        for index, column in scalar_positions.items():
+            ordered[index] = col(column) == equalities[column]
+    return Condition.of(*ordered)
+
+
 class SpiralDBTableSource(RootSource):
     """A read-only Source over a table in a SpiralDB dataset, read in batches.
 
@@ -264,9 +301,8 @@ class SpiralDBTableSource(RootSource):
             single column name. If ``None`` (default), the table's primary-key
             (key-schema) columns are used.
         where: Column name to value, or a ``Condition`` (``orcapod.types``) of
-            equalities and ranges. Only the rows that meet it are read; SpiralDB
-            applies it before any row is transferred. Values follow the same type
-            and exactness rules as ``where()``.
+            equalities, set memberships and ranges. Only matching rows are returned.
+            Values follow the same type and exactness rules as ``where()``.
         limit: Read at most this many rows: the first in key order (after ``where``).
         asof: Read the table as of this version (microseconds, as SpiralDB's
             transaction timestamps). If ``None`` (default), the version the table has
@@ -359,11 +395,16 @@ class SpiralDBTableSource(RootSource):
                 raise ValueError(
                     f"{name} must be a positive integer or None, got {value!r}"
                 )
-        # What needs no table (the values' types, None) is checked before connecting.
+        location = f"SpiralDB project {project_id!r}, dataset {dataset!r}"
+        # Check membership before merging. Scalar equalities need the table schema.
+        try:
+            check_float_equalities((where,), memberships_only=True)
+        except TypeError as exc:
+            raise TypeError(f"{location}, table {table_name!r}: {exc}") from exc
         if isinstance(where, Condition):
             requested = where
         else:
-            requested = Condition.of(where) if where else Condition()
+            requested = _where_condition(where) if where else Condition()
         if not _is_positive_int(batch_rows):
             raise ValueError(
                 f"batch_rows must be a positive integer, got {batch_rows!r}"
@@ -390,8 +431,6 @@ class SpiralDBTableSource(RootSource):
         self._tags_as_data: dict[str, str] = dict(tags_as_data) if tags_as_data else {}
         if self._tags_as_data:
             warn_provisional_tags_as_data("SpiralDBTableSource")
-        location = f"SpiralDB project {project_id!r}, dataset {dataset!r}"
-
         try:
             try:
                 table = self._connector().lookup_table(table_name)
@@ -571,37 +610,48 @@ class SpiralDBTableSource(RootSource):
         row this source reads, record id included; it adds no step to a pipeline. A
         pipeline that must select rows as part of what it computes uses an operator
         (``SemiJoin``, ``Filter``) instead. SpiralDB applies the conditions in
-        the scan, as for the ``where=`` argument: the two are one mechanism, and the
-        conditions are added to any the source already has. Everything else is carried
+        the scan where possible. Both ``where()`` and the ``where=`` argument add
+        conditions to any the source already has. Everything else is carried
         over (the pinned table version, ``limit``, ``max_rows``, tags, data-tags,
         ``tags_as_data``, key columns, source id, label, data context). With a
         ``limit``, the new source reads the first ``limit`` rows that match.
 
-        Two kinds of condition are taken, all of which must hold: a column equal to a
+        All conditions must hold. A column can be equal to a
         value (a keyword, a mapping, ``col(c) == v``; a bare ``col(c)`` of a boolean
         column is ``col(c) == True`` and ``~col(c)`` is ``col(c) == False``, sent to
-        SpiralDB as those equalities, so a null row is read by neither), and a range
-        of an integer,
+        SpiralDB as those equalities, so a null row is read by neither), a member of a
+        nonempty set (``col(c).is_in(values)``), or in a range of an integer,
         timestamp or date column (``col("t") >= start``, ``col("t") < stop``,
         ``col("t").between(a, b)``, which includes both ends). Write a window half-open,
         ``>= start`` and ``< stop``: adjacent windows then neither overlap nor leave a
         gap. Ranges of one column add up, and may select no row; a null meets no
         condition. Float ranges are refused for now (ITL-1477). Use ``filter`` for
         ranges of unsupported types such as floats and strings. Anything else
-        (``is_in``, a null test, ``!=``, two columns, ``|``, ``~``) is refused too.
+        (``is_null()``, ``!=``, two columns, ``|``, or negation of a comparison) is refused.
+
+        Membership uses the equality rules for each value. None and empty sets are
+        refused. Order and duplicates have no effect. A leading key or a later key
+        with every preceding key fixed by equality uses exact point ranges at every
+        list size, unless a key in the prefix is floating-point. Other memberships
+        use a balanced OR of equalities when the SDK supports the literals and the
+        scan has room in its shared budget of up to 512 membership equalities.
+        Larger memberships or unsupported literals are checked locally before
+        applying ``limit``. An integer, timestamp or date key can also use a scan range
+        from its least to greatest member. With no pushed predicate, the scan may
+        transfer the entire table. ``max_rows`` caps matching output.
 
         For now, ``where()`` refuses float equality values that the column's Arrow
         type cannot hold exactly. For example, a plain float32 column accepts
         ``0.5`` and ``1`` and raises ``TypeError`` for ``0.1`` at the call.
         An equality sent to SpiralDB uses the service's own comparison. For a float column,
-        ``0.0`` does not select the ``-0.0`` rows. An equality to ``-0.0`` or a NaN is
-        refused for now (``TypeError``). SpiralDB matches them by their bits, while Orcapod
+        ``0.0`` does not select the ``-0.0`` rows. Equalities and memberships containing
+        ``-0.0`` or a NaN raise ``TypeError``. SpiralDB matches them by their bits, while Orcapod
         counts ``-0.0`` equal to ``0.0`` and NaN equal to NaN, so the rows read would
         depend on which of two equal values a condition kept. ITL-1480 tracks revisiting
         the float refusals. Use ``filter`` to compare these values by Orcapod's rules.
 
-        A convenience: the arguments are given to ``Condition.of``, which builds the
-        ``Condition`` (``orcapod.types``); the source checks it against its table and
+        A list, tuple, set or frozenset in a mapping or keyword also means membership.
+        The source builds a ``Condition`` (``orcapod.types``), checks it against its table and
         adds it to the condition it has (``Condition.combined``). A ``Condition``
         built beforehand is accepted as it is. The source's ``limit`` is its own and
         is not changed.
@@ -627,18 +677,17 @@ class SpiralDBTableSource(RootSource):
                 scalar or a date given as a string) or cannot be held exactly by the
                 column's Arrow type (for example, ``-1`` for an unsigned column).
                 Values are never converted, rounded or clamped. This error also
-                applies to unsupported conditions. For now, float equalities with
-                ``-0.0``, NaN, or values the column cannot hold exactly raise this
+                applies to unsupported conditions. For now, float equalities and
+                memberships with ``-0.0``, NaN, or inexact values raise this
                 error (ITL-1480).
                 Use ``filter`` for unsupported conditions.
         """
         try:
-            # As given, before merging: merging may keep 0.0 of 0.0 and -0.0, or
-            # refuse -0.0 beside another value as two values (ITL-1480).
-            check_float_equalities(*conditions, **columns)
+            # Check the original equality and membership values before merging.
+            check_float_equalities(conditions, columns)
         except TypeError as exc:
             raise TypeError(f"SpiralDB table {self._qualified!r}: {exc}") from exc
-        condition = Condition.of(*conditions, **columns)
+        condition = _where_condition(*conditions, **columns)
         restricted = self._copy()
         try:
             restricted._apply_restriction(condition)
@@ -696,7 +745,7 @@ class SpiralDBTableSource(RootSource):
         Raises:
             ValueError: If a column is not in the table, or a column must equal two
                 different values.
-            TypeError: If the condition holds anything but equalities and ranges, a
+            TypeError: If the condition holds anything but equalities, memberships and ranges, a
                 range names a column of another type, or a value is not of its
                 column's type or does not fit it.
         """
@@ -968,7 +1017,7 @@ class SpiralDBTableSource(RootSource):
         return SourceTooLargeError(
             f"SpiralDB table {self._qualified!r}: {found}, more than "
             f"max_rows={self._max_rows}{self._under_condition()}. Read fewer rows "
-            "with limit=<n> or a narrower where= or where(...) (equalities, and ranges "
+            "with limit=<n> or a narrower where= or where(...) (equalities, memberships, and ranges "
             "such as col(c) >= start, col(c) < stop), or raise max_rows "
             "(max_rows=None removes the cap; a pipeline job keeps every row in memory)."
         )

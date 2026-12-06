@@ -558,6 +558,36 @@ def saved_source_kind(config: Any) -> str:
     return "unknown source kind"
 
 
+_SAVED_SOURCE_DISPLAY_NAMES = {
+    "cached": "CachedSource",
+    "csv": "CSVSource",
+    "delta_table": "DeltaTableSource",
+    "derived": "DerivedSource",
+    "postgresql_table": "PostgreSQLTableSource",
+    "spiraldb_table": "SpiralDBTableSource",
+    "sqlite_table": "SQLiteTableSource",
+}
+
+
+def saved_source_display_class(config: dict[str, Any]) -> str:
+    """Name a reconstructible source from its saved kind, without inspecting its class."""
+    kind = config.get("source_type")
+    if not isinstance(kind, str) or kind in {
+        "dict",
+        "list",
+        "arrow_table",
+        "data_frame",
+    }:
+        return ""
+    if kind == "derived":
+        origin = config.get("origin")
+        if not isinstance(origin, dict) or not saved_source_display_class(origin):
+            return ""
+    return (
+        _SAVED_SOURCE_DISPLAY_NAMES.get(kind, kind) if kind in SOURCE_REGISTRY else ""
+    )
+
+
 def saved_connector_kind(config: Any) -> str | None:
     """The kind of connector a saved database configuration is over, or ``None``.
 
@@ -586,6 +616,45 @@ def saved_connector_kind(config: Any) -> str | None:
             if kind == known:
                 return known
     return "unknown connector kind"
+
+
+def reuse_repository_database(
+    config: Any, repository: ArrowDatabaseProtocol
+) -> ArrowDatabaseProtocol | None:
+    """Return the repository database if the saved keyed SpiralDB scope matches."""
+    from orcapod.databases.connector_arrow_database import ConnectorArrowDatabase
+    from orcapod.databases.extension_aware_database import unwrap_database_views
+    from orcapod.databases.spiraldb_keyed.connector import SpiralDBKeyedConnector
+
+    if saved_connector_kind(config) != "spiraldb_keyed":
+        return None
+    database = unwrap_database_views(repository)
+    if not isinstance(database, ConnectorArrowDatabase):
+        return None
+    connector = database._connector  # pyright: ignore[reportPrivateUsage]  # inspect the live connector without a read
+    if type(connector) is not SpiralDBKeyedConnector:
+        return None
+
+    saved = cast("dict[str, Any]", config["connector"])
+    saved_overrides: object = saved.get("overrides")
+    if saved_overrides is not None and not isinstance(saved_overrides, dict):
+        return None
+    saved_endpoint = (
+        None if saved_overrides is None else saved_overrides.get("server.url")
+    )
+
+    live_config = database.to_config()
+    live = cast("dict[str, Any]", live_config["connector"])
+    live_endpoint = (live["overrides"] or {}).get("server.url")
+    if (
+        saved.get("project_id") == live["project_id"]
+        and saved.get("dataset") == live["dataset"]
+        and config.get("base_path") == live_config["base_path"]
+        and saved.get("writable", False) is live.get("writable", False)
+        and saved_endpoint == live_endpoint
+    ):
+        return repository
+    return None
 
 
 def spiraldb_saved_config_refusal(config: Any) -> str | None:

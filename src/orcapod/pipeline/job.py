@@ -2442,6 +2442,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         *,
         result_database: ArrowDatabaseProtocol | None = None,
         read_only: Literal[False] = False,
+        repository_database: ArrowDatabaseProtocol | None = None,
     ) -> PipelineJob: ...
 
     @classmethod
@@ -2453,6 +2454,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         *,
         result_database: ArrowDatabaseProtocol | None = None,
         read_only: bool,
+        repository_database: ArrowDatabaseProtocol | None = None,
     ) -> PipelineJob | SourceOnlyPipelineJob: ...
 
     @classmethod
@@ -2463,6 +2465,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         *,
         result_database: ArrowDatabaseProtocol | None = None,
         read_only: bool = False,
+        repository_database: ArrowDatabaseProtocol | None = None,
     ) -> PipelineJob | SourceOnlyPipelineJob:
         """Reconstruct a job or its stored source view from saved text."""
         import json as _json
@@ -2478,6 +2481,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             require_current_format,
             require_tag_only_columns,
             resolve_database_from_config,
+            reuse_repository_database,
             resolve_source_from_config,
             saved_connector_kind,
             saved_database_kind,
@@ -2513,6 +2517,17 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         ]
         if unreadable:
             raise ValueError(f"{path}: " + "; ".join(unreadable) + ".")
+        if repository_database is not None:
+            bindings = data.get("bindings", {})
+            if database is None:
+                database = reuse_repository_database(
+                    bindings.get("database"), repository_database
+                )
+            if result_database is None:
+                result_database = reuse_repository_database(
+                    bindings.get("result_database"), repository_database
+                )
+
         # A connector is supplied by the user, never rebuilt from the file (ITL-1391):
         # refused before anything is rebuilt. Nothing of the saved configuration is
         # shown.
@@ -2572,6 +2587,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             if isinstance(node, SourceNodeBase)
         }
         sources: dict[str, cp.StreamProtocol] = {}
+        saved_source_details: dict[str, str] = {}
         unresolved_sources: dict[str, dict[str, Any]] = {}
         sources_by_config: dict[str, cp.StreamProtocol | None] = {}
         for spec_name, src_config in (
@@ -2597,6 +2613,12 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             except ValueError as exc:
                 raise ValueError(f"{path}: source {spec_name!r}: {exc}") from exc
             if read_only:
+                from orcapod.pipeline.serialization import saved_source_display_class
+
+                if spec_name in slots:
+                    saved_source_details[slots[spec_name].label] = (
+                        saved_source_display_class(src_config)
+                    )
                 continue
             failure: Exception | None = None
             source: cp.StreamProtocol | None = None
@@ -2716,7 +2738,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             if result_config is not None and not isinstance(result_config, dict):
                 raise ValueError(f"{path}: bindings.result_database must be an object.")
             if result_config and read_only:
-                # The function nodes need an explicit handle to their separate store.
+                # The function nodes need a live handle to their separate store.
                 unresolved_result_database = result_config
             elif result_config and result_config.get("type") == "in_memory":
                 # An in-memory database holds nothing once its process ended: a new
@@ -2944,12 +2966,21 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 job._distribute_databases()
 
         if read_only:
-            saved_order = {
-                label: job._nodes[label]
+            saved_descriptors = {
+                label: descriptor
                 for descriptor in data["pipeline"]["nodes"].values()
                 if (label := descriptor.get("label")) in job._nodes
             }
-            return SourceOnlyPipelineJob._from_nodes(job.name, saved_order)  # pyright: ignore[reportPrivateUsage]  # loader builds the view
+            return SourceOnlyPipelineJob._from_nodes(  # pyright: ignore[reportPrivateUsage]  # loader builds the view
+                job.name,
+                {label: job._nodes[label] for label in saved_descriptors},
+                job_dag,
+                {
+                    label: descriptor["output_schema"]
+                    for label, descriptor in saved_descriptors.items()
+                },
+                saved_source_details,
+            )
 
         # Restore run metadata (run_block was already parsed earlier in this method)
         status = run_block.get("status", "pending")
