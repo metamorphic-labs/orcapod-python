@@ -2238,18 +2238,30 @@ class DynamicPodStream(StreamBase):
         """
         if not self._pod.HEAD_FROM_INPUT_HEAD or len(self._upstreams) != 1:
             return None
+        from orcapod.utils.arrow_utils import DeferredRowHash
+
         (upstream,) = self._upstreams
-        # A filter can drop rows from the input's head. Request their hashes only
-        # after deciding which rows the operator will actually show.
-        input_config = dataclasses.replace(config, all_info=False, content_hash=False)
+        # Carry the hash field through the input's normal layout and the filter's
+        # validation and column removal. Fill it only after selecting rows.
+        hash_name = config.content_hash
+        name = hash_name if isinstance(hash_name, str) else "_content_hash"
+        input_config = config
+        if hash_name:
+            input_config = dataclasses.replace(
+                config, all_info=False, content_hash=DeferredRowHash(name)
+            )
         upstream_view = head_of(upstream.head(n, columns=input_config), upstream)
         if upstream_view.status is not ViewStatus.ROWS:
             return None
         rows = self._pod.head_rows(upstream, upstream_view.table)
         if rows is None:
             return None
-        if config.content_hash:
-            rows = _attach_matching_head_hashes(upstream, rows, config)
+        if hash_name and not isinstance(hash_name, DeferredRowHash):
+            indices = rows.schema.get_all_field_indices(name)
+            if len(indices) > 1:
+                raise KeyError(f'Field "{name}" exists {len(indices)} times in schema')
+            if indices:
+                rows = _fill_matching_head_hashes(upstream, rows, indices[0])
         looked_at = upstream_view.table.num_rows
         complete = (
             upstream_view.total_rows == looked_at
@@ -2287,38 +2299,20 @@ class DynamicPodStream(StreamBase):
         )
 
 
-def _attach_matching_head_hashes(
-    upstream: StreamProtocol, rows: pa.Table, config: ColumnConfig
+def _fill_matching_head_hashes(
+    upstream: StreamProtocol, rows: pa.Table, index: int
 ) -> pa.Table:
-    """Hash the kept data rows using the input's hash field layout when known."""
+    """Fill the hash field on the kept rows, preserving its position and type."""
     from orcapod.core.datagrams import Data
     from orcapod.hashing.prefetch import prefetched_rows
 
-    name = (
-        config.content_hash if isinstance(config.content_hash, str) else "_content_hash"
-    )
-    field = pa.field(name, pa.large_string())
-    position = rows.num_columns
-    if isinstance(upstream, StreamBase):
-        # Read only the layout, even when the input has an on-demand table.
-        layout = upstream._zero_row_table(config)  # pyright: ignore[reportPrivateUsage]
-        if layout is not None and (index := layout.schema.get_field_index(name)) >= 0:
-            field = layout.schema.field(index)
-            position = next(
-                (
-                    rows.column_names.index(column)
-                    for column in layout.column_names[index + 1 :]
-                    if column in rows.column_names
-                ),
-                position,
-            )
     context = contexts.resolve_context(upstream.data_context_key)
     datas = list(Data.rows_of(rows.select(upstream.keys()[1]), context))
     with prefetched_rows(datas, context.type_converter, context.semantic_hasher):
         hashes = pa.array(
             [data.content_hash().to_string() for data in datas], type=pa.large_string()
         )
-    return rows.add_column(position, field, hashes)
+    return rows.set_column(index, rows.schema.field(index), hashes)
 
 
 def _with_explain_line(view: StreamView, stream: StreamProtocol) -> StreamView:

@@ -397,6 +397,62 @@ def test_computed_function_sorted_head_preserves_shown_hashes(n: int) -> None:
     assert stream.head(n, columns=columns).table.equals(expected, check_metadata=True)
 
 
+def test_hashed_filter_head_leaves_a_computed_operator_alone() -> None:
+    from orcapod.core.operators.base import UnaryOperator
+    from orcapod.protocols.core_protocols import StreamProtocol
+    from orcapod.types import col
+
+    invoked: list[int] = []
+
+    class CountedOperator(UnaryOperator):
+        def unary_static_process(self, stream: StreamProtocol) -> StreamProtocol:
+            invoked.append(stream.as_table().num_rows)
+            return stream
+
+        def validate_unary_input(self, stream: StreamProtocol) -> None:
+            pass
+
+        def unary_output_schema(
+            self,
+            stream: StreamProtocol,
+            *,
+            columns: ColumnConfig | dict[str, Any] | None = None,
+            all_info: bool = False,
+        ) -> tuple[Schema, Schema]:
+            return stream.output_schema(columns=columns, all_info=all_info)
+
+        def identity_structure(self) -> tuple[str]:
+            return (type(self).__name__,)
+
+    source = ArrowTableSource(pa.table({"x": [1, 2]}), source_id="filter_probe")
+    upstream = CountedOperator()(source)
+    assert upstream.as_table().num_rows == 2
+    filtered = upstream.filter(col("x") >= 1)
+    invoked.clear()
+    assert filtered.head(1).table.num_rows == 1
+    assert filtered.head(1, columns={"content_hash": True}).table.num_rows == 1
+    assert invoked == []
+
+
+def test_filter_head_still_drops_a_metadata_named_row_hash() -> None:
+    from orcapod.types import col
+
+    source = ArrowTableSource(pa.table({"x": [1, 2]}), source_id="filter_probe")
+    filtered = source.filter(col("x") >= 1)
+    assert filtered.head(
+        1, columns={"content_hash": "__digest"}
+    ).table.column_names == ["x"]
+
+
+def test_filter_head_refuses_a_hash_name_that_collides_with_an_input_column() -> None:
+    from orcapod.types import col
+
+    source = ArrowTableSource(pa.table({"x": [1, 2]}), source_id="filter_probe")
+    filtered = source.filter(col("x") >= 1)
+    with pytest.raises(KeyError, match="x"):
+        _ = filtered.head(1, columns={"content_hash": "x"})
+
+
 @pytest.mark.parametrize("name", ["_context_key", "_source_y", "_tag_digest"])
 def test_a_hash_column_named_like_another_column_group_is_kept(name: str) -> None:
     """A requested hash name equal to a column the shaping drops or keeps still works."""

@@ -982,11 +982,13 @@ def test_a_job_node_head_only_fetches_shown_entries(
 
 
 @pytest.mark.parametrize("n", [2, 3])
+@pytest.mark.parametrize("nested", [False, True], ids=["one_filter", "nested"])
 def test_a_filter_head_hashes_only_matching_entries(
-    stored: dict[str, Any], monkeypatch: pytest.MonkeyPatch, n: int
+    stored: dict[str, Any], monkeypatch: pytest.MonkeyPatch, n: int, nested: bool
 ) -> None:
     source = _source(tag_columns=["rate"])
-    filtered = source.filter(col("rate") >= 1.5)
+    upstream = source.filter(col("rate") >= 0.5) if nested else source
+    filtered = upstream.filter(col("rate") >= 1.5)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         keys = _record_head_entry_reads(monkeypatch)
@@ -1002,6 +1004,35 @@ def test_a_filter_head_hashes_only_matching_entries(
         assert len(scan.key_ranges or ()) == n - 1
         expected = source.head(n, all_info=True).table.slice(1)
     assert shown.equals(expected, check_metadata=True)
+
+
+def test_filter_head_defers_hashes_through_a_side_effect_job_node(
+    stored: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from orcapod import PipelineJob
+    from orcapod.databases import InMemoryArrowDatabase
+    from orcapod.side_effects import SideEffectJobNode, SideEffectPod
+
+    delivered: list[str] = []
+
+    def receive(vector: SpiralDBEntry, ctx: InvocationContext) -> None:
+        delivered.append(vector.key)
+
+    source = _source(tag_columns=["rate"]).select_data_columns(["vector"])
+    job = PipelineJob(name="head", database=InMemoryArrowDatabase())
+    with job:
+        SideEffectPod(receive).process(source, label="target")
+    _run(job, "sync")
+    node = job.nodes["target"]
+    assert isinstance(node, SideEffectJobNode)
+    filtered = node.filter(col("rate") >= 1.5)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        keys = _record_head_entry_reads(monkeypatch)
+        shown = filtered.head(2, all_info=True).table
+    assert shown.num_rows == 1
+    assert keys == [entry.key for entry in _entries(shown, "vector")]
+    assert len(delivered) == 3
 
 
 @pytest.mark.parametrize("orchestrator", ["sync", "async"])

@@ -367,8 +367,16 @@ def _table_of_rows(
             full, head_rows, tag_keys() if column_config.sort_by_tags else ()
         )
         if column_config.content_hash:
-            hashes = [held_data[i].content_hash().to_string() for i in indices]
+            held_data = [held_data[i] for i in indices]
         column_config = dataclasses.replace(column_config, sort_by_tags=False)
+
+    def content_hashes() -> pa.Array[Any]:
+        values = (
+            hashes
+            if head_rows is None
+            else [data.content_hash().to_string() for data in held_data]
+        )
+        return pa.array(values, type=pa.large_string())
 
     def shape(carried: pa.Table) -> pa.Table:
         return arrow_utils.apply_column_config(carried, column_config, tag_keys())
@@ -376,7 +384,7 @@ def _table_of_rows(
     return arrow_utils.with_content_hash_column(
         full,
         column_config.content_hash,
-        lambda: pa.array(hashes, type=pa.large_string()),
+        content_hashes,
         shape,
     )
 

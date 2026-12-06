@@ -1885,6 +1885,10 @@ def unused_column_name(table: "pa.Table", base: str) -> str:
     return name
 
 
+class DeferredRowHash(str):
+    """An internal column name requesting the hash field layout without its values."""
+
+
 def with_content_hash_column(
     table: "pa.Table",
     content_hash: bool | str,
@@ -1905,7 +1909,8 @@ def with_content_hash_column(
     Args:
         table: The rows, with every column ``shape`` needs.
         content_hash: The column configuration's ``content_hash``: ``False`` for none,
-            ``True`` for ``_content_hash``, or the name of the column.
+            ``True`` for ``_content_hash``, or the name of the column. An internal
+            ``DeferredRowHash`` name reserves the field for a filter to fill later.
         hashes: Returns the content hash of each row of ``table``, in its order, as a
             ``large_string`` array. Called only when a content hash is requested.
         shape: Sorts and filters the table (it must keep every column it does not drop
@@ -1917,11 +1922,16 @@ def with_content_hash_column(
     """
     if not content_hash:
         return shape(table)
-    name = content_hash if isinstance(content_hash, str) else "_content_hash"
+    name = str(content_hash) if isinstance(content_hash, str) else "_content_hash"
     carrier = unused_column_name(table, "row content hash")
+    values = (
+        pa.array([""] * table.num_rows, type=pa.large_string())
+        if isinstance(content_hash, DeferredRowHash)
+        else hashes()
+    )
     carried = table.append_column(
         pa.field(carrier, pa.large_string(), nullable=nullable),
-        hashes(),
+        values,
     )
     shaped = shape(carried)
     return shaped.rename_columns(
