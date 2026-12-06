@@ -3829,6 +3829,69 @@ def test_fail_fast_keeps_a_missing_input_error_when_the_crash_observer_raises(
     assert events.ends_last("size")
 
 
+@pytest.mark.parametrize("fetching_output", [False, True], ids=["scalar", "reference"])
+def test_sync_fail_fast_preserves_missing_input_when_start_observer_interrupts(
+    stored: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fetching_output: bool,
+) -> None:
+    """Raise the already-known input error after a single start observer call."""
+    from orcapod import PipelineJob
+    from orcapod.core.nodes.function_node import FunctionJobNode
+    from orcapod.databases import DeltaTableDatabase
+
+    missing: list[SpiralDBEntryMissingError] = []
+    starts: list[int] = []
+    compute = FunctionJobNode._instance_id_or_missing  # pyright: ignore[reportPrivateUsage]
+
+    class ObserverInterrupt(BaseException):
+        """Interrupt the start callback for the row whose input is missing."""
+
+    def lookup(
+        self: FunctionJobNode, tag: Any, data: Any
+    ) -> bytes | SpiralDBEntryMissingError:
+        """Capture the exact error from the encoded source's instance lookup."""
+        outcome = compute(self, tag, data)
+        if self.label == "target" and isinstance(outcome, SpiralDBEntryMissingError):
+            missing.append(outcome)
+        return outcome
+
+    class Observer(_Events):
+        def on_data_start(self, node: str, tag: Any, data: Any) -> None:
+            """Interrupt after counting the missing row's start."""
+            if node == "target":
+                row_id = tag.as_dict()["id"]
+                starts.append(row_id)
+                if row_id == 1:
+                    raise ObserverInterrupt("missing-input start observer interrupted")
+
+    @function_pod(output_keys="result")
+    def scalar(vector: SpiralDBEntry) -> int:
+        """Produce an ordinary scalar output for a valid reference."""
+        return len(vector.key)
+
+    @function_pod(output_keys="result")
+    def reference(vector: SpiralDBEntry) -> SpiralDBEntry:
+        """Return a reference so output hashing takes the fetching path."""
+        return vector
+
+    job = PipelineJob(
+        name="missing-input-start", database=DeltaTableDatabase(tmp_path / "db")
+    )
+    with job:
+        pod = reference if fetching_output else scalar
+        pod.pod(_source_with_a_missing_entry(), label="target")
+
+    monkeypatch.setattr(FunctionJobNode, "_instance_id_or_missing", lookup)
+    with pytest.raises(BaseException) as raised:
+        _run_observed(job, "sync", "fail_fast", Observer())
+    (original,) = missing
+    assert starts == [0, 1]
+    assert raised.value is original
+    assert any("start observer interrupted" in note for note in original.__notes__)
+
+
 def test_fail_fast_reports_the_first_missing_input_entry_not_a_later_error(
     stored: dict[str, Any], tmp_path: Path
 ):

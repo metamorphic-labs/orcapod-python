@@ -3132,7 +3132,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     )
             else:
                 for tag, data, instance_id in upstream_entries:
-                    ctx_obs.on_data_start(node_label, tag, data)
+                    if error_policy == "fail_fast" and isinstance(
+                        instance_id, SpiralDBEntryMissingError
+                    ):
+                        with keep_run_error(instance_id, "Observer on_data_start"):
+                            ctx_obs.on_data_start(node_label, tag, data)
+                    else:
+                        ctx_obs.on_data_start(node_label, tag, data)
 
                     if isinstance(instance_id, SpiralDBEntryMissingError):
                         # The row has no input hash: a failed row, as one whose function
@@ -3632,8 +3638,16 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         self._deferred_records = []
         try:
             for tag, data, instance_id in upstream_entries:
-                with _recover_observer_batch(recover_before_input):
-                    ctx_obs.on_data_start(node_label, tag, data)
+                if error_policy == "fail_fast" and isinstance(
+                    instance_id, SpiralDBEntryMissingError
+                ):
+                    with _report_during_batch_failure(
+                        recover_before_input, instance_id, "Observer on_data_start"
+                    ):
+                        ctx_obs.on_data_start(node_label, tag, data)
+                else:
+                    with _recover_observer_batch(recover_before_input):
+                        ctx_obs.on_data_start(node_label, tag, data)
                 active_row = (tag, data)
                 if isinstance(instance_id, SpiralDBEntryMissingError):
                     # No input hash: a failed row (see ``execute``).
