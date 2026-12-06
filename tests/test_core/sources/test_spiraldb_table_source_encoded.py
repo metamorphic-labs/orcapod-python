@@ -4270,6 +4270,87 @@ def test_a_sync_observer_failure_ends_the_held_tail(
         assert sorted(_values(table, "id")) == [0, 1, 2]
 
 
+def test_sync_crash_observer_recovery_uses_the_active_output_prefetch(
+    stored: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Recover valid siblings with the batch digests when the service goes offline."""
+    from collections.abc import Sequence
+
+    from orcapod.core.nodes.function_node import FunctionJobNode
+    from orcapod.core.sources import spiraldb_entries
+    from orcapod.databases import DeltaTableDatabase
+    from orcapod.errors import OrcapodDatabaseWriteError
+
+    entries = _entries(_table(_source()), "vector")
+    calls: list[int] = []
+    writes: list[int] = []
+    crashes: list[int] = []
+    fetches: list[int] = []
+    job = _picking_job(tmp_path, entries, calls)
+    original = OrcapodDatabaseWriteError(("pipeline-records",))
+    unavailable = False
+    fetch = spiraldb_entries._fetch  # pyright: ignore[reportPrivateUsage]
+    add_record = FunctionJobNode._add_pipeline_record  # pyright: ignore[reportPrivateUsage]
+
+    def fetch_entries(
+        batch: Sequence[SpiralDBEntry], *args: Any, **kwargs: Any
+    ) -> None:
+        """Count grouped and individual fetches, then fail once the service is down."""
+        fetches.append(len(batch))
+        if unavailable:
+            raise RuntimeError("entry service unavailable after prefetch")
+        fetch(batch, *args, **kwargs)
+
+    def record(self: FunctionJobNode, tag: Any, *args: Any, **kwargs: Any) -> None:
+        """Fail the first pipeline write and track submissions for the siblings."""
+        if self.label == "pick":
+            row = tag.as_dict()["id"]
+            writes.append(row)
+            if row == 0:
+                raise original
+        add_record(self, tag, *args, **kwargs)
+
+    class Observer(_Events):
+        """Bring the entry service down during the first cleanup crash report."""
+
+        def on_data_crash(self, node: str, tag: Any, *args: Any, **kwargs: Any) -> None:
+            """Fail cleanup for the first row while tracking every crash report."""
+            nonlocal unavailable
+            if node == "pick":
+                row = tag.as_dict()["id"]
+                crashes.append(row)
+                if row == 0:
+                    unavailable = True
+                    raise RuntimeError("cleanup crash observer failed")
+
+    # Unknown sign-in keeps the three digests only in the active prefetch.
+    monkeypatch.setattr(spiraldb_entries, "sign_in_scope", lambda: None)
+    monkeypatch.setattr(spiraldb_entries, "_fetch", fetch_entries)
+    monkeypatch.setattr(FunctionJobNode, "_add_pipeline_record", record)
+    with pytest.raises(OrcapodDatabaseWriteError) as raised:
+        _run_observed(job, "sync", "continue", Observer())
+    assert raised.value is original
+    assert calls == [0, 1, 2]
+    assert crashes == [0, 1, 2]
+
+    # A fresh handle can see only the sibling records committed after recovery.
+    store = DeltaTableDatabase(tmp_path / "db")
+    paths = [
+        path
+        for path in store.list_table_paths()
+        if path[1] == "pick" and path[-1].startswith("pdb")
+    ]
+    committed = [
+        row
+        for path in paths
+        if (table := store.get_all_records(path)) is not None
+        for row in _values(table, "id")
+    ]
+    assert sorted(committed) == [1, 2]
+    assert writes == [0, 1, 2]
+    assert fetches == [3]
+
+
 @pytest.mark.parametrize("orchestrator", ["sync", "async"])
 @pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt])
 @pytest.mark.parametrize("callback", ["start", "logger", "end", "crash"])
@@ -4300,6 +4381,7 @@ def test_observer_failure_keeps_computed_batch_records(
     original = error_type("batch observer failed")
     observed: list[tuple[str, int]] = []
     submitted: list[int] = []
+    sent: list[int] = []
     expected = (
         [0]
         if starts_next
@@ -4365,12 +4447,27 @@ def test_observer_failure_keeps_computed_batch_records(
                         await held.wait()
                     yield row
 
+        class TraceWriter:
+            """Track outgoing rows before forwarding them to the real channel."""
+
+            def __init__(self, writer: Any) -> None:
+                self.writer = writer
+
+            async def send(self, item: Any) -> None:
+                """Record producer sends even when no consumer has resumed."""
+                sent.append(item[0].as_dict()["id"])
+                await self.writer.send(item)
+
+            async def close(self) -> None:
+                """Forward closure to the real channel."""
+                await self.writer.close()
+
         async def gate_input(
             self: FunctionJobNode, input_channel: Any, output: Any, **kwargs: Any
         ) -> None:
-            """Gate the job node's input only in the start and logger cases."""
+            """Trace the node's delivery and gate input during the setup cases."""
             source: Any = GatedInput(input_channel) if starts_next else input_channel
-            await execute(self, source, output, **kwargs)
+            await execute(self, source, TraceWriter(output), **kwargs)
 
         async def ready_batch(reader: Any, first: Any) -> list[Any]:
             """Keep an initial result held or collect the full terminal-event batch."""
@@ -4388,6 +4485,7 @@ def test_observer_failure_keeps_computed_batch_records(
     assert raised.value is original
     assert sorted(calls) == ([0] if starts_next else [0, 1, 2])
     assert sorted(submitted) == expected
+    assert sent == []
     assert all(count == 1 for count in Counter(observed).values())
     assert observed.count((callback, int(starts_next))) == 1
 

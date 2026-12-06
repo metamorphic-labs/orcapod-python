@@ -3548,9 +3548,15 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                                 emit_row(row)
                 prefetch.close()
             except Exception as exc:
-                with keep_run_error(run_error_for(exc), "Closing the output prefetch"):
-                    prefetch.close()
-                abort(rows[reported:], exc, recover_from_callback)
+                run_error = run_error_for(exc)
+                try:
+                    # An abort observer can trigger recovery of the prefetched tail.
+                    abort(rows[reported:], exc, recover_from_callback)
+                finally:
+                    with keep_run_error(
+                        run_error, "Closing the output prefetch", interrupted=True
+                    ):
+                        prefetch.close()
                 raise
             except BaseException as exc:
                 if not records_recovered:
@@ -5808,6 +5814,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
                 def recover_pending(error: BaseException) -> None:
                     """Submit every completed sibling before observer failure stops delivery."""
+                    # Recovery records completed siblings without sending them
+                    # downstream, and runs only when the run raises. A record
+                    # requires a completed result with a valid hash.
                     pending = [
                         (key, out)
                         for key, (_, _, out, _) in held_ends.items()
