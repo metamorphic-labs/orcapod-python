@@ -742,7 +742,7 @@ class RetainedOutputHashes:
 
     @contextmanager
     def active(self, *, recovering: bool = False) -> Iterator[None]:
-        """Capture digests, or reuse them and permit only grouped recovery reads."""
+        """Capture and reuse digests, limiting recovery reads to grouped prefetches."""
         opened = [True]
         token = _OUTPUT_HASHES.set(_OutputHashContext(self, recovering, opened))
         try:
@@ -758,6 +758,15 @@ class _OutputHashContext(NamedTuple):
     retained: RetainedOutputHashes
     recovering: bool
     opened: list[bool]
+
+    def known(self, key: _EntryKey, batch_outcome: _Outcome | None) -> _Outcome | None:
+        """Use retained digests in either mode and retain failed reads for recovery."""
+        if batch_outcome is not None and not isinstance(batch_outcome, Exception):
+            return batch_outcome
+        saved = self.retained.outcomes.get(key)
+        if saved is not None and (self.recovering or isinstance(saved, ContentHash)):
+            return saved
+        return batch_outcome
 
 
 _OUTPUT_HASHES: ContextVar[_OutputHashContext | None] = ContextVar(
@@ -866,12 +875,8 @@ def prefetched_entries(entries: Iterable[SpiralDBEntry]) -> Iterator[None]:
     for entry in requested:
         key = _entry_key(entry, sign_in)
         known = batch.get(entry)
-        if (
-            retained is not None
-            and retained.recovering
-            and (known is None or isinstance(known, Exception))
-        ):
-            known = retained.retained.outcomes.get(key, known)
+        if retained is not None:
+            known = retained.known(key, known)
         if known is None and sign_in is not None:
             known = _CACHE.known(key)
         if known is None:
@@ -953,12 +958,8 @@ def cached_content_hash(entry: SpiralDBEntry) -> ContentHash:
     retained = _output_hash_context()
     key = _entry_key(entry, sign_in)
     known: _Outcome | None = _batch_outcomes(sign_in).get(entry)
-    if (
-        retained is not None
-        and retained.recovering
-        and (known is None or isinstance(known, Exception))
-    ):
-        known = retained.retained.outcomes.get(key, known)
+    if retained is not None:
+        known = retained.known(key, known)
     if known is None:
         known = None if sign_in is None else _CACHE.known(key)
         if known is None:

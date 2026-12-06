@@ -119,7 +119,6 @@ from orcapod.contexts.stored import (
 from orcapod.utils.database_errors import (
     commit_best_effort,
     database_write_path,
-    keep_database_error,
     keep_run_error,
 )
 from orcapod.protocols.core_protocols import (
@@ -190,9 +189,7 @@ def _recover_observer_batch(
     try:
         yield
     except BaseException as exc:
-        with keep_run_error(
-            exc, "Submitting records after an observer failure", interrupted=True
-        ):
+        with keep_run_error(exc, "Submitting records after an observer failure"):
             _ = recover(exc)
         raise
 
@@ -241,7 +238,7 @@ def _report_during_batch_failure(
     hook: str,
 ) -> Iterator[None]:
     """Keep the first error and recover held records if failure reporting raises."""
-    with keep_run_error(original, hook, interrupted=True):
+    with keep_run_error(original, hook):
         with (
             _recover_observer_batch(lambda _: recover(original))
             if recover is not None
@@ -262,7 +259,7 @@ def _recovery_output_hashes(
     # failure, reuse fetched hashes, and commit only submissions on cancellation.
     with retained.active(recovering=True), contextlib.ExitStack() as prefetch:
         if rows:
-            with keep_run_error(original, "Prefetching held rows", interrupted=True):
+            with keep_run_error(original, "Prefetching held rows"):
                 _ = prefetch.enter_context(
                     prefetched_rows(
                         rows, data_context.type_converter, data_context.semantic_hasher
@@ -2924,7 +2921,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         try:
             commit()
         except OrcapodDatabaseError as exc:
-            with keep_database_error(exc, "Observer on_node_end"):
+            with keep_run_error(exc, "Observer on_node_end"):
                 ctx_obs.on_node_end(node_label, node_hash)
             raise
 
@@ -3185,17 +3182,17 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                             # policy: error_policy only decides about rows whose function
                             # raised.
                             exc.add_context(node_label=node_label, tag=tag.as_dict())
-                            with keep_database_error(exc, "Observer on_data_crash"):
+                            with keep_run_error(exc, "Observer on_data_crash"):
                                 ctx_obs.on_data_crash(node_label, tag, data, exc)
-                            with keep_database_error(exc, "Observer on_node_end"):
+                            with keep_run_error(exc, "Observer on_node_end"):
                                 ctx_obs.on_node_end(node_label, node_hash)
                             raise
                         except TypeIdentityError as exc:
                             # A stored row that cannot be decoded as its class is never
                             # skipped as a row failure, whatever the error policy (ITL-881).
-                            with keep_database_error(exc, "Observer on_data_crash"):
+                            with keep_run_error(exc, "Observer on_data_crash"):
                                 ctx_obs.on_data_crash(node_label, tag, data, exc)
-                            with keep_database_error(exc, "Observer on_node_end"):
+                            with keep_run_error(exc, "Observer on_node_end"):
                                 ctx_obs.on_node_end(node_label, node_hash)
                             raise
                         except Exception as exc:
@@ -3207,9 +3204,14 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                                 exc,
                                 exc_info=True,
                             )
-                            ctx_obs.on_data_crash(node_label, tag, data, exc)
+                            with keep_run_error(
+                                exc if error_policy == "fail_fast" else None,
+                                "Observer on_data_crash",
+                            ):
+                                ctx_obs.on_data_crash(node_label, tag, data, exc)
                             if error_policy == "fail_fast":
-                                ctx_obs.on_node_end(node_label, node_hash)
+                                with keep_run_error(exc, "Observer on_node_end"):
+                                    ctx_obs.on_node_end(node_label, node_hash)
                                 raise
                             failed_rows += 1
                             continue
@@ -3234,9 +3236,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             ctx_obs.on_node_end(node_label, node_hash)
         except BaseException as run_error:
             if isinstance(run_error, Exception) or outputs_fetch:
-                with keep_run_error(
-                    run_error, "Committing submitted records", interrupted=True
-                ):
+                with keep_run_error(run_error, "Committing submitted records"):
                     self._commit_after_failure(run_error)
             # A run that raised defines no rows: the node reads as one with no run.
             self.clear_cache()
@@ -3418,7 +3418,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 exc_info=True,
             )
             if error_policy == "fail_fast":
-                with keep_run_error(exc, "Observer on_data_crash", interrupted=True):
+                with keep_run_error(exc, "Observer on_data_crash"):
                     ctx_obs.on_data_crash(node_label, tag, data, exc)
                 end_node(exc)
                 raise exc
@@ -3529,9 +3529,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 """Submit remaining records even if another row fails to record."""
                 recorded: list[tuple[_HeldRow, SpiralDBEntryMissingError | None]] = []
                 for row in tail:
-                    with keep_run_error(
-                        error, "Recording a held row after failure", interrupted=True
-                    ):
+                    with keep_run_error(error, "Recording a held row after failure"):
                         recorded.append((row, record_row(row)))
                 return recorded
 
@@ -3585,9 +3583,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     records_recovered = True
                     for row, row_error in record_remaining_rows(rows, interruption):
                         with keep_run_error(
-                            interruption,
-                            "Reporting an interrupted batch row",
-                            interrupted=True,
+                            interruption, "Reporting an interrupted batch row"
                         ):
                             report_row(row, row_error)
                             if row_error is None:
@@ -3599,15 +3595,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     # An abort observer can trigger recovery of the prefetched tail.
                     abort(rows[reported:], exc, recover_from_callback)
                 finally:
-                    with keep_run_error(
-                        run_error, "Closing the output prefetch", interrupted=True
-                    ):
+                    with keep_run_error(run_error, "Closing the output prefetch"):
                         prefetch.close()
                 raise
             except BaseException as exc:
-                with keep_run_error(
-                    exc, "Closing the output prefetch", interrupted=True
-                ):
+                with keep_run_error(exc, "Closing the output prefetch"):
                     prefetch.close()
                 raise
             finally:
@@ -3684,7 +3676,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     # crash is reported there, before the node's end.
                     active_row = None
                     fatal = (tag, data, exc)
-                    with keep_database_error(exc, "Finishing the rows held before it"):
+                    with keep_run_error(exc, "Finishing the rows held before it"):
                         finish()
                     if fatal is not None:
                         abort((), exc)
@@ -3716,7 +3708,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             if not node_ended:
                 # A failure outside row processing still owes the held rows their
                 # records and terminal events. A secondary failure cannot replace it.
-                with keep_run_error(exc, "Finishing the held rows", interrupted=True):
+                with keep_run_error(exc, "Finishing the held rows"):
                     recover_before_input(exc)
                 if not node_ended:
                     abort((), exc)
@@ -5883,9 +5875,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         for key, out in pending:
                             original_tag, inp, instance = input_store.pop(key)
                             with keep_run_error(
-                                error,
-                                "Recording a held row after failure",
-                                interrupted=True,
+                                error, "Recording a held row after failure"
                             ):
                                 try:
                                     output_hash = take_result_hash(key, out)
@@ -5929,18 +5919,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     """
                     if isinstance(exc, OrcapodDatabaseError):
                         exc.add_context(node_label=node_label, tag=tag.as_dict())
-                    if isinstance(exc, (OrcapodDatabaseError, TypeIdentityError)):
-                        with (
-                            _report_during_batch_failure(
-                                preserve_pending, exc, "Observer on_data_crash"
-                            )
-                            if batch_observer is not None
-                            else keep_database_error(exc, "Observer on_data_crash")
-                        ):
-                            ctx_obs.on_data_crash(node_label, tag, data, exc)
-                        return False
-                    if error_policy == "fail_fast" and isinstance(
-                        exc, SpiralDBEntryMissingError
+                    if error_policy == "fail_fast" or isinstance(
+                        exc, (OrcapodDatabaseError, TypeIdentityError)
                     ):
                         with _report_during_batch_failure(
                             preserve_pending, exc, "Observer on_data_crash"
@@ -5948,8 +5928,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                             ctx_obs.on_data_crash(node_label, tag, data, exc)
                         return False
                     reporting.on_data_crash(node_label, tag, data, exc)
-                    if error_policy == "fail_fast":
-                        return False
                     failed_rows[0] += 1
                     return True
 
@@ -5960,7 +5938,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     instance_id = self._instance_id_or_missing(tag, data)
                     if isinstance(instance_id, SpiralDBEntryMissingError):
                         # No input hash: a failed row (ITL-1789).
-                        reporting.on_data_start(node_label, tag, data)
+                        if error_policy == "fail_fast":
+                            with _report_during_batch_failure(
+                                preserve_pending, instance_id, "Observer on_data_start"
+                            ):
+                                ctx_obs.on_data_start(node_label, tag, data)
+                        else:
+                            reporting.on_data_start(node_label, tag, data)
                         if not lookup_crashed(tag, data, instance_id):
                             raise instance_id
                         return
@@ -6025,18 +6009,16 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                                     # The sync path makes this lookup
                                     # inside the row, after its start:
                                     # the same events here.
-                                    with keep_database_error(
-                                        exc
-                                        if isinstance(
-                                            exc,
-                                            (
-                                                OrcapodDatabaseError,
-                                                TypeIdentityError,
-                                            ),
-                                        )
-                                        else None,
-                                        "Observer on_data_start",
+                                    if error_policy == "fail_fast" or isinstance(
+                                        exc, (OrcapodDatabaseError, TypeIdentityError)
                                     ):
+                                        with _report_during_batch_failure(
+                                            preserve_pending,
+                                            exc,
+                                            "Observer on_data_start",
+                                        ):
+                                            ctx_obs.on_data_start(node_label, tag, data)
+                                    else:
                                         reporting.on_data_start(node_label, tag, data)
                                     if not lookup_crashed(tag, data, exc):
                                         raise
@@ -6292,7 +6274,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                             error.add_context(node_label=node_label)
                         else:
                             failed_rows[0] += 1
-                        if batch_observer is not None and isinstance(
+                        if error_policy == "fail_fast" or isinstance(
                             error, (OrcapodDatabaseError, TypeIdentityError)
                         ):
                             with _report_during_batch_failure(
@@ -6368,9 +6350,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             # Another node's failure cancelled this one: commit what it wrote, as a
             # failing node does. The job's flush commits neither a node's ephemeral
             # database nor its result table ahead of its pipeline records.
-            with keep_run_error(
-                cancelled, "Committing submitted records", interrupted=True
-            ):
+            with keep_run_error(cancelled, "Committing submitted records"):
                 self._commit_after_failure(cancelled)
             # A cancelled run defines no rows: the node reads as one with no run.
             self.clear_cache()
@@ -6410,18 +6390,14 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         ctx_obs.on_node_end(node_label, node_hash)
                     held_ends.clear()
             finally:
-                with keep_run_error(
-                    original_error, "Committing held records", interrupted=True
-                ):
+                with keep_run_error(original_error, "Committing held records"):
                     self._commit_after_failure(original_error)
                 # A run that raised defines no rows: the node reads as one with no
                 # run, as on the sync path.
                 self.clear_cache()
             raise
         except BaseException as interrupted:
-            with keep_run_error(
-                interrupted, "Committing submitted records", interrupted=True
-            ):
+            with keep_run_error(interrupted, "Committing submitted records"):
                 self._commit_after_failure(interrupted)
             self.clear_cache()
             raise

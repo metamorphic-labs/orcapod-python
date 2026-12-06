@@ -61,7 +61,7 @@ from orcapod.errors import (
     OrcapodDatabaseError,
     TypeIdentityError,
 )
-from orcapod.utils.database_errors import keep_database_error, note_callback_failure
+from orcapod.utils.database_errors import keep_run_error, note_callback_failure
 from orcapod.protocols.core_protocols import (
     ArgumentGroup,
     FunctionPodProtocol,
@@ -898,20 +898,24 @@ class _FunctionPodBase(TraceableBase):
                     # A failed database read or write fails the run; only rows whose
                     # function raised are skipped.
                     exc.add_context(tag=tag.as_dict())
-                    with keep_database_error(exc, "Observer on_data_crash"):
+                    with keep_run_error(exc, "Observer on_data_crash"):
                         obs.on_data_crash(pod_label, tag, data, exc)
                     raise
                 except TypeIdentityError as exc:
                     # A stored row that cannot be decoded as its class is never
                     # skipped as a row failure (ITL-881).
-                    with keep_database_error(exc, "Observer on_data_crash"):
+                    with keep_run_error(exc, "Observer on_data_crash"):
                         obs.on_data_crash(pod_label, tag, data, exc)
                     raise
                 except Exception as exc:
                     logger.debug(
                         "Data processing failed, skipping: %s", exc, exc_info=True
                     )
-                    obs.on_data_crash(pod_label, tag, data, exc)
+                    with keep_run_error(
+                        exc if error_policy == "fail_fast" else None,
+                        "Observer on_data_crash",
+                    ):
+                        obs.on_data_crash(pod_label, tag, data, exc)
                     if error_policy == "fail_fast":
                         raise
                 else:

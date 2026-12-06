@@ -70,72 +70,44 @@ def database_error_of(
 
 
 @contextmanager
-def keep_database_error(
-    database_error: OrcapodDatabaseError | TypeIdentityError | None, during: str
-) -> Iterator[None]:
-    """Run a callback so that it cannot replace a propagating database error.
+def keep_run_error(run_error: BaseException | None, during: str) -> Iterator[None]:
+    """Preserve a propagating error when cleanup raises, including interruptions.
 
-    With ``database_error`` set, an ``Exception`` the block raises is logged and noted on
-    ``database_error`` (see ``note_callback_failure``) and not re-raised, so the caller's
-    ``raise`` propagates the database error. With ``database_error=None`` the block runs
-    unchanged and its exceptions propagate.
+    Record the secondary error on the run's database error or first exception
+    group leaf. With no prior error, run the callback unchanged.
 
     Args:
-        database_error: The database error (or identity error) on its way out, or ``None``
-            when none is.
+        run_error: The propagating error, or ``None`` after a successful run.
         during: What the block runs, for the log and the note.
 
     Yields:
         Nothing; the block runs inside the context.
     """
-    if database_error is None:
+    if run_error is None:
         yield
         return
     try:
         yield
-    except Exception as failure:
-        note_callback_failure(database_error, during, failure)
-
-
-@contextmanager
-def keep_run_error(
-    run_error: BaseException, during: str, *, interrupted: bool = False
-) -> Iterator[None]:
-    """Run a cleanup callback so that it cannot replace the run's own error.
-
-    Used while a failed run reports its held rows' crashes before the node's end: an
-    ``Exception`` the block raises is logged and noted on the error the run carries
-    (its database error when it holds one, otherwise the first error inside it, which
-    an orchestrator raises out of a task group) and not
-    re-raised, so the next callback still runs and the caller's ``raise`` propagates
-    the original error.
-
-    Args:
-        run_error: The error the run failed with, which the caller re-raises.
-        during: What the block runs, for the log and the note.
-        interrupted: Also preserve an interruption against another
-            ``BaseException`` during its cleanup.
-
-    Yields:
-        Nothing; the block runs inside the context.
-    """
-    try:
-        yield
     except BaseException as failure:
-        if not interrupted and not isinstance(failure, Exception):
-            raise
-        logger.warning(
-            "%s raised while a failed run was reporting its end; the run's own "
-            + "error is raised instead: %s",
-            during,
-            failure,
-            exc_info=failure,
-        )
-        carrier = database_error_of(run_error) or _first_leaf(run_error)
-        carrier.add_note(
-            f"{during} also raised while this error propagated: "
-            + f"{type(failure).__name__}: {failure}"
-        )
+        carrier = database_error_of(run_error)
+        if carrier is None:
+            carrier = _first_leaf(run_error)
+        try:
+            detail = str(failure)
+        except BaseException:
+            detail = "<exception text unavailable>"
+        try:
+            BaseException.add_note(
+                carrier,
+                f"{during} also raised while this error propagated: "
+                f"{type(failure).__name__}: {detail}",
+            )
+            logger.warning(
+                "%s raised during failure cleanup: %s", during, detail, exc_info=failure
+            )
+        except BaseException:
+            # A log handler must not mask the original either.
+            pass
 
 
 def _first_leaf(error: BaseException) -> BaseException:

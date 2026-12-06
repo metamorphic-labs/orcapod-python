@@ -4464,6 +4464,104 @@ def test_record_write_failure_recovery_reuses_fetched_output_hashes(
         assert hashes[1] != hashes[3]
 
 
+@pytest.mark.parametrize("failure_site", ["fatal-row", "final-commit"])
+def test_sync_failure_keeps_retained_hashes_and_original_error(
+    stored: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_site: str,
+) -> None:
+    """Reuse earlier digests and preserve the commit error over an observer interrupt."""
+    from collections.abc import Sequence
+
+    from orcapod.core.nodes.function_node import FunctionJobNode
+    from orcapod.core.sources import spiraldb_entries
+    from orcapod.databases import DeltaTableDatabase
+    from orcapod.errors import OrcapodDatabaseWriteError
+    from orcapod.pipeline import SyncPipelineOrchestrator
+
+    refs = _entries(_table(_source()), "vector")
+    fatal_row = failure_site == "fatal-row"
+    if fatal_row:
+        refs = [refs[0], refs[1], refs[0], refs[2]]
+    calls: list[int] = []
+    reads: list[list[str]] = []
+    node_ends: list[str] = []
+    job = _picking_job(tmp_path, refs, calls)
+    original = OrcapodDatabaseWriteError(("pipeline-records",))
+    fetch = spiraldb_entries._fetch  # pyright: ignore[reportPrivateUsage]
+    process = FunctionJobNode._process_data_internal  # pyright: ignore[reportPrivateUsage]
+    commit = FunctionJobNode._commit_at_node_end  # pyright: ignore[reportPrivateUsage]
+
+    class ObserverInterrupt(BaseException):
+        """A non-Exception raised while reporting the failed commit."""
+
+    def fetch_entries(
+        batch: Sequence[SpiralDBEntry], *args: Any, **kwargs: Any
+    ) -> None:
+        """Track each fetch and the identities it submitted."""
+        reads.append([entry.key for entry in batch])
+        fetch(batch, *args, **kwargs)
+
+    def fail_during_input(
+        self: FunctionJobNode, tag: Any, data: Any, **kwargs: Any
+    ) -> Any:
+        """Stop the fourth row after a second batch has held the third result."""
+        if self.label == "pick" and tag.as_dict()["id"] == 3:
+            raise original
+        return process(self, tag, data, **kwargs)
+
+    def fail_during_commit(self: FunctionJobNode) -> None:
+        """Fail the final commit after all three pipeline records are queued."""
+        if self.label == "pick":
+            raise original
+        commit(self)
+
+    class Observer(_Events):
+        """Record each node-end callback and interrupt the failed commit report."""
+
+        def on_node_end(self, node: str, *args: Any, **kwargs: Any) -> None:
+            """Raise a secondary failure only in the final-commit scenario."""
+            if node == "pick":
+                node_ends.append(node)
+                if not fatal_row:
+                    raise ObserverInterrupt("commit observer interrupted")
+
+    # An unknown sign-in prevents the shared cache from hiding a redundant fetch.
+    monkeypatch.setattr(spiraldb_entries, "sign_in_scope", lambda: None)
+    monkeypatch.setattr(spiraldb_entries, "_fetch", fetch_entries)
+    if fatal_row:
+        monkeypatch.setattr(
+            FunctionJobNode, "_process_data_internal", fail_during_input
+        )
+    else:
+        monkeypatch.setattr(FunctionJobNode, "_commit_at_node_end", fail_during_commit)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pytest.raises(BaseException) as raised:
+            job.run(
+                orchestrator=SyncPipelineOrchestrator(error_policy="continue"),
+                observer=Observer(),
+                commit_every_rows=2 if fatal_row else 10,
+            )
+    assert raised.value is original
+    assert node_ends == ["pick"]
+    assert calls == [0, 1, 2]
+    if fatal_row:
+        assert reads == [[refs[0].key, refs[1].key]]
+    else:
+        assert any("commit observer interrupted" in note for note in original.__notes__)
+    store = DeltaTableDatabase(tmp_path / "db")
+    committed = sorted(
+        row
+        for path in store.list_table_paths()
+        if path[1] == "pick" and path[-1].startswith("pdb")
+        if (table := store.get_all_records(path)) is not None
+        for row in _values(table, "id")
+    )
+    assert committed == [0, 1, 2]
+
+
 def test_async_cancellation_commits_only_submitted_pipeline_records(
     stored: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
