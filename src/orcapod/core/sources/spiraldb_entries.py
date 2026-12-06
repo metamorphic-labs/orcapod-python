@@ -740,6 +740,10 @@ class RetainedOutputHashes:
         if previous is None or isinstance(previous, Exception):
             self.outcomes[key] = outcome
 
+    def clear(self) -> None:
+        """Release the settled batch's outcomes to the bounded process cache."""
+        self.outcomes.clear()
+
     @contextmanager
     def active(self, *, recovering: bool = False) -> Iterator[None]:
         """Capture and reuse digests, limiting recovery reads to grouped prefetches."""
@@ -772,6 +776,16 @@ class _OutputHashContext(NamedTuple):
 _OUTPUT_HASHES: ContextVar[_OutputHashContext | None] = ContextVar(
     "orcapod_retained_output_hashes", default=None
 )
+
+
+@contextmanager
+def without_retained_output_hashes() -> Iterator[None]:
+    """Let an observer hash entries independently of pending record recovery."""
+    token = _OUTPUT_HASHES.set(None)
+    try:
+        yield
+    finally:
+        _OUTPUT_HASHES.reset(token)
 
 
 def _output_hash_context() -> _OutputHashContext | None:

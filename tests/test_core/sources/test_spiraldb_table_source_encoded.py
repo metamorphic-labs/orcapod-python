@@ -4158,13 +4158,13 @@ def test_a_sync_observer_failure_finishes_earlier_held_rows(
 
     class FailingObserver(_CountingEvents):
         def on_data_start(self, node: str, tag: Any, data: Any) -> None:
+            self.__getattr__("on_data_start")(node, tag, data)
             if (
                 callback == "on_data_start"
                 and node == "pick"
                 and tag.as_dict()["id"] == 1
             ):
                 raise failure
-            self.__getattr__("on_data_start")(node, tag, data)
 
         def create_data_logger(self, *args: Any) -> None:
             if callback == "create_data_logger" and args[0].as_dict()["id"] == 1:
@@ -4175,10 +4175,7 @@ def test_a_sync_observer_failure_finishes_earlier_held_rows(
         _run_observed(job, "sync", "continue", events)
     assert raised.value is failure
     assert calls == [0]
-    terminal = {"0": ["data_end"]}
-    if callback == "create_data_logger":
-        terminal["1"] = ["data_crash"]
-    assert events.terminal("pick") == terminal
+    assert events.terminal("pick") == {"0": ["data_end"], "1": ["data_crash"]}
     assert events.ends_last("pick")
 
     reopened = DeltaTableDatabase(tmp_path / "db")
@@ -4227,16 +4224,18 @@ def test_a_sync_prefetch_setup_failure_aborts_unreported_held_rows(
 
     class FailingObserver(_CountingEvents):
         def on_data_start(self, node: str, tag: Any, data: Any) -> None:
+            self.__getattr__("on_data_start")(node, tag, data)
             if start_fails and node == "pick" and tag.as_dict()["id"] == 1:
                 raise original
-            self.__getattr__("on_data_start")(node, tag, data)
 
     events = FailingObserver()
     with pytest.raises(RuntimeError, match="synthetic .* failure") as raised:
         _run_observed(job, "sync", "continue", events)
     assert raised.value is (original if start_fails else prefetch_error)
     assert calls == ([0] if start_fails else [0, 1, 2])
-    assert events.terminal("pick") == {str(slot): ["data_crash"] for slot in calls}
+    assert events.terminal("pick") == {
+        str(slot): ["data_crash"] for slot in ([0, 1] if start_fails else calls)
+    }
     assert events.ends_last("pick")
     if start_fails:
         assert any(
@@ -4350,8 +4349,10 @@ def test_a_sync_observer_failure_ends_the_held_tail(
     [
         ("sync", "crash"),
         ("sync", "node_end"),
+        ("sync", "none"),
         ("async", "crash"),
         ("async", "node_end"),
+        ("async", "none"),
         ("async", "queued"),
         ("async", "queued-new"),
     ],
@@ -4534,7 +4535,7 @@ def test_sync_failure_keeps_retained_hashes_and_original_error(
     monkeypatch: pytest.MonkeyPatch,
     failure_site: str,
 ) -> None:
-    """Reuse earlier digests and preserve the commit error over an observer interrupt."""
+    """Release submitted digests and preserve the commit error over an observer interrupt."""
     from collections.abc import Sequence
 
     from orcapod.core.nodes.function_node import FunctionJobNode
@@ -4611,7 +4612,7 @@ def test_sync_failure_keeps_retained_hashes_and_original_error(
     assert node_ends == ["pick"]
     assert calls == [0, 1, 2]
     if fatal_row:
-        assert reads == [[refs[0].key, refs[1].key]]
+        assert reads == [[refs[0].key, refs[1].key], [refs[0].key]]
     else:
         assert any("commit observer interrupted" in note for note in original.__notes__)
     store = DeltaTableDatabase(tmp_path / "db")
@@ -4723,6 +4724,94 @@ def test_async_cancellation_commits_only_submitted_pipeline_records(
     assert committed == [0]
 
 
+async def _await_batch_observer_interruption(timeout: float = 10) -> None:
+    """Keep a batch held until its observer interrupts the async run."""
+    import asyncio
+
+    try:
+        await asyncio.wait_for(asyncio.Event().wait(), timeout=timeout)
+    except TimeoutError:
+        pytest.fail("Expected observer interruption did not cancel the held batch")
+
+
+def test_a_missing_observer_interruption_has_a_bounded_wait() -> None:
+    """Report a diagnostic when the expected observer interruption is skipped."""
+    import asyncio
+
+    with pytest.raises(pytest.fail.Exception, match="did not cancel the held batch"):
+        asyncio.run(_await_batch_observer_interruption(timeout=0))
+
+
+def test_sync_recovery_allows_observers_to_read_uncached_entries(
+    stored: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The recovery read restriction applies to the record, not the observer."""
+    from orcapod.core.sources import spiraldb_entries
+
+    entries = _entries(_table(_source()), "vector")
+    monkeypatch.setattr(spiraldb_entries, "sign_in_scope", lambda: None)
+    job = _picking_job(tmp_path, entries[:2], [])
+    original = RuntimeError("next row start failed")
+    observed: list[ContentHash] = []
+
+    class Observer(_Events):
+        def on_data_start(self, node: str, tag: Any, data: Any) -> None:
+            """Interrupt the next input while the first result is held."""
+            if node == "pick" and tag.as_dict()["id"] == 1:
+                raise original
+
+        def on_data_end(self, node: str, tag: Any, *args: Any, **kwargs: Any) -> None:
+            """Hash an unrelated reference during the earlier row's end callback."""
+            if node == "pick":
+                observed.append(entries[2].content_hash())
+
+    with pytest.raises(RuntimeError) as raised:
+        _run_observed(job, "sync", "continue", Observer())
+    assert raised.value is original
+    assert observed == [entries[2].content_hash()]
+
+
+def test_sync_input_observer_interrupt_reports_held_record_failure(
+    stored: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Report a held row when its write fails during next-input recovery."""
+    from orcapod.core.nodes.function_node import FunctionJobNode
+    from orcapod.errors import OrcapodDatabaseWriteError
+
+    entries = _entries(_table(_source()), "vector")
+    calls: list[int] = []
+    job = _picking_job(tmp_path, entries, calls)
+    original = KeyboardInterrupt("next row start interrupted")
+    write_error = OrcapodDatabaseWriteError(("pipeline-records",))
+    add_record = FunctionJobNode._add_pipeline_record  # pyright: ignore[reportPrivateUsage]
+
+    def record(self: FunctionJobNode, tag: Any, *args: Any, **kwargs: Any) -> None:
+        """Fail the first sibling's write during interrupted batch finalization."""
+        if self.label == "pick" and tag.as_dict()["id"] == 0:
+            raise write_error
+        add_record(self, tag, *args, **kwargs)
+
+    class Observer(_CountingEvents):
+        def on_data_start(self, node: str, tag: Any, data: Any) -> None:
+            """Report the last row's start before interrupting the run."""
+            self.__getattr__("on_data_start")(node, tag, data)
+            if node == "pick" and tag.as_dict()["id"] == 2:
+                raise original
+
+    monkeypatch.setattr(FunctionJobNode, "_add_pipeline_record", record)
+    events = Observer()
+    with pytest.raises(KeyboardInterrupt) as raised:
+        _run_observed(job, "sync", "continue", events)
+    assert raised.value is original
+    assert calls == [0, 1]
+    assert events.terminal("pick") == {
+        "0": ["data_crash"],
+        "1": ["data_end"],
+        "2": ["data_crash"],
+    }
+    assert events.ends_last("pick")
+
+
 @pytest.mark.parametrize("orchestrator", ["sync", "async"])
 @pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt])
 @pytest.mark.parametrize("callback", ["start", "logger", "end", "crash"])
@@ -4803,7 +4892,6 @@ def test_observer_failure_keeps_computed_batch_records(
     monkeypatch.setattr(FunctionJobNode, "_add_pipeline_record", record)
     if orchestrator == "async":
         held = asyncio.Event()
-        stop = asyncio.Event()
         execute = FunctionJobNode.async_execute
 
         class GatedInput:
@@ -4845,7 +4933,7 @@ def test_observer_failure_keeps_computed_batch_records(
             """Keep an initial result held or collect the full terminal-event batch."""
             held.set()
             if starts_next:
-                await stop.wait()
+                await _await_batch_observer_interruption()
             results = [first, await reader.receive(), await reader.receive()]
             return sorted(results, key=lambda row: row[0].as_dict()["id"])
 
@@ -4860,6 +4948,12 @@ def test_observer_failure_keeps_computed_batch_records(
     assert sent == []
     assert all(count == 1 for count in Counter(observed).values())
     assert observed.count((callback, int(starts_next))) == 1
+    terminal = {row: hook for hook, row in observed if hook in {"end", "crash"}}
+    assert sum(hook in {"end", "crash"} for hook, _ in observed) == len(terminal)
+    if starts_next:
+        assert terminal == {0: "end" if orchestrator == "sync" else "crash", 1: "crash"}
+    else:
+        assert terminal == {0: callback, 1: "crash", 2: "crash"}
 
     store = DeltaTableDatabase(tmp_path / "db")
     (path,) = [
@@ -4981,7 +5075,11 @@ def test_async_transport_failure_keeps_results_already_recorded(
         isinstance(error, ConnectionError) for error in _error_chain(raised.value)
     )
     assert interrupted == [0]
-    assert events.terminal("pick") == {"1": ["data_end"], "2": ["data_crash"]}
+    assert events.terminal("pick") == {
+        "0": ["data_crash"],
+        "1": ["data_end"],
+        "2": ["data_crash"],
+    }
     reopened = DeltaTableDatabase(root)
     [path] = [
         p
