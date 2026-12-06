@@ -3829,20 +3829,26 @@ def test_fail_fast_keeps_a_missing_input_error_when_the_crash_observer_raises(
     assert events.ends_last("size")
 
 
-@pytest.mark.parametrize("fetching_output", [False, True], ids=["scalar", "reference"])
-def test_sync_fail_fast_preserves_missing_input_when_start_observer_interrupts(
+@pytest.mark.parametrize(
+    ("orchestrator", "fetching_output"),
+    [("sync", False), ("sync", True), ("async", True)],
+    ids=["sync-scalar", "sync-reference", "async-reference"],
+)
+def test_fail_fast_reports_missing_input_once_when_start_observer_interrupts(
     stored: dict[str, Any],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    orchestrator: str,
     fetching_output: bool,
 ) -> None:
-    """Raise the already-known input error after a single start observer call."""
+    """Preserve the known missing error and crash-report its row exactly once."""
     from orcapod import PipelineJob
     from orcapod.core.nodes.function_node import FunctionJobNode
     from orcapod.databases import DeltaTableDatabase
 
     missing: list[SpiralDBEntryMissingError] = []
     starts: list[int] = []
+    terminals: list[tuple[int, str]] = []
     compute = FunctionJobNode._instance_id_or_missing  # pyright: ignore[reportPrivateUsage]
 
     class ObserverInterrupt(BaseException):
@@ -3866,6 +3872,17 @@ def test_sync_fail_fast_preserves_missing_input_when_start_observer_interrupts(
                 if row_id == 1:
                     raise ObserverInterrupt("missing-input start observer interrupted")
 
+        def on_data_end(self, node: str, tag: Any, *args: Any, **kwargs: Any) -> None:
+            """Capture the valid row's terminal callback."""
+            if node == "target":
+                terminals.append((tag.as_dict()["id"], "end"))
+
+        def on_data_crash(self, node: str, tag: Any, data: Any, exc: Any) -> None:
+            """Capture the missing row's terminal callback and error identity."""
+            if node == "target":
+                assert exc is missing[0]
+                terminals.append((tag.as_dict()["id"], "crash"))
+
     @function_pod(output_keys="result")
     def scalar(vector: SpiralDBEntry) -> int:
         """Produce an ordinary scalar output for a valid reference."""
@@ -3885,9 +3902,13 @@ def test_sync_fail_fast_preserves_missing_input_when_start_observer_interrupts(
 
     monkeypatch.setattr(FunctionJobNode, "_instance_id_or_missing", lookup)
     with pytest.raises(BaseException) as raised:
-        _run_observed(job, "sync", "fail_fast", Observer())
+        _run_observed(job, orchestrator, "fail_fast", Observer())
     (original,) = missing
-    assert starts == [0, 1]
+    assert starts.count(1) == 1
+    if orchestrator == "sync":
+        assert starts == [0, 1]
+    assert [hook for row, hook in terminals if row == 1] == ["crash"]
+    assert len({row for row, _ in terminals}) == len(terminals)
     assert raised.value is original
     assert any("start observer interrupted" in note for note in original.__notes__)
 
@@ -4291,6 +4312,63 @@ def test_a_sync_prefetch_teardown_failure_preserves_terminal_reports(
     assert events.ends_last("pick")
 
 
+@pytest.mark.parametrize("orchestrator", ["sync", "async"])
+def test_recovery_prefetch_teardown_keeps_error_and_terminal_reports(
+    stored: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    orchestrator: str,
+) -> None:
+    """Report all held rows even when the recovery prefetch cannot close."""
+    from orcapod.core.nodes import function_node
+
+    entries = _entries(_table(_source()), "vector")
+    calls: list[int] = []
+    operations: list[str] = []
+    job = _picking_job(tmp_path, entries, calls)
+    original = RuntimeError("initial output prefetch setup failed")
+    secondary = RuntimeError("recovery prefetch teardown failed")
+    real_prefetch = function_node.prefetched_rows
+
+    @contextlib.contextmanager
+    def fail_prefetch(rows: Any, *args: Any) -> Iterator[None]:
+        """Fail the first output prefetch on entry and the recovery one on exit."""
+        is_output = bool(rows and "ref" in rows[0])
+        if is_output:
+            operations.append("enter")
+            if len(operations) == 1:
+                raise original
+        with real_prefetch(rows, *args):
+            yield
+        if is_output:
+            operations.append("exit")
+            raise secondary
+
+    async def grouped(reader: Any, first: Any) -> list[Any]:
+        """Put all three results into the failing async output batch."""
+        return [first, await reader.receive(), await reader.receive()]
+
+    class Observer(_CountingEvents):
+        def on_data_crash(self, node: str, tag: Any, *args: Any, **kwargs: Any) -> None:
+            """Track terminal reports on the same timeline as recovery teardown."""
+            self.__getattr__("on_data_crash")(node, tag, *args, **kwargs)
+            if node == "pick":
+                operations.append("crash")
+
+    monkeypatch.setattr(function_node, "prefetched_rows", fail_prefetch)
+    if orchestrator == "async":
+        monkeypatch.setattr(function_node, "_with_waiting_rows", grouped)
+    events = Observer()
+    with pytest.raises(RuntimeError) as raised:
+        _run_observed(job, orchestrator, "continue", events)
+    assert sorted(calls) == [0, 1, 2]
+    assert operations == ["enter", "enter", "exit", "crash", "crash", "crash"]
+    assert raised.value is original
+    assert any(str(secondary) in note for note in original.__notes__)
+    assert events.terminal("pick") == {str(row): ["data_crash"] for row in calls}
+    assert events.ends_last("pick")
+
+
 @pytest.mark.parametrize("callback", ["on_data_end", "on_data_crash"])
 def test_a_sync_observer_failure_ends_the_held_tail(
     stored: dict[str, Any], tmp_path: Path, callback: str
@@ -4410,11 +4488,15 @@ def test_record_write_failure_recovery_reuses_fetched_output_hashes(
 
     def record(self: FunctionJobNode, tag: Any, *args: Any, **kwargs: Any) -> None:
         """Fail the first pipeline write and track submissions for the siblings."""
+        nonlocal unavailable
         if self.label == "pick":
             row = tag.as_dict()["id"]
             writes.append(row)
             hashes[row] = kwargs["output_data_hash"]
             if row == 0:
+                if failing_hook == "queued-new":
+                    # The unread reference must be unavailable when recovery starts.
+                    unavailable = True
                 raise original
         add_record(self, tag, *args, **kwargs)
 
@@ -4948,12 +5030,18 @@ def test_observer_failure_keeps_computed_batch_records(
     assert sent == []
     assert all(count == 1 for count in Counter(observed).values())
     assert observed.count((callback, int(starts_next))) == 1
-    terminal = {row: hook for hook, row in observed if hook in {"end", "crash"}}
-    assert sum(hook in {"end", "crash"} for hook, _ in observed) == len(terminal)
+    terminal = Counter(
+        (row, hook) for hook, row in observed if hook in {"end", "crash"}
+    )
+    assert {row for row, _ in terminal} == {
+        row for hook, row in observed if hook == "start"
+    }
     if starts_next:
-        assert terminal == {0: "end" if orchestrator == "sync" else "crash", 1: "crash"}
+        assert terminal == Counter(
+            [(0, "end" if orchestrator == "sync" else "crash"), (1, "crash")]
+        )
     else:
-        assert terminal == {0: callback, 1: "crash", 2: "crash"}
+        assert terminal == Counter([(0, callback), (1, "crash"), (2, "crash")])
 
     store = DeltaTableDatabase(tmp_path / "db")
     (path,) = [
