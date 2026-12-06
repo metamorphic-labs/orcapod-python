@@ -1096,19 +1096,22 @@ class FunctionNodeBase(StreamBase):
             (t, d) for t, d in pairs if d is not None and not isinstance(d, EmptyData)
         ]
         missing = sum(1 for _, d in pairs if isinstance(d, EmptyData))
-        # With sorting, every row is shaped and sorted (each keeps its own content
-        # hash), then the first n are taken: the head is ``as_table(config)[:n]``.
-        # At least one row is shaped even for n == 0, so that the empty head has the
-        # columns of the rows' own table (the context column among them).
+        # At least one row is tabulated even for n == 0 so the empty head has the
+        # columns of the rows' own table. Only displayed rows are hashed.
         shown = rows if config.sort_by_tags else rows[: max(n, 1)]
-        table = self._shape_table(
+        window, indices = arrow_utils.head_table_window(
             self._table_from_pairs(shown),
-            config,
+            n,
+            self.keys()[0] if config.sort_by_tags else (),
+        )
+        table = self._shape_table(
+            window,
+            dataclasses.replace(config, sort_by_tags=False),
             lambda: pa.array(
-                [data.content_hash().to_string() for _, data in shown],
+                [shown[i][1].content_hash().to_string() for i in indices],
                 type=pa.large_string(),
             ),
-        ).slice(0, n)
+        )
         note = None
         if missing:
             note = (

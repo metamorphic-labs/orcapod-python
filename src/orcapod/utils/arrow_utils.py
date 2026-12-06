@@ -2167,6 +2167,19 @@ def tag_sort_indices(
         return _tag_order_by_polars(table, keys)
 
 
+def head_table_window(
+    table: "pa.Table", n: int, sort_tags: tuple[str, ...]
+) -> "tuple[pa.Table, Sequence[int]]":
+    """Return a head's table and the original positions of its displayed rows."""
+    if sort_tags:
+        candidates = table if n else table.slice(0, 0)
+        indices = tag_sort_indices(candidates, sort_tags)
+        if indices is not None:
+            shown = indices.slice(0, n)
+            return table.take(shown), cast("list[int]", shown.to_pylist())
+    return table.slice(0, n), range(min(n, table.num_rows))
+
+
 def _tag_order_by_polars(table: "pa.Table", keys: list[str]) -> "pa.Array[Any]":
     """Return the row numbers of ``table`` in tag order, ordered with Polars.
 

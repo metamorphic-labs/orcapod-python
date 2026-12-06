@@ -1978,26 +1978,16 @@ class FunctionPodStream(StreamBase):
             )
         tag_columns = self.keys(columns=config)[0] if has_results else ()
         if self._cached_output_table is not None:
-            # A complete computation: its table holds the rows; only the shown rows'
-            # data are read, and only when their content hashes are asked for.
-            def shown_content_hashes() -> pa.Array[Any]:
-                shown, _ = self._computed_prefix(
-                    wanted, contiguous=not config.sort_by_tags
-                )
-                return pa.array(
-                    [data.content_hash().to_string() for _, data in shown],
-                    type=pa.large_string(),
-                )
-
             return StreamView.of_rows(
                 self,
-                self._shape_table(
-                    self._cached_output_table
-                    if config.sort_by_tags
-                    else self._cached_output_table.slice(0, n),
+                self._shape_head_table(
+                    self._cached_output_table,
+                    n,
                     config,
-                    shown_content_hashes,
-                ).slice(0, n),
+                    lambda: self._computed_prefix(
+                        wanted, contiguous=not config.sort_by_tags
+                    )[0],
+                ),
                 tag_columns=tag_columns,
                 total_rows=self._cached_output_table.num_rows,
                 origin="computed",
@@ -2011,36 +2001,38 @@ class FunctionPodStream(StreamBase):
             return self._head_without_rows(config, ViewStatus.NOT_COMPUTED)
         shown, total = self._computed_prefix(wanted, contiguous=not config.sort_by_tags)
         status = ViewStatus.ROWS if finished else ViewStatus.PARTIAL
-        if not shown:
-            # Nothing to show (an empty result, inputs that all gave no output so far,
-            # or n == 0): the declared columns.
-            table = self._shape_table(
-                self._table_from_pairs([]),
-                config,
-                lambda: pa.array([], type=pa.large_string()),
-            )
-            return StreamView.of_rows(
-                self,
-                table,
-                tag_columns=tag_columns,
-                total_rows=total,
-                status=status,
-                origin="computed",
-            )
         return StreamView.of_rows(
             self,
-            self._shape_table(
-                self._table_from_pairs(shown),
-                config,
-                lambda: pa.array(
-                    [data.content_hash().to_string() for _, data in shown],
-                    type=pa.large_string(),
-                ),
-            ).slice(0, n),
+            self._shape_head_table(
+                self._table_from_pairs(shown), n, config, lambda: shown
+            ),
             tag_columns=tag_columns,
             total_rows=total,
             status=status,
             origin="computed",
+        )
+
+    def _shape_head_table(
+        self,
+        table: pa.Table,
+        n: int,
+        config: ColumnConfig,
+        pairs: Callable[[], list[tuple[TagProtocol, DataProtocol]]],
+    ) -> pa.Table:
+        """Shape a window and hash only the original data rows it displays."""
+        window, indices = arrow_utils.head_table_window(
+            table, n, self.keys()[0] if config.sort_by_tags else ()
+        )
+
+        def hashes() -> pa.Array[Any]:
+            held = pairs() if indices else []
+            return pa.array(
+                [held[i][1].content_hash().to_string() for i in indices],
+                type=pa.large_string(),
+            )
+
+        return self._shape_table(
+            window, dataclasses.replace(config, sort_by_tags=False), hashes
         )
 
     def _computed_prefix(

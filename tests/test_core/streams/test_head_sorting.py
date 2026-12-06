@@ -388,6 +388,15 @@ def test_a_custom_hash_column_named_like_a_system_tag_is_kept() -> None:
     assert stream.head(3, columns=config).table.equals(table.slice(0, 3))
 
 
+@pytest.mark.parametrize("n", [0, 1, 3])
+def test_computed_function_sorted_head_preserves_shown_hashes(n: int) -> None:
+    """Hash the same data rows as a full sorted table with a renamed hash column."""
+    stream = triple.pod(_source())
+    columns = {"content_hash": "_tag_digest", "sort_by_tags": True, "source": True}
+    expected = stream.as_table(columns=columns).slice(0, n)
+    assert stream.head(n, columns=columns).table.equals(expected, check_metadata=True)
+
+
 @pytest.mark.parametrize("name", ["_context_key", "_source_y", "_tag_digest"])
 def test_a_hash_column_named_like_another_column_group_is_kept(name: str) -> None:
     """A requested hash name equal to a column the shaping drops or keeps still works."""

@@ -1278,6 +1278,7 @@ nothing is kept after the batch. Building the source, a plain read (`as_table()`
 `iter_data()`), a default `head()`, and the notebook preview read no entry content.
 A call that explicitly requests row content hashes can fetch entries to compute them.
 For `head()`, including `head(all_info=True)`, this applies only to the displayed rows.
+Sorting held rows and filtering a preview select those rows before hashing.
 `head(0)` fetches no entry content even when row hashes are requested.
 `SpiralDBEntry.read()` fetches on a value-cache miss. `SpiralDBEntry.scan()` plans an
 SDK scan whose content is read when consumed.

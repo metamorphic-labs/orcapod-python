@@ -890,6 +890,120 @@ def test_head_entry_fetch_boundary(
     assert "explicit row-hash request" in (SpiralDBEntry.__doc__ or "")
 
 
+def _record_head_entry_reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record payload fetches independently of the process and row hash caches."""
+    from orcapod.core.datagrams import Data
+    from orcapod.core.sources import spiraldb_entries
+
+    keys: list[str] = []
+    fetch = spiraldb_entries._fetch  # pyright: ignore[reportPrivateUsage]
+    content_hash = Data.content_hash
+
+    def record(entries, *args, **kwargs):
+        entries = list(entries)
+        keys.extend(entry.key for entry in entries)
+        return fetch(entries, *args, **kwargs)
+
+    def hash_uncached(data: Data, hasher=None) -> ContentHash:
+        data._invalidate_content_hash_cache()  # pyright: ignore[reportPrivateUsage]
+        return content_hash(data, hasher)
+
+    monkeypatch.setattr(spiraldb_entries, "sign_in_scope", lambda: None)
+    monkeypatch.setattr(spiraldb_entries, "_fetch", record)
+    monkeypatch.setattr(Data, "content_hash", hash_uncached)
+    return keys
+
+
+@pytest.mark.parametrize("n", [0, 1])
+@pytest.mark.parametrize("complete", [False, True], ids=["partial", "complete"])
+def test_a_computed_function_head_only_fetches_shown_entries(
+    stored: dict[str, Any], monkeypatch: pytest.MonkeyPatch, n: int, complete: bool
+) -> None:
+    @function_pod(output_keys="entry")
+    def copy_ref(vector: SpiralDBEntry) -> SpiralDBEntry:
+        return vector
+
+    stream = copy_ref.pod(_source(tag_columns=["rate"]).select_data_columns(["vector"]))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        if complete:
+            assert stream.as_table().num_rows == 3
+        else:
+            rows = stream.iter_data()
+            _ = next(rows)
+            _ = next(rows)
+        keys = _record_head_entry_reads(monkeypatch)
+        shown = stream.head(n, all_info=True).table
+    assert shown.num_rows == n
+    assert keys == [entry.key for entry in _entries(shown, "entry")]
+
+
+@pytest.mark.parametrize("n", [0, 1])
+@pytest.mark.parametrize("sort", [False, True], ids=["unsorted", "sorted"])
+@pytest.mark.parametrize("kind", ["function", "side_effect"])
+def test_a_job_node_head_only_fetches_shown_entries(
+    stored: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    n: int,
+    sort: bool,
+    kind: str,
+) -> None:
+    from orcapod import PipelineJob
+    from orcapod.databases import InMemoryArrowDatabase
+    from orcapod.side_effects import SideEffectPod
+
+    @function_pod(output_keys="vector")
+    def copy_ref(vector: SpiralDBEntry) -> SpiralDBEntry:
+        return vector
+
+    def receive(vector: SpiralDBEntry, ctx: InvocationContext) -> None:
+        delivered.append(vector.key)
+
+    delivered: list[str] = []
+    source = _source(tag_columns=["rate"]).select_data_columns(["vector"])
+    job = PipelineJob(name="head", database=InMemoryArrowDatabase())
+    with job:
+        if kind == "function":
+            copy_ref.pod(source, label="target")
+        else:
+            SideEffectPod(receive).process(source, label="target")
+    _run(job, "sync")
+    expected_deliveries = delivered.copy()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        keys = _record_head_entry_reads(monkeypatch)
+        node = job.nodes["target"]
+        _ = node.head(n)
+        assert keys == []
+        shown = node.head(n, columns={"content_hash": True, "sort_by_tags": sort}).table
+    assert shown.num_rows == n
+    assert keys == [entry.key for entry in _entries(shown, "vector")]
+    assert delivered == expected_deliveries
+
+
+@pytest.mark.parametrize("n", [2, 3])
+def test_a_filter_head_hashes_only_matching_entries(
+    stored: dict[str, Any], monkeypatch: pytest.MonkeyPatch, n: int
+) -> None:
+    source = _source(tag_columns=["rate"])
+    filtered = source.filter(col("rate") >= 1.5)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        keys = _record_head_entry_reads(monkeypatch)
+        fake_spiral_sdk.count_log.clear()
+        shown = filtered.head(n, all_info=True).table
+        assert shown.num_rows == n - 1
+        assert sorted(keys) == sorted(
+            entry.key
+            for column in ("embeddings", "vector")
+            for entry in _entries(shown, column)
+        )
+        (scan,) = _entry_scans()
+        assert len(scan.key_ranges or ()) == n - 1
+        expected = source.head(n, all_info=True).table.slice(1)
+    assert shown.equals(expected, check_metadata=True)
+
+
 @pytest.mark.parametrize("orchestrator", ["sync", "async"])
 def test_a_job_fetches_its_entries_with_one_scan_per_version(
     stored: dict[str, Any],
