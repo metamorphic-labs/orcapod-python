@@ -453,6 +453,24 @@ def test_filter_head_refuses_a_hash_name_that_collides_with_an_input_column() ->
         _ = filtered.head(1, columns={"content_hash": "x"})
 
 
+@pytest.mark.parametrize("group", ["context", "source", "system_tags"])
+@pytest.mark.parametrize("nested", [False, True], ids=["single", "nested"])
+def test_filter_head_preserves_hashes_named_like_visible_system_fields(
+    group: str, nested: bool
+) -> None:
+    from orcapod.types import col
+
+    source = ArrowTableSource(pa.table({"x": [1, 2]}), source_id="names")
+    plain = source.head(1, columns={group: True}).table
+    name = next(column for column in plain.column_names if column != "x")
+    config = {group: True, "content_hash": name}
+    expected = source.head(1, columns=config).table
+    assert expected.column_names.count(name) == 2
+    upstream = source.filter(col("x") >= 1) if nested else source
+    actual = upstream.filter(col("x") >= 1).head(1, columns=config).table
+    assert actual.equals(expected, check_metadata=True)
+
+
 @pytest.mark.parametrize("name", ["_context_key", "_source_y", "_tag_digest"])
 def test_a_hash_column_named_like_another_column_group_is_kept(name: str) -> None:
     """A requested hash name equal to a column the shaping drops or keeps still works."""

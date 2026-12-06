@@ -5,6 +5,7 @@ import json
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping, Collection, Sequence
 from typing import Any, TYPE_CHECKING, cast
+from uuid import uuid4
 
 import pyarrow as pa
 
@@ -1886,7 +1887,15 @@ def unused_column_name(table: "pa.Table", base: str) -> str:
 
 
 class DeferredRowHash(str):
-    """An internal column name requesting the hash field layout without its values."""
+    """Request a hash field without its values and mark it through table shaping."""
+
+    metadata: dict[bytes, bytes]
+
+    def __new__(cls, name: str) -> DeferredRowHash:
+        """Give the deferred field a marker unique to this preview."""
+        marker = super().__new__(cls, name)
+        marker.metadata = {b"orcapod:deferred_row_hash": uuid4().bytes}
+        return marker
 
 
 def with_content_hash_column(
@@ -1924,13 +1933,14 @@ def with_content_hash_column(
         return shape(table)
     name = str(content_hash) if isinstance(content_hash, str) else "_content_hash"
     carrier = unused_column_name(table, "row content hash")
-    values = (
-        pa.array([""] * table.num_rows, type=pa.large_string())
-        if isinstance(content_hash, DeferredRowHash)
-        else hashes()
-    )
+    metadata = None
+    if isinstance(content_hash, DeferredRowHash):
+        metadata = content_hash.metadata
+        values = pa.array([""] * table.num_rows, type=pa.large_string())
+    else:
+        values = hashes()
     carried = table.append_column(
-        pa.field(carrier, pa.large_string(), nullable=nullable),
+        pa.field(carrier, pa.large_string(), nullable=nullable, metadata=metadata),
         values,
     )
     shaped = shape(carried)

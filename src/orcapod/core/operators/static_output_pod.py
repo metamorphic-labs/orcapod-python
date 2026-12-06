@@ -2246,9 +2246,15 @@ class DynamicPodStream(StreamBase):
         hash_name = config.content_hash
         name = hash_name if isinstance(hash_name, str) else "_content_hash"
         input_config = config
+        deferred = None
         if hash_name:
+            deferred = (
+                hash_name
+                if isinstance(hash_name, DeferredRowHash)
+                else DeferredRowHash(name)
+            )
             input_config = dataclasses.replace(
-                config, all_info=False, content_hash=DeferredRowHash(name)
+                config, all_info=False, content_hash=deferred
             )
         upstream_view = head_of(upstream.head(n, columns=input_config), upstream)
         if upstream_view.status is not ViewStatus.ROWS:
@@ -2256,12 +2262,11 @@ class DynamicPodStream(StreamBase):
         rows = self._pod.head_rows(upstream, upstream_view.table)
         if rows is None:
             return None
-        if hash_name and not isinstance(hash_name, DeferredRowHash):
-            indices = rows.schema.get_all_field_indices(name)
-            if len(indices) > 1:
-                raise KeyError(f'Field "{name}" exists {len(indices)} times in schema')
-            if indices:
-                rows = _fill_matching_head_hashes(upstream, rows, indices[0])
+        if deferred is not None and not isinstance(hash_name, DeferredRowHash):
+            for index, field in enumerate(rows.schema):
+                if field.metadata == deferred.metadata:
+                    rows = _fill_matching_head_hashes(upstream, rows, index)
+                    break
         looked_at = upstream_view.table.num_rows
         complete = (
             upstream_view.total_rows == looked_at
@@ -2312,7 +2317,7 @@ def _fill_matching_head_hashes(
         hashes = pa.array(
             [data.content_hash().to_string() for data in datas], type=pa.large_string()
         )
-    return rows.set_column(index, rows.schema.field(index), hashes)
+    return rows.set_column(index, rows.schema.field(index).remove_metadata(), hashes)
 
 
 def _with_explain_line(view: StreamView, stream: StreamProtocol) -> StreamView:
