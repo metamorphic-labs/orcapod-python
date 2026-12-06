@@ -1,9 +1,18 @@
 """Require complete golden and hash-label execution in locked environments."""
 
+import json
+import os
+import subprocess
+import sys
 from collections import Counter
+from pathlib import Path
+from typing import TYPE_CHECKING, cast
 
 import pytest
 from _pytest.terminal import TerminalReporter
+
+if TYPE_CHECKING:
+    from xdist.workermanage import WorkerController
 
 HASH_DIRECTORY = "tests/test_hashing/golden/"
 HASH_FILES = frozenset(
@@ -21,6 +30,50 @@ def _contract_item(nodeid: str) -> bool:
     return path.startswith(HASH_DIRECTORY) or path in HASH_FILES
 
 
+# Collect the whole files without the caller's selectors or the locked guard itself.
+COLLECT_CONTRACT = """
+import json
+import sys
+
+import pytest
+
+
+class RecordContract:
+    def pytest_collection_finish(self, session):
+        print("LOCKED_CONTRACT_IDS=" + json.dumps([item.nodeid for item in session.items]))
+
+
+raise SystemExit(pytest.main(
+    ["--collect-only", "-q", "-p", "no:xdist", "-o", "addopts=", *sys.argv[1:]],
+    plugins=[RecordContract()],
+))
+"""
+
+
+def _complete_contract_ids(root: Path, files: set[str]) -> set[str]:
+    """Collect the canonical item IDs from all contract files without selectors."""
+    result = subprocess.run(
+        [sys.executable, "-c", COLLECT_CONTRACT, *sorted(files)],
+        cwd=root,
+        env={**os.environ, "PYTEST_ADDOPTS": ""},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise pytest.UsageError(
+            "Could not collect the complete locked hash contract:\n"
+            + result.stdout
+            + result.stderr
+        )
+    prefix = "LOCKED_CONTRACT_IDS="
+    for line in result.stdout.splitlines():
+        if line.startswith(prefix):
+            return set(cast(list[str], json.loads(line.removeprefix(prefix))))
+    raise pytest.UsageError("The complete locked hash collection reported no item IDs.")
+
+
 class LockedHashContract:
     """Validate each collection and check runtime reports on the controller."""
 
@@ -28,6 +81,28 @@ class LockedHashContract:
         self.config = config
         self.unexecuted: set[str] = set()
         self.deselected: set[str] = set()
+        self.complete_ids: set[str] | None = None
+        self.contract_files = set(HASH_FILES) | {
+            path.relative_to(config.rootpath).as_posix()
+            for path in (config.rootpath / HASH_DIRECTORY).rglob("test_*.py")
+        }
+
+    def _expected_ids(self) -> set[str]:
+        """Collect once on the controller and reuse its inventory in each worker."""
+        if self.complete_ids is None:
+            workerinput = getattr(self.config, "workerinput", {})
+            if "locked_hash_contract_ids" in workerinput:
+                self.complete_ids = set(workerinput["locked_hash_contract_ids"])
+            else:
+                self.complete_ids = _complete_contract_ids(
+                    self.config.rootpath, self.contract_files
+                )
+        return self.complete_ids
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_configure_node(self, node: "WorkerController") -> None:
+        """Send the unfiltered collection to xdist workers."""
+        node.workerinput["locked_hash_contract_ids"] = sorted(self._expected_ids())
 
     def pytest_deselected(self, items: list[pytest.Item]) -> None:
         """Record contract items filtered out during collection."""
@@ -58,24 +133,14 @@ class LockedHashContract:
         missing = expected - collected.keys()
         extra = collected.keys() - expected
         repeated = {entry for entry, count in collected.items() if count != 1}
-        contract_files = HASH_FILES | {
-            path.relative_to(self.config.rootpath).as_posix()
-            for path in (self.config.rootpath / HASH_DIRECTORY).rglob("test_*.py")
+        selected_ids = {
+            item.nodeid for item in session.items if _contract_item(item.nodeid)
         }
-        missing_files = contract_files - {
-            item.nodeid.partition("::")[0] for item in session.items
+        missing_contract = self._expected_ids() - selected_ids
+        missing_files = self.contract_files - {
+            nodeid.partition("::")[0] for nodeid in selected_ids
         }
         unavailable = set(cases.OPTIONAL_GROUPS) - set(cases.available_groups())
-        narrowed = []
-        for arg in self.config.args:
-            filename, separator, _ = arg.partition("::")
-            if not separator:
-                continue
-            path = (self.config.invocation_params.dir / filename).resolve()
-            if path.is_relative_to(self.config.rootpath) and _contract_item(
-                path.relative_to(self.config.rootpath).as_posix()
-            ):
-                narrowed.append(arg)
         if (
             missing
             or extra
@@ -83,7 +148,7 @@ class LockedHashContract:
             or missing_files
             or unavailable
             or self.deselected
-            or narrowed
+            or missing_contract
         ):
             raise pytest.UsageError(
                 "Incomplete locked hash contract: "
@@ -91,7 +156,7 @@ class LockedHashContract:
                 f"repeated IDs={sorted(repeated)}, missing files={sorted(missing_files)}, "
                 f"unavailable groups={sorted(unavailable)}, "
                 f"deselected IDs={sorted(self.deselected)}, "
-                f"partial contract targets={sorted(narrowed)}"
+                f"missing contract IDs={sorted(missing_contract)}"
             )
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:

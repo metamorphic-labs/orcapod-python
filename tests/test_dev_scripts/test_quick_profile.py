@@ -119,14 +119,25 @@ class RecordIds:
         print("NODE_IDS=" + json.dumps([item.nodeid for item in session.items]))
 
 
-raise SystemExit(pytest.main(
-    ["--collect-only", "-q", "-n", "0", *sys.argv[2:]],
-    plugins=[RecordIds()],
-))
+operator_cases = json.loads(sys.argv[2])
+with pytest.MonkeyPatch.context() as patch:
+    if operator_cases is not None:
+        from tests import quick_inventory
+
+        patch.setattr(quick_inventory, "QUICK_OPERATOR_CASES", frozenset(operator_cases))
+    raise SystemExit(pytest.main(
+        ["--collect-only", "-q", "-n", "0", *sys.argv[3:]],
+        plugins=[RecordIds()],
+    ))
 """
 
 
-def _collected(*paths: str, profile: str, reverse: bool = False) -> set[str]:
+def _collected(
+    *paths: str,
+    profile: str,
+    reverse: bool = False,
+    operator_cases: tuple[str, ...] | None = None,
+) -> set[str]:
     """Collect real node IDs in a fresh interpreter before test modules load."""
     result = subprocess.run(
         [
@@ -134,6 +145,7 @@ def _collected(*paths: str, profile: str, reverse: bool = False) -> set[str]:
             "-c",
             COLLECT_SCRIPT,
             "reverse" if reverse else "forward",
+            json.dumps(operator_cases),
             f"--test-profile={profile}",
             *paths,
         ],
@@ -186,6 +198,25 @@ def test_collected_quick_cases_match_the_central_inventory() -> None:
     assert {
         node for node in quick if node.startswith((deep_capture, loaded_readback))
     } == expected
+
+
+def test_quick_collection_follows_changes_to_the_operator_inventory() -> None:
+    """Patch the central allowlist before test import and check the real collection."""
+    operator_case = (
+        "tests/test_core/operators/test_async_sync_equivalence.py"
+        "::test_async_rows_equal_sync_rows"
+    )
+    newly_selected = "join_2_reversed"
+    assert newly_selected not in quick_inventory.QUICK_OPERATOR_CASES
+    assert "join_2" in quick_inventory.QUICK_OPERATOR_CASES
+    changed: set[str] = {
+        label for label in quick_inventory.QUICK_OPERATOR_CASES if label != "join_2"
+    }
+    changed.add(newly_selected)
+    quick = _collected(
+        operator_case, profile="quick", operator_cases=tuple(sorted(changed))
+    )
+    assert quick == {f"{operator_case}[{label}]" for label in changed}
 
 
 SIGNAL_SCRIPT = r"""
@@ -492,12 +523,14 @@ def test_release_uses_locked_contract_only_when_checkout_registers_it(
     ]
 
 
-def test_locked_hash_contract_rejects_a_partial_file_target() -> None:
+@pytest.mark.parametrize("pyargs", [False, True], ids=["path", "pyargs"])
+def test_locked_hash_contract_rejects_a_partial_file_target(pyargs: bool) -> None:
     """Selecting a single node cannot replace its contract file."""
     from tests.locked_hash_contract import HASH_DIRECTORY, HASH_FILES
 
     file = "tests/test_check_golden_tags.py"
-    node = f"{file}::test_head_at_the_release_passes"
+    module = "tests.test_check_golden_tags" if pyargs else file
+    node = f"{module}::test_head_at_the_release_passes"
     result = subprocess.run(
         [
             sys.executable,
@@ -508,6 +541,7 @@ def test_locked_hash_contract_rejects_a_partial_file_target() -> None:
             "--collect-only",
             "-q",
             "--locked-hash-contract",
+            *(["--pyargs"] if pyargs else []),
             HASH_DIRECTORY,
             *sorted(HASH_FILES - {file}),
             node,
@@ -522,4 +556,5 @@ def test_locked_hash_contract_rejects_a_partial_file_target() -> None:
     assert result.returncode == pytest.ExitCode.USAGE_ERROR, (
         result.stdout + result.stderr
     )
-    assert f"partial contract targets=['{node}']" in result.stderr
+    assert "missing contract IDs=" in result.stderr
+    assert f"{file}::test_a_tag_that_released_nothing_is_not_checked" in result.stderr
