@@ -226,18 +226,18 @@ class _BatchObserver:
                 return callback(*args, **kwargs)
         except Exception:
             raise
-        except asyncio.CancelledError:
-            raise
         except BaseException as exc:
-            # Let sibling tasks unwind before asyncio sees the interruption.
+            # TaskGroup ignores a child's CancelledError. Carry callback
+            # interruptions as failures so it also stops sibling tasks.
             raise DeferredObserverInterrupt(exc) from exc
 
     def preserve(self, error: BaseException) -> None:
         """Mark the batch failed before submitting its pending records."""
-        if self.failure is not None or isinstance(error, asyncio.CancelledError):
+        if self.failure is not None:
             return
         self.failure = error
-        _ = self._recover(error)
+        if not isinstance(error, asyncio.CancelledError):
+            _ = self._recover(error)
 
 
 @contextlib.contextmanager
@@ -313,6 +313,15 @@ class _DeferredRecord(NamedTuple):
     record: Callable[..., None]
 
 
+def _observer_crash_error(error: BaseException) -> Exception:
+    """Keep crash notifications catchable without changing the run's error."""
+    if isinstance(error, Exception):
+        return error
+    notification = RuntimeError(f"Row execution interrupted by {type(error).__name__}")
+    notification.__cause__ = error
+    return notification
+
+
 @dataclasses.dataclass(slots=True, eq=False)
 class _RowReport:
     """Deliver at most one terminal callback for this row's execution."""
@@ -362,7 +371,9 @@ class _RowReport:
     ) -> None:
         """Report a crash, unless the row already had a terminal callback."""
         if self._begin_terminal():
-            observer.on_data_crash(node, self.tag, self.data, cast(Exception, error))
+            observer.on_data_crash(
+                node, self.tag, self.data, _observer_crash_error(error)
+            )
 
     def replay(
         self,
@@ -5871,8 +5882,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             original: BaseException, task_error: BaseException
         ) -> None:
             """Close each outstanding row and the node, keeping the first error."""
-            cause = original if isinstance(original, Exception) else task_error
-            if isinstance(cause, BaseExceptionGroup):
+            cause = original
+            while isinstance(cause, BaseExceptionGroup):
                 cause = cause.exceptions[0]
             if recover_fetching_outputs is not None or not isinstance(
                 task_error, Exception
@@ -6529,7 +6540,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             original_error = observer_error if observer_error is not None else run_error
             try:
                 try:
-                    if recover_fetching_outputs is not None:
+                    if recover_fetching_outputs is not None and not isinstance(
+                        original_error, asyncio.CancelledError
+                    ):
                         with keep_run_error(
                             original_error, "Recording held rows after failure"
                         ):

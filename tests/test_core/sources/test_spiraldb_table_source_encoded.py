@@ -2587,6 +2587,18 @@ def test_raw_interruption_commits_only_submitted_pipeline_records(
     fetch = spiraldb_entries._fetch  # pyright: ignore[reportPrivateUsage]
     stop = KeyboardInterrupt("synthetic interruption")
     fetches: list[int] = []
+    settled: list[tuple[int, Exception]] = []
+
+    class SettlesCrash(_Events):
+        def on_data_crash(
+            self, label: str, tag: Any, data: Any, error: Exception
+        ) -> None:
+            """Settle a crashed row through the observer's Exception contract."""
+            if label == "pick":
+                try:
+                    raise error
+                except Exception as notification:
+                    settled.append((tag.as_dict()["id"], notification))
 
     def fetch_entries(batch: Any, *args: Any, **kwargs: Any) -> None:
         """Count any entry reads attempted before or during interruption."""
@@ -2605,7 +2617,7 @@ def test_raw_interruption_commits_only_submitted_pipeline_records(
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         with pytest.raises(KeyboardInterrupt) as raised:
-            job.run(commit_every_rows=commit_every_rows)
+            job.run(commit_every_rows=commit_every_rows, observer=SettlesCrash())
     assert raised.value is stop
     store = DeltaTableDatabase(tmp_path / "db")
     committed = [
@@ -2617,6 +2629,8 @@ def test_raw_interruption_commits_only_submitted_pipeline_records(
     ]
     assert sorted(committed) == ([0, 1] if commit_every_rows == 1 else [])
     assert fetches == ([1, 1] if commit_every_rows == 1 else [])
+    assert [row for row, _ in settled] == ([2] if commit_every_rows == 1 else [0, 1, 2])
+    assert all(notification.__cause__ is stop for _, notification in settled)
 
 
 @pytest.mark.parametrize("observer_error", [RuntimeError, KeyboardInterrupt])
@@ -3848,7 +3862,8 @@ def test_fail_fast_reports_missing_input_once_when_start_observer_interrupts(
 
     missing: list[SpiralDBEntryMissingError] = []
     starts: list[int] = []
-    terminals: list[tuple[int, str]] = []
+    ends: list[int] = []
+    crashes: list[tuple[int, BaseException]] = []
     compute = FunctionJobNode._instance_id_or_missing  # pyright: ignore[reportPrivateUsage]
 
     class ObserverInterrupt(BaseException):
@@ -3875,13 +3890,12 @@ def test_fail_fast_reports_missing_input_once_when_start_observer_interrupts(
         def on_data_end(self, node: str, tag: Any, *args: Any, **kwargs: Any) -> None:
             """Capture the valid row's terminal callback."""
             if node == "target":
-                terminals.append((tag.as_dict()["id"], "end"))
+                ends.append(tag.as_dict()["id"])
 
         def on_data_crash(self, node: str, tag: Any, data: Any, exc: Any) -> None:
             """Capture the missing row's terminal callback and error identity."""
             if node == "target":
-                assert exc is missing[0]
-                terminals.append((tag.as_dict()["id"], "crash"))
+                crashes.append((tag.as_dict()["id"], exc))
 
     @function_pod(output_keys="result")
     def scalar(vector: SpiralDBEntry) -> int:
@@ -3907,8 +3921,11 @@ def test_fail_fast_reports_missing_input_once_when_start_observer_interrupts(
     assert starts.count(1) == 1
     if orchestrator == "sync":
         assert starts == [0, 1]
-    assert [hook for row, hook in terminals if row == 1] == ["crash"]
-    assert len({row for row, _ in terminals}) == len(terminals)
+    (reported_error,) = [error for row, error in crashes if row == 1]
+    assert reported_error is original
+    assert 1 not in ends
+    terminal_rows = [*ends, *(row for row, _ in crashes)]
+    assert len(set(terminal_rows)) == len(terminal_rows)
     assert raised.value is original
     assert any("start observer interrupted" in note for note in original.__notes__)
 
@@ -3959,7 +3976,21 @@ def test_async_placeholder_lookup_failure_reports_terminal_callback(
 
     monkeypatch.setattr(FunctionJobNode, "async_execute", with_placeholder)
     monkeypatch.setattr(FunctionJobNode, "_empty_data_cache_hit", fail_lookup)
-    events = _CountingEvents()
+    settled: list[Exception] = []
+
+    class Observer(_CountingEvents):
+        def on_data_crash(
+            self, node: str, tag: Any, data: Any, error: Exception
+        ) -> None:
+            """Classify the observer error using its declared Exception type."""
+            self.__getattr__("on_data_crash")(node, tag, data, error)
+            if node == "pick":
+                try:
+                    raise error
+                except Exception as notification:
+                    settled.append(notification)
+
+    events = Observer()
     with pytest.raises(BaseException) as raised:
         _run_observed(job, "async", "fail_fast", events)
     assert any(error is original for error in _error_chain(raised.value))
@@ -3969,6 +4000,11 @@ def test_async_placeholder_lookup_failure_reports_terminal_callback(
     ]
     assert events.terminal("pick") == {"0": ["data_crash"]}
     assert events.ends_last("pick")
+    (notification,) = settled
+    if isinstance(original, Exception):
+        assert notification is original
+    else:
+        assert notification.__cause__ is original
 
 
 def test_fail_fast_reports_the_first_missing_input_entry_not_a_later_error(
@@ -4862,6 +4898,60 @@ def test_async_cancellation_commits_only_submitted_pipeline_records(
         for row in _values(table, "id")
     ]
     assert committed == [0]
+
+
+def test_async_observer_cancellation_stops_the_bounded_output_producer(
+    stored: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fail the run when the end observer cancels the only result-channel reader."""
+    from orcapod.channels import Channel
+    from orcapod.core.nodes import function_node
+    from orcapod.databases import DeltaTableDatabase
+    from orcapod.pipeline import AsyncPipelineOrchestrator
+
+    entries = _entries(_table(_source()), "vector")
+    calls: list[int] = []
+    job = _picking_job(tmp_path, entries * 4, calls)
+    cancelled = asyncio.CancelledError("output observer cancelled")
+    ends: list[int] = []
+
+    def narrow_channel(*, buffer_size: int) -> Any:
+        """Leave room for exactly one result when the recorder stops reading."""
+        return Channel(buffer_size=1)
+
+    async def take_first(reader: Any, first: Any) -> list[Any]:
+        """Run the first end observer without draining waiting outputs."""
+        return [first]
+
+    class CancelsOutput(_Events):
+        def on_data_end(self, node: str, tag: Any, *args: Any, **kwargs: Any) -> None:
+            """Raise the same cancellation from the first output callback."""
+            if node == "pick":
+                ends.append(tag.as_dict()["id"])
+                raise cancelled
+
+    async def run() -> None:
+        """Bound the run so an orphaned producer fails the test promptly."""
+        await asyncio.wait_for(
+            job.run_async(
+                orchestrator=AsyncPipelineOrchestrator(error_policy="continue"),
+                observer=CancelsOutput(),
+            ),
+            timeout=5,
+        )
+
+    monkeypatch.setattr(function_node, "Channel", narrow_channel)
+    monkeypatch.setattr(function_node, "_with_waiting_rows", take_first)
+    with pytest.raises(asyncio.CancelledError) as raised:
+        asyncio.run(run())
+    assert raised.value is cancelled
+    assert len(ends) == 1
+    assert calls
+    store = DeltaTableDatabase(tmp_path / "db")
+    assert not any(
+        path[1] == "pick" and path[-1].startswith("pdb")
+        for path in store.list_table_paths()
+    )
 
 
 async def _await_batch_observer_interruption(timeout: float = 10) -> None:
