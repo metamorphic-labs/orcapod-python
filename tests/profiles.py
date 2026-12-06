@@ -9,6 +9,8 @@ from typing import TypeVar
 import pytest
 
 from tests.quick_inventory import (
+    FULL_ONLY_FUNCTIONS,
+    FULL_ONLY_NODE_IDS,
     QUICK_FILES,
     QUICK_FUNCTIONS,
     SCHEMA_CONFIGURATION_STEPS,
@@ -85,21 +87,34 @@ def pairwise(
     *,
     axes: Callable[[T], tuple[Hashable, ...]],
     sentinel: Callable[[T], bool] = lambda row: False,
+    case_id: Callable[[T], str] | None = None,
 ) -> Sequence[T]:
-    """Cover valid pairs of named-axis values, preferring sentinels then inventory order.
+    """Cover valid pairs of named-axis values, preferring sentinels then canonical case IDs.
 
     Return rows in their original order so existing parameter IDs keep their order.
-    Callers supply a deterministically ordered inventory, including only valid rows.
+    Axis values must have a stable representation. Pass an explicit unique case ID
+    when more than one row has the same axis values.
     """
     if not is_quick() or not rows:
         return rows
-    pairs = [set(combinations(enumerate(axes(row)), 2)) for row in rows]
+    values = [axes(row) for row in rows]
+    ids = (
+        [repr(value) for value in values]
+        if case_id is None
+        else [case_id(row) for row in rows]
+    )
+    if len(set(ids)) != len(ids):
+        raise ValueError("Pairwise candidates must have unique canonical case IDs")
+    pairs = [set(combinations(enumerate(value), 2)) for value in values]
     uncovered = set().union(*pairs)
     selected = {index for index, row in enumerate(rows) if sentinel(row)}
     for index in selected:
         uncovered.difference_update(pairs[index])
     while uncovered:
-        index = max(range(len(rows)), key=lambda index: len(pairs[index] & uncovered))
+        index = min(
+            range(len(rows)),
+            key=lambda index: (-len(pairs[index] & uncovered), ids[index]),
+        )
         selected.add(index)
         uncovered.difference_update(pairs[index])
     return [row for index, row in enumerate(rows) if index in selected]
@@ -137,7 +152,8 @@ def pytest_collection_modifyitems(
         path = item.path.relative_to(config.rootpath).as_posix()
         if path.startswith("tests/") and (
             not _in_inventory(path)
-            or item.get_closest_marker("full_only") is not None
+            or item.nodeid in FULL_ONLY_NODE_IDS
+            or item.nodeid.partition("[")[0] in FULL_ONLY_FUNCTIONS
             or (
                 path in QUICK_FUNCTIONS
                 and (
@@ -168,6 +184,7 @@ def pytest_collection_modifyitems(
             pairwise(
                 grid,
                 axes=lambda item: tuple(item.callspec.params[axis] for axis in axes),
+                case_id=lambda item: item.nodeid,
                 sentinel=lambda item: (
                     item.callspec.params.get("step") in {"join", "batch", "group_by"}
                     and item.callspec.params.get("config") == "all_info"

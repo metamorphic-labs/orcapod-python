@@ -716,12 +716,10 @@ def test_saving_a_loaded_job_keeps_the_expected_rows(
 @pytest.mark.parametrize(
     ("slots", "rebind"),
     [
-        pytest.param(("xs",), False, id="in-memory", marks=pytest.mark.full_only),
-        pytest.param(("csv",), False, id="rebuildable", marks=pytest.mark.full_only),
+        pytest.param(("xs",), False, id="in-memory"),
+        pytest.param(("csv",), False, id="rebuildable"),
         pytest.param(("xs", "csv"), False, id="mixed"),
-        pytest.param(
-            ("ys", "xs"), False, id="two-in-memory", marks=pytest.mark.full_only
-        ),
+        pytest.param(("ys", "xs"), False, id="two-in-memory"),
         pytest.param(("ys", "xs"), True, id="rebind-one"),
     ],
 )
@@ -806,14 +804,12 @@ job.save(target)
             "bind-with-different-keys",
             (),
             id="bind-with-different-keys",
-            marks=pytest.mark.full_only,
         ),
         pytest.param("bind-with-same-hash", (), id="bind-with-same-hash"),
         pytest.param(
             "bind-with-different-keys",
             ("compile",),
             id="compile",
-            marks=pytest.mark.full_only,
         ),
         pytest.param(
             "bind-with-different-keys", ("compile", "load-only"), id="compile-load-only"
@@ -822,7 +818,6 @@ job.save(target)
             "bind-with-different-keys",
             ("compile", "compile"),
             id="compile-twice",
-            marks=pytest.mark.full_only,
         ),
     ],
 )

@@ -15,8 +15,8 @@ import sys
 import tempfile
 import time
 from collections import defaultdict
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import CodeType
@@ -244,6 +244,37 @@ def injected(root: Path, mutant: Mutant) -> Iterator[None]:
         path.write_bytes(original)
 
 
+@contextmanager
+def terminate_on_sigterm() -> Iterator[Callable[[], bool]]:
+    """Request a graceful exit without interrupting child creation or cleanup."""
+    requested = False
+
+    def request_stop(_signum: int, _frame: object) -> None:
+        nonlocal requested
+        requested = True
+
+    old_handler = signal.signal(signal.SIGTERM, request_stop)
+    try:
+        yield lambda: requested
+    finally:
+        signal.signal(signal.SIGTERM, old_handler)
+
+
+def wait_for_suite(
+    proc: subprocess.Popen[bytes], timeout: float, stop_requested: Callable[[], bool]
+) -> int:
+    """Wait for pytest with a bounded interval between termination checks."""
+    deadline = time.monotonic() + timeout
+    while not stop_requested():
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            return proc.wait(timeout=min(0.25, remaining))
+        except subprocess.TimeoutExpired:
+            if remaining <= 0.25 and not stop_requested():
+                raise
+    raise SystemExit(128 + signal.SIGTERM)
+
+
 def pytest_detected_fault(exit_code: int, output: str) -> bool:
     """Recognize test, collection and mutation-caused import failures."""
     if exit_code == 1:
@@ -264,9 +295,17 @@ def pytest_detected_fault(exit_code: int, output: str) -> bool:
 
 
 def run_suite(
-    root: Path, profile: str, workers: int, timeout: float, *, baseline: bool = False
+    root: Path,
+    profile: str,
+    workers: int,
+    timeout: float,
+    *,
+    stop_requested: Callable[[], bool],
+    baseline: bool = False,
 ) -> dict[str, Any]:
-    """Run one suite at a time and terminate every worker on timeout."""
+    """Run one suite at a time and terminate the child group on interruption."""
+    if stop_requested():
+        raise SystemExit(128 + signal.SIGTERM)
     command = [
         sys.executable,
         "-m",
@@ -315,11 +354,11 @@ def run_suite(
             start_new_session=True,
         )
         try:
-            exit_code = proc.wait(timeout=timeout)
+            exit_code = wait_for_suite(proc, timeout, stop_requested)
         except BaseException as error:
-            if proc.poll() is None:
+            with suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait()
+            _ = proc.wait()
             if not isinstance(error, subprocess.TimeoutExpired):
                 raise
             outcome = "timeout"
@@ -385,7 +424,12 @@ def write_report(path: Path, report: dict[str, Any]) -> None:
     tmp.replace(path)
 
 
-def measure(root: Path, args: argparse.Namespace, revision: str) -> None:
+def measure(
+    root: Path,
+    args: argparse.Namespace,
+    revision: str,
+    stop_requested: Callable[[], bool],
+) -> None:
     """Measure the clean baselines, quick sample, and audited full results."""
     mutants, candidates, rejected = sample(root, args.seed, args.sample_size)
     settings = {
@@ -427,13 +471,20 @@ def measure(root: Path, args: argparse.Namespace, revision: str) -> None:
     def execute(profile: str, mutant: Mutant) -> dict[str, Any]:
         timeout = args.timeout_factor * report["baseline"][profile]["seconds"]
         with injected(root, mutant):
-            return run_suite(root, profile, args.workers, timeout)
+            return run_suite(
+                root, profile, args.workers, timeout, stop_requested=stop_requested
+            )
 
     for profile in ("quick", "full"):
         if profile not in report["baseline"]:
             print(f"Timing clean {profile} baseline", flush=True)
             report["baseline"][profile] = run_suite(
-                root, profile, args.workers, args.baseline_timeout, baseline=True
+                root,
+                profile,
+                args.workers,
+                args.baseline_timeout,
+                stop_requested=stop_requested,
+                baseline=True,
             )
             checkpoint()
 
@@ -507,8 +558,10 @@ def main() -> None:
     common = (ROOT / git(ROOT, "rev-parse", "--git-common-dir")).resolve()
     with (common / "orcapod-mutation.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with checkout(revision) as root:
-            measure(root, args, revision)
+        with terminate_on_sigterm() as stop_requested, checkout(revision) as root:
+            measure(root, args, revision, stop_requested)
+            if stop_requested():
+                raise SystemExit(128 + signal.SIGTERM)
 
 
 if __name__ == "__main__":

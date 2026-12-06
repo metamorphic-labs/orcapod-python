@@ -1,13 +1,25 @@
 """Behavior checks for the quick selection and distinct test inputs."""
 
+import json
+import os
 import runpy
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from contextlib import suppress
+from random import Random
 from itertools import product
 from pathlib import Path
 
 import polars as pl
 import pytest
 
-from tests import profiles
+from tests import profiles, quick_inventory
+
+ROOT = Path(__file__).resolve().parents[2]
+MUTATION_SCRIPT = ROOT / "docs/dev/scripts/quick_profile/mutation.py"
 
 
 def test_quick_arrangements_accept_inputs_with_non_boolean_equality(
@@ -51,12 +63,286 @@ def test_pairwise_covers_valid_pairs_and_keeps_required_sentinels(
 
 def test_mutation_experiment_recognizes_xdist_fail_fast() -> None:
     """xdist reports stop-after-failure as exit 2, which also signals interruption."""
-    script = (
-        Path(__file__).resolve().parents[2]
-        / "docs/dev/scripts/quick_profile/mutation.py"
-    )
-    classify = runpy.run_path(str(script))["pytest_detected_fault"]
+    classify = runpy.run_path(str(MUTATION_SCRIPT))["pytest_detected_fault"]
     assert classify(2, "xdist.dsession.Interrupted: stopping after 1 failures")
     assert classify(2, "ERROR collecting tests/test_synthetic.py")
     assert not classify(2, "KeyboardInterrupt")
     assert not classify(4, "pytest: error: unrecognized arguments")
+
+
+def test_pairwise_selected_set_is_independent_of_input_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reversals and shuffles change only the presentation of selected rows."""
+    rows = list(product(range(2), repeat=3))
+    monkeypatch.setattr(profiles, "_quick", True)
+    expected = set(profiles.pairwise(rows, axes=tuple))
+    assert set(profiles.pairwise(rows[::-1], axes=tuple)) == expected
+
+    rng = Random(714)
+    for _ in range(8):
+        rng.shuffle(rows)
+        assert profiles.pairwise(rows, axes=tuple) == [
+            row for row in rows if row in expected
+        ]
+
+
+COLLECT_SCRIPT = """
+import json
+import sys
+
+import pytest
+
+
+class RecordIds:
+    @pytest.hookimpl(wrapper=True)
+    def pytest_collection_modifyitems(self, items):
+        if sys.argv[1] == "reverse":
+            items.reverse()
+        yield
+
+    def pytest_collection_finish(self, session):
+        print("NODE_IDS=" + json.dumps([item.nodeid for item in session.items]))
+
+
+raise SystemExit(pytest.main(
+    ["--collect-only", "-q", "-n", "0", *sys.argv[2:]],
+    plugins=[RecordIds()],
+))
+"""
+
+
+def _collected(*paths: str, profile: str, reverse: bool = False) -> set[str]:
+    """Collect real node IDs in a fresh interpreter before test modules load."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            COLLECT_SCRIPT,
+            "reverse" if reverse else "forward",
+            f"--test-profile={profile}",
+            *paths,
+        ],
+        cwd=ROOT,
+        env={**os.environ, "PYTEST_ADDOPTS": ""},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    line = next(
+        line for line in result.stdout.splitlines() if line.startswith("NODE_IDS=")
+    )
+    return set(json.loads(line.removeprefix("NODE_IDS=")))
+
+
+def test_reversing_collected_items_keeps_the_same_quick_node_ids() -> None:
+    """Exercise the shared grid hook against pytest's actual collected items."""
+    (path,) = quick_inventory.SHARED_GRIDS
+    forward = _collected(path, profile="quick")
+    assert forward
+    assert _collected(path, profile="quick", reverse=True) == forward
+
+
+def test_collected_quick_cases_match_the_central_inventory() -> None:
+    """Check the operator labels and full-only function and node exclusions."""
+    operator_case = (
+        "tests/test_core/operators/test_async_sync_equivalence.py"
+        "::test_async_rows_equal_sync_rows"
+    )
+    deep_capture = quick_inventory.DEEP_CAPTURE
+    loaded_readback = quick_inventory.LOADED_READBACK
+    quick = _collected(operator_case, deep_capture, loaded_readback, profile="quick")
+    assert {node for node in quick if node.startswith(f"{operator_case}[")} == {
+        f"{operator_case}[{label}]" for label in quick_inventory.QUICK_OPERATOR_CASES
+    }
+
+    full = _collected(deep_capture, loaded_readback, profile="full")
+    assert quick_inventory.FULL_ONLY_NODE_IDS <= full
+    assert quick_inventory.FULL_ONLY_FUNCTIONS <= {
+        node.partition("[")[0] for node in full
+    }
+    expected = {
+        node
+        for node in full
+        if node not in quick_inventory.FULL_ONLY_NODE_IDS
+        and node.partition("[")[0] not in quick_inventory.FULL_ONLY_FUNCTIONS
+    }
+    assert {
+        node for node in quick if node.startswith((deep_capture, loaded_readback))
+    } == expected
+
+
+SIGNAL_SCRIPT = r"""
+import runpy
+import sys
+
+tool = runpy.run_path(sys.argv[1])
+main = tool["main"]
+from pathlib import Path
+main.__globals__["ROOT"] = Path(sys.argv[3])
+
+
+def measure(root, *args):
+    (root / "src" / "pytest.py").write_text(
+        'import json, os, signal\n'
+        'from pathlib import Path\n'
+        'ready = Path(os.environ["MUTATION_TEST_READY"])\n'
+        'stage = ready.with_suffix(".tmp")\n'
+        'stage.write_text(json.dumps([os.getpid(), str(Path.cwd())]))\n'
+        'stage.replace(ready)\n'
+        'signal.pause()\n'
+    )
+    edit = tool["Mutant"]("src/orcapod/__init__.py", 0, 0, 1, "test", "# injected\n")
+    with tool["injected"](root, edit):
+        kwargs = {"stop_requested": args[-1]} if len(args) == 3 else {}
+        tool["run_suite"](root, "quick", 0, 60.0, **kwargs)
+
+
+main.__globals__["measure"] = measure
+sys.argv = [sys.argv[1], "--report", sys.argv[2]]
+main()
+"""
+
+
+def test_mutation_sigterm_removes_snapshot_and_kills_child_group(
+    tmp_path: Path,
+) -> None:
+    """Terminate the actual runner with an injected file and a live child group."""
+    repo = tmp_path / "repo"
+    source = repo / "src/orcapod/__init__.py"
+    source.parent.mkdir(parents=True)
+    _ = source.write_text("# original\n")
+    for command in [
+        ["git", "init", "-q"],
+        ["git", "add", "."],
+        [
+            "git",
+            "-c",
+            "user.name=Synthetic Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Add synthetic source",
+        ],
+    ]:
+        _ = subprocess.run(command, cwd=repo, capture_output=True, check=True)
+
+    ready = tmp_path / "ready.json"
+    group: int | None = None
+    root: Path | None = None
+    with subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            SIGNAL_SCRIPT,
+            str(MUTATION_SCRIPT),
+            str(tmp_path / "report.json"),
+            str(repo),
+        ],
+        cwd=ROOT,
+        env={**os.environ, "TMPDIR": str(tmp_path), "MUTATION_TEST_READY": str(ready)},
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as runner:
+        try:
+            deadline = time.monotonic() + 30
+            while not ready.exists():
+                if runner.poll() is not None:
+                    pytest.fail(runner.communicate()[1])
+                assert time.monotonic() < deadline, (
+                    "synthetic pytest child never started"
+                )
+                time.sleep(0.01)
+
+            group, snapshot = json.loads(ready.read_text())
+            assert isinstance(group, int)
+            root = Path(snapshot)
+            assert (
+                (root / "src/orcapod/__init__.py")
+                .read_bytes()
+                .startswith(b"# injected\n")
+            )
+            os.killpg(group, 0)
+            runner.send_signal(signal.SIGTERM)
+            _, stderr = runner.communicate(timeout=10)
+            assert not root.exists(), "SIGTERM left a private snapshot behind"
+            with pytest.raises(ProcessLookupError):
+                os.killpg(group, 0)
+            group = None
+            assert runner.returncode == 128 + signal.SIGTERM, stderr
+        finally:
+            if runner.poll() is None:
+                runner.kill()
+            if group is not None:
+                with suppress(ProcessLookupError):
+                    os.killpg(group, signal.SIGKILL)
+            if root is not None and root.exists():
+                shutil.rmtree(root)
+
+
+def test_ci_uses_line_coverage_on_the_existing_workflow_jobs() -> None:
+    """Pin workflow coverage modes and the main job's tracer choice."""
+    workflows = ROOT / ".github/workflows"
+    branch_workflows = {
+        workflow.name
+        for workflow in workflows.glob("*.yml")
+        if "--cov-branch" in workflow.read_text()
+    }
+    assert branch_workflows == set()
+    main = (workflows / "run-tests.yml").read_text()
+    assert "matrix.python-version == '3.11' && 'ctrace' || 'sysmon'" in main
+    assert "--cov=src --cov-report=xml" in main
+
+
+def test_ci_command_blocks_match() -> None:
+    """Keep both agent instruction files on the same CI commands."""
+    blocks: list[list[str]] = []
+    for file in ("CLAUDE.md", ".zed/rules"):
+        section = (
+            (ROOT / file).read_text().split("## Lint, format and type checks", 1)[1]
+        )
+        block = section.split("What runs where", 1)[0]
+        blocks.append(
+            [
+                line.strip()
+                for line in block.splitlines()
+                if line.strip().startswith("uv run ")
+            ]
+        )
+    assert blocks[0] == blocks[1]
+
+
+def test_release_docs_require_full_ci_in_both_modes() -> None:
+    """Document that rerunning tests still requires successful prior full CI."""
+    release_docs = (ROOT / "RELEASING.md").read_text()
+    assert (
+        "both modes require successful full runs from a push or manual dispatch at the exact release sha"
+        in " ".join(release_docs.lower().split())
+    )
+
+
+def test_profile_artifact_pin_matches_release() -> None:
+    """Keep the annotation for the shared upload action pin accurate."""
+    workflows = ROOT / ".github/workflows"
+    release = (workflows / "release.yml").read_text()
+    main = (workflows / "run-tests.yml").read_text()
+    expected_pin = "uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2"
+    assert expected_pin in release
+    assert [
+        line.strip()
+        for line in main.splitlines()
+        if "uses: actions/upload-artifact@" in line
+    ] == [expected_pin] * 2
+
+
+def test_quick_profile_change_is_recorded_in_the_changelog() -> None:
+    """Keep the CI note when the release folds the fragment into the changelog."""
+    fragment = ROOT / "changelog.d/ITL-1985.md"
+    changelog = fragment if fragment.exists() else ROOT / "CHANGELOG.md"
+    assert "Pull-request CI runs a quick behavior suite" in changelog.read_text()

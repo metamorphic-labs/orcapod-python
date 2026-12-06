@@ -72,12 +72,12 @@ jobs:
             profile=(--test-profile=quick)
           fi
           uv run --python "$PYTHON_VERSION" pytest -n logical -v -rfEsxX --durations=20 \
-            -m "not postgres" "${profile[@]}" --cov=src --cov-branch --cov-report=xml \
+            -m "not postgres" "${profile[@]}" --cov=src --cov-report=xml \
             --cov-report=json --junitxml=test-results.xml --profile-metrics=profile-timings.json
 
       - name: Upload profile measurements
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v7.0.0
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: test-profile-${{ matrix.python-version }}
           path: |
@@ -121,14 +121,14 @@ jobs:
       - name: Run the whole locked hash contract
         run: >-
           uv run --python 3.13 pytest -n logical --locked-hash-contract --durations=20
-          --cov=src --cov-branch --cov-report=json --junitxml=test-results.xml --profile-metrics=profile-timings.json
+          --cov=src --cov-report=json --junitxml=test-results.xml --profile-metrics=profile-timings.json
           tests/test_hashing/golden tests/test_hashing/test_hash_label_rule.py
           tests/test_hashing/test_labelled_hash.py tests/test_hashing/test_type_annotation_golden.py
           tests/test_check_golden_tags.py
 
       - name: Upload hash contract measurements
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v7.0.0
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: locked-hash-contract
           path: |

@@ -116,3 +116,48 @@ SHARED_GRIDS = {
 # Run the whole configuration axis on these paths and two boundary
 # configurations per other step. Both retain empty and populated readbacks.
 SCHEMA_CONFIGURATION_STEPS = frozenset({"join", "batch", "group_by", "function_pod"})
+
+
+# Keep the distinct operator routes and explicit null, tied and exact-value
+# sentinels. The full matrix retains alternate layouts and case combinations.
+QUICK_OPERATOR_CASES = frozenset(
+    """
+    rejoin_differing_tag rejoin_equal_floats_of_different_bits rejoin_3_data_tags
+    join_2 join_3_rotated join_nullable_key ref_join_3_tied join_3_exact_values_data_tags
+    merge_join merge_join_nullable_key merge_join_exact_values_data_tags
+    semijoin semijoin_nested semijoin_left_nullable_key semijoin_right_nullable_key
+    batch_2 ref_batch_2_drop_partial batch_all group_by ref_group_by_after_demoted
+    polars_filter map_tags ref_map_tags_drop_unmapped map_data map_columns
+    select_tag_columns select_data_columns drop_tag_columns drop_data_columns
+    drop_columns select_columns index pick drop_nulls_many drop_nulls_all
+    filter_many filter_data_tags tag_by add_tags
+    """.split()
+)
+
+# Keep the compact graph in quick mode and the two stress tests in full.
+DEEP_CAPTURE = "tests/test_pipeline/test_deep_capture.py"
+FULL_ONLY_FUNCTIONS = frozenset(
+    {
+        f"{DEEP_CAPTURE}::test_capture_and_hash_2000_node_unary_chain",
+        f"{DEEP_CAPTURE}::test_capture_and_hash_deep_diamond_ladder",
+    }
+)
+
+# Retain the mixed-source, rebinding and compile/load-only representatives.
+LOADED_READBACK = "tests/test_pipeline/loaded_job/test_loaded_job_readback.py"
+FULL_ONLY_NODE_IDS = frozenset(
+    f"{LOADED_READBACK}::{function}[{case}]"
+    for function, cases in {
+        "test_a_loaded_job_saved_again_keeps_the_record_of_a_source_it_could_not_rebuild": (
+            "in-memory",
+            "rebuildable",
+            "two-in-memory",
+        ),
+        "test_resaving_a_loaded_job_respects_binding_changes": (
+            "bind-with-different-keys",
+            "compile",
+            "compile-twice",
+        ),
+    }.items()
+    for case in cases
+)

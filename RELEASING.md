@@ -211,7 +211,8 @@ The Release workflow has a boolean input, `skip_tests` (a checkbox in the Run wo
 labelled *Skip the test jobs …*, default unchecked; developer, November 16, 2026, ITL-1188).
 Checked, the `test` jobs (Python 3.11, 3.12 and 3.13) do not run; everything else does: branch validation,
 the license check, the build with its golden checks, the tag, TestPyPI, PyPI and the GitHub
-Release. Unchecked, the workflow is exactly what it was before the input existed.
+Release. Unchecked, the release test jobs rerun the locked main suite. Both modes require
+successful full runs from a push or manual dispatch at the exact release SHA.
 
 This is an exception, for a pinch: the release tests take a long time and repeat what
 `Run Tests` already ran on the same commit. Use it only when all of these hold:

@@ -39,7 +39,7 @@ tests require their respective CI environments.
 Collect quick node IDs with `--collect-only -q -o addopts=` and compare the
 output lines containing `::` across two values of `PYTHONHASHSEED`. An xdist
 quick run also checks that workers collect the same IDs. For rollout, use
-Actions job start and completion timestamps and the JUnit, per-phase timings and branch coverage
+Actions job start and completion timestamps and the JUnit, per-phase timings and line coverage
 artifacts. Compare paired runs with the same commit, interpreter, runner,
 worker count, extras and cache state. Compare the quick union with the full
 baseline, including the separate contract and service jobs in their matching

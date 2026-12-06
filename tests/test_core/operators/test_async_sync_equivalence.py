@@ -26,6 +26,7 @@ import pyarrow as pa
 import pytest
 
 from tests.profiles import is_quick
+from tests.quick_inventory import QUICK_OPERATOR_CASES
 
 from orcapod.channels import Channel
 from orcapod.contexts import (
@@ -1021,21 +1022,6 @@ CASES = [
         lambda: (source_a(),),
     ),
 ]
-# Keep the distinct operator routes and explicit null, tied and exact-value
-# sentinels. The full matrix retains alternate layouts and case combinations.
-QUICK_OPERATOR_CASES = frozenset(
-    """
-    rejoin_differing_tag rejoin_equal_floats_of_different_bits rejoin_3_data_tags
-    join_2 join_3_rotated join_nullable_key ref_join_3_tied join_3_exact_values_data_tags
-    merge_join merge_join_nullable_key merge_join_exact_values_data_tags
-    semijoin semijoin_nested semijoin_left_nullable_key semijoin_right_nullable_key
-    batch_2 ref_batch_2_drop_partial batch_all group_by ref_group_by_after_demoted
-    polars_filter map_tags ref_map_tags_drop_unmapped map_data map_columns
-    select_tag_columns select_data_columns drop_tag_columns drop_data_columns
-    drop_columns select_columns index pick drop_nulls_many drop_nulls_all
-    filter_many filter_data_tags tag_by add_tags
-    """.split()
-)
 PROFILE_CASES = [
     case for case in CASES if not is_quick() or case.label in QUICK_OPERATOR_CASES
 ]

@@ -18,7 +18,6 @@ from orcapod.sources import ArrowTableSource
 
 @pytest.mark.parametrize("kind", ["pipeline", "job", "job_with_database"])
 @pytest.mark.parametrize("warm", [False, True])
-@pytest.mark.full_only
 def test_capture_and_hash_2000_node_unary_chain(kind: str, warm: bool) -> None:
     graph: Pipeline | PipelineJob
     if kind == "pipeline":
@@ -67,7 +66,6 @@ def test_capture_and_hash_2000_node_unary_chain(kind: str, warm: bool) -> None:
             _ = previous.content_hash()
 
 
-@pytest.mark.full_only
 def test_capture_and_hash_deep_diamond_ladder() -> None:
     graph = Pipeline("depth")
     stream: StreamProtocol = ArrowTableStream(
