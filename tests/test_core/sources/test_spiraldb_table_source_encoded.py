@@ -3913,6 +3913,64 @@ def test_fail_fast_reports_missing_input_once_when_start_observer_interrupts(
     assert any("start observer interrupted" in note for note in original.__notes__)
 
 
+class _InterruptedPlaceholderLookup(BaseException):
+    """An interruption other than asyncio cancellation during a result lookup."""
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, _InterruptedPlaceholderLookup])
+def test_async_placeholder_lookup_failure_reports_terminal_callback(
+    stored: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error_type: type[BaseException],
+) -> None:
+    """Close a started placeholder row even if its lookup is interrupted."""
+    from orcapod.core.datagrams.tag_data import EmptyData
+    from orcapod.core.nodes.function_node import FunctionJobNode
+
+    calls: list[int] = []
+    lookups: list[int] = []
+    entries = _entries(_table(_source()), "vector")[:1]
+    job = _picking_job(tmp_path, entries, calls)
+    execute = FunctionJobNode.async_execute
+    original = error_type("placeholder result lookup interrupted")
+
+    async def with_placeholder(
+        node: FunctionJobNode, source: Any, output: Any, **kwargs: Any
+    ) -> None:
+        """Feed an ephemeral placeholder to the fetch-backed function node."""
+
+        async def placeholder():
+            """Replace the input payload with its cached content hash."""
+            async for tag, data in source:
+                yield tag, EmptyData(cached_content_hash=data.content_hash())
+
+        # Placeholder routing only uses the input channel's async iterator.
+        upstream: Any = placeholder() if node.label == "pick" else source
+        await execute(node, upstream, output, **kwargs)
+
+    def fail_lookup(
+        node: FunctionJobNode, tag: Any, data: Any, instance_id: bytes
+    ) -> None:
+        """Raise the original error after the placeholder's start callback."""
+        assert node.label == "pick" and isinstance(data, EmptyData)
+        lookups.append(tag.as_dict()["id"])
+        raise original
+
+    monkeypatch.setattr(FunctionJobNode, "async_execute", with_placeholder)
+    monkeypatch.setattr(FunctionJobNode, "_empty_data_cache_hit", fail_lookup)
+    events = _CountingEvents()
+    with pytest.raises(BaseException) as raised:
+        _run_observed(job, "async", "fail_fast", events)
+    assert any(error is original for error in _error_chain(raised.value))
+    assert calls == [] and lookups == [0]
+    assert [e for e in events.events if e.startswith("data_start pick ")] == [
+        "data_start pick 0"
+    ]
+    assert events.terminal("pick") == {"0": ["data_crash"]}
+    assert events.ends_last("pick")
+
+
 def test_fail_fast_reports_the_first_missing_input_entry_not_a_later_error(
     stored: dict[str, Any], tmp_path: Path
 ):
