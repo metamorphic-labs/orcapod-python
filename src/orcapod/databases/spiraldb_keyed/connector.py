@@ -46,6 +46,7 @@ from orcapod.databases.spiraldb_keyed.schema_table import (
     SchemaTable,
     compared_columns,
     describe_difference,
+    vortex_encodings,
 )
 from orcapod.databases.spiraldb_keyed.sign_in import require_sign_in, saved_login_path
 from orcapod.databases.spiraldb_keyed.tables import SpiralDBTables
@@ -55,6 +56,7 @@ from orcapod.databases.spiraldb_keyed.writable_registry import (
 from orcapod.databases.write_lock import NoWriteLock, WriteLock
 from orcapod.errors import (
     NullInNonNullableColumnError,
+    SpiralDBUntrustedServiceError,
     SpiralDBWriteNotSupportedError,
     TableSchemaError,
     UnrecordedTableSchemaWarning,
@@ -438,11 +440,20 @@ _registry_lock = Lock()  # held for the registries' own operations only
 
 
 def _forget_in_child() -> None:
-    """In a forked child: leave the parent's clients, kept rows and lock."""
+    """In a forked child: leave the parent's clients, kept rows and locks.
+
+    The clients held for references' services are left too, with their lock; the
+    trusted service addresses are kept (the child runs what its parent built), under a
+    new lock (ITL-1789).
+    """
     global _clients, _kept_rows, _registry_lock
+    global _trusted_services_lock, _service_clients_lock
     _clients = WeakValueDictionary()
     _kept_rows = {}
     _registry_lock = Lock()
+    _trusted_services_lock = Lock()
+    _service_clients_lock = Lock()
+    _SERVICE_CLIENTS.clear()
 
 
 if hasattr(os, "register_at_fork"):
@@ -504,6 +515,260 @@ def _kept_rows_for(api_url: str | None, project_id: str, dataset: str) -> KeptRo
     """Return where this process keeps the rows of a dataset's schema table (ITL-1457)."""
     with _registry_lock:
         return _kept_rows.setdefault((api_url, project_id, dataset), KeptRows())
+
+
+def normalize_service_address(address: str) -> str:
+    """Return the form of a service address that two spellings of one address share.
+
+    The scheme and host are lower-cased, a port that is the scheme's default is dropped
+    and a trailing ``/`` is removed; the rest is kept as written.
+
+    Args:
+        address: A service address (an API URL).
+    """
+    parts = urllib.parse.urlsplit(address.strip())
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    if ":" in host:
+        host = f"[{host}]"
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    if port is not None and (scheme, port) not in (("https", 443), ("http", 80)):
+        host = f"{host}:{port}"
+    netloc = host
+    if parts.username is not None or parts.password is not None:
+        # An address with credentials in it is never one a connector reached.
+        netloc = f"{parts.netloc.rsplit('@', 1)[0]}@{host}"
+    return urllib.parse.urlunsplit(
+        (scheme, netloc, parts.path.rstrip("/"), parts.query, parts.fragment)
+    )
+
+
+_TRUSTED_SERVICES: set[str] = set()
+"""The service addresses (normalized) this process reached through a connector or a
+SpiralDB source it built: the only addresses a reference's own address may sign in to
+(``client_for_service``)."""
+
+_trusted_services_lock = Lock()
+
+
+def trust_service(address: str) -> None:
+    """Record that this process reached the service at ``address`` through a connector
+    or a source it built, so that a reference read from it may sign in to it.
+
+    Args:
+        address: The service's address (its API URL).
+    """
+    with _trusted_services_lock:
+        _TRUSTED_SERVICES.add(normalize_service_address(address))
+
+
+def forget_trusted_services() -> None:
+    """Forget every trusted address (``trust_service``) and the clients held for them."""
+    with _trusted_services_lock:
+        _TRUSTED_SERVICES.clear()
+    clear_service_clients()
+
+
+def require_trusted_service(address: str) -> None:
+    """Refuse to sign in to ``address`` unless this process reached it itself.
+
+    A reference names the service it was read from; its address is data and can name
+    any host. Only an address this process reached through a ``SpiralDBKeyedConnector`` or a
+    SpiralDB source it built is signed in to with the process's own sign-in.
+
+    Args:
+        address: The service's address (its API URL).
+
+    Raises:
+        SpiralDBUntrustedServiceError: If this process reached no service at
+            ``address`` through a connector or source it built.
+    """
+    with _trusted_services_lock:
+        trusted = normalize_service_address(address) in _TRUSTED_SERVICES
+    if not trusted:
+        raise SpiralDBUntrustedServiceError(address)
+
+
+def client_for_service(service: str) -> Any:  # pyright: ignore[reportExplicitAny]  # an SDK client, untyped
+    """Return this process's spiral-sdk client of the service at ``service``.
+
+    Only an address this process reached through a connector or source it built is
+    signed in to (``require_trusted_service``); the check comes before any client or
+    credential is taken. The client is the one the connectors of that address and
+    sign-in share (``_client_for``), held here, for that sign-in only, so that it
+    outlives them; one client per address is held, the latest sign-in's. Signed in as
+    spiral-sdk signs in (``SPIRAL_*`` environment variables, or a saved ``spiral
+    login``); it never asks a person to sign in.
+
+    Args:
+        service: The service's address (its API URL).
+
+    Raises:
+        SpiralDBUntrustedServiceError: If ``service`` is not a trusted address.
+        SpiralDBSignInError: If spiral-sdk would have to ask a person to sign in.
+        ImportError: If spiral-sdk is not installed.
+    """
+    require_trusted_service(service)
+    address = normalize_service_address(service)
+    sign_in = _sign_in_key()
+    if sign_in is None:
+        # Whose sign-in it is cannot be told: nothing is held for a later call. The
+        # client is made for the address the trust check matched, not the spelling.
+        return _client_for({"server.url": address}).sdk  # pyright: ignore[reportAny]
+    with _service_clients_lock:
+        held = _SERVICE_CLIENTS.get(address)
+    if (
+        held is not None
+        and held[0] == sign_in
+        and held[1] == os.getpid()
+        and not held[2].health.failed
+    ):
+        return held[2].sdk  # pyright: ignore[reportAny]
+    shared = _client_for({"server.url": address})
+    if _sign_in_key() != sign_in:
+        # The sign-in changed meanwhile: whose client it is is not known.
+        return shared.sdk  # pyright: ignore[reportAny]
+    with _service_clients_lock:
+        _SERVICE_CLIENTS[address] = (sign_in, os.getpid(), shared)
+    return shared.sdk  # pyright: ignore[reportAny]
+
+
+def sign_in_scope() -> object | None:
+    """Return what tells this process's current sign-in apart, holding no credential.
+
+    Two calls return equal values while the sign-in (the environment and the saved
+    login) is unchanged; ``None`` when it cannot be told.
+    """
+    return _sign_in_key()  # pyright: ignore[reportAny]
+
+
+_SERVICE_CLIENTS: dict[str, tuple[Any, int, _SharedClient]] = {}  # pyright: ignore[reportExplicitAny]
+"""The clients ``client_for_service`` holds: one per trusted address (normalized), with
+the sign-in and the process that got it. A changed sign-in never reuses one; it replaces
+it."""
+
+_service_clients_lock = Lock()
+
+
+def clear_service_clients() -> None:
+    """Forget the clients ``client_for_service`` made; the next call makes new ones."""
+    with _service_clients_lock:
+        _SERVICE_CLIENTS.clear()
+
+
+def service_address(client: Any) -> str:  # pyright: ignore[reportExplicitAny]  # an SDK client, untyped
+    """Return the address of the service ``client`` talks to (its API URL).
+
+    spiral-sdk has no public accessor of it; the pinned version holds it on the
+    client's native handle, as ``_list_keyed_tables`` reads it.
+    """
+    return str(client._native.api_url)  # pyright: ignore[reportAny]  # no public accessor
+
+
+class TableVersionNotFoundError(LookupError):
+    """A table version that SpiralDB does not hold: the table is gone, or no snapshot
+    of it has exactly that version (ITL-1789)."""
+
+
+def _reports_not_found(exc: BaseException) -> bool:
+    """Whether a spiral-sdk error says the resource does not exist, and nothing else.
+
+    SpiralDB has no error class for it: its message names the missing resource, or,
+    when the service hides the body, only the status (404).
+    """
+    text = str(exc).strip()
+    return text.startswith("resource not found:") or text.endswith("(status 404)")
+
+
+def open_table_version(client: Any, table_id: str, version: int) -> Any:  # pyright: ignore[reportExplicitAny]  # SDK objects, untyped
+    """Return spiral-sdk's keyed table ``table_id`` at exactly ``version`` (ITL-1789).
+
+    spiral-sdk's ``asof`` is a cutoff: it opens the newest snapshot not after it. The
+    snapshot opened must have ``version`` itself, or the version is not there.
+
+    Args:
+        client: A ``spiral.Client``.
+        table_id: SpiralDB's id of the table.
+        version: The version.
+
+    Raises:
+        TableVersionNotFoundError: If the table does not exist, or holds no snapshot of
+            exactly ``version``.
+    """
+    with _service_call(f"open table {table_id} at version {version}"):
+        try:
+            _ignore_keyed_table_deprecation()
+            table = client.keyed_table_by_id(table_id, asof=version)  # pyright: ignore[reportAny]
+        except sp.SpiralError as exc:
+            if not _reports_not_found(exc):
+                raise
+            raise TableVersionNotFoundError(
+                f"table {table_id} cannot be opened: {exc}"
+            ) from exc
+    opened = str(table.version_id)  # pyright: ignore[reportAny]
+    if opened != str(version):
+        raise TableVersionNotFoundError(
+            f"table {table_id} has no version {version} (the snapshot at it is "
+            f"version {opened})"
+        )
+    return table  # pyright: ignore[reportAny]
+
+
+def _key_range(key: Sequence[pa.Array[Any]]) -> Any:  # pyright: ignore[reportExplicitAny]  # an SDK object, untyped
+    """Return the key range of the one full key ``key``: both bounds that key, inclusive."""
+    literals: list[Any] = []
+    for array in key:
+        arrow_type = array.type
+        if pa.types.is_large_string(arrow_type):
+            literals.append(sp.literal(array[0].as_py(), pa.string()))
+        elif pa.types.is_large_binary(arrow_type):
+            literals.append(sp.literal(array[0].as_py(), pa.binary()))
+        elif pa.types.is_timestamp(arrow_type):
+            # As a count of the unit: the SDK takes no datetime between two of them.
+            literals.append(sp.literal(array.cast(pa.int64())[0].as_py(), arrow_type))
+        else:
+            literals.append(sp.literal(array[0].as_py(), arrow_type))
+    bound = sp.KeyBound(tuple(literals), True)
+    return sp.KeyRange(bound, bound)  # pyright: ignore[reportAny]
+
+
+def scan_one_key(table: Any, column: str, key: Sequence[pa.Array[Any]]) -> Any:  # pyright: ignore[reportExplicitAny]  # SDK objects, untyped
+    """Return spiral-sdk's scan of ``column`` over the key range of the one key ``key``.
+
+    Args:
+        table: A keyed table (``open_table_version``).
+        column: The column read.
+        key: One single-element array per primary-key column, in key order, each of
+            its column's type as SpiralDB stores it.
+    """
+    return table.scan([column], key_ranges=[_key_range(key)])  # pyright: ignore[reportAny]
+
+
+def scan_keys(
+    table: Any,  # pyright: ignore[reportExplicitAny]  # an SDK table, untyped
+    columns: Sequence[str],
+    keys: Sequence[Sequence[pa.Array[Any]]],
+) -> pa.Table:
+    """Read ``columns`` of the rows with the full keys ``keys``: ONE scan, many ranges.
+
+    spiral-sdk reads several key ranges range after range ("replays ranges in supplied
+    order and retains overlaps", ``KeyedTable.scan`` in spiral-sdk 0.16.74), so the
+    keys must be distinct. A key the table does not hold reads no row.
+
+    Args:
+        table: A keyed table (``open_table_version``).
+        columns: The columns read; the caller includes the key columns to tell the
+            rows apart.
+        keys: The distinct keys, each as in ``scan_one_key``.
+    """
+    with _service_call(f"read {len(keys)} keys of table {table.resource_id}"):  # pyright: ignore[reportAny]
+        scan = table.scan(  # pyright: ignore[reportAny]
+            list(columns), key_ranges=[_key_range(key) for key in keys]
+        )
+        return scan.to_table()  # pyright: ignore[reportAny]
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -929,6 +1194,11 @@ class SpiralDBTable:
         self._connector._require_open()  # pyright: ignore[reportPrivateUsage]  # owns the handle
         return int(self._table.version_id)
 
+    def version_at(self, asof: int | None) -> int:
+        """The version a read with ``asof`` reads: the newest not after it (``None``:
+        the version at the lookup), as SpiralDB resolves it."""
+        return int(self._at(asof).version_id)  # pyright: ignore[reportAny]
+
     def _at(self, asof: int | None) -> Any:
         """Return the SDK's handle of this same table at version ``asof``."""
         self._connector._require_open()  # pyright: ignore[reportPrivateUsage]  # owns the handle
@@ -942,7 +1212,9 @@ class SpiralDBTable:
                     self.table_id,
                     asof,
                 )
-            self._versions[str(asof)] = opened
+            # Two reads that miss together keep the first handle stored, so every
+            # read of ``asof`` uses one snapshot (ITL-1789).
+            opened = self._versions.setdefault(str(asof), opened)
         return opened
 
     def scan_batches(
@@ -1281,6 +1553,8 @@ class SpiralDBKeyedConnector:
         shared = _client_for(overrides)
         self._shared = shared
         self._client = client = shared.sdk
+        # References read through this connector may sign in to its service.
+        trust_service(service_address(client))
         # Kept after close(): a read may end after it.
         self._health = health = shared.health
         self._pid = os.getpid()
@@ -1340,6 +1614,11 @@ class SpiralDBKeyedConnector:
         if self._closed:
             raise RuntimeError("SpiralDBKeyedConnector is closed")
         require_same_process(self._pid)
+
+    def service_address(self) -> str:
+        """Return the address (API URL) of the SpiralDB service this connector reads."""
+        self._require_open()
+        return service_address(self._client)
 
     def _writable_tables(self) -> SpiralDBTables | None:
         """The database tables, or ``None`` on a plain connector.
@@ -1521,6 +1800,14 @@ class SpiralDBKeyedConnector:
                 f"row in {SCHEMA_TABLE}: "
                 f"{describe_difference(found, row.schema)}"
             )
+        for reported_field, recorded_field in zip(found, row.schema, strict=True):
+            if tuple(vortex_encodings(reported_field)) != tuple(
+                vortex_encodings(recorded_field)
+            ):
+                raise TableSchemaError(
+                    f"Vortex encoding metadata for column {reported_field.name!r} "
+                    f"in version {table.version_id} differs from its row in {SCHEMA_TABLE}"
+                )
         return row.schema
 
     def _reading(

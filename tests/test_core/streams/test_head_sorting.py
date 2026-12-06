@@ -388,6 +388,189 @@ def test_a_custom_hash_column_named_like_a_system_tag_is_kept() -> None:
     assert stream.head(3, columns=config).table.equals(table.slice(0, 3))
 
 
+@pytest.mark.parametrize("n", [0, 1, 3])
+def test_computed_function_sorted_head_preserves_shown_hashes(n: int) -> None:
+    """Hash the same data rows as a full sorted table with a renamed hash column."""
+    stream = triple.pod(_source())
+    columns = {"content_hash": "_tag_digest", "sort_by_tags": True, "source": True}
+    expected = stream.as_table(columns=columns).slice(0, n)
+    assert stream.head(n, columns=columns).table.equals(expected, check_metadata=True)
+
+
+def test_hashed_filter_head_leaves_a_computed_operator_alone() -> None:
+    from orcapod.core.operators.base import UnaryOperator
+    from orcapod.protocols.core_protocols import StreamProtocol
+    from orcapod.types import col
+
+    invoked: list[int] = []
+
+    class CountedOperator(UnaryOperator):
+        def unary_static_process(self, stream: StreamProtocol) -> StreamProtocol:
+            invoked.append(stream.as_table().num_rows)
+            return stream
+
+        def validate_unary_input(self, stream: StreamProtocol) -> None:
+            pass
+
+        def unary_output_schema(
+            self,
+            stream: StreamProtocol,
+            *,
+            columns: ColumnConfig | dict[str, Any] | None = None,
+            all_info: bool = False,
+        ) -> tuple[Schema, Schema]:
+            return stream.output_schema(columns=columns, all_info=all_info)
+
+        def identity_structure(self) -> tuple[str]:
+            return (type(self).__name__,)
+
+    source = ArrowTableSource(pa.table({"x": [1, 2]}), source_id="filter_probe")
+    upstream = CountedOperator()(source)
+    assert upstream.as_table().num_rows == 2
+    filtered = upstream.filter(col("x") >= 1)
+    invoked.clear()
+    assert filtered.head(1).table.num_rows == 1
+    assert filtered.head(1, columns={"content_hash": True}).table.num_rows == 1
+    assert invoked == []
+
+
+def test_filter_head_still_drops_a_metadata_named_row_hash() -> None:
+    from orcapod.types import col
+
+    source = ArrowTableSource(pa.table({"x": [1, 2]}), source_id="filter_probe")
+    filtered = source.filter(col("x") >= 1)
+    assert filtered.head(
+        1, columns={"content_hash": "__digest"}
+    ).table.column_names == ["x"]
+
+
+def _context_with_distinct_row_hashes(monkeypatch: pytest.MonkeyPatch):
+    """Make a registered non-default context's row hashes distinguishable."""
+    from dataclasses import replace
+
+    from orcapod import contexts
+    from orcapod.core.datagrams import Data
+    from orcapod.types import ContentHash
+
+    default = contexts.get_default_context()
+    other = replace(default, context_key="test:v1:preview")
+    registry = contexts._get_registry()  # pyright: ignore[reportPrivateUsage]
+    resolve = registry.get_context
+    monkeypatch.setattr(
+        registry,
+        "get_context",
+        lambda key=None: other if key == other.context_key else resolve(key),
+    )
+    original = Data.content_hash
+
+    def hash_in_context(self: Data, hasher=None) -> ContentHash:
+        """Expose the selected context in the digest."""
+        if self.data_context_key == other.context_key:
+            return ContentHash(method="sha256", digest=b"c" * 32)
+        return original(self, hasher)
+
+    monkeypatch.setattr(Data, "content_hash", hash_in_context)
+    return other
+
+
+@pytest.mark.parametrize("show_context", [False, True])
+def test_hashed_filter_head_uses_the_rows_data_context(
+    monkeypatch: pytest.MonkeyPatch, show_context: bool
+) -> None:
+    """Hash function rows in their context even if the stream advertises another."""
+    from orcapod.types import col
+
+    other = _context_with_distinct_row_hashes(monkeypatch)
+
+    @function_pod(output_keys="y", data_context=other)
+    def pass_value(x: int) -> int:
+        """Produce a datagram in the function's context."""
+        return x
+
+    source = DictSource([{"x": 1}, {"x": 2}], data_context=other)
+    upstream = pass_value.pod(source)
+    assert isinstance(upstream, FunctionPodStream)
+    assert upstream.as_table().num_rows == 2
+    _, row = next(upstream.iter_data())
+    assert row.data_context_key == other.context_key
+    config = {"content_hash": True, "context": show_context}
+    shown = upstream.filter(col("y") >= 1).head(1, columns=config).table
+    assert shown["_content_hash"].to_pylist() == [str(row.content_hash())]
+    assert ("_context_key" in shown.column_names) is show_context
+
+
+@pytest.mark.parametrize("show_context", [False, True])
+def test_hashed_filter_head_uses_the_raw_arrow_streams_hashing_context(
+    monkeypatch: pytest.MonkeyPatch, show_context: bool
+) -> None:
+    """Use the raw stream's hashing context when its display key is the default."""
+    from orcapod import contexts
+    from orcapod.core.streams import ArrowTableStream
+    from orcapod.types import col
+
+    other = _context_with_distinct_row_hashes(monkeypatch)
+    upstream = ArrowTableStream(pa.table({"x": [1, 2]}), data_context=other)
+    assert upstream.head(1, columns={"context": True}).table[
+        "_context_key"
+    ].to_pylist() == [contexts.get_default_context_key()]
+    _, row = next(upstream.iter_data())
+    assert row.data_context_key == other.context_key
+    filtered = upstream.filter(col("x") >= 1)
+    config = {"content_hash": True, "context": show_context}
+    preview = filtered.head(1, columns=config).table
+    filtered.run()
+    computed = filtered.head(1, columns=config).table
+    assert preview["_content_hash"].to_pylist() == [str(row.content_hash())]
+    assert preview.equals(computed, check_metadata=True)
+
+
+def test_sorted_head_hashes_rows_from_an_overridden_iterator() -> None:
+    from orcapod.core.datagrams import Data
+    from orcapod.core.streams import ArrowTableStream
+
+    class OverridesRows(ArrowTableStream):
+        def iter_data(self):
+            for tag, data in super().iter_data():
+                value = data["x"]
+                assert isinstance(value, int)
+                yield tag, Data({"x": 10 * value})
+
+    stream = OverridesRows(pa.table({"k": [2, 1], "x": [20, 10]}), tag_columns=["k"])
+    config = {"content_hash": True, "sort_by_tags": True}
+    shown = stream.head(1, columns=config).table
+    assert shown["x"].to_pylist() == [10]
+    assert shown.equals(
+        stream.as_table(columns=config).slice(0, 1), check_metadata=True
+    )
+
+
+def test_filter_head_refuses_a_hash_name_that_collides_with_an_input_column() -> None:
+    from orcapod.types import col
+
+    source = ArrowTableSource(pa.table({"x": [1, 2]}), source_id="filter_probe")
+    filtered = source.filter(col("x") >= 1)
+    with pytest.raises(KeyError, match="x"):
+        _ = filtered.head(1, columns={"content_hash": "x"})
+
+
+@pytest.mark.parametrize("group", ["context", "source", "system_tags"])
+@pytest.mark.parametrize("nested", [False, True], ids=["single", "nested"])
+def test_filter_head_preserves_hashes_named_like_visible_system_fields(
+    group: str, nested: bool
+) -> None:
+    from orcapod.types import col
+
+    source = ArrowTableSource(pa.table({"x": [1, 2]}), source_id="names")
+    plain = source.head(1, columns={group: True}).table
+    name = next(column for column in plain.column_names if column != "x")
+    config = {group: True, "content_hash": name}
+    expected = source.head(1, columns=config).table
+    assert expected.column_names.count(name) == 2
+    upstream = source.filter(col("x") >= 1) if nested else source
+    actual = upstream.filter(col("x") >= 1).head(1, columns=config).table
+    assert actual.equals(expected, check_metadata=True)
+
+
 @pytest.mark.parametrize("name", ["_context_key", "_source_y", "_tag_digest"])
 def test_a_hash_column_named_like_another_column_group_is_kept(name: str) -> None:
     """A requested hash name equal to a column the shaping drops or keeps still works."""
@@ -456,14 +639,34 @@ def test_a_hash_column_named_like_a_system_tag_does_not_reorder_tied_rows() -> N
 _MAP_TYPE = pa.map_(pa.int32(), pa.int32())
 
 
-@pytest.mark.parametrize("n", [0, 1])
-def test_sorted_head_with_a_row_hash_hashes_the_rows_of_a_held_stream(n: int) -> None:
-    """A stream holding its rows hashes every row for a sorted head, ``head(0)`` too.
+@pytest.mark.parametrize("show_source", [False, True])
+def test_sorted_head_preserves_shown_row_hashes(show_source: bool) -> None:
+    """The shown rows keep their full-table hashes, including their source tokens."""
+    from orcapod.core.streams import ArrowTableStream
 
-    A map value cannot be hashed, so ``as_table`` and the sorted head refuse it with
-    ``ValueError``, whatever ``n`` is; an unsorted ``head(0)`` assembles no row and
-    hashes none (review of PR 687 at 267a5edc, finding 2).
-    """
+    table = pa.table(
+        [
+            pa.array([[2], [1], [1]]),
+            pa.array(["c", "b", "a"]),
+            pa.chunked_array([[10, 20], [30]]),
+            pa.chunked_array([["source::c::x"], ["source::b::x", "source::a::x"]]),
+        ],
+        names=["k", "_tag_record_id", "x", "_source_x"],
+    )
+    stream = ArrowTableStream._from_derived_table(table, tag_columns=["k"])
+    columns = {
+        "content_hash": "_tag_digest",
+        "sort_by_tags": True,
+        "source": show_source,
+        "system_tags": True,
+    }
+    expected = stream.as_table(columns=columns).slice(0, 2)
+    assert expected["_tag_record_id"].to_pylist() == ["a", "b"]
+    assert stream.head(2, columns=columns).table.equals(expected, check_metadata=True)
+
+
+def test_sorted_head_with_a_row_hash_hashes_only_shown_rows() -> None:
+    """An unsupported value raises only when its row is hashed."""
     from orcapod.core.streams import ArrowTableStream
 
     table = pa.table(
@@ -474,8 +677,9 @@ def test_sorted_head_with_a_row_hash_hashes_the_rows_of_a_held_stream(n: int) ->
     with pytest.raises(ValueError, match="map"):
         stream.as_table(columns=config)
     with pytest.raises(ValueError, match="map"):
-        stream.head(n, columns=config)
-    shown = stream.head(0, columns={"sort_by_tags": True})
+        stream.head(1, columns=config)
+    shown = stream.head(0, columns=config)
     assert shown.table.num_rows == 0
+    assert shown.table.schema.field("_content_hash").type == pa.large_string()
     assert shown.total_rows == 2
     assert stream.head(0, columns={"content_hash": True}).table.num_rows == 0

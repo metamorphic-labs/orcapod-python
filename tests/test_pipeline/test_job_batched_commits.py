@@ -365,9 +365,8 @@ def test_a_failing_observer_does_not_skip_the_failed_nodes_commit(
 ) -> None:
     """An observer raising in ``on_node_end`` as a node fails still lets the node commit.
 
-    The node's failure under ``fail_fast`` ends it for the observer and then commits
-    its ephemeral results; the observer's own exception must not skip that commit, as
-    on the sync path, where it propagates to the handler that commits.
+    Under ``fail_fast``, the node reports its end, commits its ephemeral results,
+    and raises its original error with the observer failure attached as a note.
     """
     job = PipelineJob(name="batched", database=DeltaTableDatabase(tmp_path / "store"))
     with job:
@@ -386,13 +385,15 @@ def test_a_failing_observer_does_not_skip_the_failed_nodes_commit(
     job.set_ephemeral_database(DeltaTableDatabase(tmp_path / "ephemeral"))
     job.apply_node_config(NodeConfig(is_result_ephemeral=True))
 
-    with pytest.raises(RuntimeError, match="observer failed"):
+    with pytest.raises(ValueError, match="last row") as raised:
         job.run(
             orchestrator=AsyncPipelineOrchestrator(error_policy="fail_fast"),
             observer=RaisingNodeEnd(),
             commit_every_rows=100,
         )
 
+    notes = getattr(raised.value, "__notes__", [])
+    assert any("observer failed" in note for note in notes)
     records = delta_rows_named(tmp_path / "store", "double_until_last")
     assert records == CANCEL_ROWS - 1
     assert delta_rows_named(tmp_path / "ephemeral", "double_until_last") >= records

@@ -27,9 +27,10 @@ from orcapod.errors import (
     UpstreamFailedError,
 )
 from orcapod.core.output_bindings import capture_output_bindings
+from orcapod.pipeline.observer import DeferredObserverInterrupt
 from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.pipeline.result import OrchestratorResult, StreamsOnRead
-from orcapod.utils.database_errors import keep_database_error
+from orcapod.utils.database_errors import keep_run_error
 from orcapod.protocols.node_protocols import (
     is_function_node,
     is_operator_node,
@@ -233,7 +234,6 @@ class AsyncPipelineOrchestrator:
         effective_observer.on_run_start(run_id, pipeline_uri=pipeline_uri)
 
         topo_order: list[Any] = []
-        database_error: OrcapodDatabaseError | TypeIdentityError | None = None
         # id of each exception a node raised -> that node's label.
         failed_nodes: dict[int, str] = {}
         # The snapshot batch streams the region's sources were admitted with, by node
@@ -242,6 +242,7 @@ class AsyncPipelineOrchestrator:
         # failure, a partial admission, a cancellation before a task started) are
         # closed by this method (``_close_owned_snapshots``).
         snapshots: dict[int, Any] = {}
+        run_error: BaseException | None = None
         try:
             topo_order = list(graph.topological_sort())
             buf = self._buffer_size
@@ -524,6 +525,7 @@ class AsyncPipelineOrchestrator:
             # group.
             database_error = _single_database_error(group, topo_order)
             if database_error is not None:
+                run_error = database_error
                 raise database_error
             # A stored row that cannot be decoded as its class stops the run too,
             # raised on its own as the sync orchestrator raises it (ITL-881).
@@ -531,18 +533,29 @@ class AsyncPipelineOrchestrator:
                 exc for exc in _leaves(group) if isinstance(exc, TypeIdentityError)
             ]
             if identity_errors:
-                database_error = identity_errors[0]
-                raise database_error
+                run_error = identity_errors[0]
+                raise run_error
             # Any other failure is raised on its own too, as the sync orchestrator
             # raises it: a row's error under fail_fast, a side effect's delivery error.
-            raise _single_failure(group, topo_order, failed_nodes)
+            failure = _single_failure(group, topo_order, failed_nodes)
+            run_error = (
+                failure.original
+                if isinstance(failure, DeferredObserverInterrupt)
+                else failure
+            )
+            raise run_error
+        except BaseException as exc:
+            run_error = exc
+            raise
         finally:
             try:
-                _close_owned_snapshots(snapshots)
+                with keep_run_error(run_error, "Closing source snapshots"):
+                    _close_owned_snapshots(snapshots)
+            except BaseException as exc:
+                run_error = exc
+                raise
             finally:
-                # A failing on_run_end must not replace a failed database read or
-                # write.
-                with keep_database_error(database_error, "Observer on_run_end"):
+                with keep_run_error(run_error, "Observer on_run_end"):
                     effective_observer.on_run_end(run_id)
 
 

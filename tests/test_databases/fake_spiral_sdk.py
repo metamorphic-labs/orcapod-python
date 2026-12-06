@@ -85,6 +85,12 @@ RULES = {
     "negative NaN below -inf, -0.0 below 0.0, positive NaNs above inf (seen November 26, "
     "2026, ITL-998); a null meets no comparison",
     "rows": "rows come in key order; filter before limit",
+    "vortex": "a column stored in a Vortex encoding (vortex.turboquant), at the top level "
+    "or as a struct field, reads with its ARROW:extension:name and metadata on its field "
+    "(seen November 29, 2026, ITL-1789)",
+    "key-range": "a scan's key range of one full key (both bounds that key, inclusive) "
+    "reads at most that row; several ranges read their rows range after range "
+    "(spiral-sdk 0.16.74 KeyedTable.scan docstring, read December 2, 2026)",
     "list": "the documented listing filters a dataset and pages; a page can be empty "
     "(documented, not seen)",
     "table-metadata": "spiral-sdk 0.16.78 (November 26, 2026): get_metadata and "
@@ -1071,7 +1077,8 @@ class FakeKeyedTable:
         batch_rows: int | None = None,
         key_ranges: Sequence[FakeKeyRange] | None = None,
     ) -> FakeScan:
-        """Plan a scan (``rows``, ``literal``, ``float-eq``, ``float-order``)."""
+        """Plan a scan (``rows``, ``literal``, ``float-eq``, ``float-order``,
+        ``key-range``)."""
         rows = self._store.read(self.resource_id, self._version)
         if filter is not None:
             rows = rows.filter(_predicate_mask(rows, filter))
@@ -1316,6 +1323,40 @@ class ExternalTable:
         """Upsert rows."""
         _open(self._store, self._table, None).append(rows)
 
+    def write_encoded(
+        self, name: str, array: pa.Array[Any], field: pa.Field[Any]
+    ) -> None:
+        """Add column ``name`` stored in a Vortex encoding to the latest version
+        (``vortex``): ``field`` is the column's field as SpiralDB reports it, with the
+        encoding's extension name and metadata on it or on a struct field inside it.
+        The rows stay in their order; ``array`` holds one value per row."""
+        rows = self._store.read(
+            self._table["id"], max([0, *self._store.versions(self._table["id"])])
+        )
+        rows = rows.append_column(field.with_name(name), array)
+        # Columns in the order SpiralDB gives them (``order``), as a write would.
+        keys = self._table["keys"]
+        values = [f for f in rows.schema if f.name not in keys]
+        order = [
+            *keys,
+            *sorted(f.name for f in values if not pa.types.is_struct(f.type)),
+            *sorted(f.name for f in values if pa.types.is_struct(f.type)),
+        ]
+        self._store.write(self._table["id"], rows.select(order))
+
+    def rewrite_rows(
+        self, keep: pa.Array[Any], column: str, array: pa.Array[Any]
+    ) -> None:
+        """Write a new version: the latest rows where ``keep`` is true, with ``column``
+        replaced by ``array`` (one value per kept row, its field unchanged). Rewrites
+        an encoded entry under its key, or deletes rows, as another program would."""
+        rows = self._store.read(
+            self._table["id"], max([0, *self._store.versions(self._table["id"])])
+        ).filter(keep)
+        index = rows.schema.get_field_index(column)
+        rows = rows.set_column(index, rows.schema.field(index), array)
+        self._store.write(self._table["id"], rows)
+
     def record(self, schema: pa.Schema) -> None:
         """Migrate the dataset, with ``schema`` as what this table was written with."""
         migrate(
@@ -1357,19 +1398,34 @@ class ExternalProject:
 
 @contextmanager
 def install(root: Path | str):
-    """Route Orcapod's SpiralDB calls to the fake, with tables stored under ``root``."""
-    with (
-        patch.dict(os.environ, {_ROOT_ENV: str(root)}),
-        patch("orcapod.databases.spiraldb_keyed.connector.sp", fake_module),
-        patch(
-            "orcapod.databases.spiraldb_keyed.connector.require_sign_in", lambda: None
-        ),
-        patch(
-            "orcapod.databases.spiraldb_keyed.connector._http_get_json",
-            fake_http_get_json,
-        ),
-    ):
-        yield
+    """Route Orcapod's SpiralDB calls to the fake, with tables stored under ``root``.
+
+    The process's SpiralDB entry cache, its trusted service addresses and its clients by
+    service address start empty and are emptied again at the end, so no test sees
+    another's entries or store.
+    """
+    from orcapod.core.sources.spiraldb_entries import clear_entry_cache
+    from orcapod.databases.spiraldb_keyed.connector import forget_trusted_services
+
+    clear_entry_cache()
+    forget_trusted_services()
+    try:
+        with (
+            patch.dict(os.environ, {_ROOT_ENV: str(root)}),
+            patch("orcapod.databases.spiraldb_keyed.connector.sp", fake_module),
+            patch(
+                "orcapod.databases.spiraldb_keyed.connector.require_sign_in",
+                lambda: None,
+            ),
+            patch(
+                "orcapod.databases.spiraldb_keyed.connector._http_get_json",
+                fake_http_get_json,
+            ),
+        ):
+            yield
+    finally:
+        clear_entry_cache()
+        forget_trusted_services()
 
 
 def migrate(

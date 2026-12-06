@@ -13,7 +13,7 @@ import pyarrow as pa
 import pytest
 from typing_extensions import override
 
-from orcapod import PipelineJob, function_pod
+from orcapod import PipelineJob, SpiralDBEntry, function_pod
 from orcapod.channels import Channel
 from orcapod.contexts import get_default_context
 from orcapod.core.data_function import CachedDataFunction, PythonDataFunction
@@ -445,6 +445,30 @@ def test_node_execution_propagates_write_lock_refusal(
             asyncio.run(execute())
         else:
             _ = node.execute(stream, error_policy=error_policy)
+    assert raised.value is refusal
+    assert lock.events == ["acquire"]
+    assert delivered == []
+    assert _versions() == {}
+
+
+def test_sync_reference_result_propagates_write_lock_refusal() -> None:
+    """Apply the direct invocation write scope to the batched result path."""
+    refusal = OSError("write lock refused")
+    lock = RecordingLock([], refusal)
+    job = PipelineJob(name=JOB, database=_database(lock=lock))
+    stream = _source().select_data_columns(["x"])
+
+    @function_pod(output_keys="entry", ctx_arg="ctx")
+    def act(x: int, ctx: InvocationContext) -> SpiralDBEntry:
+        _deliver(x)
+        raise AssertionError("lock acquisition must precede delivery")
+
+    with job:
+        act.pod(stream, label="act")
+    node = job.nodes["act"]
+    assert isinstance(node, FunctionJobNode)
+    with pytest.raises(OSError) as raised:
+        _ = node.execute(stream, error_policy="continue")
     assert raised.value is refusal
     assert lock.events == ["acquire"]
     assert delivered == []

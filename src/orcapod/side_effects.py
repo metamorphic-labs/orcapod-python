@@ -272,6 +272,7 @@ def _table_of_rows(
     zero_rows: Callable[[], pa.Table | None],
     declared_schema: Callable[[], tuple[Schema, Schema]],
     type_converter: Any,
+    head_rows: int | None = None,
 ) -> pa.Table:
     """Return the delivered rows as one table with the column groups of ``column_config``.
 
@@ -293,10 +294,12 @@ def _table_of_rows(
             only for the table of no rows that ``zero_rows`` cannot type: asking a source
             for its schema can poll it.
         type_converter: The data context's type converter, to type the table of no rows.
+        head_rows: If set, show and hash only this many rows in presentation order.
     """
     tag_tables: list[pa.Table] = []
     data_tables: list[pa.Table] = []
     hashes: list[str] = []
+    held_data: list[DataProtocol] = []
     for tag, data in rows:
         tag_table = tag.as_table(columns={"system_tags": True})
         tag_tables.append(tag_table)
@@ -315,7 +318,10 @@ def _table_of_rows(
                 [c for c in data_table.column_names if c in tag_table.column_names]
             )
         )
-        hashes.append(data.content_hash().to_string())
+        if head_rows is None:
+            hashes.append(data.content_hash().to_string())
+        elif column_config.content_hash:
+            held_data.append(data)
     typed = None if tag_tables else zero_rows()
     if tag_tables:
         full = arrow_utils.hstack_tables(
@@ -356,13 +362,29 @@ def _table_of_rows(
             {**tag_schema, **data_schema}, type_converter
         )
 
+    if head_rows is not None:
+        full, indices = arrow_utils.head_table_window(
+            full, head_rows, tag_keys() if column_config.sort_by_tags else ()
+        )
+        if column_config.content_hash:
+            held_data = [held_data[i] for i in indices]
+        column_config = dataclasses.replace(column_config, sort_by_tags=False)
+
+    def content_hashes() -> pa.Array[Any]:
+        values = (
+            hashes
+            if head_rows is None
+            else [data.content_hash().to_string() for data in held_data]
+        )
+        return pa.array(values, type=pa.large_string())
+
     def shape(carried: pa.Table) -> pa.Table:
         return arrow_utils.apply_column_config(carried, column_config, tag_keys())
 
     return arrow_utils.with_content_hash_column(
         full,
         column_config.content_hash,
-        lambda: pa.array(hashes, type=pa.large_string()),
+        content_hashes,
         shape,
     )
 
@@ -1437,7 +1459,15 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
             )
         view = StreamView.of_rows(
             self,
-            self.as_table(columns=config).slice(0, n),
+            _table_of_rows(
+                iter(rows),
+                config,
+                tag_keys=lambda: self.keys()[0],
+                zero_rows=self._typed_zero_row_table,
+                declared_schema=lambda: self.output_schema(all_info=True),
+                type_converter=self._rows_data_context().type_converter,
+                head_rows=n,
+            ),
             tag_columns=self.keys(columns=config)[0],
             total_rows=len(rows),
             origin="held",

@@ -14,6 +14,7 @@ from collections.abc import (
     Sequence,
 )
 from datetime import datetime, timezone
+from contextlib import ExitStack
 from typing import TYPE_CHECKING, Any, ClassVar, NoReturn, cast
 
 import pyarrow as pa
@@ -2238,13 +2239,55 @@ class DynamicPodStream(StreamBase):
         """
         if not self._pod.HEAD_FROM_INPUT_HEAD or len(self._upstreams) != 1:
             return None
+        from orcapod.utils.arrow_utils import DeferredRowHash
+
         (upstream,) = self._upstreams
-        upstream_view = head_of(upstream.head(n, columns=config), upstream)
+        # Carry the hash field through the input's normal layout and the filter's
+        # validation and column removal. Fill it only after selecting rows.
+        hash_name = config.content_hash
+        name = hash_name if isinstance(hash_name, str) else "_content_hash"
+        input_config = config
+        deferred = None
+        if hash_name:
+            deferred = (
+                hash_name
+                if isinstance(hash_name, DeferredRowHash)
+                else DeferredRowHash(name)
+            )
+            input_config = dataclasses.replace(
+                config, all_info=False, content_hash=deferred, context=True
+            )
+        upstream_view = head_of(upstream.head(n, columns=input_config), upstream)
         if upstream_view.status is not ViewStatus.ROWS:
             return None
         rows = self._pod.head_rows(upstream, upstream_view.table)
         if rows is None:
             return None
+        if deferred is not None and not isinstance(hash_name, DeferredRowHash):
+            context_index = next(
+                (
+                    i
+                    for i, field in enumerate(rows.schema)
+                    if field.name == constants.CONTEXT_KEY
+                    and not deferred.matches(field)
+                ),
+                None,
+            )
+            for index, field in enumerate(rows.schema):
+                if deferred.matches(field):
+                    fixed_context = (field.metadata or {}).get(
+                        DeferredRowHash.context_key
+                    )
+                    rows = _fill_matching_head_hashes(
+                        upstream,
+                        rows,
+                        index,
+                        context_index,
+                        fixed_context.decode() if fixed_context is not None else None,
+                    )
+                    break
+            if context_index is not None and not config.context:
+                rows = rows.remove_column(context_index)
         looked_at = upstream_view.table.num_rows
         complete = (
             upstream_view.total_rows == looked_at
@@ -2280,6 +2323,40 @@ class DynamicPodStream(StreamBase):
             f"{self.__class__.__name__}(label={self.label!r}, kernel={self.producer}, "
             f"upstreams=({upstreams}))"
         )
+
+
+def _fill_matching_head_hashes(
+    upstream: StreamProtocol,
+    rows: pa.Table,
+    index: int,
+    context_index: int | None,
+    fixed_context: str | None,
+) -> pa.Table:
+    """Fill the hash field on the kept rows, preserving its position and type."""
+    from orcapod.core.datagrams import Data
+    from orcapod.hashing.prefetch import prefetched_rows
+
+    table = rows.select(upstream.keys()[1])
+    if fixed_context is None and context_index is not None:
+        table = table.append_column(
+            rows.schema.field(context_index), rows.column(context_index)
+        )
+    if fixed_context is None and context_index is None:
+        fixed_context = upstream.data_context_key
+    datas = list(Data.rows_of(table, fixed_context))
+    by_context: dict[str, list[Data]] = {}
+    for data in datas:
+        by_context.setdefault(data.data_context_key, []).append(data)
+    with ExitStack() as batches:
+        for group in by_context.values():
+            context = group[0].data_context
+            _ = batches.enter_context(
+                prefetched_rows(group, context.type_converter, context.semantic_hasher)
+            )
+        hashes = pa.array(
+            [data.content_hash().to_string() for data in datas], type=pa.large_string()
+        )
+    return rows.set_column(index, rows.schema.field(index).remove_metadata(), hashes)
 
 
 def _with_explain_line(view: StreamView, stream: StreamProtocol) -> StreamView:

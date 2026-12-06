@@ -500,7 +500,9 @@ def _type_token(
         _ = converter.register_python_class(annotation)  # raises for unsupported types
         lt = converter.get_logical_type_for_python_type(annotation)
         if lt is not None:
-            return {"logical": logical_type_identifier(lt).text}
+            identifier = logical_type_identifier(lt)
+            _require_held_in_user_class(identifier.name, path)
+            return {"logical": identifier.text}
         return _class_token(annotation)
     if origin is not None:
         return {
@@ -508,6 +510,37 @@ def _type_token(
             "args": [_type_token(a, converter, path) for a in args],
         }
     raise TypeError(f"Cannot build a type token for annotation {annotation!r}.")
+
+
+def _require_held_in_user_class(extension_name: str, path: tuple[type, ...]) -> None:
+    """Refuse a SpiralDB entry reference as a field of a user class, at any depth.
+
+    A reference's hash is its entry's content, fetched together for a column's values;
+    a reference inside a class would be hashed as its stored fields (the class is
+    stored and hashed as stored), so a moved pin would change the row's hash while
+    the entry's content did not (ITL-1789). A reference is supported as a column's
+    own type, or inside ``list[...]`` there.
+
+    Raises:
+        NestedTypeNotStorableError: If ``extension_name`` is the reference type's and
+            ``path`` names the user class that holds it.
+    """
+    from orcapod.logical_types.spiraldb_entry_type import (
+        SPIRALDB_ENTRY_EXTENSION_NAME,
+    )
+    from orcapod.semantic_types.nested_storage import NestedTypeNotStorableError
+
+    if extension_name != SPIRALDB_ENTRY_EXTENSION_NAME or not path:
+        # No class encloses it: ``type_token`` of the type itself.
+        return
+    holder = path[-1].__qualname__
+    raise NestedTypeNotStorableError(
+        f"{holder} declares a SpiralDBEntry inside a field: a SpiralDB entry reference "
+        "is supported only as a column's own type, or inside list[...] there, never "
+        "inside a user class, a dataclass, a pydantic model or another struct field "
+        "(its hash is its entry's content, which a class field would not hash). Hold "
+        "the reference in a column of its own."
+    )
 
 
 def _class_token(cls: Any) -> str:
