@@ -1269,9 +1269,11 @@ once. Synchronous runs can hold up to 256 results under `continue`. Under `fail_
 or for a function that takes an invocation context to deliver side effects, a synchronous
 run finishes one row before computing the next. An asynchronous run reads up to 256
 results that have arrived under either policy. Under `fail_fast`, this can include
-results computed beside a failing one. A row is reported as ended only
-once its result is hashed and recorded. A node whose inputs hold no reference takes its
-rows one by one, as before. The entries read also stay in a cache for the process, per sign-in (up to a
+results computed beside a failing one. A synchronous run reports a row's end after
+hashing its result and submitting its record. An asynchronous run hashes the result,
+reports the row's end, submits the record, and sends the row downstream. A node whose
+inputs hold no reference takes its rows one by one, as before. The entries read also
+stay in a cache for the process, per sign-in (up to a
 million hashes and 256 MiB charged for them, and 512 MiB of values, least recently used
 first; each charged its key, its missing reason or its bytes with their field metadata).
 An entry that is no longer held is read again on its own, at its version, when it is

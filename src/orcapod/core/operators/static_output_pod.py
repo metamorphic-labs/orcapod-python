@@ -2269,14 +2269,21 @@ class DynamicPodStream(StreamBase):
                     i
                     for i, field in enumerate(rows.schema)
                     if field.name == constants.CONTEXT_KEY
-                    and field.metadata != deferred.metadata
+                    and not deferred.matches(field)
                 ),
                 None,
             )
             for index, field in enumerate(rows.schema):
-                if field.metadata == deferred.metadata:
+                if deferred.matches(field):
+                    fixed_context = (field.metadata or {}).get(
+                        DeferredRowHash.context_key
+                    )
                     rows = _fill_matching_head_hashes(
-                        upstream, rows, index, context_index
+                        upstream,
+                        rows,
+                        index,
+                        context_index,
+                        fixed_context.decode() if fixed_context is not None else None,
                     )
                     break
             if context_index is not None and not config.context:
@@ -2319,22 +2326,24 @@ class DynamicPodStream(StreamBase):
 
 
 def _fill_matching_head_hashes(
-    upstream: StreamProtocol, rows: pa.Table, index: int, context_index: int | None
+    upstream: StreamProtocol,
+    rows: pa.Table,
+    index: int,
+    context_index: int | None,
+    fixed_context: str | None,
 ) -> pa.Table:
     """Fill the hash field on the kept rows, preserving its position and type."""
     from orcapod.core.datagrams import Data
     from orcapod.hashing.prefetch import prefetched_rows
 
     table = rows.select(upstream.keys()[1])
-    if context_index is not None:
+    if fixed_context is None and context_index is not None:
         table = table.append_column(
             rows.schema.field(context_index), rows.column(context_index)
         )
-    datas = list(
-        Data.rows_of(
-            table, None if context_index is not None else upstream.data_context_key
-        )
-    )
+    if fixed_context is None and context_index is None:
+        fixed_context = upstream.data_context_key
+    datas = list(Data.rows_of(table, fixed_context))
     by_context: dict[str, list[Data]] = {}
     for data in datas:
         by_context.setdefault(data.data_context_key, []).append(data)

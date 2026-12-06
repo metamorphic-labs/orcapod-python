@@ -444,15 +444,13 @@ def test_filter_head_still_drops_a_metadata_named_row_hash() -> None:
     ).table.column_names == ["x"]
 
 
-@pytest.mark.parametrize("show_context", [False, True])
-def test_hashed_filter_head_uses_the_rows_data_context(
-    monkeypatch: pytest.MonkeyPatch, show_context: bool
-) -> None:
+def _context_with_distinct_row_hashes(monkeypatch: pytest.MonkeyPatch):
+    """Make a registered non-default context's row hashes distinguishable."""
     from dataclasses import replace
 
     from orcapod import contexts
     from orcapod.core.datagrams import Data
-    from orcapod.types import ContentHash, col
+    from orcapod.types import ContentHash
 
     default = contexts.get_default_context()
     other = replace(default, context_key="test:v1:preview")
@@ -466,14 +464,27 @@ def test_hashed_filter_head_uses_the_rows_data_context(
     original = Data.content_hash
 
     def hash_in_context(self: Data, hasher=None) -> ContentHash:
+        """Expose the selected context in the digest."""
         if self.data_context_key == other.context_key:
             return ContentHash(method="sha256", digest=b"c" * 32)
         return original(self, hasher)
 
     monkeypatch.setattr(Data, "content_hash", hash_in_context)
+    return other
+
+
+@pytest.mark.parametrize("show_context", [False, True])
+def test_hashed_filter_head_uses_the_rows_data_context(
+    monkeypatch: pytest.MonkeyPatch, show_context: bool
+) -> None:
+    """Hash function rows in their context even if the stream advertises another."""
+    from orcapod.types import col
+
+    other = _context_with_distinct_row_hashes(monkeypatch)
 
     @function_pod(output_keys="y", data_context=other)
     def pass_value(x: int) -> int:
+        """Produce a datagram in the function's context."""
         return x
 
     source = DictSource([{"x": 1}, {"x": 2}], data_context=other)
@@ -486,6 +497,31 @@ def test_hashed_filter_head_uses_the_rows_data_context(
     shown = upstream.filter(col("y") >= 1).head(1, columns=config).table
     assert shown["_content_hash"].to_pylist() == [str(row.content_hash())]
     assert ("_context_key" in shown.column_names) is show_context
+
+
+@pytest.mark.parametrize("show_context", [False, True])
+def test_hashed_filter_head_uses_the_raw_arrow_streams_hashing_context(
+    monkeypatch: pytest.MonkeyPatch, show_context: bool
+) -> None:
+    """Use the raw stream's hashing context when its display key is the default."""
+    from orcapod import contexts
+    from orcapod.core.streams import ArrowTableStream
+    from orcapod.types import col
+
+    other = _context_with_distinct_row_hashes(monkeypatch)
+    upstream = ArrowTableStream(pa.table({"x": [1, 2]}), data_context=other)
+    assert upstream.head(1, columns={"context": True}).table[
+        "_context_key"
+    ].to_pylist() == [contexts.get_default_context_key()]
+    _, row = next(upstream.iter_data())
+    assert row.data_context_key == other.context_key
+    filtered = upstream.filter(col("x") >= 1)
+    config = {"content_hash": True, "context": show_context}
+    preview = filtered.head(1, columns=config).table
+    filtered.run()
+    computed = filtered.head(1, columns=config).table
+    assert preview["_content_hash"].to_pylist() == [str(row.content_hash())]
+    assert preview.equals(computed, check_metadata=True)
 
 
 def test_sorted_head_hashes_rows_from_an_overridden_iterator() -> None:

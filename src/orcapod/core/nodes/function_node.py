@@ -3408,6 +3408,18 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 if not row.cached:
                     self._row_processed()
 
+            def record_interrupted_rows(
+                tail: Sequence[_HeldRow], error: BaseException
+            ) -> list[tuple[_HeldRow, SpiralDBEntryMissingError | None]]:
+                """Submit remaining records even if another row fails to record."""
+                recorded: list[tuple[_HeldRow, SpiralDBEntryMissingError | None]] = []
+                for row in tail:
+                    with keep_run_error(
+                        error, "Recording an interrupted batch row", interrupted=True
+                    ):
+                        recorded.append((row, record_row(row)))
+                return recorded
+
             prefetch = contextlib.ExitStack()
             try:
                 _ = prefetch.enter_context(
@@ -3425,17 +3437,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         report_row(row, row_error)
                 else:
                     # Submit every deferred record before invoking any callbacks.
-                    recorded: list[
-                        tuple[_HeldRow, SpiralDBEntryMissingError | None]
-                    ] = []
-                    for row in rows:
-                        with keep_run_error(
-                            interruption,
-                            "Recording an interrupted batch row",
-                            interrupted=True,
-                        ):
-                            recorded.append((row, record_row(row)))
-                    for row, row_error in recorded:
+                    for row, row_error in record_interrupted_rows(rows, interruption):
                         with keep_run_error(
                             interruption,
                             "Reporting an interrupted batch row",
@@ -3447,6 +3449,15 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 with keep_run_error(run_error_for(exc), "Closing the output prefetch"):
                     prefetch.close()
                 abort(rows[reported:], exc)
+                raise
+            except BaseException as exc:
+                # The records are still reachable here and prefetch is still active.
+                # An end callback may have interrupted after its row was submitted.
+                _ = record_interrupted_rows(rows[reported:], exc)
+                with keep_run_error(
+                    exc, "Closing the output prefetch", interrupted=True
+                ):
+                    prefetch.close()
                 raise
             finally:
                 prefetch.close()
@@ -3989,7 +4000,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                             raise read_error
                         yield entries, True
                     return
-            entries.append((tag, data, self.compute_instance_id(tag, data)))
+            entry_id = self._instance_id_or_missing(tag, data)
+            entries.append((tag, data, entry_id))
+            if stop_at_missing and isinstance(entry_id, SpiralDBEntryMissingError):
+                break
         yield entries, False
 
     async def _input_entries_of_channel(
@@ -4007,7 +4021,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             if fetching:
                 pairs.append((tag, data))
             else:
-                entries.append((tag, data, self.compute_instance_id(tag, data)))
+                entries.append((tag, data, self._instance_id_or_missing(tag, data)))
         with self._prefetched_inputs([data for _, data in pairs]):
             entries += [
                 (tag, data, eid)
@@ -4033,13 +4047,20 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         """
         ids: list[bytes | SpiralDBEntryMissingError] = []
         for tag, data in pairs:
-            try:
-                ids.append(self.compute_instance_id(tag, data))
-            except SpiralDBEntryMissingError as exc:
-                ids.append(exc)
-                if stop_at_missing:
-                    break
+            entry_id = self._instance_id_or_missing(tag, data)
+            ids.append(entry_id)
+            if stop_at_missing and isinstance(entry_id, SpiralDBEntryMissingError):
+                break
         return ids
+
+    def _instance_id_or_missing(
+        self, tag: TagProtocol, data: DataProtocol
+    ) -> bytes | SpiralDBEntryMissingError:
+        """Keep an unresolved entry as a row outcome while other hash errors raise."""
+        try:
+            return self.compute_instance_id(tag, data)
+        except SpiralDBEntryMissingError as exc:
+            return exc
 
     def _prefetch_function_input(self, data: DataProtocol) -> DataProtocol:
         """Keep a projected input's hash on the object that will reach the result cache."""
@@ -5572,7 +5593,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         # Whether the node has started for the observer and not yet ended.
         node_open = False
         # When the results' values fetch when hashed (ITL-1789), the end events held
-        # until each result is hashed and recorded, by correlation key.
+        # until each result is hashed, by correlation key.
         held_ends: dict[
             bytes, tuple[TagProtocol, DataProtocol, DataProtocol, bool]
         ] = {}
@@ -5638,7 +5659,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 failed_rows: list[int] = [0]
                 # When the results' values fetch when hashed (ITL-1789), their
                 # hashes are taken together in the record stage, and a row's end is
-                # reported only once its result is hashed and recorded: the end
+                # reported once its result is hashed, before recording: the end
                 # events held meanwhile, by correlation key.
                 outputs_fetch = self._outputs_fetch()
 
@@ -5679,13 +5700,12 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     tag: TagProtocol, data: DataProtocol, *, prefetched: bool = False
                 ) -> None:
                     """Send one input row: a cache hit to output, a miss to compute."""
-                    try:
-                        instance_id = self.compute_instance_id(tag, data)
-                    except SpiralDBEntryMissingError as exc:
+                    instance_id = self._instance_id_or_missing(tag, data)
+                    if isinstance(instance_id, SpiralDBEntryMissingError):
                         # No input hash: a failed row (ITL-1789).
                         ctx_obs.on_data_start(node_label, tag, data)
-                        if not lookup_crashed(tag, data, exc):
-                            raise
+                        if not lookup_crashed(tag, data, instance_id):
+                            raise instance_id
                         return
                     # A cached EmptyData is a result that is gone (an
                     # ephemeral result from an earlier run): compute the row
@@ -5855,6 +5875,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         with keep_run_error(exc, "Observer on_data_crash"):
                             ctx_obs.on_data_crash(node_label, seen_tag, seen_input, exc)
                         raise
+                    if held_end is not None:
+                        ctx_obs.on_data_end(
+                            node_label, *held_end[:3], cached=held_end[3]
+                        )
                     try:
                         self._add_pipeline_record(
                             original_tag,
@@ -5867,24 +5891,12 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                             output_data_hash=output_hash,
                             run_id=run_id,
                         )
-                    except Exception as exc:
-                        if isinstance(exc, OrcapodDatabaseError):
-                            exc.add_context(
-                                node_label=node_label, tag=original_tag.as_dict()
-                            )
-                        if held_end is not None:
-                            # The row's end was held for this record: it ends in a
-                            # crash instead (ITL-1789).
-                            with keep_run_error(exc, "Observer on_data_crash"):
-                                ctx_obs.on_data_crash(
-                                    node_label, seen_tag, seen_input, exc
-                                )
+                    except OrcapodDatabaseError as exc:
+                        exc.add_context(
+                            node_label=node_label, tag=original_tag.as_dict()
+                        )
                         raise
                     persistent_hits.discard(cast(bytes, correlation_key))
-                    if held_end is not None:
-                        ctx_obs.on_data_end(
-                            node_label, *held_end[:3], cached=held_end[3]
-                        )
                     # The row's data-tag columns fall through onto the stored
                     # result, as on the sync path (ITL-1023).
                     # Not None: the result channel carries only results.
@@ -5968,8 +5980,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         )
                         key = tag.get_meta_value(_TAG_NODE_INPUT_REF, None)
                         if outputs_fetch and out is not None and key is not None:
-                            # Reported by the record stage once the result is
-                            # hashed and recorded (see ``held_ends``).
+                            # Reported by the record stage after hashing and before
+                            # adding the record (see ``held_ends``).
                             held_ends[key] = (clean, inp, out, cached)
                             return
                         ctx_obs.on_data_end(node_label, clean, inp, out, cached=cached)
@@ -6087,8 +6099,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         except Exception as run_error:
             try:
                 if node_open:
-                    # Rows whose end was held for their record (ITL-1789) and never
-                    # reached it end in a crash, before the node's end.
+                    # Rows still waiting for their hash (ITL-1789) end in a crash,
+                    # before the node's end.
                     cause = (
                         run_error.exceptions[0]
                         if isinstance(run_error, ExceptionGroup)

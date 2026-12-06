@@ -2542,6 +2542,7 @@ def _run_observed(job: Any, orchestrator: str, error_policy: str, events: _Event
 def test_a_fetching_output_is_committed_at_the_configured_row_interval(
     stored: dict[str, Any], tmp_path: Path
 ) -> None:
+    """Open a fresh database per row to observe committed records, not queued writes."""
     from orcapod.databases import DeltaTableDatabase
 
     entries = _entries(_table(_source()), "vector")
@@ -2549,6 +2550,8 @@ def test_a_fetching_output_is_committed_at_the_configured_row_interval(
     committed: list[list[int]] = []
 
     class ReadsCommitted(_Events):
+        """Observe which previous records are durable when the next row starts."""
+
         def on_data_start(self, label: str, tag: Any, data: Any) -> None:
             if label == "pick":
                 store = DeltaTableDatabase(tmp_path / "db")
@@ -2569,6 +2572,7 @@ def test_a_fetching_output_is_committed_at_the_configured_row_interval(
 def test_an_interrupted_output_batch_keeps_earlier_pipeline_records(
     stored: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Read committed records through a fresh handle after an interrupted batch."""
     from orcapod.core.nodes.function_node import FunctionJobNode
     from orcapod.databases import DeltaTableDatabase
 
@@ -2578,6 +2582,7 @@ def test_an_interrupted_output_batch_keeps_earlier_pipeline_records(
     stop = KeyboardInterrupt("synthetic interruption")
 
     def interrupt(self: Any, tag: Any, data: Any, **kwargs: Any) -> Any:
+        """Interrupt the third computation while earlier results are still held."""
         if tag.as_dict()["id"] == 2:
             raise stop
         return original(self, tag, data, **kwargs)
@@ -2606,6 +2611,7 @@ def test_interrupted_batch_records_prior_rows_if_an_end_observer_fails(
     monkeypatch: pytest.MonkeyPatch,
     observer_error: type[BaseException],
 ) -> None:
+    """Verify submission order and committed records after an observer fails."""
     from orcapod.core.nodes.function_node import FunctionJobNode
     from orcapod.databases import DeltaTableDatabase
 
@@ -2619,15 +2625,19 @@ def test_interrupted_batch_records_prior_rows_if_an_end_observer_fails(
     writes_seen_at_end: list[list[int]] = []
 
     def interrupt(self: Any, tag: Any, data: Any, **kwargs: Any) -> Any:
+        """Interrupt computation so the observer runs during cleanup."""
         if tag.as_dict()["id"] == 2:
             raise original
         return process(self, tag, data, **kwargs)
 
     def record(self: FunctionJobNode, key: bytes, table: pa.Table, *args: Any) -> None:
+        """Track queued writes; a fresh database later verifies the commit."""
         write(self, key, table, *args)
         written.extend(_values(table, "id"))
 
     class Observer(_Events):
+        """Record submission order and fail on the first row's end."""
+
         def on_data_end(self, label: str, tag: Any, *args: Any, **kwargs: Any) -> None:
             if label == "pick":
                 row_id = tag.as_dict()["id"]
@@ -2655,9 +2665,177 @@ def test_interrupted_batch_records_prior_rows_if_an_end_observer_fails(
     assert any("observer failed during cleanup" in note for note in original.__notes__)
 
 
+def test_an_interrupting_sync_end_observer_preserves_the_remaining_records(
+    stored: dict[str, Any], tmp_path: Path
+) -> None:
+    """Keep the entire computed batch durable if its first end callback interrupts."""
+    from orcapod.databases import DeltaTableDatabase
+
+    entries = _entries(_table(_source()), "vector")[:2]
+    calls: list[int] = []
+    job = _picking_job(tmp_path, entries, calls)
+    original = KeyboardInterrupt("first end callback interrupted")
+
+    class Observer(_Events):
+        """Interrupt on the first row's only end notification."""
+
+        def on_data_end(self, label: str, tag: Any, *args: Any, **kwargs: Any) -> None:
+            super().__getattr__("on_data_end")(label, tag, *args, **kwargs)
+            if label == "pick" and tag.as_dict()["id"] == 0:
+                raise original
+
+    observer = Observer()
+    with pytest.raises(KeyboardInterrupt) as raised:
+        _run_observed(job, "sync", "continue", observer)
+    assert raised.value is original
+    assert calls == [0, 1]
+    assert observer.terminal("pick").get("0") == ["data_end"]
+    # Reopen the database so buffered writes cannot satisfy the assertion.
+    store = DeltaTableDatabase(tmp_path / "db")
+    (path,) = [
+        p
+        for p in store.list_table_paths()
+        if p[1] == "pick" and p[-1].startswith("pdb")
+    ]
+    table = store.get_all_records(path)
+    assert table is not None
+    assert sorted(_values(table, "id")) == [0, 1]
+
+
+@pytest.mark.parametrize(
+    "load_only", [False, True], ids=["sync-continue", "async-load-only"]
+)
+def test_a_missing_reference_in_a_plain_tag_is_a_row_outcome(
+    stored: dict[str, Any], tmp_path: Path, load_only: bool
+) -> None:
+    """Apply the missing-entry policy even when only the tag needs an entry fetch."""
+    from orcapod import PipelineJob
+    from orcapod.databases import DeltaTableDatabase
+    from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
+    from orcapod.sources import DictSource
+
+    entry = _entries(_table(_source()), "vector")[0]
+    rows: Any = [
+        {"id": i, "ref": ref, "value": i}
+        for i, ref in enumerate([entry, _missing_reference(entry), entry])
+    ]
+    source = DictSource(
+        rows, source_id="plain-tag", tag_columns=["id", "ref"], tag_only_columns=True
+    )
+    assert source.keys()[1] == ("value",)
+    calls: list[int] = []
+
+    @function_pod(output_keys="result")
+    def use(value: int) -> int:
+        """Save an ordinary result for each valid tag."""
+        calls.append(value)
+        return value
+
+    job = PipelineJob(name="plain-tag", database=DeltaTableDatabase(tmp_path / "db"))
+    with job:
+        use.pod(source, label="use")
+    events = _Events()
+    if load_only:
+        _run(job, "async")
+        summary = job.run(load_only=True, orchestrator=AsyncPipelineOrchestrator())
+        assert summary.nodes["use"].not_stored == 1
+        assert summary.nodes["use"].failed == 0
+    else:
+        summary = _run_observed(job, "sync", "continue", events)
+        assert summary.nodes["use"].failed == 1
+        assert events.terminal("use") == {
+            "0": ["data_end"],
+            "1": ["data_crash"],
+            "2": ["data_end"],
+        }
+    assert sorted(calls) == [0, 2]
+    assert sorted(_values(job.nodes["use"].as_table(), "id")) == [0, 2]
+
+
+@pytest.mark.parametrize("fetching", [False, True], ids=["ordinary", "fetching"])
+@pytest.mark.parametrize("fails", [False, True], ids=["succeeds", "observer-fails"])
+def test_async_end_observer_precedes_pipeline_record_and_delivery(
+    stored: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fetching: bool,
+    fails: bool,
+) -> None:
+    """Keep async observer, record submission, and downstream delivery in that order."""
+    from orcapod import PipelineJob
+    from orcapod.core.nodes.function_node import FunctionJobNode
+    from orcapod.databases import DeltaTableDatabase
+    from orcapod.sources import DictSource
+    from orcapod.system_constants import constants
+
+    entry = _entries(_table(_source()), "vector")[0]
+    order: list[str] = []
+    original = RuntimeError("end observer refused delivery")
+    add_record = FunctionJobNode._add_pipeline_record  # pyright: ignore[reportPrivateUsage]
+
+    @function_pod(output_keys=("result", "count"))
+    def reference(value: int) -> tuple[SpiralDBEntry, int]:
+        """Produce a result whose hash reads a reference."""
+        return entry, value
+
+    @function_pod(output_keys=("result", "count"))
+    def scalar(value: int) -> tuple[int, int]:
+        """Produce the ordinary output used to check the existing ordering."""
+        return value, value
+
+    @function_pod(output_keys="seen")
+    def consume(count: int) -> int:
+        """Record actual receipt by the next function."""
+        order.append("downstream")
+        return count
+
+    def record(self: FunctionJobNode, tag: Any, *args: Any, **kwargs: Any) -> None:
+        """Record pipeline submission for the producing node."""
+        if self.label == "produce":
+            order.append("record")
+        add_record(self, tag, *args, **kwargs)
+
+    class Observer(_Events):
+        """Record the producer's end and optionally stop its delivery."""
+
+        def on_data_end(self, label: str, tag: Any, *args: Any, **kwargs: Any) -> None:
+            if label == "produce":
+                order.append("end")
+                if fails:
+                    raise original
+
+    monkeypatch.setattr(FunctionJobNode, "_add_pipeline_record", record)
+    job = PipelineJob(
+        name="delivery-order", database=DeltaTableDatabase(tmp_path / "db")
+    )
+    with job:
+        producer = reference if fetching else scalar
+        output = producer.pod(DictSource([{"value": 7}]), label="produce")
+        consume.pod(output, label="consume")
+    if fails:
+        with pytest.raises(BaseException) as raised:
+            _run_observed(job, "async", "continue", Observer())
+        assert any(error is original for error in _error_chain(raised.value))
+    else:
+        _run_observed(job, "async", "continue", Observer())
+
+    # Read through a fresh handle to observe only committed pipeline records.
+    store = DeltaTableDatabase(tmp_path / "db")
+    node_hash = job.nodes["produce"].content_hash().to_prefixed_digest()
+    committed = sum(
+        _values(table, constants.NODE_CONTENT_HASH_COL).count(node_hash)
+        for path in store.list_table_paths()
+        if path[-1].startswith("pdb")
+        and (table := store.get_all_records(path)) is not None
+    )
+    assert committed == (0 if fails else 1)
+    assert order == (["end"] if fails else ["end", "record", "downstream"])
+
+
 def test_warm_instance_cache_survives_payload_failure(
     stored: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Reuse stored instances even when an entry payload cannot be read."""
     from orcapod import PipelineJob
     from orcapod.core.sources import spiraldb_entries
     from orcapod.databases import DeltaTableDatabase
@@ -2666,10 +2844,14 @@ def test_warm_instance_cache_survives_payload_failure(
     calls: list[str] = []
     entries = _entries(_table(_source()), "vector")
     rows: Any = [{"id": i, "vector": entry} for i, entry in enumerate(entries)]
-    source = DictSource(rows, tag_columns=["id"], source_id="warm")
+    source = DictSource(
+        rows, tag_columns=["id"], source_id="warm", tag_only_columns=True
+    )
+    assert source.keys()[1] == ("vector",)
 
     @function_pod(output_keys="key")
     def use(vector: SpiralDBEntry) -> str:
+        """Record execution and return the reference key without reading it."""
         calls.append(vector.key)
         return vector.key
 
@@ -2678,6 +2860,7 @@ def test_warm_instance_cache_survives_payload_failure(
         use.pod(source, label="use")
     node = job.nodes["use"]
     held = list(source.iter_data())
+    # An unknown sign-in scope bypasses the shared payload cache between runs.
     monkeypatch.setattr(spiraldb_entries, "sign_in_scope", lambda: None)
     first = node.execute(source).as_table()
     assert first.num_rows == 3
@@ -2687,6 +2870,7 @@ def test_warm_instance_cache_survives_payload_failure(
     )
 
     def unavailable(*args: Any, **kwargs: Any) -> Never:
+        """Fail any attempt to read an entry after the first run."""
         raise RuntimeError("entry service unavailable")
 
     monkeypatch.setattr(spiraldb_entries, "scan_keys", unavailable)
@@ -2702,6 +2886,7 @@ def test_projected_function_inputs_reuse_batch_hashes(
     monkeypatch: pytest.MonkeyPatch,
     orchestrator: str,
 ) -> None:
+    """Check that cold projections reuse one grouped scan in either orchestrator."""
     from orcapod import PipelineJob
     from orcapod.core.sources import spiraldb_entries
     from orcapod.databases import DeltaTableDatabase
@@ -2714,25 +2899,45 @@ def test_projected_function_inputs_reuse_batch_hashes(
         tag_columns=["id"],
         source_id="projected",
     )
+    assert set(plain.keys()[1]) == {"id", "vector"}
+    calls: list[str] = []
 
     @function_pod(output_keys="key")
     def use(vector: SpiralDBEntry) -> str:
+        """Return the reference key after the cache lookup hashes the projection."""
+        calls.append(vector.key)
         return vector.key
 
     job = PipelineJob(name="projected", database=DeltaTableDatabase(tmp_path / "db"))
     with job:
         use.pod(plain, label="use")
+    # Bypass the shared payload cache so a read outside the batch is visible.
     monkeypatch.setattr(spiraldb_entries, "sign_in_scope", lambda: None)
     fake_spiral_sdk.count_log.clear()
     summary = _run(job, orchestrator)
     assert summary.nodes["use"].failed == 0
     (scan,) = _entry_scans()
     assert len(scan.key_ranges or ()) == 3
+    if orchestrator == "sync":
+        # A warm instance-cache hit must bypass even a fetching projection.
+        node = job.nodes["use"]
+        expected = node.execute(plain).as_table()
+        calls_before = calls.copy()
+
+        def unavailable(*args: Any, **kwargs: Any) -> Never:
+            """Fail if the warm run attempts to hash a fresh projection."""
+            raise RuntimeError("entry service unavailable")
+
+        monkeypatch.setattr(spiraldb_entries, "scan_keys", unavailable)
+        node.clear_cache()
+        assert node.execute(plain).as_table().equals(expected)
+        assert calls == calls_before
 
 
 def test_a_cache_publication_failure_keeps_later_batch_hashes(
     stored: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Check that a cache publication failure leaves the batch's digests usable."""
     from orcapod.core.sources import spiraldb_entries
 
     entries = _entries(_table(_source()), "vector")
@@ -2740,6 +2945,7 @@ def test_a_cache_publication_failure_keeps_later_batch_hashes(
     attempts = 0
 
     def fail_second(value: pa.Table) -> bytes:
+        """Fail only cache serialization, after the second digest was computed."""
         nonlocal attempts
         attempts += 1
         if attempts == 2:
@@ -3702,12 +3908,10 @@ def test_a_sync_batch_is_bounded_by_its_held_rows(
     assert sorted(calls) == [0, 1]
 
 
-def test_an_async_record_write_failure_ends_a_held_row_in_a_crash(
+def test_an_async_record_write_failure_keeps_the_rows_end_event(
     stored: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """CodeRabbit on b271b70 (function_node.py:5380): on the async path, a row whose
-    end was held for its pipeline record, and whose record write fails, is reported
-    as crashed, and the database error is the one raised."""
+    """Keep the completed row's end event and propagate a later record write error."""
     from orcapod.core.nodes.function_node import FunctionJobNode
     from orcapod.errors import OrcapodDatabaseError
 
@@ -3726,21 +3930,17 @@ def test_an_async_record_write_failure_ends_a_held_row_in_a_crash(
     with pytest.raises(BaseException) as raised:
         _run_observed(job, "async", "continue", events)
     assert any("synthetic record failure" in str(e) for e in _error_chain(raised.value))
-    assert events.terminal("pick").get("1") == ["data_crash"]
+    assert events.terminal("pick").get("1") == ["data_end"]
 
 
 @pytest.mark.parametrize("failure", ["record", "record_validation", "hash"])
-def test_an_async_held_row_crashes_with_the_input_its_start_was_reported_with(
+def test_an_async_held_rows_terminal_event_uses_its_reported_input(
     stored: dict[str, Any],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
 ):
-    """CodeRabbit on b271b70 (review body, function_node.py:5382): on the async path,
-    a computed row whose end was held for its result's record, and whose record
-    write or result hash fails, is reported as crashed with the input its start was
-    reported with: the function's input, without the data-tags that fall through
-    it. Two data-tags, two parameters."""
+    """Report the projected input for both hash crashes and ends before record writes."""
     from orcapod import PipelineJob
     from orcapod.core.nodes.function_node import FunctionJobNode
     from orcapod.databases import DeltaTableDatabase
@@ -3777,7 +3977,6 @@ def test_an_async_held_row_crashes_with_the_input_its_start_was_reported_with(
 
         monkeypatch.setattr(FunctionJobNode, "_add_pipeline_record", failing_second)
     seen: dict[str, dict[str, Any]] = {}
-    crashes: list[Exception] = []
 
     class Seen(_Events):
         def on_data_start(self, node: str, tag: Any, data: Any) -> None:
@@ -3786,10 +3985,13 @@ def test_an_async_held_row_crashes_with_the_input_its_start_was_reported_with(
 
         def on_data_crash(self, node: str, tag: Any, data: Any, exc: Any) -> None:
             if node == "pick" and tag.as_dict()["id"] == 1:
-                crashes.append(exc)
                 seen["crash"] = data.as_dict()
-                if failure == "record_validation":
-                    raise RuntimeError("synthetic crash observer failure")
+
+        def on_data_end(
+            self, node: str, tag: Any, data: Any, *args: Any, **kwargs: Any
+        ) -> None:
+            if node == "pick" and tag.as_dict()["id"] == 1:
+                seen["end"] = data.as_dict()
 
     if failure != "hash":
         with pytest.raises(BaseException) as raised:
@@ -3801,14 +4003,11 @@ def test_an_async_held_row_crashes_with_the_input_its_start_was_reported_with(
     else:
         summary = _run_observed(job, "async", "continue", Seen())
         assert summary.nodes["pick"].failed == 1
-    assert len(crashes) == 1
-    if failure == "record_validation":
-        assert any(
-            "synthetic crash observer failure" in note
-            for note in getattr(crashes[0], "__notes__", [])
-        )
     assert seen["start"] == {"slot": 1, "count": 1}
-    assert seen["crash"] == seen["start"]
+    assert seen == {
+        "start": seen["start"],
+        ("crash" if failure == "hash" else "end"): seen["start"],
+    }
 
 
 def test_a_hash_that_aborts_a_sync_batch_ends_every_row_held_behind_it(

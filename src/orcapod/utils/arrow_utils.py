@@ -1890,12 +1890,20 @@ class DeferredRowHash(str):
     """Request a hash field without its values and mark it through table shaping."""
 
     metadata: dict[bytes, bytes]
+    _marker_key = b"orcapod:deferred_row_hash"
+    context_key = b"orcapod:deferred_row_hash_context"
 
     def __new__(cls, name: str) -> DeferredRowHash:
         """Give the deferred field a marker unique to this preview."""
         marker = super().__new__(cls, name)
-        marker.metadata = {b"orcapod:deferred_row_hash": uuid4().bytes}
+        marker.metadata = {cls._marker_key: uuid4().bytes}
         return marker
+
+    def matches(self, field: "pa.Field[Any]") -> bool:
+        """Identify the deferred field even when it carries a hashing context."""
+        return (field.metadata or {}).get(self._marker_key) == self.metadata[
+            self._marker_key
+        ]
 
 
 def with_content_hash_column(
@@ -1904,6 +1912,8 @@ def with_content_hash_column(
     hashes: "Callable[[], pa.Array[Any]]",
     shape: "Callable[[pa.Table], pa.Table]",
     nullable: bool = True,
+    *,
+    deferred_context_key: str | None = None,
 ) -> "pa.Table":
     """Return ``shape(table)`` with the requested content-hash column attached.
 
@@ -1925,6 +1935,8 @@ def with_content_hash_column(
         shape: Sorts and filters the table (it must keep every column it does not drop
             by its own rules, and must not read the hash column).
         nullable: Whether the hash column's field is nullable.
+        deferred_context_key: Fixed context for deferred row hashes, if the producer
+            hashes every row in a context independent of its displayed column.
 
     Returns:
         The shaped table, the content-hash column last under its requested name.
@@ -1936,6 +1948,11 @@ def with_content_hash_column(
     metadata = None
     if isinstance(content_hash, DeferredRowHash):
         metadata = content_hash.metadata
+        if deferred_context_key is not None:
+            metadata = {
+                **metadata,
+                DeferredRowHash.context_key: deferred_context_key.encode(),
+            }
         values = pa.array([""] * table.num_rows, type=pa.large_string())
     else:
         values = hashes()

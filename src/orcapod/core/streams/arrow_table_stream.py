@@ -658,15 +658,17 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
                     else source_info_table.slice(0, len(selected))
                 )
 
+        uses_table_rows = (
+            getattr(self.iter_data, "__func__", None) is ArrowTableStream.iter_data
+        )
+
         def hashes() -> pa.Array[Any]:
             if indices is None:
                 rows = self.iter_data()
                 if limit is not None:
                     rows = itertools.islice(rows, limit)
                 datas = [data for _, data in rows]
-            elif (
-                getattr(self.iter_data, "__func__", None) is ArrowTableStream.iter_data
-            ):
+            elif uses_table_rows:
                 datas = list(self._data_rows(output_table, source_info_table))
                 self._require_current_output()
             else:
@@ -717,6 +719,7 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
             hashes,
             shape,
             nullable=False,
+            deferred_context_key=self.data_context_key if uses_table_rows else None,
         )
 
     def clear_cache(self) -> None:
