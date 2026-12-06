@@ -27,6 +27,7 @@ from orcapod.errors import (
     UpstreamFailedError,
 )
 from orcapod.core.output_bindings import capture_output_bindings
+from orcapod.pipeline.observer import DeferredObserverInterrupt
 from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.pipeline.result import OrchestratorResult, StreamsOnRead
 from orcapod.utils.database_errors import keep_database_error
@@ -535,7 +536,10 @@ class AsyncPipelineOrchestrator:
                 raise database_error
             # Any other failure is raised on its own too, as the sync orchestrator
             # raises it: a row's error under fail_fast, a side effect's delivery error.
-            raise _single_failure(group, topo_order, failed_nodes)
+            failure = _single_failure(group, topo_order, failed_nodes)
+            if isinstance(failure, DeferredObserverInterrupt):
+                raise failure.original
+            raise failure
         finally:
             try:
                 _close_owned_snapshots(snapshots)

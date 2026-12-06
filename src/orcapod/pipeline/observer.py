@@ -16,6 +16,14 @@ from orcapod.protocols.observability_protocols import (  # noqa: F401  (re-expor
 )
 
 
+class DeferredObserverInterrupt(Exception):
+    """Carry an observer interruption across asyncio task groups for orderly cleanup."""
+
+    def __init__(self, original: BaseException) -> None:
+        super().__init__(str(original))
+        self.original = original
+
+
 # ---------------------------------------------------------------------------
 # NoOpLogger
 # ---------------------------------------------------------------------------

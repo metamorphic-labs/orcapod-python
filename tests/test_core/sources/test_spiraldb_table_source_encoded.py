@@ -4270,6 +4270,138 @@ def test_a_sync_observer_failure_ends_the_held_tail(
         assert sorted(_values(table, "id")) == [0, 1, 2]
 
 
+@pytest.mark.parametrize("orchestrator", ["sync", "async"])
+@pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt])
+@pytest.mark.parametrize("callback", ["start", "logger", "end", "crash"])
+def test_observer_failure_keeps_computed_batch_records(
+    stored: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    callback: str,
+    error_type: type[BaseException],
+    orchestrator: str,
+) -> None:
+    """Preserve settled siblings, callback counts, and the original observer error."""
+    import asyncio
+    from collections import Counter
+
+    from orcapod.core.nodes import function_node
+    from orcapod.core.nodes.function_node import FunctionJobNode
+    from orcapod.databases import DeltaTableDatabase
+
+    starts_next = callback in {"start", "logger"}
+    entries = _entries(_table(_source()), "vector")
+    if starts_next:
+        entries = entries[:2]
+    elif callback == "crash":
+        entries[0] = _missing_reference(entries[0])
+    calls: list[int] = []
+    job = _picking_job(tmp_path, entries, calls)
+    original = error_type("batch observer failed")
+    observed: list[tuple[str, int]] = []
+    submitted: list[int] = []
+    expected = (
+        [0]
+        if starts_next
+        else [1, 2]
+        if callback == "crash" or orchestrator == "async"
+        else [0, 1, 2]
+    )
+    add_record = FunctionJobNode._add_pipeline_record  # pyright: ignore[reportPrivateUsage]
+
+    def record(self: FunctionJobNode, tag: Any, *args: Any, **kwargs: Any) -> None:
+        """Track each pipeline submission independently of Delta deduplication."""
+        add_record(self, tag, *args, **kwargs)
+        if self.label == "pick":
+            submitted.append(tag.as_dict()["id"])
+
+    class Observer(_Events):
+        """Fail on the first terminal callback or on the next input's setup."""
+
+        def check(self, name: str, tag: Any) -> None:
+            """Track individual callbacks, including the one that raises."""
+            row = tag.as_dict()["id"]
+            observed.append((name, row))
+            if name == callback and row == int(starts_next):
+                raise original
+
+        def on_data_start(self, node: str, tag: Any, data: Any) -> None:
+            """Report the start of a row."""
+            if node == "pick":
+                self.check("start", tag)
+
+        def create_data_logger(self, *args: Any) -> None:
+            """Check the logger callback for the test node's tagged inputs."""
+            tag = args[0]
+            if "id" in tag.as_dict():
+                self.check("logger", tag)
+
+        def on_data_end(self, node: str, tag: Any, *args: Any, **kwargs: Any) -> None:
+            """Report successful output hashing."""
+            if node == "pick":
+                self.check("end", tag)
+
+        def on_data_crash(self, node: str, tag: Any, *args: Any, **kwargs: Any) -> None:
+            """Report a failed result or a sibling abandoned by the batch."""
+            if node == "pick":
+                self.check("crash", tag)
+
+    monkeypatch.setattr(FunctionJobNode, "_add_pipeline_record", record)
+    if orchestrator == "async":
+        held = asyncio.Event()
+        stop = asyncio.Event()
+        execute = FunctionJobNode.async_execute
+
+        class GatedInput:
+            """Wait until the first result is held before exposing the next input."""
+
+            def __init__(self, source: Any) -> None:
+                self.source = source
+
+            async def __aiter__(self):
+                """Pass through both rows with the batch gate between them."""
+                async for row in self.source:
+                    if row[0].as_dict()["id"] == 1:
+                        await held.wait()
+                    yield row
+
+        async def gate_input(
+            self: FunctionJobNode, input_channel: Any, output: Any, **kwargs: Any
+        ) -> None:
+            """Gate the job node's input only in the start and logger cases."""
+            source: Any = GatedInput(input_channel) if starts_next else input_channel
+            await execute(self, source, output, **kwargs)
+
+        async def ready_batch(reader: Any, first: Any) -> list[Any]:
+            """Keep an initial result held or collect the full terminal-event batch."""
+            held.set()
+            if starts_next:
+                await stop.wait()
+            results = [first, await reader.receive(), await reader.receive()]
+            return sorted(results, key=lambda row: row[0].as_dict()["id"])
+
+        monkeypatch.setattr(FunctionJobNode, "async_execute", gate_input)
+        monkeypatch.setattr(function_node, "_with_waiting_rows", ready_batch)
+
+    with pytest.raises(error_type) as raised:
+        _run_observed(job, orchestrator, "continue", Observer())
+    assert raised.value is original
+    assert sorted(calls) == ([0] if starts_next else [0, 1, 2])
+    assert sorted(submitted) == expected
+    assert all(count == 1 for count in Counter(observed).values())
+    assert observed.count((callback, int(starts_next))) == 1
+
+    store = DeltaTableDatabase(tmp_path / "db")
+    (path,) = [
+        p
+        for p in store.list_table_paths()
+        if p[1] == "pick" and p[-1].startswith("pdb")
+    ]
+    table = store.get_all_records(path)
+    assert table is not None
+    assert sorted(_values(table, "id")) == expected
+
+
 @pytest.mark.parametrize("first_failure", ["record", "missing"])
 def test_a_sync_side_effect_stops_at_its_fatal_record_write(
     stored: dict[str, Any],
