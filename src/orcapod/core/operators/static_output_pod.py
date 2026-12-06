@@ -14,6 +14,7 @@ from collections.abc import (
     Sequence,
 )
 from datetime import datetime, timezone
+from contextlib import ExitStack
 from typing import TYPE_CHECKING, Any, ClassVar, NoReturn, cast
 
 import pyarrow as pa
@@ -2254,7 +2255,7 @@ class DynamicPodStream(StreamBase):
                 else DeferredRowHash(name)
             )
             input_config = dataclasses.replace(
-                config, all_info=False, content_hash=deferred
+                config, all_info=False, content_hash=deferred, context=True
             )
         upstream_view = head_of(upstream.head(n, columns=input_config), upstream)
         if upstream_view.status is not ViewStatus.ROWS:
@@ -2263,10 +2264,23 @@ class DynamicPodStream(StreamBase):
         if rows is None:
             return None
         if deferred is not None and not isinstance(hash_name, DeferredRowHash):
+            context_index = next(
+                (
+                    i
+                    for i, field in enumerate(rows.schema)
+                    if field.name == constants.CONTEXT_KEY
+                    and field.metadata != deferred.metadata
+                ),
+                None,
+            )
             for index, field in enumerate(rows.schema):
                 if field.metadata == deferred.metadata:
-                    rows = _fill_matching_head_hashes(upstream, rows, index)
+                    rows = _fill_matching_head_hashes(
+                        upstream, rows, index, context_index
+                    )
                     break
+            if context_index is not None and not config.context:
+                rows = rows.remove_column(context_index)
         looked_at = upstream_view.table.num_rows
         complete = (
             upstream_view.total_rows == looked_at
@@ -2305,15 +2319,31 @@ class DynamicPodStream(StreamBase):
 
 
 def _fill_matching_head_hashes(
-    upstream: StreamProtocol, rows: pa.Table, index: int
+    upstream: StreamProtocol, rows: pa.Table, index: int, context_index: int | None
 ) -> pa.Table:
     """Fill the hash field on the kept rows, preserving its position and type."""
     from orcapod.core.datagrams import Data
     from orcapod.hashing.prefetch import prefetched_rows
 
-    context = contexts.resolve_context(upstream.data_context_key)
-    datas = list(Data.rows_of(rows.select(upstream.keys()[1]), context))
-    with prefetched_rows(datas, context.type_converter, context.semantic_hasher):
+    table = rows.select(upstream.keys()[1])
+    if context_index is not None:
+        table = table.append_column(
+            rows.schema.field(context_index), rows.column(context_index)
+        )
+    datas = list(
+        Data.rows_of(
+            table, None if context_index is not None else upstream.data_context_key
+        )
+    )
+    by_context: dict[str, list[Data]] = {}
+    for data in datas:
+        by_context.setdefault(data.data_context_key, []).append(data)
+    with ExitStack() as batches:
+        for group in by_context.values():
+            context = group[0].data_context
+            _ = batches.enter_context(
+                prefetched_rows(group, context.type_converter, context.semantic_hasher)
+            )
         hashes = pa.array(
             [data.content_hash().to_string() for data in datas], type=pa.large_string()
         )

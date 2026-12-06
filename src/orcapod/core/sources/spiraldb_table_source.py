@@ -70,6 +70,7 @@ from orcapod.core.sources.spiraldb_entries import (
     encoded_columns,
     presented_schema,
     reference_column,
+    reference_keys,
     require_only_encodings,
 )
 from orcapod.core.sources.derived_source import validate_tags_as_data
@@ -659,12 +660,12 @@ class SpiralDBTableSource(RootSource):
             )
         # Each reference goes where its column is in the table's schema, among the
         # columns read (a projected read reads only some).
+        tokens = reference_keys(rows, self._primary_key)
         position = 0
         for field in self._table_schema:
             if field.name in columns:
                 reference = reference_column(
-                    rows,
-                    self._primary_key,
+                    tokens,
                     table_id=self._table_id,
                     version=version,
                     column=field.name,

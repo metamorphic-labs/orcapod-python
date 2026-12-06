@@ -1243,10 +1243,12 @@ so it participates in cache lookup.
 The default source ID names the table as described under [SpiralDB tables](#spiraldb-tables).
 Its table ID is the same ID stored in `entry.table_id`. The record ID names the row
 within that source. `SpiralDBTableSource._key_tokens` and
-`spiraldb_entries.reference_column` both use `stream_builder.row_identifiers`.
+`spiraldb_entries.reference_keys` both use `stream_builder.row_identifiers`.
 By default, the record ID and `entry.key` are the same canonical JSON string of the
 primary-key values in key order. If you give `record_id_columns`, the record ID uses
-those columns and `entry.key` still uses the table's primary key.
+those columns and `entry.key` still uses the table's primary key. A `date64` primary
+key must be at midnight to form a reference. A sub-day component raises
+`RowIdentifierError` when the source reads the row.
 `SourceStreamBuilder._attach_provenance` supplies the row's provenance and
 `arrow_utils.add_source_info` appends the column name. Each reference column has a
 source-info token of the form `<source_id>::<record_id>::<column>`. These identifiers

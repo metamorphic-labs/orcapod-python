@@ -2976,10 +2976,22 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         ctx_obs.on_node_start(node_label, node_hash, tag_schema=tag_schema)
 
         output: list[tuple[TagProtocol, DataProtocol]] = []
+        projected_inputs: dict[int, DataProtocol] = {}
+        outputs_fetch = False
         try:
             # Collect upstream entries and resolve their instance ids.
             upstream_entries = self._input_entries(
-                input_stream.iter_data(), stop_at_missing=error_policy == "fail_fast"
+                input_stream.iter_data(),
+                stop_at_missing=error_policy == "fail_fast",
+                projected_inputs=(
+                    projected_inputs
+                    if fall_through_tags(self._function_pod)
+                    and (
+                        self._cached_function_pod is not None
+                        or self._node_config.is_result_ephemeral
+                    )
+                    else None
+                ),
             )
             instance_ids = [
                 eid for _, _, eid in upstream_entries if isinstance(eid, bytes)
@@ -3006,11 +3018,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 self._pipeline_database,
                 *result_databases_of_pods(execution_pod),
             ]
-            if self._outputs_fetch():
+            outputs_fetch = self._outputs_fetch()
+            if outputs_fetch:
                 with invocation_writes(databases):
                     # The results' values fetch when hashed (ITL-1789): batches.
                     failed_rows = self._execute_fetching_outputs(
                         upstream_entries,
+                        projected_inputs=projected_inputs,
                         ctx_obs=ctx_obs,
                         node_label=node_label,
                         node_hash=node_hash,
@@ -3064,6 +3078,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                                 logger=pkt_logger,
                                 run_id=run_id,
                                 instance_id=instance_id,
+                                projected_input=projected_inputs.get(id(data)),
                             )
                         except OrcapodDatabaseError as exc:
                             # A failed database read or write fails the run whatever the error
@@ -3117,12 +3132,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             # finding the node stale and clearing them (ITL-1121).
             self._update_modified_time()
             ctx_obs.on_node_end(node_label, node_hash)
-        except Exception as run_error:
-            self._commit_after_failure(run_error)
+        except BaseException as run_error:
+            if isinstance(run_error, Exception) or outputs_fetch:
+                self._commit_after_failure(run_error)
             # A run that raised defines no rows: the node reads as one with no run.
-            self.clear_cache()
-            raise
-        except BaseException:
             self.clear_cache()
             raise
 
@@ -3148,7 +3161,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         avoids calling the function when the ephemeral store would miss too.
 
         Args:
-            data: The node's input row (its fall-through columns still on it).
+            data: The function's input, with fall-through columns removed.
 
         Returns:
             The stored result, or ``None`` on a miss or when the node has no
@@ -3157,7 +3170,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         pod = self._cached_function_pod
         if not isinstance(pod, CachedFunctionPod):
             return None
-        return pod.lookup_cached_data(function_input(self._function_pod, data))
+        return pod.lookup_cached_data(data)
 
     def _empty_data_cache_hit(
         self, tag: TagProtocol, data: EmptyData, instance_id: bytes
@@ -3236,6 +3249,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             tuple[TagProtocol, DataProtocol, bytes | SpiralDBEntryMissingError]
         ],
         *,
+        projected_inputs: dict[int, DataProtocol],
         ctx_obs: Any,
         node_label: str,
         node_hash: str,
@@ -3250,8 +3264,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         Each row starts, and its function runs and its result is stored, as on the
         other path; its pipeline record (which holds its result's hash), its end and
         its place in the node's rows wait until up to ``_PREFETCH_ROWS`` rows (cache
-        hits and repeats included) are held, whose results' references are then fetched together, one scan per
-        table version. The rows keep their input order. Under ``fail_fast`` each row
+        hits and repeats included) are held. The remaining commit interval bounds
+        how many non-cached rows can be held. Their results' references are fetched
+        together, one scan per table version. The rows keep their input order. Under ``fail_fast`` each row
         is finished before the next one runs. Side-effecting functions also finish
         each row before delivering the next. A repeated input whose first occurrence is
         still held ends with that occurrence's outcome. Only a result that names a
@@ -3264,6 +3279,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         failed = 0
         finish_each_row = error_policy == "fail_fast" or self._delivers_side_effects
         held: list[_HeldRow] = []
+        held_processed = 0
         pending_results: dict[bytes, _HeldRow] = {}
         # The node's end is reported once, by whichever failure ends the run first.
         node_ended = False
@@ -3335,11 +3351,12 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         def finish() -> None:
             """Fetch the held results' references together, then record, end and
             emit the held rows in order."""
-            nonlocal failed
+            nonlocal failed, held_processed
             pending = self._deferred_records or []
             self._deferred_records = []
             rows = list(held)
             held.clear()
+            held_processed = 0
             pending_results.clear()
             # The instances whose held result names a missing entry, with the error.
             missing: dict[bytes, SpiralDBEntryMissingError] = {}
@@ -3449,6 +3466,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         logger=pkt_logger,
                         run_id=run_id,
                         instance_id=instance_id,
+                        projected_input=projected_inputs.get(id(data)),
                     )
                 except (OrcapodDatabaseError, TypeIdentityError) as exc:
                     # The rows held before it are recorded first; this error is the
@@ -3469,10 +3487,19 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 record = before if len(self._deferred_records) > before else None
                 row = _HeldRow(tag, data, instance_id, tag_out, result, record, False)
                 held.append(row)
+                held_processed += 1
                 active_row = None
                 if record is not None:
                     pending_results[instance_id] = row
-                if finish_each_row or len(held) >= _PREFETCH_ROWS:
+                if (
+                    finish_each_row
+                    or len(held) >= _PREFETCH_ROWS
+                    or (
+                        self._commit_every_rows is not None
+                        and self._rows_since_commit + held_processed
+                        >= self._commit_every_rows
+                    )
+                ):
                     finish()
             finish()
         except Exception as exc:
@@ -3487,6 +3514,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         finish()
                 if not node_ended:
                     abort((), exc)
+            raise
+        except BaseException as exc:
+            if held:
+                with keep_run_error(exc, "Finishing the interrupted batch"):
+                    finish()
             raise
         finally:
             self._deferred_records = None
@@ -3534,6 +3566,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         logger: DataExecutionLoggerProtocol | None = None,
         run_id: str | None = None,
         instance_id: bytes | None = None,
+        projected_input: DataProtocol | None = None,
     ) -> tuple[TagProtocol, DataProtocol | None]:
         """Core compute + persist + cache.
 
@@ -3550,6 +3583,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 ``InvocationContext.pipeline_run_id``.
             instance_id: The row's ``compute_instance_id``, when the caller
                 already has it; computed here otherwise.
+            projected_input: The function's input already hashed during prefetch.
 
         When ``node_config.is_result_ephemeral=True``:
         - Uses ``_ephemeral_cached_pod`` for both compute and storage.
@@ -3586,7 +3620,12 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     "an ArrowDatabaseProtocol before executing this node."
                 )
             # Stopgap (ITL-1503, until ITL-1516): the persistent store is asked first.
-            output_data = self._persistent_result_in_ephemeral_mode(data)
+            projected_input = (
+                function_input(self._function_pod, data)
+                if projected_input is None
+                else projected_input
+            )
+            output_data = self._persistent_result_in_ephemeral_mode(projected_input)
             from_persistent = output_data is not None
             if from_persistent:
                 tag_out = tag
@@ -3594,7 +3633,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 with self._invocation_write_database():
                     tag_out, output_data = self._ephemeral_cached_pod._process_data(  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
                         tag,
-                        function_input(self._function_pod, data),
+                        projected_input,
                         logger=logger,
                         run_id=run_id,
                     )
@@ -3622,7 +3661,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             with self._invocation_write_database():
                 tag_out, output_data = self._cached_function_pod._process_data(  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
                     tag,
-                    function_input(self._function_pod, data),
+                    function_input(self._function_pod, data)
+                    if projected_input is None
+                    else projected_input,
                     logger=logger,
                     run_id=run_id,
                 )
@@ -3750,7 +3791,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     "an ArrowDatabaseProtocol before executing this node."
                 )
             # Stopgap (ITL-1503, until ITL-1516): the persistent store is asked first.
-            output_data = self._persistent_result_in_ephemeral_mode(data)
+            projected = function_input(self._function_pod, data)
+            output_data = self._persistent_result_in_ephemeral_mode(projected)
             from_persistent = output_data is not None
             if from_persistent:
                 tag_out = tag
@@ -3760,7 +3802,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         tag_out,
                         output_data,
                     ) = await self._ephemeral_cached_pod._async_process_data(  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
-                        tag, function_input(self._function_pod, data), logger=logger
+                        tag, projected, logger=logger
                     )
             if output_data is not None:
                 result_computed = bool(
@@ -3858,6 +3900,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         rows: Iterable[tuple[TagProtocol, DataProtocol]],
         *,
         stop_at_missing: bool = False,
+        projected_inputs: dict[int, DataProtocol] | None = None,
     ) -> list[tuple[TagProtocol, DataProtocol, bytes | SpiralDBEntryMissingError]]:
         """Return each input row with its instance id, in input order.
 
@@ -3888,7 +3931,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         pairs.extend(rows)
                     except Exception as exc:
                         read_error = exc
-                    ids = self._instance_ids_of(pairs, stop_at_missing=stop_at_missing)
+                    ids = self._instance_ids_of(
+                        pairs,
+                        stop_at_missing=stop_at_missing,
+                        projected_inputs=projected_inputs,
+                    )
                     entries += [
                         (pair_tag, pair_data, eid)
                         for (pair_tag, pair_data), eid in zip(
@@ -3933,6 +3980,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         pairs: Sequence[tuple[TagProtocol, DataProtocol]],
         *,
         stop_at_missing: bool = False,
+        projected_inputs: dict[int, DataProtocol] | None = None,
     ) -> list[bytes | SpiralDBEntryMissingError]:
         """Return each row's instance id, its entries fetched together first.
 
@@ -3946,12 +3994,22 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         with self._prefetched_inputs([data for _, data in pairs]):
             for tag, data in pairs:
                 try:
-                    ids.append(self.compute_instance_id(tag, data))
+                    instance_id = self.compute_instance_id(tag, data)
+                    if projected_inputs is not None and not isinstance(data, EmptyData):
+                        projected_inputs[id(data)] = self._prefetch_function_input(data)
+                    ids.append(instance_id)
                 except SpiralDBEntryMissingError as exc:
                     ids.append(exc)
                     if stop_at_missing:
                         break
         return ids
+
+    def _prefetch_function_input(self, data: DataProtocol) -> DataProtocol:
+        """Keep a projected input's hash on the object that will reach the result cache."""
+        projected = function_input(self._function_pod, data)
+        if projected is not data:
+            _ = projected.content_hash()
+        return projected
 
     def compute_instance_id(
         self,
@@ -5580,7 +5638,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     failed_rows[0] += 1
                     return True
 
-                async def route_one(tag: TagProtocol, data: DataProtocol) -> None:
+                async def route_one(
+                    tag: TagProtocol, data: DataProtocol, *, prefetched: bool = False
+                ) -> None:
                     """Send one input row: a cache hit to output, a miss to compute."""
                     try:
                         instance_id = self.compute_instance_id(tag, data)
@@ -5631,12 +5691,19 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         run_entry_ids.append(instance_id)
                     else:
                         self._preflight_pipeline_write_schema()
+                        projected = (
+                            self._prefetch_function_input(data)
+                            if prefetched
+                            else function_input(self._function_pod, data)
+                        )
                         found = None
                         if is_ephemeral:
                             if instance_id not in persistent_lookups:
                                 try:
                                     persistent_lookups[instance_id] = (
-                                        self._persistent_result_in_ephemeral_mode(data)
+                                        self._persistent_result_in_ephemeral_mode(
+                                            projected
+                                        )
                                     )
                                 except Exception as exc:
                                     # The sync path makes this lookup
@@ -5683,12 +5750,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                             return
                         # The function takes the row without its
                         # fall-through columns (ITL-1023).
-                        await compute_channel.writer.send(
-                            (
-                                stamped_tag,
-                                function_input(self._function_pod, data),
-                            )
-                        )
+                        await compute_channel.writer.send((stamped_tag, projected))
 
                 async def route_inputs() -> None:
                     """Stage 1: send cache hits to output; stamp misses for computation."""
@@ -5708,7 +5770,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                             batch = await _with_waiting_rows(input_channel, (tag, data))
                             with self._prefetched_inputs([d for _, d in batch]):
                                 for batch_tag, batch_data in batch:
-                                    await route_one(batch_tag, batch_data)
+                                    await route_one(
+                                        batch_tag, batch_data, prefetched=True
+                                    )
                     finally:
                         await compute_channel.writer.close()
 

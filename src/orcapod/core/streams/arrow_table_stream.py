@@ -5,7 +5,7 @@ import logging
 import threading
 from collections.abc import Callable, Collection, Iterator
 from datetime import datetime
-from typing import Any, Self
+from typing import Any, Self, cast
 
 import pyarrow as pa
 
@@ -664,9 +664,24 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
                 if limit is not None:
                     rows = itertools.islice(rows, limit)
                 datas = [data for _, data in rows]
-            else:
+            elif (
+                getattr(self.iter_data, "__func__", None) is ArrowTableStream.iter_data
+            ):
                 datas = list(self._data_rows(output_table, source_info_table))
                 self._require_current_output()
+            else:
+                positions = cast("list[int]", indices.slice(0, limit).to_pylist())
+                wanted = set(positions)
+                selected_data = {
+                    i: data
+                    for i, (_, data) in enumerate(
+                        itertools.islice(
+                            self.iter_data(), max(positions, default=-1) + 1
+                        )
+                    )
+                    if i in wanted
+                }
+                datas = [selected_data[i] for i in positions]
             # What hashing the rows needs is fetched together, and the rows are
             # hashed from that batch (ITL-1789).
             with prefetched_rows(

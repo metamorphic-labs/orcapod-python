@@ -23,6 +23,7 @@ from __future__ import annotations
 import copy
 import datetime
 import json
+import logging
 import os
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -50,7 +51,11 @@ from orcapod.databases.spiraldb_keyed.schema_table import (
     VORTEX_EXTENSION_PREFIX,
     vortex_encodings,
 )
-from orcapod.errors import SpiralDBEntryMissingError, TableSchemaError
+from orcapod.errors import (
+    RowIdentifierError,
+    SpiralDBEntryMissingError,
+    TableSchemaError,
+)
 from orcapod.logical_types.spiraldb_entry_type import (
     SPIRALDB_ENTRY_STORAGE,
     LogicalSpiralDBEntry,
@@ -62,6 +67,8 @@ from orcapod.types import ContentHash
 _EXTENSION_NAME_KEY = b"ARROW:extension:name"
 
 _FRACTION_DIGITS = {"s": 0, "ms": 3, "us": 6, "ns": 9}
+_MILLISECONDS_PER_DAY = 86_400_000
+logger = logging.getLogger(__name__)
 
 
 def encoded_columns(schema: pa.Schema) -> dict[str, tuple[str, ...]]:
@@ -172,20 +179,36 @@ def presented_schema(schema: pa.Schema, columns: Sequence[str]) -> pa.Schema:
     )
 
 
-def reference_column(
+def reference_keys(
     keys: pa.Table,
     primary_key: Sequence[str],
+) -> pa.Array[Any]:
+    """Encode the exact physical keys of a batch for its reference columns."""
+    for name in primary_key:
+        values = keys.column(name)
+        if pa.types.is_date64(values.type) and any(
+            count is not None and count % _MILLISECONDS_PER_DAY
+            for count in values.cast(pa.int64()).to_pylist()
+        ):
+            raise RowIdentifierError(
+                f"SpiralDB entry reference key column {name!r} has a date64 value "
+                "with a sub-day component; date64 keys must be at midnight"
+            )
+    return pa.array(row_identifiers(keys, primary_key), pa.large_string())
+
+
+def reference_column(
+    tokens: pa.Array[Any],
     *,
     table_id: str,
     version: int,
     column: str,
     service: str,
 ) -> pa.ExtensionArray[Any]:
-    """Return one reference per row of ``keys`` to its entry of ``column``.
+    """Return one reference per key token to its entry of ``column``.
 
     Args:
-        keys: The rows read, with the primary-key columns.
-        primary_key: The table's primary-key columns, in key order.
+        tokens: The batch's encoded primary-key values from ``reference_keys``.
         table_id: SpiralDB's id of the table.
         version: The table version the rows were read at.
         column: The encoded column.
@@ -194,15 +217,12 @@ def reference_column(
     Returns:
         The references, of the type ``reference_field`` gives, none null.
 
-    Raises:
-        RowIdentifierError: If a key value is null or of a type that cannot name a row.
     """
-    tokens = row_identifiers(keys, primary_key)
     storage = pa.StructArray.from_arrays(
         [
             pa.array([table_id] * len(tokens), pa.large_string()),
             pa.array([version] * len(tokens), pa.int64()),
-            pa.array(tokens, pa.large_string()),
+            tokens,
             pa.array([column] * len(tokens), pa.large_string()),
             pa.array([service] * len(tokens), pa.large_string()),
         ],
@@ -397,7 +417,11 @@ def _publisher(sign_in: object) -> Callable[[SpiralDBEntry, _Fetched], object]:
     def publish(entry: SpiralDBEntry, found: _Fetched) -> object:
         if sign_in_scope() != sign_in:
             return None
-        return _CACHE.keep(_entry_key(entry, sign_in), found)
+        try:
+            return _CACHE.keep(_entry_key(entry, sign_in), found)
+        except Exception:  # noqa: BLE001  # publishing a valid fetch is best-effort
+            logger.warning("Could not cache a fetched SpiralDB entry", exc_info=True)
+            return found.known
 
     return publish
 
@@ -638,12 +662,16 @@ def _fetch_group(
     columns = sorted({entry.column for entry in wanted})
     projection = list(dict.fromkeys([*key_columns, *columns]))
     rows = scan_keys(table, projection, list(keys.values()))
-    row_of = {
-        text: index
-        for index, text in enumerate(
-            row_identifiers(rows.select(key_columns), key_columns)
-        )
-    }
+    read_keys = rows.select(key_columns)
+    key_arrays = read_keys.columns
+    row_of = {}
+    for index, text in enumerate(row_identifiers(read_keys, key_columns)):
+        decoded = keys.get(text)
+        if decoded is not None and all(
+            column.slice(index, 1).combine_chunks().equals(value)
+            for column, value in zip(key_arrays, decoded, strict=True)
+        ):
+            row_of[text] = index
     for entry in wanted:
         index = row_of.get(entry.key)
         if index is None:

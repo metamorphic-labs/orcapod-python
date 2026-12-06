@@ -311,6 +311,36 @@ def test_full_source_info_token(
     assert "`<source_id>::<record_id>::<column>`" in section.split("#####", 1)[0]
 
 
+def test_two_reference_columns_share_one_primary_key_encoding(
+    stored: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from orcapod.core.sources import spiraldb_entries
+
+    original = spiraldb_entries.row_identifiers
+    calls: list[tuple[str, ...]] = []
+
+    def record(table, columns):
+        calls.append(tuple(columns))
+        return original(table, columns)
+
+    monkeypatch.setattr(spiraldb_entries, "row_identifiers", record)
+    monkeypatch.setattr(fake_spiral_sdk, "scan_batch_rows", 100)
+    source = _source(record_id_columns=["time"])
+    table = _table(source, columns={"source": True, "system_tags": True})
+    record_column = next(
+        c for c in table.column_names if c.startswith("_tag_record_id::")
+    )
+    assert calls == [("unit", "time")]
+    for vector, embeddings, record_id in zip(
+        _entries(table, "vector"),
+        _entries(table, "embeddings"),
+        _values(table, record_column),
+        strict=True,
+    ):
+        assert vector.key == embeddings.key
+        assert vector.key != record_id
+
+
 def _record_ids(table: pa.Table) -> list[Any]:
     """Return the record-id system tag's values."""
     (name,) = [
@@ -653,16 +683,14 @@ def test_another_stored_type_beside_an_encoding_in_a_struct_is_refused():
         _source("mixed")
 
 
-def test_a_reference_over_a_date_key_reads_its_entry():
+@pytest.mark.parametrize("key_type", [pa.date32(), pa.date64()])
+def test_a_reference_over_a_date_key_reads_its_entry(key_type: pa.DataType):
     """CodeRabbit on PR 680 (fake_spiral_sdk.py:783): a reference whose primary key is
-    a ``date32`` and a string reads its own entry (the key text's date is turned back
-    into the column's date)."""
+    a ``date32`` or midnight ``date64`` and a string reads its own entry."""
     project = fake_spiral_sdk.ExternalProject(_PROJECT)
     rows = pa.table(
         {
-            "day": pa.array(
-                [datetime.date(2026, 1, d) for d in (1, 2, 3)], pa.date32()
-            ),
+            "day": pa.array([datetime.date(2026, 1, d) for d in (1, 2, 3)], key_type),
             "unit": pa.array(["u1", "u1", "u2"], pa.large_string()),
             "rate": pa.array([0.5, 1.5, 2.5], pa.float64()),
             "label": pa.array(["a", "b", "c"], pa.large_string()),
@@ -689,6 +717,57 @@ def test_a_reference_over_a_date_key_reads_its_entry():
     ]
     for index, entry in enumerate(entries):
         assert entry.read().column("vector")[0] == values[index]
+
+
+def test_a_reference_cannot_use_a_subday_date64_key() -> None:
+    from orcapod.errors import RowIdentifierError
+
+    rows = pa.table({"day": pa.array([1], pa.int64()).view(pa.date64()), "rate": [0.5]})
+    project = fake_spiral_sdk.ExternalProject(_PROJECT)
+    table = project.create_table(
+        "default.subday", key_schema=rows.select(["day"]).schema
+    )
+    table.write(rows)
+    table.write_encoded(
+        "vector",
+        _encoded_values(0).slice(0, 1),
+        pa.field("vector", _STORAGE, metadata=_ENCODING),
+    )
+    with pytest.raises(RowIdentifierError, match=r"'day'.*sub-day"):
+        _ = _table(_source("subday"))
+
+
+def test_a_reference_matches_the_physical_date64_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from orcapod.core.sources import spiraldb_entries
+
+    rows = pa.table({"day": pa.array([0], pa.int64()).view(pa.date64()), "rate": [0.5]})
+    project = fake_spiral_sdk.ExternalProject(_PROJECT)
+    table = project.create_table(
+        "default.midnight", key_schema=rows.select(["day"]).schema
+    )
+    table.write(rows)
+    table.write_encoded(
+        "vector",
+        _encoded_values(0).slice(0, 1),
+        pa.field("vector", _STORAGE, metadata=_ENCODING),
+    )
+    (entry,) = _entries(_table(_source("midnight")), "vector")
+    scan = spiraldb_entries.scan_keys
+
+    def mismatched(*args, **kwargs):
+        result = scan(*args, **kwargs)
+        index = result.schema.get_field_index("day")
+        return result.set_column(
+            index,
+            result.schema.field(index),
+            pa.array([1], pa.int64()).view(pa.date64()),
+        )
+
+    monkeypatch.setattr(spiraldb_entries, "scan_keys", mismatched)
+    with pytest.raises(SpiralDBEntryMissingError):
+        _ = entry.read()
 
 
 @pytest.mark.parametrize("limit", [None, 1])
@@ -2089,7 +2168,10 @@ def test_a_returned_reference_to_a_missing_entry_fails_its_row(
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         table = job.nodes["pick"].as_table()
-    assert sorted(table.column("count").to_pylist()) == [0, 10, 30]
+    stored_ids = _values(table, "id")
+    assert sorted(stored_ids) == [0, 1, 3]
+    assert _values(table, "count") == [10 * i for i in stored_ids]
+    assert _entries(table, "ref") == [returned[i] for i in stored_ids]
     if orchestrator == "sync":
         assert table.column("count").to_pylist() == [0, 10, 30]
 
@@ -2455,6 +2537,124 @@ def _run_observed(job: Any, orchestrator: str, error_policy: str, events: _Event
             orchestrator=cls(error_policy=error_policy),  # pyright: ignore[reportArgumentType]
             observer=events,  # pyright: ignore[reportArgumentType]
         )
+
+
+def test_a_fetching_output_is_committed_at_the_configured_row_interval(
+    stored: dict[str, Any], tmp_path: Path
+) -> None:
+    from orcapod.databases import DeltaTableDatabase
+
+    entries = _entries(_table(_source()), "vector")
+    job = _picking_job(tmp_path, entries, [])
+    committed: list[list[int]] = []
+
+    class ReadsCommitted(_Events):
+        def on_data_start(self, label: str, tag: Any, data: Any) -> None:
+            if label == "pick":
+                store = DeltaTableDatabase(tmp_path / "db")
+                paths = [
+                    p
+                    for p in store.list_table_paths()
+                    if p[1] == "pick" and p[-1].startswith("pdb")
+                ]
+                table = store.get_all_records(paths[0]) if paths else None
+                committed.append([] if table is None else sorted(_values(table, "id")))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        job.run(observer=ReadsCommitted(), commit_every_rows=1)
+    assert committed == [[], [0], [0, 1]]
+
+
+def test_an_interrupted_output_batch_keeps_earlier_pipeline_records(
+    stored: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from orcapod.core.nodes.function_node import FunctionJobNode
+    from orcapod.databases import DeltaTableDatabase
+
+    entries = _entries(_table(_source()), "vector")
+    job = _picking_job(tmp_path, entries, [])
+    original = FunctionJobNode._process_data_internal  # pyright: ignore[reportPrivateUsage]
+    stop = KeyboardInterrupt("synthetic interruption")
+
+    def interrupt(self: Any, tag: Any, data: Any, **kwargs: Any) -> Any:
+        if tag.as_dict()["id"] == 2:
+            raise stop
+        return original(self, tag, data, **kwargs)
+
+    monkeypatch.setattr(FunctionJobNode, "_process_data_internal", interrupt)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pytest.raises(KeyboardInterrupt) as raised:
+            job.run(commit_every_rows=10)
+    assert raised.value is stop
+    store = DeltaTableDatabase(tmp_path / "db")
+    (path,) = [
+        p
+        for p in store.list_table_paths()
+        if p[1] == "pick" and p[-1].startswith("pdb")
+    ]
+    table = store.get_all_records(path)
+    assert table is not None
+    assert sorted(_values(table, "id")) == [0, 1]
+
+
+@pytest.mark.parametrize("orchestrator", ["sync", "async"])
+def test_projected_function_inputs_reuse_batch_hashes(
+    stored: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    orchestrator: str,
+) -> None:
+    from orcapod import PipelineJob
+    from orcapod.core.sources import spiraldb_entries
+    from orcapod.databases import DeltaTableDatabase
+    from orcapod.sources import DictSource
+
+    entries = _entries(_table(_source()), "vector")
+    rows: Any = [{"id": i, "vector": entry} for i, entry in enumerate(entries)]
+    plain = DictSource(
+        rows,
+        tag_columns=["id"],
+        source_id="projected",
+    )
+
+    @function_pod(output_keys="key")
+    def use(vector: SpiralDBEntry) -> str:
+        return vector.key
+
+    job = PipelineJob(name="projected", database=DeltaTableDatabase(tmp_path / "db"))
+    with job:
+        use.pod(plain, label="use")
+    monkeypatch.setattr(spiraldb_entries, "sign_in_scope", lambda: None)
+    fake_spiral_sdk.count_log.clear()
+    summary = _run(job, orchestrator)
+    assert summary.nodes["use"].failed == 0
+    (scan,) = _entry_scans()
+    assert len(scan.key_ranges or ()) == 3
+
+
+def test_a_cache_publication_failure_keeps_later_batch_hashes(
+    stored: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from orcapod.core.sources import spiraldb_entries
+
+    entries = _entries(_table(_source()), "vector")
+    freeze = spiraldb_entries._freeze  # pyright: ignore[reportPrivateUsage]
+    attempts = 0
+
+    def fail_second(value: pa.Table) -> bytes:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2:
+            raise ValueError("synthetic freeze failure")
+        return freeze(value)
+
+    monkeypatch.setattr(spiraldb_entries, "_freeze", fail_second)
+    with SpiralDBEntry.prefetched(entries):
+        hashes = [entry.content_hash() for entry in entries]
+    assert attempts == 3
+    assert hashes == [entry_content_hash(entry.scan().to_table()) for entry in entries]
 
 
 def test_a_repeated_input_does_not_reuse_a_result_that_failed_its_hash(

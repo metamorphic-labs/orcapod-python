@@ -1128,12 +1128,14 @@ def test_a_sorted_head_0_with_a_row_hash_leaves_the_whole_read_pending(
     fake.scan_log.clear()
     fake.count_log.clear()
     sorted_only = output.head(0, columns={"sort_by_tags": True})
-    assert _row_scans() == []
+    assert fake.scan_log == []
+    assert fake.count_log == []
     expected_sorted = whole.head(0, columns={"sort_by_tags": True})
     assert sorted_only.table.equals(expected_sorted.table, check_metadata=True)
     assert sorted_only.total_rows == expected_sorted.total_rows
     shown = output.head(0, columns=config)
-    assert _row_scans() == []
+    assert fake.scan_log == []
+    assert fake.count_log == []
     expected = whole.head(0, columns=config)
     assert shown.table.equals(expected.table, check_metadata=True)
     assert shown.total_rows == expected.total_rows
