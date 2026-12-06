@@ -27,6 +27,13 @@ class LockedHashContract:
     def __init__(self, config: pytest.Config) -> None:
         self.config = config
         self.unexecuted: set[str] = set()
+        self.deselected: set[str] = set()
+
+    def pytest_deselected(self, items: list[pytest.Item]) -> None:
+        """Record contract items filtered out during collection."""
+        self.deselected.update(
+            item.nodeid for item in items if _contract_item(item.nodeid)
+        )
 
     def pytest_collection_finish(self, session: pytest.Session) -> None:
         """Check collected entry IDs against the on-disk contract independently."""
@@ -51,16 +58,40 @@ class LockedHashContract:
         missing = expected - collected.keys()
         extra = collected.keys() - expected
         repeated = {entry for entry, count in collected.items() if count != 1}
-        missing_files = HASH_FILES - {
+        contract_files = HASH_FILES | {
+            path.relative_to(self.config.rootpath).as_posix()
+            for path in (self.config.rootpath / HASH_DIRECTORY).rglob("test_*.py")
+        }
+        missing_files = contract_files - {
             item.nodeid.partition("::")[0] for item in session.items
         }
         unavailable = set(cases.OPTIONAL_GROUPS) - set(cases.available_groups())
-        if missing or extra or repeated or missing_files or unavailable:
+        narrowed = []
+        for arg in self.config.args:
+            filename, separator, _ = arg.partition("::")
+            if not separator:
+                continue
+            path = (self.config.invocation_params.dir / filename).resolve()
+            if path.is_relative_to(self.config.rootpath) and _contract_item(
+                path.relative_to(self.config.rootpath).as_posix()
+            ):
+                narrowed.append(arg)
+        if (
+            missing
+            or extra
+            or repeated
+            or missing_files
+            or unavailable
+            or self.deselected
+            or narrowed
+        ):
             raise pytest.UsageError(
                 "Incomplete locked hash contract: "
                 f"missing IDs={sorted(missing)}, extra IDs={sorted(extra)}, "
                 f"repeated IDs={sorted(repeated)}, missing files={sorted(missing_files)}, "
-                f"unavailable groups={sorted(unavailable)}"
+                f"unavailable groups={sorted(unavailable)}, "
+                f"deselected IDs={sorted(self.deselected)}, "
+                f"partial contract targets={sorted(narrowed)}"
             )
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:

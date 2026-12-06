@@ -213,6 +213,8 @@ Checked, the `test` jobs (Python 3.11, 3.12 and 3.13) do not run; everything els
 the license check, the build with its golden checks, the tag, TestPyPI, PyPI and the GitHub
 Release. Unchecked, the release test jobs rerun the locked main suite. Both modes require
 successful full runs from a push or manual dispatch at the exact release SHA.
+The release test step enables `--locked-hash-contract` when the selected checkout registers
+it. Older hotfix commits run their full test suite with the original pytest options.
 
 This is an exception, for a pinch: the release tests take a long time and repeat what
 `Run Tests` already ran on the same commit. Use it only when all of these hold:

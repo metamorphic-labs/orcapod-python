@@ -1,5 +1,6 @@
 """Behavior checks for the quick selection and distinct test inputs."""
 
+import builtins
 import json
 import os
 import runpy
@@ -8,7 +9,10 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from contextlib import suppress
+from textwrap import dedent
+from typing import Any
 from random import Random
 from itertools import product
 from pathlib import Path
@@ -61,8 +65,18 @@ def test_pairwise_covers_valid_pairs_and_keeps_required_sentinels(
     assert profiles.pairwise(rows, axes=lambda row: row) == rows
 
 
-def test_mutation_experiment_recognizes_xdist_fail_fast() -> None:
+def test_mutation_experiment_recognizes_xdist_fail_fast(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """xdist reports stop-after-failure as exit 2, which also signals interruption."""
+    real_import = builtins.__import__
+
+    def import_without_fcntl(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "fcntl":
+            raise ModuleNotFoundError(name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", import_without_fcntl)
     classify = runpy.run_path(str(MUTATION_SCRIPT))["pytest_detected_fault"]
     assert classify(2, "xdist.dsession.Interrupted: stopping after 1 failures")
     assert classify(2, "ERROR collecting tests/test_synthetic.py")
@@ -196,7 +210,9 @@ def measure(root, *args):
     )
     edit = tool["Mutant"]("src/orcapod/__init__.py", 0, 0, 1, "test", "# injected\n")
     with tool["injected"](root, edit):
-        kwargs = {"stop_requested": args[-1]} if len(args) == 3 else {}
+        kwargs = {"stop_requested": args[2]} if len(args) >= 3 else {}
+        if len(args) >= 4:
+            kwargs["lock_fd"] = args[3]
         tool["run_suite"](root, "quick", 0, 60.0, **kwargs)
 
 
@@ -206,10 +222,13 @@ main()
 """
 
 
-def test_mutation_sigterm_removes_snapshot_and_kills_child_group(
+@pytest.fixture
+def mutation_process(
     tmp_path: Path,
-) -> None:
-    """Terminate the actual runner with an injected file and a live child group."""
+) -> Iterator[tuple[subprocess.Popen[str], int, Path, Path]]:
+    """Start the real runner on a synthetic checkout with a live child group."""
+    if os.name != "posix":
+        pytest.skip("The mutation runner uses POSIX signals and file locking")
     repo = tmp_path / "repo"
     source = repo / "src/orcapod/__init__.py"
     source.parent.mkdir(parents=True)
@@ -269,13 +288,7 @@ def test_mutation_sigterm_removes_snapshot_and_kills_child_group(
                 .startswith(b"# injected\n")
             )
             os.killpg(group, 0)
-            runner.send_signal(signal.SIGTERM)
-            _, stderr = runner.communicate(timeout=10)
-            assert not root.exists(), "SIGTERM left a private snapshot behind"
-            with pytest.raises(ProcessLookupError):
-                os.killpg(group, 0)
-            group = None
-            assert runner.returncode == 128 + signal.SIGTERM, stderr
+            yield runner, group, root, repo / ".git/orcapod-mutation.lock"
         finally:
             if runner.poll() is None:
                 runner.kill()
@@ -284,6 +297,45 @@ def test_mutation_sigterm_removes_snapshot_and_kills_child_group(
                     os.killpg(group, signal.SIGKILL)
             if root is not None and root.exists():
                 shutil.rmtree(root)
+
+
+def test_mutation_sigterm_removes_snapshot_and_kills_child_group(
+    mutation_process: tuple[subprocess.Popen[str], int, Path, Path],
+) -> None:
+    """Terminate the runner along with its injected file and child process group."""
+    runner, group, root, _ = mutation_process
+    runner.send_signal(signal.SIGTERM)
+    _, stderr = runner.communicate(timeout=10)
+    assert not root.exists(), "SIGTERM left a private snapshot behind"
+    with pytest.raises(ProcessLookupError):
+        os.killpg(group, 0)
+    assert runner.returncode == 128 + signal.SIGTERM, stderr
+
+
+def test_mutation_child_holds_lock_after_parent_is_killed(
+    mutation_process: tuple[subprocess.Popen[str], int, Path, Path],
+) -> None:
+    """A second runner cannot acquire the lease while orphaned pytest is running."""
+    import fcntl
+
+    runner, group, _, lock_path = mutation_process
+    runner.kill()
+    assert runner.wait(timeout=10) == -signal.SIGKILL
+    os.killpg(group, 0)
+    with lock_path.open("a") as second_runner:
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(second_runner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.killpg(group, signal.SIGKILL)
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                fcntl.flock(second_runner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                assert time.monotonic() < deadline, (
+                    "pytest exited without releasing the lock"
+                )
+                time.sleep(0.01)
 
 
 def test_ci_uses_line_coverage_on_the_existing_workflow_jobs() -> None:
@@ -346,3 +398,128 @@ def test_quick_profile_change_is_recorded_in_the_changelog() -> None:
     fragment = ROOT / "changelog.d/ITL-1985.md"
     changelog = fragment if fragment.exists() else ROOT / "CHANGELOG.md"
     assert "Pull-request CI runs a quick behavior suite" in changelog.read_text()
+
+
+@pytest.mark.parametrize("selector", ["-k", "--deselect"])
+def test_locked_hash_contract_rejects_a_single_deselected_test(selector: str) -> None:
+    """A non-golden contract item is required even if its file still has tests."""
+    from tests.locked_hash_contract import HASH_DIRECTORY, HASH_FILES
+
+    target = "test_head_at_the_release_passes"
+    nodeid = f"tests/test_check_golden_tags.py::{target}"
+    args = ["-k", f"not {target}"] if selector == "-k" else [f"--deselect={nodeid}"]
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-n",
+            "0",
+            "--collect-only",
+            "-q",
+            "--locked-hash-contract",
+            HASH_DIRECTORY,
+            *sorted(HASH_FILES),
+            *args,
+        ],
+        cwd=ROOT,
+        env={**os.environ, "PYTEST_ADDOPTS": ""},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == pytest.ExitCode.USAGE_ERROR, (
+        result.stdout + result.stderr
+    )
+    assert "Incomplete locked hash contract" in result.stderr
+    assert f"deselected IDs=['{nodeid}']" in result.stderr
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_release_uses_locked_contract_only_when_checkout_registers_it(
+    registered: bool,
+) -> None:
+    """Execute the release step with old and new pytest option sets."""
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("The release workflow runs Bash")
+    release = (ROOT / ".github/workflows/release.yml").read_text()
+    step = release.split("      - name: Run tests\n", 1)[1].split(
+        "\n  license-check:", 1
+    )[0]
+    command = step.split("\n        run: ", 1)[1].rstrip()
+    script = dedent(command.removeprefix("|\n")).replace(
+        "${{ matrix.python-version }}", "3.13"
+    )
+    stub = """
+    uv() {
+        if [[ "${*: -1}" == "--help" ]]; then
+            printf '%s\n' "pytest help probed" >&2
+            printf '%s\n' "$PYTEST_HELP"
+        else
+            printf '%s\n' "$@"
+        fi
+    }
+    """
+    help_output = (
+        "  --locked-hash-contract  Require the full hash contract"
+        if registered
+        else "  -k EXPRESSION"
+    )
+    result = subprocess.run(
+        [bash, "-e", "-c", dedent(stub) + script],
+        env={**os.environ, "PYTEST_HELP": help_output, "RELEASE_PYTHON": "3.13"},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    assert result.stderr.strip() == "pytest help probed"
+    flags = ["--locked-hash-contract"] if registered else []
+    assert result.stdout.splitlines() == [
+        "run",
+        "--python",
+        "3.13",
+        "pytest",
+        "-n",
+        "logical",
+        *flags,
+        "-m",
+        "not postgres",
+        "--tb=short",
+        "-q",
+    ]
+
+
+def test_locked_hash_contract_rejects_a_partial_file_target() -> None:
+    """Selecting a single node cannot replace its contract file."""
+    from tests.locked_hash_contract import HASH_DIRECTORY, HASH_FILES
+
+    file = "tests/test_check_golden_tags.py"
+    node = f"{file}::test_head_at_the_release_passes"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-n",
+            "0",
+            "--collect-only",
+            "-q",
+            "--locked-hash-contract",
+            HASH_DIRECTORY,
+            *sorted(HASH_FILES - {file}),
+            node,
+        ],
+        cwd=ROOT,
+        env={**os.environ, "PYTEST_ADDOPTS": ""},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == pytest.ExitCode.USAGE_ERROR, (
+        result.stdout + result.stderr
+    )
+    assert f"partial contract targets=['{node}']" in result.stderr

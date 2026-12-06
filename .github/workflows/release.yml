@@ -98,7 +98,14 @@ jobs:
         # the closing summary by pytest's default -rfE.
         env:
           PYTHONFAULTHANDLER: "1"
-        run: uv run --python ${{ matrix.python-version }} pytest -n logical --locked-hash-contract -m "not postgres" --tb=short -q
+          RELEASE_PYTHON: ${{ matrix.python-version }}
+        run: |
+          pytest_help="$(uv run --python "$RELEASE_PYTHON" pytest --help)"
+          contract=()
+          if grep -Eq '^[[:space:]]+--locked-hash-contract([[:space:]]|$)' <<< "$pytest_help"; then
+            contract=(--locked-hash-contract)
+          fi
+          uv run --python "$RELEASE_PYTHON" pytest -n logical "${contract[@]}" -m "not postgres" --tb=short -q
 
   license-check:
     needs: [validate-branch]

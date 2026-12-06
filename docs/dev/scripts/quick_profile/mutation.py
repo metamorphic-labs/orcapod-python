@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import ast
-import fcntl
 import json
 import math
 import os
@@ -301,6 +300,7 @@ def run_suite(
     timeout: float,
     *,
     stop_requested: Callable[[], bool],
+    lock_fd: int,
     baseline: bool = False,
 ) -> dict[str, Any]:
     """Run one suite at a time and terminate the child group on interruption."""
@@ -352,6 +352,8 @@ def run_suite(
             stdout=log,
             stderr=subprocess.STDOUT,
             start_new_session=True,
+            # Keep the lease alive if the runner is killed before pytest exits.
+            pass_fds=(lock_fd,),
         )
         try:
             exit_code = wait_for_suite(proc, timeout, stop_requested)
@@ -429,6 +431,7 @@ def measure(
     args: argparse.Namespace,
     revision: str,
     stop_requested: Callable[[], bool],
+    lock_fd: int,
 ) -> None:
     """Measure the clean baselines, quick sample, and audited full results."""
     mutants, candidates, rejected = sample(root, args.seed, args.sample_size)
@@ -472,7 +475,12 @@ def measure(
         timeout = args.timeout_factor * report["baseline"][profile]["seconds"]
         with injected(root, mutant):
             return run_suite(
-                root, profile, args.workers, timeout, stop_requested=stop_requested
+                root,
+                profile,
+                args.workers,
+                timeout,
+                stop_requested=stop_requested,
+                lock_fd=lock_fd,
             )
 
     for profile in ("quick", "full"):
@@ -484,6 +492,7 @@ def measure(
                 args.workers,
                 args.baseline_timeout,
                 stop_requested=stop_requested,
+                lock_fd=lock_fd,
                 baseline=True,
             )
             checkpoint()
@@ -556,10 +565,12 @@ def main() -> None:
     args.report = args.report.resolve()
     revision = git(ROOT, "rev-parse", "--verify", f"{args.revision}^{{commit}}")
     common = (ROOT / git(ROOT, "rev-parse", "--git-common-dir")).resolve()
-    with (common / "orcapod-mutation.lock").open("w") as lock:
+    import fcntl
+
+    with (common / "orcapod-mutation.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with terminate_on_sigterm() as stop_requested, checkout(revision) as root:
-            measure(root, args, revision, stop_requested)
+            measure(root, args, revision, stop_requested, lock.fileno())
             if stop_requested():
                 raise SystemExit(128 + signal.SIGTERM)
 
