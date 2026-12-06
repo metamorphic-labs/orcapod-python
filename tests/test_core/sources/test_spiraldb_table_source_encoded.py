@@ -2639,6 +2639,7 @@ def test_interrupted_batch_records_prior_rows_if_an_end_observer_fails(
         """Record submission order and fail on the first row's end."""
 
         def on_data_end(self, label: str, tag: Any, *args: Any, **kwargs: Any) -> None:
+            """Observe queued records before failing during interruption cleanup."""
             if label == "pick":
                 row_id = tag.as_dict()["id"]
                 ended.append(row_id)
@@ -2680,6 +2681,7 @@ def test_an_interrupting_sync_end_observer_preserves_the_remaining_records(
         """Interrupt on the first row's only end notification."""
 
         def on_data_end(self, label: str, tag: Any, *args: Any, **kwargs: Any) -> None:
+            """Interrupt normal synchronous finalization at the first row's end."""
             super().__getattr__("on_data_end")(label, tag, *args, **kwargs)
             if label == "pick" and tag.as_dict()["id"] == 0:
                 raise original
@@ -2772,6 +2774,7 @@ def test_async_end_observer_precedes_pipeline_record_and_delivery(
     order: list[str] = []
     original = RuntimeError("end observer refused delivery")
     add_record = FunctionJobNode._add_pipeline_record  # pyright: ignore[reportPrivateUsage]
+    execute = FunctionJobNode.async_execute
 
     @function_pod(output_keys=("result", "count"))
     def reference(value: int) -> tuple[SpiralDBEntry, int]:
@@ -2791,20 +2794,44 @@ def test_async_end_observer_precedes_pipeline_record_and_delivery(
 
     def record(self: FunctionJobNode, tag: Any, *args: Any, **kwargs: Any) -> None:
         """Record pipeline submission for the producing node."""
+        add_record(self, tag, *args, **kwargs)
         if self.label == "produce":
             order.append("record")
-        add_record(self, tag, *args, **kwargs)
+
+    class TraceWriter:
+        """Trace the producer's outgoing channel without changing delivery."""
+
+        def __init__(self, writer: Any) -> None:
+            self.writer = writer
+
+        async def send(self, item: Any) -> None:
+            """Log the send even if the consumer has yet to resume."""
+            order.append("send")
+            await self.writer.send(item)
+
+        async def close(self) -> None:
+            """Forward closure to the real channel."""
+            await self.writer.close()
+
+    async def trace_output(
+        self: FunctionJobNode, input_channel: Any, output: Any, **kwargs: Any
+    ) -> None:
+        """Wrap only the producer's downstream writer."""
+        writer = TraceWriter(output) if self.label == "produce" else output
+        await execute(self, input_channel, writer, **kwargs)
 
     class Observer(_Events):
         """Record the producer's end and optionally stop its delivery."""
 
         def on_data_end(self, label: str, tag: Any, *args: Any, **kwargs: Any) -> None:
+            """Raise before the producer can send when the observer fails."""
             if label == "produce":
                 order.append("end")
                 if fails:
                     raise original
 
     monkeypatch.setattr(FunctionJobNode, "_add_pipeline_record", record)
+    monkeypatch.setattr(FunctionJobNode, "async_execute", trace_output)
     job = PipelineJob(
         name="delivery-order", database=DeltaTableDatabase(tmp_path / "db")
     )
@@ -2829,7 +2856,7 @@ def test_async_end_observer_precedes_pipeline_record_and_delivery(
         and (table := store.get_all_records(path)) is not None
     )
     assert committed == (0 if fails else 1)
-    assert order == (["end"] if fails else ["end", "record", "downstream"])
+    assert order == (["end"] if fails else ["end", "record", "send", "downstream"])
 
 
 def test_warm_instance_cache_survives_payload_failure(
@@ -3990,6 +4017,7 @@ def test_an_async_held_rows_terminal_event_uses_its_reported_input(
         def on_data_end(
             self, node: str, tag: Any, data: Any, *args: Any, **kwargs: Any
         ) -> None:
+            """Capture the projected function input passed to the row's end."""
             if node == "pick" and tag.as_dict()["id"] == 1:
                 seen["end"] = data.as_dict()
 
@@ -4193,7 +4221,9 @@ def test_a_sync_prefetch_teardown_failure_preserves_terminal_reports(
 def test_a_sync_observer_failure_ends_the_held_tail(
     stored: dict[str, Any], tmp_path: Path, callback: str
 ) -> None:
-    """Report each held row once, preserving the observer failure."""
+    """Report each held row once and keep computed records after an end failure."""
+    from orcapod.databases import DeltaTableDatabase
+
     entries = _entries(_table(_source()), "vector")
     if callback == "on_data_crash":
         entries[0] = _missing_reference(entries[0])
@@ -4227,6 +4257,17 @@ def test_a_sync_observer_failure_ends_the_held_tail(
         "2": ["data_crash"],
     }
     assert events.ends_last("pick")
+    if callback == "on_data_end":
+        # Reopen the store so only committed records can satisfy the assertion.
+        store = DeltaTableDatabase(tmp_path / "db")
+        (path,) = [
+            path
+            for path in store.list_table_paths()
+            if path[1] == "pick" and path[-1].startswith("pdb")
+        ]
+        table = store.get_all_records(path)
+        assert table is not None
+        assert sorted(_values(table, "id")) == [0, 1, 2]
 
 
 @pytest.mark.parametrize("first_failure", ["record", "missing"])

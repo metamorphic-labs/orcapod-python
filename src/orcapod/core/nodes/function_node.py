@@ -3402,20 +3402,23 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 ctx_obs.on_data_end(
                     node_label, row.tag, row.data, row.result, cached=row.cached
                 )
+
+            def emit_row(row: _HeldRow) -> None:
+                """Keep a row after its successful end report."""
                 emitted_entry_ids.append(row.instance_id)
                 if row.result is not None:
                     output.append((row.tag_out, row.result))
                 if not row.cached:
                     self._row_processed()
 
-            def record_interrupted_rows(
+            def record_remaining_rows(
                 tail: Sequence[_HeldRow], error: BaseException
             ) -> list[tuple[_HeldRow, SpiralDBEntryMissingError | None]]:
                 """Submit remaining records even if another row fails to record."""
                 recorded: list[tuple[_HeldRow, SpiralDBEntryMissingError | None]] = []
                 for row in tail:
                     with keep_run_error(
-                        error, "Recording an interrupted batch row", interrupted=True
+                        error, "Recording a held row after failure", interrupted=True
                     ):
                         recorded.append((row, record_row(row)))
                 return recorded
@@ -3434,16 +3437,27 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         row_error = record_row(row)
                         # A terminal callback that raises may have already reported.
                         reported = index + 1
-                        report_row(row, row_error)
+                        try:
+                            report_row(row, row_error)
+                        except Exception as exc:
+                            if row_error is None and error_policy == "continue":
+                                _ = record_remaining_rows(
+                                    rows[reported:], run_error_for(exc)
+                                )
+                            raise
+                        if row_error is None:
+                            emit_row(row)
                 else:
                     # Submit every deferred record before invoking any callbacks.
-                    for row, row_error in record_interrupted_rows(rows, interruption):
+                    for row, row_error in record_remaining_rows(rows, interruption):
                         with keep_run_error(
                             interruption,
                             "Reporting an interrupted batch row",
                             interrupted=True,
                         ):
                             report_row(row, row_error)
+                            if row_error is None:
+                                emit_row(row)
                 prefetch.close()
             except Exception as exc:
                 with keep_run_error(run_error_for(exc), "Closing the output prefetch"):
@@ -3453,7 +3467,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             except BaseException as exc:
                 # The records are still reachable here and prefetch is still active.
                 # An end callback may have interrupted after its row was submitted.
-                _ = record_interrupted_rows(rows[reported:], exc)
+                _ = record_remaining_rows(rows[reported:], exc)
                 with keep_run_error(
                     exc, "Closing the output prefetch", interrupted=True
                 ):
