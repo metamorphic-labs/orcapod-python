@@ -2372,10 +2372,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             )
             tag_schema = input_stream.output_schema(columns={"system_tags": True})[0]
             ctx_obs.on_node_start(node_label, node_hash, tag_schema=tag_schema)
-            inputs = self._input_entries(input_stream.iter_data())
-            _ = self.get_cached_results(
-                instance_ids=[eid for _, _, eid in inputs if isinstance(eid, bytes)]
-            )
+            with self._input_entries(input_stream.iter_data()) as (inputs, _):
+                _ = self.get_cached_results(
+                    instance_ids=[eid for _, _, eid in inputs if isinstance(eid, bytes)]
+                )
             for tag, data, entry_id in inputs:
                 if isinstance(entry_id, SpiralDBEntryMissingError):
                     # No input hash, so nothing stored can be its result.
@@ -2979,31 +2979,41 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         projected_inputs: dict[int, DataProtocol] = {}
         outputs_fetch = False
         try:
-            # Collect upstream entries and resolve their instance ids.
-            upstream_entries = self._input_entries(
-                input_stream.iter_data(),
-                stop_at_missing=error_policy == "fail_fast",
-                projected_inputs=(
-                    projected_inputs
-                    if fall_through_tags(self._function_pod)
+            # Keep the same prefetch active for instance IDs and for the projected
+            # inputs of rows that still need a result after the instance lookup.
+            with self._input_entries(
+                input_stream.iter_data(), stop_at_missing=error_policy == "fail_fast"
+            ) as (upstream_entries, prefetched):
+                instance_ids = [
+                    eid for _, _, eid in upstream_entries if isinstance(eid, bytes)
+                ]
+                # The in-memory cache also holds None outputs, which are cache hits.
+                _ = self.get_cached_results(instance_ids=instance_ids)
+                if (
+                    prefetched
                     and (
                         self._cached_function_pod is not None
                         or self._node_config.is_result_ephemeral
                     )
-                    else None
-                ),
-            )
-            instance_ids = [
-                eid for _, _, eid in upstream_entries if isinstance(eid, bytes)
-            ]
-
-            # Hot-load any already-computed results from DB into _cached_output_datas.
-            # get_cached_results() is called for its side effect (populating the
-            # in-memory cache); the returned dict is intentionally discarded here so
-            # that the per-data cache-hit check below uses _cached_output_datas
-            # directly — which includes None-output entries (function returned None)
-            # and prevents spurious recomputation of already-processed data.
-            self.get_cached_results(instance_ids=instance_ids)
+                    and fall_through_tags(self._function_pod)
+                ):
+                    for index, (tag, data, eid) in enumerate(upstream_entries):
+                        if isinstance(eid, SpiralDBEntryMissingError) or isinstance(
+                            data, EmptyData
+                        ):
+                            continue
+                        cached = self._cached_output_datas.get(eid)
+                        if cached is not None and not isinstance(cached[1], EmptyData):
+                            continue
+                        try:
+                            projected_inputs[id(data)] = self._prefetch_function_input(
+                                data
+                            )
+                        except SpiralDBEntryMissingError as exc:
+                            upstream_entries[index] = (tag, data, exc)
+                            if error_policy == "fail_fast":
+                                del upstream_entries[index + 1 :]
+                                break
 
             # Instance ids of the inputs that gave a row (a cache hit or a
             # successful computation), one per input: the node's rows afterwards.
@@ -3348,10 +3358,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     )
             end_node(run_error)
 
-        def finish() -> None:
+        def finish(interruption: BaseException | None = None) -> None:
             """Fetch the held results' references together, then record, end and
             emit the held rows in order."""
-            nonlocal failed, held_processed
+            nonlocal held_processed
             pending = self._deferred_records or []
             self._deferred_records = []
             rows = list(held)
@@ -3361,6 +3371,43 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             # The instances whose held result names a missing entry, with the error.
             missing: dict[bytes, SpiralDBEntryMissingError] = {}
             reported = 0
+
+            def record_row(row: _HeldRow) -> SpiralDBEntryMissingError | None:
+                if row.record is None:
+                    return missing.get(row.instance_id)
+                deferred = pending[row.record]
+                try:
+                    deferred.record(
+                        output_data_hash=deferred.output_data.content_hash()
+                    )
+                except SpiralDBEntryMissingError as exc:
+                    # A repeat of this input fails with the same error.
+                    missing[row.instance_id] = exc
+                    return exc
+                except OrcapodDatabaseError as exc:
+                    with keep_run_error(run_error_for(exc), "Adding row context"):
+                        exc.add_context(node_label=node_label, tag=row.tag.as_dict())
+                    raise
+                self._cache_output_data(row.instance_id, row.tag_out, row.result)
+                return None
+
+            def report_row(
+                row: _HeldRow, row_error: SpiralDBEntryMissingError | None
+            ) -> None:
+                nonlocal failed
+                if row_error is not None:
+                    crash(row.tag, row.data, row_error)
+                    failed += 1
+                    return
+                ctx_obs.on_data_end(
+                    node_label, row.tag, row.data, row.result, cached=row.cached
+                )
+                emitted_entry_ids.append(row.instance_id)
+                if row.result is not None:
+                    output.append((row.tag_out, row.result))
+                if not row.cached:
+                    self._row_processed()
+
             prefetch = contextlib.ExitStack()
             try:
                 _ = prefetch.enter_context(
@@ -3370,44 +3417,31 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         self.data_context.semantic_hasher,
                     )
                 )
-                for index, row in enumerate(rows):
-                    row_error = missing.get(row.instance_id)
-                    if row.record is not None:
-                        deferred = pending[row.record]
-                        try:
-                            deferred.record(
-                                output_data_hash=deferred.output_data.content_hash()
-                            )
-                        except SpiralDBEntryMissingError as exc:
-                            # A repeat of this input fails with the same error.
-                            missing[row.instance_id] = exc
-                            row_error = exc
-                        except OrcapodDatabaseError as exc:
-                            with keep_run_error(
-                                run_error_for(exc), "Adding row context"
-                            ):
-                                exc.add_context(
-                                    node_label=node_label, tag=row.tag.as_dict()
-                                )
-                            raise
-                        else:
-                            self._cache_output_data(
-                                row.instance_id, row.tag_out, row.result
-                            )
-                    # A terminal callback that raises may have already reported.
-                    reported = index + 1
-                    if row_error is not None:
-                        crash(row.tag, row.data, row_error)
-                        failed += 1
-                        continue
-                    ctx_obs.on_data_end(
-                        node_label, row.tag, row.data, row.result, cached=row.cached
-                    )
-                    emitted_entry_ids.append(row.instance_id)
-                    if row.result is not None:
-                        output.append((row.tag_out, row.result))
-                    if not row.cached:
-                        self._row_processed()
+                if interruption is None:
+                    for index, row in enumerate(rows):
+                        row_error = record_row(row)
+                        # A terminal callback that raises may have already reported.
+                        reported = index + 1
+                        report_row(row, row_error)
+                else:
+                    # Submit every deferred record before invoking any callbacks.
+                    recorded: list[
+                        tuple[_HeldRow, SpiralDBEntryMissingError | None]
+                    ] = []
+                    for row in rows:
+                        with keep_run_error(
+                            interruption,
+                            "Recording an interrupted batch row",
+                            interrupted=True,
+                        ):
+                            recorded.append((row, record_row(row)))
+                    for row, row_error in recorded:
+                        with keep_run_error(
+                            interruption,
+                            "Reporting an interrupted batch row",
+                            interrupted=True,
+                        ):
+                            report_row(row, row_error)
                 prefetch.close()
             except Exception as exc:
                 with keep_run_error(run_error_for(exc), "Closing the output prefetch"):
@@ -3517,8 +3551,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             raise
         except BaseException as exc:
             if held:
-                with keep_run_error(exc, "Finishing the interrupted batch"):
-                    finish()
+                with keep_run_error(
+                    exc, "Finishing the interrupted batch", interrupted=True
+                ):
+                    finish(interruption=exc)
             raise
         finally:
             self._deferred_records = None
@@ -3895,14 +3931,19 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             )
         )
 
+    @contextlib.contextmanager
     def _input_entries(
         self,
         rows: Iterable[tuple[TagProtocol, DataProtocol]],
         *,
         stop_at_missing: bool = False,
-        projected_inputs: dict[int, DataProtocol] | None = None,
-    ) -> list[tuple[TagProtocol, DataProtocol, bytes | SpiralDBEntryMissingError]]:
-        """Return each input row with its instance id, in input order.
+    ) -> Iterator[
+        tuple[
+            list[tuple[TagProtocol, DataProtocol, bytes | SpiralDBEntryMissingError]],
+            bool,
+        ]
+    ]:
+        """Yield the inputs with their instance IDs and whether prefetch is active.
 
         Decided from the first row with a payload, as the async router decides: when
         its hash fetches (``_inputs_fetch``), the rest of the input is read first,
@@ -3931,25 +3972,25 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         pairs.extend(rows)
                     except Exception as exc:
                         read_error = exc
-                    ids = self._instance_ids_of(
-                        pairs,
-                        stop_at_missing=stop_at_missing,
-                        projected_inputs=projected_inputs,
-                    )
-                    entries += [
-                        (pair_tag, pair_data, eid)
-                        for (pair_tag, pair_data), eid in zip(
-                            pairs[: len(ids)], ids, strict=True
+                    with self._prefetched_inputs([data for _, data in pairs]):
+                        ids = self._instance_ids_of(
+                            pairs, stop_at_missing=stop_at_missing
                         )
-                    ]
-                    stopped = stop_at_missing and any(
-                        isinstance(eid, SpiralDBEntryMissingError) for eid in ids
-                    )
-                    if read_error is not None and not stopped:
-                        raise read_error
-                    return entries
+                        entries += [
+                            (pair_tag, pair_data, eid)
+                            for (pair_tag, pair_data), eid in zip(
+                                pairs[: len(ids)], ids, strict=True
+                            )
+                        ]
+                        stopped = stop_at_missing and any(
+                            isinstance(eid, SpiralDBEntryMissingError) for eid in ids
+                        )
+                        if read_error is not None and not stopped:
+                            raise read_error
+                        yield entries, True
+                    return
             entries.append((tag, data, self.compute_instance_id(tag, data)))
-        return entries
+        yield entries, False
 
     async def _input_entries_of_channel(
         self, rows: ReadableChannel[tuple[TagProtocol, DataProtocol]]
@@ -3967,12 +4008,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 pairs.append((tag, data))
             else:
                 entries.append((tag, data, self.compute_instance_id(tag, data)))
-        entries += [
-            (tag, data, eid)
-            for (tag, data), eid in zip(
-                pairs, self._instance_ids_of(pairs), strict=True
-            )
-        ]
+        with self._prefetched_inputs([data for _, data in pairs]):
+            entries += [
+                (tag, data, eid)
+                for (tag, data), eid in zip(
+                    pairs, self._instance_ids_of(pairs), strict=True
+                )
+            ]
         return entries
 
     def _instance_ids_of(
@@ -3980,9 +4022,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         pairs: Sequence[tuple[TagProtocol, DataProtocol]],
         *,
         stop_at_missing: bool = False,
-        projected_inputs: dict[int, DataProtocol] | None = None,
     ) -> list[bytes | SpiralDBEntryMissingError]:
-        """Return each row's instance id, its entries fetched together first.
+        """Return each row's instance ID within the caller's prefetch scope.
 
         A row that names a SpiralDB entry its table version does not hold has no input
         hash: its place holds the ``SpiralDBEntryMissingError``, which the caller treats
@@ -3991,17 +4032,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         missing entry: no later row is hashed.
         """
         ids: list[bytes | SpiralDBEntryMissingError] = []
-        with self._prefetched_inputs([data for _, data in pairs]):
-            for tag, data in pairs:
-                try:
-                    instance_id = self.compute_instance_id(tag, data)
-                    if projected_inputs is not None and not isinstance(data, EmptyData):
-                        projected_inputs[id(data)] = self._prefetch_function_input(data)
-                    ids.append(instance_id)
-                except SpiralDBEntryMissingError as exc:
-                    ids.append(exc)
-                    if stop_at_missing:
-                        break
+        for tag, data in pairs:
+            try:
+                ids.append(self.compute_instance_id(tag, data))
+            except SpiralDBEntryMissingError as exc:
+                ids.append(exc)
+                if stop_at_missing:
+                    break
         return ids
 
     def _prefetch_function_input(self, data: DataProtocol) -> DataProtocol:

@@ -21,7 +21,7 @@ import os
 import warnings
 from pathlib import Path
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, Never
 
 import pyarrow as pa
 import pytest
@@ -2597,6 +2597,102 @@ def test_an_interrupted_output_batch_keeps_earlier_pipeline_records(
     table = store.get_all_records(path)
     assert table is not None
     assert sorted(_values(table, "id")) == [0, 1]
+
+
+@pytest.mark.parametrize("observer_error", [RuntimeError, KeyboardInterrupt])
+def test_interrupted_batch_records_prior_rows_if_an_end_observer_fails(
+    stored: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    observer_error: type[BaseException],
+) -> None:
+    from orcapod.core.nodes.function_node import FunctionJobNode
+    from orcapod.databases import DeltaTableDatabase
+
+    entries = _entries(_table(_source()), "vector")
+    job = _picking_job(tmp_path, entries, [])
+    process = FunctionJobNode._process_data_internal  # pyright: ignore[reportPrivateUsage]
+    write = FunctionJobNode._write_pipeline_record  # pyright: ignore[reportPrivateUsage]
+    original = KeyboardInterrupt("third row interrupted")
+    ended: list[int] = []
+    written: list[int] = []
+    writes_seen_at_end: list[list[int]] = []
+
+    def interrupt(self: Any, tag: Any, data: Any, **kwargs: Any) -> Any:
+        if tag.as_dict()["id"] == 2:
+            raise original
+        return process(self, tag, data, **kwargs)
+
+    def record(self: FunctionJobNode, key: bytes, table: pa.Table, *args: Any) -> None:
+        write(self, key, table, *args)
+        written.extend(_values(table, "id"))
+
+    class Observer(_Events):
+        def on_data_end(self, label: str, tag: Any, *args: Any, **kwargs: Any) -> None:
+            if label == "pick":
+                row_id = tag.as_dict()["id"]
+                ended.append(row_id)
+                writes_seen_at_end.append(written.copy())
+                if row_id == 0:
+                    raise observer_error("observer failed during cleanup")
+
+    monkeypatch.setattr(FunctionJobNode, "_process_data_internal", interrupt)
+    monkeypatch.setattr(FunctionJobNode, "_write_pipeline_record", record)
+    with pytest.raises(KeyboardInterrupt) as raised:
+        job.run(commit_every_rows=10, observer=Observer())
+    assert raised.value is original
+    store = DeltaTableDatabase(tmp_path / "db")
+    (path,) = [
+        p
+        for p in store.list_table_paths()
+        if p[1] == "pick" and p[-1].startswith("pdb")
+    ]
+    table = store.get_all_records(path)
+    assert table is not None
+    assert sorted(_values(table, "id")) == [0, 1]
+    assert ended == [0, 1]
+    assert writes_seen_at_end == [[0, 1], [0, 1]]
+    assert any("observer failed during cleanup" in note for note in original.__notes__)
+
+
+def test_warm_instance_cache_survives_payload_failure(
+    stored: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from orcapod import PipelineJob
+    from orcapod.core.sources import spiraldb_entries
+    from orcapod.databases import DeltaTableDatabase
+    from orcapod.sources import DictSource
+
+    calls: list[str] = []
+    entries = _entries(_table(_source()), "vector")
+    rows: Any = [{"id": i, "vector": entry} for i, entry in enumerate(entries)]
+    source = DictSource(rows, tag_columns=["id"], source_id="warm")
+
+    @function_pod(output_keys="key")
+    def use(vector: SpiralDBEntry) -> str:
+        calls.append(vector.key)
+        return vector.key
+
+    job = PipelineJob(name="warm", database=DeltaTableDatabase(tmp_path / "db"))
+    with job:
+        use.pod(source, label="use")
+    node = job.nodes["use"]
+    held = list(source.iter_data())
+    monkeypatch.setattr(spiraldb_entries, "sign_in_scope", lambda: None)
+    first = node.execute(source).as_table()
+    assert first.num_rows == 3
+    assert all(
+        data is pair[1]
+        for (_, data), pair in zip(held, source.iter_data(), strict=True)
+    )
+
+    def unavailable(*args: Any, **kwargs: Any) -> Never:
+        raise RuntimeError("entry service unavailable")
+
+    monkeypatch.setattr(spiraldb_entries, "scan_keys", unavailable)
+    node.clear_cache()
+    assert node.execute(source).as_table().equals(first)
+    assert len(calls) == 3
 
 
 @pytest.mark.parametrize("orchestrator", ["sync", "async"])

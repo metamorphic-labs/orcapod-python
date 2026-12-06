@@ -98,7 +98,9 @@ def keep_database_error(
 
 
 @contextmanager
-def keep_run_error(run_error: BaseException, during: str) -> Iterator[None]:
+def keep_run_error(
+    run_error: BaseException, during: str, *, interrupted: bool = False
+) -> Iterator[None]:
     """Run a cleanup callback so that it cannot replace the run's own error.
 
     Used while a failed run reports its held rows' crashes before the node's end: an
@@ -111,13 +113,17 @@ def keep_run_error(run_error: BaseException, during: str) -> Iterator[None]:
     Args:
         run_error: The error the run failed with, which the caller re-raises.
         during: What the block runs, for the log and the note.
+        interrupted: Also preserve an interruption against another
+            ``BaseException`` during its cleanup.
 
     Yields:
         Nothing; the block runs inside the context.
     """
     try:
         yield
-    except Exception as failure:
+    except BaseException as failure:
+        if not interrupted and not isinstance(failure, Exception):
+            raise
         logger.warning(
             "%s raised while a failed run was reporting its end; the run's own "
             + "error is raised instead: %s",
