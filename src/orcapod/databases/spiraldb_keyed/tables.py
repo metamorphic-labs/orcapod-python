@@ -1,12 +1,14 @@
 """The tables of a writable SpiralDB database, one dataset's (ITL-1840).
 
 What ``ConnectorArrowDatabase`` does with the tables of a writable SpiralDB database,
-``SpiralDBConnector(..., writable=True)`` (public and provisional in 0.4.0, ITL-1844).
+``SpiralDBKeyedConnector(..., writable=True)`` (public and provisional in 0.4.0, ITL-1844).
 The design is ``docs/dev/specs/itl-1446-round2-spiral-sdk.md`` (PR 588), section 2,
 carried from PR 595 onto ``main``'s database structure.
 
-- A table's name is computed from its full record path (``spiral_database_identity``); a
-  table is found by opening that name, never by listing.
+- A table's name is computed from its full record path (``spiraldb_keyed.identity``); a
+  table is found by opening that name. In a write scope, a name the run's listing of
+  the dataset does not show is absent without an open (ITL-1899): the listing is updated
+  as the run creates and writes tables.
 - Its metadata holds its identity record and its manifest (``spiral_database_codec``):
 the record
   path, layout, data context, and the logical schema with the stored names. They are
@@ -26,12 +28,20 @@ the
   metadata of each candidate (cached by table id): that is how stale layouts are found
   (ITL-954).
 
-One writer at a time (ITL-1844): every write needs the dataset's writer lease
-(``spiraldb_lease``), handed in by the run that holds it (``spiraldb_write_scope``) and
-checked at the first write; every write with no attached lease is refused
-(``SpiralDBLeaseRequiredError``) before anything is created or written. A first write
-still re-reads the table just before recording it and never overwrites what that read
-shows.
+One writer process per dataset is assumed (ITL-1899), not checked: every write happens
+inside a scope of the dataset (``spiraldb_keyed.write_scope``), a job run's or, for a write
+outside a run, one of its own for that call, and at most one scope of a dataset is open
+in a process. The scope's ``WriteLock`` (``write_lock``; a no-op by default) is acquired
+at its first create or append. A first write still re-reads the table just before
+recording it and never overwrites what that read shows, unless this write's own
+exclusive create made the table.
+
+With one writer, nothing but the scope writes the dataset, so what it read is kept for
+the scope and shared by its connectors (``RunState``, ITL-1899): what each table holding
+rows records, the id each name resolved to, the keys each table holds, and the rows of a
+whole read of a table until an append to it starts. A table holding rows whose record is
+known is opened by id only when a call needs the service (``_LazySnapshot``). All of it is
+forgotten when the scope ends.
 """
 
 from __future__ import annotations
@@ -40,17 +50,18 @@ import logging
 import threading
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from dataclasses import dataclass, field
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
 from typing import Any, Protocol, cast
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
 import orcapod.databases.spiral_database_codec as codec
-import orcapod.databases.spiral_database_identity as identity
-from orcapod.databases.spiral_database_identity import SpiralTableCollisionError
+import orcapod.databases.spiraldb_keyed.identity as identity
+from orcapod.databases.spiraldb_keyed.identity import SpiralTableCollisionError
 from orcapod.databases.store_table_names import require_store_path_domain
-from orcapod.errors import InputValidationError, SpiralDBLeaseRequiredError
+from orcapod.errors import InputValidationError, SpiralDBWritePermissionError
 from orcapod.logical_types.canonical_form import (
     EXTENSION_METADATA_KEY,
     EXTENSION_NAME_KEY,
@@ -68,50 +79,134 @@ _HOLDS_ROWS = "orcapod.holds_rows"
 logger = logging.getLogger(__name__)
 
 
+def _sdk_error_message(error: BaseException) -> str | None:
+    """Read a message for classification without masking the SDK error."""
+    try:
+        return str(error)
+    except Exception:  # noqa: BLE001  # an unprintable error cannot be classified
+        return None
+
+
 @dataclass
 class _Catalog:
-    """One run's view of a dataset, updated as the run writes new tables."""
+    """One run's view of a dataset, updated as the run creates and writes tables.
+
+    Attributes:
+        names: The listed tables' names by table id.
+        records: The record of each listed table that holds rows, and the table format
+            it names, by table id.
+        metadata: The metadata read from each listed table of this format that holds
+            rows, by table id: what it records never changes once it holds rows.
+    """
 
     names: dict[str, str]
     records: dict[str, tuple[identity.TableRecord, str]] = field(default_factory=dict)
+    metadata: dict[str, dict[str, bytes]] = field(default_factory=dict)
+    _listed: set[str] = field(init=False, default_factory=set)
+
+    def __post_init__(self) -> None:
+        self._listed.update(self.names.values())
+
+    def add(self, table_id: str, table_name: str) -> None:
+        """List a table the run created or wrote (kept when listed already)."""
+        if table_id not in self.names:
+            self.names[table_id] = table_name
+            self._listed.add(table_name)
+
+    def shows_absent(self, table_name: str) -> bool:
+        """Whether no listed table has this name."""
+        return table_name not in self._listed
 
 
-@dataclass
-class WriterLease:
-    """A run's state for one dataset, shared by the dataset's connectors under the
-    lease: the lease verification, the key index and the catalog.
+KEPT_ROWS_BUDGET_BYTES = 256 * 1024 * 1024
+"""The most bytes (``pa.Table.nbytes``) of whole reads a scope keeps (ITL-1899): a read that does not fit is not kept, and the oldest kept reads are dropped
+to make room. A dropped read is read again from the service when needed, so the budget
+changes no result, only how often a table is read."""
 
-    Every connector of the dataset that the run attached the lease to reads and
-    updates the key index and the catalog under ``lock``, from whichever thread it
-    is called on: a write from any thread under the run's lease is seen by every
-    later lookup of the run.
+
+active_run_states: ContextVar[frozenset[RunState]] = ContextVar(
+    "spiraldb_active_run_states", default=frozenset()
+)
+"""The write scopes visible to work in the current execution context."""
+
+
+@dataclass(eq=False)
+class RunState:
+    """A scope's state for one dataset (``spiraldb_keyed.write_scope``), shared by the
+    dataset's connectors in the scope: the write lock's acquisition, the key index, the
+    catalog and the kept reads. It holds only while the scope's process is the
+    dataset's one writer (the single-writer assumption, ITL-1899).
+
+    Every connector the scope attached it to reads and updates it under ``lock``, from
+    whichever thread it is called on: a write from any thread in the scope is seen by
+    every later lookup of the scope.
 
     Attributes:
-        verify: Verifies the lease on its first use.
+        acquire_lock: Acquires the scope's write lock, on first use only.
         lock: Guards the key index and the catalog, and serializes writes.
-        keys_by_table: The keys each table holds, by table id: filled from a snapshot
-            taken under ``lock`` and updated by every committed append.
+        keys_by_table: The keys each table holds, by table id. A first append keeps
+            its Arrow key column. The first lookup builds a set from that column,
+            kept rows or a current snapshot. Later appends update the set.
         table_ids: The id of the table under each name that ``holds_record_id`` has
             looked up, ``None`` for a name that held no rows then: updated by every
             committed append, forgotten by a failed one.
-        catalog: The dataset's listing, taken at the first listing of the run and
-            updated by every committed append; a failed append lists its table
-            unjudged, since it may hold rows; ``None`` until then.
+        catalog: The dataset's listing, loaded on first use and updated by every
+            committed append. A failed append lists its table unjudged since it may
+            hold rows. The catalog is ``None`` until a listing succeeds.
+        catalog_attempted: Whether a listing has already been attempted in the scope.
         commits: Counts every append's start and its end (odd while one is in
             flight): a snapshot opened at an even count equal to the count now holds
-            every append the lease's connectors made.
+            every append the scope's connectors made.
+        rows_by_table: The stored rows of each table a read of the run read whole
+            (oldest first, within ``KEPT_ROWS_BUDGET_BYTES``),
+            by table id, as the service returned them: kept only from a snapshot that
+            held every append of the run, and dropped when an append to the table
+            starts (ITL-1899), so a read from here is what a fresh read would give.
+        found_by_id: What each table holding rows records, by table id, shared by
+            the scope's connectors (a table's key, record and manifest never change once
+            it holds rows).
+        ids_by_name: The table id each name was resolved to in the run.
     """
 
-    verify: Callable[[], None]
+    acquire_lock: Callable[[], None]
     lock: threading.RLock = field(default_factory=threading.RLock)
-    keys_by_table: dict[str, set[bytes]] = field(default_factory=dict)
+    keys_by_table: dict[str, set[bytes] | pa.ChunkedArray[Any]] = field(
+        default_factory=dict
+    )
     table_ids: dict[str, str | None] = field(default_factory=dict)
     catalog: _Catalog | None = None
+    catalog_attempted: bool = False
     commits: int = 0
+    rows_by_table: dict[str, pa.Table] = field(default_factory=dict)
+    found_by_id: dict[str, _Found] = field(default_factory=dict)
+    ids_by_name: dict[str, str] = field(default_factory=dict)
 
-    def __call__(self) -> None:
-        """Verify the writer lease on first use."""
-        self.verify()
+    def get_catalog(
+        self, listing: Callable[[], dict[str, str]], *, required: bool = False
+    ) -> _Catalog | None:
+        """List tables on first use. An explicit listing can retry a failed preload."""
+        with self.lock:
+            if self.catalog is None and (required or not self.catalog_attempted):
+                self.catalog_attempted = True
+                try:
+                    self.catalog = _Catalog(listing())
+                except Exception:  # noqa: BLE001  # ordinary lookups can fall back to a name
+                    if required:
+                        raise
+            return self.catalog
+
+    def forget_reads(self) -> None:
+        """Forget everything the scope read (``RunState`` attributes): the key index,
+        the catalog, the rows read and what the tables record."""
+        with self.lock:
+            self.keys_by_table.clear()
+            self.table_ids.clear()
+            self.catalog = None
+            self.catalog_attempted = False
+            self.commits = 0
+            self.rows_by_table.clear()
+            self.found_by_id.clear()
+            self.ids_by_name.clear()
 
 
 class _Scan(Protocol):
@@ -187,6 +282,67 @@ class _Opened:
     table: _KeyedTable
 
 
+class _LazySnapshot:
+    """A table resolved to its id, opened by id at its first use (ITL-1899).
+
+    Used in a write scope for a table that holds rows and whose record is known:
+    an operation that answers from the run's key index or rows read opens nothing. A
+    snapshot opened at its first use is at least as recent as one opened when the table
+    was judged, so it holds every append the judgment's snapshot held.
+
+    Args:
+        table_id: The table's id.
+        open_by_id: Opens a table by id.
+    """
+
+    def __init__(self, table_id: str, open_by_id: Callable[[str], _KeyedTable]) -> None:
+        self._table_id: str = table_id
+        self._open_by_id: Callable[[str], _KeyedTable] = open_by_id
+        self._opened: _KeyedTable | None = None
+
+    def open(self) -> _KeyedTable:
+        """Return the SDK snapshot, opening it by ID on first use."""
+        if self._opened is None:
+            self._opened = self._open_by_id(self._table_id)
+        return self._opened
+
+    @property
+    def resource_id(self) -> str:
+        """Return the known table ID without opening the snapshot."""
+        return self._table_id
+
+    @property
+    def key_columns(self) -> tuple[str, ...]:
+        """Return the key columns, opening the snapshot on first use."""
+        return self.open().key_columns
+
+    def schema(self) -> pa.Schema:
+        """Return the schema, opening the snapshot on first use."""
+        return self.open().schema()
+
+    def get_metadata(self) -> dict[str, bytes]:
+        """The table's metadata entries, as stored."""
+        return self.open().get_metadata()
+
+    def set_metadata(self, metadata: dict[str, bytes]) -> None:
+        """Record metadata entries (an upsert of the given keys)."""
+        self.open().set_metadata(metadata)
+
+    def scan(
+        self,
+        columns: list[str] | None = None,
+        *,
+        filter: Any = None,  # pyright: ignore[reportExplicitAny]  # an SDK expression
+        limit: int | None = None,
+    ) -> _Scan:
+        """A read of the snapshot (``_KeyedTable.scan``)."""
+        return self.open().scan(columns, filter=filter, limit=limit)
+
+    def append(self, data: pa.Table) -> _KeyedTable:
+        """Write rows (``_KeyedTable.append``)."""
+        return self.open().append(data)
+
+
 _Seen = tuple[str, object]
 """What a table recorded when judged: ``("none", None)``, ``("manifest", manifest)``, or
 ``("unreadable", header bytes)`` for a manifest that cannot be decoded (never equal to
@@ -225,9 +381,12 @@ class SpiralDBTables:
         dataset: The dataset.
         open_table: Opens a keyed table by name; ``None`` when there is none.
         open_table_by_id: Opens a keyed table by its id.
-        create_table: Creates a keyed table in the dataset, by name and key schema.
+        create_table: Creates a keyed table in the dataset, by name and key schema,
+            and returns it.
         list_tables: Lists the dataset's keyed tables: names by table id.
         service_call: A context that notes on a failing SDK call what it was doing.
+        one_call_scope: Opens a scope for a direct write. Pass ``True`` to join the
+            enclosing invocation's scope when it has one.
     """
 
     def __init__(
@@ -237,18 +396,23 @@ class SpiralDBTables:
         dataset: str,
         open_table: Callable[[str], _KeyedTable | None],
         open_table_by_id: Callable[[str], _KeyedTable],
-        create_table: Callable[[str, pa.Schema], object],
+        create_table: Callable[[str, pa.Schema], _KeyedTable],
         list_tables: Callable[[], dict[str, str]],
         service_call: Callable[[str], AbstractContextManager[None]],
+        one_call_scope: Callable[[bool], AbstractContextManager[None]],
     ) -> None:
         self._sdk: Any = sdk  # pyright: ignore[reportExplicitAny]
         self._project_id: str = project_id
         self._dataset: str = dataset
         self._open_table: Callable[[str], _KeyedTable | None] = open_table
         self._open_table_by_id: Callable[[str], _KeyedTable] = open_table_by_id
-        self._create_table: Callable[[str, pa.Schema], object] = create_table
+        self._create_table: Callable[[str, pa.Schema], _KeyedTable] = create_table
         self._list_tables: Callable[[], dict[str, str]] = list_tables
         self._service_call: Callable[[str], AbstractContextManager[None]] = service_call
+        # Opens a scope of these tables alone, for a write outside a run.
+        self._one_call_scope: Callable[[bool], AbstractContextManager[None]] = (
+            one_call_scope
+        )
         self._paths: dict[str, tuple[str, ...]] = {}
         self._ids_by_name: dict[str, str] = {}
         # What a table that holds rows records, by its id: a table's key, record and
@@ -263,9 +427,9 @@ class SpiralDBTables:
         # can change what this one judged (a table with no rows stays one, and what it
         # recorded stays what its first write compares with).
         self._now: threading.local = threading.local()
-        # The check of the writer lease a run holds for this dataset
-        # (``spiraldb_write_scope``); ``None`` when no run holds one.
-        self._lease_check: WriterLease | None = None
+        # The state of the scope these tables are written in
+        # (``spiraldb_keyed.write_scope``); ``None`` outside one.
+        self._attached_run: RunState | None = None
 
     key_column: str = codec.KEY_COLUMN
     """The key column of every database table."""
@@ -447,25 +611,25 @@ class SpiralDBTables:
             _ = commits.pop(table_name, None)
 
     def _commits_now(self) -> dict[str, int | None] | None:
-        """The lease's commit count when each name was judged in this thread's
-        operation (``WriterLease.commits``); ``None`` outside one."""
+        """The run's commit count when each name was judged in this thread's
+        operation (``RunState.commits``); ``None`` outside one."""
         return cast("dict[str, int | None] | None", getattr(self._now, "commits", None))
 
     def _snapshot_is_current(self, table_name: str) -> bool:
         """Whether the snapshot this operation holds for a name was opened after every
-        append the lease's connectors have made (called under the lease's lock).
+        append the scope's connectors have made (called under the scope's lock).
 
         Args:
             table_name: A name this operation judged.
         """
-        lease = self._lease_check
+        run = self._run_state
         commits = self._commits_now()
         opened_at = None if commits is None else commits.get(table_name)
         return (
-            lease is not None
+            run is not None
             and opened_at is not None
             and opened_at % 2 == 0
-            and opened_at == lease.commits
+            and opened_at == run.commits
         )
 
     # ── finding a table ──────────────────────────────────────────────────────
@@ -484,7 +648,7 @@ class SpiralDBTables:
         judgment = self._judgment(table_name)
         return judgment if isinstance(judgment, _Opened) else None
 
-    def _judgment(self, table_name: str) -> _Judgment:
+    def _judgment(self, table_name: str, *, refresh: bool = False) -> _Judgment:
         """What the name holds now: a table with rows of this path, a table with none
         (``_New``, with what it recorded), or no table (``None``).
 
@@ -493,6 +657,7 @@ class SpiralDBTables:
 
         Args:
             table_name: A name ``table_name`` returned.
+            refresh: Judge the name independently of the current operation's snapshots.
 
         Returns:
             The judgment.
@@ -501,12 +666,14 @@ class SpiralDBTables:
             SpiralTableCollisionError: If the table's key is not the database's, it
                 records another path or format, or it holds rows without a manifest.
         """
-        judged = self._judged_now()
+        judged = None if refresh else self._judged_now()
         if judged is not None and table_name in judged:
             return judged[table_name]
-        lease = self._lease_check
+        run = self._run_state
+        if run is not None:
+            _ = run.get_catalog(self._list_dataset)
         # Read before the snapshot is opened (``_snapshot_is_current``).
-        commits_before = None if lease is None else lease.commits
+        commits_before = None if run is None else run.commits
         with self._about(table_name):
             judgment = self._judge_table(table_name, self._path_of(table_name))
         if judged is not None:
@@ -526,24 +693,39 @@ class SpiralDBTables:
         Returns:
             The judgment.
         """
+        run = self._run_state
+        resolved = self._resolved_id(table_name)
+        if run is not None and resolved is not None:
+            known = self._known(resolved)
+            if known is not None and known.record.path == path:
+                # With one writer nothing but the scope writes it: opened when used.
+                return _Opened(known, _LazySnapshot(resolved, self._open_table_by_id))
         table = self._open_snapshot(table_name)
         if table is None:
             return None
         table_id = str(table.resource_id)
-        known = self._found_by_id.get(table_id)
+        known = self._known(table_id)
         if known is not None and known.record.path == path:
-            self._ids_by_name[table_name] = table_id
+            self._resolve(table_name, table_id)
             return _Opened(known, table)
         _require_key(table, self._service_call)
-        with self._service_call("read the metadata of a database table"):
-            metadata = table.get_metadata()
+        catalog = None if run is None else run.catalog
+        listed = None if catalog is None else catalog.metadata.get(table_id)
+        if listed is not None:
+            # The run's listing read it, and found it holding rows.
+            metadata = listed
+        else:
+            with self._service_call("read the metadata of a database table"):
+                metadata = table.get_metadata()
         record = identity.read_table_identity_metadata(metadata)
         if record is not None:
             identity.require_table_path(record, path)
-        if not _holds_rows(table, self._service_call, [codec.KEY_COLUMN], metadata):
+        if listed is None and not _holds_rows(
+            table, self._service_call, [codec.KEY_COLUMN], metadata
+        ):
             # New: its first write records it, unless what it saw here changed.
             new = _New(_seen_manifest(metadata, path), record)
-            self._ids_by_name[table_name] = table_id
+            self._resolve(table_name, table_id)
             return new
         try:
             manifest = None if record is None else codec.read_manifest(metadata, path)
@@ -552,14 +734,58 @@ class SpiralDBTables:
         if record is None or manifest is None:
             raise SpiralTableCollisionError("it holds rows but no table manifest")
         found = _Found(table_id, record, manifest)
-        self._found_by_id[found.table_id] = found
-        self._ids_by_name[table_name] = table_id
+        self._remember(found)
+        self._resolve(table_name, table_id)
         return _Opened(found, table)
 
+    def _resolved_id(self, table_name: str) -> str | None:
+        """The id a name was resolved to, by this database or the run."""
+        table_id = self._ids_by_name.get(table_name)
+        run = self._run_state
+        if table_id is None and run is not None:
+            table_id = run.ids_by_name.get(table_name)
+        return table_id
+
+    def _resolve(self, table_name: str, table_id: str) -> None:
+        """Record the id a name resolved to, here and for the run."""
+        self._ids_by_name[table_name] = table_id
+        if (run := self._run_state) is not None:
+            run.ids_by_name[table_name] = table_id
+
+    def _known(self, table_id: str) -> _Found | None:
+        """What a table holding rows records, as this database or the run read it."""
+        known = self._found_by_id.get(table_id)
+        run = self._run_state
+        if known is None and run is not None:
+            known = run.found_by_id.get(table_id)
+        return known
+
+    def _remember(self, found: _Found) -> None:
+        """Keep what a table holding rows records, here and for the run."""
+        self._found_by_id[found.table_id] = found
+        if (run := self._run_state) is not None:
+            run.found_by_id[found.table_id] = found
+
+    def _forget(self, table_id: str) -> None:
+        """Forget what a table records, here and for the run."""
+        _ = self._found_by_id.pop(table_id, None)
+        if (run := self._run_state) is not None:
+            _ = run.found_by_id.pop(table_id, None)
+
+    def _shows_absent(self, table_name: str) -> bool:
+        """Whether the run's listing shows no table under the name (ITL-1899): a
+        table the run creates or writes is listed as it is made."""
+        run = self._run_state
+        catalog = None if run is None else run.catalog
+        return catalog is not None and catalog.shows_absent(table_name)
+
     def _open_snapshot(self, table_name: str) -> _KeyedTable | None:
-        """Open by name until it is resolved, then open snapshots by ID."""
-        if (table_id := self._ids_by_name.get(table_name)) is not None:
+        """Open by name until it is resolved, then open snapshots by ID; nothing for a
+        name the run's listing shows absent."""
+        if (table_id := self._resolved_id(table_name)) is not None:
             return self._open_table_by_id(table_id)
+        if self._shows_absent(table_name):
+            return None
         return self._open_table(table_name)
 
     def has_table(self, table_name: str) -> bool:
@@ -606,16 +832,15 @@ class SpiralDBTables:
         """
         start = identity.spiral_table_name_prefix(prefix)
         found = {p for p in pending if p[: len(prefix)] == prefix}
-        lease = self._lease_check
-        with lease.lock if lease is not None else nullcontext():
-            if lease is None:
+        run = self._run_state
+        with run.lock if run is not None else nullcontext():
+            if run is None:
                 catalog = _Catalog(self._list_dataset())
             else:
-                # The run's one listing, kept with the lease: every connector of the
+                # The run's one listing, kept with the run: every connector of the
                 # dataset under it, on any thread, updates it as it writes.
-                if lease.catalog is None:
-                    lease.catalog = _Catalog(self._list_dataset())
-                catalog = lease.catalog
+                catalog = run.get_catalog(self._list_dataset, required=True)
+                assert catalog is not None
             self._collect_paths(catalog, start, prefix, found)
         return sorted(found)
 
@@ -639,7 +864,7 @@ class SpiralDBTables:
             if not table_name.startswith(start):
                 continue
             with self._about(table_name):
-                read = self._record_of(table_id, table_name, catalog.records)
+                read = self._record_of(table_id, table_name, catalog)
             if read is None:
                 continue
             record, table_format = read
@@ -652,6 +877,7 @@ class SpiralDBTables:
                 found.add((*record.path[:-1], last))
 
     def _list_dataset(self) -> dict[str, str]:
+        """List the dataset's table names by ID from the service."""
         with self._service_call("list the database tables"):
             return self._list_tables()
 
@@ -659,7 +885,7 @@ class SpiralDBTables:
         self,
         table_id: str,
         table_name: str,
-        run_records: dict[str, tuple[identity.TableRecord, str]],
+        catalog: _Catalog,
     ) -> tuple[identity.TableRecord, str] | None:
         """The record of a listed table and the table format it names, read once per
         id; ``None`` without one, or when the table holds no rows.
@@ -671,9 +897,15 @@ class SpiralDBTables:
         Args:
             table_id: The listed table's id.
             table_name: The name it is listed under.
-            run_records: Records already judged on another connector this run.
+            catalog: The listing it is in, with the records already judged on
+                another connector this run; the metadata read here of a table of this
+                format that holds rows is kept there for the run's judgment.
         """
+        run_records = catalog.records
         read = self._records_by_id.get(table_id) or run_records.get(table_id)
+        if read is None and (known := self._known(table_id)) is not None:
+            # Judged holding rows already (ITL-1899).
+            read = (known.record, identity.TABLE_FORMAT)
         table: _KeyedTable | None = None
         metadata: dict[str, bytes] = {}
         if read is None:
@@ -703,6 +935,8 @@ class SpiralDBTables:
                 metadata if columns is not None else {},
             ):
                 return None  # never kept: its rows may be written later
+            if columns is not None:
+                catalog.metadata[table_id] = metadata
         self._records_by_id[table_id] = run_records[table_id] = read
         return read
 
@@ -763,11 +997,20 @@ class SpiralDBTables:
             for f in self.arrow_schema(table_name)
         ]
 
-    def scan(self, table_name: str) -> Iterator[pa.RecordBatch]:
-        """Every row of the table, decoded; nothing for a table with no rows.
+    def scan(
+        self, table_name: str, *, columns: Collection[str] | None = None
+    ) -> Iterator[pa.RecordBatch]:
+        """Read and decode every row, optionally projecting stored columns.
 
         Args:
             table_name: A name ``table_name`` returned.
+            columns: Logical columns to fetch. A projection including the record
+                key and at least one value column is sent to the service.
+
+        In a write scope the rows a read returned are kept for the scope and read
+        from there again, until an append to the table starts (``RunState``,
+        ITL-1899): they are kept only from a snapshot that held every append the run
+        made, so a read from them gives what a fresh read would.
 
         Raises:
             KeyError: If there is no table at the name.
@@ -778,13 +1021,76 @@ class SpiralDBTables:
         if isinstance(opened, _New):
             return  # it exists, with no rows
         found = opened.found
-        schema = _live(found.manifest.schema, found.record.data_context_key)
-        with self._about(table_name), self._service_call("read a database table"):
-            stored = opened.table.scan().to_table()
+        manifest = found.manifest
+        projection: list[str] | None = None
+        if (
+            columns is not None
+            and codec.KEY_COLUMN in columns
+            and 1 < len(columns) < len(manifest.schema)
+        ):
+            positions = [manifest.schema.get_field_index(name) for name in columns]
+            if -1 in positions:
+                missing = set(columns) - set(manifest.schema.names)
+                raise KeyError(f"Unknown projected columns: {sorted(missing)!r}")
+            manifest = replace(
+                manifest,
+                schema=pa.schema(
+                    [manifest.schema.field(i) for i in positions],
+                    metadata=cast(
+                        "dict[bytes | str, bytes | str] | None",
+                        manifest.schema.metadata,
+                    ),
+                ),
+                physical=pa.schema([manifest.physical.field(i) for i in positions]),
+            )
+            projection = manifest.physical.names
+        schema = _live(manifest.schema, found.record.data_context_key)
+        run = self._run_state
+        stored = None
+        if run is not None:
+            with run.lock:
+                stored = run.rows_by_table.get(found.table_id)
+        if stored is None:
+            with self._about(table_name), self._service_call("read a database table"):
+                scan = (
+                    opened.table.scan()
+                    if projection is None
+                    else opened.table.scan(projection)
+                )
+                stored = scan.to_table()
+            if run is not None and projection is None:
+                self._keep_read(table_name, found.table_id, stored)
+        elif projection is not None:
+            stored = stored.select(projection)
         if stored.num_rows == 0:
             return
-        rows = codec.decode_rows(stored, found.manifest, schema)
+        rows = codec.decode_rows(stored, manifest, schema)
         yield from rows.to_batches()
+
+    def _keep_read(self, table_name: str, table_id: str, stored: pa.Table) -> None:
+        """Keep the rows a whole read of a table returned for the run,
+        when the snapshot read held every append the run made (``scan``).
+
+        Args:
+            table_name: The name the operation judged.
+            table_id: The table's id.
+            stored: The rows, as the service returned them.
+        """
+        run = self._run_state
+        assert run is not None
+        with run.lock:
+            if not self._snapshot_is_current(table_name):
+                return
+            if stored.nbytes > KEPT_ROWS_BUDGET_BYTES:
+                return  # read again when needed
+            kept = run.rows_by_table
+            _ = kept.pop(table_id, None)
+            total = sum(rows.nbytes for rows in kept.values()) + stored.nbytes
+            for oldest in list(kept):
+                if total <= KEPT_ROWS_BUDGET_BYTES:
+                    break
+                total -= kept.pop(oldest).nbytes
+            kept[table_id] = stored
 
     def existing_record_ids(
         self, table_name: str, ids: Collection[bytes]
@@ -807,14 +1113,23 @@ class SpiralDBTables:
         """
         if not ids:
             return set()
-        lease = self._lease_check
+        run = self._run_state
         with (
-            lease.lock if lease is not None else nullcontext(),
+            run.lock if run is not None else nullcontext(),
             self._about(table_name),
         ):
             judged = self._judged_now()
             reused = judged is not None and table_name in judged
             opened = self._judge(table_name)
+            if opened is None and reused and run is not None:
+                if (table_id := run.table_ids.get(table_name)) is not None:
+                    return self._indexed_keys(run, table_id).intersection(ids)
+                if not self._snapshot_is_current(table_name):
+                    # An append with a lost reply can leave no key index. Recheck
+                    # without replacing the operation's snapshot for other readers.
+                    judgment = self._judgment(table_name, refresh=True)
+                    opened = judgment if isinstance(judgment, _Opened) else None
+                    reused = False
             if opened is None:
                 return set()
             # A snapshot this operation opened earlier can predate another
@@ -824,12 +1139,12 @@ class SpiralDBTables:
 
     def holds_record_id(self, table_name: str, record_id: bytes) -> bool | None:
         """Whether the table at ``table_name`` holds a committed row of ``record_id``,
-        as the run's lease-wide key index has it; ``None`` when no lease is attached.
+        as the scope's key index has it; ``None`` outside a scope.
 
-        The index is updated by every append any connector of the lease commits, on
+        The index is updated by every append any connector of the run commits, on
         any thread, so a row committed during the run is seen at once. A name or a key
         set the index does not hold yet is read from a snapshot opened under the
-        lease's lock: one open of the name, and one read of its key column when it
+        run's lock: one open of the name, and one read of its key column when it
         holds rows.
 
         Args:
@@ -837,154 +1152,195 @@ class SpiralDBTables:
             record_id: A record id.
 
         Returns:
-            Whether it is held, or ``None`` without a lease.
+            Whether it is held, or ``None`` without a run.
         """
-        lease = self._lease_check
-        if lease is None:
+        run = self._run_state
+        if run is None:
             return None
-        with lease.lock, self._about(table_name):
-            if table_name not in lease.table_ids:
+        with run.lock, self._about(table_name):
+            if table_name not in run.table_ids:
                 self._forget_opened(table_name)
                 opened = self._judge(table_name)
                 if opened is None:
-                    lease.table_ids[table_name] = None
+                    run.table_ids[table_name] = None
                     return False
-                lease.table_ids[table_name] = opened.found.table_id
+                run.table_ids[table_name] = opened.found.table_id
                 return bool(self._held_ids(opened.table, (record_id,), fresh=True))
-            table_id = lease.table_ids[table_name]
+            table_id = run.table_ids[table_name]
             if table_id is None:
                 return False
-            held = lease.keys_by_table.get(table_id)
-            if held is None:
-                # Forgotten after an ambiguous append: read again from a snapshot
-                # opened now, under the lock.
-                held = self._scan_keys(self._open_table_by_id(table_id))
-                lease.keys_by_table[table_id] = held
-            return record_id in held
+            return record_id in self._indexed_keys(run, table_id)
 
     def _held_ids(
         self, table: _KeyedTable, ids: Collection[bytes], *, fresh: bool
     ) -> set[bytes]:
         """The ids among ``ids`` the table holds (``existing_record_ids``).
 
-        Under a lease, the answer comes from the lease-wide key index, which every
-        committed append of the lease's connectors updates. On a miss the index is
-        filled from a snapshot taken under the lease's lock: ``table`` itself when the
-        caller opened it under that lock (``fresh``), a newly opened one otherwise.
+        Under a run, the answer comes from the run-wide key index, which every
+        committed append of the scope's connectors updates. On a miss the index is
+        filled from kept rows or a snapshot taken under the scope's lock: ``table``
+        itself when the caller opened it under that lock (``fresh``), a newly opened
+        one otherwise.
 
         Args:
             table: The snapshot opened under the table's name.
             ids: Record ids.
-            fresh: Whether ``table`` was opened while the caller held the lease's lock,
-                after every append the lease's connectors have committed.
+            fresh: Whether ``table`` was opened while the caller held the run's lock,
+                after every append the scope's connectors have committed.
 
         Returns:
             The ids it holds.
         """
-        lease = self._lease_check
-        if lease is None:
+        run = self._run_state
+        if run is None:
             return self._scan_keys(table).intersection(ids)
         table_id = str(table.resource_id)
-        with lease.lock:
-            held = lease.keys_by_table.get(table_id)
-            if held is None:
-                # The lease-wide index is filled from a snapshot opened now, under
-                # the lock: never from one this operation opened earlier, which
-                # can predate a commit (an ambiguous append) by another connector.
-                current = table if fresh else self._open_table_by_id(table_id)
-                held = self._scan_keys(current)
-                lease.keys_by_table[table_id] = held
-            return held.intersection(ids)
+        with run.lock:
+            return self._indexed_keys(
+                run, table_id, table if fresh else None
+            ).intersection(ids)
+
+    def _indexed_keys(
+        self, run: RunState, table_id: str, fresh: _KeyedTable | None = None
+    ) -> set[bytes]:
+        """Build a missing key index on demand while the caller holds the run lock."""
+        keys = run.keys_by_table.get(table_id)
+        if isinstance(keys, set):
+            return keys
+        if keys is None:
+            stored = run.rows_by_table.get(table_id)
+            if stored is not None:
+                held = _keys_of(stored.column(codec.KEY_COLUMN))
+            else:
+                snapshot = (
+                    fresh if fresh is not None else self._open_table_by_id(table_id)
+                )
+                held = self._scan_keys(snapshot)
+        else:
+            held = _keys_of(keys)
+        run.keys_by_table[table_id] = held
+        return held
 
     def _scan_keys(self, table: _KeyedTable) -> set[bytes]:
         """Every key a snapshot holds: one read of the key column alone."""
         with self._service_call("read the keys of a database table"):
             stored = table.scan([codec.KEY_COLUMN]).to_table()
-        return set(
-            cast(
-                "list[bytes]",
-                stored.column(codec.KEY_COLUMN).cast(pa.large_binary()).to_pylist(),
-            )
-        )
+        return _keys_of(stored.column(codec.KEY_COLUMN))
 
     # ── writing ──────────────────────────────────────────────────────────────
 
-    def hold_lease(self, check: WriterLease) -> None:
-        """Let this dataset be written under a lease a run holds (``spiraldb_write_scope``).
+    @property
+    def _run_state(self) -> RunState | None:
+        state = self._attached_run
+        return state if state in active_run_states.get() else None
+
+    @contextmanager
+    def write_scope(self, *, invocation: bool = False) -> Iterator[None]:
+        """Use the current run scope or open one for this write call."""
+        if self._run_state is not None:
+            yield
+        else:
+            with self._one_call_scope(invocation):
+                yield
+
+    def attach_run(self, state: RunState) -> None:
+        """Write these tables in a scope (``spiraldb_keyed.write_scope``).
 
         Args:
-            check: Verifies the lease at its first use; raises if it is not held.
+            state: The scope's state of this dataset.
 
         Raises:
-            RuntimeError: If a lease is held for these tables already.
+            RuntimeError: If these tables are in a scope already.
         """
-        if self._lease_check is not None:
-            raise RuntimeError(
-                "these database tables are already written under a lease"
-            )
+        if self._attached_run is not None:
+            raise RuntimeError("these database tables are already in a write scope")
         # A table may have been replaced since this connector last used its name.
         self._ids_by_name.clear()
-        self._lease_check = check
+        self._attached_run = state
 
-    def let_go_of_lease(self, check: WriterLease) -> None:
-        """Stop writing under the lease ``hold_lease`` was given ``check`` for.
+    def acquire_write_lock(self) -> None:
+        """Acquire the scope's write lock before an invocation."""
+        with self.write_scope(invocation=True):
+            state = self._run_state
+            assert state is not None
+            state.acquire_lock()
+
+    def detach_run(self, state: RunState) -> None:
+        """Leave the scope ``attach_run`` was given ``state`` for.
 
         Args:
-            check: The check given to ``hold_lease``; any other leaves the lease held.
+            state: The state given to ``attach_run``; any other is left attached.
         """
-        if self._lease_check is check:
-            self._lease_check = None
+        if self._attached_run is state:
+            self._attached_run = None
 
-    def _require_lease(self) -> WriterLease:
-        """Require an attached writer lease and verify it at its first use.
+    def _acquire_lock(self) -> None:
+        """Acquire the scope's write lock before a create or an append (once)."""
+        state = self._run_state
+        assert state is not None  # ``write`` runs in a scope
+        state.acquire_lock()
 
-        The lease is held by the writable connectors of the run that took it: a write
-        through any other connector to the dataset is refused, also while that run
-        holds the lease. A write through the run's own connectors is the run's (its
-        databases, its cached sources); the lease does not tell its callers apart.
+    @contextmanager
+    def _write_call(self, doing: str) -> Iterator[None]:
+        """Translate the SDK's opaque 404 response to a keyed create or append."""
+        try:
+            with self._service_call(doing):
+                yield
+        except self._sdk.SpiralError as err:  # pyright: ignore[reportAny]
+            opaque_404 = "remote service returned an unknown error (status 404)"
+            if _sdk_error_message(err) not in (  # pyright: ignore[reportAny]
+                opaque_404,
+                f"Scandal:Internal (message: {opaque_404})",
+            ):
+                raise
+            raise SpiralDBWritePermissionError(
+                "The store refused the write (status 404); likely no write access to the database."
+            ) from err
 
-        Raises:
-            SpiralDBLeaseRequiredError: If no run holds the lease.
-            LeaseError: If the lease is no longer held (``spiraldb_lease.check``).
-        """
-        check = self._lease_check
-        if check is None:
-            raise SpiralDBLeaseRequiredError(
-                f"this writable SpiralDB connector holds no writer lease of dataset "
-                f"{self._project_id}/{self._dataset}: a writable SpiralDB database is "
-                "written only through the connectors of a job run (job.run(), job.run_async() or a "
-                "job node's run()), which takes the lease; nothing was written"
-            )
-        check()
-        return check
-
-    def _create_or_open(self, table_name: str) -> _KeyedTable:
+    def _create_or_open(self, table_name: str) -> tuple[_KeyedTable, bool]:
         """The table at a computed name, created now if absent.
+
+        A name the run's listing shows absent is created without opening it first
+        (ITL-1899): the create is exclusive, so a table made meanwhile is still found.
 
         Args:
             table_name: A name ``table_name`` returned.
 
         Returns:
-            The table, as opened under the name after any creation.
+            The table, and whether this call created it: then it is the table the
+            create returned, new (no metadata, no rows); otherwise as opened under the
+            name.
 
         Raises:
             KeyError: If no table is under the name even after it was created.
         """
         table = self._open_snapshot(table_name)
         if table is not None:
-            return table
+            return table, False
         key = pa.schema([pa.field(codec.KEY_COLUMN, pa.large_binary(), nullable=False)])
         try:
-            with self._service_call(f"create {table_name}"):
-                _ = self._create_table(table_name, key)
+            with self._write_call(f"create {table_name}"):
+                created = self._create_table(table_name, key)
         except self._sdk.SpiralError as exc:  # pyright: ignore[reportAny]
-            if "status 409" not in str(exc):  # pyright: ignore[reportAny]
+            if "status 409" not in (_sdk_error_message(exc) or ""):  # pyright: ignore[reportAny]
                 raise
             # Made meanwhile: the caller compares it with what it judged.
-        table = self._open_snapshot(table_name)
+        else:
+            self._listed(str(created.resource_id), table_name)
+            return created, True
+        # Opened by name: a table the listing missed is resolved here.
+        table = self._open_table(table_name)
         if table is None:
             raise KeyError(f"no database table {self._qualified(table_name)}")
-        return table
+        self._listed(str(table.resource_id), table_name)
+        return table, False
+
+    def _listed(self, table_id: str, table_name: str) -> None:
+        """List a table this run created or found under a name in the run's listing."""
+        run = self._run_state
+        if run is not None and run.catalog is not None:
+            with run.lock:
+                run.catalog.add(table_id, table_name)
 
     def _unchanged_since_judged(
         self,
@@ -1001,7 +1357,7 @@ class SpiralDBTables:
         never overwritten. It narrows, and cannot close, the window in which two
         writers race: spiral-sdk has no compare-and-set, so another writer can still
         record the table between this read and the write. Concurrent writers are not
-        supported until the lease (ITL-1452).
+        supported (ITL-1899: one writer process per dataset is assumed).
 
         Args:
             table: The table, opened under its name.
@@ -1071,9 +1427,9 @@ class SpiralDBTables:
         on_append_error: Callable[[], None] | None = None,
     ) -> None:
         """Write rows whose keys the table does not hold yet; the first write creates the
-        table and records its identity and manifest. The lease keeps an index of the
+        table and records its identity and manifest. The run keeps an index of the
         keys already stored and the keys appended during the run. Concurrent writes
-        through different handles under a shared lease use the same index.
+        through different handles in one scope use the same index.
 
         What a table records is kept only once an append to it succeeded; a write that
         fails forgets it, so the next call judges the table again as the service has it
@@ -1093,16 +1449,18 @@ class SpiralDBTables:
                 or not the one the table records (checked when they are buffered too).
             SpiralTableCollisionError: If the table under the name is not this
                 path's database table.
-            SpiralDBLeaseRequiredError: If no job run holds the dataset's writer
-                lease; nothing is written.
-            LeaseError: If the lease the run took is no longer held.
+            SpiralDBScopeOpenError: If this write needs a scope of its own and another
+                scope of the dataset is open in this process; nothing is written.
+            Exception: Whatever the scope's ``WriteLock`` raises, before anything is
+                written.
         """
         path = self._path_of(table_name)
         context = _one_data_context(records)
-        # Before anything is created or written: one writer per dataset (ITL-1844).
-        lease = self._require_lease()
-        with lease.lock:
-            self._write(table_name, path, context, records, on_append_error)
+        with self.write_scope():
+            run = self._run_state
+            assert run is not None
+            with run.lock:
+                self._write(table_name, path, context, records, on_append_error)
 
     def _write(
         self,
@@ -1112,7 +1470,7 @@ class SpiralDBTables:
         records: pa.Table,
         on_append_error: Callable[[], None] | None,
     ) -> None:
-        """Write records while holding the lease's lock."""
+        """Write records while holding the run's lock."""
         # A caller's schema check may have written rows since the earlier snapshot
         # in this operation. Open a current snapshot under the resolved identity.
         self._forget_opened(table_name)
@@ -1155,7 +1513,8 @@ class SpiralDBTables:
             held = self._held_ids(opened.table, _ids(records), fresh=True)
             encoded = _encoded(_without_ids(records, held))
             if encoded.num_rows == 0:
-                return  # a write of no rows is never sent
+                return  # a write of no rows is never sent, and takes no lock
+            self._acquire_lock()
             self._forget_opened(table_name)
             self._append(opened.table, found, encoded, on_append_error)
 
@@ -1189,11 +1548,18 @@ class SpiralDBTables:
         }
         encoded = _encoded(records)
         if encoded.num_rows == 0:
-            return  # nothing to write, so nothing is created
+            return  # nothing to write, so nothing is created or locked
+        self._acquire_lock()
         self._forget_opened(table_name)
-        table = self._create_or_open(table_name)
-        _require_key(table, self._service_call)
-        first_append = self._unchanged_since_judged(table, path, seen, seen_record)
+        table, created = self._create_or_open(table_name)
+        if created and seen == ("none", None) and seen_record is None:
+            # Judged absent and made by this write's exclusive create: new, with the
+            # key it was given, so as judged; nothing to read back (ITL-1899).
+            first_append = True
+        else:
+            if not created:
+                _require_key(table, self._service_call)
+            first_append = self._unchanged_since_judged(table, path, seen, seen_record)
         if first_append:
             with self._service_call("record a database table"):
                 table.set_metadata(metadata)
@@ -1235,40 +1601,49 @@ class SpiralDBTables:
             encoded: The rows, encoded.
             on_append_error: Called if the SDK append of the rows raises.
         """
-        lease = self._lease_check
-        assert lease is not None
+        run = self._run_state
+        assert run is not None
         # A full slice can still hold a nonzero offset on an empty string or
         # binary child of a list. Arrow's take copies the physical columns and
         # rebases their children before handing the batch to spiral-sdk 0.16.
         batch = encoded.take(pa.array(range(encoded.num_rows), pa.int64()))
-        lease.commits += 1  # odd while the append is in flight
+        # A failed snapshot read must not trigger ordered append retries.
+        if isinstance(table, _LazySnapshot):
+            with self._service_call("open a database table snapshot"):
+                table = table.open()
+        # The rows a read kept no longer are the table's, whatever the append does.
+        _ = run.rows_by_table.pop(found.table_id, None)
+        run.commits += 1  # odd while the append is in flight
         try:
-            with self._service_call("write a database table"):
+            with self._write_call("write a database table"):
                 _ = table.append(batch)
         except BaseException:
             # The service may hold the rows, some, or none: judged again next call.
-            _ = self._found_by_id.pop(found.table_id, None)
-            _ = lease.keys_by_table.pop(found.table_id, None)
-            _ = lease.table_ids.pop(identity.spiral_table_name(found.record.path), None)
-            if (catalog := lease.catalog) is not None:
+            self._forget(found.table_id)
+            _ = run.keys_by_table.pop(found.table_id, None)
+            _ = run.table_ids.pop(identity.spiral_table_name(found.record.path), None)
+            if (catalog := run.catalog) is not None:
                 # A first append that committed before its reply was lost leaves a
                 # table the run's listing has not seen: list it, unjudged, so the
                 # next listing asks whether it holds rows.
-                _ = catalog.names.setdefault(
+                catalog.add(
                     found.table_id, identity.spiral_table_name(found.record.path)
                 )
             if on_append_error is not None:
                 on_append_error()
             raise
         finally:
-            lease.commits += 1
-        lease.keys_by_table.setdefault(found.table_id, set()).update(_ids(encoded))
-        lease.table_ids[identity.spiral_table_name(found.record.path)] = found.table_id
-        self._found_by_id[found.table_id] = found
-        if (catalog := lease.catalog) is not None:
-            _ = catalog.names.setdefault(
-                found.table_id, identity.spiral_table_name(found.record.path)
-            )
+            run.commits += 1
+        keys = run.keys_by_table.get(found.table_id)
+        if isinstance(keys, set):
+            keys.update(_ids(encoded))
+        else:
+            # The first append has no stored keys to merge.
+            run.keys_by_table[found.table_id] = batch.column(codec.KEY_COLUMN)
+        run.table_ids[identity.spiral_table_name(found.record.path)] = found.table_id
+        self._remember(found)
+        if (catalog := run.catalog) is not None:
+            catalog.add(found.table_id, identity.spiral_table_name(found.record.path))
             catalog.records[found.table_id] = (found.record, identity.TABLE_FORMAT)
 
 
@@ -1354,6 +1729,11 @@ def _holds_rows(
     with service_call("read a key of a database table"):
         keys = table.scan(columns, limit=1).to_table()
     return keys.num_rows > 0
+
+
+def _keys_of(column: pa.ChunkedArray[Any]) -> set[bytes]:
+    """Convert a stored key column to a membership set."""
+    return set(cast("list[bytes]", column.cast(pa.large_binary()).to_pylist()))
 
 
 def _ids(records: pa.Table) -> list[bytes]:

@@ -14,15 +14,9 @@ from typing import Any, cast
 import pyarrow as pa
 import pytest
 
-from orcapod.databases import SpiralDBConnector
-from orcapod.databases import spiraldb_schema_table as st
-from orcapod.databases.store_table_names import (
-    SPIRAL_LEASE_KEY_PREFIX,
-    is_spiral_lease_table_name,
-    spiral_lease_key_column,
-    spiral_lease_table_name,
-    store_table_name,
-)
+from orcapod.databases import SpiralDBKeyedConnector
+from orcapod.databases.spiraldb_keyed import schema_table as st
+from orcapod.databases.store_table_names import store_table_name
 from orcapod.errors import TableSchemaError
 from orcapod.sources import SpiralDBTableSource
 from tests.test_databases import fake_spiral_sdk as fake
@@ -39,6 +33,14 @@ _WRITTEN = pa.schema(
     ],
     metadata={"who": "test"},
 )
+
+
+# Fixtures from the retired keyed writer lease.
+SPIRAL_LEASE_KEY_PREFIX = "orcapod_lease_v1_"
+
+
+def spiral_lease_table_name(generation: int) -> str:
+    return f"orcapod_lease_v1_g{generation}"
 
 
 def _rows(keys: list[str]) -> pa.Table:
@@ -118,7 +120,7 @@ def args(
     # The reads the dry run makes, with the schemas in place; then they are taken away.
     for dataset in _DATASETS:
         fake.migrate("p", dict.fromkeys(_TABLES, _WRITTEN), dataset)
-        connector = SpiralDBConnector("p", dataset)
+        connector = SpiralDBKeyedConnector("p", dataset)
         for table in described[dataset]["tables"]:
             name = table["row"]["table_name"]
             table["source"] = tool.source_values("p", dataset, name)
@@ -148,7 +150,7 @@ def test_write_then_verify(tool: ModuleType, args: argparse.Namespace) -> None:
     tool.verify(args)
     for dataset in _DATASETS:
         for name in _TABLES:
-            schema = SpiralDBConnector("p", dataset).get_arrow_schema(name)
+            schema = SpiralDBKeyedConnector("p", dataset).get_arrow_schema(name)
             assert schema.metadata == {b"who": b"test"}
             assert not schema.field("v").nullable
             assert schema.field("v").metadata == {b"unit": b"mV"}
@@ -177,7 +179,6 @@ def test_lease_name_recognizers_agree(tool: ModuleType) -> None:
         assert (tool.LEASE_TABLE_PATTERN.fullmatch(name) is not None) == expected, repr(
             name
         )
-        assert is_spiral_lease_table_name(name) == expected, repr(name)
     keys = [
         (f"{SPIRAL_LEASE_KEY_PREFIX}{'a' * 32}", True),
         (f"{SPIRAL_LEASE_KEY_PREFIX}{'A' * 32}", False),
@@ -189,7 +190,6 @@ def test_lease_name_recognizers_agree(tool: ModuleType) -> None:
         assert tool.is_lease_generation([(key, pa.large_string())]) == expected, repr(
             key
         )
-        assert (spiral_lease_key_column([key]) is not None) == expected, repr(key)
     lease_key = keys[0][0]
     assert tool.is_lease_generation([(lease_key, pa.string())])
     assert not tool.is_lease_generation([(lease_key, pa.int64())])
@@ -197,7 +197,6 @@ def test_lease_name_recognizers_agree(tool: ModuleType) -> None:
     assert not tool.is_lease_generation(
         [(lease_key, pa.large_string()), ("k", pa.large_string())]
     )
-    assert spiral_lease_key_column([lease_key, "k"]) is None
 
 
 def _legacy_listing(
@@ -238,7 +237,7 @@ def _legacy_listing(
     )
     opened: list[tuple[str, str]] = []
 
-    class LegacyConnector(SpiralDBConnector):
+    class LegacyConnector(SpiralDBKeyedConnector):
         """The connector of one dataset, serving that dataset's reserved tables."""
 
         def lookup_table(self, table_name: str) -> Any:  # pyright: ignore[reportIncompatibleMethodOverride]  # a stand-in handle
@@ -265,7 +264,8 @@ def _legacy_listing(
         lambda _connector, _project, dataset, name: descriptions[dataset, name],
     )
     monkeypatch.setattr(
-        "orcapod.databases.spiraldb_connector.SpiralDBConnector", LegacyConnector
+        "orcapod.databases.spiraldb_keyed.connector.SpiralDBKeyedConnector",
+        LegacyConnector,
     )
     return plan, opened
 
@@ -278,6 +278,44 @@ def _key(name: str, arrow_type: pa.DataType | None = None) -> list[pa.Field[Any]
 def _lease_key(n: int, arrow_type: pa.DataType | None = None) -> list[pa.Field[Any]]:
     """Return the key fields of a writer lease generation with a synthetic token."""
     return _key(f"{SPIRAL_LEASE_KEY_PREFIX}{n:032x}", arrow_type)
+
+
+@pytest.mark.parametrize("keyed_available", [True, False], ids=["keyed", "pre-rename"])
+def test_dry_run_loads_the_connector_for_the_installed_version(
+    tool: ModuleType,
+    args: argparse.Namespace,
+    monkeypatch: pytest.MonkeyPatch,
+    keyed_available: bool,
+) -> None:
+    """Both connector module layouts support the same synthetic dry run."""
+    dataset = args.dataset[0]
+    lease = spiral_lease_table_name(1)
+    plan, opened = _legacy_listing(
+        tool, args, monkeypatch, [(dataset, lease, _lease_key(1))]
+    )
+    keyed = "orcapod.databases.spiraldb_keyed.connector"
+    previous = "orcapod.databases.spiraldb_connector"
+    load = importlib.import_module
+    constructor = load(keyed).SpiralDBKeyedConnector
+    imported: list[str] = []
+
+    def load_connector(name: str) -> Any:
+        imported.append(name)
+        if not keyed_available:
+            if name == keyed:
+                raise ModuleNotFoundError(name="orcapod.databases.spiraldb_keyed")
+            if name == previous:
+                return SimpleNamespace(SpiralDBConnector=constructor)
+        return load(name)
+
+    monkeypatch.setattr(
+        tool, "importlib", SimpleNamespace(import_module=load_connector)
+    )
+    tool.dry_run(args)
+
+    assert imported == ([keyed] if keyed_available else [keyed, previous])
+    assert opened == [(dataset, lease)]
+    assert tool.read_plan(args.plan) == plan
 
 
 def test_dry_run_and_write_skip_lease_generations(
@@ -418,7 +456,7 @@ def test_the_dry_run_reads_raise_no_keyed_table_deprecation(
     """The dry run's reads of each table go through the connector, which ignores the
     SDK's keyed-table deprecation for its own opens, after an earlier open too."""
     fake.migrate("p", dict.fromkeys(_TABLES, _WRITTEN), "one")
-    connector = SpiralDBConnector("p", "one")
+    connector = SpiralDBKeyedConnector("p", "one")
     _ = connector.lookup_table("trials")  # an earlier open, before the error filter
     with warnings.catch_warnings():
         warnings.simplefilter("error", DeprecationWarning)
@@ -481,6 +519,13 @@ def _add_table(project: Any) -> None:
     )
 
 
+def _add_lease_lookalike(project: Any) -> None:
+    name = spiral_lease_table_name(1)
+    project.create_table(f"two.{name}", key_schema=[("k", pa.string())]).write(
+        pa.table({"k": ["a"], "v": [1]})
+    )
+
+
 def _drop_table(project: Any) -> None:
     project.drop_table("two.units")
 
@@ -495,6 +540,7 @@ def _recreate_table(project: Any) -> None:
 _DRIFTS: dict[str, Callable[[Any], None]] = {
     "rows written": _write_rows,
     "table added": _add_table,
+    "lease lookalike added": _add_lease_lookalike,
     "table dropped": _drop_table,
     "table created again": _recreate_table,
 }

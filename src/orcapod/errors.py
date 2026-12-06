@@ -739,25 +739,22 @@ class TableSchemaError(ValueError):
         super().__init__(_in_table(f"table schema: {reason}", table))
 
 
+class SpiralDBWritePermissionError(PermissionError):
+    """SpiralDB refused a keyed create or append, suggesting missing write access."""
+
+
 class SpiralDBWriteNotSupportedError(NotImplementedError):
     """A plain SpiralDB connector was asked to write: it only reads (ITL-1186).
 
-    Raised by every write of a plain ``SpiralDBConnector`` (creating or deleting a table,
+    Raised by every write of a plain ``SpiralDBKeyedConnector`` (creating or deleting a table,
     storing rows), so also by a job whose database is a ``ConnectorArrowDatabase`` on one.
     Nothing is written. A job keeps its tables in SpiralDB through a writable SpiralDB
-    database, ``SpiralDBConnector(..., writable=True)`` (ITL-1844).
+    database, ``SpiralDBKeyedConnector(..., writable=True)`` (ITL-1844).
     """
 
 
-class SpiralDBLeaseRequiredError(RuntimeError):
-    """A writable SpiralDB database was written outside a job run (ITL-1844).
-
-    A writable SpiralDB database (``SpiralDBConnector(..., writable=True)``) is written
-    only while a job run (``job.run()``, ``job.run_async()`` or a job node's ``run()``)
-    holds the dataset's writer lease. A write anywhere else (a ``CachedSource`` read
-    outside a run, a ``ConnectorArrowDatabase`` flushed directly) is refused before
-    anything is written.
-    """
+class SpiralDBScopeOpenError(RuntimeError):
+    """A write scope for the SpiralDB dataset is already open in this process."""
 
 
 class SpiralDBObserverNotSupportedError(SpiralDBWriteNotSupportedError):
@@ -779,7 +776,7 @@ class SpiralDBUntrustedServiceError(PermissionError):
 
     A reference's service address is data: it can name any host. Its entry is read, or
     hashed, with the process's own sign-in only at an address this process reached
-    through a ``SpiralDBConnector`` or a SpiralDB source it built (ITL-1789). Raised
+    through a ``SpiralDBKeyedConnector`` or a SpiralDB source it built (ITL-1789). Raised
     before any client is made or credential taken. To read from another service, pass
     a client of it (``entry.read(client=...)``, ``entry.scan(client=...)``).
 
@@ -795,7 +792,7 @@ class SpiralDBUntrustedServiceError(PermissionError):
         """
         self.service = service
         super().__init__(
-            f"SpiralDB service {service!r} was not reached through a SpiralDBConnector "
+            f"SpiralDB service {service!r} was not reached through a SpiralDBKeyedConnector "
             "or a SpiralDB source built in this process, so it is not signed in to with "
             "this process's sign-in. Build a source or connector of that service first, "
             "or pass a client of it: entry.read(client=...)"

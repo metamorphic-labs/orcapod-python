@@ -2096,12 +2096,15 @@ class DeltaTableDatabase:
             # _local_root is the absolute filesystem root (for list_sources, mkdir, etc.)
             # NOTE: do NOT access self._local_root on cloud instances.
             self._local_root = Path(self._root_uri)
-            if create_base_path:
-                self._local_root.mkdir(parents=True, exist_ok=True)
-            elif not self._local_root.exists():
-                raise ValueError(
-                    f"Base path {self._local_root} does not exist and create_base_path=False"
-                )
+            # Scoped views share their root and never create it.
+            if _root is None:
+                if create_base_path:
+                    self._local_root.mkdir(parents=True, exist_ok=True)
+                elif not self._local_root.is_dir():
+                    raise ValueError(
+                        f"Base path {self._local_root} is not an existing directory "
+                        "and create_base_path=False"
+                    )
         # For cloud paths: create_base_path is silently ignored (no directory needed).
 
         # Shared state — when constructed via at(), these dicts are shared with the
@@ -2407,6 +2410,16 @@ class DeltaTableDatabase:
                 appeared = True
             if appeared:
                 self._absent_tables.discard(record_key)
+
+    def list_exact_table_paths(
+        self, prefix: tuple[str, ...] = ()
+    ) -> list[tuple[str, ...]]:
+        """List the stored paths if the backend's encoding preserves each component."""
+        if sys.platform == "win32" and not self._is_cloud:
+            raise TableListingNotSupportedError(
+                "Local Delta on Windows cannot list exact stored table paths."
+            )
+        return self.list_table_paths(prefix)
 
     def list_table_paths(self, prefix: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
         """List the paths of the Delta tables stored under ``prefix``.
@@ -3855,6 +3868,14 @@ class DeltaTableDatabase:
         stored = pa.concat_tables(tables_to_combine) if tables_to_combine else None
         return self._combine_stored_and_pending(stored, pending, record_id_column)
 
+    def get_committed_records(
+        self, record_path: tuple[str, ...], record_id_column: str | None = None
+    ) -> pa.Table | None:
+        """Return committed records without reading the pending batch."""
+        return self.get_all_records(
+            record_path, record_id_column, retrieve_pending=False
+        )
+
     def get_records_with_column_value(
         self,
         record_path: tuple[str, ...],
@@ -3863,6 +3884,7 @@ class DeltaTableDatabase:
         flush: bool = False,
         *,
         columns: Collection[str] | None = None,
+        committed_only: bool = False,
     ) -> "pa.Table | None":
         if flush:
             self.flush_batch(record_path)
@@ -3887,9 +3909,10 @@ class DeltaTableDatabase:
                 pair_list,
                 combined_expression,
                 record_id_column,
+                committed_only=committed_only,
             )
 
-        pending = self._pending_rows(record_path)
+        pending = None if committed_only else self._pending_rows(record_path)
         if pending is not None:
             # Rows are pending: the stored ids decide which of them a read returns.
             self._stored_ids(record_path)
@@ -3931,12 +3954,14 @@ class DeltaTableDatabase:
         pairs: list[tuple[str, Any]],
         expression: pc.Expression,
         record_id_column: str | None,
+        *,
+        committed_only: bool,
     ) -> pa.Table | None:
         """Scan just the selected and predicate columns, without loading the row index."""
         projection = list(columns)
         if record_id_column is not None:
             projection.append(self.RECORD_ID_COLUMN)
-        pending = self._pending_not_stored(record_path)
+        pending = None if committed_only else self._pending_not_stored(record_path)
         pending_schema = pending.schema if pending is not None else pa.schema([])
         predicate_columns = {name for name, _ in pairs}
         stored_schema = pa.schema([])
@@ -4029,6 +4054,8 @@ class DeltaTableDatabase:
         record_id: str | bytes,
         record_id_column: str | None = None,
         flush: bool = False,
+        *,
+        committed_only: bool = False,
     ) -> "pa.Table | None":
         """
         Get a specific record by record_id with schema preservation.
@@ -4048,9 +4075,11 @@ class DeltaTableDatabase:
         # Serve a pending record only if its id is not stored: a flush keeps the
         # stored row and drops the pending one.
         record_key = self._get_record_key(record_path)
-        if record_id in self._pending_record_ids[
-            record_key
-        ] and record_id not in self._stored_ids(record_path):
+        if (
+            not committed_only
+            and record_id in self._pending_record_ids[record_key]
+            and record_id not in self._stored_ids(record_path)
+        ):
             # Return the pending record after removing the entry id column
             pending = self._pending_rows(record_path)
             assert pending is not None, "Pending batch should not be None"
@@ -4167,12 +4196,18 @@ class DeltaTableDatabase:
         return config
 
     @classmethod
-    def from_config(cls, config: dict[str, Any]) -> "DeltaTableDatabase":
+    def from_config(
+        cls, config: dict[str, Any], *, create_base_path: bool = True
+    ) -> "DeltaTableDatabase":
         """Reconstruct a DeltaTableDatabase from a config dict.
 
         Supports both the current format (``"root_uri"`` for the storage root,
         ``"base_path"`` as a list for the scoping prefix) and the legacy format
         produced before ENG-341 (``"base_path"`` as a URI string, no prefix).
+
+        Args:
+            config: A saved Delta database configuration.
+            create_base_path: Create the local storage root if it is missing.
         """
         if "root_uri" in config:
             # Current format (post-ENG-341)
@@ -4191,7 +4226,7 @@ class DeltaTableDatabase:
             storage_options={
                 name: value for name, value in options.items() if value is not None
             },
-            create_base_path=True,
+            create_base_path=create_base_path,
             batch_size=config.get("batch_size", 1000),
             max_hierarchy_depth=config.get("max_hierarchy_depth", 10),
             allow_schema_evolution=config.get("allow_schema_evolution", True),

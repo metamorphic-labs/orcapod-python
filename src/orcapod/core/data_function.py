@@ -11,7 +11,7 @@ import types
 import uuid
 from abc import abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import typing
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeVar
 
@@ -23,6 +23,7 @@ from orcapod.contexts import DataContext
 from orcapod.contexts.stored import require_same_data_context
 from orcapod.core.base import TraceableBase
 from orcapod.core.data_function_types import DataFunctionTypeDeclaration, StoredColumn
+from orcapod.core.executors.local import run_sync_in_thread
 from orcapod.core.provisional_pods import CONTEXT_FUNCTION_POD, warn_provisional_pod
 from orcapod.core.datagrams import Datagram, Data
 from orcapod.hashing.semantic_hashing.builtin_handlers import (
@@ -40,6 +41,10 @@ from orcapod.errors import (
     OutputContainerTypeError,
     OutputTypeError,
     UnstorableDatetimeError,
+)
+from orcapod.protocols.spiraldb_run import (
+    acquire_invocation_write_locks,
+    invocation_write_database,
 )
 from orcapod.protocols.core_protocols import DataFunctionProtocol, DataProtocol
 from orcapod.protocols.core_protocols.executor import (
@@ -268,14 +273,9 @@ class DataFunctionBase(TraceableBase, Generic[E]):
             arrow_schema = schema_utils.declared_arrow_schema(
                 self.output_data_schema, context.type_converter
             )
-            # The labelled schema hash is fed into the semantic hasher as a one-schema
-            # tuple (a hash fed into a hash carries its label; a source's system-tag
-            # names hash the tag and data pair the same way), and the name holds the
-            # bare digest.
-            schema_hash = context.arrow_hasher.hash_schema(arrow_schema)
-            self._output_data_schema_hash = context.semantic_hasher.hash_object(
-                (schema_hash,)
-            ).to_hex()
+            self._output_data_schema_hash = function_output_schema_hash(
+                arrow_schema, context
+            )
         return self._output_data_schema_hash
 
     @property
@@ -775,6 +775,12 @@ DECLARATIONS: dict[str, DataFunctionTypeDeclaration] = {
     declaration.type_id: declaration for declaration in (PYTHON_FUNCTION,)
 }
 """Every data function type this version of Orcapod knows, by type id."""
+
+
+def function_output_schema_hash(schema: pa.Schema, context: DataContext) -> str:
+    """Return the bare output schema digest embedded in a function's URI."""
+    schema_hash = context.arrow_hasher.hash_schema(schema)
+    return context.semantic_hasher.hash_object((schema_hash,)).to_hex()
 
 
 def declaration_for(type_id: str) -> DataFunctionTypeDeclaration:
@@ -1288,6 +1294,7 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
         if self._executor is not None:
             if not self._active:
                 return None
+            acquire_invocation_write_locks()
             with _log_validated_outcome(logger) as execution_logger:
                 try:
                     raw = self._executor.execute_callable(
@@ -1307,7 +1314,10 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
                 "capture will not occur. Set an executor to enable logging.",
                 stacklevel=2,
             )
-        return self.direct_call(data, **kwargs)
+        direct_call = self.direct_call
+        if getattr(direct_call, "__func__", None) is not PythonDataFunction.direct_call:
+            acquire_invocation_write_locks()
+        return direct_call(data, **kwargs)
 
     async def async_call(
         self,
@@ -1320,6 +1330,7 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
         if self._executor is not None:
             if not self._active:
                 return None
+            acquire_invocation_write_locks()
             with _log_validated_outcome(logger) as execution_logger:
                 try:
                     raw = await self._executor.async_execute_callable(
@@ -1339,7 +1350,13 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
                 "capture will not occur. Set an executor to enable logging.",
                 stacklevel=2,
             )
-        return await self.direct_async_call(data, **kwargs)
+        direct_async_call = self.direct_async_call
+        if (
+            getattr(direct_async_call, "__func__", None)
+            is not PythonDataFunction.direct_async_call
+        ):
+            acquire_invocation_write_locks()
+        return await direct_async_call(data, **kwargs)
 
     def direct_call(self, data: DataProtocol, **kwargs: Any) -> DataProtocol | None:
         """Execute the function on *data* synchronously (no executor path).
@@ -1356,6 +1373,7 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
         if not self._active:
             return None
 
+        acquire_invocation_write_locks()
         if self._is_async:
             raw_result = self._call_async_function_sync(data, **kwargs)
         else:
@@ -1376,28 +1394,15 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
             **kwargs: Extra keyword arguments merged with ``data.as_dict()``
                 before invoking the function.
         """
-        import asyncio
-
         if not self._active:
             return None
 
+        acquire_invocation_write_locks()
         call_dict = {**data.as_dict(), **kwargs}
         if self._is_async:
             raw_result = await self._function(**call_dict)
         else:
-            import contextvars
-            import functools
-
-            loop = asyncio.get_running_loop()
-            task_ctx = contextvars.copy_context()
-            raw_result = await loop.run_in_executor(
-                None,
-                functools.partial(
-                    task_ctx.run,
-                    self._function,
-                    **call_dict,
-                ),
-            )
+            raw_result = await run_sync_in_thread(self._function, call_dict)
         return self._build_output_data(raw_result)
 
     def to_config(self) -> dict[str, Any]:
@@ -1635,6 +1640,7 @@ class CachedDataFunction(DataFunctionWrapper):
         super().__init__(data_function, **kwargs)
         self._result_database = result_database
         self._record_path_prefix = record_path_prefix
+        self._takes_context: bool = context_parameter is not None
         if context_parameter is not None:
             warn_provisional_pod(CONTEXT_FUNCTION_POD)
             record_path_prefix += ("side_effect_function",)
@@ -1719,21 +1725,30 @@ class CachedDataFunction(DataFunctionWrapper):
                 return output_data
         else:
             self._cache.check_before_side_effect(self.data_context_key)
-        output_data = self._data_function.call(data, logger=logger, **kwargs)
-        if output_data is not None:
-            schema_utils.require_names_not_system(output_data.keys())
-            if not skip_cache_insert:
-                var_dg, exec_dg = self._build_metadata_datagrams()
-                self._cache.store(
-                    data,
-                    output_data,
-                    var_dg,
-                    exec_dg,
-                    data_context_key=self.data_context_key,
+        with (
+            invocation_write_database(self.result_database)
+            if self._takes_context and not skip_cache_insert
+            else nullcontext()
+        ):
+            call = self._data_function.call
+            # The standard method acquires after checking whether it is active.
+            if getattr(call, "__func__", None) is not PythonDataFunction.call:
+                acquire_invocation_write_locks()
+            output_data = call(data, logger=logger, **kwargs)
+            if output_data is not None:
+                schema_utils.require_names_not_system(output_data.keys())
+                if not skip_cache_insert:
+                    var_dg, exec_dg = self._build_metadata_datagrams()
+                    self._cache.store(
+                        data,
+                        output_data,
+                        var_dg,
+                        exec_dg,
+                        data_context_key=self.data_context_key,
+                    )
+                output_data = output_data.with_meta_columns(
+                    **{self.RESULT_COMPUTED_FLAG: True}
                 )
-            output_data = output_data.with_meta_columns(
-                **{self.RESULT_COMPUTED_FLAG: True}
-            )
         return output_data
 
     async def async_call(
@@ -1766,23 +1781,29 @@ class CachedDataFunction(DataFunctionWrapper):
                 return output_data
         else:
             self._cache.check_before_side_effect(self.data_context_key)
-        output_data = await self._data_function.async_call(
-            data, logger=logger, **kwargs
-        )
-        if output_data is not None:
-            schema_utils.require_names_not_system(output_data.keys())
-            if not skip_cache_insert:
-                var_dg, exec_dg = self._build_metadata_datagrams()
-                self._cache.store(
-                    data,
-                    output_data,
-                    var_dg,
-                    exec_dg,
-                    data_context_key=self.data_context_key,
+        with (
+            invocation_write_database(self.result_database)
+            if self._takes_context and not skip_cache_insert
+            else nullcontext()
+        ):
+            call = self._data_function.async_call
+            if getattr(call, "__func__", None) is not PythonDataFunction.async_call:
+                acquire_invocation_write_locks()
+            output_data = await call(data, logger=logger, **kwargs)
+            if output_data is not None:
+                schema_utils.require_names_not_system(output_data.keys())
+                if not skip_cache_insert:
+                    var_dg, exec_dg = self._build_metadata_datagrams()
+                    self._cache.store(
+                        data,
+                        output_data,
+                        var_dg,
+                        exec_dg,
+                        data_context_key=self.data_context_key,
+                    )
+                output_data = output_data.with_meta_columns(
+                    **{self.RESULT_COMPUTED_FLAG: True}
                 )
-            output_data = output_data.with_meta_columns(
-                **{self.RESULT_COMPUTED_FLAG: True}
-            )
         return output_data
 
     def get_cached_output_for_data(

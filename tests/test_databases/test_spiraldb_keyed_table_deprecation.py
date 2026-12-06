@@ -16,9 +16,11 @@ import pytest
 
 sp = pytest.importorskip("spiral")
 
-from orcapod.databases import spiraldb_connector  # noqa: E402  # after the skip
-from orcapod.databases.spiraldb_connector import (  # noqa: E402  # after the skip
-    SpiralDBConnector,
+from orcapod.databases.spiraldb_keyed import (  # noqa: E402  # after the skip
+    connector as spiraldb_connector,
+)
+from orcapod.databases.spiraldb_keyed.connector import (  # noqa: E402  # after the skip
+    SpiralDBKeyedConnector,
     SpiralDBTableNotFoundError,
 )
 
@@ -69,19 +71,19 @@ class _SDK:
 
 
 @pytest.fixture
-def connector() -> Iterator[SpiralDBConnector]:
+def connector() -> Iterator[SpiralDBKeyedConnector]:
     """A connector on the real spiral-sdk client over the stub native client."""
     with (
         patch.object(spiraldb_connector, "sp", _SDK),
         patch.object(spiraldb_connector, "require_sign_in", lambda: None),
     ):
-        made = SpiralDBConnector("p", "d")
+        made = SpiralDBKeyedConnector("p", "d")
         yield made
         made.close()
 
 
 def test_orcapod_opens_keyed_tables_with_no_deprecation_warning(
-    connector: SpiralDBConnector,
+    connector: SpiralDBKeyedConnector,
 ) -> None:
     """With every warning an error, Orcapod's opens of a table (by name, found and not
     found) and of a version (by id) raise what the stub raises, never the deprecation."""
@@ -95,7 +97,7 @@ def test_orcapod_opens_keyed_tables_with_no_deprecation_warning(
             _ = table.arrow_schema(asof=2)
 
 
-def test_a_direct_sdk_open_still_warns(connector: SpiralDBConnector) -> None:
+def test_a_direct_sdk_open_still_warns(connector: SpiralDBKeyedConnector) -> None:
     """The filter Orcapod installs covers its own module only: an open called from
     another module (this test), by name or by id, still warns, after Orcapod's open."""
     client = _Client()
@@ -109,7 +111,7 @@ def test_a_direct_sdk_open_still_warns(connector: SpiralDBConnector) -> None:
 
 
 def test_an_error_filter_added_after_an_open_does_not_reach_orcapods_opens(
-    connector: SpiralDBConnector,
+    connector: SpiralDBKeyedConnector,
 ) -> None:
     """The first matching filter wins: an error filter added after Orcapod's first open
     ranks ahead of a filter that is merely present. Orcapod's later opens, by name and
@@ -124,7 +126,7 @@ def test_an_error_filter_added_after_an_open_does_not_reach_orcapods_opens(
 
 
 def test_a_pytest_warns_block_after_an_open_records_no_deprecation(
-    connector: SpiralDBConnector,
+    connector: SpiralDBKeyedConnector,
 ) -> None:
     """``pytest.warns`` adds an "always" filter; Orcapod's opens inside it, after an
     earlier open, record nothing of the SDK's deprecation."""
@@ -139,7 +141,7 @@ def test_a_pytest_warns_block_after_an_open_records_no_deprecation(
 
 
 def test_the_filter_is_kept_once_however_often_orcapod_opens(
-    connector: SpiralDBConnector,
+    connector: SpiralDBKeyedConnector,
 ) -> None:
     """Moved to the front rather than added again: the filter list never grows."""
     with warnings.catch_warnings():

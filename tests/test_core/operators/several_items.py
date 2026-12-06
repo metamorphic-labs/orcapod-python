@@ -32,6 +32,8 @@ from typing import Any, TypeAlias
 
 import pyarrow as pa
 
+from tests.profiles import is_quick, pairwise
+
 from orcapod.channels import Channel
 from orcapod.core.operators import SemiJoin
 from orcapod.core.operators.static_output_pod import StaticOutputOperatorPod
@@ -148,13 +150,21 @@ class Arrangement:
 
 
 def arrangements(spec: Spec, roles: Sequence[str] = ROLES) -> list[Arrangement]:
-    """Every tag order of ``spec.tag_orders()`` in every layout, for each role."""
-    return [
+    """Tag order, physical layout and role, with pair coverage in quick mode."""
+    rows = [
         Arrangement(order, layout, role)
         for role in roles
         for order in spec.tag_orders()
         for layout in LAYOUTS
     ]
+    if is_quick() and len(roles) == 1 and len(spec.tag_orders()) == len(LAYOUTS):
+        # The caller compares arrangements within one role. Pair each order with a
+        # different layout, including the declared and reversed arrangements.
+        return [
+            Arrangement(order, layout, roles[0])
+            for order, layout in zip(spec.tag_orders(), LAYOUTS, strict=True)
+        ]
+    return list(pairwise(rows, axes=lambda row: (row.tag_order, row.layout, row.roles)))
 
 
 def _layout(spec: Spec, tag_order: tuple[str, ...], layout: str) -> list[str]:

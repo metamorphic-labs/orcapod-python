@@ -2,12 +2,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping
 from contextlib import AbstractContextManager
-from typing import Any, Protocol, TYPE_CHECKING, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from orcapod.protocols.db_connector_protocol import ColumnInfo, DBConnectorProtocol
 
 if TYPE_CHECKING:
     import pyarrow as pa
+
     from orcapod.databases._pending_commits import PendingCommit
 
 
@@ -112,7 +113,11 @@ class ArrowDatabaseProtocol(Protocol):
         record_id: bytes,
         record_id_column: str | None = None,
         flush: bool = False,
-    ) -> pa.Table | None: ...
+        *,
+        committed_only: bool = False,
+    ) -> pa.Table | None:
+        """Read one record, excluding pending rows when ``committed_only`` is set."""
+        ...
 
     def get_all_records(
         self,
@@ -120,6 +125,17 @@ class ArrowDatabaseProtocol(Protocol):
         record_id_column: str | None = None,
     ) -> pa.Table | None:
         """Retrieve all records for a given path as a stream."""
+        ...
+
+    def get_committed_records(
+        self, record_path: tuple[str, ...], record_id_column: str | None = None
+    ) -> pa.Table | None:
+        """Return only committed records, without reading or flushing pending writes.
+
+        Raises:
+            OrcapodDatabaseReadError: If the backend cannot read committed records
+                separately from pending writes.
+        """
         ...
 
     def get_records_by_ids(
@@ -138,11 +154,13 @@ class ArrowDatabaseProtocol(Protocol):
         flush: bool = False,
         *,
         columns: Collection[str] | None = None,
+        committed_only: bool = False,
     ) -> pa.Table | None:
         """Read matching rows, projecting only the requested data columns if given.
 
-        Column names in the filter refer to the stored schema. The database's
-        record id is returned separately when ``record_id_column`` is supplied.
+        Set ``committed_only`` to exclude pending rows. Column names in the filter
+        refer to the stored schema. The database's record id is returned
+        separately when ``record_id_column`` is supplied.
         """
         ...
 
@@ -234,6 +252,8 @@ class ArrowDatabaseProtocol(Protocol):
           cannot be listed raises ``TableListingNotSupportedError``.
         - ``ConnectorArrowDatabase`` on SQLite or PostgreSQL: the original paths of
           registered record tables and pending batches, matched by exact components.
+        - ``ConnectorArrowDatabase`` with writable keyed SpiralDB: the original
+          components from the table identity records and pending paths.
         - ``ConnectorArrowDatabase`` on other connectors: the tables
           whose name in the backend starts with the name ``prefix`` maps to. A
           table name does not keep the path it was made from, so the components
@@ -243,6 +263,8 @@ class ArrowDatabaseProtocol(Protocol):
           table. The last component of a path is exact unless it holds ``__``.
         - ``ExtensionAwareDatabase``: what the database it wraps lists.
         - ``NoOpArrowDatabase``: nothing; it stores no table.
+
+        Use ``list_exact_table_paths`` when the original components are needed.
 
         Args:
             prefix: Leading path components, relative to ``self.base_path``. The
@@ -259,6 +281,17 @@ class ArrowDatabaseProtocol(Protocol):
         """
         ...
 
+    def list_exact_table_paths(
+        self, prefix: tuple[str, ...] = ()
+    ) -> list[tuple[str, ...]]:
+        """List paths as supplied to the store, relative to this database view.
+
+        Raises:
+            TableListingNotSupportedError: If this database cannot recover the
+                original path components.
+        """
+        ...
+
     def to_config(self) -> dict[str, Any]:
         """Serialize database configuration to a JSON-compatible dict.
 
@@ -270,6 +303,15 @@ class ArrowDatabaseProtocol(Protocol):
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> ArrowDatabaseProtocol:
         """Reconstruct a database instance from a config dict."""
+        ...
+
+
+@runtime_checkable
+class PublisherIdentityProtocol(Protocol):
+    """Optional authenticated identity lookup for pipeline publication."""
+
+    def get_publisher_identity(self) -> str | None:
+        """Return the signed-in identity, or `None` when unavailable."""
         ...
 
 
@@ -366,7 +408,7 @@ class FieldMetadataKeepingDatabaseProtocol(Protocol):
 
     ``InMemoryArrowDatabase`` and ``DeltaTableDatabase`` keep it. A
     ``ConnectorArrowDatabase`` keeps it when its connector does: a connector states it
-    with the same member (``SpiralDBConnector`` does; ``SQLiteConnector`` and
+    with the same member (``SpiralDBKeyedConnector`` does; ``SQLiteConnector`` and
     ``PostgreSQLConnector`` do not). ``ExtensionAwareDatabase`` states what the
     database it wraps states. ``NoOpArrowDatabase`` keeps nothing.
     """

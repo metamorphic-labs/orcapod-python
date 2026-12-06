@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from itertools import chain
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 import orcapod
 from orcapod.core.database_writes import (
@@ -52,9 +52,8 @@ from orcapod.pipeline.node_run import (
     RunPlan,
     check_sources,
     clear_run_rows,
-    plan_run,
-    run_owner,
     database_write_scope,
+    plan_run,
 )
 from orcapod.pipeline.observer_losses import RunLosses
 from orcapod.pipeline.restrictions import (
@@ -78,6 +77,7 @@ from orcapod.pipeline.source_consistency import (
     require_consistent_sources,
     require_live_source_bindings,
 )
+from orcapod.pipeline.source_only_job import SourceOnlyPipelineJob
 from orcapod.protocols import core_protocols as cp
 from orcapod.side_effects import SideEffectJobNode, SideEffectNode
 from orcapod.types import NodeConfig
@@ -90,6 +90,7 @@ from orcapod.utils.schema_utils import ReservedColumnNameError
 if TYPE_CHECKING:
     from pathlib import Path
     from types import FrameType
+    from typing import TextIO
 
     from orcapod.core.database_writes import LogTable, WriteDatabase
     from orcapod.core.nodes.source_node import (
@@ -1408,18 +1409,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 whatever the orchestrator's ``error_policy``, also when the read
                 was needed to write a node's results. Its rows are not recomputed
                 and the table is not overwritten.
-            LeaseBusyError: If another writer holds a writable SpiralDB database the
-                run would write (ITL-1844): refused before any source is checked and
-                before anything is computed or written. The leases a run takes are
-                released when it ends, also when it fails.
-            LeaseError: If a SpiralDB writer lease cannot be verified, or released
-                at the end of a run that succeeded (its writes are committed).
+            SpiralDBScopeOpenError: If a writable dataset already has an open
+                write scope in this process.
         """
-        # The writer leases of the writable SpiralDB databases the run writes are held
+        # The write scopes of the writable SpiralDB databases the run writes are held
         # from the source check to the end of the run (ITL-1844).
-        with contextlib.ExitStack() as leases:
+        with contextlib.ExitStack() as write_scopes:
             summary = self._run_holding(
-                leases,
+                write_scopes,
                 orchestrator,
                 observer,
                 materialize_results,
@@ -1433,7 +1430,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
     def _run_holding(
         self,
-        leases: contextlib.ExitStack,
+        write_scopes: contextlib.ExitStack,
         orchestrator: "SyncPipelineOrchestrator | AsyncPipelineOrchestrator | None",
         observer: "ExecutionObserverProtocol | None",
         materialize_results: bool,
@@ -1441,11 +1438,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         *,
         load_only: bool,
     ) -> RunSummary:
-        """``run``, with the run's writer leases entered on ``leases``."""
+        """``run``, with the run's write scopes entered on ``write_scopes``."""
         from orcapod.pipeline.sync_orchestrator import SyncPipelineOrchestrator
 
         prepared = self._prepare_run(
-            commit_every_rows, load_only=load_only, leases=leases
+            commit_every_rows, load_only=load_only, write_scopes=write_scopes
         )
         # The state rule (ITL-1095): a node that holds a current run is not run again.
         plan = prepared.plan
@@ -1526,8 +1523,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             RuntimeError: As for ``run``.
             OrcapodDatabaseWriteError: As for ``run``.
             OrcapodDatabaseReadError: As for ``run``.
-            LeaseBusyError: As for ``run``.
-            LeaseError: As for ``run``.
+            SpiralDBScopeOpenError: As for ``run``.
         """
         from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
 
@@ -1539,11 +1535,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 f"{type(orchestrator).__name__}. Use job.run(orchestrator=...) to run "
                 "it."
             )
-        # The writer leases of the writable SpiralDB databases the run writes
+        # The write scopes of the writable SpiralDB databases the run writes
         # (ITL-1844).
-        with contextlib.ExitStack() as leases:
+        with contextlib.ExitStack() as write_scopes:
             summary = await self._run_async_holding(
-                leases,
+                write_scopes,
                 orchestrator,
                 observer,
                 materialize_results,
@@ -1557,7 +1553,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
     async def _run_async_holding(
         self,
-        leases: contextlib.ExitStack,
+        write_scopes: contextlib.ExitStack,
         orchestrator: "AsyncPipelineOrchestrator",
         observer: "ExecutionObserverProtocol | None",
         materialize_results: bool,
@@ -1565,9 +1561,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         *,
         load_only: bool,
     ) -> RunSummary:
-        """``run_async``, with the run's writer leases entered on ``leases``."""
+        """``run_async``, with the run's write scopes entered on ``write_scopes``."""
         prepared = self._prepare_run(
-            commit_every_rows, load_only=load_only, leases=leases
+            commit_every_rows, load_only=load_only, write_scopes=write_scopes
         )
         # The state rule (ITL-1095): a node that holds a current run is not run again.
         plan = prepared.plan
@@ -1600,14 +1596,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         commit_every_rows: int,
         *,
         load_only: bool = False,
-        leases: contextlib.ExitStack | None = None,
+        write_scopes: contextlib.ExitStack | None = None,
     ) -> "_PreparedRun":
         """Check the job can run and build what a run needs; shared by both run forms.
 
         Args:
             commit_every_rows: As for ``run``.
             load_only: As for ``run``: a loaded job can run only this way.
-            leases: Where the run's SpiralDB writer leases are entered (ITL-1844),
+            write_scopes: Where the run's SpiralDB write scopes are entered (ITL-1844),
                 just before its sources are checked; ``None`` takes none.
 
         Returns:
@@ -1809,12 +1805,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # source, is refused before any source is checked and before anything is
         # computed or written (ITL-1218).
         refuse_restriction_conflicts(exec_dag.nodes())
-        # One writer per SpiralDB database (ITL-1844): the run takes the writer lease of
-        # every database it may write before a source is checked (a cached source writes
-        # its cache then) and before anything is computed or written. A second writer
-        # is refused here.
-        if leases is not None:
-            leases.enter_context(
+        # Open the scopes before source checks, which can write cached source rows.
+        if write_scopes is not None:
+            write_scopes.enter_context(
                 database_write_scope(
                     list(exec_dag.nodes()),
                     load_only=load_only,
@@ -1827,11 +1820,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                         self._database,
                         *(r.database for r in self._retry_attachment_flushes.values()),
                     ),
-                    owner=run_owner("/".join(self._name)),
                 )
             )
-        # Once preflight passes and the leases are held, stored row counts may change
-        # during the run. A run refused its lease keeps the last run's save state.
+        # Once preflight passes and the write scopes are open, stored row counts may change
+        # during the run.
         self._last_run_finished = False
         # Every source first takes in any new data, moving its modified time, before
         # the state rule judges any node (ITL-1102).
@@ -2166,10 +2158,18 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 configuration exactly (a ``CSVSource`` whose explicit schema holds
                 Arrow metadata); nothing is written then.
         """
+        from pathlib import Path as _Path
+
+        path = _Path(path)
+        text = self._saved_text()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8", newline="\n")
+
+    def _saved_text(self) -> str:
+        """Encode the job in its saved-job format."""
         import json as _json
         import os
         import tempfile
-        from pathlib import Path as _Path
 
         from orcapod.pipeline.serialization import (
             PIPELINE_JOB_FORMAT_VERSION,
@@ -2185,9 +2185,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             raise ValueError("No compiled pipeline to save.")
 
         pipeline = self.compiled_pipeline
-
-        path = _Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
 
         # Save the pipeline blueprint inline via a temporary file
         with tempfile.NamedTemporaryFile(suffix=".json", delete=False, mode="w") as tmp:
@@ -2259,8 +2256,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             },
         }
 
-        with open(path, "w") as f:
-            _json.dump(output, f, indent=2)
+        return _json.dumps(output, indent=2)
 
     def _run_record(self) -> dict[str, Any]:
         """Return the run metadata to write to a job file."""
@@ -2316,13 +2312,47 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         }
 
     @classmethod
+    @overload
     def load(
         cls,
         path: "str | Path",
         database: "ArrowDatabaseProtocol | None" = None,
         *,
         result_database: "ArrowDatabaseProtocol | None" = None,
-    ) -> "PipelineJob":
+        read_only: Literal[False] = False,
+    ) -> "PipelineJob": ...
+
+    @classmethod
+    @overload
+    def load(
+        cls,
+        path: "str | Path",
+        database: "ArrowDatabaseProtocol | None" = None,
+        *,
+        result_database: "ArrowDatabaseProtocol | None" = None,
+        read_only: Literal[True],
+    ) -> SourceOnlyPipelineJob: ...
+
+    @classmethod
+    @overload
+    def load(
+        cls,
+        path: "str | Path",
+        database: "ArrowDatabaseProtocol | None" = None,
+        *,
+        result_database: "ArrowDatabaseProtocol | None" = None,
+        read_only: bool,
+    ) -> "PipelineJob | SourceOnlyPipelineJob": ...
+
+    @classmethod
+    def load(
+        cls,
+        path: "str | Path",
+        database: "ArrowDatabaseProtocol | None" = None,
+        *,
+        result_database: "ArrowDatabaseProtocol | None" = None,
+        read_only: bool = False,
+    ) -> "PipelineJob | SourceOnlyPipelineJob":
         """Deserialize a ``PipelineJob`` from a JSON file to read its stored results.
 
         A loaded job is for reading the results its saved run stored; it cannot be
@@ -2342,6 +2372,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         cannot be rebuilt for another reason (a moved file) is logged as a
         warning. Neither affects reading the other nodes. A subsequent save
         preserves the unresolved source configurations and the original run record.
+        Saved local Delta database bindings require existing root directories.
+        A missing root leaves the binding unresolved and logs a warning.
 
         Args:
             path: Path to the JSON file produced by ``save()``.
@@ -2354,16 +2386,20 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 database (ITL-1408), required when the file names a connector
                 database. When provided, it is used whatever the file
                 says, except that when the saved and the given databases are both
-                SpiralDB, their modes (writable or plain) must match. Otherwise the one the file names is rebuilt from its saved
-                configuration, as the job's database is; a file that names none
-                keeps the results in the job's database (``<name>/_result``). When
-                the file names one that cannot be rebuilt, the function nodes get no
-                database (a warning says what to pass) rather than the job's own
-                ``_result`` location, which holds none of their results.
+                SpiralDB, their modes (writable or plain) must match. By default,
+                the separate database is rebuilt from its saved configuration.
+                A file that names none keeps the results in the job's database
+                (``<name>/_result``). If the named database cannot be rebuilt, a
+                warning is logged and the function results are unavailable.
+            read_only: Open the provisional stored source view without restoring
+                original source bindings or operator implementations. A saved
+                separate result database requires an explicit ``result_database``
+                to expose its function results. Opening the view and reading its
+                sources make no writes to database tables.
 
         Returns:
-            A read-only ``PipelineJob`` whose nodes' stored views serve their stored
-            results.
+            A ``PipelineJob`` by default, or a ``SourceOnlyPipelineJob`` when
+            ``read_only=True``.
 
         Raises:
             InconsistentSourceError: If distinct reconstructed source objects
@@ -2381,7 +2417,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 the argument that gives it is missing: a connector is not rebuilt
                 from a file. The message names each such binding. Also if a
                 SpiralDB database was saved writable
-                (``SpiralDBConnector(..., writable=True)``) and the one given is a
+                (``SpiralDBKeyedConnector(..., writable=True)``) and the one given is a
                 plain SpiralDB connector database, or the other way round
                 (ITL-1844). Only a SpiralDB database of the other kind is refused:
                 a database that is not a SpiralDB one may stand for a saved
@@ -2389,10 +2425,52 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 or a ``writable`` that is not a boolean is refused whatever
                 database is given, also when none is (checked first).
         """
+        with open(path, encoding="utf-8") as stream:
+            return cls._load_saved_job(
+                stream,
+                database=database,
+                result_database=result_database,
+                read_only=read_only,
+            )
+
+    @classmethod
+    @overload
+    def _load_saved_job(
+        cls,
+        stream: TextIO,
+        database: ArrowDatabaseProtocol | None = None,
+        *,
+        result_database: ArrowDatabaseProtocol | None = None,
+        read_only: Literal[False] = False,
+        repository_database: ArrowDatabaseProtocol | None = None,
+    ) -> PipelineJob: ...
+
+    @classmethod
+    @overload
+    def _load_saved_job(
+        cls,
+        stream: TextIO,
+        database: ArrowDatabaseProtocol | None = None,
+        *,
+        result_database: ArrowDatabaseProtocol | None = None,
+        read_only: bool,
+        repository_database: ArrowDatabaseProtocol | None = None,
+    ) -> PipelineJob | SourceOnlyPipelineJob: ...
+
+    @classmethod
+    def _load_saved_job(
+        cls,
+        stream: TextIO,
+        database: ArrowDatabaseProtocol | None = None,
+        *,
+        result_database: ArrowDatabaseProtocol | None = None,
+        read_only: bool = False,
+        repository_database: ArrowDatabaseProtocol | None = None,
+    ) -> PipelineJob | SourceOnlyPipelineJob:
+        """Reconstruct a job or its stored source view from saved text."""
         import json as _json
         import os
         import tempfile
-        from pathlib import Path as _Path
 
         from orcapod.core.nodes.source_node import SourceNodeBase
         from orcapod.pipeline.graph import Pipeline
@@ -2402,6 +2480,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             check_source_config_binding,
             require_current_format,
             require_tag_only_columns,
+            resolve_database_from_config,
+            reuse_repository_database,
             resolve_source_from_config,
             saved_connector_kind,
             saved_database_kind,
@@ -2411,9 +2491,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             warn_saved_tags_as_data,
         )
 
-        path = _Path(path)
-        with open(path) as f:
-            data = _json.load(f)
+        path = getattr(stream, "name", "published job")
+        data = _json.load(stream)
 
         try:
             require_current_format(
@@ -2424,9 +2503,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             exc.add_note(f"Loading the job file {path}")
             raise
 
-        # A saved SpiralDB connector configuration this version does not read (a
-        # ``store`` key, a ``writable`` that is not a boolean) is refused first, given
-        # a connector or not, so an old file is told about writable=True (ITL-1844).
+        # Report unsupported keyed SpiralDB configurations before reporting missing
+        # connectors, even if the caller supplies a connector for the affected slot.
         unreadable = [
             f"bindings.{slot_name}: {reason}"
             for slot_name in ("database", "result_database")
@@ -2439,6 +2517,17 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         ]
         if unreadable:
             raise ValueError(f"{path}: " + "; ".join(unreadable) + ".")
+        if repository_database is not None:
+            bindings = data.get("bindings", {})
+            if database is None:
+                database = reuse_repository_database(
+                    bindings.get("database"), repository_database
+                )
+            if result_database is None:
+                result_database = reuse_repository_database(
+                    bindings.get("result_database"), repository_database
+                )
+
         # A connector is supplied by the user, never rebuilt from the file (ITL-1391):
         # refused before anything is rebuilt. Nothing of the saved configuration is
         # shown.
@@ -2481,7 +2570,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             tmp_path = tmp.name
             _json.dump(data["pipeline"], tmp)
         try:
-            pipeline = Pipeline.load(tmp_path)
+            pipeline = Pipeline._load(tmp_path, restore_operators=not read_only)  # pyright: ignore[reportPrivateUsage]  # shared blueprint loader
         except ValueError as exc:
             # The embedded pipeline was read from a temporary file: name the job file.
             message = str(exc)
@@ -2498,6 +2587,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             if isinstance(node, SourceNodeBase)
         }
         sources: dict[str, cp.StreamProtocol] = {}
+        saved_source_details: dict[str, str] = {}
         unresolved_sources: dict[str, dict[str, Any]] = {}
         sources_by_config: dict[str, cp.StreamProtocol | None] = {}
         for spec_name, src_config in (
@@ -2522,6 +2612,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 check_saved_source_config(src_config)
             except ValueError as exc:
                 raise ValueError(f"{path}: source {spec_name!r}: {exc}") from exc
+            if read_only:
+                from orcapod.pipeline.serialization import saved_source_display_class
+
+                if spec_name in slots:
+                    saved_source_details[slots[spec_name].label] = (
+                        saved_source_display_class(src_config)
+                    )
+                continue
             failure: Exception | None = None
             source: cp.StreamProtocol | None = None
             try:
@@ -2612,11 +2710,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             store_config = bindings.get("database")
             if store_config:
                 try:
-                    from orcapod.pipeline.serialization import (
-                        resolve_database_from_config,
+                    effective_database = resolve_database_from_config(
+                        store_config, create_base_path=False
                     )
-
-                    effective_database = resolve_database_from_config(store_config)
                 except Exception as exc:
                     unresolved_database = store_config
                     # The exception's type, never its text (ITL-1391).
@@ -2639,7 +2735,12 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         unresolved_result_database: dict[str, Any] | None = None
         if effective_result_database is None:
             result_config = data.get("bindings", {}).get("result_database")
-            if result_config and result_config.get("type") == "in_memory":
+            if result_config is not None and not isinstance(result_config, dict):
+                raise ValueError(f"{path}: bindings.result_database must be an object.")
+            if result_config and read_only:
+                # The function nodes need a live handle to their separate store.
+                unresolved_result_database = result_config
+            elif result_config and result_config.get("type") == "in_memory":
                 # An in-memory database holds nothing once its process ended: a new
                 # one would be empty, so it is not available, as a connector is not.
                 unresolved_result_database = result_config
@@ -2652,12 +2753,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 )
             elif result_config:
                 try:
-                    from orcapod.pipeline.serialization import (
-                        resolve_database_from_config,
-                    )
-
                     effective_result_database = resolve_database_from_config(
-                        result_config
+                        result_config, create_base_path=False
                     )
                 except Exception as exc:
                     unresolved_result_database = result_config
@@ -2811,6 +2908,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     databases={},
                     job_content_hash=node_job_content_hashes.get(bp_node.label),
                     expected_row_count=expected_rows.get(bp_node.label),
+                    restore_cache_path=read_only,
                 )
                 job._persistent_node_map[node_hash] = ojn
 
@@ -2860,7 +2958,29 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         job._node_graph = job_dag
 
         if effective_database is not None:
-            job._distribute_databases()
+            if read_only:
+                job._attach_database_views(
+                    *job._database_views(effective_database, effective_result_database)
+                )
+            else:
+                job._distribute_databases()
+
+        if read_only:
+            saved_descriptors = {
+                label: descriptor
+                for descriptor in data["pipeline"]["nodes"].values()
+                if (label := descriptor.get("label")) in job._nodes
+            }
+            return SourceOnlyPipelineJob._from_nodes(  # pyright: ignore[reportPrivateUsage]  # loader builds the view
+                job.name,
+                {label: job._nodes[label] for label in saved_descriptors},
+                job_dag,
+                {
+                    label: descriptor["output_schema"]
+                    for label, descriptor in saved_descriptors.items()
+                },
+                saved_source_details,
+            )
 
         # Restore run metadata (run_block was already parsed earlier in this method)
         status = run_block.get("status", "pending")

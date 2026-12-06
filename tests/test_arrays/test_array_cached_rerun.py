@@ -82,7 +82,11 @@ SCRIPT = textwrap.dedent(
 
 def _run(store: Path, counter: Path, mode: str) -> dict[str, Any]:
     repo_root = Path(__file__).resolve().parents[2]
-    env = {**os.environ, "PYTHONPATH": str(repo_root), "RUST_LOG": "error"}
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join((str(repo_root / "src"), str(repo_root))),
+        "RUST_LOG": "error",
+    }
     proc = subprocess.run(
         [sys.executable, "-c", SCRIPT, str(store), str(counter), mode],
         capture_output=True,
@@ -121,3 +125,22 @@ def test_cached_rerun_in_fresh_process(tmp_path: Path, mode: str) -> None:
             list(expected.shape),
             expected.tobytes().hex(),
         ]
+
+
+def test_cached_rerun_child_imports_checkout_source_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the child on the snapshot's source tree under an editable install."""
+    snapshot = tmp_path / "snapshot"
+    module = snapshot / "tests/test_arrays/test_array_cached_rerun.py"
+
+    def run(
+        args: list[str], *, env: dict[str, str], cwd: Path, **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        assert cwd == snapshot
+        assert env["PYTHONPATH"].split(os.pathsep)[0] == str(snapshot / "src")
+        return subprocess.CompletedProcess(args, 0, stdout="JSON:{}\n", stderr="")
+
+    monkeypatch.setitem(globals(), "__file__", str(module))
+    monkeypatch.setattr(subprocess, "run", run)
+    assert _run(tmp_path / "store", tmp_path / "calls", "sync") == {}

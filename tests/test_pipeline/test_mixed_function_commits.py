@@ -492,6 +492,11 @@ class DatabaseWithoutCommitGuards:
     def get_all_records(self, *args: Any, **kwargs: Any) -> pa.Table | None:
         return self._inner.get_all_records(*args, **kwargs)
 
+    def get_committed_records(
+        self, record_path: tuple[str, ...], record_id_column: str | None = None
+    ) -> pa.Table | None:
+        return self._inner.get_committed_records(record_path, record_id_column)
+
     def get_records_by_ids(self, *args: Any, **kwargs: Any) -> pa.Table | None:
         return self._inner.get_records_by_ids(*args, **kwargs)
 
@@ -515,6 +520,11 @@ class DatabaseWithoutCommitGuards:
 
     def list_table_paths(self, prefix: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
         return self._inner.list_table_paths(prefix)
+
+    def list_exact_table_paths(
+        self, prefix: tuple[str, ...] = ()
+    ) -> list[tuple[str, ...]]:
+        return self._inner.list_exact_table_paths(prefix)
 
     def to_config(self) -> dict[str, Any]:
         return self._inner.to_config()

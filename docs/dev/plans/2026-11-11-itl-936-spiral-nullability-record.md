@@ -8,9 +8,9 @@
 records each table's non-nullable column paths in the table's key-value metadata when it
 writes, restores them on read, and checks every batch, so recorded columns arrive as `T`.
 
-**Architecture:** A pure module `orcapod/databases/spiraldb_nullability.py` (no pyspiral import)
+**Architecture:** A pure module `orcapod/databases/spiraldb_keyed/nullability.py` (no pyspiral import)
 encodes/decodes a versioned, chunked JSON record, applies it to an Arrow schema and checks a
-batch against it. `SpiralDBConnector` calls it in `upsert_records` (write the record on a
+batch against it. `SpiralDBKeyedConnector` calls it in `upsert_records` (write the record on a
 table's first write, refuse a disagreeing later write, refuse nulls in non-null paths before
 anything is written), `get_column_info` (schema) and `iter_batches` (check + restore per
 batch), wrapping errors with project/dataset/table. Tables without a record are untouched.
@@ -86,7 +86,7 @@ into a struct of null fields ("SpiralDB doesn't allow struct-level nullability")
   -> dict[str, bytes]`; any writer does `table.set_metadata(nullability_record_metadata(schema))`
   with the Arrow schema it writes. `orcapod.databases.read_nullability_record(metadata) ->
   frozenset[tuple[str, ...]] | None` reads it back (for `verify`).
-* `SpiralDBConnector.upsert_records(records)`:
+* `SpiralDBKeyedConnector.upsert_records(records)`:
   1. Check `records` has no null in any non-null path (else `NullInNonNullableColumnError`,
      nothing written: SpiralDB would store `0` in a struct field).
   2. Table has a record: the incoming schema's non-null paths must equal it, else
@@ -155,12 +155,12 @@ if read_nullability_record(table.get_metadata()) != read_nullability_record(kv):
 
 ## File structure
 
-* Create `src/orcapod/databases/spiraldb_nullability.py`: record encode/decode, schema apply,
+* Create `src/orcapod/databases/spiraldb_keyed/nullability.py`: record encode/decode, schema apply,
   batch enforce. Pure pyarrow.
 * Modify `src/orcapod/errors.py`: `NullabilityRecordError`, `NullabilityRecordMismatchError`,
   `NullInNonNullableColumnError` (all `ValueError` subclasses; the last two carry
   `column`/`table` attributes).
-* Modify `src/orcapod/databases/spiraldb_connector.py`: write/read integration.
+* Modify `src/orcapod/databases/spiraldb_keyed/connector.py`: write/read integration.
 * Modify `src/orcapod/databases/__init__.py`: export the two public helpers.
 * Modify `tests/test_databases/fake_pyspiral.py`: server nullability behaviour.
 * Tests: `tests/test_databases/test_spiraldb_nullability.py` (helpers),
@@ -188,7 +188,7 @@ if read_nullability_record(table.get_metadata()) != read_nullability_record(kv):
   chunk; digest mismatch; 400-column table splits into chunks each ≤ 8 KiB; map item non-null
   raises; apply to schema; path absent from schema raises; enforce: null at top level, in a
   struct field, in a list item raises with the dotted column path; clean batch is cast.
-- [ ] Implement `spiraldb_nullability.py` and the errors. Commit.
+- [ ] Implement `spiraldb_keyed/nullability.py` and the errors. Commit.
 
 ### Task 2: Connector write path (TDD on the fake)
 
@@ -205,7 +205,7 @@ if read_nullability_record(table.get_metadata()) != read_nullability_record(kv):
 
 ### Task 4: Source end to end
 
-- [ ] Rewrite `TestNonNullableColumns` to write through `SpiralDBConnector` (record) and show:
+- [ ] Rewrite `TestNonNullableColumns` to write through `SpiralDBKeyedConnector` (record) and show:
   `T` schema, pod `x: float`/`int` runs, Join, save/load. Unrecorded table: pod refused.
 - [ ] Unrecorded table hashes pinned by explicit values (computed before the change).
 - [ ] `TestSourceId.test_explicit_source_id_keeps_its_hashes`: the table written through the

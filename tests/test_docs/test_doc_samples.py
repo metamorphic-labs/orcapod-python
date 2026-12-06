@@ -9,6 +9,7 @@ know (shared namespace per page, the ``<!-- docs-test: skip -->`` marker, the
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import subprocess
@@ -279,15 +280,37 @@ def test_doc_pages_are_discovered():
 
 def test_spiraldb_limits_describe_when_key_scans_are_needed():
     """The key index and full-row reads have different scan costs."""
-    page = (REPO_ROOT / "docs/concepts/spiraldb-database.md").read_text(
+    page = (REPO_ROOT / "docs/concepts/spiraldb-keyed-database.md").read_text(
         encoding="utf-8"
     )
     limits = " ".join(page.split("## Limits\n", 1)[1].split("\n## ", 1)[0].split())
 
-    assert "first key check" in limits
-    assert "after index invalidation" in limits
-    assert "use the lease's key index" in limits
-    assert "read of stored rows reads the whole table" in limits
+    assert "scans the whole key column of a table with rows" in limits
+    assert "neither an index nor reusable keys from an earlier read or append" in limits
+    assert "after a failed append invalidates the index" in limits
+    assert "Successful appends update the index" in limits
+    assert (
+        "Outside a write scope, every check for one or more keys in a table with rows scans the key column"
+        in limits
+    )
+    assert "Reads of stored rows load the whole table" in limits
+    assert "lease" not in limits
+
+
+def test_discovery_sample_uses_multiple_tags_and_outputs() -> None:
+    """Show multi-column roles in the discover-and-open example."""
+    text = (REPO_ROOT / "docs/concepts/sources.md").read_text(encoding="utf-8")
+    example = text.split("**Discovering results in a database.**", 1)[1]
+    code = example.split("```python\n", 1)[1].split("```", 1)[0]
+    columns = {
+        node.arg: node.value
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.keyword)
+    }
+    for argument in ("tag_columns", "output_keys"):
+        values = columns[argument]
+        assert isinstance(values, (ast.List, ast.Tuple))
+        assert len(values.elts) >= 2
 
 
 @pytest.mark.parametrize("page", DOC_PAGES)

@@ -98,6 +98,9 @@ const page = (label, slug) => ({ label, slug });
 export default defineConfig({
 	site,
 	base,
+	redirects: {
+		'/concepts/spiraldb-database': `${base}concepts/spiraldb-keyed-database/`,
+	},
 	// mkdocs rendered '--' and quotes as written; so does the site.
 	markdown: { smartypants: false },
 	// sharp is not installed (pnpm-workspace.yaml): images are served as they are.
@@ -169,7 +172,7 @@ export default defineConfig({
 						page('Function Pods', 'concepts/function-pods'),
 						page('Data-tags', 'concepts/data-tags'),
 						page('Pipelines and Jobs', 'concepts/pipeline-job'),
-						page('SpiralDB as a Job\'s Database', 'concepts/spiraldb-database'),
+						page('Keyed SpiralDB as a Job\'s Database', 'concepts/spiraldb-keyed-database'),
 						page('Provenance', 'concepts/provenance'),
 						page('Working in Notebooks', 'concepts/notebooks'),
 						page('Your Own Data Types', 'concepts/your-own-data-types'),

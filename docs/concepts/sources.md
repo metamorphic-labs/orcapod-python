@@ -581,19 +581,19 @@ again only when the version moved. A changed environment or saved login, or a cl
 whose calls failed, gives the next new source a new client. Closing a source affects no other;
 the client goes with the last source that uses it, and a forked process starts with none.
 
-A plain `SpiralDBConnector` only reads: a write through it (or a job whose database is on
-one) raises `SpiralDBWriteNotSupportedError`. A job can keep its tables in SpiralDB through
-a writable SpiralDB database, `SpiralDBConnector(..., writable=True)`: see
-[SpiralDB as a Job's Database](spiraldb-database.md).
+A plain `SpiralDBKeyedConnector` only reads: a write through it (or a job whose database is on
+one) raises `SpiralDBWriteNotSupportedError`. Use `SpiralDatabase` to store job tables
+in SpiralDB. See
+[Keyed SpiralDB as a Job's Database](spiraldb-keyed-database.md).
 
 Replace the example project, dataset and table names with identifiers you can access.
 To find the tables of a dataset and their key columns:
 
 <!-- docs-test: skip -->
 ```python
-from orcapod.databases import SpiralDBConnector
+from orcapod.databases import SpiralDBKeyedConnector
 
-with SpiralDBConnector("my-project-123456", dataset="my_dataset") as spiral:
+with SpiralDBKeyedConnector("my-project-123456", dataset="my_dataset") as spiral:
     print(spiral.get_table_names())
     print(spiral.get_pk_columns("sensor_reading"))
 ```
@@ -741,9 +741,8 @@ rows in which every named column equals its value. Several conditions can be giv
 call, as keywords or as a mapping, or across chained calls:
 `readings.where(sensor_id=106, site_id=2)` and
 `readings.where(sensor_id=106).where(site_id=2)` are the same restriction, reading the
-same rows. The conditions are a `Condition` (`orcapod.types`): `where(...)` builds one with
-`Condition.of(...)`, which takes the same arguments, and a `Condition` built beforehand can be
-given instead (`readings.where(Condition.of(sensor_id=106, site_id=2))`). A source
+same rows. `where(...)` builds a `Condition` (`orcapod.types`) or accepts one built
+beforehand (`readings.where(Condition.of(sensor_id=106, site_id=2))`). A source
 restricted by a condition, a `limit=`, or both is **restricted**. Every source states its
 restriction through two read-only properties: `condition` (the empty `Condition` when it
 reads every row) and `row_limit` (`None` without a limit).
@@ -767,7 +766,7 @@ second_hour = readings.where(col("timestamp") >= hour, col("timestamp") < 2 * ho
 one_sensor = first_hour.where(sensor_id=106)  # a range and an equality
 ```
 
-Ranges and equalities all must hold, on one column or several, given in one call or across
+Ranges, equalities and memberships all must hold, on one column or several, given in one call or across
 chained calls in any order: the order never changes the rows, the condition or how it is
 saved. Ranges that cannot all hold are kept and read no row. A null meets no range. SpiralDB
 applies a range in the scan, so only the window's rows are transferred, and the row cap
@@ -775,8 +774,8 @@ counts them. A bound is checked as an equality value is: exactly of the column's
 (`int`, `datetime`, `date`), held exactly by its Arrow type (`-1` is refused for an unsigned
 column, a microsecond for `timestamp[s]`, a naive `datetime` for a zoned column), never
 converted, rounded or clamped. Ranges of strings, binary values, booleans and other
-unsupported types are refused, as are conditions such as `is_in`, null tests, `!=`,
-comparisons between columns, `|`, and `~`.
+unsupported types are refused. The source also refuses null tests, `!=`, comparisons
+between columns, `|` and negation of a comparison.
 
 Use `filter` for float ranges. Orcapod evaluates `filter` after the read, treating `0.0` and
 `-0.0` as equal and all NaNs as one value ordered after every number. `where` pushes the
@@ -829,14 +828,16 @@ explore = readings.where(sensor_id=106, site_id=2)
 # The pipeline: the same selection as a step, part of every downstream identity.
 kept = readings.filter(sensor_id=106, site_id=2)
 
-# Use a filter for conditions such as is_in that where cannot apply.
-late = readings.filter(col("timestamp") >= 1_000_000, col("sensor_id").is_in([106, 107]))
+# Restrict the read to several sensors and a time window.
+late = readings.where(col("sensor_id").is_in([106, 107]), col("timestamp") >= 1_000_000)
 ```
 
 A filter directly over a source reads every row the source reads (the whole table, or what
 the source's own `where` and `limit` select) and then filters them; its condition is never
-pushed into the source. `where` reads only the matching rows. On a large table, keep `where` on the source for speed and put the same
-`filter` in the pipeline for its identity: the rows are the same, and the restriction rules
+pushed into the source. `where` returns only matching rows. A pushed predicate can
+reduce transfer, while a locally checked membership can transfer nonmatching rows.
+For an equality that SpiralDB can push down on a large table, use `where` at the source and
+the same `filter` in the pipeline for its identity: the rows are the same, and the restriction rules
 above apply to the source. This holds for equalities on integer, string, bytes, bool, date and
 timestamp columns, on a source without a `limit`. With a `limit` it does not: the source
 reads the first rows that match the `where`, so the `filter` sees other rows than it would
@@ -907,13 +908,32 @@ print(Condition.of(day=day, started=started, recorded=recorded))
 
 - **One mechanism.** `where()` adds to the conditions given with `where=` (a mapping or a
   `Condition`) when the source was built (`Condition.combined`), and SpiralDB applies them
-  in the scan. If you call `SpiralDBConnector.scan_batches` directly, its PROVISIONAL
+  in the scan. If you call `SpiralDBKeyedConnector.scan_batches` directly, its PROVISIONAL
   `where` parameter takes a `Condition`. Use `Condition.of(...)` to wrap a mapping.
   A column already restricted to another value is refused, as is a column the table
   does not have, `None` (a null equals nothing) and
   `where()` with no condition. Everything else of the source is carried over: the pinned
   table version, `limit`, `max_rows`, the tags and data-tags, `tags_as_data`, the key
   columns, the source id and the label. The original source is not changed.
+- **Set membership.** Use `where(col("sensor_id").is_in([106, 107]))` to read rows
+  with any of the named values. You can combine membership with equalities, ranges or
+  other memberships. Mapping and keyword values can also be lists, tuples, sets or
+  frozensets, such as `where(sensor_id=[106, 107])`. The collection must contain at least
+  one value and cannot contain `None`. The equality type and exactness rules apply to every
+  member. Duplicate values and value order have no effect on the selected rows or how
+  the membership is displayed or saved. On the leading primary-key column, or on a
+  later key column with an equality on every preceding key column, Orcapod sends sorted
+  exact point ranges in one scan at every list size. Other pushed predicates still apply.
+  Float keys and prefixes containing float keys use the existing scan filters while
+  signed-zero behavior in point ranges remains unverified. For other memberships,
+  Orcapod can send a balanced OR of equalities, with a shared budget of up to 512
+  membership equalities. For larger memberships or literals the SDK cannot represent,
+  such as `float16` values, Orcapod checks membership locally before applying the limit.
+  On an integer, timestamp or date key, it can also push the range from the least to
+  greatest member into the scan.
+  A wide range can transfer many nonmatching rows. When a locally checked membership
+  has no usable range or other pushed predicate, the source may scan the entire table.
+  `max_rows` caps matching output rows. It does not cap the rows SpiralDB transfers.
 - **Exact values.** An integer column takes a Python `int`, a float column takes a Python
   `float`, a date column takes a `datetime.date`, and a timestamp column takes a
   `datetime.datetime`. A float column without a logical type also takes a Python `int`.
@@ -923,10 +943,11 @@ print(Condition.of(day=day, started=started, recorded=recorded))
   call if the column's Arrow type cannot hold the value exactly. For example, on a
   `float32` column, `where(x=0.5)` is valid and `where(x=0.1)` raises. ITL-1480 tracks
   revisiting this refusal. Lists and structs take no condition.
-- **The table system's equality.** Each condition is sent to SpiralDB as `column == value`,
-  and which rows it selects is SpiralDB's own equality, not Orcapod's. For a float column,
+- **The table system's equality.** Each equality or membership value uses SpiralDB's
+  own equality. For a float column,
   `0.0` does not select the `-0.0` rows (seen on the service, not documented by it). An
-  equality to `-0.0` or a NaN raises `TypeError` for now and points to `filter`. SpiralDB matches
+  equality or membership containing `-0.0` or a NaN raises `TypeError` and points to
+  `filter`. SpiralDB matches
   them by their bits, while Orcapod counts `-0.0` equal to `0.0` and NaN equal to NaN, so
   the rows read would depend on which of two equal values a condition kept. ITL-1480 tracks
   revisiting the float refusals. SpiralDB cannot compare a `float16` column, so Orcapod reads the rows the
@@ -1097,20 +1118,21 @@ schema that release read it with, so schemas, hashes and source ids stay the sam
 
 SpiralDB can store a column in an encoding of its own, such as `vortex.turboquant`, a lossy
 quantized form of a float vector. SpiralDB reports such a column with its encoding's Arrow
-extension name and parameters on the field, at the top level or on a field of a struct
-column. Orcapod does not decode such a value, and does not copy it. It presents the column
-as **references** to its entries, one per row:
+extension name and parameters on a field. `spiraldb_entries.encoded_columns` finds
+these encodings on top-level fields and inside nested fields. Orcapod presents the
+whole column as **references**, one per row. A source scan can then select rows and
+read the other columns without transferring or decoding the encoded values. A function
+that needs the original Arrow representation can read just the entry it needs.
 
 - The column keeps its name and position, and its type is `orcapod.SpiralDBEntry` (Arrow
   extension `orcapod.spiraldb.entry`), never null. A struct column with an encoded field
   becomes one reference column: the reference names the whole struct column, because
   Orcapod puts no logical type inside a struct field.
-- A reference names exactly one entry: the table's id (`table_id`), the version the source
-  read (`version`, the snapshot SpiralDB resolved the source's `pinned_version` to), the
-  row's primary-key values (`key`, the canonical JSON of the key columns in key order, the
-  form of a record ID), the column (`column`) and the address of the SpiralDB service the source read from (`service`, such
-  as `https://spiral.example.invalid`; never a credential). The entry it names may itself
-  hold a null.
+- `SpiralDBTableSource._with_references` and `spiraldb_entries.reference_column` build
+  the locator from the table's id (`table_id`), the exact snapshot the source read
+  (`version`), the row's primary-key values (`key`), the column name (`column`), and
+  the SpiralDB service address (`service`, such as `https://spiral.example.invalid`).
+  The locator holds no credentials. The entry it names may itself hold a null.
 - The scan does not read the encoded columns. Every other column, and every record ID, is
   read exactly as from the same table without them.
 - `entry.read()` returns the entry: a `pyarrow.Table` of one row and one column, the value
@@ -1127,7 +1149,7 @@ as **references** to its entries, one per row:
   a given `client` always goes to SpiralDB and computes no hash, and entries are held per
   sign-in.
 - A reference's service address is data, and can name any host. Without a `client`,
-  Orcapod signs in only to an address this process reached through a `SpiralDBConnector`
+  Orcapod signs in only to an address this process reached through a `SpiralDBKeyedConnector`
   or a SpiralDB source it built (compared without regard to the case of the scheme and
   host, a default port or a trailing `/`). Reading, scanning or hashing a reference to
   any other address raises `orcapod.errors.SpiralDBUntrustedServiceError` before a client
@@ -1138,12 +1160,15 @@ as **references** to its entries, one per row:
   where Orcapod uses the worker's sign-in. Accept references only from producers you trust
   to select data the worker can read, including the table, version, key, and column.
 - When the version no longer holds a row with the key, or the table or that exact
-  version no longer exists, `entry.read()` raises `orcapod.errors.SpiralDBEntryMissingError`
-  (a `LookupError`) naming the reference; a newer version is never read in its place.
+  version no longer exists, `spiraldb_entries.read_entry` and
+  `spiraldb_entries.cached_content_hash` raise `orcapod.errors.SpiralDBEntryMissingError`
+  (a `LookupError`) naming the reference. Reads require the exact version.
   `entry.scan()` raises it only when the table or the version does not exist: the scan
   is lazy, and for a key the version does not hold it yields no row, which its caller
-  must handle. A failure to reach the service or to sign in is not a missing entry: it
-  is raised as itself, by `read()`, `scan()` and hashing alike.
+  must handle. `spiraldb_keyed.connector.open_table_version` checks that the SDK
+  returned exactly the requested version, since the SDK can resolve a version cutoff
+  to a different snapshot. A transport or sign-in failure propagates through
+  `read()`, `scan()` and hashing.
 - A function pod over the source receives `SpiralDBEntry` objects, and can return one: it is
   stored as the reference. An encoded column cannot be a tag or key column, and `where`
   cannot name it.
@@ -1188,14 +1213,44 @@ This sample needs a SpiralDB service. The test suite runs it against a fake Spir
 (`test_the_documented_sample_runs` in
 `tests/test_core/sources/test_spiraldb_table_source_encoded.py`).
 
-**A reference is hashed by its entry's content.** The hash of a reference is the hash of
-the entry it names (its value, bit for bit, and its encoding's extension name and
-parameters), not of the reference's fields. When a run's check (`check_for_new_data()`)
-pins a newer table version, unchanged entry content keeps the same hash. The function pod
-can reuse a stored result when all inputs used for cache lookup also match, including plain
-inputs such as `rate`. References with equal content can reuse a result across different
-keys, versions, or columns. If the result depends on a locator field such as `entry.key`,
-pass that locator field as a separate plain input so it participates in cache lookup.
+##### Entry identity and provenance
+
+`LogicalSpiralDBEntry.get_arrow_extension_type` declares the logical type identifier.
+It consists of the extension name `orcapod.spiraldb.entry` and the extension metadata
+`{"value_hash":"spiraldb_entry_v1","version":1}`. The metadata version identifies the
+logical type's storage and hashing contract. The locator's `version` identifies a
+SpiralDB table snapshot.
+
+`spiraldb_entry_type.entry_content_hash` builds a fresh Arrow table of one row and one
+column from the value returned by spiral-sdk. Its field is named `entry` and keeps
+the original field's type, nullability and metadata, including the Vortex extension name
+and parameters. The table has no schema-level metadata from the original scan.
+`starfix_digest.digest_library_value` computes the strict Starfix digest with metadata
+and ordered fields, so value bits and nested struct field order count. The resulting
+`ContentHash` is labelled `spiraldb_entry_v1`. The table ID, snapshot version, key,
+original column name, and service address are all excluded from the preimage.
+
+The snapshot version fixes where to read the entry. Excluding it lets unchanged
+content retain its hash when `SpiralDBTableSource.check_for_new_data()` moves the pin
+to a newer version. The key locates the row. Excluding it lets equal content in different
+rows share a value hash. A function pod can reuse a stored result when the rest of its
+cache key also matches, including plain inputs such as `rate`. If the result depends
+on a locator field such as `entry.key`, pass that locator field as a separate plain input
+so it participates in cache lookup.
+
+The default source ID names the table as described under [SpiralDB tables](#spiraldb-tables).
+Its table ID is the same ID stored in `entry.table_id`. The record ID names the row
+within that source. `SpiralDBTableSource._key_tokens` and
+`spiraldb_entries.reference_column` both use `stream_builder.row_identifiers`.
+By default, the record ID and `entry.key` are the same canonical JSON string of the
+primary-key values in key order. If you give `record_id_columns`, the record ID uses
+those columns and `entry.key` still uses the table's primary key.
+`SourceStreamBuilder._attach_provenance` gives reference columns a source-info token
+of the form `<source_id>::<record_id>`. These identifiers preserve provenance even
+when two entries have identical content hashes.
+
+##### When entry content is read
+
 Hashing needs the content, so a job first reads the entries it is
 about to hash, together: one SpiralDB scan per table version for the rows a function node
 takes at once (all its input rows on the synchronous path and in a load-only run,
@@ -1216,10 +1271,13 @@ million hashes and 256 MiB charged for them, and 512 MiB of values, least recent
 first; each charged its key, its missing reason or its bytes with their field metadata).
 An entry that is no longer held is read again on its own, at its version, when it is
 hashed outside such a batch or read; when the process's sign-in cannot be told apart,
-nothing is kept after the batch. Building the source, a plain read (`as_table()`, `iter_data()`), `head()` and
-the preview read no entry; a read that asks for row hashes
-(`as_table(columns={"content_hash": True})`) hashes the references, and so reads their
-entries.
+nothing is kept after the batch. Building the source, a plain read (`as_table()` or
+`iter_data()`), a default `head()`, and the notebook preview read no entry content.
+A call that explicitly requests row content hashes, such as
+`as_table(columns={"content_hash": True})` or
+`head(columns={"content_hash": True})`, can fetch those entries to compute the hashes.
+`SpiralDBEntry.read()` fetches on a value-cache miss. `SpiralDBEntry.scan()` plans an
+SDK scan whose content is read when consumed.
 
 Entries are kept per sign-in as Orcapod sees it when a read starts and ends: the
 environment and the saved login. What a batch read serves only that sign-in: after a
@@ -1358,6 +1416,65 @@ With the default lineage-based record IDs, a
 `CachedSource` over `node.as_source()` refuses the entire delivery with
 `CachedSourceChangedRowError` if a newer stored result changes a lineage the cache already
 holds, so use a new cache path for the updated results.
+
+**Discovering results in a database.** Use `discover_function_results(database)` when
+you have the database and want to find its stored function results. Each entry identifies
+the pipeline, function and node content hash, and exposes the stored table paths and
+tag and data Arrow schemas. Opening an entry returns a provisional `DerivedSource` you can pass to another
+job. Discovery reads the current layout and data context. It needs access to both the
+pipeline records and the function results and performs no writes or computation.
+Discovery recovers the pipeline name relative to the database view. A job named
+`"daily"` written through `database.at("shared")` is named `daily` from that view
+and `shared/daily` from the root. Use the same database view as the job to recover
+the identity of `node.as_source()`. Pass `entry.as_source(pipeline_name="alias")`
+to open it under a surrogate name. A surrogate changes the source ID, content hash
+and provenance values that contain the source ID. A job with no enclosing pipeline
+folder is listed with `pipeline_name=None` and needs a surrogate to open.
+For a job that used a separate result store, pass its `result_database=` as well.
+Discovery relies on the stored field declarations, including Arrow types, nullability
+and data-tag markers. It uses exact table paths from in-memory, Delta on POSIX or
+cloud storage, SQLite, PostgreSQL, and writable keyed SpiralDB databases. Discovery
+refuses connectors whose listing only exposes sanitized names.
+The original job's database must also support writing its result schema.
+A discovered source shows the rows committed when it is first read. To see rows the
+original job commits after that first read, call `discover_function_results` again and
+open a new source from the returned entry.
+
+```python
+from tempfile import TemporaryDirectory
+
+from orcapod import PipelineJob, discover_function_results, function_pod
+from orcapod.databases import DeltaTableDatabase
+from orcapod.sources import DictSource
+
+
+@function_pod(output_keys=["meters", "kilograms"])
+def to_metric(centimeters: int, grams: int) -> tuple[float, float]:
+    return centimeters / 100, grams / 1000
+
+
+with TemporaryDirectory() as directory:
+    job = PipelineJob(name="measurements", database=DeltaTableDatabase(directory))
+    readings = DictSource(
+        [
+            {"site": "north", "sample": "a", "centimeters": 160, "grams": 900},
+            {"site": "south", "sample": "b", "centimeters": 180, "grams": 1200},
+        ],
+        tag_columns=["site", "sample"],
+        tag_only_columns=True,
+        source_id="readings",
+    )
+    with job:
+        to_metric.pod(readings)
+    job.run()
+
+    (entry,) = discover_function_results(DeltaTableDatabase(directory))
+    print(entry.function_name)
+    rows = entry.as_source().as_table().sort_by([("site", "ascending"), ("sample", "ascending")])
+    print(rows.to_pylist())
+# to_metric
+# [{'site': 'north', 'sample': 'a', 'meters': 1.6, 'kilograms': 0.9}, {'site': 'south', 'sample': 'b', 'meters': 1.8, 'kilograms': 1.2}]
+```
 
 **Using a tag value as an input to a computation.** Tags identify a row and data is what a
 function computes on. A data-tag (the default for a declared tag) is both: a function

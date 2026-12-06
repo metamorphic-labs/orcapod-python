@@ -413,7 +413,7 @@ def test_writable_cache_freshness_refuses_a_mixed_delivery(tmp_path: Path) -> No
     path = tmp_path / "readings.csv"
     _write(path, ROWS)
     with fake.install(tmp_path):
-        cache = ConnectorArrowDatabase(writable_connector(held=False))
+        cache = ConnectorArrowDatabase(writable_connector())
         source = _cached(path, cache)
         results = InMemoryArrowDatabase()
         job = _job(source, results)

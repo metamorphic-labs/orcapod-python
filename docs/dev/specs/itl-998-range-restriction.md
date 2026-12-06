@@ -276,13 +276,13 @@ the implementation will). A clean merge does not prove the behaviour; the last c
 `spiraldb_table_source.py` with 558, 560, 562, 566, 570 and 571; these are between those PRs and do not involve
 ITL-998. The prototype also merges cleanly with the integration branch (569), and its `where` tests give the
 same 488 passes and 2 failures there as on `main`. Two other drafts of ITL-1457, 553 and 554, do conflict with
-it in `spiraldb_connector.py`; the conflict is with the prototype's scan lines, so whichever lands second is
+it in `spiraldb_keyed/connector.py`; the conflict is with the prototype's scan lines, so whichever lands second is
 rebased.
 
 **D11, merge order (approved).** ITL-1465 (PR 576) first: ITL-998 depends on it. ITL-998 may then merge before
 555 and 558; it is independent of the ITL-1464 stack and need not wait for it. The stack follows, with 567 last,
 rebuilt on the rest (it rewrites `_whole_table`). If 553 or 554 is chosen over 555, the one that lands second
-resolves the conflict in `spiraldb_connector.py`. Checked again on 2026-11-26 against the current heads: the
+resolves the conflict in `spiraldb_keyed/connector.py`. Checked again on 2026-11-26 against the current heads: the
 prototype merges cleanly with 576, 555, 558, 559, 560, 562, 563, 565, 566, 567, 569, 570 and 571, and
 conflicts with 553 and 554 as before.
 
@@ -336,7 +336,7 @@ Change:
 
 - **One list of terms** to `scan_batches` (`(column, operator, value)`, equality included) instead of `where=`
   plus `comparisons=`: one loop, and `Condition.equalities` (one value per column) is no longer how a scan is
-  described. The implemented `SpiralDBConnector.scan_batches` has a PROVISIONAL `where`
+  described. The implemented `SpiralDBKeyedConnector.scan_batches` has a PROVISIONAL `where`
   parameter that takes the `Condition` holding those terms.
 - `check_restriction` calls `check_equality_conditions` for a range bound: call the value check
   (`check_value_for_column`) under a neutral name; its "where names columns..." text stays.

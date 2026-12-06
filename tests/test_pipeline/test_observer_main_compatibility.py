@@ -234,7 +234,15 @@ class _ObserverStore:
                 values[f"{prefix}_timestamp"] = "<timestamp>"
         traceback_text = values.get("_log_traceback")
         if isinstance(traceback_text, str):
-            values["_log_traceback"] = traceback_text.replace(str(PACKAGE), "orcapod")
+            traceback_text = traceback_text.replace(str(PACKAGE), "orcapod")
+            # Compare executor and user frame names, while allowing the executor
+            # source to move or call a different thread submission helper.
+            values["_log_traceback"] = re.sub(
+                r'(?m)^  File "orcapod/core/executors/local\.py", line \d+, in ([^\n]+)\n'
+                r"(?:    [^\n]*\n)*",
+                '  File "orcapod/core/executors/local.py", in \\1\n',
+                traceback_text,
+            )
         self.calls.append(
             ["store.add_record", self.path, path, str(row.schema), values, flush]
         )

@@ -37,7 +37,7 @@ from orcapod.core.sources.stream_builder import (
     require_live_logical_types,
     row_identifiers,
 )
-from orcapod.databases.spiraldb_connector import (
+from orcapod.databases.spiraldb_keyed.connector import (
     TableVersionNotFoundError,
     client_for_service,
     open_table_version,
@@ -46,7 +46,7 @@ from orcapod.databases.spiraldb_connector import (
     scan_one_key,
     sign_in_scope,
 )
-from orcapod.databases.spiraldb_schema_table import (
+from orcapod.databases.spiraldb_keyed.schema_table import (
     VORTEX_EXTENSION_PREFIX,
     vortex_encodings,
 )

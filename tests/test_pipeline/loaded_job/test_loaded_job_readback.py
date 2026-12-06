@@ -800,14 +800,24 @@ job.save(target)
     ("change", "after_bind"),
     [
         pytest.param("unbind", (), id="unbind"),
-        pytest.param("bind-with-different-keys", (), id="bind-with-different-keys"),
+        pytest.param(
+            "bind-with-different-keys",
+            (),
+            id="bind-with-different-keys",
+        ),
         pytest.param("bind-with-same-hash", (), id="bind-with-same-hash"),
-        pytest.param("bind-with-different-keys", ("compile",), id="compile"),
+        pytest.param(
+            "bind-with-different-keys",
+            ("compile",),
+            id="compile",
+        ),
         pytest.param(
             "bind-with-different-keys", ("compile", "load-only"), id="compile-load-only"
         ),
         pytest.param(
-            "bind-with-different-keys", ("compile", "compile"), id="compile-twice"
+            "bind-with-different-keys",
+            ("compile", "compile"),
+            id="compile-twice",
         ),
     ],
 )

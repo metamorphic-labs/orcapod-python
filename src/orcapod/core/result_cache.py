@@ -207,9 +207,14 @@ def read_stored_result_table(
     path: tuple[str, ...],
     *,
     record_id_column: str | None = None,
+    committed_only: bool = False,
 ) -> pa.Table | None:
     """Read a raw result table and refuse reserved user names before decoding."""
-    table = database.get_all_records(path, record_id_column=record_id_column)
+    table = (
+        database.get_committed_records(path, record_id_column=record_id_column)
+        if committed_only
+        else database.get_all_records(path, record_id_column=record_id_column)
+    )
     if table is not None:
         try:
             _check_result_table(table, record_id_column)
@@ -223,7 +228,14 @@ def read_stored_result_table(
 
 def _check_result_table(table: pa.Table, record_id_column: str | None) -> None:
     """Refuse reserved output names using the result table's own column roles."""
-    names = set(table.column_names)
+    stored_result_output_columns(table.schema, record_id_column)
+
+
+def stored_result_output_columns(
+    schema: pa.Schema, record_id_column: str | None
+) -> tuple[str, ...]:
+    """Return the user outputs, in stored order, after validating column names."""
+    names = set(schema.names)
     bookkeeping = {column.name for column in COMMON_RESULT_COLUMNS}
     if record_id_column is not None:
         bookkeeping.add(record_id_column)
@@ -239,7 +251,9 @@ def _check_result_table(table: pa.Table, record_id_column: str | None) -> None:
         for name in names
         if not name.startswith(constants.DATAGRAM_PREFIX)
     }
-    require_names_not_system(names - bookkeeping - source_info)
+    outputs = names - bookkeeping - source_info
+    require_names_not_system(outputs)
+    return tuple(name for name in schema.names if name in outputs)
 
 
 def context_result_path(

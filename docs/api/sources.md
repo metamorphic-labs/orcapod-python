@@ -35,6 +35,8 @@ source id and hashes are not frozen with data context v1 (`PROVISIONAL_SOURCES`)
 
 ::: orcapod.core.sources.DerivedSource
 
+::: orcapod.discover_function_results
+
 ::: orcapod.core.sources.CachedSource
 
 ::: orcapod.core.sources.SourceProxy

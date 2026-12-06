@@ -99,7 +99,7 @@ def _fake_spiral(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
             "https://api.fake.invalid",
         ]
         # The test builds no connector, so it trusts the fake's address itself.
-        from orcapod.databases.spiraldb_connector import trust_service
+        from orcapod.databases.spiraldb_keyed.connector import trust_service
 
         trust_service("https://api.fake.invalid")
         yield

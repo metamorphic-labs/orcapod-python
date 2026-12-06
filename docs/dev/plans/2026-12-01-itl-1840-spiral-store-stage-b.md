@@ -8,8 +8,8 @@ collides with `main`'s SQL store catalog (`_sql_store.py`, ITL-1552) and is not 
 Its `spiraldb_store_tables.py` and its tests are.
 
 Nothing is public. The store mode is a private constructor argument,
-`SpiralDBConnector(project, dataset, _store=True)`, read and written only through
-`ConnectorArrowDatabase`. A plain `SpiralDBConnector` behaves as on `main`: it reads and
+`SpiralDBKeyedConnector(project, dataset, _store=True)`, read and written only through
+`ConnectorArrowDatabase`. A plain `SpiralDBKeyedConnector` behaves as on `main`: it reads and
 refuses every write (`SpiralDBWriteNotSupportedError`).
 
 ## Structure
@@ -19,7 +19,7 @@ refuses every write (`SpiralDBWriteNotSupportedError`).
   `store_table_names.require_store_path_domain`, the one path domain the identity record and
   the manifest apply). Each table's metadata holds its identity record and manifest, written
   in one upsert before its first rows. Rows go through the codec (`spiral_store`).
-- `SpiralDBConnector` builds a `StoreTables` when `_store=True`, hands it out through the
+- `SpiralDBKeyedConnector` builds a `StoreTables` when `_store=True`, hands it out through the
   private `_store_tables()`, and in store mode refuses raw access (`lookup_table`,
   `iter_batches`, `get_table_names` and every read built on them) with a `ValueError`. Its
   protocol write methods still raise `SpiralDBWriteNotSupportedError`. `to_config` refuses
@@ -27,10 +27,10 @@ refuses every write (`SpiralDBWriteNotSupportedError`).
 - `ConnectorArrowDatabase` gets an internal store branch beside `_sql_store`: naming,
   finding, reading, the stored-id check, listing, column info, the stored schema, the
   storable-column check, validation and the write go to `StoreTables` when the connector
-  is a store-mode `SpiralDBConnector`. `DBConnectorProtocol` is unchanged.
+  is a store-mode `SpiralDBKeyedConnector`. `DBConnectorProtocol` is unchanged.
 
 The branch is taken only for a store-mode connector. For every other connector, the
-plain `SpiralDBConnector` included, the code paths are `main`'s, with one exception: a
+plain `SpiralDBKeyedConnector` included, the code paths are `main`'s, with one exception: a
 lookup of committed rows (`get_record_by_id`, `get_all_records` and the reads built on
 them) now raises `OrcapodDatabaseReadError` on every connector when finding or reading
 the stored table fails, as `get_table_schema` already did. For example, a SQLite
@@ -106,7 +106,7 @@ the stored table fails, as `get_table_schema` already did. For example, a SQLite
 ## Finding a table, and what is kept
 
 - Every keyed table the store opens (by name or by id) or creates is opened or created by
-  `spiraldb_connector` (`_open_keyed_table`, `_open_keyed_table_by_id`,
+  `spiraldb_keyed.connector` (`_open_keyed_table`, `_open_keyed_table_by_id`,
   `_create_keyed_table`), handed to `StoreTables` as callables: spiral-sdk 0.16.79 and later
   warn on every keyed-table call, attributed to the calling module, and Orcapod ignores that
   warning for that module's own calls only (stage A, `_ignore_keyed_table_deprecation`).

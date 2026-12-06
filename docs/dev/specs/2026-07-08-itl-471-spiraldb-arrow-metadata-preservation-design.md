@@ -1,4 +1,4 @@
-# ITL-471: SpiralDBConnector — Preserve Arrow Table- and Column-Level Metadata via Native KV Store
+# ITL-471: SpiralDBKeyedConnector — Preserve Arrow Table- and Column-Level Metadata via Native KV Store
 
 **Date:** 2026-07-08
 **Issue:** [ITL-471](https://linear.app/enigma-metamorphic/issue/ITL-471)
@@ -8,12 +8,12 @@
 
 ## Overview
 
-`SpiralDBConnector` writes Arrow tables to SpiralDB via `tbl.write(records)` and reads them
+`SpiralDBKeyedConnector` writes Arrow tables to SpiralDB via `tbl.write(records)` and reads them
 back via `self._spiral.scan(tbl.select()).to_record_batches()`. SpiralDB's Vortex columnar
 format silently drops all Arrow metadata — both schema-level (`schema.metadata`) and
 per-column (`field.metadata`) — on ingestion. This makes it impossible to round-trip Arrow
 extension types (Path, UUID, dataclass, etc.) through the SpiralDB backend, and prevents
-`SpiralDBConnector` from participating in the peek-register-read pattern used for extension
+`SpiralDBKeyedConnector` from participating in the peek-register-read pattern used for extension
 type auto-registration.
 
 SpiralDB exposes a native table-level KV metadata store (`Table.set_metadata` /
@@ -29,13 +29,13 @@ guard and replaces it with a per-connector hook.
 
 ## Goals & Success Criteria
 
-- On write, `SpiralDBConnector` serializes `schema.metadata` and per-field `field.metadata`
+- On write, `SpiralDBKeyedConnector` serializes `schema.metadata` and per-field `field.metadata`
   from the incoming Arrow table into the SpiralDB native KV store.
 - On read (`iter_batches`), the connector loads stored metadata and reattaches it to the
   reconstructed Arrow schema and per-field `pa.Field` objects; the existing
   `large_string`/`large_binary` normalization is preserved.
 - Arrow extension types survive a full write→read cycle through `ConnectorArrowDatabase` +
-  `SpiralDBConnector`, enabling `register_discovered_extensions` / peek-register-read.
+  `SpiralDBKeyedConnector`, enabling `register_discovered_extensions` / peek-register-read.
 - The `ValueError` extension-type guard in `ConnectorArrowDatabase.add_records` no longer
   triggers for the SpiralDB backend. Other connectors (SQLite, PostgreSQL) continue to
   reject extension-typed records by default.
@@ -55,7 +55,7 @@ In scope:
 - A single stable KV key encoding scheme under `"__arrow_metadata__"`.
 - Restoring metadata on read so extension-type discovery works.
 - Per-connector `validate_records` hook on `DBConnectorProtocol` (default rejects
-  extension types; `SpiralDBConnector` overrides to no-op).
+  extension types; `SpiralDBKeyedConnector` overrides to no-op).
 - Replacing `ConnectorArrowDatabase`'s inline extension-type guard with a delegation
   call to `self._connector.validate_records(records)`.
 - Unit tests and SpiralDB-backend integration tests.
@@ -116,7 +116,7 @@ The value is a UTF-8–encoded JSON blob with this structure:
   called**. On read, absence of the key means no metadata to restore — backward
   compatible with tables written before this change.
 
-Four private module-level helpers live in `spiraldb_connector.py`:
+Four private module-level helpers live in `spiraldb_keyed/connector.py`:
 
 ```python
 def _serialize_arrow_metadata(table: pa.Table) -> dict[str, bytes] | None:
@@ -272,11 +272,11 @@ def validate_records(self, records: "pa.Table") -> None:
         )
 ```
 
-`SpiralDBConnector` overrides it as a no-op:
+`SpiralDBKeyedConnector` overrides it as a no-op:
 
 ```python
 def validate_records(self, records: "pa.Table") -> None:
-    """No-op: SpiralDBConnector preserves Arrow field metadata via the native KV store."""
+    """No-op: SpiralDBKeyedConnector preserves Arrow field metadata via the native KV store."""
 ```
 
 `SQLiteConnector` and `PostgreSQLConnector` inherit the default-reject behavior without
@@ -313,7 +313,7 @@ No other changes to `ConnectorArrowDatabase`.
   correct KV dict; skipped when records have no Arrow metadata; `skip_existing=True`
   path also calls `set_metadata`.
 - `TestValidateRecords`: default implementation raises for in-memory extension types and
-  metadata-only extension fields, passes for plain types; `SpiralDBConnector.validate_records`
+  metadata-only extension fields, passes for plain types; `SpiralDBKeyedConnector.validate_records`
   is a no-op for all inputs.
 
 ### Unit Tests (`tests/test_databases/test_connector_arrow_database.py`)
@@ -322,7 +322,7 @@ No other changes to `ConnectorArrowDatabase`.
   `validate_records`; a mock connector with a permissive override allows extension-typed
   records; a mock connector with the default raises.
 
-### Integration Tests (`tests/test_databases/test_spiraldb_connector_integration.py`)
+### Integration Tests (`tests/test_databases/test_spiraldb_keyed_connector_integration.py`)
 
 New class `TestArrowMetadataRoundTrip` (gated on `SPIRAL_INTEGRATION_TESTS=1`):
 
@@ -347,12 +347,12 @@ New class `TestArrowMetadataRoundTrip` (gated on `SPIRAL_INTEGRATION_TESTS=1`):
 
 | File | Change |
 |---|---|
-| `src/orcapod/databases/spiraldb_connector.py` | Add `_serialize_arrow_metadata`, `_load_arrow_metadata` helpers; modify `upsert_records` (write metadata after data write); modify `iter_batches` (load + restore metadata); add `validate_records` no-op override |
+| `src/orcapod/databases/spiraldb_keyed/connector.py` | Add `_serialize_arrow_metadata`, `_load_arrow_metadata` helpers; modify `upsert_records` (write metadata after data write); modify `iter_batches` (load + restore metadata); add `validate_records` no-op override |
 | `src/orcapod/protocols/db_connector_protocol.py` | Add `validate_records` concrete default method |
 | `src/orcapod/databases/connector_arrow_database.py` | Replace inline guard (~lines 247–273) with `self._connector.validate_records(records)` |
 | `tests/test_databases/test_spiraldb_connector.py` | New test classes for serialization helpers, metadata read/write, `validate_records` |
 | `tests/test_databases/test_connector_arrow_database.py` | Tests for delegated `validate_records` |
-| `tests/test_databases/test_spiraldb_connector_integration.py` | New `TestArrowMetadataRoundTrip` class |
+| `tests/test_databases/test_spiraldb_keyed_connector_integration.py` | New `TestArrowMetadataRoundTrip` class |
 
 ---
 

@@ -26,8 +26,13 @@ from collections.abc import Callable, Collection, Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 
+from contextlib import nullcontext
+
 from orcapod.logical_types.database_hooks import register_discovered_logical_types
-from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
+from orcapod.protocols.database_protocols import (
+    ArrowDatabaseProtocol,
+    PublisherIdentityProtocol,
+)
 from orcapod.protocols.spiraldb_run import (
     InOrderFlushProtocol,
     SpiralDBRunLookupProtocol,
@@ -89,6 +94,12 @@ class ExtensionAwareDatabase:
         """Read the current stored schema from the wrapped database."""
         return self._db.get_table_schema(record_path)
 
+    def get_publisher_identity(self) -> str | None:
+        """Return the wrapped database's authenticated identity when available."""
+        if isinstance(self._db, PublisherIdentityProtocol):
+            return self._db.get_publisher_identity()
+        return None
+
     def spiral_records_match_context(
         self, record_path: tuple[str, ...], current: str
     ) -> bool:
@@ -105,12 +116,32 @@ class ExtensionAwareDatabase:
             return self._db.spiral_completion_lookup(record_path)
         return None
 
+    @property
+    def spiral_writable(self) -> bool:
+        """Whether the wrapped database uses writable SpiralDB scopes."""
+        return (
+            isinstance(self._db, SpiralDBRunLookupProtocol) and self._db.spiral_writable
+        )
+
+    def spiral_write_scope(self) -> AbstractContextManager[None]:
+        """Delegate the write scope when the wrapped store supports it."""
+        if isinstance(self._db, SpiralDBRunLookupProtocol):
+            return self._db.spiral_write_scope()
+        return nullcontext()
+
+    def spiral_acquire_write_lock(self) -> None:
+        """Delegate write lock acquisition when the wrapped store supports it."""
+        if isinstance(self._db, SpiralDBRunLookupProtocol):
+            self._db.spiral_acquire_write_lock()
+
     def get_record_by_id(
         self,
         record_path: tuple[str, ...],
         record_id: bytes,
         record_id_column: str | None = None,
         flush: bool = False,
+        *,
+        committed_only: bool = False,
     ) -> pa.Table | None:
         return self._process(
             self._db.get_record_by_id(
@@ -118,6 +149,7 @@ class ExtensionAwareDatabase:
                 record_id,
                 record_id_column=record_id_column,
                 flush=flush,
+                committed_only=committed_only,
             )
         )
 
@@ -128,6 +160,14 @@ class ExtensionAwareDatabase:
     ) -> pa.Table | None:
         return self._process(
             self._db.get_all_records(record_path, record_id_column=record_id_column)
+        )
+
+    def get_committed_records(
+        self, record_path: tuple[str, ...], record_id_column: str | None = None
+    ) -> pa.Table | None:
+        """Process extension types in committed records."""
+        return self._process(
+            self._db.get_committed_records(record_path, record_id_column)
         )
 
     def get_records_by_ids(
@@ -154,6 +194,7 @@ class ExtensionAwareDatabase:
         flush: bool = False,
         *,
         columns: Collection[str] | None = None,
+        committed_only: bool = False,
     ) -> pa.Table | None:
         return self._process(
             self._db.get_records_with_column_value(
@@ -161,6 +202,7 @@ class ExtensionAwareDatabase:
                 column_values,
                 record_id_column=record_id_column,
                 flush=flush,
+                committed_only=committed_only,
                 **({"columns": columns} if columns is not None else {}),
             )
         )
@@ -334,6 +376,12 @@ class ExtensionAwareDatabase:
             converter=self._converter,
         )
 
+    def list_exact_table_paths(
+        self, prefix: tuple[str, ...] = ()
+    ) -> list[tuple[str, ...]]:
+        """List the original paths using the wrapped database."""
+        return self._db.list_exact_table_paths(prefix)
+
     def list_table_paths(self, prefix: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
         """List the paths of the tables stored under ``prefix``.
 
@@ -387,7 +435,7 @@ def unwrap_database_views(database: object) -> object:
     """The database under every ``ExtensionAwareDatabase`` wrapping ``database``.
 
     The one unwrap of the library's database views, for code that must see the
-    backend: which SpiralDB connector a database writes through (its writer lease) and
+    backend: which SpiralDB connector a database writes through (its write scope) and
     in which mode (a saved job's binding).
 
     Args:

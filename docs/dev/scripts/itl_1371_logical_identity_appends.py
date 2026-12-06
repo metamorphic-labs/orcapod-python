@@ -25,7 +25,7 @@ import pyarrow as pa
 
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.databases.connector_arrow_database import ConnectorArrowDatabase
-from orcapod.databases.spiraldb_connector import SpiralDBConnector
+from orcapod.databases.spiraldb_keyed.connector import SpiralDBKeyedConnector
 from orcapod.databases.sqlite_connector import SQLiteConnector
 
 NAME = b"ARROW:extension:name"
@@ -117,7 +117,7 @@ def open_db(kind: str, root: Path):
     if kind == "SQLite":
         return ConnectorArrowDatabase(SQLiteConnector(str(root / "s.db")))
     if kind == "SpiralDB":
-        return ConnectorArrowDatabase(SpiralDBConnector("p"))
+        return ConnectorArrowDatabase(SpiralDBKeyedConnector("p"))
     raise AssertionError(kind)
 
 
@@ -149,7 +149,9 @@ def main() -> None:
     warnings.simplefilter("ignore")
     kinds = ["in-memory", "Delta", "SQLite", "SpiralDB"]
     with tempfile.TemporaryDirectory() as tmp:
-        from tests.test_databases import fake_pyspiral  # pyright: ignore[reportAttributeAccessIssue]  # historical: ran on the pyspiral fake, removed in ITL-1186
+        from tests.test_databases import (
+            fake_pyspiral,  # pyright: ignore[reportAttributeAccessIssue]  # historical: ran on the pyspiral fake, removed in ITL-1186
+        )
 
         with fake_pyspiral.install(Path(tmp) / "spiral"):
             fake_pyspiral.FakeSpiral().project("p")

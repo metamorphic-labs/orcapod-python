@@ -8,7 +8,7 @@ The coordinator's brief is the spec. Phase 1 needs no SpiralDB credentials.
 
 ## Phase 1 — audit, fake, end-to-end, pyspiral, live-run kit (no code changes to `src/`)
 
-1. **Audit (A).** Read `spiraldb_table_source.py`, `db_table_source.py`, `spiraldb_connector.py`,
+1. **Audit (A).** Read `spiraldb_table_source.py`, `db_table_source.py`, `spiraldb_keyed/connector.py`,
    `connector_arrow_database.py`, `db_connector_protocol.py`, `pipeline/serialization.py`
    against CLAUDE.md "Arrow types". Run the mocked unit tests
    (`tests/test_core/sources/test_spiraldb_table_source.py`,

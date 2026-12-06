@@ -65,6 +65,10 @@ This is a greenfield project pre-v0.1.0. Do **not** add backward-compatibility s
 re-exports, aliases, or deprecation wrappers when making design or implementation changes.
 Just change the code and update all references directly.
 
+The keyed backend is `SpiralDBKeyedConnector` (`databases/spiraldb_keyed/`). A saved
+job uses `connector_type: spiraldb_keyed`. Loading the retired `spiraldb` connector
+type raises an error naming `spiraldb_keyed`. The source kind stays `spiraldb_table`.
+
 ## No `sys.modules` hacks
 
 Never manipulate `sys.modules` directly (e.g. `sys.modules.setdefault`). If a subpackage
@@ -311,26 +315,29 @@ Developer decisions, November 16, 2026 (ITL-1193); the full procedure is `RELEAS
 
 ## Lint, format and type checks
 
-Every pull request must pass these checks; CI runs exactly these commands:
+Every pull request must pass these lint, formatting and type checks:
 
 ```
 uv run --with ruff ruff check .
 uv run --with ruff ruff format --check .
 uv run --with basedpyright basedpyright
-uv run pytest tests/
 ```
 
 What runs where (developer, November 16, 2026; ITL-1181):
 
 - The metamorphic-labs required CI (organization ruleset `python-required-ci`, a shared
-  workflow this repository cannot change) runs all four on every pull request: pytest on
+  workflow this repository cannot change) runs these checks and the full pytest suite on every pull request: pytest on
   Python 3.11, 3.12 and 3.13, the others on 3.11. It applies only while the repository is
   private (ITL-1193).
 - `lint.yml` (job `Ruff and basedpyright`) runs the first three on every pull request and
-  push to `main`. The main, PostgreSQL and specification test suites run with coverage on
-  Python 3.13 on pull requests and on Python 3.11, 3.12 and 3.13 on pushes to `main`
-  (ITL-1566). For all three suites, a failure specific to Python 3.11 or 3.12 is first
-  seen on `main`.
+  push to `main`. PR and merge-queue test runs use Python 3.13. The main pytest job
+  runs `uv run pytest --test-profile=quick -m "not postgres" tests/` with coverage.
+  Locked goldens and hash-label checks run whole in a separate job. The specification,
+  PostgreSQL and fresh dependency-range hashing jobs also run whole on PRs.
+- Pushes to `main` run the full main, specification and PostgreSQL suites on Python
+  3.11, 3.12 and 3.13. They also run both dependency-range hashing jobs and the live
+  integration where configured. The release gate checks full CI for the exact release SHA.
+- Plain `uv run pytest tests/` and explicit file or node selection retain full behavior.
 - Each test job names its suite, so no two checks share a name (ITL-1212): `Tests (3.x)`
   (`run-tests.yml`), `Specification tests (3.x)` (`run-specification-tests.yml`, `test-specification/`)
   and `PostgreSQL tests (3.x)` (`run-postgres-tests.yml`). A new test job gets its own
@@ -338,8 +345,8 @@ What runs where (developer, November 16, 2026; ITL-1181):
 - In CI the tests run in parallel, one worker per logical CPU (pytest-xdist, `-n logical`;
   `-n auto` counts physical cores, one on a GitHub runner). One place turns it on,
   `tests/conftest.py`, when `CI` is `true` and no `-n` is given; `-n 0` keeps a run serial
-  (the PostgreSQL and SpiralDB integration jobs). In `run-tests.yml`, coverage on Python
-  3.12 and later uses `COVERAGE_CORE=sysmon`.
+  (the PostgreSQL and SpiralDB integration jobs). In `run-tests.yml`, line coverage uses
+  `COVERAGE_CORE=sysmon` on Python 3.12 and later and CTracer on Python 3.11.
 - Locally the tests run serially. `uv run pytest -n 4 tests/` runs them on four workers;
   each worker holds its own copy of the suite's memory, so do it only on a machine with
   cores and memory to spare, never beside another heavy process.
@@ -586,6 +593,11 @@ Orcapod pins the hashes it stores or embeds in names in the golden folder of the
   its identity, firing rule, stored tables, and downstream hashes are outside the freeze.
   Golden cases declare `provisional=("FunctionPod with a context argument",)`.
   Ordinary function pods retain their 0.4.0 freeze.
+- `PipelineJob.load(read_only=True)` is provisional (ITL-1966). It uses
+  `utils/provisional.warn_provisional_use` with `record_identity=False`; the load
+  interface introduces no hash recipe. The view lists every saved label, exposes
+  stored sources for available nodes, and refuses execution. It skips rebuilding
+  original sources and never uses stored source rows as current-run output.
 - Provisional sources are outside the freeze too (developer, November 21, 2026, ITL-1314:
   "make polling source provisional"; ITL-1331: "Let's also make DerivedSource as
   provisional?", both forms): `orcapod.sources.PROVISIONAL_SOURCES`

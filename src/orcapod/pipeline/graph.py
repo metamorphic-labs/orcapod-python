@@ -336,6 +336,11 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
             ValueError: If the file's format version is not the one this Orcapod
                 writes or a node specifies a removed hash-length setting.
         """
+        return cls._load(path)
+
+    @classmethod
+    def _load(cls, path: str | Path, *, restore_operators: bool = True) -> "Pipeline":
+        """Restore the blueprint, optionally keeping operators as saved descriptors."""
         import json as _json
         from orcapod.pipeline.serialization import (
             FALL_THROUGH_TAGS_KEY,
@@ -536,7 +541,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                 # are consistent with all other deserialization paths.
                 operator = None
                 op_config = descriptor.get("operator_config")
-                if op_config:
+                if op_config and restore_operators:
                     try:
                         from orcapod.pipeline.serialization import (
                             resolve_operator_from_config,

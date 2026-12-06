@@ -6,10 +6,17 @@ The fake's runs are always on. The live runs need ``SPIRAL_INTEGRATION_TESTS=1``
 set, a missing sign-in fails the tests rather than skipping them. ``SPIRAL_SERVER_URL``
 names another address.
 
-spiral-sdk cannot drop a keyed table, so a live run creates nothing anew: it uses fixed
-tables in the dataset ``orcapod_conformance`` (``ORCAPOD_SPIRAL_CONFORMANCE_DATASET`` names
-another), made on the first run and written the same rows at each. It writes through
-spiral-sdk itself, never through Orcapod, which only reads.
+The viewer-only check also needs ``SPIRAL_VIEWER_CLIENT_ID`` and
+``SPIRAL_VIEWER_KEY_FILE`` for a workload with viewer access to the test project.
+
+Spiral SDK cannot drop keyed tables. The reading cases seed a fixed set of tables once
+and reuse their snapshots to avoid overlapping fragments on each run. Live point-range
+cases open and verify the existing fixtures without seeding. Advance the default
+dataset version when the seed data changes. Use ``ORCAPOD_SPIRAL_CONFORMANCE_DATASET``
+to select another dataset for that version. The discovery cases run Orcapod jobs with
+fixed names in a fixed writable dataset, overridable with
+``ORCAPOD_SPIRAL_DISCOVERY_DATASET``. A repeat run reuses the stored results and checks
+that discovery makes no pod calls after the job run.
 """
 
 from __future__ import annotations
@@ -22,27 +29,118 @@ import os
 import struct
 import uuid
 from collections.abc import Iterator
+from contextlib import ExitStack
 from dataclasses import dataclass
+from importlib import import_module
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, Literal
 from unittest.mock import patch
 
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 
-from orcapod.databases import SpiralDBConnector
-from orcapod.databases import spiraldb_connector as connector_module
-from orcapod.databases import spiraldb_schema_table as st
-from orcapod.databases.spiraldb_connector import SpiralDBTableNotFoundError
+from orcapod import PipelineRepository
+from orcapod.databases import (
+    ConnectorArrowDatabase,
+    InMemoryArrowDatabase,
+    SpiralDBKeyedConnector,
+)
+from orcapod.databases.spiraldb_keyed import connector as connector_module
+from orcapod.databases.spiraldb_keyed import schema_table as st
+from orcapod.databases.spiraldb_keyed.connector import SpiralDBTableNotFoundError
+from orcapod.errors import SpiralDBWritePermissionError
 from orcapod.sources import SpiralDBTableSource
 from orcapod.types import Condition, col
+from orcapod.utils.arrow_utils import normalize_to_large_types
+from tests.test_core.sources.test_discovered_results import (
+    assert_discovery_without_function_module,
+)
 from tests.test_databases import fake_spiral_sdk as fake
+from tests.test_pipeline.test_pipeline_repository import _run_job
 
 _LIVE = os.environ.get("SPIRAL_INTEGRATION_TESTS") == "1"
 _PROJECT = os.environ.get("SPIRAL_PROJECT_ID", "")
 _URL = os.environ.get("SPIRAL_SERVER_URL", "https://api.spiraldb.dev")
-_DATASET = os.environ.get("ORCAPOD_SPIRAL_CONFORMANCE_DATASET", "orcapod_conformance")
+_DATASET = os.environ.get(
+    "ORCAPOD_SPIRAL_CONFORMANCE_DATASET", "orcapod_conformance_v2"
+)
+_DISCOVERY_DATASET = os.environ.get(
+    "ORCAPOD_SPIRAL_DISCOVERY_DATASET", "orcapod_discovery_conformance"
+)
+
+
+@pytest.mark.skipif(
+    not (_LIVE and _PROJECT),
+    reason="Set SPIRAL_INTEGRATION_TESTS=1 and SPIRAL_PROJECT_ID",
+)
+@pytest.mark.parametrize(
+    ("scope", "job_name"),
+    [
+        ("string", "daily-run.v1__raw"),
+        ("tuple", ("samples-west.v2__stored", "daily-run.v1__raw")),
+    ],
+    ids=["string", "tuple"],
+)
+def test_live_discovery_recovers_an_ordinary_pipeline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scope: str,
+    job_name: str | tuple[str, ...],
+) -> None:
+    """Recover exact stored paths and open the results without the original pod module."""
+    with ExitStack() as connectors:
+
+        def open_database() -> ConnectorArrowDatabase:
+            connector = connectors.enter_context(
+                SpiralDBKeyedConnector(
+                    _PROJECT, _DISCOVERY_DATASET, {"server.url": _URL}, writable=True
+                )
+            )
+            return ConnectorArrowDatabase(connector).at(scope)
+
+        assert_discovery_without_function_module(
+            open_database,
+            ("spiral-live", "", _PROJECT, _DISCOVERY_DATASET, scope),
+            tmp_path,
+            monkeypatch,
+            job_name=job_name,
+            expect_all_calls=False,
+        )
+
+
+@pytest.mark.skipif(
+    not (_LIVE and _PROJECT),
+    reason="Set SPIRAL_INTEGRATION_TESTS=1 and SPIRAL_PROJECT_ID",
+)
+def test_live_viewer_cannot_publish(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise the store's refusal to create a publication table as a viewer."""
+    viewer = os.environ.get("SPIRAL_VIEWER_CLIENT_ID")
+    key_file = os.environ.get("SPIRAL_VIEWER_KEY_FILE")
+    if not viewer or not key_file or not Path(key_file).is_file():
+        pytest.skip("Set SPIRAL_VIEWER_CLIENT_ID and SPIRAL_VIEWER_KEY_FILE")
+    monkeypatch.setenv("SPIRAL_CLIENT_ID", viewer)
+    monkeypatch.setenv("SPIRAL_PRIVATE_KEY", Path(key_file).read_text())
+    dataset = f"{_DISCOVERY_DATASET}_{uuid.uuid4().hex}"
+    overrides = {"server.url": _URL}
+    with (
+        SpiralDBKeyedConnector(
+            _PROJECT, dataset, overrides, writable=True
+        ) as connector,
+        SpiralDBKeyedConnector(_PROJECT, dataset, overrides) as reader,
+    ):
+        assert connector.get_publisher_identity() == f"workload:{viewer}"
+        assert reader.get_table_names() == []
+        repository = PipelineRepository(ConnectorArrowDatabase(connector))
+        job = _run_job("viewer-check", InMemoryArrowDatabase(), 10, run=False)
+        with pytest.raises(
+            SpiralDBWritePermissionError, match="likely no write access"
+        ) as raised:
+            repository.publish(job)
+        assert isinstance(raised.value.__cause__, connector_module.sp.SpiralError)
+        assert reader.get_table_names() == []
+
 
 _INNER = pa.struct([pa.field("q", pa.int8()), pa.field("b", pa.large_string(), False)])
 _UNITS = pa.schema(
@@ -153,6 +251,11 @@ def _ranges() -> pa.Table:
 
 
 _RANGES = _ranges()
+_READ_FIXTURES = (
+    ("units", ("k2", "k1"), _ROWS),
+    ("typed", ("k",), _TYPED),
+    ("ranges", ("k",), _RANGES),
+)
 
 
 @dataclass(frozen=True)
@@ -163,9 +266,9 @@ class _Place:
     dataset: str
     overrides: dict[str, str] | None
 
-    def connector(self) -> SpiralDBConnector:
+    def connector(self) -> SpiralDBKeyedConnector:
         """Return a new connector."""
-        return SpiralDBConnector(self.project, self.dataset, self.overrides)
+        return SpiralDBKeyedConnector(self.project, self.dataset, self.overrides)
 
     def source(self, name: str, **options: Any) -> SpiralDBTableSource:
         """Return a source on a table."""
@@ -179,30 +282,150 @@ class _Place:
         )
 
 
-def _seed(client: Any, place: _Place) -> None:
-    """Write the tables and, once, their schema rows, through the SDK."""
-    project = client.project(place.project)
-    made = {}
-    for name, keys, rows in (
-        ("units", ["k2", "k1"], _ROWS),
-        ("typed", ["k"], _TYPED),
-        ("ranges", ["k"], _RANGES),
-    ):
-        key_schema = pa.schema([rows.schema.field(k) for k in keys])
-        table = project.create_keyed_table(
-            place.dataset, name, key_schema, exist_ok=True
+def _fixture_type(arrow_type: pa.DataType) -> object:
+    """Compare types independently of SDK offsets, field order, and nullability."""
+    if pa.types.is_struct(arrow_type):
+        fields = sorted(arrow_type, key=operator.attrgetter("name"))
+        return ("struct", [(field.name, _fixture_type(field.type)) for field in fields])
+    if pa.types.is_fixed_size_list(arrow_type):
+        return (
+            "fixed_size_list",
+            arrow_type.list_size,
+            _fixture_type(arrow_type.value_type),
         )
-        made[name] = (table.append(rows), rows.schema)
+    if pa.types.is_list(arrow_type) or pa.types.is_large_list(arrow_type):
+        return ("list", _fixture_type(arrow_type.value_type))
+    return normalize_to_large_types(arrow_type, keep_null=True)
+
+
+def _matches_fixture_schema(actual: pa.Schema, expected: pa.Schema) -> bool:
+    """Compare stored column types before the scan's values can be cast."""
+    return set(actual.names) == set(expected.names) and all(
+        _fixture_type(actual.field(field.name).type) == _fixture_type(field.type)
+        for field in expected
+    )
+
+
+def _matches_fixture(
+    actual: pa.Table, expected: pa.Table, keys: tuple[str, ...]
+) -> bool:
+    """Compare scanned rows in key order, treating identical floating-point bits as equal."""
+    if actual.num_rows != expected.num_rows or set(actual.column_names) != set(
+        expected.column_names
+    ):
+        return False
+    sort_keys: list[tuple[str, Literal["ascending", "descending"]]] = [
+        (key, "ascending") for key in keys
+    ]
+    expected = expected.sort_by(sort_keys)
+    try:
+        actual = actual.select(expected.column_names).cast(expected.schema)
+    except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
+        return False
+    actual = actual.sort_by(sort_keys)
+    for scanned, written in zip(actual.columns, expected.columns, strict=True):
+        if pa.types.is_floating(written.type):
+            bits = {16: pa.uint16(), 32: pa.uint32(), 64: pa.uint64()}[
+                written.type.bit_width
+            ]
+            if (
+                not scanned.combine_chunks()
+                .view(bits)
+                .equals(written.combine_chunks().view(bits))
+            ):
+                return False
+        elif not scanned.equals(written):
+            return False
+    return True
+
+
+def _require_fixture_snapshots(client: Any, schema_table: Any, scope: st.Scope) -> None:
+    """Validate the registry and each captured version without scanning data tables."""
+    rows, marker = st.read_rows(schema_table.scan().to_table().to_pylist())
+    if marker is None:
+        raise st.TableSchemaError("the schema registry has no completion marker")
+    st.require_complete(scope.project, scope.dataset, rows, marker)
+    if marker["plan_digest"] != scope.plan_digest:
+        raise st.TableSchemaError(
+            "the completion marker is for a different fixture plan"
+        )
+    expected_names = sorted(name for name, _, _ in _READ_FIXTURES)
+    if sorted(row.table_name for row in rows.values()) != expected_names:
+        raise st.TableSchemaError(
+            "the completion marker does not cover the expected fixtures"
+        )
+
+    by_name = {row.table_name: row for row in rows.values()}
+    for name, keys, _ in _READ_FIXTURES:
+        row = by_name[name]
+        table = connector_module._open_keyed_table(  # pyright: ignore[reportPrivateUsage]  # use the SDK lookup and its missing-table handling
+            client, scope.project, scope.dataset, name
+        )
+        if (
+            row.key_columns != keys
+            or table is None
+            or (table.resource_id, tuple(table.key_columns), int(table.version_id))
+            != (row.table_id, keys, row.captured_version)
+        ):
+            raise st.TableSchemaError(
+                f"read fixture {name!r} no longer matches its captured snapshot"
+            )
+
+
+def _open_existing_fixture(client: Any, place: _Place) -> None:
+    """Require a complete fixture without creating or modifying any table."""
+    scope = st.Scope(place.project, place.dataset, "0" * 64)
+    registry = connector_module._open_keyed_table(  # pyright: ignore[reportPrivateUsage]  # SDK read-only lookup
+        client, place.project, place.dataset, st.SCHEMA_TABLE
+    )
+    try:
+        if registry is None or not st.require_schema_table(registry):
+            raise st.TableSchemaError("the fixture has no completed schema registry")
+        _require_fixture_snapshots(client, registry, scope)
+    except st.TableSchemaError as exc:
+        pytest.skip(f"Read-only SpiralDB conformance fixture unavailable: {exc.reason}")
+
+
+def _seed(client: Any, place: _Place) -> None:
+    """Create the fixed read fixtures once, resuming an interrupted first seed."""
+    project = client.project(place.project)
     schemas = project.create_keyed_table(
         place.dataset, st.SCHEMA_TABLE, st.KEY_SCHEMA, exist_ok=True
     )
-    if st.require_schema_table(schemas):
-        return
+    scope = st.Scope(place.project, place.dataset, "0" * 64)
+    try:
+        if st.require_schema_table(schemas):
+            _require_fixture_snapshots(client, schemas, scope)
+            return
+    except st.TableSchemaError as exc:
+        raise st.TableSchemaError(
+            f"Read fixtures in dataset {place.dataset!r}: {exc.reason}. "
+            "Please choose a clean dataset using ORCAPOD_SPIRAL_CONFORMANCE_DATASET."
+        ) from exc
+
     rows = []
-    for name, (table, written) in made.items():
+    for name, keys, data in _READ_FIXTURES:
+        key_schema = pa.schema([data.schema.field(k) for k in keys])
+        table = project.create_keyed_table(
+            place.dataset, name, key_schema, exist_ok=True
+        )
+        found = table.schema()
+        if found.names == list(keys):
+            table = table.append(data)
+            found = table.schema()
+        elif not _matches_fixture_schema(found, data.schema) or not _matches_fixture(
+            table.scan(limit=data.num_rows + 1).to_table(), data, keys
+        ):
+            raise ValueError(
+                f"Read fixture {name!r} in dataset {place.dataset!r} has an unexpected schema or rows. "
+                "Please choose a clean dataset using ORCAPOD_SPIRAL_CONFORMANCE_DATASET."
+            )
+        metadata = data.schema.metadata
         presented = pa.schema(
-            [_in_order(f, written.field(f.name)) for f in table.schema()],
-            metadata=written.metadata,
+            [_in_order(f, data.schema.field(f.name)) for f in found],
+            metadata={key: value for key, value in metadata.items()}
+            if metadata
+            else None,
         )
         rows.append(
             st.SchemaRow(
@@ -214,13 +437,18 @@ def _seed(client: Any, place: _Place) -> None:
                 int(table.version_id),
             )
         )
-    scope = st.Scope(place.project, place.dataset, "0" * 64)
-    for values in (*(r.stored() for r in rows), st.marker_values(scope, rows)):
-        schemas.append(
-            pa.Table.from_pylist(
-                [{"written_at": "", "written_by": "", **values}], schema=st.ROW_SCHEMA
-            )
+    schemas.append(
+        pa.Table.from_pylist(
+            [
+                {"written_at": "", "written_by": "", **values}
+                for values in (
+                    *(row.stored() for row in rows),
+                    st.marker_values(scope, rows),
+                )
+            ],
+            schema=st.ROW_SCHEMA,
         )
+    )
 
 
 def _in_order(found: Any, written: Any) -> Any:
@@ -232,23 +460,23 @@ def _in_order(found: Any, written: Any) -> Any:
     )
 
 
-@pytest.fixture(
-    scope="module",
-    params=[
-        "fake",
-        pytest.param(
-            "live",
-            marks=pytest.mark.skipif(
-                not (_LIVE and _PROJECT),
-                reason="Set SPIRAL_INTEGRATION_TESTS=1 and SPIRAL_PROJECT_ID",
-            ),
-        ),
-    ],
+_LIVE_ONLY = pytest.mark.skipif(
+    not (_LIVE and _PROJECT),
+    reason="Set SPIRAL_INTEGRATION_TESTS=1 and SPIRAL_PROJECT_ID",
 )
+_READ_ONLY_FIXTURE = pytest.mark.parametrize(
+    "place",
+    ["fake", pytest.param("live-read-only", marks=_LIVE_ONLY)],
+    indirect=True,
+    scope="module",
+)
+
+
+@pytest.fixture(scope="module", params=["fake", pytest.param("live", marks=_LIVE_ONLY)])
 def place(
     request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
 ) -> Iterator[_Place]:
-    """The seeded tables, on the fake or on SpiralDB."""
+    """Seed a fake or writable fixture, or verify an existing live fixture."""
     if request.param == "fake":
         root: Path = tmp_path_factory.mktemp("spiral")
         with fake.install(root):
@@ -258,8 +486,186 @@ def place(
         return
     made = _Place(_PROJECT, _DATASET, {"server.url": _URL})
     with made.connector() as connector:
-        _seed(connector._client, made)  # pyright: ignore[reportPrivateUsage]  # the SDK's client, for the test's own writes
+        client = connector._client  # pyright: ignore[reportPrivateUsage]  # direct SDK fixture access
+        if request.param == "live-read-only":
+            _open_existing_fixture(client, made)
+        else:
+            _seed(client, made)
     yield made
+
+
+@pytest.mark.parametrize("complete", [True, False], ids=["existing", "incomplete"])
+def test_existing_live_fixture_opens_without_create(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, complete: bool
+) -> None:
+    with fake.install(tmp_path):
+        client = fake.FakeClient()
+        if complete:
+            _seed(client, _Place("p", _DATASET, None))
+        else:
+            client.project("p").create_keyed_table(
+                _DATASET, st.SCHEMA_TABLE, st.KEY_SCHEMA
+            )
+        monkeypatch.setattr(import_module(__name__), "_PROJECT", "p")
+
+        def refuse_write(*args: Any, **kwargs: Any) -> None:
+            raise AssertionError("read-only fixture attempted a create or write")
+
+        monkeypatch.setattr(fake.FakeProject, "create_keyed_table", refuse_write)
+        monkeypatch.setattr(fake.FakeKeyedTable, "append", refuse_write)
+        monkeypatch.setattr(fake.FakeKeyedTable, "writer", refuse_write)
+        fixture = place.__wrapped__(SimpleNamespace(param="live-read-only"), None)  # pyright: ignore[reportFunctionMemberAccess]  # pytest's decorated fixture wrapper
+        try:
+            if complete:
+                assert next(fixture).project == "p"
+            else:
+                with pytest.raises(pytest.skip.Exception, match="fixture unavailable"):
+                    next(fixture)
+        finally:
+            fixture.close()
+
+
+def test_reopening_a_seeded_fixture_keeps_its_snapshots(tmp_path: Path) -> None:
+    """A second setup reuses the read fixtures without publishing new fragments."""
+    with fake.install(tmp_path):
+        client = fake.FakeClient()
+        place = _Place("p", _DATASET, None)
+        _seed(client, place)
+        names = ("units", "typed", "ranges", st.SCHEMA_TABLE)
+        versions = [
+            client.keyed_table(place.project, place.dataset, name).version_id
+            for name in names
+        ]
+
+        scans = list(fake.scan_log)
+        _seed(client, place)
+
+        assert fake.scan_log == scans
+        assert [
+            client.keyed_table(place.project, place.dataset, name).version_id
+            for name in names
+        ] == versions
+
+
+@pytest.mark.parametrize(
+    ("difference", "reverse_scan"),
+    [(None, False), ("value", False), (None, True), ("type", False)],
+    ids=["matching", "mismatched-value", "reversed-scan", "mismatched-type"],
+)
+def test_resuming_seed_checks_existing_fixture_rows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    difference: str | None,
+    reverse_scan: bool,
+) -> None:
+    """Complete an interrupted seed only when the existing rows match."""
+    with fake.install(tmp_path):
+        client = fake.FakeClient()
+        place = _Place("p", "reused_fixture", None)
+        project = client.project(place.project)
+        registry = project.create_keyed_table(
+            place.dataset, st.SCHEMA_TABLE, st.KEY_SCHEMA
+        )
+        versions = {}
+        for name, keys, data in _READ_FIXTURES:
+            if difference is not None and name == "ranges":
+                index = data.column_names.index("int16")
+                column = (
+                    data.column("int16").cast(pa.int32())
+                    if difference == "type"
+                    else pa.array([42] * data.num_rows, pa.int16())
+                )
+                data = data.set_column(index, "int16", column)
+            table = project.create_keyed_table(
+                place.dataset, name, pa.schema([data.schema.field(key) for key in keys])
+            )
+            table = table.append(data)
+            versions[table.resource_id] = table.version_id
+
+        if reverse_scan:
+            original_to_table = fake.FakeScan.to_table
+
+            def reversed_rows(scan: fake.FakeScan) -> pa.Table:
+                rows = original_to_table(scan)
+                indices = pa.array(range(rows.num_rows - 1, -1, -1), pa.int64())
+                return rows.take(indices)
+
+            monkeypatch.setattr(fake.FakeScan, "to_table", reversed_rows)
+
+        if difference is not None:
+            with pytest.raises(
+                ValueError, match=r"reused_fixture.*choose a clean dataset"
+            ):
+                _seed(client, place)
+            latest = client.keyed_table_by_id(registry.resource_id)
+            assert latest.version_id == registry.version_id
+        else:
+            _seed(client, place)
+            latest = client.keyed_table_by_id(registry.resource_id)
+            assert st.require_schema_table(latest)
+        assert {
+            table_id: client.keyed_table_by_id(table_id).version_id
+            for table_id in versions
+        } == versions
+
+
+@pytest.mark.parametrize(
+    ("marker", "diagnostic"),
+    [
+        ("missing", "no completion marker"),
+        ("other-dataset", "was written for dataset"),
+        ("partial", "does not cover the expected fixtures"),
+    ],
+)
+def test_reopening_fixture_requires_a_scoped_completion_marker(
+    tmp_path: Path, marker: str, diagnostic: str
+) -> None:
+    """The registry must cover every fixture and belong to this dataset."""
+    with fake.install(tmp_path):
+        client = fake.FakeClient()
+        place = _Place("p", "reused_fixture", None)
+        table = client.project(place.project).create_keyed_table(
+            place.dataset, "ranges", pa.schema([_RANGES.schema.field("k")])
+        )
+        table = table.append(_RANGES)
+        fake.migrate(
+            place.project,
+            {"ranges": table.schema()},
+            dataset=place.dataset,
+            complete=marker == "partial",
+        )
+        if marker == "other-dataset":
+            registry = client.keyed_table(place.project, place.dataset, st.SCHEMA_TABLE)
+            rows, _ = st.read_rows(registry.scan().to_table().to_pylist())
+            wrong_scope = st.Scope(place.project, "other_fixture", "0" * 64)
+            registry.append(
+                pa.Table.from_pylist(
+                    [st.marker_values(wrong_scope, rows.values())], schema=st.ROW_SCHEMA
+                )
+            )
+
+        with pytest.raises(
+            st.TableSchemaError,
+            match=rf"reused_fixture.*{diagnostic}.*choose a clean dataset",
+        ):
+            _seed(client, place)
+
+
+def test_reopening_fixture_rejects_rows_appended_after_seeding(tmp_path: Path) -> None:
+    """A completed fixture must still point at the snapshots captured at seed time."""
+    with fake.install(tmp_path):
+        client = fake.FakeClient()
+        place = _Place("p", "reused_fixture", None)
+        _seed(client, place)
+        table = client.keyed_table(place.project, place.dataset, "ranges")
+        extra = _RANGES.slice(0, 1).set_column(0, "k", pa.array([100], pa.int64()))
+        changed = table.append(extra)
+
+        with pytest.raises(ValueError, match=r"ranges.*choose a clean dataset"):
+            _seed(client, place)
+        assert (
+            client.keyed_table_by_id(table.resource_id).version_id == changed.version_id
+        )
 
 
 def test_the_listing_holds_the_tables_and_not_the_schema_table(place: _Place) -> None:
@@ -324,10 +730,8 @@ def test_limit_reads_the_first_keys(place: _Place, limit: int) -> None:
         ({"h": 0.5}, [1]),
         ({"h": -0.0}, [2]),
         ({"h": math.nan}, [3]),
-        ({"f": 0.1}, []),
         ({"f": -0.0}, [2]),
         ({"f": math.nan}, [3]),
-        ({"f": 1e300}, []),
         ({"d": 0.1}, [1]),
         ({"d": 0.0}, []),
         ({"s": "é"}, [2]),
@@ -350,6 +754,15 @@ def test_where(place: _Place, where: dict[str, Any], expected: list[int]) -> Non
     assert [k for b in batches for k in b.column("k").to_pylist()] == expected
 
 
+@pytest.mark.parametrize("value", [0.1, 1e300])
+def test_direct_scan_refuses_inexact_float32_equality(
+    place: _Place, value: float
+) -> None:
+    with place.connector() as connector:
+        with pytest.raises(TypeError, match="cannot hold .* exactly"):
+            list(connector.scan_batches("typed", where=Condition.of(f=value)))
+
+
 def test_counts(place: _Place) -> None:
     table = place.connector().lookup_table("units")
     assert table.count_rows(at_most=2) == 2
@@ -368,7 +781,7 @@ def test_versions(place: _Place) -> None:
 def test_a_missing_table_and_dataset(place: _Place) -> None:
     with pytest.raises(SpiralDBTableNotFoundError):
         place.connector().lookup_table("absent")
-    missing = SpiralDBConnector(place.project, "absent_dataset", place.overrides)
+    missing = SpiralDBKeyedConnector(place.project, "absent_dataset", place.overrides)
     with pytest.raises(SpiralDBTableNotFoundError):
         missing.lookup_table("absent")
     assert missing.get_table_names() == []
@@ -381,9 +794,6 @@ def test_an_early_close(place: _Place) -> None:
 
 
 # ---------------------------------------------------------------------------- ranges
-# A dataset seeded before ``ranges`` existed records no schema row for it (rows are
-# written once): its columns then read as nullable, with a warning; the keys compared
-# here are unaffected.
 
 _RANGE_OPERATORS = {
     "<": (operator.lt, pc.less),
@@ -448,6 +858,73 @@ def test_a_range_of_every_type_reads_pyarrows_rows(place: _Place, name: str) -> 
         pc.less_equal(column, pa.scalar(high, arrow_type)),
     )
     assert _keys_where(place, col(name).between(low, high)) == expected
+
+
+@_READ_ONLY_FIXTURE
+@pytest.mark.parametrize("members", [[1, -1, 0, 1], [0, 1, -1]])
+def test_point_ranges_read_integer_key_prefixes(
+    place: _Place, members: list[int]
+) -> None:
+    source = place.source("units")
+    restricted = source.where(col("k2").is_in(members), col("zz") >= 1).head(2)
+    rows = restricted.as_table()
+    assert list(zip(rows["k2"].to_pylist(), rows["k1"].to_pylist(), strict=True)) == [
+        (0, "c"),
+        (1, "a"),
+    ]
+    with pytest.raises(TypeError, match="int"):
+        source.where(col("k2").is_in([0, 1.0]))
+
+
+@_READ_ONLY_FIXTURE
+@pytest.mark.parametrize("members", [["c", "absent", "b", "c"], ["b", "c", "absent"]])
+def test_point_ranges_read_later_keys_with_projection_and_limit(
+    place: _Place, members: list[str]
+) -> None:
+    condition = Condition.of(col("k1").is_in(members), col("zz") >= 1, k2=0)
+    with place.connector() as connector:
+        table = connector.lookup_table("units")
+        batches = list(table.scan_batches(where=condition, columns=["zz"], limit=1))
+    rows = pa.Table.from_batches(batches)
+    assert rows.column_names == ["zz"]
+    assert rows["zz"].to_pylist() == [2]
+
+
+@_READ_ONLY_FIXTURE
+def test_point_ranges_and_local_filter_apply_limit_to_matching_rows(
+    place: _Place,
+) -> None:
+    source = place.source("typed", limit=1)
+    restricted = source.where(
+        k=[3, 1, 2, 2, 100],
+        s=["é", *(f"absent{i}" for i in range(513))],
+    )
+    assert restricted.as_table()["k"].to_pylist() == [2]
+
+
+@_READ_ONLY_FIXTURE
+def test_sdk_point_ranges_replay_request_order_and_overlaps(place: _Place) -> None:
+    sp: Any = connector_module.sp
+    with place.connector() as connector:
+        table = connector.lookup_table("units")._at(None)  # pyright: ignore[reportPrivateUsage]  # SDK conformance
+        leading = sp.KeyBound((sp.literal(0, pa.int32()),))
+        later = sp.KeyBound((sp.literal(0, pa.int32()), sp.literal("c", pa.string())))
+        full_range = sp.KeyRange(later, later)
+        prefix_range = sp.KeyRange(leading, leading)
+        replay = [full_range, prefix_range, full_range]
+        assert table.scan(["k1"], key_ranges=replay).to_table()["k1"].to_pylist() == [
+            "c",
+            "b",
+            "c",
+            "c",
+        ]
+        selected = table.scan(
+            ["k1"],
+            key_ranges=replay,
+            filter=sp.gte(sp.column("zz"), sp.literal(1, pa.int64())),
+            limit=2,
+        ).to_table()
+        assert selected["k1"].to_pylist() == ["c", "c"]
 
 
 def test_the_service_orders_floats_by_total_order(place: _Place) -> None:

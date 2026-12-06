@@ -259,7 +259,7 @@ class TestSourceId:
     def two_projects(self, tmp_path: Path):
         """Provide two fake projects holding the same one-row ``item_profile`` table.
 
-        Each is written through ``SpiralDBConnector``, which records its non-nullable
+        Each is written through ``SpiralDBKeyedConnector``, which records its non-nullable
         columns (ITL-936); ``default.unrecorded`` holds the same row without a record.
         """
         with fake_spiral_sdk.install(tmp_path / "spiral"):
@@ -400,7 +400,7 @@ class TestNonNullableColumns:
 
     SpiralDB reports every column and struct field nullable, so this holds only for tables
     that carry Orcapod's nullability record: here, tables written through
-    ``SpiralDBConnector``. The same rows written without the record read as ``T | None``.
+    ``SpiralDBKeyedConnector``. The same rows written without the record read as ``T | None``.
     """
 
     _KEYS = pa.schema(

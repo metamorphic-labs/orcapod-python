@@ -13,8 +13,8 @@ import pyarrow as pa
 class PendingCommit:
     """The outcome of the current attempt to commit a table's pending rows."""
 
-    def __init__(self) -> None:
-        self.committed = False
+    def __init__(self, *, committed: bool = False) -> None:
+        self.committed = committed
         self._dependents: dict[tuple[PendingCommits, str], set[bytes]] = {}
 
     def add_dependent(self, queue: PendingCommits, key: str, record_id: bytes) -> None:

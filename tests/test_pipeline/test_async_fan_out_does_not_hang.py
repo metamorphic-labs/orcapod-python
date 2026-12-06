@@ -26,6 +26,8 @@ from typing import Any
 
 import pytest
 
+from tests.profiles import property_budget
+
 from orcapod import PipelineJob, function_pod
 from orcapod.channels import Channel
 from orcapod.core.operators import (
@@ -46,7 +48,7 @@ from orcapod.types import CacheMode
 # never ends.
 RUN_TIMEOUT = 30.0
 
-N_ROWS = 1000  # far above every channel buffer in the cycle
+N_ROWS = property_budget(1000, 128)  # far above every channel buffer in the cycle
 
 BUFFER_SIZES = [1, 16, 64]
 
@@ -179,8 +181,9 @@ def test_function_fan_out_completes_when_every_row_is_stored() -> None:
     runner, with a floor, so a slow runner cannot fail the test and a deadlock, which
     never ends, still does (ITL-1794).
     """
+    n_rows = property_budget(300, 32)
     started = time.perf_counter()
-    expected_job = function_job(InMemoryArrowDatabase(), 300)
+    expected_job = function_job(InMemoryArrowDatabase(), n_rows)
     expected_job.run(orchestrator=SyncPipelineOrchestrator())
     sync_seconds = time.perf_counter() - started
     expected = expected_job.nodes["OUT"].as_table()
@@ -190,7 +193,7 @@ def test_function_fan_out_completes_when_every_row_is_stored() -> None:
 
     store = InMemoryArrowDatabase()
     for _ in range(2):  # computes every row, then finds every row stored
-        job = function_job(store, 300)
+        job = function_job(store, n_rows)
         run_async_job(job, buffer_size=1, timeout=timeout)
         got = job.nodes["OUT"].as_table()
         assert got.sort_by([("k", "ascending")]).equals(
@@ -202,7 +205,7 @@ def test_function_fan_out_completes_when_every_row_is_stored() -> None:
 # An operator node in REPLAY mode: it serves its stored rows and must still read its input.
 # ---------------------------------------------------------------------------
 
-REPLAY_ROWS = 200  # above both buffer sizes tested
+REPLAY_ROWS = property_budget(200, 80)  # above both buffer sizes tested
 
 
 def replay_job(store: InMemoryArrowDatabase) -> PipelineJob:

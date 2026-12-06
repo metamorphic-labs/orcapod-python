@@ -41,7 +41,7 @@ from orcapod.logical_types.spiraldb_entry_type import (
     entry_content_hash,
 )
 from orcapod.system_constants import constants
-from orcapod.types import ContentHash
+from orcapod.types import ContentHash, col
 from tests.test_databases import fake_spiral_sdk
 
 _PROJECT = "test-project-123456"
@@ -155,14 +155,30 @@ def _source(name: str = "encoded", **kwargs: Any) -> SpiralDBTableSource:
         return SpiralDBTableSource(_PROJECT, name, tag_only_columns=True, **kwargs)
 
 
+def test_key_membership_selects_references_without_fetching_payloads(stored) -> None:
+    """Use key-range pushdown on a table with Vortex columns."""
+    fake_spiral_sdk.count_log.clear()
+    source = _source(where=col("unit").is_in(["u2", "u1"]), limit=2)
+    table = _table(source)
+
+    assert _values(table, "unit") == ["u1", "u1"]
+    assert len(_entries(table, "vector")) == 2
+    (scan,) = [s for s in fake_spiral_sdk.count_log if s.key_ranges]
+    assert len(scan.key_ranges or ()) == 2
+    assert scan.columns is not None
+    assert {"vector", "embeddings"}.isdisjoint(scan.columns)
+    with pytest.raises(ValueError, match="a condition cannot name"):
+        _source(where=col("vector").is_in([1]))
+
+
 @pytest.mark.parametrize("column", ["vector", "embeddings"])
 @pytest.mark.parametrize("change", ["missing", "name", "parameters"])
 def test_a_schema_record_cannot_hide_or_change_an_encoding(
     stored: dict[str, Any], monkeypatch: pytest.MonkeyPatch, column: str, change: str
 ) -> None:
     """Reject a conflicting schema record even when the storage types agree."""
-    from orcapod.databases.spiraldb_connector import SpiralDBConnector
-    from orcapod.databases.spiraldb_schema_table import (
+    from orcapod.databases.spiraldb_keyed.connector import SpiralDBKeyedConnector
+    from orcapod.databases.spiraldb_keyed.schema_table import (
         FROM_SERVICE,
         SchemaRow,
         SchemaTable,
@@ -171,7 +187,7 @@ def test_a_schema_record_cannot_hide_or_change_an_encoding(
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        connector = SpiralDBConnector(_PROJECT)
+        connector = SpiralDBKeyedConnector(_PROJECT)
         table = connector.lookup_table("encoded")
         reported = table.arrow_schema()
     field = reported.field(column)
@@ -334,11 +350,13 @@ def test_read_returns_the_stored_entry_exactly(stored: dict[str, Any], column: s
 def test_the_scan_never_reads_the_encoded_columns(stored: dict[str, Any]):
     """A read scans the other columns only; a table without encoded columns is
     scanned whole, as before."""
+    fake_spiral_sdk.count_log.clear()
     fake_spiral_sdk.scan_log.clear()
     _table(_source())
     _table(_source("plain"))
 
-    encoded_scan, plain_scan = fake_spiral_sdk.scan_log
+    (encoded_scan,) = fake_spiral_sdk.count_log
+    (plain_scan,) = fake_spiral_sdk.scan_log
     assert encoded_scan.columns is not None
     assert "vector" not in encoded_scan.columns
     assert "embeddings" not in encoded_scan.columns
@@ -494,13 +512,13 @@ def test_read_refuses_a_key_that_does_not_fit_the_primary_key(
     column's type is refused before any scan."""
     source = _source()
     entry = _entries(_table(source), "vector")[0]
-    fake_spiral_sdk.scan_log.clear()
+    fake_spiral_sdk.count_log.clear()
 
     with pytest.raises(ValueError, match="SpiralDB entry"):
         SpiralDBEntry(
             entry.table_id, entry.version, key, "vector", entry.service
         ).read()
-    assert fake_spiral_sdk.scan_log == []
+    assert fake_spiral_sdk.count_log == []
 
 
 @pytest.mark.parametrize("orchestrator", ["sync", "async"])
@@ -632,7 +650,7 @@ def test_a_projected_scan_filters_on_a_column_it_does_not_return(limit: int | No
     with an equality applied here (a ``float16`` column, which has no SDK literal) on a
     column outside ``columns`` reads that column, filters, and returns only
     ``columns``, as without a projection."""
-    from orcapod.databases import SpiralDBConnector
+    from orcapod.databases import SpiralDBKeyedConnector
     from orcapod.types import Condition
 
     rows = pa.table(
@@ -646,7 +664,7 @@ def test_a_projected_scan_filters_on_a_column_it_does_not_return(limit: int | No
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         project.create_table("default.half", key_schema=[("k", pa.int64())]).write(rows)
-        table = SpiralDBConnector(_PROJECT).lookup_table("half")
+        table = SpiralDBKeyedConnector(_PROJECT).lookup_table("half")
         batches = list(
             table.scan_batches(
                 where=Condition.of(h=2.0), limit=limit, columns=["k", "s"]
@@ -665,7 +683,7 @@ def test_a_projected_scan_filters_on_a_column_it_does_not_return(limit: int | No
 
 def _entry_scans() -> list[fake_spiral_sdk.ScanRecord]:
     """The scans that read entries: those with key ranges."""
-    return [record for record in fake_spiral_sdk.scan_log if record.key_ranges]
+    return [record for record in fake_spiral_sdk.count_log if record.key_ranges]
 
 
 def _write_row(unit: str, time: datetime.datetime) -> None:
@@ -741,12 +759,13 @@ def test_equal_content_at_two_versions_hashes_alike(stored: dict[str, Any]):
     )
 
 
-def test_reading_and_building_fetch_no_entry(stored: dict[str, Any]):
+@pytest.mark.parametrize("read", ["as_table", "head"])
+def test_reading_and_building_fetch_no_entry(stored: dict[str, Any], read: str):
     """Building the source, reading its rows (sync and async, with source info and
     system tags), ``head`` and the schema make no entry scan: an entry is fetched only
-    where a data row is hashed. Asking for the rows' content hashes hashes them: one
-    scan for every row."""
-    fake_spiral_sdk.scan_log.clear()
+    where a data row is hashed. An explicit request for row hashes fetches their
+    entries."""
+    fake_spiral_sdk.count_log.clear()
     source = _source()
 
     async def collect() -> list[Any]:
@@ -758,6 +777,7 @@ def test_reading_and_building_fetch_no_entry(stored: dict[str, Any]):
         _ = list(source.iter_data())
         _ = asyncio.run(collect())
         _ = source.head()
+        _ = source._repr_html_()  # pyright: ignore[reportPrivateUsage]  # notebook preview
         _ = source.output_schema()
         _ = source.content_hash()
         _ = source.pipeline_hash()
@@ -766,9 +786,14 @@ def test_reading_and_building_fetch_no_entry(stored: dict[str, Any]):
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        hashed = source.as_table(columns={"content_hash": True})
+        columns = {"content_hash": True}
+        hashed = (
+            source.head(columns=columns).table
+            if read == "head"
+            else source.as_table(columns=columns)
+        )
     (scan,) = _entry_scans()
-    assert scan.key_ranges == 3
+    assert len(scan.key_ranges or ()) == 3
     assert hashed.num_rows == 3
 
 
@@ -803,12 +828,12 @@ def test_a_job_fetches_its_entries_with_one_scan_per_version(
     with job:
         both.pod(source.select_data_columns(["vector", "embeddings"]), label="both")
 
-    fake_spiral_sdk.scan_log.clear()
+    fake_spiral_sdk.count_log.clear()
     _run(job, orchestrator)
     scans = _entry_scans()
     assert len(calls) == 3
     assert len(scans) == 1
-    assert scans[0].key_ranges == 3
+    assert len(scans[0].key_ranges or ()) == 3
     assert set(scans[0].columns or ()) == {"unit", "time", "vector", "embeddings"}
     assert scans[0].version == source.pinned_version
     with warnings.catch_warnings():
@@ -817,7 +842,7 @@ def test_a_job_fetches_its_entries_with_one_scan_per_version(
     assert sorted(result.column("count").to_pylist()) == [10, 20, 30]
 
     calls.clear()
-    fake_spiral_sdk.scan_log.clear()
+    fake_spiral_sdk.count_log.clear()
     _run(job, orchestrator)
     assert calls == []
     assert _entry_scans() == []
@@ -831,11 +856,11 @@ def test_a_job_fetches_its_entries_with_one_scan_per_version(
         pa.concat_arrays([_encoded_values(0), _encoded_values(5).slice(0, 1)]),
     )
     _rewrite_column([True] * 4, "embeddings", stored["embeddings"].take([0, 1, 2, 1]))
-    fake_spiral_sdk.scan_log.clear()
+    fake_spiral_sdk.count_log.clear()
     summary = _run(job, orchestrator)
     scans = _entry_scans()
     assert len(scans) == 1
-    assert scans[0].key_ranges == 4
+    assert len(scans[0].key_ranges or ()) == 4
     assert calls == ['{"unit":"u9","time":"2026-01-01T12:00:00.123456Z"}']
     assert summary.nodes["both"].failed == 0
     with warnings.catch_warnings():
@@ -864,10 +889,10 @@ def test_async_batches_follow_the_sources_read_batches(
         norm.pod(_source().select_data_columns(["vector"]), label="norm")
 
     assert fake_spiral_sdk.scan_batch_rows == 2
-    fake_spiral_sdk.scan_log.clear()
+    fake_spiral_sdk.count_log.clear()
     _run(job, orchestrator)
 
-    ranges = [s.key_ranges for s in _entry_scans()]
+    ranges = [len(s.key_ranges or ()) for s in _entry_scans()]
     assert sum(ranges) == 3
     if orchestrator == "sync":
         assert ranges == [3]
@@ -910,14 +935,14 @@ def test_rows_of_two_versions_take_one_scan_per_version(
     with job:
         norm.pod(refs, label="norm")
 
-    fake_spiral_sdk.scan_log.clear()
+    fake_spiral_sdk.count_log.clear()
     _run(job, orchestrator)
 
     scans = _entry_scans()
     assert sorted(s.version for s in scans) == sorted(
         {first[0].version, second[0].version}
     )
-    assert sorted(s.key_ranges for s in scans) == [3, 4]
+    assert sorted(len(s.key_ranges or ()) for s in scans) == [3, 4]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         assert job.nodes["norm"].as_table().num_rows == 7
@@ -967,7 +992,7 @@ def test_a_missing_entry_fails_its_row_only(
     with job:
         norm.pod(_source_with_a_missing_entry(), label="norm")
 
-    fake_spiral_sdk.scan_log.clear()
+    fake_spiral_sdk.count_log.clear()
     summary = _run(job, orchestrator)
 
     assert len(calls) == 2
@@ -1014,7 +1039,7 @@ def test_read_after_hashing_fetches_nothing_more(stored: dict[str, Any]):
     """``read`` returns the bytes that were hashed, from the process cache: no scan."""
     entries = _entries(_table(_source()), "vector")
     SpiralDBEntry.prefetch(entries)
-    fake_spiral_sdk.scan_log.clear()
+    fake_spiral_sdk.count_log.clear()
 
     values = [e.read() for e in entries]
     hashes = [e.content_hash() for e in entries]
@@ -1054,7 +1079,7 @@ def test_references_record_the_service_and_read_through_it(
 ):
     """A reference records the address of the service its source read (the source's
     ``server.url``), and ``read`` opens a client of that address unless given one."""
-    from orcapod.databases import spiraldb_connector
+    from orcapod.databases.spiraldb_keyed import connector as spiraldb_connector
 
     address = "https://spiral.example.invalid"
     entries = _entries(_table(_source(overrides={"server.url": address})), "vector")
@@ -1124,7 +1149,7 @@ def test_a_projected_read_places_the_references_as_the_whole_read(
             _source(**kwargs).select_data_columns(selected, label="sel")
         node = next(n for n in job.nodes.values() if n.node_type == "source")
         whole = node.execute().as_table(columns=config)
-        fake_spiral_sdk.scan_log.clear()
+        fake_spiral_sdk.count_log.clear()
         read = pending_whole_read(node.execute(read_columns=selected))
         assert read is not None
         narrowed = read.projected_table(selected, columns=config)
@@ -1141,9 +1166,10 @@ def test_a_projected_read_places_the_references_as_the_whole_read(
     )
     assert narrowed.schema.equals(expected.schema, check_metadata=True)
     assert narrowed.equals(expected)
-    for record in fake_spiral_sdk.scan_log:
+    assert fake_spiral_sdk.count_log
+    for record in fake_spiral_sdk.count_log:
         assert record.columns is not None
-        assert not {"vector", "embeddings"} & set(record.columns)
+        assert {"vector", "embeddings"}.isdisjoint(record.columns)
 
 
 # --------------------------------------------------------------------------------------
@@ -1200,11 +1226,11 @@ def test_a_dropped_table_makes_its_group_missing_and_others_fetch(
         )
     gone = _entries(_table(_source("doomed")), "vector")
     project.drop_table("default.doomed")
-    fake_spiral_sdk.scan_log.clear()
+    fake_spiral_sdk.count_log.clear()
 
     SpiralDBEntry.prefetch([*gone, *kept])
     assert len(_entry_scans()) == 1
-    fake_spiral_sdk.scan_log.clear()
+    fake_spiral_sdk.count_log.clear()
     assert len({e.content_hash() for e in kept}) == 3
     for entry in gone:
         with pytest.raises(SpiralDBEntryMissingError, match="cannot be opened"):
@@ -1241,12 +1267,12 @@ def test_a_read_through_a_given_client_neither_uses_nor_fills_the_cache(
     entries = _entries(_table(_source()), "vector")
     given = fake_spiral_sdk.fake_module.Client()
     SpiralDBEntry.prefetch(entries[:1])
-    fake_spiral_sdk.scan_log.clear()
+    fake_spiral_sdk.count_log.clear()
 
     assert entries[0].read(client=given).column("vector")[0] == stored["vector"][0]
     _ = entries[1].read(client=given)
     assert len(_entry_scans()) == 2
-    fake_spiral_sdk.scan_log.clear()
+    fake_spiral_sdk.count_log.clear()
     _ = entries[1].content_hash()
     assert len(_entry_scans()) == 1
 
@@ -1257,13 +1283,13 @@ def test_entries_are_held_per_sign_in(
     """CodeRabbit (spiraldb_entries.py:515, spiraldb_connector.py:513): what one sign-in
     fetched is not given to another, and the client held for a service is not reused
     after the sign-in changed; the same sign-in shares both."""
-    from orcapod.databases.spiraldb_connector import client_for_service
+    from orcapod.databases.spiraldb_keyed.connector import client_for_service
 
     entries = _entries(_table(_source()), "vector")
     service = entries[0].service
     first_client = client_for_service(service)
     SpiralDBEntry.prefetch(entries)
-    fake_spiral_sdk.scan_log.clear()
+    fake_spiral_sdk.count_log.clear()
     _ = entries[0].read()
     assert _entry_scans() == []
     assert client_for_service(service) is first_client
@@ -1290,7 +1316,7 @@ def test_hashes_held_are_bounded(
     _ = entries[1].content_hash()
     _ = entries[2].content_hash()
     assert len(spiraldb_entries._CACHE.hashes) == 2  # pyright: ignore[reportPrivateUsage]
-    fake_spiral_sdk.scan_log.clear()
+    fake_spiral_sdk.count_log.clear()
     assert entries[0].content_hash() == first
     assert len(_entry_scans()) == 1
 
@@ -1378,7 +1404,7 @@ def test_a_sign_in_change_during_a_fetch_keeps_nothing(
     kept under the earlier sign-in, for a prefetch, a hash and a read; the client is
     not held for it either."""
     import orcapod.core.sources.spiraldb_entries as spiraldb_entries
-    from orcapod.databases import spiraldb_connector
+    from orcapod.databases.spiraldb_keyed import connector as spiraldb_connector
 
     entries = _entries(_table(_source()), "vector")
     calls = {"n": 0}
@@ -1425,7 +1451,7 @@ def test_a_later_groups_error_keeps_the_earlier_groups(
     SpiralDBEntry.prefetch([*first, *later])
     assert scans["n"] == 2
     monkeypatch.setattr(spiraldb_entries, "scan_keys", real)
-    fake_spiral_sdk.scan_log.clear()
+    fake_spiral_sdk.count_log.clear()
     assert len({e.content_hash() for e in first}) == 3
     assert _entry_scans() == []
 
@@ -1442,7 +1468,7 @@ def test_each_held_value_is_charged_its_overhead(
     key's text and ``ENTRY_VALUE_OVERHEAD``, so a budget of two small values holds
     two, not all."""
     import orcapod.core.sources.spiraldb_entries as spiraldb_entries
-    from orcapod.databases import spiraldb_connector
+    from orcapod.databases.spiraldb_keyed import connector as spiraldb_connector
 
     entries = _entries(_table(_source()), "vector")
     sign_in = spiraldb_connector.sign_in_scope()
@@ -1583,7 +1609,7 @@ def test_an_address_is_trusted_in_any_spelling_and_one_client_is_held_per_addres
     """Review B1 and S1 of fd64224: a trusted address is matched normalized (case of
     scheme and host, the default port, a trailing slash), and the clients held for
     references are one per trusted address, whatever sign-ins came and went."""
-    from orcapod.databases import spiraldb_connector
+    from orcapod.databases.spiraldb_keyed import connector as spiraldb_connector
 
     entries = _entries(_table(_source()), "vector")
     spellings = [
@@ -1611,7 +1637,7 @@ def test_a_reference_client_is_made_for_the_address_the_trust_check_matched(
     """CodeRabbit on 1e627fc (spiraldb_connector.py:536): the client of a reference's
     service is made for the normalized address the trust check matched, never for
     the reference's own spelling, with and without a sign-in that can be told."""
-    from orcapod.databases import spiraldb_connector
+    from orcapod.databases.spiraldb_keyed import connector as spiraldb_connector
 
     _ = stored
     _ = _source()  # reaches the service: its address is trusted
@@ -1676,7 +1702,7 @@ def test_a_cold_read_returns_a_table_the_cache_does_not_share(stored: dict[str, 
     spiraldb_entries.clear_entry_cache()
     for entry in entries:
         assert _write_into(entry.read()) > 0
-    fake_spiral_sdk.scan_log.clear()
+    fake_spiral_sdk.count_log.clear()
     for entry, original in zip(entries, originals):
         assert entry.read().equals(original)
         assert entry_content_hash(original) == entry.content_hash()
@@ -1718,10 +1744,10 @@ def test_a_batch_fetches_each_entry_once_whatever_the_cache_keeps(
     else:
         monkeypatch.setattr(spiraldb_entries, "sign_in_scope", lambda: None)
     job = _count_job(tmp_path, _source())
-    fake_spiral_sdk.scan_log.clear()
+    fake_spiral_sdk.count_log.clear()
     summary = _run(job, orchestrator)
     assert summary.nodes["size"].failed == 0
-    assert [s.key_ranges for s in _entry_scans()] == [3]
+    assert [len(s.key_ranges or ()) for s in _entry_scans()] == [3]
 
 
 @pytest.mark.parametrize("orchestrator", ["sync", "async"])
@@ -1752,17 +1778,17 @@ def test_references_a_function_returns_are_fetched_together(
     job = PipelineJob(name="out", database=DeltaTableDatabase(tmp_path / "db"))
     with job:
         pick.pod(plain, label="pick")
-    fake_spiral_sdk.scan_log.clear()
+    fake_spiral_sdk.count_log.clear()
     summary = _run(job, orchestrator)
     assert summary.nodes["pick"].failed == 0
     scans = _entry_scans()
-    assert sorted(s.key_ranges for s in scans) == [3, 3]
+    assert sorted(len(s.key_ranges or ()) for s in scans) == [3, 3]
     assert len({s.version for s in scans}) == 2
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         table = job.nodes["pick"].as_table()
     assert sorted(table.column("count").to_pylist()) == [0, 1, 2, 3, 4, 5]
-    fake_spiral_sdk.scan_log.clear()
+    fake_spiral_sdk.count_log.clear()
     _run(job, orchestrator)
     assert _entry_scans() == []
 
@@ -1837,7 +1863,7 @@ def test_held_values_and_hashes_are_charged_their_variable_size(
     as IPC bytes with its schema), and a held hash its key's text and missing
     reason, so the budgets bound them."""
     import orcapod.core.sources.spiraldb_entries as spiraldb_entries
-    from orcapod.databases import spiraldb_connector
+    from orcapod.databases.spiraldb_keyed import connector as spiraldb_connector
 
     field = pa.field("value", pa.int64(), metadata={b"note": b"x" * 1024 * 1024})
     value = pa.Table.from_arrays([pa.array([1])], schema=pa.schema([field]))
@@ -2008,10 +2034,10 @@ def test_the_documented_sample_runs(
     import orcapod.core.sources.spiraldb_entries as spiraldb_entries
 
     spiraldb_entries.clear_entry_cache()
-    fake_spiral_sdk.scan_log.clear()
+    fake_spiral_sdk.count_log.clear()
     summary = _run(job, orchestrator)
     assert summary.nodes["summarize"].failed == 0
-    assert sum(s.key_ranges for s in _entry_scans()) == 3
+    assert sum(len(s.key_ranges or ()) for s in _entry_scans()) == 3
 
     items = namespace["items"]
     with warnings.catch_warnings():
@@ -2471,17 +2497,17 @@ def test_a_batch_serves_only_the_sign_in_it_was_fetched_under(
     monkeypatch.setenv("SPIRAL_TOKEN", "first")
     spiraldb_entries.clear_entry_cache()
     with SpiralDBEntry.prefetched(entries):
-        fake_spiral_sdk.scan_log.clear()
+        fake_spiral_sdk.count_log.clear()
         first = [e.content_hash() for e in entries]
         assert _entry_scans() == []
         monkeypatch.setenv("SPIRAL_TOKEN", "second")
         assert entries[0].content_hash() == first[0]
-        assert [s.key_ranges for s in _entry_scans()] == [1]
-        fake_spiral_sdk.scan_log.clear()
+        assert [len(s.key_ranges or ()) for s in _entry_scans()] == [1]
+        fake_spiral_sdk.count_log.clear()
         with SpiralDBEntry.prefetched(entries[1:]):
-            assert [s.key_ranges for s in _entry_scans()] == [2]
+            assert [len(s.key_ranges or ()) for s in _entry_scans()] == [2]
         monkeypatch.setenv("SPIRAL_TOKEN", "first")
-        fake_spiral_sdk.scan_log.clear()
+        fake_spiral_sdk.count_log.clear()
         assert [e.content_hash() for e in entries] == first
         assert _entry_scans() == []
 
@@ -2540,7 +2566,7 @@ def test_a_forked_child_keeps_trust_but_no_client_cache_or_held_lock(
     the entry cache (a parent thread may have held any of them), keep the trusted
     addresses, and hold no client and no entry of the parent."""
     import orcapod.core.sources.spiraldb_entries as spiraldb_entries
-    from orcapod.databases import spiraldb_connector as connector
+    from orcapod.databases.spiraldb_keyed import connector
 
     entries = _entries(_table(_source()), "vector")[:2]
     _ = [e.content_hash() for e in entries]
@@ -2568,9 +2594,9 @@ def test_a_forked_child_keeps_trust_but_no_client_cache_or_held_lock(
         assert connector._SERVICE_CLIENTS == {}  # pyright: ignore[reportPrivateUsage]
         cache = spiraldb_entries._CACHE  # pyright: ignore[reportPrivateUsage]
         assert not cache.hashes and not cache.values
-        fake_spiral_sdk.scan_log.clear()
+        fake_spiral_sdk.count_log.clear()
         assert entries[0].read().num_rows == 1
-        assert [s.key_ranges for s in _entry_scans()] == [1]
+        assert [len(s.key_ranges or ()) for s in _entry_scans()] == [1]
     finally:
         for lock in held:
             lock.release()
@@ -2602,13 +2628,13 @@ def test_a_reference_to_a_missing_column_fails_only_itself(stored: dict[str, Any
         with pytest.raises(ValueError, match=repr(bad.column)):
             bad.content_hash()
     spiraldb_entries.clear_entry_cache()
-    fake_spiral_sdk.scan_log.clear()
+    fake_spiral_sdk.count_log.clear()
     with SpiralDBEntry.prefetched([entries[0], *misspelled, entries[1]]):
         assert [e.content_hash() for e in entries[:2]] == alone
         for bad in misspelled:
             with pytest.raises(ValueError, match=repr(bad.column)):
                 bad.content_hash()
-    assert [s.key_ranges for s in _entry_scans()] == [2]
+    assert [len(s.key_ranges or ()) for s in _entry_scans()] == [2]
 
 
 def _input_failing_after_one_row(source: Any, events: list[str]) -> Any:
@@ -2687,9 +2713,9 @@ def test_prefetch_refuses_an_untrusted_service_before_signing_in(
         with pytest.raises(SpiralDBUntrustedServiceError, match=r"client="):
             SpiralDBEntry.prefetch(batch)
     assert made == []
-    fake_spiral_sdk.scan_log.clear()
+    fake_spiral_sdk.count_log.clear()
     SpiralDBEntry.prefetch(entries)
-    assert [s.key_ranges for s in _entry_scans()] == [3]
+    assert [len(s.key_ranges or ()) for s in _entry_scans()] == [3]
 
 
 def test_an_async_node_reads_at_most_256_rows_per_scan(
@@ -2735,10 +2761,12 @@ def test_an_async_node_reads_at_most_256_rows_per_scan(
         import orcapod.core.sources.spiraldb_entries as spiraldb_entries
 
         spiraldb_entries.clear_entry_cache()
-        fake_spiral_sdk.scan_log.clear()
+        fake_spiral_sdk.count_log.clear()
         summary = _run(job, orchestrator)
         assert summary.nodes["size"].failed == 0
-        assert sorted(s.key_ranges for s in _entry_scans()) == sorted(expected)
+        assert sorted(len(s.key_ranges or ()) for s in _entry_scans()) == sorted(
+            expected
+        )
 
 
 def test_a_batch_serves_only_its_own_process_while_open(
@@ -2769,9 +2797,9 @@ def test_a_batch_serves_only_its_own_process_while_open(
         spiraldb_entries.clear_entry_cache()
         assert [e.content_hash() for e in entries] == alone
         spiraldb_entries.clear_entry_cache()
-        fake_spiral_sdk.scan_log.clear()
+        fake_spiral_sdk.count_log.clear()
         with SpiralDBEntry.prefetched(entries):
-            assert [s.key_ranges for s in _entry_scans()] == [2]
+            assert [len(s.key_ranges or ()) for s in _entry_scans()] == [2]
         monkeypatch.setattr(spiraldb_entries.os, "getpid", lambda: parent)
 
     async def outlives() -> list[Any]:
@@ -3962,7 +3990,7 @@ def test_a_table_without_a_primary_key_is_refused_beside_an_encoded_column(
     column still builds with explicit ``record_id_columns``."""
     from unittest.mock import PropertyMock, patch
 
-    from orcapod.databases.spiraldb_connector import SpiralDBTable
+    from orcapod.databases.spiraldb_keyed.connector import SpiralDBTable
 
     with patch.object(
         SpiralDBTable, "key_columns", new_callable=PropertyMock, return_value=[]
@@ -3980,7 +4008,7 @@ def test_two_reads_missing_one_version_together_share_its_handle(
     version at once, the handle stored first is the one both use, so the version a
     reference records and the scan read are one snapshot. The race is simulated: the
     other read stores its handle while this one opens."""
-    from orcapod.databases import spiraldb_connector as connector
+    from orcapod.databases.spiraldb_keyed import connector
 
     source = _source()
     table: Any = source._handle  # pyright: ignore[reportPrivateUsage]

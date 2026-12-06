@@ -26,14 +26,14 @@ from orcapod.databases import (
     ConnectorArrowDatabase,
     DeltaTableDatabase,
     PostgreSQLConnector,
-    SpiralDBConnector,
+    SpiralDBKeyedConnector,
     SQLiteConnector,
 )
 from orcapod.pipeline.serialization import SOURCE_REGISTRY
 from orcapod.sources import ArrowTableSource
 from tests.test_databases import fake_spiral_sdk
 
-KINDS = ("sqlite", "postgresql", "spiraldb")
+KINDS = ("sqlite", "postgresql", "spiraldb_keyed")
 MARKER = "marker-in-dsn"
 
 
@@ -52,7 +52,7 @@ class Databases:
             return ConnectorArrowDatabase(
                 PostgreSQLConnector(f"postgresql://u:{MARKER}@h/{name}")
             )
-        return ConnectorArrowDatabase(SpiralDBConnector(name))
+        return ConnectorArrowDatabase(SpiralDBKeyedConnector(name))
 
 
 @pytest.fixture
@@ -151,6 +151,31 @@ def test_load_without_the_database_names_the_slot_and_what_to_pass(
     assert MARKER not in message
 
 
+@pytest.mark.parametrize("slot", ["database", "result_database"])
+@pytest.mark.parametrize("supply_connector", [False, True])
+def test_load_refuses_the_retired_connector_type(
+    databases: Databases, tmp_path: Path, slot: str, supply_connector: bool
+) -> None:
+    path = tmp_path / "job.json"
+    _save(path, database=databases.make("sqlite", "a"))
+    supplied = databases.make("spiraldb_keyed", "b")
+    data = json.loads(path.read_text())
+    config = supplied.to_config()
+    retired_kind = "spiraldb"
+    config["connector"]["connector_type"] = retired_kind
+    data["bindings"][slot] = config
+    path.write_text(json.dumps(data))
+
+    database = supplied if supply_connector and slot == "database" else None
+    result_database = (
+        supplied if supply_connector and slot == "result_database" else None
+    )
+    with pytest.raises(
+        ValueError, match=rf"bindings\.{slot}: .*'spiraldb'.*'spiraldb_keyed'"
+    ):
+        PipelineJob.load(path, database, result_database=result_database)
+
+
 def test_legacy_connector_dsn_is_ignored_when_the_database_is_supplied(
     databases: Databases, tmp_path: Path
 ) -> None:
@@ -188,7 +213,11 @@ def test_every_missing_slot_is_named(
     }
     for given in ({}, {"database": database}, {"result_database": results}):
         with pytest.raises(ValueError) as refused:
-            PipelineJob.load(path, **given)
+            PipelineJob.load(
+                path,
+                database=given.get("database"),
+                result_database=given.get("result_database"),
+            )
         for slot, text in wanted.items():
             assert (text in str(refused.value)) is (slot not in given)
         assert MARKER not in str(refused.value)
@@ -359,7 +388,11 @@ def test_no_saved_text_is_shown_by_a_load(
         path.write_text(json.dumps({**data, "bindings": bindings}))
         for databases_given in ({}, given):
             try:
-                PipelineJob.load(path, **databases_given)
+                PipelineJob.load(
+                    path,
+                    database=databases_given.get("database"),
+                    result_database=databases_given.get("result_database"),
+                )
             except Exception as exc:
                 # The whole chain, causes and contexts included.
                 shown.append("".join(traceback.format_exception(exc)))
@@ -414,7 +447,8 @@ def test_a_failed_delta_rebuild_logs_the_slot_kind_and_exception_type_only(
         path.write_text(json.dumps(changed))
         caplog.clear()
 
-        def refuse(config: dict[str, Any]) -> Any:
+        def refuse(config: dict[str, Any], *, create_base_path: bool) -> Any:
+            assert not create_base_path
             raise OSError(f"cannot open {config}")
 
         with ExitStack() as stack:
