@@ -1119,8 +1119,10 @@ schema that release read it with, so schemas, hashes and source ids stay the sam
 SpiralDB can store a column in an encoding of its own, such as `vortex.turboquant`, a lossy
 quantized form of a float vector. SpiralDB reports such a column with its encoding's Arrow
 extension name and parameters on a field. `spiraldb_entries.encoded_columns` finds
-these encodings on top-level fields and inside nested fields. Orcapod presents the
-whole column as **references**, one per row. A source scan can then select rows and
+these encodings on top-level fields and inside nested fields. For supported layouts,
+Orcapod presents the whole column as **references**, one per row.
+Dictionary-wrapped Vortex encodings raise `TableSchemaError` when opening the source.
+A source scan can select rows and
 read the other columns without transferring or decoding the encoded values. A function
 that needs the original Arrow representation can read just the entry it needs.
 
@@ -1245,9 +1247,10 @@ within that source. `SpiralDBTableSource._key_tokens` and
 By default, the record ID and `entry.key` are the same canonical JSON string of the
 primary-key values in key order. If you give `record_id_columns`, the record ID uses
 those columns and `entry.key` still uses the table's primary key.
-`SourceStreamBuilder._attach_provenance` gives reference columns a source-info token
-of the form `<source_id>::<record_id>`. These identifiers preserve provenance even
-when two entries have identical content hashes.
+`SourceStreamBuilder._attach_provenance` supplies the row's provenance and
+`arrow_utils.add_source_info` appends the column name. Each reference column has a
+source-info token of the form `<source_id>::<record_id>::<column>`. These identifiers
+preserve provenance even when two entries have identical content hashes.
 
 ##### When entry content is read
 
@@ -1273,9 +1276,9 @@ An entry that is no longer held is read again on its own, at its version, when i
 hashed outside such a batch or read; when the process's sign-in cannot be told apart,
 nothing is kept after the batch. Building the source, a plain read (`as_table()` or
 `iter_data()`), a default `head()`, and the notebook preview read no entry content.
-A call that explicitly requests row content hashes, such as
-`as_table(columns={"content_hash": True})` or
-`head(columns={"content_hash": True})`, can fetch those entries to compute the hashes.
+A call that explicitly requests row content hashes can fetch entries to compute them.
+For `head()`, including `head(all_info=True)`, this applies only to the displayed rows.
+`head(0)` fetches no entry content even when row hashes are requested.
 `SpiralDBEntry.read()` fetches on a value-cache miss. `SpiralDBEntry.scan()` plans an
 SDK scan whose content is read when consumed.
 

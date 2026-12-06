@@ -103,11 +103,13 @@ class SpiralDBEntry:
     read and the service that holds the table. Its fields are provenance only: its value
     hash is the hash of the entry's content (``content_hash``), so two references to the
     same bytes (at two versions of the table, say) hash alike, and an entry rewritten
-    under its key hashes apart. The content is fetched only when Orcapod hashes a data
-    row that holds the reference (a function node's input, a cached operator), never on
-    a plain read, ``head`` or preview; a node fetches the entries of its rows together
-    (``prefetch``), one SpiralDB scan per table version. Its fields are read-only; two
-    references are equal when their five fields are.
+    under its key hashes apart. A plain read, default ``head()`` and notebook preview
+    leave the content unread. An explicit row-hash request in ``head()`` (through
+    ``content_hash`` or ``all_info``) can fetch entries for the displayed rows. Orcapod
+    also fetches content when hashing a reference or when ``read()`` needs the value.
+    A node fetches the entries of its rows together (``prefetch``), one SpiralDB scan
+    per table version. Its fields are read-only. Two references are equal when their
+    five fields are.
 
     It is a class of its own, not a dataclass, so that it is only ever the logical type
     ``orcapod.spiraldb.entry``, never a user class.

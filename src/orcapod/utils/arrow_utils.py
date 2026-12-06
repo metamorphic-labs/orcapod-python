@@ -2142,16 +2142,29 @@ def sort_by_tag_columns(table: "pa.Table", tag_keys: tuple[str, ...]) -> "pa.Tab
     Returns:
         A new table with the same columns, rows in tag order.
     """
+    indices = tag_sort_indices(table, tag_keys)
+    return table if indices is None else table.take(indices)
+
+
+def tag_sort_indices(
+    table: "pa.Table", tag_keys: tuple[str, ...]
+) -> "pa.Array[Any] | None":
+    """Return row indices in presentation order, or None when there are no sort keys.
+
+    See ``sort_by_tag_columns`` for the tag and system-tag ordering rules.
+    """
+    import pyarrow.compute as pc
+
     system_tags = (
         c for c in table.column_names if c.startswith(constants.SYSTEM_TAG_PREFIX)
     )
     keys = list(dict.fromkeys([*tag_keys, *system_tags]))
     if not keys:
-        return table
+        return None
     try:
-        return table.sort_by([(key, "ascending") for key in keys])
+        return pc.sort_indices(table, sort_keys=[(key, "ascending") for key in keys])
     except (pa.ArrowNotImplementedError, pa.ArrowTypeError):
-        return table.take(_tag_order_by_polars(table, keys))
+        return _tag_order_by_polars(table, keys)
 
 
 def _tag_order_by_polars(table: "pa.Table", keys: list[str]) -> "pa.Array[Any]":

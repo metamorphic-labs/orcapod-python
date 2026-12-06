@@ -245,6 +245,8 @@ def test_dictionary_wrapped_vortex_columns_report_an_unsupported_layout(
 
     with pytest.raises(TableSchemaError, match=r"'wrapped'.*dictionary-wrapped"):
         _source()
+    section = _source_guide().split("#### Columns stored in a Vortex encoding", 1)[1]
+    assert "Dictionary-wrapped Vortex encodings raise `TableSchemaError`" in section
 
 
 def _table(source: SpiralDBTableSource, **kwargs: Any) -> pa.Table:
@@ -262,6 +264,51 @@ def _values(table: pa.Table, column: str) -> list[Any]:
 def _entries(table: pa.Table, column: str) -> list[SpiralDBEntry]:
     """Return a reference column's values as ``SpiralDBEntry`` objects."""
     return [LogicalSpiralDBEntry().storage_to_python(v) for v in _values(table, column)]
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_primary_key_column_reference(stored: dict[str, Any], mixed: bool) -> None:
+    """Read and hash a key locator alone or in the same scan as a payload locator."""
+    original = _entries(_table(_source()), "vector")[0]
+    key_ref = SpiralDBEntry(
+        original.table_id, original.version, original.key, "unit", original.service
+    )
+    scanned = key_ref.scan().to_table()
+    assert _values(scanned, "unit") == ["u1"]
+    if mixed:
+        payload = original.scan().to_table()
+        fake_spiral_sdk.count_log.clear()
+        with SpiralDBEntry.prefetched([original, key_ref]):
+            assert original.content_hash() == entry_content_hash(payload)
+            assert key_ref.content_hash() == entry_content_hash(scanned)
+            assert original.read().equals(payload, check_metadata=True)
+            assert key_ref.read().equals(scanned, check_metadata=True)
+        (scan,) = _entry_scans()
+        assert scan.columns == ["unit", "time", "vector"]
+    else:
+        assert key_ref.read().equals(scanned, check_metadata=True)
+        assert key_ref.content_hash() == entry_content_hash(scanned)
+
+
+@pytest.mark.parametrize("record_id_columns", [None, ["time"]])
+def test_full_source_info_token(
+    stored: dict[str, Any], record_id_columns: list[str] | None
+) -> None:
+    """Include the column and use the source's record ID, even when overridden."""
+    source = _source(record_id_columns=record_id_columns)
+    table = _table(source, columns={"source": True, "system_tags": True})
+    (record_column,) = [
+        name for name in table.column_names if name.startswith("_tag_record_id::")
+    ]
+    record_id = _values(table, record_column)[0]
+    for column in ("vector", "embeddings"):
+        entry = _entries(table, column)[0]
+        assert (record_id == entry.key) is (record_id_columns is None)
+        assert _values(table, f"_source_{column}")[0] == (
+            f"{source.source_id}::{record_id}::{column}"
+        )
+    section = _source_guide().split("##### Entry identity and provenance", 1)[1]
+    assert "`<source_id>::<record_id>::<column>`" in section.split("#####", 1)[0]
 
 
 def _record_ids(table: pa.Table) -> list[Any]:
@@ -795,6 +842,52 @@ def test_reading_and_building_fetch_no_entry(stored: dict[str, Any], read: str):
     (scan,) = _entry_scans()
     assert len(scan.key_ranges or ()) == 3
     assert hashed.num_rows == 3
+
+
+@pytest.mark.parametrize("held", [False, True], ids=["source", "held"])
+@pytest.mark.parametrize("sort", [False, True], ids=["unsorted", "sorted"])
+@pytest.mark.parametrize("n", [0, 1])
+def test_head_entry_fetch_boundary(
+    stored: dict[str, Any], held: bool, sort: bool, n: int
+) -> None:
+    """On a cold cache, only the visible rows can cause a payload scan."""
+    from orcapod.core.streams import ArrowTableStream
+
+    source = _source(tag_columns=["rate"])
+    target: ArrowTableStream | SpiralDBTableSource = source
+    if held:
+        # Reverse the backing order so the sorted and unsorted heads choose different keys.
+        rows = _table(source, columns={"source": True, "system_tags": True})
+        target = ArrowTableStream._from_derived_table(
+            rows.take(pa.array([2, 1, 0])), tag_columns=["rate"]
+        )
+    columns: dict[str, Any] = {"sort_by_tags": sort}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        fake_spiral_sdk.count_log.clear()
+        shown = target.head(n, columns=columns).table
+        assert _entry_scans() == []
+        columns["content_hash"] = "digest"
+        hashed = target.head(n, columns=columns, all_info=sort).table
+    assert hashed.num_rows == n
+    assert hashed.drop_columns(
+        [c for c in hashed.column_names if c not in shown.column_names]
+    ).equals(shown)
+    if n:
+        (scan,) = _entry_scans()
+        assert scan.key_ranges is not None
+        (bounds,) = scan.key_ranges
+        entry = _entries(shown, "vector")[0]
+        assert scan.version == entry.version
+        assert scan.columns == ["unit", "time", "embeddings", "vector"]
+        assert bounds.start is not None
+        assert [v.value for v in bounds.start.values] == [
+            shown.column("unit")[0].as_py(),
+            shown.column("time").cast(pa.int64())[0].as_py(),
+        ]
+    else:
+        assert _entry_scans() == []
+    assert "explicit row-hash request" in (SpiralDBEntry.__doc__ or "")
 
 
 @pytest.mark.parametrize("orchestrator", ["sync", "async"])

@@ -456,14 +456,34 @@ def test_a_hash_column_named_like_a_system_tag_does_not_reorder_tied_rows() -> N
 _MAP_TYPE = pa.map_(pa.int32(), pa.int32())
 
 
-@pytest.mark.parametrize("n", [0, 1])
-def test_sorted_head_with_a_row_hash_hashes_the_rows_of_a_held_stream(n: int) -> None:
-    """A stream holding its rows hashes every row for a sorted head, ``head(0)`` too.
+@pytest.mark.parametrize("show_source", [False, True])
+def test_sorted_head_preserves_shown_row_hashes(show_source: bool) -> None:
+    """The shown rows keep their full-table hashes, including their source tokens."""
+    from orcapod.core.streams import ArrowTableStream
 
-    A map value cannot be hashed, so ``as_table`` and the sorted head refuse it with
-    ``ValueError``, whatever ``n`` is; an unsorted ``head(0)`` assembles no row and
-    hashes none (review of PR 687 at 267a5edc, finding 2).
-    """
+    table = pa.table(
+        [
+            pa.array([[2], [1], [1]]),
+            pa.array(["c", "b", "a"]),
+            pa.chunked_array([[10, 10], [10]]),
+            pa.chunked_array([["source::c::x"], ["source::b::x", "source::a::x"]]),
+        ],
+        names=["k", "_tag_record_id", "x", "_source_x"],
+    )
+    stream = ArrowTableStream._from_derived_table(table, tag_columns=["k"])
+    columns = {
+        "content_hash": "_tag_digest",
+        "sort_by_tags": True,
+        "source": show_source,
+        "system_tags": True,
+    }
+    expected = stream.as_table(columns=columns).slice(0, 2)
+    assert expected["_tag_record_id"].to_pylist() == ["a", "b"]
+    assert stream.head(2, columns=columns).table.equals(expected, check_metadata=True)
+
+
+def test_sorted_head_with_a_row_hash_hashes_only_shown_rows() -> None:
+    """An unsupported value raises only when its row is hashed."""
     from orcapod.core.streams import ArrowTableStream
 
     table = pa.table(
@@ -474,8 +494,9 @@ def test_sorted_head_with_a_row_hash_hashes_the_rows_of_a_held_stream(n: int) ->
     with pytest.raises(ValueError, match="map"):
         stream.as_table(columns=config)
     with pytest.raises(ValueError, match="map"):
-        stream.head(n, columns=config)
-    shown = stream.head(0, columns={"sort_by_tags": True})
+        stream.head(1, columns=config)
+    shown = stream.head(0, columns=config)
     assert shown.table.num_rows == 0
+    assert shown.table.schema.field("_content_hash").type == pa.large_string()
     assert shown.total_rows == 2
     assert stream.head(0, columns={"content_hash": True}).table.num_rows == 0

@@ -636,7 +636,8 @@ def _fetch_group(
     if not wanted:
         return
     columns = sorted({entry.column for entry in wanted})
-    rows = scan_keys(table, key_columns + columns, list(keys.values()))
+    projection = list(dict.fromkeys([*key_columns, *columns]))
+    rows = scan_keys(table, projection, list(keys.values()))
     row_of = {
         text: index
         for index, text in enumerate(
