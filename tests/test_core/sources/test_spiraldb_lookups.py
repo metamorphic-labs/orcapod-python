@@ -485,10 +485,15 @@ def test_each_read_resolves_once_and_reuses_its_client(
     calls.clear()
     head = source.head(1)
     assert head.table.num_rows == 1
-    assert head.total_rows == 3
-    # The count was made by the reads above, or is made here.
-    counted = async_read and not restricted
-    assert calls == {"scan": 1} | ({} if counted else {"count": 1})
+    if restricted:
+        # A matching count is possible only when subject leads the key.
+        count_here = _ARRANGED["keys"][0] == "subject"
+        assert head.total_rows == (len(expected) if count_here else None)
+    else:
+        assert head.total_rows == len(expected)
+        # The first async read already cached the unrestricted count.
+        count_here = not async_read
+    assert calls == {"scan": 1} | ({"count": 1} if count_here else {})
 
 
 @pytest.mark.parametrize(

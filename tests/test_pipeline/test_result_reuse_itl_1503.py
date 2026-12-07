@@ -1097,7 +1097,7 @@ def test_async_lookup_error_when_observer_start_raises(
     )
 
     assert outcome["calls"] == []
-    if error_type is RuntimeError:
+    if error_type is RuntimeError and error_policy == "continue":
         assert outcome["error"] == "LookupError"
         assert outcome["events"] == [("start", "a")]
         return

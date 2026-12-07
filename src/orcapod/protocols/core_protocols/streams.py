@@ -683,6 +683,12 @@ class RecordBatchInput(Protocol):
         """
         ...
 
+    def take_ready(self, max_items: int) -> list[pa.RecordBatch]:
+        """Take the record batches already waiting, up to ``max_items``, without
+        waiting (``ReadableChannel.take_ready``). An empty list says only that none is
+        waiting now: ``receive`` tells the end."""
+        ...
+
     def __aiter__(self) -> AsyncIterator[pa.RecordBatch]:
         """Iterate over the remaining record batches, in arrival order."""
         ...

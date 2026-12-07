@@ -58,8 +58,11 @@ for tag, data in scale.pod(source):
 
 The value hashes and stored identities of the library value types are provisional in v0.3:
 `numpy.ndarray`, `torch.Tensor`, and the pandas and polars `DataFrame` and `Series`. They are
-provisional until the library value type audit (after 0.4.0rc1) and may change then. Every other type, and the hashing of everything
-else in a pipeline, is unaffected.
+provisional until the library value type audit (after 0.4.0rc1) and may change then. So are
+references to SpiralDB entries, `orcapod.SpiralDBEntry` (see
+[Columns stored in a Vortex encoding](sources.md#columns-stored-in-a-vortex-encoding)), and the
+same warning names them, `orcapod.spiraldb.entry`. Every other type, and the hashing of
+everything else in a pipeline, is unaffected.
 
 Using one of these types issues `orcapod.errors.ProvisionalHashWarning` once per type per
 process, on whichever use comes first: a value hashed, a source column of the type, a function

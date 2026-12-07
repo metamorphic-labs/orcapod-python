@@ -325,7 +325,8 @@ def test_logical_type_registration_is_unchanged_by_the_move() -> None:
     """The default context registers exactly what the single file registered before.
 
     The Polars value types were added afterwards (ITL-578), and ``OrcapodTable`` (a table
-    Orcapod built, hashed under the float rule; ITL-1179).
+    Orcapod built, hashed under the float rule; ITL-1179), and references to SpiralDB
+    entries (ITL-1789).
     """
     context = contexts.create_registry().get_context()
     handlers = context.semantic_hasher.type_handler_registry
@@ -344,6 +345,7 @@ def test_logical_type_registration_is_unchanged_by_the_move() -> None:
         "orcapod.hashing.orcapod_table.OrcapodTable=OrcapodTableHandler",
         "orcapod.logical_types.directory_type.Directory=DirectoryHandler",
         "orcapod.logical_types.file_type.File=FileHandler",
+        "orcapod.logical_types.spiraldb_entry_type.SpiralDBEntry=SpiralDBEntryHandler",
         "orcapod.types.Schema=SchemaHandler",
         "pandas.core.frame.DataFrame=PandasDataFrameHandler",
         "pandas.core.series.Series=PandasSeriesHandler",
@@ -372,6 +374,7 @@ def test_logical_type_registration_is_unchanged_by_the_move() -> None:
         "orcapod.path",
         "orcapod.polars.dataframe",
         "orcapod.polars.series",
+        "orcapod.spiraldb.entry",
         "orcapod.upath",
         "orcapod.uuid",
     ]

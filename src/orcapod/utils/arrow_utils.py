@@ -5,6 +5,7 @@ import json
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping, Collection, Sequence
 from typing import Any, TYPE_CHECKING, cast
+from uuid import uuid4
 
 import pyarrow as pa
 
@@ -1890,12 +1891,34 @@ def unused_column_name(table: "pa.Table", base: str) -> str:
     return name
 
 
+class DeferredRowHash(str):
+    """Request a hash field without its values and mark it through table shaping."""
+
+    metadata: dict[bytes, bytes]
+    _marker_key = b"orcapod:deferred_row_hash"
+    context_key = b"orcapod:deferred_row_hash_context"
+
+    def __new__(cls, name: str) -> DeferredRowHash:
+        """Give the deferred field a marker unique to this preview."""
+        marker = super().__new__(cls, name)
+        marker.metadata = {cls._marker_key: uuid4().bytes}
+        return marker
+
+    def matches(self, field: "pa.Field[Any]") -> bool:
+        """Identify the deferred field even when it carries a hashing context."""
+        return (field.metadata or {}).get(self._marker_key) == self.metadata[
+            self._marker_key
+        ]
+
+
 def with_content_hash_column(
     table: "pa.Table",
     content_hash: bool | str,
     hashes: "Callable[[], pa.Array[Any]]",
     shape: "Callable[[pa.Table], pa.Table]",
     nullable: bool = True,
+    *,
+    deferred_context_key: str | None = None,
 ) -> "pa.Table":
     """Return ``shape(table)`` with the requested content-hash column attached.
 
@@ -1910,23 +1933,37 @@ def with_content_hash_column(
     Args:
         table: The rows, with every column ``shape`` needs.
         content_hash: The column configuration's ``content_hash``: ``False`` for none,
-            ``True`` for ``_content_hash``, or the name of the column.
+            ``True`` for ``_content_hash``, or the name of the column. An internal
+            ``DeferredRowHash`` name reserves the field for a filter to fill later.
         hashes: Returns the content hash of each row of ``table``, in its order, as a
             ``large_string`` array. Called only when a content hash is requested.
         shape: Sorts and filters the table (it must keep every column it does not drop
             by its own rules, and must not read the hash column).
         nullable: Whether the hash column's field is nullable.
+        deferred_context_key: Fixed context for deferred row hashes, if the producer
+            hashes every row in a context independent of its displayed column.
 
     Returns:
         The shaped table, the content-hash column last under its requested name.
     """
     if not content_hash:
         return shape(table)
-    name = content_hash if isinstance(content_hash, str) else "_content_hash"
+    name = str(content_hash) if isinstance(content_hash, str) else "_content_hash"
     carrier = unused_column_name(table, "row content hash")
+    metadata = None
+    if isinstance(content_hash, DeferredRowHash):
+        metadata = content_hash.metadata
+        if deferred_context_key is not None:
+            metadata = {
+                **metadata,
+                DeferredRowHash.context_key: deferred_context_key.encode(),
+            }
+        values = pa.array([""] * table.num_rows, type=pa.large_string())
+    else:
+        values = hashes()
     carried = table.append_column(
-        pa.field(carrier, pa.large_string(), nullable=nullable),
-        hashes(),
+        pa.field(carrier, pa.large_string(), nullable=nullable, metadata=metadata),
+        values,
     )
     shaped = shape(carried)
     return shaped.rename_columns(
@@ -2147,16 +2184,42 @@ def sort_by_tag_columns(table: "pa.Table", tag_keys: tuple[str, ...]) -> "pa.Tab
     Returns:
         A new table with the same columns, rows in tag order.
     """
+    indices = tag_sort_indices(table, tag_keys)
+    return table if indices is None else table.take(indices)
+
+
+def tag_sort_indices(
+    table: "pa.Table", tag_keys: tuple[str, ...]
+) -> "pa.Array[Any] | None":
+    """Return row indices in presentation order, or None when there are no sort keys.
+
+    See ``sort_by_tag_columns`` for the tag and system-tag ordering rules.
+    """
+    import pyarrow.compute as pc
+
     system_tags = (
         c for c in table.column_names if c.startswith(constants.SYSTEM_TAG_PREFIX)
     )
     keys = list(dict.fromkeys([*tag_keys, *system_tags]))
     if not keys:
-        return table
+        return None
     try:
-        return table.sort_by([(key, "ascending") for key in keys])
+        return pc.sort_indices(table, sort_keys=[(key, "ascending") for key in keys])
     except (pa.ArrowNotImplementedError, pa.ArrowTypeError):
-        return table.take(_tag_order_by_polars(table, keys))
+        return _tag_order_by_polars(table, keys)
+
+
+def head_table_window(
+    table: "pa.Table", n: int, sort_tags: tuple[str, ...]
+) -> "tuple[pa.Table, Sequence[int]]":
+    """Return a head's table and the original positions of its displayed rows."""
+    if sort_tags:
+        candidates = table if n else table.slice(0, 0)
+        indices = tag_sort_indices(candidates, sort_tags)
+        if indices is not None:
+            shown = indices.slice(0, n)
+            return table.take(shown), cast("list[int]", shown.to_pylist())
+    return table.slice(0, n), range(min(n, table.num_rows))
 
 
 def _tag_order_by_polars(table: "pa.Table", keys: list[str]) -> "pa.Array[Any]":

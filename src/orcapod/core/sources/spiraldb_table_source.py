@@ -66,6 +66,13 @@ from typing_extensions import override
 
 from orcapod.core.data_tags import TagOnlyColumns, source_data_tags
 from orcapod.core.sources.base import RootSource, saved_tag_only_columns
+from orcapod.core.sources.spiraldb_entries import (
+    encoded_columns,
+    presented_schema,
+    reference_column,
+    reference_keys,
+    require_only_encodings,
+)
 from orcapod.core.sources.derived_source import validate_tags_as_data
 from orcapod.core.sources.provisional import warn_provisional_tags_as_data
 from orcapod.core.sources.source_ids import joined_location, location_source_name
@@ -121,9 +128,8 @@ class _Head(NamedTuple):
         rows_read: Whether rows were read at all.
         total_rows: The rows the source reads or, as an estimate, the table's row count;
             ``None`` when it is above the bound that was counted.
-        total_is_estimate: Whether ``total_rows`` is the table's row count rather than
-            that of the rows the source reads.
-        counted_to: With no ``total_rows``, the rows the table has at least.
+        total_is_estimate: Whether the preview reports an approximate or unknown total.
+        counted_to: With no ``total_rows``, the lower bound for the count.
     """
 
     rows: "pa.Table"
@@ -288,10 +294,9 @@ class SpiralDBTableSource(RootSource):
     copied in Arrow as each batch is read, and its source-info value has the form of
     every data column's, ``<source id>::<row token>::<copy name>``.
 
-    Record identity. A row is identified by its primary key: the row's token is the
-    data context's Arrow hash of its key columns (in key order, as non-nullable
-    fields), written with its algorithm label. A row therefore has the same record ID
-    whichever read returned it, and keeps it when other rows are added.
+    Record identity. A row's token is the canonical JSON of its key columns in key
+    order. By default these are the table's primary-key columns. The row has the same
+    record ID whichever read returned it, and keeps it when other rows are added.
 
     Args:
         project_id: SpiralDB project identifier (e.g. ``"my-project-123456"``).
@@ -449,11 +454,18 @@ class SpiralDBTableSource(RootSource):
                     "record_id_columns=[...]."
                 )
             self._table_id = table.table_id
+            # The service's address, which an entry reference records (ITL-1789).
+            self._service: str = self._connector().service_address()
             # The version every read scans is prepared now (its schema and schema
             # record), also a given older one, so a read makes no metadata call.
             schema = table.arrow_schema(asof=asof)
             require_source_column_names(schema.names)
             require_supported_nullable_types(schema)
+            # Columns stored in a Vortex encoding are presented as references to
+            # their entries, never read or decoded (ITL-1789).
+            self._encoded: tuple[str, ...] = tuple(encoded_columns(schema))
+            require_only_encodings(schema, self._encoded)
+            self._primary_key: tuple[str, ...] = primary_key
             # One version for every read of this source object. A given version is
             # used as it is; a table that was never written has no version to pin.
             self._asof = asof if asof is not None else (table.version() or None)
@@ -489,6 +501,40 @@ class SpiralDBTableSource(RootSource):
                     f"columns {list(self._key_columns)}: {'; '.join(key_problems)}. A key "
                     "column must hold strings, integers, booleans, timestamps or dates."
                 )
+            # A reference names its row by the table's primary key (ITL-1789), so with
+            # an encoded column the table needs a primary key, whatever
+            # record_id_columns says, and every primary-key column must form a key
+            # value.
+            if self._encoded and not primary_key:
+                raise ValueError(
+                    f"{location}: table {table_name!r} has column(s) "
+                    f"{list(self._encoded)} stored in a Vortex encoding, presented as "
+                    "references that name their row by the primary key, but the table "
+                    "has no primary key columns, so no reference could name its row. "
+                    "record_id_columns names a source's rows, not a reference's."
+                )
+            if self._encoded and (
+                unreferable := [
+                    f"{c!r} has type {schema.field(c).type}"
+                    for c in primary_key
+                    if not key_column_type_allowed(schema.field(c).type)
+                ]
+            ):
+                raise ValueError(
+                    f"{location}: table {table_name!r} has column(s) "
+                    f"{list(self._encoded)} stored in a Vortex encoding, presented as "
+                    "references that name their row by the primary key, which cannot "
+                    f"name a row: {'; '.join(unreferable)}. A primary-key column must "
+                    "hold strings, integers, booleans, timestamps or dates."
+                )
+            if refused := sorted(
+                c for c in self._encoded if c in resolved_tags or c in self._key_columns
+            ):
+                raise ValueError(
+                    f"{location}: table {table_name!r} column(s) {refused} are stored "
+                    "in a Vortex encoding and are presented as references to their "
+                    "entries (SpiralDBEntry), so they cannot be tag or key columns"
+                )
             self._record_id_columns = given_key
             if self._source_name is None:
                 self._source_name = location_source_name(
@@ -501,9 +547,20 @@ class SpiralDBTableSource(RootSource):
 
             # A zero-row stream with the table's columns answers every schema question.
             self._builder = SourceStreamBuilder(self.data_context)
+            presented = presented_schema(schema, self._encoded)
+            # What a read scans: every column but the encoded ones (``None``: all).
+            self._read_columns: tuple[str, ...] | None = (
+                tuple(n for n in schema.names if n not in self._encoded)
+                if self._encoded
+                else None
+            )
+            # The table's own columns as SpiralDB reports them, which a check compares.
+            self._found_schema: pa.Schema = arrow_utils.drop_system_columns(
+                schema.empty_table()
+            ).schema
             try:
                 template = self._builder.build(
-                    schema.empty_table(),
+                    presented.empty_table(),
                     tag_columns=resolved_tags,
                     source_name=self._source_name,
                     kind_part=self.kind_part(),
@@ -512,8 +569,15 @@ class SpiralDBTableSource(RootSource):
             except ValueError as exc:
                 raise ValueError(f"{location}, table {table_name!r}: {exc}") from exc
             self._table_schema: pa.Schema = arrow_utils.drop_system_columns(
-                schema.empty_table()
+                presented.empty_table()
             ).schema
+            # The columns a read returns before the references are added.
+            self._scanned_schema: pa.Schema = pa.schema(
+                [f for f in self._table_schema if f.name not in self._encoded],
+                metadata=cast(
+                    "dict[bytes | str, bytes | str] | None", self._table_schema.metadata
+                ),
+            )
             if not requested.is_empty:
                 try:
                     self._apply_restriction(requested)
@@ -567,6 +631,50 @@ class SpiralDBTableSource(RootSource):
                     f"tags_as_data: {tag!r} is not a key column, so it may hold a "
                     f"null. Key columns, which can be copied: {list(self._key_columns)}."
                 )
+
+    def _with_references(
+        self, rows: "pa.Table", version: int | None, columns: Collection[str]
+    ) -> "pa.Table":
+        """Return ``rows`` with a reference column for each of ``columns`` (ITL-1789).
+
+        Each reference names its row's entry: the table id, ``version`` (the version
+        SpiralDB read, as it resolved the source's pin), the row's primary-key values
+        and the column. It takes the encoded column's position in the table's schema,
+        among the columns read.
+
+        Args:
+            rows: The rows read, holding every primary-key column.
+            version: The version read.
+            columns: The encoded columns to add.
+
+        Raises:
+            RowIdentifierError: If a primary-key value is null.
+        """
+        if not columns:
+            return rows
+        if version is None:
+            raise ValueError(
+                f"SpiralDB table {self._qualified!r} returned rows without a version, "
+                "which a reference to its entries needs"
+            )
+        # Each reference goes where its column is in the table's schema, among the
+        # columns read (a projected read reads only some).
+        tokens = reference_keys(rows, self._primary_key)
+        position = 0
+        for field in self._table_schema:
+            if field.name in columns:
+                reference = reference_column(
+                    tokens,
+                    table_id=self._table_id,
+                    version=version,
+                    column=field.name,
+                    service=self._service,
+                )
+                rows = rows.add_column(position, field, reference)
+                position += 1
+            elif field.name in rows.column_names:
+                position += 1
+        return rows
 
     def _with_tag_copies(self, table: "pa.Table") -> "pa.Table":
         """Return ``table`` with each ``tags_as_data`` copy appended, in mapping order.
@@ -632,7 +740,8 @@ class SpiralDBTableSource(RootSource):
         Membership uses the equality rules for each value. None and empty sets are
         refused. Order and duplicates have no effect. A leading key or a later key
         with every preceding key fixed by equality uses exact point ranges at every
-        list size, unless a key in the prefix is floating-point. Other memberships
+        list size when the participating keys are strings, binary values, booleans,
+        integers, dates or microsecond timestamps. Other memberships
         use a balanced OR of equalities when the SDK supports the literals and the
         scan has room in its shared budget of up to 512 membership equalities.
         Larger memberships or unsupported literals are checked locally before
@@ -743,12 +852,18 @@ class SpiralDBTableSource(RootSource):
             condition: The condition to add.
 
         Raises:
-            ValueError: If a column is not in the table, or a column must equal two
-                different values.
+            ValueError: If a column is not in the table, is a column of entry
+                references, or must equal two different values.
             TypeError: If the condition holds anything but equalities, memberships and ranges, a
                 range names a column of another type, or a value is not of its
                 column's type or does not fit it.
         """
+        references = sorted(condition.columns & set(self._encoded))
+        if references:
+            raise ValueError(
+                f"column(s) {references} are stored in a Vortex encoding and read as "
+                "SpiralDB entry references, which a condition cannot name"
+            )
         check_restriction(condition, self._table_schema)
         combined = self._condition.combined(condition)
         # Again with the one in force: a column equals one value (ranges add up, and
@@ -996,10 +1111,10 @@ class SpiralDBTableSource(RootSource):
         raw_schema = table.arrow_schema(asof=given, reuse_snapshot_of=self._handle)
         require_source_column_names(raw_schema.names)
         schema = arrow_utils.drop_system_columns(raw_schema.empty_table()).schema
-        if not schema.equals(self._table_schema, check_metadata=True):
+        if not schema.equals(self._found_schema, check_metadata=True):
             raise ValueError(
                 f"SpiralDB table {self._qualified!r}: "
-                f"{_schema_difference(schema, self._table_schema)}. Build the "
+                f"{_schema_difference(schema, self._found_schema)}. Build the "
                 "source again to read it as it is now."
             )
         if given is not None:
@@ -1031,7 +1146,7 @@ class SpiralDBTableSource(RootSource):
         )
 
     def _key_tokens(self, table: "pa.Table") -> list[str]:
-        """Return each row's identifier: the canonical JSON of its primary key.
+        """Return each row's identifier as canonical JSON of the record-ID columns.
 
         The same key form as every other source (``key_row_identifier``, ITL-1154).
 
@@ -1140,21 +1255,38 @@ class SpiralDBTableSource(RootSource):
         seen = 0
         # Keys must be unique across the whole read, not only within a slice.
         identifiers: set[str] = set()
-        expected_schema = self._table_schema
+        # What the scan returns: the table's columns (or ``table_columns``) without
+        # the encoded ones, whose references are added after (ITL-1789). A reference
+        # names its row by the primary key, which is scanned for it, and left out
+        # again when a projection did not ask for it.
+        references = [
+            c for c in self._encoded if table_columns is None or c in table_columns
+        ]
+        expected_schema = self._scanned_schema
+        unasked: list[str] = []
         if table_columns is not None:
             scanned = set(table_columns)
+            if references:
+                unasked = [c for c in self._primary_key if c not in scanned]
+                scanned |= set(unasked)
             expected_schema = pa.schema(
-                [f for f in self._table_schema if f.name in scanned],
+                [f for f in self._scanned_schema if f.name in scanned],
                 metadata=cast(
                     "dict[bytes | str, bytes | str] | None",
-                    self._table_schema.metadata,
+                    self._scanned_schema.metadata,
                 ),
             )
+        version = table.version_at(asof) if references else None
+        read_columns = (
+            expected_schema.names
+            if table_columns is not None
+            else (None if self._read_columns is None else list(self._read_columns))
+        )
         for batch in table.scan_batches(
             where=None if self._condition.is_empty else self._condition,
             limit=scan_limit,
             asof=asof,
-            columns=None if table_columns is None else expected_schema.names,
+            columns=read_columns,
         ):
             for start in range(0, max(batch.num_rows, 1), self._batch_rows):
                 raw = pa.Table.from_batches([batch.slice(start, self._batch_rows)])
@@ -1188,6 +1320,9 @@ class SpiralDBTableSource(RootSource):
                         f"{sorted(repeated)[0]} appears in two rows; key values "
                         "must be unique, so each row has its own identifier"
                     )
+                rows = self._with_references(rows, version, references)
+                if unasked:
+                    rows = rows.drop_columns(unasked)
                 rows = self._with_tag_copies(rows)
                 if not rows.num_rows:
                     continue
@@ -1420,22 +1555,23 @@ class SpiralDBTableSource(RootSource):
         At most ``n`` rows are read (fewer when the source's ``limit`` is smaller), with
         ``where`` and the pinned version applied and ``max_rows`` not, so a table of any
         size can be looked at. When these are not all the rows the source reads, the
-        size is the table's row count, counted from its keys up to ``max_rows`` (at most
-        100,000) rows; above that it is unknown.
+        size is counted up to ``max_rows`` (at most 100,000) rows. A restricted source
+        counts matching keys only when key ranges fully cover its condition.
 
         Args:
             n: The most rows to read.
             columns: Column configuration, as for ``as_table``.
             all_info: Include all column groups, as for ``as_table``.
         """
-        if not self._preview_reads_rows:
-            schema_only = self._stream.as_table(columns=columns, all_info=all_info)
-            bound, total = self._bounded_count(PREVIEW_ROWS)
-            return _Head(schema_only, False, total, True, bound)
-        limit = self._limit
-        head_limit = n if limit is None else min(n, limit)
         asof = self._asof
         table = self._pinned_table()
+        if not self._preview_reads_rows:
+            schema_only = self._stream.as_table(columns=columns, all_info=all_info)
+            bound, total = self._bounded_count(PREVIEW_ROWS, table, asof=asof)
+            estimated = self._condition.is_empty or total is None
+            return _Head(schema_only, False, total, estimated, bound)
+        limit = self._limit
+        head_limit = n if limit is None else min(n, limit)
         rows = self._whole_table(
             self._read_batches(table, asof=asof, limit=head_limit, max_rows=None),
             columns=columns,
@@ -1443,31 +1579,38 @@ class SpiralDBTableSource(RootSource):
         )
         if rows.num_rows < head_limit or head_limit == limit:
             return _Head(rows, True, rows.num_rows, False)
-        bound, total = self._bounded_count(n, table)
+        bound, total = self._bounded_count(n, table, asof=asof)
         if limit is not None and self._condition.is_empty:
             total = limit if total is None and limit <= bound else total
             total = None if total is None else min(limit, total)
-        return _Head(rows, True, total, True, bound)
+        estimated = self._condition.is_empty or total is None
+        return _Head(rows, True, total, estimated, bound)
 
     def _bounded_count(
-        self, shown: int, table: SpiralDBTable | None = None
+        self, shown: int, table: SpiralDBTable, *, asof: int | None
     ) -> tuple[int, int | None]:
-        """Return how far the table's rows were counted for a preview, and their number,
-        or ``None`` when there are more.
+        """Return the preview count bound and total, if the total is known.
 
-        A preview counts at most ``DEFAULT_MAX_ROWS`` keys: never every key of a table of
-        any size. One that shows more rows than that counts none.
+        A zero bound means the restriction would require a residual filter and no
+        count was attempted. The count uses one extra key to detect a total above
+        the bound.
 
         Args:
             shown: The rows the preview shows.
-            table: The handle of this read; the pinned table's when not given.
+            table: The handle captured for the preview.
+            asof: The version captured with the handle.
         """
         if shown > DEFAULT_MAX_ROWS:
             return shown, None
         allowed = min(self._max_rows or DEFAULT_MAX_ROWS, DEFAULT_MAX_ROWS)
         bound = max(allowed, shown)
-        handle = self._pinned_table() if table is None else table
-        total = handle.count_rows(asof=self._asof, at_most=bound + 1)
+        where = None if self._condition.is_empty else self._condition
+        at_most = bound + 1
+        if where is not None and self._limit is not None:
+            at_most = min(at_most, self._limit)
+        total = table.count_rows(asof=asof, at_most=at_most, where=where)
+        if total is None:
+            return 0, None
         return bound, (None if total > bound else total)
 
     def _head_note(self, head: "_Head", sorted_by_tags: bool = False) -> str:
@@ -1477,6 +1620,16 @@ class SpiralDBTableSource(RootSource):
         rows of the table in tag order, and the words say so.
         """
         shown = head.rows.num_rows
+        restricted = not self._condition.is_empty
+        if head.total_rows is None and head.counted_to == 0 and restricted:
+            if not head.rows_read:
+                return "rows not read; matching row total unknown"
+            read = (
+                f"{shown:,} matching rows read, sorted by tags"
+                if sorted_by_tags
+                else f"first {shown:,} matching rows"
+            )
+            return f"{read} (where {self._condition.text()}); total unknown"
         total = (
             (
                 f"at least {head.counted_to:,}"
@@ -1484,21 +1637,25 @@ class SpiralDBTableSource(RootSource):
                 else f"more than {head.counted_to:,}"
             )
             if head.total_rows is None
-            else f"about {head.total_rows:,}"
+            else f"{head.total_rows:,}"
         )
+        if head.total_rows is not None and head.total_is_estimate:
+            total = f"about {total}"
         if not head.rows_read:
+            if restricted:
+                return f"rows not read; {total} matching rows"
             return f"rows not read; the table has {total} rows"
-        if not head.total_is_estimate:
+        if not head.total_is_estimate and shown == head.total_rows:
             all_rows = f"all {shown:,} row{'' if shown == 1 else 's'}"
             return f"{all_rows}, sorted by tags" if sorted_by_tags else all_rows
-        if not self._condition.is_empty:
+        if restricted:
             condition = self._condition.text()
             read = (
-                f"{shown:,} matching rows read, sorted by tags"
+                f"{shown:,} of {total} matching rows read, sorted by tags"
                 if sorted_by_tags
-                else f"first {shown:,} matching rows"
+                else f"first {shown:,} of {total} matching rows"
             )
-            return f"{read} (where {condition}); the table has {total} rows"
+            return f"{read} (where {condition})"
         if sorted_by_tags:
             return f"{shown:,} rows read, sorted by tags, of {total}"
         return f"first {shown:,} rows of {total}"
@@ -1514,10 +1671,10 @@ class SpiralDBTableSource(RootSource):
 
         At most ``n`` rows are read (fewer when the source's ``limit`` is smaller), with
         ``where`` and the pinned version applied and ``max_rows`` not, so a table of any
-        size can be looked at. The total is exact when these are all the rows the
-        source reads, else the table's row count (an estimate of what is read), unknown
-        above the bound that is counted. The notebook
-        preview is this head. See ``StreamBase.head``.
+        size can be looked at. A restricted preview counts matching rows within the
+        counting bound when key ranges fully cover the condition. An unrestricted
+        preview uses the table's row count when it needs to estimate the total.
+        The notebook preview is this head. See ``StreamBase.head``.
         """
         check_head_size(n)
         config = ColumnConfig.handle_config(columns, all_info=all_info)
@@ -1530,7 +1687,7 @@ class SpiralDBTableSource(RootSource):
             return dataclasses.replace(
                 empty,
                 total_rows=head.total_rows,
-                total_is_estimate=True,
+                total_is_estimate=head.total_is_estimate,
                 description=self._head_note(head),
             )
         return StreamView.of_rows(

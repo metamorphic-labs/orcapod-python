@@ -771,6 +771,62 @@ class SpiralDBSignInError(RuntimeError):
     """
 
 
+class SpiralDBUntrustedServiceError(PermissionError):
+    """A SpiralDB entry reference names a service this process did not reach itself.
+
+    A reference's service address is data: it can name any host. Its entry is read, or
+    hashed, with the process's own sign-in only at an address this process reached
+    through a ``SpiralDBKeyedConnector`` or a SpiralDB source it built (ITL-1789). Raised
+    before any client is made or credential taken. To read from another service, pass
+    a client of it (``entry.read(client=...)``, ``entry.scan(client=...)``).
+
+    Attributes:
+        service: The address the reference names.
+    """
+
+    def __init__(self, service: str) -> None:
+        """Create the error.
+
+        Args:
+            service: The service address the reference names.
+        """
+        self.service = service
+        super().__init__(
+            f"SpiralDB service {service!r} was not reached through a SpiralDBKeyedConnector "
+            "or a SpiralDB source built in this process, so it is not signed in to with "
+            "this process's sign-in. Build a source or connector of that service first, "
+            "or pass a client of it: entry.read(client=...)"
+        )
+
+    def __reduce__(self) -> tuple[object, ...]:
+        """Rebuild from the address (executors send errors across processes)."""
+        return (type(self), (self.service,), self.__dict__)
+
+
+class SpiralDBEntryMissingError(LookupError):
+    """A SpiralDB entry reference names an entry its table version does not hold.
+
+    The table at the reference's version has no row with its key, or that version cannot
+    be read any more (ITL-1789). Raised when the entry is hashed or read; a function
+    node counts it as a failed row under its error policy, as a row whose function
+    raised.
+
+    Attributes:
+        entry: The reference (a ``SpiralDBEntry``).
+        reason: Why the entry cannot be read.
+    """
+
+    def __init__(self, entry: object, reason: str) -> None:
+        self.entry = entry
+        self.reason = reason
+        super().__init__(f"SpiralDB entry {entry!r}: {reason}")
+
+    def __reduce__(self) -> tuple[object, ...]:
+        """Rebuild from the reference and reason (executors send errors across
+        processes); the state keeps notes added to it."""
+        return (type(self), (self.entry, self.reason), self.__dict__)
+
+
 class UnrecordedTableSchemaWarning(UserWarning):
     """A SpiralDB table that holds rows has no row in its dataset's schema table.
 

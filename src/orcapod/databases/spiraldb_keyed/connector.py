@@ -28,7 +28,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import copy
 from threading import Lock, local
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast, overload
 from weakref import WeakValueDictionary, proxy
 
 import pyarrow as pa
@@ -46,6 +46,7 @@ from orcapod.databases.spiraldb_keyed.schema_table import (
     SchemaTable,
     compared_columns,
     describe_difference,
+    vortex_encodings,
 )
 from orcapod.databases.spiraldb_keyed.sign_in import require_sign_in, saved_login_path
 from orcapod.databases.spiraldb_keyed.tables import SpiralDBTables
@@ -55,6 +56,7 @@ from orcapod.databases.spiraldb_keyed.writable_registry import (
 from orcapod.databases.write_lock import NoWriteLock, WriteLock
 from orcapod.errors import (
     NullInNonNullableColumnError,
+    SpiralDBUntrustedServiceError,
     SpiralDBWriteNotSupportedError,
     TableSchemaError,
     UnrecordedTableSchemaWarning,
@@ -438,11 +440,20 @@ _registry_lock = Lock()  # held for the registries' own operations only
 
 
 def _forget_in_child() -> None:
-    """In a forked child: leave the parent's clients, kept rows and lock."""
+    """In a forked child: leave the parent's clients, kept rows and locks.
+
+    The clients held for references' services are left too, with their lock; the
+    trusted service addresses are kept (the child runs what its parent built), under a
+    new lock (ITL-1789).
+    """
     global _clients, _kept_rows, _registry_lock
+    global _trusted_services_lock, _service_clients_lock
     _clients = WeakValueDictionary()
     _kept_rows = {}
     _registry_lock = Lock()
+    _trusted_services_lock = Lock()
+    _service_clients_lock = Lock()
+    _SERVICE_CLIENTS.clear()
 
 
 if hasattr(os, "register_at_fork"):
@@ -504,6 +515,260 @@ def _kept_rows_for(api_url: str | None, project_id: str, dataset: str) -> KeptRo
     """Return where this process keeps the rows of a dataset's schema table (ITL-1457)."""
     with _registry_lock:
         return _kept_rows.setdefault((api_url, project_id, dataset), KeptRows())
+
+
+def normalize_service_address(address: str) -> str:
+    """Return the form of a service address that two spellings of one address share.
+
+    The scheme and host are lower-cased, a port that is the scheme's default is dropped
+    and a trailing ``/`` is removed; the rest is kept as written.
+
+    Args:
+        address: A service address (an API URL).
+    """
+    parts = urllib.parse.urlsplit(address.strip())
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    if ":" in host:
+        host = f"[{host}]"
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    if port is not None and (scheme, port) not in (("https", 443), ("http", 80)):
+        host = f"{host}:{port}"
+    netloc = host
+    if parts.username is not None or parts.password is not None:
+        # An address with credentials in it is never one a connector reached.
+        netloc = f"{parts.netloc.rsplit('@', 1)[0]}@{host}"
+    return urllib.parse.urlunsplit(
+        (scheme, netloc, parts.path.rstrip("/"), parts.query, parts.fragment)
+    )
+
+
+_TRUSTED_SERVICES: set[str] = set()
+"""The service addresses (normalized) this process reached through a connector or a
+SpiralDB source it built: the only addresses a reference's own address may sign in to
+(``client_for_service``)."""
+
+_trusted_services_lock = Lock()
+
+
+def trust_service(address: str) -> None:
+    """Record that this process reached the service at ``address`` through a connector
+    or a source it built, so that a reference read from it may sign in to it.
+
+    Args:
+        address: The service's address (its API URL).
+    """
+    with _trusted_services_lock:
+        _TRUSTED_SERVICES.add(normalize_service_address(address))
+
+
+def forget_trusted_services() -> None:
+    """Forget every trusted address (``trust_service``) and the clients held for them."""
+    with _trusted_services_lock:
+        _TRUSTED_SERVICES.clear()
+    clear_service_clients()
+
+
+def require_trusted_service(address: str) -> None:
+    """Refuse to sign in to ``address`` unless this process reached it itself.
+
+    A reference names the service it was read from; its address is data and can name
+    any host. Only an address this process reached through a ``SpiralDBKeyedConnector`` or a
+    SpiralDB source it built is signed in to with the process's own sign-in.
+
+    Args:
+        address: The service's address (its API URL).
+
+    Raises:
+        SpiralDBUntrustedServiceError: If this process reached no service at
+            ``address`` through a connector or source it built.
+    """
+    with _trusted_services_lock:
+        trusted = normalize_service_address(address) in _TRUSTED_SERVICES
+    if not trusted:
+        raise SpiralDBUntrustedServiceError(address)
+
+
+def client_for_service(service: str) -> Any:  # pyright: ignore[reportExplicitAny]  # an SDK client, untyped
+    """Return this process's spiral-sdk client of the service at ``service``.
+
+    Only an address this process reached through a connector or source it built is
+    signed in to (``require_trusted_service``); the check comes before any client or
+    credential is taken. The client is the one the connectors of that address and
+    sign-in share (``_client_for``), held here, for that sign-in only, so that it
+    outlives them; one client per address is held, the latest sign-in's. Signed in as
+    spiral-sdk signs in (``SPIRAL_*`` environment variables, or a saved ``spiral
+    login``); it never asks a person to sign in.
+
+    Args:
+        service: The service's address (its API URL).
+
+    Raises:
+        SpiralDBUntrustedServiceError: If ``service`` is not a trusted address.
+        SpiralDBSignInError: If spiral-sdk would have to ask a person to sign in.
+        ImportError: If spiral-sdk is not installed.
+    """
+    require_trusted_service(service)
+    address = normalize_service_address(service)
+    sign_in = _sign_in_key()
+    if sign_in is None:
+        # Whose sign-in it is cannot be told: nothing is held for a later call. The
+        # client is made for the address the trust check matched, not the spelling.
+        return _client_for({"server.url": address}).sdk  # pyright: ignore[reportAny]
+    with _service_clients_lock:
+        held = _SERVICE_CLIENTS.get(address)
+    if (
+        held is not None
+        and held[0] == sign_in
+        and held[1] == os.getpid()
+        and not held[2].health.failed
+    ):
+        return held[2].sdk  # pyright: ignore[reportAny]
+    shared = _client_for({"server.url": address})
+    if _sign_in_key() != sign_in:
+        # The sign-in changed meanwhile: whose client it is is not known.
+        return shared.sdk  # pyright: ignore[reportAny]
+    with _service_clients_lock:
+        _SERVICE_CLIENTS[address] = (sign_in, os.getpid(), shared)
+    return shared.sdk  # pyright: ignore[reportAny]
+
+
+def sign_in_scope() -> object | None:
+    """Return what tells this process's current sign-in apart, holding no credential.
+
+    Two calls return equal values while the sign-in (the environment and the saved
+    login) is unchanged; ``None`` when it cannot be told.
+    """
+    return _sign_in_key()  # pyright: ignore[reportAny]
+
+
+_SERVICE_CLIENTS: dict[str, tuple[Any, int, _SharedClient]] = {}  # pyright: ignore[reportExplicitAny]
+"""The clients ``client_for_service`` holds: one per trusted address (normalized), with
+the sign-in and the process that got it. A changed sign-in never reuses one; it replaces
+it."""
+
+_service_clients_lock = Lock()
+
+
+def clear_service_clients() -> None:
+    """Forget the clients ``client_for_service`` made; the next call makes new ones."""
+    with _service_clients_lock:
+        _SERVICE_CLIENTS.clear()
+
+
+def service_address(client: Any) -> str:  # pyright: ignore[reportExplicitAny]  # an SDK client, untyped
+    """Return the address of the service ``client`` talks to (its API URL).
+
+    spiral-sdk has no public accessor of it; the pinned version holds it on the
+    client's native handle, as ``_list_keyed_tables`` reads it.
+    """
+    return str(client._native.api_url)  # pyright: ignore[reportAny]  # no public accessor
+
+
+class TableVersionNotFoundError(LookupError):
+    """A table version that SpiralDB does not hold: the table is gone, or no snapshot
+    of it has exactly that version (ITL-1789)."""
+
+
+def _reports_not_found(exc: BaseException) -> bool:
+    """Whether a spiral-sdk error says the resource does not exist, and nothing else.
+
+    SpiralDB has no error class for it: its message names the missing resource, or,
+    when the service hides the body, only the status (404).
+    """
+    text = str(exc).strip()
+    return text.startswith("resource not found:") or text.endswith("(status 404)")
+
+
+def open_table_version(client: Any, table_id: str, version: int) -> Any:  # pyright: ignore[reportExplicitAny]  # SDK objects, untyped
+    """Return spiral-sdk's keyed table ``table_id`` at exactly ``version`` (ITL-1789).
+
+    spiral-sdk's ``asof`` is a cutoff: it opens the newest snapshot not after it. The
+    snapshot opened must have ``version`` itself, or the version is not there.
+
+    Args:
+        client: A ``spiral.Client``.
+        table_id: SpiralDB's id of the table.
+        version: The version.
+
+    Raises:
+        TableVersionNotFoundError: If the table does not exist, or holds no snapshot of
+            exactly ``version``.
+    """
+    with _service_call(f"open table {table_id} at version {version}"):
+        try:
+            _ignore_keyed_table_deprecation()
+            table = client.keyed_table_by_id(table_id, asof=version)  # pyright: ignore[reportAny]
+        except sp.SpiralError as exc:
+            if not _reports_not_found(exc):
+                raise
+            raise TableVersionNotFoundError(
+                f"table {table_id} cannot be opened: {exc}"
+            ) from exc
+    opened = str(table.version_id)  # pyright: ignore[reportAny]
+    if opened != str(version):
+        raise TableVersionNotFoundError(
+            f"table {table_id} has no version {version} (the snapshot at it is "
+            f"version {opened})"
+        )
+    return table  # pyright: ignore[reportAny]
+
+
+def _key_range(key: Sequence[pa.Array[Any]]) -> Any:  # pyright: ignore[reportExplicitAny]  # an SDK object, untyped
+    """Return the key range of the one full key ``key``: both bounds that key, inclusive."""
+    literals: list[Any] = []
+    for array in key:
+        arrow_type = array.type
+        if pa.types.is_large_string(arrow_type):
+            literals.append(sp.literal(array[0].as_py(), pa.string()))
+        elif pa.types.is_large_binary(arrow_type):
+            literals.append(sp.literal(array[0].as_py(), pa.binary()))
+        elif pa.types.is_timestamp(arrow_type):
+            # As a count of the unit: the SDK takes no datetime between two of them.
+            literals.append(sp.literal(array.cast(pa.int64())[0].as_py(), arrow_type))
+        else:
+            literals.append(sp.literal(array[0].as_py(), arrow_type))
+    bound = sp.KeyBound(tuple(literals), True)
+    return sp.KeyRange(bound, bound)  # pyright: ignore[reportAny]
+
+
+def scan_one_key(table: Any, column: str, key: Sequence[pa.Array[Any]]) -> Any:  # pyright: ignore[reportExplicitAny]  # SDK objects, untyped
+    """Return spiral-sdk's scan of ``column`` over the key range of the one key ``key``.
+
+    Args:
+        table: A keyed table (``open_table_version``).
+        column: The column read.
+        key: One single-element array per primary-key column, in key order, each of
+            its column's type as SpiralDB stores it.
+    """
+    return table.scan([column], key_ranges=[_key_range(key)])  # pyright: ignore[reportAny]
+
+
+def scan_keys(
+    table: Any,  # pyright: ignore[reportExplicitAny]  # an SDK table, untyped
+    columns: Sequence[str],
+    keys: Sequence[Sequence[pa.Array[Any]]],
+) -> pa.Table:
+    """Read ``columns`` of the rows with the full keys ``keys``: ONE scan, many ranges.
+
+    spiral-sdk reads several key ranges range after range ("replays ranges in supplied
+    order and retains overlaps", ``KeyedTable.scan`` in spiral-sdk 0.16.74), so the
+    keys must be distinct. A key the table does not hold reads no row.
+
+    Args:
+        table: A keyed table (``open_table_version``).
+        columns: The columns read; the caller includes the key columns to tell the
+            rows apart.
+        keys: The distinct keys, each as in ``scan_one_key``.
+    """
+    with _service_call(f"read {len(keys)} keys of table {table.resource_id}"):  # pyright: ignore[reportAny]
+        scan = table.scan(  # pyright: ignore[reportAny]
+            list(columns), key_ranges=[_key_range(key) for key in keys]
+        )
+        return scan.to_table()  # pyright: ignore[reportAny]
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -681,6 +946,137 @@ def _scan_terms(where: Condition | None, schema: pa.Schema) -> list[_ScanTerm]:
     return terms
 
 
+class _KeyRangePlan(NamedTuple):
+    """The key interval fixed by a scan's equalities and bounds.
+
+    Attributes:
+        prefix: The equalities of the leading key columns, in key order.
+        lower: The ``>`` or ``>=`` term of the next key column, if any.
+        upper: The ``<`` or ``<=`` term of the next key column, if any.
+    """
+
+    prefix: tuple[_ScanTerm, ...]
+    lower: _ScanTerm | None
+    upper: _ScanTerm | None
+
+
+def _is_key_range_type(arrow_type: pa.DataType) -> bool:
+    """Return whether a stored type can supply ordered SDK key bounds."""
+    return (
+        pa.types.is_integer(arrow_type)
+        or pa.types.is_date(arrow_type)
+        or (isinstance(arrow_type, pa.TimestampType) and arrow_type.unit == "us")
+    )
+
+
+def _is_key_equality_type(arrow_type: pa.DataType) -> bool:
+    """Return whether a key type has verified equality in SDK bounds."""
+    return (
+        pa.types.is_string(arrow_type)
+        or pa.types.is_large_string(arrow_type)
+        or pa.types.is_binary(arrow_type)
+        or pa.types.is_large_binary(arrow_type)
+        or pa.types.is_boolean(arrow_type)
+        or _is_key_range_type(arrow_type)
+    )
+
+
+def _key_range_plan(
+    terms: Sequence[_ScanTerm], key_columns: Sequence[str], schema: pa.Schema
+) -> _KeyRangePlan | None:
+    """Decide the key range a scan may send beside its filter, or ``None`` for none.
+
+    A key range is planned only when the terms on the key columns are exactly, in key
+    order, equalities of a prefix of the key columns (one per column), optionally
+    followed by a range on the next key column (at most one lower and one upper bound,
+    not empty), and no term names a later key column. Every column of the prefix holds a
+    verified type, and the range column holds an integer, date or microsecond
+    timestamp. Other key types use the filter alone.
+    Any other shape (a gap in the prefix, a key column with an equality and a
+    range, two bounds on one side, an empty range, a term on a key column after the
+    range, another type) plans none. Terms on other columns do not matter: the filter
+    still applies every term, so the key range only narrows what is read.
+
+    Args:
+        terms: The scan's validated terms and encoded literals.
+        key_columns: The table's key columns in key order.
+        schema: The stored schema of the snapshot.
+
+    Returns:
+        The plan, or ``None`` when the scan sends the filter alone.
+    """
+    by_column: dict[str, list[_ScanTerm]] = {}
+    for term in terms:
+        by_column.setdefault(term.column, []).append(term)
+    prefix: list[_ScanTerm] = []
+    lower: _ScanTerm | None = None
+    upper: _ScanTerm | None = None
+    covered = 0  # the key columns the plan accounts for
+    for column in key_columns:
+        on_column = by_column.get(column, [])
+        if not on_column:
+            break
+        arrow_type = schema.field(column).type
+        if len(on_column) == 1 and on_column[0].operator == EQUALS:
+            equality = on_column[0]
+            if not _is_key_equality_type(arrow_type) or equality.literals[0] is None:
+                return None
+            prefix.append(equality)
+            covered += 1
+            continue
+        if not _is_key_range_type(arrow_type) or any(
+            term.operator not in _COMPARE or term.literals[0] is None
+            for term in on_column
+        ):
+            return None
+        lowers = [t for t in on_column if t.operator in (">", ">=")]
+        uppers = [t for t in on_column if t.operator in ("<", "<=")]
+        if len(lowers) > 1 or len(uppers) > 1:
+            return None
+        lower = lowers[0] if lowers else None
+        upper = uppers[0] if uppers else None
+        if lower is not None and upper is not None:
+            low = _physical_key_value(lower.values[0], arrow_type)
+            high = _physical_key_value(upper.values[0], arrow_type)
+            if low > high or (
+                low == high and (lower.operator == ">" or upper.operator == "<")
+            ):
+                return None
+        covered += 1
+        break
+    if any(column in by_column for column in key_columns[covered:]):
+        return None
+    if not prefix and lower is None and upper is None:
+        return None
+    return _KeyRangePlan(tuple(prefix), lower, upper)
+
+
+def _key_range(plan: _KeyRangePlan) -> sp.KeyRange:
+    """Return the SDK's key range of ``plan``.
+
+    A bound of SpiralDB compares a key by as many leading columns as the bound holds,
+    so the prefix alone, inclusive, takes every key that starts with it, and a bound of
+    the prefix and a range value takes or leaves every key that starts with both.
+
+    Args:
+        plan: A plan of ``_key_range_plan``.
+    """
+
+    prefix = tuple(term.literals[0] for term in plan.prefix)
+    whole = sp.KeyBound(prefix, inclusive=True) if prefix else None
+    start = whole
+    if plan.lower is not None:
+        start = sp.KeyBound(
+            (*prefix, plan.lower.literals[0]), inclusive=plan.lower.operator == ">="
+        )
+    end = whole
+    if plan.upper is not None:
+        end = sp.KeyBound(
+            (*prefix, plan.upper.literals[0]), inclusive=plan.upper.operator == "<="
+        )
+    return sp.KeyRange(start, end)
+
+
 def _physical_key_value(value: object, arrow_type: pa.DataType) -> Any:
     """Return a point key in its stored order, using counts for timestamps."""
     if isinstance(arrow_type, pa.TimestampType):
@@ -710,8 +1106,8 @@ def _intersect_point_members(
 
 def _key_point_ranges(
     terms: Sequence[_ScanTerm], key_columns: Sequence[str], schema: pa.Schema
-) -> tuple[list[Any] | None, set[str]]:
-    """Return disjoint sorted point ranges and the memberships they enforce.
+) -> tuple[list[sp.KeyRange] | None, set[str], int]:
+    """Return disjoint point ranges, covered memberships, and the equality count.
 
     A deeper membership can replace a shallower one only if earlier fields have
     fixed equalities. Those fixed fields must also satisfy any memberships on them.
@@ -726,15 +1122,14 @@ def _key_point_ranges(
             equalities[term.column] = term
     handled: set[str] = set()
     if not memberships:
-        return None, handled
+        return None, handled, 0
 
-    ranges: list[Any] | None = None
+    ranges: list[sp.KeyRange] | None = None
+    equality_count = 0
     prefix: list[Any] = []
     for column in key_columns:
         kind = schema.field(column).type
-        # The float equality rule distinguishes the signs of zero. Key-bound
-        # behavior has not been verified for float fields, including in a prefix.
-        if pa.types.is_floating(kind):
+        if not _is_key_equality_type(kind):
             break
         equality = equalities.get(column)
         literal = equality.literals[0] if equality is not None else None
@@ -748,6 +1143,7 @@ def _key_point_ranges(
                     # Keep a contradiction from any earlier field, while still
                     # planning the remaining fixed key fields.
                     ranges = []
+                    equality_count = len(prefix) + int(literal is not None)
                     for value in sorted(values):
                         bound = sp.KeyBound((*prefix, points[value]))
                         ranges.append(sp.KeyRange(bound, bound))
@@ -755,7 +1151,38 @@ def _key_point_ranges(
         if literal is None:
             break
         prefix.append(literal)
-    return ranges, handled
+    return ranges, handled, equality_count
+
+
+class _ScanKeyRanges(NamedTuple):
+    """The SDK ranges and the scan terms they enforce."""
+
+    ranges: list[sp.KeyRange] | None
+    memberships: set[str]
+    covers_all_terms: bool
+
+
+def _scan_key_ranges(
+    terms: Sequence[_ScanTerm], key_columns: Sequence[str], schema: pa.Schema
+) -> _ScanKeyRanges:
+    """Plan key ranges and record whether they enforce the entire restriction."""
+    ranges, memberships, equality_count = _key_point_ranges(terms, key_columns, schema)
+    if ranges is not None:
+        membership_count = sum(
+            term.operator == "is_in" and term.column in memberships for term in terms
+        )
+        return _ScanKeyRanges(
+            ranges, memberships, equality_count + membership_count == len(terms)
+        )
+    interval = _key_range_plan(terms, key_columns, schema)
+    if interval is None:
+        return _ScanKeyRanges(None, memberships, False)
+    covered = (
+        len(interval.prefix)
+        + int(interval.lower is not None)
+        + int(interval.upper is not None)
+    )
+    return _ScanKeyRanges([_key_range(interval)], memberships, covered == len(terms))
 
 
 def _balanced_predicate(
@@ -929,6 +1356,11 @@ class SpiralDBTable:
         self._connector._require_open()  # pyright: ignore[reportPrivateUsage]  # owns the handle
         return int(self._table.version_id)
 
+    def version_at(self, asof: int | None) -> int:
+        """The version a read with ``asof`` reads: the newest not after it (``None``:
+        the version at the lookup), as SpiralDB resolves it."""
+        return int(self._at(asof).version_id)  # pyright: ignore[reportAny]
+
     def _at(self, asof: int | None) -> Any:
         """Return the SDK's handle of this same table at version ``asof``."""
         self._connector._require_open()  # pyright: ignore[reportPrivateUsage]  # owns the handle
@@ -942,7 +1374,9 @@ class SpiralDBTable:
                     self.table_id,
                     asof,
                 )
-            self._versions[str(asof)] = opened
+            # Two reads that miss together keep the first handle stored, so every
+            # read of ``asof`` uses one snapshot (ITL-1789).
+            opened = self._versions.setdefault(str(asof), opened)
         return opened
 
     def scan_batches(
@@ -975,7 +1409,7 @@ class SpiralDBTable:
         reading = self._reading(table)
         terms = _scan_terms(where, reading.found)
         key_columns = self.key_columns
-        key_ranges, handled = _key_point_ranges(terms, key_columns, reading.found)
+        key_ranges, handled, _ = _scan_key_ranges(terms, key_columns, reading.found)
         if key_ranges == []:
             return
         terms = [
@@ -983,13 +1417,6 @@ class SpiralDBTable:
             for term in terms
             if term.operator != "is_in" or term.column not in handled
         ]
-        wanted: list[str] | None = None
-        scanned: list[str] | None = None
-        if columns is not None:
-            needed = set(columns) | {t.column for t in terms}
-            wanted = [n for n in reading.found.names if n in set(columns)]
-            scanned = [n for n in reading.found.names if n in needed]
-            reading = reading.projected(scanned)
         predicates: list[Any] = []
         membership_budget = max(0, _MAX_SCAN_COMPARISONS - 2 * len(terms))
         pushed_comparisons = sum(term.operator != "is_in" for term in terms)
@@ -1050,6 +1477,14 @@ class SpiralDBTable:
             pushed_comparisons += 2
         predicate = _balanced_predicate(predicates, sp.and_)
         has_local = bool(local or local_memberships)
+        wanted: list[str] | None = None
+        scanned: list[str] | None = None
+        if columns is not None:
+            keep = set(columns)
+            needed = keep | {term.column for term in terms}
+            wanted = [name for name in reading.found.names if name in keep]
+            scanned = [name for name in reading.found.names if name in needed]
+            reading = reading.projected(scanned)
         with connector._service_call("read", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
             reader = table.scan(
                 scanned,
@@ -1081,39 +1516,77 @@ class SpiralDBTable:
         finally:
             reader.close()
 
-    def count_rows(self, *, asof: int | None = None, at_most: int | None = None) -> int:
-        """Count the table's rows by reading one key column.
+    @overload
+    def count_rows(
+        self, *, asof: int | None = None, at_most: int | None = None, where: None = None
+    ) -> int: ...
 
-        SpiralDB offers no count of a keyed table, so this reads every key, or the first
-        ``at_most``. A version never changes, so what was counted is remembered by the
-        connector and those that share its client.
+    @overload
+    def count_rows(
+        self, *, asof: int | None = None, at_most: int | None = None, where: Condition
+    ) -> int | None: ...
+
+    def count_rows(
+        self,
+        *,
+        asof: int | None = None,
+        at_most: int | None = None,
+        where: Condition | None = None,
+    ) -> int | None:
+        """Count rows using a projection of one key column.
+
+        The unrestricted count is remembered by version. A restricted count uses
+        exact key ranges from the read planner and bypasses the shared count cache.
 
         Args:
             asof: Count this version; ``None`` for the version of the lookup.
             at_most: Stop at this many rows; ``None`` counts them all.
+            where: Count the rows matching this condition.
 
         Returns:
             The number of rows, or ``at_most`` when there are at least that many.
+            ``None`` when matching rows require filtering the key ranges or table.
         """
-        connector = self._connector
         table = self._at(asof)
-        # Refuses what a read would: a schema table that is not complete.
-        _ = self._reading(table)
+        reading = self._reading(table)
+        if where is not None and not where.is_empty:
+            plan = _scan_key_ranges(
+                _scan_terms(where, reading.found), self.key_columns, reading.found
+            )
+            if not plan.covers_all_terms:
+                return None
+            return self._count_key_rows(table, at_most, key_ranges=plan.ranges)
+        connector = self._connector
         counts = connector._counts  # pyright: ignore[reportPrivateUsage]  # owns the handle
         known = (self.table_id, str(table.version_id))
         counted, exact = counts.get(known, (0, False))
         if not exact and (at_most is None or counted < at_most):
-            with connector._service_call("count the rows of", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
-                reader = table.scan(
-                    [self.key_columns[0]], limit=at_most, batch_rows=_SCAN_BATCH_ROWS
-                ).to_reader()
-                try:
-                    counted = sum(batch.num_rows for batch in reader)
-                finally:
-                    reader.close()
+            counted = self._count_key_rows(table, at_most)
             exact = at_most is None or counted < at_most
             counts[known] = (counted, exact)
         return counted if at_most is None else min(counted, at_most)
+
+    def _count_key_rows(
+        self,
+        table: Any,
+        at_most: int | None,
+        *,
+        key_ranges: list[sp.KeyRange] | None = None,
+    ) -> int:
+        """Count a bounded key scan without applying any residual filter."""
+        if key_ranges == []:
+            return 0
+        with self._connector._service_call("count the rows of", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
+            reader = table.scan(
+                self.key_columns[:1],
+                limit=at_most,
+                batch_rows=_SCAN_BATCH_ROWS,
+                **({"key_ranges": key_ranges} if key_ranges is not None else {}),
+            ).to_reader()
+            try:
+                return sum(batch.num_rows for batch in reader)
+            finally:
+                reader.close()
 
     def row_count_estimate(self, asof: int | None = None) -> int:
         """Return the table's row count, exact, by reading every key (``count_rows``)."""
@@ -1281,6 +1754,8 @@ class SpiralDBKeyedConnector:
         shared = _client_for(overrides)
         self._shared = shared
         self._client = client = shared.sdk
+        # References read through this connector may sign in to its service.
+        trust_service(service_address(client))
         # Kept after close(): a read may end after it.
         self._health = health = shared.health
         self._pid = os.getpid()
@@ -1340,6 +1815,11 @@ class SpiralDBKeyedConnector:
         if self._closed:
             raise RuntimeError("SpiralDBKeyedConnector is closed")
         require_same_process(self._pid)
+
+    def service_address(self) -> str:
+        """Return the address (API URL) of the SpiralDB service this connector reads."""
+        self._require_open()
+        return service_address(self._client)
 
     def _writable_tables(self) -> SpiralDBTables | None:
         """The database tables, or ``None`` on a plain connector.
@@ -1521,6 +2001,14 @@ class SpiralDBKeyedConnector:
                 f"row in {SCHEMA_TABLE}: "
                 f"{describe_difference(found, row.schema)}"
             )
+        for reported_field, recorded_field in zip(found, row.schema, strict=True):
+            if tuple(vortex_encodings(reported_field)) != tuple(
+                vortex_encodings(recorded_field)
+            ):
+                raise TableSchemaError(
+                    f"Vortex encoding metadata for column {reported_field.name!r} "
+                    f"in version {table.version_id} differs from its row in {SCHEMA_TABLE}"
+                )
         return row.schema
 
     def _reading(

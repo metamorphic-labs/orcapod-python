@@ -1004,6 +1004,7 @@ def schema_source_stream_builder() -> dict[str, Any]:
     for variant, kwargs in variants.items():
         result = builder.build(_builder_table(), tag_columns=["subject"], **kwargs)
         out[f"{variant}.schema_hash"] = result.schema_hash
+        assert result.table_hash is not None
         out[f"{variant}.table_hash"] = result.table_hash.to_string()
         out[f"{variant}.source_id"] = result.source_id
         out[f"{variant}.system_tag_columns"] = [
@@ -1188,6 +1189,7 @@ def schema_hash_in_key_order() -> dict[str, Any]:
                 kind_part="arrow_table_v1",
                 **kwargs,
             )
+            assert result.table_hash is not None
             out[f"builder.{variant}.{order}.table_hash"] = result.table_hash.to_string()
     return out
 
