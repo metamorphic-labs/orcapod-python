@@ -14,8 +14,8 @@ on:
         default: main
       rerun_tests:
         description: >-
-          Rerun the main test suite on Python 3.11, 3.12 and 3.13 after validating full CI
-          for the release commit.
+          Rerun the main test suite on Python 3.11, 3.12 and 3.13 for a release from main.
+          Releases from other branches always rerun the suite after validation.
         required: false
         type: boolean
         default: false
@@ -35,12 +35,14 @@ jobs:
       actions: read
     outputs:
       sha: ${{ steps.resolve.outputs.sha }}
+      run_tests: ${{ steps.resolve.outputs.run_tests }}
     steps:
       - name: Resolve the release branch to a commit
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ inputs.branch }}
+          RERUN_TESTS: ${{ inputs.rerun_tests }}
         run: |
           encoded_branch="$(jq -rn --arg ref "$BRANCH" '$ref|@uri')"
           sha="$(gh api "repos/$GITHUB_REPOSITORY/branches/$encoded_branch" --jq .commit.sha)"
@@ -48,7 +50,11 @@ jobs:
             echo "::error::Cannot resolve the release branch to a commit."
             exit 1
           fi
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          run_tests=false
+          if [[ "$BRANCH" != main || "$RERUN_TESTS" == true ]]; then
+            run_tests=true
+          fi
+          printf 'sha=%s\nrun_tests=%s\n' "$sha" "$run_tests" >> "$GITHUB_OUTPUT"
 
       - name: Check out the release workflow's gate script
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
@@ -67,10 +73,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ steps.resolve.outputs.sha }}
-          RERUN_TESTS: ${{ inputs.rerun_tests }}
+          RUN_TESTS: ${{ steps.resolve.outputs.run_tests }}
         run: |
           args=()
-          if [[ "$RERUN_TESTS" == true ]]; then
+          if [[ "$RUN_TESTS" == true ]]; then
             args+=(--rerun-tests)
           fi
           uv run --no-project python scripts/check_release_ci.py "$GITHUB_REPOSITORY" "$SHA" "${args[@]}"
@@ -78,8 +84,8 @@ jobs:
   test:
     name: Test (Python ${{ matrix.python-version }})
     needs: [validate-branch]
-    # GitHub prepends success(), so the opt-in tests require successful validation.
-    if: ${{ inputs.rerun_tests }}
+    # GitHub prepends success(), so the tests require successful validation.
+    if: ${{ needs.validate-branch.outputs.run_tests == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -127,7 +133,7 @@ jobs:
     # A job whose need was skipped is itself skipped unless its `if` names a status
     # function, and that holds for every later job too, so each job below states its
     # condition itself (ITL-1188). The build runs only when validation and the license check
-    # succeeded and the opt-in tests passed or were skipped by default. !cancelled()
+    # succeeded and the tests passed when required or were skipped when disabled. !cancelled()
     # keeps a cancelled run from starting it.
     if: >-
       ${{
@@ -135,8 +141,8 @@ jobs:
         && needs.validate-branch.result == 'success'
         && needs.license-check.result == 'success'
         && (
-          (inputs.rerun_tests && needs.test.result == 'success')
-          || (!inputs.rerun_tests && needs.test.result == 'skipped')
+          (needs.validate-branch.outputs.run_tests == 'true' && needs.test.result == 'success')
+          || (needs.validate-branch.outputs.run_tests == 'false' && needs.test.result == 'skipped')
         )
       }}
     runs-on: ubuntu-latest

@@ -420,8 +420,67 @@ def test_release_docs_describe_ci_gate_and_opt_in_rerun() -> None:
         "`postgresql tests (3.x)`",
         "by default",
         "`rerun_tests` is off",
+        "another branch",
+        "always reruns the main suite",
     ):
         assert term in requirements
+
+
+@pytest.mark.parametrize(
+    ("branch", "rerun_tests", "expected"),
+    [
+        ("main", "false", "false"),
+        ("main", "true", "true"),
+        ("hotfix/0.1.x", "false", "true"),
+        ("Main", "false", "true"),
+    ],
+)
+def test_release_resolves_required_test_rerun(
+    tmp_path: Path, branch: str, rerun_tests: str, expected: str
+) -> None:
+    """Exercise the workflow's branch resolution with a synthetic GitHub response."""
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("The release workflow runs Bash")
+    release = (ROOT / ".github/workflows/release.yml").read_text()
+    resolve = release.split("        id: resolve\n", 1)[1].split("\n      - name:", 1)[
+        0
+    ]
+    script = dedent(resolve.split("        run: |\n", 1)[1])
+    stubs = 'jq() { printf "%s" "$BRANCH"; }\ngh() { printf "%040d" 0; }\n'
+    output = tmp_path / "output"
+    _ = subprocess.run(
+        [bash, "-e", "-c", stubs + script],
+        env={
+            **os.environ,
+            "BRANCH": branch,
+            "RERUN_TESTS": rerun_tests,
+            "GITHUB_REPOSITORY": "example/project",
+            "GITHUB_OUTPUT": str(output),
+        },
+        check=True,
+    )
+    assert f"run_tests={expected}" in output.read_text().splitlines()
+
+
+def test_release_test_and_build_use_the_resolved_rerun_requirement() -> None:
+    """Require successful tests when enabled and allow skipping only when disabled."""
+    release = (ROOT / ".github/workflows/release.yml").read_text()
+    validation, jobs = release.split("\n  test:\n", 1)
+    assert "run_tests: ${{ steps.resolve.outputs.run_tests }}" in validation
+    assert "RUN_TESTS: ${{ steps.resolve.outputs.run_tests }}" in validation
+    requirement = "needs.validate-branch.outputs.run_tests"
+    test_job = jobs.split("\n  license-check:\n", 1)[0]
+    assert f"if: ${{{{ {requirement} == 'true' }}}}" in test_job
+
+    build = jobs.split("\n  build:\n", 1)[1].split("    runs-on:", 1)[0]
+    condition = " ".join(build.split("    if: >-\n", 1)[1].split())
+    assert condition == (
+        "${{ !cancelled() && needs.validate-branch.result == 'success' "
+        "&& needs.license-check.result == 'success' && ( "
+        f"({requirement} == 'true' && needs.test.result == 'success') "
+        f"|| ({requirement} == 'false' && needs.test.result == 'skipped') ) }}}}"
+    )
 
 
 def test_profile_artifact_pin_matches_release() -> None:
