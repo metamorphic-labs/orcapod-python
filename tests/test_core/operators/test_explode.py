@@ -1,5 +1,6 @@
 """List expansion with typed values, parallel tokens and independent row identities."""
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -14,12 +15,14 @@ from tests.test_core.operators.several_items import (
     ordered_rows_fingerprint,
 )
 
+from orcapod.channels import Channel
 from orcapod.contexts import get_default_type_converter
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.errors import ExplodeRepeatedTagWarning, InputValidationError
 from orcapod.operators import Batch, Explode, Rejoin
 from orcapod.pipeline import PipelineJob
+from orcapod.protocols.core_protocols import DataProtocol, TagProtocol
 from orcapod.sources import ArrowTableSource, DeltaTableSource
 from orcapod.system_constants import constants
 
@@ -211,6 +214,30 @@ def test_repeated_values_warn_once_across_expanded_tag_columns() -> None:
         assert op(stream).as_table().num_rows == 2
         assert len(async_rows(op, stream)) == 2
     assert len(warnings) == 1
+
+
+@pytest.mark.asyncio
+async def test_row_channel_emits_expansion_before_the_input_ends() -> None:
+    source = make_source(PARALLEL_LISTS)
+    op = Explode("d1", "d2", index_tag="part")
+    upstream: Channel[tuple[TagProtocol, DataProtocol]] = Channel()
+    downstream: Channel[tuple[TagProtocol, DataProtocol]] = Channel()
+    task = asyncio.create_task(
+        op.async_execute(
+            [upstream.reader],
+            downstream.writer,
+            input_pipeline_hashes=[source.pipeline_hash()],
+        )
+    )
+    try:
+        await upstream.writer.send(next(iter(source.iter_data())))
+        output = downstream.reader.__aiter__()
+        first, _ = await asyncio.wait_for(anext(output), timeout=2)
+        second, _ = await asyncio.wait_for(anext(output), timeout=2)
+        assert (first["part"], second["part"]) == (0, 1)
+    finally:
+        await upstream.writer.close()
+        await task
 
 
 @pytest.mark.parametrize("source_role", ["data", "plain_tag", "data_tag"])

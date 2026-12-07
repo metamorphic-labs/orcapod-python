@@ -78,7 +78,13 @@ from orcapod.protocols.core_protocols import (
 )
 from orcapod.types import CacheMode, Condition, col
 from orcapod.utils import arrow_utils
-from tests.test_core.operators.several_items import PARALLEL_LISTS, make_source
+from tests.test_core.operators.several_items import (
+    DATA_TAGS,
+    PARALLEL_LISTS,
+    TAGS_FIRST,
+    Arrangement,
+    make_source,
+)
 
 # The ``semijoin_shared_data_column`` case shares a data column name on purpose; SemiJoin
 # warns that it is not a match key (ITL-1088), which is tested in test_semijoin_tag_keys.
@@ -656,7 +662,11 @@ CASES = [
     Case(
         "explode_tag",
         lambda: Explode("d1", "d2", tag_from="t2"),
-        lambda: (make_source(PARALLEL_LISTS),),
+        lambda: (
+            make_source(
+                PARALLEL_LISTS, Arrangement(PARALLEL_LISTS.tags, TAGS_FIRST, DATA_TAGS)
+            ),
+        ),
     ),
     Case("batch_all", Batch, lambda: (source_a(),)),
     Case("group_by", lambda: GroupBy(["ta"]), lambda: (source_a(),)),
