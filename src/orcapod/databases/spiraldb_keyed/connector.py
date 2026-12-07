@@ -1081,6 +1081,7 @@ class SpiralDBTable:
         limit: int | None = None,
         asof: int | None = None,
         columns: Sequence[str] | None = None,
+        _include_filter_columns: bool = True,
     ) -> Iterator[pa.RecordBatch]:
         """Yield prepared Arrow batches from this resolved table in key order.
 
@@ -1092,6 +1093,8 @@ class SpiralDBTable:
             columns: The columns to read; ``None`` reads every column. Each batch
                 holds them in the snapshot's order. The columns of ``where`` are
                 scanned too, and removed after any comparison made here (ITL-1776).
+            _include_filter_columns: Keep all filter columns in a projected SDK read.
+                A count reads only its projection and columns needed for local checks.
 
         Raises:
             ValueError: If ``where`` holds anything else, or a range of a column whose
@@ -1116,13 +1119,6 @@ class SpiralDBTable:
             for term in terms
             if term.operator != "is_in" or term.column not in handled
         ]
-        wanted: list[str] | None = None
-        scanned: list[str] | None = None
-        if columns is not None:
-            needed = set(columns) | {t.column for t in terms}
-            wanted = [n for n in reading.found.names if n in set(columns)]
-            scanned = [n for n in reading.found.names if n in needed]
-            reading = reading.projected(scanned)
         predicates: list[Any] = []
         membership_budget = max(0, _MAX_SCAN_COMPARISONS - 2 * len(terms))
         pushed_comparisons = sum(term.operator != "is_in" for term in terms)
@@ -1183,6 +1179,16 @@ class SpiralDBTable:
             pushed_comparisons += 2
         predicate = _balanced_predicate(predicates, sp.and_)
         has_local = bool(local or local_memberships)
+        wanted: list[str] | None = None
+        scanned: list[str] | None = None
+        if columns is not None:
+            keep = set(columns)
+            needed = keep | {column for column, _ in (*local, *local_memberships)}
+            if _include_filter_columns:
+                needed.update(term.column for term in terms)
+            wanted = [name for name in reading.found.names if name in keep]
+            scanned = [name for name in reading.found.names if name in needed]
+            reading = reading.projected(scanned)
         with connector._service_call("read", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
             reader = table.scan(
                 scanned,
@@ -1214,20 +1220,37 @@ class SpiralDBTable:
         finally:
             reader.close()
 
-    def count_rows(self, *, asof: int | None = None, at_most: int | None = None) -> int:
-        """Count the table's rows by reading one key column.
+    def count_rows(
+        self,
+        *,
+        asof: int | None = None,
+        at_most: int | None = None,
+        where: Condition | None = None,
+    ) -> int:
+        """Count rows using a projection of one key column.
 
-        SpiralDB offers no count of a keyed table, so this reads every key, or the first
-        ``at_most``. A version never changes, so what was counted is remembered by the
-        connector and those that share its client.
+        The unrestricted count is remembered by version. Restricted counts use
+        the same scan as a read and are kept out of the shared count cache.
 
         Args:
             asof: Count this version; ``None`` for the version of the lookup.
             at_most: Stop at this many rows; ``None`` counts them all.
+            where: Count the rows matching this condition.
 
         Returns:
             The number of rows, or ``at_most`` when there are at least that many.
         """
+        if where is not None and not where.is_empty:
+            return sum(
+                batch.num_rows
+                for batch in self.scan_batches(
+                    asof=asof,
+                    limit=at_most,
+                    where=where,
+                    columns=self.key_columns[:1],
+                    _include_filter_columns=False,
+                )
+            )
         connector = self._connector
         table = self._at(asof)
         # Refuses what a read would: a schema table that is not complete.

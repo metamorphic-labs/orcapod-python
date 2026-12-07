@@ -121,9 +121,8 @@ class _Head(NamedTuple):
         rows_read: Whether rows were read at all.
         total_rows: The rows the source reads or, as an estimate, the table's row count;
             ``None`` when it is above the bound that was counted.
-        total_is_estimate: Whether ``total_rows`` is the table's row count rather than
-            that of the rows the source reads.
-        counted_to: With no ``total_rows``, the rows the table has at least.
+        total_is_estimate: Whether the preview reports an approximate or unknown total.
+        counted_to: With no ``total_rows``, the lower bound for the count.
     """
 
     rows: "pa.Table"
@@ -1421,8 +1420,8 @@ class SpiralDBTableSource(RootSource):
         At most ``n`` rows are read (fewer when the source's ``limit`` is smaller), with
         ``where`` and the pinned version applied and ``max_rows`` not, so a table of any
         size can be looked at. When these are not all the rows the source reads, the
-        size is the table's row count, counted from its keys up to ``max_rows`` (at most
-        100,000) rows; above that it is unknown.
+        size is counted up to ``max_rows`` (at most 100,000) rows. A restricted source
+        counts matching rows. Above the counting bound the total is unknown.
 
         Args:
             n: The most rows to read.
@@ -1432,7 +1431,8 @@ class SpiralDBTableSource(RootSource):
         if not self._preview_reads_rows:
             schema_only = self._stream.as_table(columns=columns, all_info=all_info)
             bound, total = self._bounded_count(PREVIEW_ROWS)
-            return _Head(schema_only, False, total, True, bound)
+            estimated = self._condition.is_empty or total is None
+            return _Head(schema_only, False, total, estimated, bound)
         limit = self._limit
         head_limit = n if limit is None else min(n, limit)
         asof = self._asof
@@ -1448,12 +1448,13 @@ class SpiralDBTableSource(RootSource):
         if limit is not None and self._condition.is_empty:
             total = limit if total is None and limit <= bound else total
             total = None if total is None else min(limit, total)
-        return _Head(rows, True, total, True, bound)
+        estimated = self._condition.is_empty or total is None
+        return _Head(rows, True, total, estimated, bound)
 
     def _bounded_count(
         self, shown: int, table: SpiralDBTable | None = None
     ) -> tuple[int, int | None]:
-        """Return how far the table's rows were counted for a preview, and their number,
+        """Return how far matching rows were counted for a preview, and their number,
         or ``None`` when there are more.
 
         A preview counts at most ``DEFAULT_MAX_ROWS`` keys: never every key of a table of
@@ -1468,7 +1469,11 @@ class SpiralDBTableSource(RootSource):
         allowed = min(self._max_rows or DEFAULT_MAX_ROWS, DEFAULT_MAX_ROWS)
         bound = max(allowed, shown)
         handle = self._pinned_table() if table is None else table
-        total = handle.count_rows(asof=self._asof, at_most=bound + 1)
+        where = None if self._condition.is_empty else self._condition
+        at_most = bound + 1
+        if where is not None and self._limit is not None:
+            at_most = min(at_most, self._limit)
+        total = handle.count_rows(asof=self._asof, at_most=at_most, where=where)
         return bound, (None if total > bound else total)
 
     def _head_note(self, head: "_Head", sorted_by_tags: bool = False) -> str:
@@ -1478,6 +1483,7 @@ class SpiralDBTableSource(RootSource):
         rows of the table in tag order, and the words say so.
         """
         shown = head.rows.num_rows
+        restricted = not self._condition.is_empty
         total = (
             (
                 f"at least {head.counted_to:,}"
@@ -1485,21 +1491,25 @@ class SpiralDBTableSource(RootSource):
                 else f"more than {head.counted_to:,}"
             )
             if head.total_rows is None
-            else f"about {head.total_rows:,}"
+            else f"{head.total_rows:,}"
         )
+        if head.total_rows is not None and head.total_is_estimate:
+            total = f"about {total}"
         if not head.rows_read:
+            if restricted:
+                return f"rows not read; {total} matching rows"
             return f"rows not read; the table has {total} rows"
-        if not head.total_is_estimate:
+        if not head.total_is_estimate and shown == head.total_rows:
             all_rows = f"all {shown:,} row{'' if shown == 1 else 's'}"
             return f"{all_rows}, sorted by tags" if sorted_by_tags else all_rows
-        if not self._condition.is_empty:
+        if restricted:
             condition = self._condition.text()
             read = (
-                f"{shown:,} matching rows read, sorted by tags"
+                f"{shown:,} of {total} matching rows read, sorted by tags"
                 if sorted_by_tags
-                else f"first {shown:,} matching rows"
+                else f"first {shown:,} of {total} matching rows"
             )
-            return f"{read} (where {condition}); the table has {total} rows"
+            return f"{read} (where {condition})"
         if sorted_by_tags:
             return f"{shown:,} rows read, sorted by tags, of {total}"
         return f"first {shown:,} rows of {total}"
@@ -1515,9 +1525,9 @@ class SpiralDBTableSource(RootSource):
 
         At most ``n`` rows are read (fewer when the source's ``limit`` is smaller), with
         ``where`` and the pinned version applied and ``max_rows`` not, so a table of any
-        size can be looked at. The total is exact when these are all the rows the
-        source reads, else the table's row count (an estimate of what is read), unknown
-        above the bound that is counted. The notebook
+        size can be looked at. A restricted preview reports the matching count when
+        it fits within the counting bound. An unrestricted preview uses the table's
+        row count when it needs to estimate the total. The notebook
         preview is this head. See ``StreamBase.head``.
         """
         check_head_size(n)
@@ -1531,7 +1541,7 @@ class SpiralDBTableSource(RootSource):
             return dataclasses.replace(
                 empty,
                 total_rows=head.total_rows,
-                total_is_estimate=True,
+                total_is_estimate=head.total_is_estimate,
                 description=self._head_note(head),
             )
         return StreamView.of_rows(

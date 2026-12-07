@@ -153,6 +153,19 @@ def test_live_source_ranges_match_the_filter(
     _assert_live_range(seeded_table, _TABLE, condition, monkeypatch)
 
 
+def test_live_restricted_preview_counts_matching_rows(seeded_table: Any) -> None:
+    """A preview larger than its display counts only the matching key interval."""
+    source = SpiralDBTableSource(
+        _PROJECT, _TABLE, asof=int(seeded_table.version_id), tag_only_columns=True
+    ).where(col("tick") >= -9, col("tick") < 5, region="x", stream=-3)
+
+    head = source.head(10)
+    assert head.table.num_rows == 10
+    assert head.total_rows == 12
+    assert not head.total_is_estimate
+    assert "first 10 of 12 matching rows" in head.header()
+
+
 def _assert_live_range(
     seeded_table: Any,
     name: str,
