@@ -21,7 +21,7 @@ import os
 import warnings
 from pathlib import Path
 from collections.abc import Iterator
-from typing import Any, Never
+from typing import Any, Never, cast
 
 import pyarrow as pa
 import pytest
@@ -810,6 +810,46 @@ def test_a_projected_scan_filters_on_a_column_it_does_not_return(limit: int | No
 def _entry_scans() -> list[fake_spiral_sdk.ScanRecord]:
     """The scans that read entries: those with key ranges."""
     return [record for record in fake_spiral_sdk.count_log if record.key_ranges]
+
+
+@pytest.mark.parametrize(
+    "batched", [False, True], ids=["single-scan", "batch-prefetch"]
+)
+def test_entry_scans_use_full_key_point_ranges(
+    stored: dict[str, pa.StructArray], batched: bool
+) -> None:
+    """Scan and prefetch entries whose keys share a prefix but have different times."""
+    rows = _table(_source())
+    entries = _entries(rows, "vector")[: 2 if batched else 1]
+    fake_spiral_sdk.count_log.clear()
+
+    if batched:
+        SpiralDBEntry.prefetch(entries)
+    else:
+        payload = cast(fake_spiral_sdk.FakeScan, entries[0].scan()).to_table()
+        assert payload.column("vector")[0] == stored["vector"][0]
+
+    (scan,) = _entry_scans()
+    times = rows.column("time").cast(pa.int64())
+    time_type = pa.timestamp("us", tz="UTC")
+    bounds = [
+        fake_spiral_sdk.FakeKeyBound(
+            (
+                fake_spiral_sdk.literal("u1", pa.string()),
+                fake_spiral_sdk.literal(times[i].as_py(), time_type),
+            ),
+            inclusive=True,
+        )
+        for i in range(len(entries))
+    ]
+    assert scan.key_ranges == [fake_spiral_sdk.FakeKeyRange(b, b) for b in bounds]
+
+    if batched:
+        for i, entry in enumerate(entries):
+            payload = entry.read()
+            assert payload.column("vector")[0] == stored["vector"][i]
+            assert entry.content_hash() == entry_content_hash(payload)
+        assert _entry_scans() == [scan]
 
 
 def _write_row(unit: str, time: datetime.datetime) -> None:
