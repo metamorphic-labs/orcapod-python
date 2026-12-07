@@ -401,12 +401,85 @@ def test_ci_command_blocks_match() -> None:
     assert blocks[0] == blocks[1]
 
 
-def test_release_docs_require_full_ci_in_both_modes() -> None:
-    """Document that rerunning tests still requires successful prior full CI."""
+def test_release_docs_describe_ci_gate_and_opt_in_rerun() -> None:
+    """Keep the exact-commit gate and rerun default visible in the release guide."""
     release_docs = (ROOT / "RELEASING.md").read_text()
-    assert (
-        "both modes require successful full runs from a push or manual dispatch at the exact release sha"
-        in " ".join(release_docs.lower().split())
+    release_ci = release_docs.split("\n## Release CI gate", 1)[1].split("\n## ", 1)[0]
+    requirements = " ".join(release_ci.lower().split())
+    for term in (
+        "exact release sha",
+        "push",
+        "manual workflow dispatch",
+        "latest attempt",
+        "successful jobs",
+        "3.11",
+        "3.12",
+        "3.13",
+        "`tests (3.x)`",
+        "`specification tests (3.x)`",
+        "`postgresql tests (3.x)`",
+        "by default",
+        "`rerun_tests` is off",
+        "another branch",
+        "always reruns the main suite",
+    ):
+        assert term in requirements
+
+
+@pytest.mark.parametrize(
+    ("branch", "rerun_tests", "expected"),
+    [
+        ("main", "false", "false"),
+        ("main", "true", "true"),
+        ("hotfix/0.1.x", "false", "true"),
+        ("Main", "false", "true"),
+    ],
+)
+def test_release_resolves_required_test_rerun(
+    tmp_path: Path, branch: str, rerun_tests: str, expected: str
+) -> None:
+    """Exercise the workflow's branch resolution with a synthetic GitHub response."""
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("The release workflow runs Bash")
+    release = (ROOT / ".github/workflows/release.yml").read_text()
+    resolve = release.split("        id: resolve\n", 1)[1].split("\n      - name:", 1)[
+        0
+    ]
+    script = dedent(resolve.split("        run: |\n", 1)[1])
+    stubs = 'jq() { printf "%s" "$BRANCH"; }\ngh() { printf "%040d" 0; }\n'
+    output = tmp_path / "output"
+    _ = subprocess.run(
+        [bash, "-e", "-c", stubs + script],
+        env={
+            **os.environ,
+            "BRANCH": branch,
+            "RERUN_TESTS": rerun_tests,
+            "GITHUB_REPOSITORY": "example/project",
+            "GITHUB_OUTPUT": str(output),
+        },
+        check=True,
+    )
+    assert f"run_tests={expected}" in output.read_text().splitlines()
+
+
+def test_release_test_and_build_use_the_resolved_rerun_requirement() -> None:
+    """Require successful tests when enabled and allow skipping only when disabled."""
+    release = (ROOT / ".github/workflows/release.yml").read_text()
+    validation, jobs = release.split("\n  test:\n", 1)
+    assert "run_tests: ${{ steps.resolve.outputs.run_tests }}" in validation
+    assert "RUN_TESTS: ${{ steps.resolve.outputs.run_tests }}" in validation
+    requirement = "needs.validate-branch.outputs.run_tests"
+    test_job = jobs.split("\n  license-check:\n", 1)[0]
+    assert f"if: ${{{{ {requirement} == 'true' }}}}" in test_job
+
+    build = jobs.split("\n  build:\n", 1)[1].split("    runs-on:", 1)[0]
+    condition = " ".join(build.split("    if: >-\n", 1)[1].split())
+    assert condition == (
+        "${{ !cancelled() && needs.validate-branch.result == 'success' "
+        "&& needs.license-check.result == 'success' && ( "
+        f"({requirement} == 'true' && needs.test.result == 'success') "
+        f"|| ({requirement} == 'false' && needs.test.result == 'skipped') ) }}}}"
     )
 
 
