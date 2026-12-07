@@ -14,11 +14,11 @@ stream.explode(*columns, index_tag=None, tag_from=None, label=None)
 ```
 
 This API is provisional and likely to change. Pass one or more list-valued user column
-names positionally. The constructor stores unique names in sorted order. `index_tag`
-and `tag_from` are mutually exclusive. With neither argument, validation requires a
-positional column that is already a list-valued tag. The constructor accepts the usual
-`UnaryOperator` options. The stream method binds the operator with the same `label`
-convention as `batch` and `tag_by`.
+names positionally, or use `tag_from` alone. The constructor stores unique names in sorted
+order. `index_tag` and `tag_from` are mutually exclusive. With neither argument, validation
+requires a positional column that is already a list-valued tag. The constructor accepts
+the usual `UnaryOperator` options. The stream method binds the operator with the same
+`label` convention as `batch` and `tag_by`.
 
 | Call | Resulting tag |
 | --- | --- |
@@ -46,10 +46,11 @@ classification references.
   `dict` encoding, set-valued logical types and unrelated extensions with list-shaped
   storage. A genuine list of structs can carry each struct through as one opaque value.
 - For a plain Arrow list, use its declared child type for the output field. Expanded
-  fields are non-nullable because expansion rejects null elements. Unchanged fields and
-  nested child fields retain their declared nullability. Reuse the normal large-type
-  normalization at the stream boundary. In particular, narrow numbers, fixed-size binary,
-  and temporal values keep their exact types and bits.
+  fields are non-nullable because expansion rejects null elements. An Arrow null-typed
+  element field stays nullable, including in preview and empty expansions. Unchanged
+  fields and nested child fields retain their declared nullability. Reuse the normal
+  large-type normalization at the stream boundary. In particular, narrow numbers,
+  fixed-size binary, and temporal values keep their exact types and bits.
 - For a registered logical list, resolve the element annotation through the input data
   context's converter, as `Index` does. Flatten its Arrow storage and restore the resolved
   logical extension around the flattened storage. An unresolvable logical element

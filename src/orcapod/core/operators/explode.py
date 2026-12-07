@@ -80,7 +80,8 @@ class Explode(UnaryOperator):
     This API is provisional and likely to change. Each selected column keeps its
     role. Expand a list-valued tag or give ``index_tag`` or ``tag_from``. Empty
     lists emit zero rows. Null lists, unequal lengths and null elements raise
-    ``InputValidationError``.
+    ``InputValidationError``. Provenance tracing does not yet pass through
+    ``Explode``, including for unchanged columns.
 
     Args:
         *columns: List columns to expand. ``tag_from`` also selects its column.
@@ -309,60 +310,83 @@ class Explode(UnaryOperator):
         )
 
     def _parent_lengths(
-        self, selected: dict[str, pa.Array[Any]], table: pa.Table, tags: Sequence[str]
+        self,
+        selected: dict[str, pa.Array[Any]],
+        expanded: dict[str, pa.Array[Any]],
+        table: pa.Table,
+        tags: Sequence[str],
     ) -> list[int]:
-        """Validate each row's parallel list shape and return its member count."""
+        """Validate each parent before scanning it for repeats."""
         names = tuple(selected)
+        nullable = {
+            name: values for name, values in expanded.items() if values.null_count
+        }
+        expanded_tags = {
+            name: expanded[name] for name in self._expanded_tags(tags, expanded)
+        }
         lengths: list[int] = []
+        offset = 0
         for row, sizes in enumerate(
             zip(*map(_lengths, selected.values()), strict=True)
         ):
-            if None in sizes:
-                missing = [
-                    name
-                    for name, size in zip(names, sizes, strict=True)
-                    if size is None
-                ]
-                raise InputValidationError(
-                    f"{EXPLODE_NAME}: columns {missing} have a null list in input row {row}"
-                )
-            size = sizes[0]
-            assert size is not None
-            if any(other != size for other in sizes[1:]):
-                detail = ", ".join(
-                    f"{name!r}={count}"
-                    for name, count in zip(names, sizes, strict=True)
-                )
+            try:
+                if None in sizes:
+                    missing = [
+                        name
+                        for name, size in zip(names, sizes, strict=True)
+                        if size is None
+                    ]
+                    raise InputValidationError(f"columns {missing} have a null list")
+                size = sizes[0]
+                assert size is not None
+                if any(other != size for other in sizes[1:]):
+                    detail = ", ".join(
+                        f"{name!r}={count}"
+                        for name, count in zip(names, sizes, strict=True)
+                    )
+                    raise InputValidationError(f"list lengths differ ({detail})")
+                for name, values in nullable.items():
+                    elements = values.slice(offset, size)
+                    if elements.null_count:
+                        position = next(
+                            i
+                            for i, element in enumerate(elements)
+                            if not element.is_valid
+                        )
+                        raise InputValidationError(
+                            f"column {name!r} has a null element at position {position}"
+                        )
+            except InputValidationError as error:
+                # The parent tags give the same context for every channel cut.
                 row_tags = {name: table.column(name)[row].as_py() for name in tags}
                 raise InputValidationError(
-                    f"{EXPLODE_NAME}: list lengths differ in input row {row} ({detail}), tags {row_tags!r}"
-                )
+                    f"{EXPLODE_NAME}: {error}, input row tags {row_tags!r}"
+                ) from None
+            self._check_tag_elements(expanded_tags, offset, size)
             lengths.append(size)
+            offset += size
         return lengths
 
     def _check_tag_elements(
-        self, tags: dict[str, pa.Array[Any]], lengths: list[int]
+        self, tags: dict[str, pa.Array[Any]], offset: int, length: int
     ) -> None:
-        """Warn for the first repeated key, scanning rows then column names."""
-        if not tags or self._warned_tags:
+        """Warn for the first repeated key in a validated parent."""
+        if self._warned_tags:
             return
-        offset = 0
-        for length in lengths:
-            for name, values in tags.items():
-                positions: dict[object, int] = {}
-                for position, scalar in enumerate(values.slice(offset, length)):
-                    key = frozen_scalar(scalar)
-                    previous = positions.setdefault(key, position)
-                    if previous != position:
-                        warnings.warn(
-                            f"{EXPLODE_NAME}: tag column {name!r} repeats a value within one "
-                            f"parent at positions {previous} and {position}; both elements are emitted",
-                            ExplodeRepeatedTagWarning,
-                            stacklevel=outside_orcapod_stacklevel(),
-                        )
-                        self._warned_tags.add(name)
-                        return
-            offset += length
+        for name, values in tags.items():
+            positions: dict[object, int] = {}
+            for position, scalar in enumerate(values.slice(offset, length)):
+                key = frozen_scalar(scalar)
+                previous = positions.setdefault(key, position)
+                if previous != position:
+                    warnings.warn(
+                        f"{EXPLODE_NAME}: tag column {name!r} repeats a value within one "
+                        f"parent at positions {previous} and {position}; both elements are emitted",
+                        ExplodeRepeatedTagWarning,
+                        stacklevel=outside_orcapod_stacklevel(),
+                    )
+                    self._warned_tags.add(name)
+                    return
 
     @staticmethod
     def _source_tokens(
@@ -412,23 +436,12 @@ class Explode(UnaryOperator):
         selected = {
             name: values_of(table.column(name).combine_chunks()) for name in projection
         }
-        lengths = self._parent_lengths(selected, table, tags)
+        # Each validated parent occupies the same slice in every flattened column.
+        expanded = {name: _flatten(array) for name, array in selected.items()}
+        lengths = self._parent_lengths(selected, expanded, table, tags)
         indices = np.repeat(np.arange(table.num_rows, dtype=np.int64), lengths)
         parents = pa.array(indices, type=pa.int64())
         positions = [position for size in lengths for position in range(size)]
-        expanded = {name: _flatten(array) for name, array in selected.items()}
-        for name, values in expanded.items():
-            if values.null_count:
-                index = next(i for i, value in enumerate(values) if not value.is_valid)
-                raise InputValidationError(
-                    f"{EXPLODE_NAME}: column {name!r} has a null element at position "
-                    f"{positions[index]} in input row {indices[index]}"
-                )
-        self._check_tag_elements(
-            {name: expanded[name] for name in self._expanded_tags(tags, expanded)},
-            lengths,
-        )
-
         projected_columns = {
             field.name: (field, tokens)
             for field, tokens in self._source_tokens(

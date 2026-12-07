@@ -16,7 +16,7 @@ import pyarrow as pa
 import pytest
 
 from orcapod import PipelineJob, function_pod
-from orcapod.databases import DeltaTableDatabase
+from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.errors import ProvenanceInconsistencyError
 from orcapod.operators import Batch, Filter, GroupBy, Join, SelectDataColumns
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
@@ -24,6 +24,33 @@ from orcapod.sources import ArrowTableSource
 from orcapod.types import Highlight, SourceCell, col
 
 pytestmark = pytest.mark.filterwarnings("ignore::Warning")
+
+
+@pytest.mark.parametrize("column", ["value", "note"], ids=["expanded", "unchanged"])
+def test_trace_through_explode_is_unavailable(column: str) -> None:
+    source = ArrowTableSource(
+        pa.table(
+            {
+                "group": ["a", "b"],
+                "site": [1, 2],
+                "value": [[11, 12], [31, 32]],
+                "weight": [[1, 2], [3, 4]],
+                "note": ["left", "right"],
+            }
+        ),
+        tag_columns=["group", "site"],
+        tag_only_columns=True,
+    )
+    job = PipelineJob(name="expand", database=InMemoryArrowDatabase())
+    with job:
+        _ = source.explode("value", "weight", index_tag="i", label="expanded")
+    job.run()
+
+    trace = job.nodes["expanded"].trace({"group": "a", "site": 1, "i": 0}, column)
+    assert trace.matched == 1
+    assert trace.status == "unavailable"
+    assert not trace.source_cells()
+
 
 # (unit, session, subject) tags, out of name order; data (depth_um, n_spikes).
 UNITS = [

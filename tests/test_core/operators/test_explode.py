@@ -1,6 +1,7 @@
 """List expansion with typed values, parallel tokens and independent row identities."""
 
 import asyncio
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +26,7 @@ from orcapod.databases import InMemoryArrowDatabase
 from orcapod.errors import ExplodeRepeatedTagWarning, InputValidationError
 from orcapod.operators import Batch, Explode, Rejoin
 from orcapod.pipeline import PipelineJob
-from orcapod.protocols.core_protocols import DataProtocol, TagProtocol
+from orcapod.protocols.core_protocols import DataProtocol, StreamProtocol, TagProtocol
 from orcapod.sources import ArrowTableSource, DeltaTableSource
 from orcapod.system_constants import constants
 
@@ -295,6 +296,67 @@ def test_repeated_tag_warning_is_independent_of_batch_cuts() -> None:
             result = run_on_channels(Explode("b", "x", "a", "w"), [stream], sizes)
             assert result.as_table().num_rows == 6
         assert [str(w.message) for w in batches] == [str(sync[0].message)]
+
+
+@pytest.mark.parametrize(
+    ("invalid_values", "error"),
+    [
+        (None, "null list"),
+        ([5], "list lengths differ"),
+        ([5, None], "null element at position 1"),
+    ],
+)
+@pytest.mark.parametrize("first_parent_repeats", [True, False])
+def test_repeated_tag_warning_before_invalid_parent_is_independent_of_batch_cuts(
+    invalid_values: list[int | None] | None, error: str, first_parent_repeats: bool
+) -> None:
+    table = pa.table(
+        {
+            "group": ["valid", "invalid", "later"],
+            "tag": [[1, 1 if first_parent_repeats else 0], [2, 2], [3, 4]],
+            "value": [[3, 4], invalid_values, [7]],
+        }
+    )
+    stream = ArrowTableStream(table, tag_columns=["group", "tag"])
+    repeated = ArrowTableStream(
+        pa.table({"group": ["valid"], "tag": [[1, 1]], "value": [[3, 4]]}),
+        tag_columns=["group", "tag"],
+    )
+    errors = []
+    messages = []
+    for route in ("sync", "row", "whole-batch", "one-row-batches"):
+        op = Explode("tag", "value")
+
+        def count_rows(source: StreamProtocol) -> int:
+            if route == "sync":
+                return op(source).as_table().num_rows
+            if route == "row":
+                return len(async_rows(op, source))
+            sizes = (3,) if route == "whole-batch" else (1,)
+            return run_on_channels(op, [source], sizes).as_table().num_rows
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ExplodeRepeatedTagWarning)
+            with pytest.raises(InputValidationError, match=error) as exc:
+                count_rows(stream)
+        errors.append(str(exc.value))
+        messages.append(
+            [str(w.message) for w in caught if w.category is ExplodeRepeatedTagWarning]
+        )
+        if first_parent_repeats:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", ExplodeRepeatedTagWarning)
+                assert count_rows(repeated) == 2
+        else:
+            with pytest.warns(
+                ExplodeRepeatedTagWarning, match="tag column 'tag'"
+            ) as retry:
+                assert count_rows(repeated) == 2
+            assert len(retry) == 1
+
+    assert len(set(errors)) == 1
+    assert len(messages[0]) == int(first_parent_repeats)
+    assert messages == [messages[0]] * 4
 
 
 @pytest.mark.asyncio

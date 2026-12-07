@@ -592,9 +592,10 @@ assert same.content_hash() == grouped.content_hash()
 ### Explode
 
 `Explode` expands parallel lists into one row per element. This API is provisional and
-likely to change. Pass the list column names as positional arguments. Expand a
-list-valued tag or choose a new index tag or a list column whose elements will be the
-tag. Columns outside the expansion repeat unchanged on every output row.
+likely to change. Select list columns by passing their names as positional arguments or
+use `tag_from` alone. Expand a list-valued tag or choose a new index tag or a list column
+whose elements will be the tag. Columns outside the expansion repeat unchanged on every
+output row.
 
 ```python
 import pyarrow as pa
@@ -634,6 +635,9 @@ preserves the Arrow element type. An expanded data element carries its correspon
 or its parent token with `[i]` appended for a scalar string token. The system record ID
 also gains `[i]`, so two expansions of one upstream can match the same positions in
 `Rejoin`. `Explode` is [provisional](#provisional-operators).
+
+[Provenance tracing](provenance.md) does not yet pass through `Explode`, including for
+unchanged columns.
 
 ### Column selection
 
