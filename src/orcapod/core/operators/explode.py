@@ -40,7 +40,9 @@ def _element_field(
     if isinstance(kind, pa.BaseExtensionType):
         annotation = converter.arrow_type_to_python_type(kind)
         if get_origin(annotation) is list:
-            resolved = converter.get_logical_type(cast("type", annotation))
+            resolved = converter.get_logical_type_by_arrow_extension_name(
+                kind.extension_name
+            )
             if isinstance(resolved, ListLogicalType):
                 logical = resolved
                 kind = kind.storage_type
@@ -52,10 +54,11 @@ def _element_field(
         )
     child = kind.value_field
     if logical is not None:
-        element_type = converter.python_type_to_arrow_type(logical.index_element())
+        element = logical.element_logical_type
         if (
-            not isinstance(element_type, pa.BaseExtensionType)
-            or element_type.storage_type != child.type
+            element is None
+            or (element_type := element.get_arrow_extension_type()).storage_type
+            != child.type
         ):
             raise InputValidationError(
                 f"{EXPLODE_NAME}: cannot resolve the logical list element of column {field.name!r}"

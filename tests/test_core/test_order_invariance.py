@@ -449,6 +449,12 @@ OPERATOR_CASES: dict[str, tuple[OperatorCase, ...]] = {
             ("d1", "d2"),
             inputs=(PARALLEL_LISTS,),
         ),
+        OperatorCase(
+            "explode_promoted_data_tag",
+            lambda names: Explode(*names, tag_from="d2"),
+            ("d1", "t2"),
+            inputs=(PARALLEL_LISTS,),
+        ),
     ),
     "GroupBy": (
         OperatorCase("group_by_t1_t2", _names(GroupBy), ("t1", "t2")),

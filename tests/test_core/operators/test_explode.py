@@ -5,6 +5,7 @@ import warnings
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pyarrow as pa
 import pytest
 from deltalake import write_deltalake
@@ -90,7 +91,7 @@ def test_empty_parent_emits_no_rows_and_keeps_the_next_parents_exact_bits() -> N
             {
                 "group": ["empty", "present"],
                 "site": [1, 2],
-                "times": pa.array([[], [1, 2]], timestamps),
+                "times": pa.array([[], [2, 1]], timestamps),
                 "values": [[], [5, 7]],
             }
         ),
@@ -100,11 +101,16 @@ def test_empty_parent_emits_no_rows_and_keeps_the_next_parents_exact_bits() -> N
     op = Explode("times", "values", tag_from="times")
     table = op(stream).as_table()
     assert table["group"].to_pylist() == ["present", "present"]
-    assert table["times"].cast(pa.int64()).to_pylist() == [1, 2]
+    assert table["times"].cast(pa.int64()).to_pylist() == [2, 1]
     assert table.schema.field("times") == pa.field(
         "times", pa.time64("ns"), nullable=False
     )
-    assert ordered_rows_fingerprint(async_rows(op, stream)) == ordered_rows_fingerprint(
+    rows = async_rows(op, stream)
+    assert [tag.as_table()["times"].cast(pa.int64())[0].as_py() for tag, _ in rows] == [
+        2,
+        1,
+    ]
+    assert ordered_rows_fingerprint(rows) == ordered_rows_fingerprint(
         list(op(stream).iter_data())
     )
 
@@ -146,6 +152,8 @@ def test_schema_prediction_does_not_read_input_values(
         pytest.fail("Schema prediction tried to read input")
 
     monkeypatch.setattr(stream, "as_table", unexpected_read)
+    monkeypatch.setattr(ArrowTableStream, "iter_data", unexpected_read)
+    monkeypatch.setattr(ArrowTableStream, "open_channel", unexpected_read)
     predicted = op(stream).output_schema()
     assert predicted[0]["part"] is int
     assert predicted[1]["first"] is int
@@ -510,9 +518,13 @@ async def test_row_channel_emits_expansion_before_the_input_ends() -> None:
         first, _ = await asyncio.wait_for(anext(output), timeout=2)
         second, _ = await asyncio.wait_for(anext(output), timeout=2)
         assert (first["part"], second["part"]) == (0, 1)
-    finally:
+    except BaseException:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+    else:
         await upstream.writer.close()
-        await task
+        await asyncio.wait_for(task, timeout=2)
 
 
 @pytest.mark.parametrize("source_role", ["data", "plain_tag", "data_tag"])
@@ -601,6 +613,50 @@ def test_logical_element_and_empty_result_keep_their_types() -> None:
         stream.as_table().slice(0, 0), tag_columns=["group", "site"]
     )
     assert op(empty).as_table().schema == out.schema
+
+
+def test_list_of_sets_preserves_the_exact_set_type() -> None:
+    converter = get_default_type_converter()
+    outer = converter.python_type_to_arrow_type(list[set[np.int8]])
+    inner = converter.python_type_to_arrow_type(set[np.int8])
+    assert isinstance(outer, pa.ExtensionType)
+    assert isinstance(inner, pa.ExtensionType)
+    assert inner.storage_type == pa.large_list(pa.int8())
+    values = outer.wrap_array(pa.array([[[1, 3], []]], outer.storage_type))
+    stream = _raw(values=values, flags=[[True, False]])
+    op = Explode("values", "flags", index_tag="part")
+    expanded = op(stream)
+    expected_field = pa.field("values", inner, nullable=False)
+
+    empty = typed_zero_row_table(expanded)
+    assert empty is not None and empty.num_rows == 0
+    assert empty.schema.field("values") == expected_field
+    preview = expanded.head().table
+    assert preview.num_rows == 0
+    assert preview.schema.field("values") == expected_field
+    assert expanded.output_schema()[1]["values"] == set[int]
+
+    table = expanded.as_table()
+    assert table.schema.field("values") == expected_field
+    assert table["values"].to_pylist() == [[1, 3], []]
+    rows = async_rows(op, stream)
+    assert [data["values"] for _, data in rows] == [{1, 3}, set()]
+    for _, data in rows:
+        assert data.as_table().schema.field("values") == expected_field
+    batch = run_on_channels(op, [stream], (1,)).as_table()
+    assert batch.select(table.column_names).equals(table)
+
+
+def test_outer_set_is_refused() -> None:
+    kind = get_default_type_converter().python_type_to_arrow_type(set[int])
+    assert isinstance(kind, pa.ExtensionType)
+    values = kind.wrap_array(pa.array([[1, 2]], kind.storage_type))
+    stream = _raw(values=values, flags=[[True, False]])
+    op = Explode("values", "flags", index_tag="part")
+    with pytest.raises(InputValidationError, match="'values' must be a list column"):
+        op(stream)
+    with pytest.raises(InputValidationError, match="'values' must be a list column"):
+        async_rows(op, stream)
 
 
 def test_nested_logical_values_keep_the_inner_source_info_list() -> None:
