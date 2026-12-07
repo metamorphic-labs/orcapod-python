@@ -4797,7 +4797,9 @@ def test_record_write_failure_recovery_reuses_fetched_output_hashes(
                     raise RuntimeError("cleanup node-end observer failed")
 
     if asynchronous:
-        fourth_queued = asyncio.Event()
+        result_arrived = [asyncio.Event() for _ in row_ids]
+        batch_selected = asyncio.Event()
+        result_writer: _ChannelWriter[_ChannelRow] | None = None
         execute = FunctionJobNode.async_execute
 
         class TraceWriter:
@@ -4823,24 +4825,43 @@ def test_record_write_failure_recovery_reuses_fetched_output_hashes(
 
         send = _ChannelWriter.send
 
-        async def mark_fourth_queued(self: Any, item: Any) -> None:
-            """Signal when the fourth output is in the actual result channel."""
-            await send(self, item)
+        async def reverse_results(self: _ChannelWriter[_ChannelRow], item: Any) -> None:
+            """Publish results in reverse input order and keep their channel open."""
+            nonlocal result_writer
             if isinstance(item, tuple) and len(item) == 2:
                 tag, data = item
-                if tag.as_dict().get("id") == 3 and "ref" in data:
-                    fourth_queued.set()
+                if "ref" in data:
+                    result_writer = self
+                    row = tag.as_dict()["id"]
+                    if row < row_ids[-1]:
+                        await asyncio.wait_for(
+                            result_arrived[row + 1].wait(), timeout=5
+                        )
+                    await send(self, item)
+                    result_arrived[row].set()
+                    if row == 0:
+                        await asyncio.wait_for(batch_selected.wait(), timeout=5)
+                    return
+            await send(self, item)
 
-        async def grouped(reader: Any, first: Any) -> list[Any]:
-            """Ensure the whole batch is held and row zero is recorded first."""
-            batch = [first, await reader.receive(), await reader.receive()]
+        async def grouped(
+            reader: ReadableChannel[_ChannelRow], first: _ChannelRow
+        ) -> list[_ChannelRow]:
+            """Hash rows zero to two first, leaving the fourth result for recovery."""
+            batch = [first, *[await reader.receive() for _ in row_ids[1:]]]
             if queued:
-                await asyncio.wait_for(fourth_queued.wait(), timeout=5)
-                assert sorted(tag.as_dict()["id"] for tag, _ in batch) == [0, 1, 2]
-            return sorted(batch, key=lambda row: row[0].as_dict()["id"])
+                assert [tag.as_dict()["id"] for tag, _ in batch] == [3, 2, 1, 0]
+            batch.sort(key=lambda row: cast(int, row[0].as_dict()["id"]))
+            if queued:
+                # Put the completed fourth result back in the real channel so
+                # recovery sees it queued outside the initial hash batch.
+                assert result_writer is not None
+                await send(result_writer, batch.pop())
+                batch_selected.set()
+            return batch
 
         if queued:
-            monkeypatch.setattr(_ChannelWriter, "send", mark_fourth_queued)
+            monkeypatch.setattr(_ChannelWriter, "send", reverse_results)
         monkeypatch.setattr(FunctionJobNode, "async_execute", trace_output)
         monkeypatch.setattr(function_node, "_with_waiting_rows", grouped)
 
