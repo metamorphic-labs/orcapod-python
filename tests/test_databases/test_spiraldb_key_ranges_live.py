@@ -162,17 +162,16 @@ def _assert_live_range(
     record_id_columns: tuple[str, ...] | None = None,
 ) -> None:
     """Assert an actual source scan sends a range and preserves the filter result."""
-    from spiral.keyed_tables import KeyedTable
-
     calls: list[dict[str, Any]] = []
-    scan = KeyedTable.scan
+    keyed_table_type = sp.KeyedTable
+    scan = keyed_table_type.scan
 
-    def capture(table: KeyedTable, *args: Any, **kwargs: Any) -> Any:
+    def capture(table: sp.KeyedTable, *args: Any, **kwargs: Any) -> Any:
         if table.resource_id == seeded_table.resource_id:
             calls.append(kwargs)
         return scan(table, *args, **kwargs)
 
-    monkeypatch.setattr(KeyedTable, "scan", capture)
+    monkeypatch.setattr(keyed_table_type, "scan", capture)
     restricted = SpiralDBTableSource(
         _PROJECT, name, record_id_columns=record_id_columns, tag_only_columns=True
     ).where(condition)
