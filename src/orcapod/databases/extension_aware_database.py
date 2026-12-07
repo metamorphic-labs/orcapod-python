@@ -25,13 +25,24 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Mapping
 from typing import TYPE_CHECKING, Any, cast
 
+
+from contextlib import nullcontext
+
 from orcapod.logical_types.database_hooks import register_discovered_logical_types
-from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
+from orcapod.protocols.database_protocols import (
+    ArrowDatabaseProtocol,
+    PublisherIdentityProtocol,
+)
+from orcapod.protocols.spiraldb_run import (
+    InOrderFlushProtocol,
+    SpiralDBRunLookupProtocol,
+)
 
 if TYPE_CHECKING:
     from contextlib import AbstractContextManager
 
     import pyarrow as pa
+
     from orcapod.databases._pending_commits import PendingCommit
     from orcapod.logical_types.protocols import TypeConverterProtocol
 
@@ -83,12 +94,54 @@ class ExtensionAwareDatabase:
         """Read the current stored schema from the wrapped database."""
         return self._db.get_table_schema(record_path)
 
+    def get_publisher_identity(self) -> str | None:
+        """Return the wrapped database's authenticated identity when available."""
+        if isinstance(self._db, PublisherIdentityProtocol):
+            return self._db.get_publisher_identity()
+        return None
+
+    def spiral_records_match_context(
+        self, record_path: tuple[str, ...], current: str
+    ) -> bool:
+        """Delegate the metadata check when the wrapped store supports it."""
+        return isinstance(
+            self._db, SpiralDBRunLookupProtocol
+        ) and self._db.spiral_records_match_context(record_path, current)
+
+    def spiral_completion_lookup(
+        self, record_path: tuple[str, ...]
+    ) -> Callable[[bytes], bool] | None:
+        """Delegate the completion lookup when the wrapped store supports it."""
+        if isinstance(self._db, SpiralDBRunLookupProtocol):
+            return self._db.spiral_completion_lookup(record_path)
+        return None
+
+    @property
+    def spiral_writable(self) -> bool:
+        """Whether the wrapped database uses writable SpiralDB scopes."""
+        return (
+            isinstance(self._db, SpiralDBRunLookupProtocol) and self._db.spiral_writable
+        )
+
+    def spiral_write_scope(self) -> AbstractContextManager[None]:
+        """Delegate the write scope when the wrapped store supports it."""
+        if isinstance(self._db, SpiralDBRunLookupProtocol):
+            return self._db.spiral_write_scope()
+        return nullcontext()
+
+    def spiral_acquire_write_lock(self) -> None:
+        """Delegate write lock acquisition when the wrapped store supports it."""
+        if isinstance(self._db, SpiralDBRunLookupProtocol):
+            self._db.spiral_acquire_write_lock()
+
     def get_record_by_id(
         self,
         record_path: tuple[str, ...],
         record_id: bytes,
         record_id_column: str | None = None,
         flush: bool = False,
+        *,
+        committed_only: bool = False,
     ) -> pa.Table | None:
         return self._process(
             self._db.get_record_by_id(
@@ -96,6 +149,7 @@ class ExtensionAwareDatabase:
                 record_id,
                 record_id_column=record_id_column,
                 flush=flush,
+                committed_only=committed_only,
             )
         )
 
@@ -106,6 +160,14 @@ class ExtensionAwareDatabase:
     ) -> pa.Table | None:
         return self._process(
             self._db.get_all_records(record_path, record_id_column=record_id_column)
+        )
+
+    def get_committed_records(
+        self, record_path: tuple[str, ...], record_id_column: str | None = None
+    ) -> pa.Table | None:
+        """Process extension types in committed records."""
+        return self._process(
+            self._db.get_committed_records(record_path, record_id_column)
         )
 
     def get_records_by_ids(
@@ -130,6 +192,9 @@ class ExtensionAwareDatabase:
         column_values: Collection[tuple[str, Any]] | Mapping[str, Any],
         record_id_column: str | None = None,
         flush: bool = False,
+        *,
+        columns: Collection[str] | None = None,
+        committed_only: bool = False,
     ) -> pa.Table | None:
         return self._process(
             self._db.get_records_with_column_value(
@@ -137,6 +202,8 @@ class ExtensionAwareDatabase:
                 column_values,
                 record_id_column=record_id_column,
                 flush=flush,
+                committed_only=committed_only,
+                **({"columns": columns} if columns is not None else {}),
             )
         )
 
@@ -216,11 +283,29 @@ class ExtensionAwareDatabase:
         """Flush the wrapped pipeline batch."""
         self._db.flush_batch(record_path)
 
+    def flush_batch_in_order(self, record_path: tuple[str, ...]) -> None:
+        """Flush the wrapped pipeline batch in order when the wrapped store can."""
+        if isinstance(self._db, InOrderFlushProtocol):
+            self._db.flush_batch_in_order(record_path)
+        else:
+            self._db.flush_batch(record_path)
+
     def flush_result_batch(
         self, record_path: tuple[str, ...], *, publish_records: bool
     ) -> None:
         """Flush the wrapped result batch."""
         self._db.flush_result_batch(record_path, publish_records=publish_records)
+
+    def flush_result_batch_in_order(
+        self, record_path: tuple[str, ...], *, publish_records: bool
+    ) -> None:
+        """Flush the wrapped result batch in order when the wrapped store can."""
+        if isinstance(self._db, InOrderFlushProtocol):
+            self._db.flush_result_batch_in_order(
+                record_path, publish_records=publish_records
+            )
+        else:
+            self._db.flush_result_batch(record_path, publish_records=publish_records)
 
     def pending_result(
         self, record_path: tuple[str, ...], record_id: bytes
@@ -273,6 +358,11 @@ class ExtensionAwareDatabase:
         """
         return getattr(self._db, "require_storable")  # noqa: B009  # AttributeError when absent, by design
 
+    @property
+    def require_storable_path(self) -> Callable[[tuple[str, ...]], None]:
+        """Delegate the optional record-path check to the wrapped database."""
+        return getattr(self._db, "require_storable_path")  # noqa: B009  # AttributeError when absent, by design
+
     # ── Structural delegation ─────────────────────────────────────────────────
 
     @property
@@ -285,6 +375,12 @@ class ExtensionAwareDatabase:
             self._db.at(*path_components),
             converter=self._converter,
         )
+
+    def list_exact_table_paths(
+        self, prefix: tuple[str, ...] = ()
+    ) -> list[tuple[str, ...]]:
+        """List the original paths using the wrapped database."""
+        return self._db.list_exact_table_paths(prefix)
 
     def list_table_paths(self, prefix: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
         """List the paths of the tables stored under ``prefix``.
@@ -333,3 +429,21 @@ class ExtensionAwareDatabase:
             "TypeConverterProtocol", cast(object, get_default_type_converter())
         )
         return cls(database, converter)
+
+
+def unwrap_database_views(database: object) -> object:
+    """The database under every ``ExtensionAwareDatabase`` wrapping ``database``.
+
+    The one unwrap of the library's database views, for code that must see the
+    backend: which SpiralDB connector a database writes through (its write scope) and
+    in which mode (a saved job's binding).
+
+    Args:
+        database: Any database, wrapped or not.
+
+    Returns:
+        The innermost database; ``database`` itself when it is not wrapped.
+    """
+    while isinstance(database, ExtensionAwareDatabase):
+        database = database._db  # pyright: ignore[reportPrivateUsage]  # the wrapper's backend
+    return database

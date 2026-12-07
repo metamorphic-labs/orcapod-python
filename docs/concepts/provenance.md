@@ -153,12 +153,9 @@ columns (`stream.as_table(columns={"source": True})`).
   not valid: the missing inner list would have to be a list, `[[], ["a"]]` or
   `[[null], ["a"]]`.
 
-Orcapod's sources, operators and functions always keep these rules. They matter when you
-build a table with `_source_*` columns by hand and hand it to `ArrowTableStream`: a list
-token over a value that is not a list, a list of another kind (a fixed-size list of tokens
-needs a fixed-size list of values of the same size), more list levels in the token than in
-the value, a token that is not text, or a missing list of tokens at any level is refused with
-`InputValidationError`, which names the token column, its data column and both types.
+Use the `source_info` argument when supplying your own tokens to `ArrowTableStream`.
+Orcapod checks that the token types and nesting match the data columns. An
+`InputValidationError` identifies the token column, its data column and both types.
 
 One case reaches ordinary pipelines. A `Batch` of single values and a source that already
 holds lists of them have the same values but different tokens: a list of tokens (one per

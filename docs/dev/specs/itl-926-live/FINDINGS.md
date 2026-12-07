@@ -1,20 +1,17 @@
 # ITL-926 — Phase 1 findings (November 11, 2026)
 
-Audit of `SpiralDBTableSource` / `DBTableSource` / `SpiralDBConnector`, an end-to-end run of
+Audit of `SpiralDBTableSource` / `DBTableSource` / `SpiralDBKeyedConnector`, an end-to-end run of
 the workshop path through a disk-backed pyspiral fake (`tests/test_databases/fake_pyspiral.py`),
-a pyspiral 0.14.9 → 0.16.33 API check, and one read-only live call against
-`edi-sample-v1-855632`. Repro scripts: `superpowers/specs/itl-926-live/` and the session
-scratchpad (listed in the plan).
+a pyspiral 0.14.9 → 0.16.33 API check, and a read-only live check. Repro scripts are in `docs/dev/specs/itl-926-live/`.
 
-## Live facts (EDI sample V1, read-only)
+## Live facts (read-only)
 
 * Schema dump (developer): **every column is nullable, key columns included** (`utf8?`,
-  `u32?`, `vortex.timestamp[µs](i64?)`). Keys are composite: string hashes, `subject_id`,
-  `session_start_datetime` (timestamp µs), `u32` indexes. Value types include `u32`/`u64`,
-  `f32`, `list(...)`, `fixed_size_list(...)[n]`, structs with nested lists (`unit`),
-  `binary` (`frame_jpeg`), `date[days]`.
+  `u32?`, `vortex.timestamp[µs](i64?)`). Keys are composite: strings, a microsecond timestamp and `u32` indexes. Value types include `u32`/`u64`,
+  `f32`, `list(...)`, `fixed_size_list(...)[n]`, structs with nested lists,
+  `binary`, `date[days]`.
 * pyspiral **0.16.33** (overlay env, repo code unchanged) authenticates with the developer's
-  login, lists the 27 tables in 1.2 s and scans `atlas` (limit 3) in 1.2 s.
+  login, lists the tables in 1.2 s and scans one with a small limit, also in 1.2 s.
 * pyspiral **0.14.9** (the repo lock) does **not** use that login: it started a device-login
   flow, which was aborted at once.
 * A second read-only probe was blocked by the Claude Code permission classifier in this
@@ -25,24 +22,20 @@ scratchpad (listed in the plan).
 
 ### Critical: workshop blockers
 
-1. **All-nullable columns make every function pod with a plain type fail.** With the EDI
-   schemas every tag and data column is `T | None`. `@function_pod def f(x: float)` on such a
+1. **All-nullable columns make every function pod with a plain type fail.** With a nullable schema every tag and data column is `T | None`. `@function_pod def f(x: float)` on such a
    stream raises `ValueError: ... column 'x' has type float | None, the function expects float`.
    Pods annotated `x: float | None` work. Repro: `repros/c1_nullable_columns_refuse_plain_pods.py`.
 2. **`fixed_size_list` columns crash source construction.** `starfix` 0.4.0 (latest) raises
    `NotImplementedError: Unsupported leaf type: fixed_size_list<...>` from
-   `arrow_hasher.hash_table`. General: `ArrowTableSource` fails the same way. EDI tables hit:
-   `experiment_display_params`, `experiment_freeviewing_params`,
-   `experiment_screen_capture_event`, `lfp_timeseries`. Repro:
+   `arrow_hasher.hash_table`. General: `ArrowTableSource` fails the same way. Any table with that column type is affected. Repro:
    `repros/c2_fixed_size_list_cannot_hash.py`. **Status:** starfix support is implemented
    (nauticalab/starfix#22, ITL-927) and ships in starfix 0.5.0; Orcapod gets it when it
    adopts 0.5.0 (ITL-910).
 3. **Large tables cannot be used.** The source reads the whole table eagerly and
    `SourceStreamBuilder` calls `table.to_pylist()` for provenance tokens. Measured: 200k
-   spike_event-shaped rows take 0.9 s and add about 210 MB of peak RSS for 8.6 MB of Arrow
+   sensor_reading-shaped rows take 0.9 s and add about 210 MB of peak RSS for 8.6 MB of Arrow
    data (about 25×). There is no column projection, row filter or limit on the source.
-   `spike_event`, `lfp_timeseries`, `experiment_gaze_online_timeseries` and
-   `experiment_screen_capture_frame_270p` are at risk. Repro: `repros/c3_source_memory.py`.
+   Tables with many rows or wide binary columns are at risk. Repro: `repros/c3_source_memory.py`.
    **Status:** this PR removes the whole-table `to_pylist()` (C3b, byte-identical), so the
    same 200k rows now add about 115 MB; reading large tables at all is the streaming source
    (ITL-186).
@@ -53,8 +46,7 @@ scratchpad (listed in the plan).
 5. **Naive timestamp tags become UTC on one read path.** `FunctionJobNode.as_table()` returns
    a `timestamp[us]` tag as `timestamp[us, tz=UTC]`; `get_all_records()` and an in-memory pod
    keep `timestamp[us]`. General (not Spiral); repro `repros/h1_timestamp_tag_becomes_utc.py`.
-   Being filed as a separate issue. EDI keys include
-   `session_start_datetime`.
+   Being filed as a separate issue. Composite keys can include a naive timestamp.
 6. **Record identity is positional by default.** Inserting a row whose key sorts first
    re-keys every later row, giving duplicate pipeline entries; function results are still
    cached (one call). Repro: `repros/h2_positional_record_ids.py`. `record_id_column` takes one column only, so a composite primary key
@@ -75,7 +67,7 @@ scratchpad (listed in the plan).
 10. **Logical (extension) types do not survive a Spiral source.** An Orcapod `Path` column
     comes back as `large_string`: the connector's KV metadata (ITL-471) stores
     `field.metadata` only (the extension lives in the type), and `DBTableSource` rebuilds
-    fields without metadata. The EDI tables have none.
+    fields without metadata.
 11. **ITL-40:** the asymmetry is fixed at top level (`get_column_info` and `iter_batches`
     both map `string`/`binary` to the large variants). Nested types (`list<string>`,
     struct children) are normalized by neither, which breaks the "normalize recursively"
@@ -85,7 +77,7 @@ scratchpad (listed in the plan).
     `to_config()` go through Python types, so an `int32`/`uint32` key is saved as `int64`,
     and a `SourceProxy` fallback gets the wrong width. General.
 13. **`source_id` defaults to the bare table name.** Same-named tables in two projects or
-    datasets (for example, two EDI sample projects) get the same `source_id`, and therefore
+    datasets (for example, two test projects) get the same `source_id`, and therefore
     the same record IDs and provenance tokens.
 14. **Docs:** credentials live at `typer.get_app_dir("pyspiral")/auth.json`
     (`~/Library/Application Support/pyspiral/` on macOS), not `~/.config/pyspiral/` as the
@@ -93,8 +85,7 @@ scratchpad (listed in the plan).
 
 ### Low
 
-15. `decimal128` and dictionary columns map to `typing.Any` (a general converter gap; the EDI
-    tables have none). Spiral refuses struct-level nulls on write (write side only).
+15. `decimal128` and dictionary columns map to `typing.Any` (a general converter gap). Spiral refuses struct-level nulls on write.
 
 ## Verified working (fake; same code path as live)
 
@@ -123,7 +114,7 @@ Recommendation: move the lock to 0.16.33. Keep the floor at `>=0.14.0`, or raise
 
 ## Integration tests vs. the workshop path
 
-`tests/test_databases/test_spiraldb_connector_integration.py` covers the connector and
+`tests/test_databases/test_spiraldb_keyed_connector_integration.py` covers the connector and
 `ConnectorArrowDatabase` round trips plus ITL-471 metadata. It does not cover
 `SpiralDBTableSource`, `PipelineJob`, `Join`, caching, save/load, nullability, composite keys,
 timestamp keys, or large tables. The `spiral-integration` job needs the `SPIRAL_WORKLOAD_ID`
@@ -132,14 +123,13 @@ secret (GitHub OIDC), `vars.SPIRAL_PROJECT_ID` and `vars.SPIRAL_SERVER_URL`
 
 ## Live read-only run (coordinator, November 11, 2026, pyspiral 0.16.33)
 
-* `inspect_tables.py`: all 27 tables. The scan types are `string` (non-large), `timestamp[us]`
+* `inspect_tables.py`: all tables. The scan types are `string` (non-large), `timestamp[us]`
   with **no timezone**, `date32`, `uint32`/`uint64`, `int16`/`int32`, `float`, `list<...>`,
-  `fixed_size_list<...>[n]`, structs with nested lists (`unit`), and `large_binary`
-  (`frame_jpeg`). Every field is nullable, key fields included. A 3-row scan takes 0.7–1.7 s;
-  `experiment_display_params` takes 9.2 s and `unit` 14.5 s.
-* `live_verify.py` read-only on `session,experiment`: all 7 checks pass. Every tag and data
+  `fixed_size_list<...>[n]`, structs with nested lists, and `large_binary`. Every field is nullable, key fields included. A 3-row scan takes 0.7–1.7 s;
+  two tables took 9.2 s and 14.5 s respectively.
+* `live_verify.py` read-only on two related keyed tables: all 7 checks pass. Every tag and data
   column is `T | None` (C1 confirmed live), and `content_hash` and `pipeline_hash` are
-  identical in a fresh process. Both tables have 1 row in this sample.
+  identical in a fresh process.
 * The protobuf `UserWarning` lines on import came from the locked `substrait` 0.26.0
   (protobuf 5 generated code under the protobuf 6 runtime). A fresh
   `pip install orcapod[spiraldb]` resolves substrait 0.30.0 and shows no warning, so attendees
@@ -148,8 +138,8 @@ secret (GitHub OIDC), `vars.SPIRAL_PROJECT_ID` and `vars.SPIRAL_SERVER_URL`
 ## The attendee path: Orcapod only, after one `spiral login`
 
 1. **Eager read.** Construction reads the whole table (`DBTableSource.__init__`). For
-   spike_event-shaped data, 200k rows take 0.9 s and +210 MB of peak RSS (+115 MB with C3b),
-   so `spike_event` (8,087,906 rows) needs roughly 8.5 GB (about 4.6 GB with C3b) and minutes.
+   sensor_reading-shaped data, 200k rows take 0.9 s and +210 MB of peak RSS (+115 MB with C3b),
+   so a table with about 8 million rows needs roughly 8.5 GB (about 4.6 GB with C3b) and minutes.
    That is not usable on a laptop. `size_probe.py` gives per-table row counts from the
    manifests (no scan) and measured build costs for tables under a cap.
 2. **Restricting rows or columns.** Nothing is pushed down to Spiral today: no projection,
@@ -167,7 +157,7 @@ secret (GitHub OIDC), `vars.SPIRAL_PROJECT_ID` and `vars.SPIRAL_SERVER_URL`
    * pandas turns `date32` into `datetime64[ms]`.
    * `fixed_size_list` tables fail before any of these methods can run (C2).
 5. **Discovery.** There is no source-level helper.
-   `SpiralDBConnector(project).get_table_names()` and `.get_pk_columns(table)` are public
+   `SpiralDBKeyedConnector(project).get_table_names()` and `.get_pk_columns(table)` are public
    today (`orcapod.databases`) and are what the docs will show. A
    `SpiralDBTableSource.list_tables(project)` helper is a new-API decision.
 6. **Setup.** `pip install "orcapod[spiraldb]"` installs the `spiral` CLI (pyspiral console
@@ -186,7 +176,7 @@ secret (GitHub OIDC), `vars.SPIRAL_PROJECT_ID` and `vars.SPIRAL_SERVER_URL`
   pyspiral's `ProjectId`: the API resource id, created from an `id_prefix` plus a
   server-generated suffix, and distinct from the display `description`.
   Repro of the problem it fixes: `repros/source_id_collision_across_projects.py`. Before the
-  fix, with two projects, the same `subject` table and one store, project B's job
+  fix, with two projects, the same `item` table and one store, project B's job
   `get_all_records()` returned 4 rows (A's 2 and B's 2) with nothing to tell them apart.
   After the fix it returns B's 2. Results were never served across projects (they are keyed
   on row data). `PostgreSQLTableSource` and `SQLiteTableSource` still default to the bare
@@ -198,13 +188,11 @@ secret (GitHub OIDC), `vars.SPIRAL_PROJECT_ID` and `vars.SPIRAL_SERVER_URL`
   Spiral, so it cannot override declared nullability in either direction.
 * **C2**: starfix will support FixedSizeList (ITL-927); the type is kept intact here.
 
-## Why `unit` (100 rows) takes about 35 s live
+## Why a small table with nested columns takes about 35 s live
 
-Orcapod's share is small: the same 100-row shape (4 structs with 31, 7 list, 10 and 8
-fields) builds in 0.41 s in the fake, mostly struct and list hashing. The live 3-row `scan`
-of `unit` alone took 14.5 s, against about 1 s for other tables, so the time is the Spiral
-scan: likely one column group or fragment fetched after another. `scan_cost_probe.py unit
-unit_location` reports column groups, fragments, and scan times for keys only, full, and
+Orcapod's share is small: a synthetic 100-row table with similarly nested structs builds in 0.41 s in the fake, mostly struct and list hashing. The live 3-row `scan`
+of the table alone took 14.5 s, against about 1 s for other tables, so the time is the Spiral
+scan: likely one column group or fragment fetched after another. `scan_cost_probe.py` reports column groups, fragments, and scan times for keys only, full, and
 full again. Compacting the table may help; that is for the developer or Spiral to judge.
 
 ## Found during the CodeRabbit round (November 11, 2026)
@@ -213,20 +201,18 @@ full again. Compacting the table may help; that is for the developer or Spiral t
   Unsupported leaf type: map<...>` from `arrow_hasher.hash_table`, the same failure as
   `fixed_size_list` (C2), so no source can be built on a table with a map column. The
   connector itself reads maps correctly (large-normalized, key/item names and nullability
-  kept; tested). The EDI sample tables have no map columns. Whether starfix 0.5.0 covers maps
+  kept; tested). The tables examined had no map columns. Whether starfix 0.5.0 covers maps
   is to check (ITL-927/ITL-910).
 
 
 ## Second live read-only run (coordinator, November 11, 2026)
 
-* `live_verify.py --tables unit,sample_unit --value-column firing_rate_hz`: all 7 checks pass
-  (100 calls for 100 distinct values and 100 rows; no calls on run 2; hashes identical in a
-  fresh process; the loaded job reads 100 rows).
+* `live_verify.py` on two keyed tables with a numeric data column: all 7 checks pass
+  (one call per distinct value on run 1, no calls on run 2, identical hashes in a fresh
+  process, and all rows returned by the loaded job).
 * Every Delta write prints `deltalake_core::writer::stats` WARN lines ("Skipping column
   __node_content_hash because it's a binary field", ...). Attendees will see them. This is the
   known `RUST_LOG` item held from ITL-821.
-* `unit` has 5 column groups (the root group, empty, plus one for each struct column:
-  `labels`, `quality_metrics`, `rolling_quality_metrics`, `waveform_metrics`), each 1
-  fragment of 100 rows. SpiralDB cannot scan key columns alone ("Reading key columns without
+* The table has an empty root column group and one group per struct column. SpiralDB cannot scan key columns alone ("Reading key columns without
   including at least one column from any column group is currently not supported"), so
   `scan_cost_probe.py` now times one scan per column group instead.

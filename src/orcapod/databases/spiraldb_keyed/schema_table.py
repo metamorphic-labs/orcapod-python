@@ -33,7 +33,7 @@ from typing import Any
 
 import pyarrow as pa
 
-from orcapod.databases.spiraldb_nullability import ITEM, ColumnPath, field_members
+from orcapod.databases.spiraldb_keyed.nullability import ITEM, ColumnPath, field_members
 from orcapod.errors import TableSchemaError
 from orcapod.logical_types.canonical_form import storage_form_schema
 from orcapod.utils import arrow_utils
@@ -405,6 +405,37 @@ def require_schema_table(table: Any) -> bool:
 # ---------------------------------------------------------------------------- the table
 
 
+class KeptRows:
+    """The rows of one dataset's schema table, kept for the snapshot (id and version)
+    they were read from (ITL-1457).
+
+    A snapshot never changes, so its rows serve every connector of the process that opens
+    that same snapshot; a connector that opens another reads it again. The rows kept are
+    those of the newest snapshot read.
+    """
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._kept: tuple[tuple[str, int], dict[str, SchemaRow]] | None = None
+
+    def get(self, snapshot: tuple[str, int]) -> dict[str, SchemaRow] | None:
+        """Return the rows read from exactly ``snapshot``, if they are kept."""
+        with self._lock:
+            kept = self._kept
+        return kept[1] if kept is not None and kept[0] == snapshot else None
+
+    def keep(self, snapshot: tuple[str, int], rows: dict[str, SchemaRow]) -> None:
+        """Keep the rows read from ``snapshot``, unless newer rows of that table are."""
+        with self._lock:
+            # An older read that ends late does not replace a newer one.
+            if (
+                self._kept is None
+                or self._kept[0][0] != snapshot[0]
+                or self._kept[0][1] < snapshot[1]
+            ):
+                self._kept = (snapshot, rows)
+
+
 class SchemaTable:
     """The schema table of one dataset, read through one client.
 
@@ -418,6 +449,8 @@ class SchemaTable:
         open_table: Opens the schema table's latest snapshot; ``None`` when the dataset
             has none. Any other failure is raised.
         service_call: A context that says what a failing service call was doing.
+        kept: Where the rows read are kept; shared by the connectors of one service
+            address and dataset in a process. A new one when not given.
     """
 
     def __init__(
@@ -426,13 +459,13 @@ class SchemaTable:
         dataset: str,
         open_table: Callable[[], Any | None],
         service_call: Callable[[str], AbstractContextManager[None]],
+        kept: KeptRows | None = None,
     ) -> None:
         self._project = project
         self._dataset = dataset
         self._open = open_table
         self._service_call = service_call
-        self._lock = Lock()
-        self._kept: tuple[tuple[str, int], dict[str, SchemaRow]] | None = None
+        self._kept = KeptRows() if kept is None else kept
 
     def row(self, table_id: str) -> SchemaRow | None:
         """Return the row of ``table_id`` as stored now; ``None`` when the dataset has no
@@ -455,21 +488,12 @@ class SchemaTable:
         if table is None:
             return None
         snapshot = (str(table.resource_id), int(table.version_id))
-        with self._lock:
-            kept = self._kept
-        if kept is None or kept[0] != snapshot:
+        rows = self._kept.get(snapshot)
+        if rows is None:
             with self._service_call("read the schema table"):
                 written = require_schema_table(table)
                 stored = table.scan().to_table().to_pylist() if written else []
             rows, marker = read_rows(stored)
             require_complete(self._project, self._dataset, rows, marker)
-            kept = (snapshot, rows)
-            with self._lock:
-                # An older read that ends late does not replace a newer one.
-                if (
-                    self._kept is None
-                    or self._kept[0][0] != snapshot[0]
-                    or self._kept[0][1] < snapshot[1]
-                ):
-                    self._kept = kept
-        return kept[1]
+            self._kept.keep(snapshot, rows)
+        return rows

@@ -12,16 +12,21 @@ An operator node in ``CacheMode.REPLAY`` never read its inputs at all: with more
 rows than a channel holds, the upstream blocked and the run hung, with no fan-out.
 
 Each run here is awaited under ``asyncio.wait_for``: a deadlock fails the test with
-``TimeoutError`` instead of hanging the suite. No test sleeps.
+``TimeoutError`` instead of hanging the suite. The time limit is far above what a run
+takes, since a deadlocked run never ends: a slow or busy runner must not fail a test
+(ITL-1794). No test sleeps.
 """
 
 from __future__ import annotations
 
 import asyncio
 import functools
+import time
 from typing import Any
 
 import pytest
+
+from tests.profiles import property_budget
 
 from orcapod import PipelineJob, function_pod
 from orcapod.channels import Channel
@@ -43,7 +48,7 @@ from orcapod.types import CacheMode
 # never ends.
 RUN_TIMEOUT = 30.0
 
-N_ROWS = 1000  # far above every channel buffer in the cycle
+N_ROWS = property_budget(1000, 128)  # far above every channel buffer in the cycle
 
 BUFFER_SIZES = [1, 16, 64]
 
@@ -56,10 +61,12 @@ def make_source(n_rows: int) -> DictSource:
     )
 
 
-def run_async_job(job: PipelineJob, buffer_size: int) -> None:
+def run_async_job(
+    job: PipelineJob, buffer_size: int, timeout: float = RUN_TIMEOUT
+) -> None:
     """Run ``job`` with the async orchestrator; fail with ``TimeoutError`` on a deadlock."""
     orchestrator = AsyncPipelineOrchestrator(buffer_size=buffer_size)
-    asyncio.run(asyncio.wait_for(job.run_async(orchestrator=orchestrator), RUN_TIMEOUT))
+    asyncio.run(asyncio.wait_for(job.run_async(orchestrator=orchestrator), timeout))
 
 
 def output_rows(job: PipelineJob) -> list[dict[str, Any]]:
@@ -152,19 +159,42 @@ def function_job(store: InMemoryArrowDatabase, n_rows: int) -> PipelineJob:
     return job
 
 
+# The least time a run of ``function_job`` may take before it counts as deadlocked.
+FUNCTION_RUN_TIMEOUT_FLOOR = 60.0
+
+# How many times the sync run of the same graph, measured in the same test, a run of
+# ``function_job`` may take. An async run takes about as long as the sync one.
+FUNCTION_RUN_TIMEOUT_FACTOR = 10.0
+
+
 def test_function_fan_out_completes_when_every_row_is_stored() -> None:
-    """The second run, which finds every row stored, finishes with the rows of the first.
+    """A run that finds every row stored finishes with the rows of a sync run.
 
-    300 rows at buffer size 1 deadlocked on ``main``; 1,000 rows at 1, 16 and 64 are in
-    the measured table of the pull request (too slow for the default suite).
+    The first async run computes every row into the store; the second, by a new job over
+    the same store, finds every row stored and streams with backpressure, which
+    deadlocked on ``main`` (300 rows at buffer size 1; 1,000 rows at 1, 16 and 64 are in
+    the measured table of the pull request, too slow for the default suite). The second
+    run is a new job: the first job holds a current run of every node (ITL-1095), so
+    running it again computes and reads nothing.
+
+    Each run's time limit is scaled from the sync run of the same graph on the same
+    runner, with a floor, so a slow runner cannot fail the test and a deadlock, which
+    never ends, still does (ITL-1794).
     """
-    expected_job = function_job(InMemoryArrowDatabase(), 300)
+    n_rows = property_budget(300, 32)
+    started = time.perf_counter()
+    expected_job = function_job(InMemoryArrowDatabase(), n_rows)
     expected_job.run(orchestrator=SyncPipelineOrchestrator())
+    sync_seconds = time.perf_counter() - started
     expected = expected_job.nodes["OUT"].as_table()
+    timeout = max(
+        FUNCTION_RUN_TIMEOUT_FLOOR, FUNCTION_RUN_TIMEOUT_FACTOR * sync_seconds
+    )
 
-    job = function_job(InMemoryArrowDatabase(), 300)
-    for _ in range(2):
-        run_async_job(job, buffer_size=1)
+    store = InMemoryArrowDatabase()
+    for _ in range(2):  # computes every row, then finds every row stored
+        job = function_job(store, n_rows)
+        run_async_job(job, buffer_size=1, timeout=timeout)
         got = job.nodes["OUT"].as_table()
         assert got.sort_by([("k", "ascending")]).equals(
             expected.sort_by([("k", "ascending")])
@@ -175,7 +205,7 @@ def test_function_fan_out_completes_when_every_row_is_stored() -> None:
 # An operator node in REPLAY mode: it serves its stored rows and must still read its input.
 # ---------------------------------------------------------------------------
 
-REPLAY_ROWS = 200  # above both buffer sizes tested
+REPLAY_ROWS = property_budget(200, 80)  # above both buffer sizes tested
 
 
 def replay_job(store: InMemoryArrowDatabase) -> PipelineJob:

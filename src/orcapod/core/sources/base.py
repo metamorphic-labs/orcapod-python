@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import os
+import re
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Iterator, Mapping
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, cast
 
 from orcapod import contexts
@@ -32,8 +35,55 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
     from orcapod.core.sources.cached_source import CachedSource
+    from orcapod.protocols.core_protocols import SourceProtocol
     from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
     from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
+
+
+def source_path_text(path: str | bytes | os.PathLike[str] | os.PathLike[bytes]) -> str:
+    """Return the filesystem representation of a source path as text.
+
+    Raises:
+        TypeError: If the path is bytes or its filesystem representation is bytes.
+    """
+    text = os.fspath(path)
+    if isinstance(text, bytes):
+        raise TypeError("Source paths must be str or os.PathLike[str], not bytes")
+    return text
+
+
+_URI_START = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+
+
+def is_uri(text: str) -> bool:
+    """Return whether a source path text is a URI (a scheme followed by ``://``).
+
+    A Windows drive (``C://data``) is a path, not a URI.
+    """
+    return bool(_URI_START.match(text)) and not os.path.splitdrive(text)[0]
+
+
+def resolved_local_path(text: str) -> str:
+    """Return the location a local source path names, resolved once.
+
+    Symbolic links are followed before ``..`` is applied, as the operating system
+    does when it opens the path, so the result names the file the text names now,
+    whatever the working directory is later.
+    """
+    return str(Path(text).resolve())
+
+
+def require_local_path(text: str) -> None:
+    """Refuse a URI where only a local file-system path is read.
+
+    Raises:
+        ValueError: If the text starts with a scheme followed by ``://``.
+    """
+    if is_uri(text):
+        raise ValueError(
+            f"{text!r} is a URI; this source reads a local file-system path. "
+            "Pass the path of a local file"
+        )
 
 
 def saved_tag_only_columns(config: dict[str, Any]) -> bool | list[str]:
@@ -400,6 +450,79 @@ class RootSource(StreamBase):
         its kind can be limited (``SpiralDBTableSource(limit=...)``)."""
         return None
 
+    PROJECTS_COLUMNS: ClassVar[bool] = False
+    """Whether ``projected_table`` can read fewer columns (ITL-1798). A job asks a
+    source node's source for a narrower read only when its class says so, so a
+    source that cannot changes nothing in how a job runs."""
+
+    def projected_table(
+        self,
+        data_columns: Collection[str],
+        *,
+        columns: ColumnConfig | dict[str, Any] | None = None,
+    ) -> "pa.Table | None":
+        """Read only the columns needed for ``data_columns``, when this kind can.
+
+        Asked by a column selection placed directly on the source (ITL-1776):
+        ``SelectDataColumns``, ``DropDataColumns``, ``SelectColumns`` and
+        ``DropColumns``. A kind that can scan fewer columns returns
+        ``as_table(columns=columns)`` without the data columns not in
+        ``data_columns`` (never a tag column, also a data-tag) and their
+        source-info columns; everything else in it is what the whole read gives.
+        It is an execution detail: no identity, schema, record id or stored path
+        depends on it.
+
+        Returns:
+            ``None``: the source is read whole. ``SpiralDBTableSource`` scans fewer
+            columns.
+        """
+        return None
+
+    def projected_batch_streams(
+        self, data_columns: Collection[str]
+    ) -> "Iterator[StreamProtocol] | None":
+        """This source's rows in batches, read with only ``data_columns``, or ``None``.
+
+        A kind that can scan fewer columns hands on, as its ``async_iter_data`` reads
+        them, streams of the rows it gives without the data columns not in
+        ``data_columns`` (and their source-info columns). A job's async route sends a
+        source node's rows from them (ITL-1798), one batch held at a time, as it
+        sends a whole read's.
+
+        Returns:
+            ``None``: this kind reads every column. ``SpiralDBTableSource`` returns its
+            batches.
+        """
+        return None
+
+    def snapshot_batch_streams(self) -> "Iterator[StreamProtocol] | None":
+        """This source's whole rows as streams of record batches, or ``None``.
+
+        See ``SourceProtocol.snapshot_batch_streams`` (ITL-1347, stage 5a). Every
+        source kind answers for itself, a wrapper too.
+
+        Returns:
+            ``None``: this kind has no per-batch snapshot read; a job's async route
+            reads it whole (``open_channel``). ``SpiralDBTableSource`` returns its
+            batches.
+        """
+        return None
+
+    def pinned_snapshot(self) -> "SourceProtocol | None":
+        """A source that reads this source's current version, or ``None``.
+
+        A kind whose reads scan a pinned version returns a copy that keeps reading
+        that version after a check pins a newer one on this source. A job projects a
+        source node's read (ITL-1798) only over such a snapshot, so a run's output
+        always reads the version the run used, as a whole read held when produced
+        does.
+
+        Returns:
+            ``None``: this kind keeps no version. ``SpiralDBTableSource`` returns a
+            copy at its pinned version.
+        """
+        return None
+
     # -------------------------------------------------------------------------
     # Content identity
     # -------------------------------------------------------------------------
@@ -445,6 +568,29 @@ class RootSource(StreamBase):
         when that is unknown (an unbound proxy).
         """
         return self._key_columns
+
+    @property
+    def _automatic_cache_path_moved_with_policy(self) -> bool:
+        """Whether an automatic cache path saved before ``cache_path_given`` moves.
+
+        True only for a source whose record-id policy changed under the same
+        source id, so a cache written at its earlier automatic path holds rows of
+        another policy. Every other source's saved cache reloads at its saved path.
+        """
+        return False
+
+    def _foreign_record_id(self, record_ids: pa.ChunkedArray[Any]) -> str | None:
+        """Return a cached record id incompatible with this source, if any.
+
+        Sources that keep the same record-id policy for a given source id rely
+        on the cache's source-id check.
+        """
+        return None
+
+    @property
+    def _cache_tag_copies(self) -> Mapping[str, str]:
+        """Tag-to-data copies that scope an explicit cache path."""
+        return {}
 
     def identity_structure(self) -> Any:
         """Identity from the ``source_id``, the Arrow schema and the key columns.
@@ -617,6 +763,18 @@ class RootSource(StreamBase):
         derived, proxy) reads or polls its rows later and answers ``None``.
         """
         return typed_zero_row_table(getattr(self, "_stream", None))
+
+    @property
+    def _generated_record_id_column(self) -> str | None:
+        """Return the exact record-ID field generated for the source's rows."""
+        from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+
+        stream = getattr(self, "_stream", None)
+        return (
+            stream.generated_record_id_column
+            if isinstance(stream, ArrowTableStream)
+            else None
+        )
 
     def _display_name(self) -> str:
         """The name a preview header shows: the label when one was given, else the

@@ -5,7 +5,7 @@ Run from the repository root:
     uv run python superpowers/specs/itl-926-live/repros/c1_nullable_columns_refuse_plain_pods.py
 
 Uses the pyspiral fake (``tests/test_databases/fake_pyspiral.py``); every column is written
-nullable, as in the EDI sample tables. Observed on main (ebf2511b): ``total(n: int)`` raises
+nullable. Observed on main (ebf2511b): ``total(n: int)`` raises
 ``ValueError: ... column 'n' has type int | None, the function expects int``;
 ``total(n: int | None)`` works.
 """
@@ -22,14 +22,14 @@ from orcapod import function_pod  # noqa: E402
 from orcapod.sources import SpiralDBTableSource  # noqa: E402
 
 with fake_pyspiral.install(tempfile.mkdtemp()):
-    project = fake_pyspiral.FakeSpiral().project("edi")
+    project = fake_pyspiral.FakeSpiral().project("example-project")
     table = project.create_table(
-        "default.experiment", key_schema=[("subject_id", pa.string())]
+        "default.sensor_count", key_schema=[("subject_id", pa.string())]
     )
     table.write(
         pa.table({"subject_id": ["m1", "m2"], "n": pa.array([5, 6], pa.int64())})
     )
-    source = SpiralDBTableSource("edi", "experiment")
+    source = SpiralDBTableSource("example-project", "sensor_count")
 print("source schema:", source.output_schema())
 
 

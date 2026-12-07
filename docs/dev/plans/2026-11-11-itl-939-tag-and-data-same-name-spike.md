@@ -9,7 +9,7 @@ and as data, compares four designs, and recommends the smallest safe feature.
 
 **Architecture:** throwaway experiment scripts under `superpowers/specs/itl-939-experiments/`
 drive only the public API (sources, stream methods, operators, `function_pod`) on a small
-EDI-shaped table (`session`, `experiment`, keys `subject_id`, `session_start_datetime`,
+synthetic table (`session`, `experiment`, keys `subject_id`, `session_start_datetime`,
 `experiment_index`). Each script prints what it observes; the outputs are pasted into the doc.
 
 **Tech Stack:** orcapod (this repo), pyarrow, `uv run`.
@@ -27,7 +27,7 @@ EDI-shaped table (`session`, `experiment`, keys `subject_id`, `session_start_dat
 - [x] `function_pod` whose output key equals a tag name.
 - [x] Run with `uv run python ...`; save stdout to `exp01_same_name_today.out`.
 
-### Task 2: Experiment 02, today's workarounds on the EDI-shaped table
+### Task 2: Experiment 02, today's workarounds on the synthetic table
 
 **Files:** Create `superpowers/specs/itl-939-experiments/exp02_workarounds_today.py`
 
@@ -51,7 +51,7 @@ EDI-shaped table (`session`, `experiment`, keys `subject_id`, `session_start_dat
       hashes.
 - [x] Save stdout to `exp03_copy_tag_prototype.out`.
 
-### Task 4: Need analysis from the EDI schemas
+### Task 4: Need analysis from representative keyed schemas
 
 - [x] List key columns that are plausibly computation inputs; 3-5 workshop computations.
 

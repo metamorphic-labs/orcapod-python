@@ -693,10 +693,12 @@ def check_pipeline_record_timestamp_tie(
     historical_values = (
         [expected[winner]] if available_results == "lesser" else [10, 20]
     )
-    assert (
-        sorted(node.as_source().as_table().column("result").to_pylist())
-        == historical_values
-    )
+    records = node.get_all_records()
+    assert records is not None
+    assert sorted(records.column("result").to_pylist()) == historical_values
+    assert node.as_source().as_table().column("result").to_pylist() == [
+        expected[winner]
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1039,7 +1041,7 @@ def _typed_token_stream(tokens: str, arrangement: str) -> ArrowTableStream:
         pa.field(name, array.type, nullable=nullable)
         for name, (array, nullable) in columns.items()
     )
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         pa.Table.from_arrays([array for array, _ in columns.values()], schema=schema),
         tag_columns=list(tags),
     )

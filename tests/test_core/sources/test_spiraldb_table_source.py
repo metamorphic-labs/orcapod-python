@@ -2,8 +2,8 @@
 
 SpiralDB needs network access and credentials, so these tests run against the
 disk-backed pyspiral fake (``tests/test_databases/fake_spiral_sdk.py``): the source goes
-through the real ``SpiralDBConnector``. Reading in batches, restrictions, the row cap and
-record identity are in ``test_spiraldb_table_source_streaming.py``; the workshop path is in
+through the real ``SpiralDBKeyedConnector``. Reading in batches, restrictions, the row cap and
+record identity are in ``test_spiraldb_table_source_streaming.py``; the end-to-end test is in
 ``test_spiraldb_table_source_fake.py``.
 
 Test sections:
@@ -30,13 +30,13 @@ import pyarrow as pa
 import pytest
 
 from orcapod.core.sources import SpiralDBTableSource
-from orcapod.databases import SpiralDBConnector
-from orcapod.databases.spiraldb_connector import SpiralDBTable
+from orcapod.databases import SpiralDBKeyedConnector
+from orcapod.databases.spiraldb_keyed.connector import SpiralDBTable
 from tests.test_databases import fake_spiral_sdk
 
 _TABLE_NAME = "spike_data"
 _PROJECT_ID = "test-project-123456"
-_CONNECTOR = "orcapod.core.sources.spiraldb_table_source.SpiralDBConnector"
+_CONNECTOR = "orcapod.core.sources.spiraldb_table_source.SpiralDBKeyedConnector"
 
 
 def _make_table(
@@ -251,10 +251,10 @@ class TestConnector:
     """The source forwards its arguments to the connector and closes it."""
 
     def test_dataset_and_overrides_forwarded_to_connector(self):
-        """``dataset`` and ``overrides`` are forwarded to ``SpiralDBConnector``."""
+        """``dataset`` and ``overrides`` are forwarded to ``SpiralDBKeyedConnector``."""
         overrides = {"server.url": "http://api.spiraldb.dev"}
         _make_table(dataset="prod")
-        with patch(_CONNECTOR, wraps=SpiralDBConnector) as connector_class:
+        with patch(_CONNECTOR, wraps=SpiralDBKeyedConnector) as connector_class:
             SpiralDBTableSource(
                 _PROJECT_ID,
                 _TABLE_NAME,
@@ -269,11 +269,11 @@ class TestConnector:
     def test_every_connector_is_closed(self):
         """Close the shared connector at context exit or failed construction."""
         _make_table()
-        opened: list[SpiralDBConnector] = []
+        opened: list[SpiralDBKeyedConnector] = []
 
         def connect(**kwargs):
             """Open a real connector with ``kwargs`` and record it in ``opened``."""
-            opened.append(SpiralDBConnector(**kwargs))
+            opened.append(SpiralDBKeyedConnector(**kwargs))
             return opened[-1]
 
         with patch(_CONNECTOR, side_effect=connect):

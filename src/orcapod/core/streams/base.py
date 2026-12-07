@@ -169,6 +169,22 @@ _ZERO_ROW_MEMO: ContextVar[dict[int, tuple[object, pa.Table | None]] | None] = (
 )
 """The zero-row tables derived during one outermost ``typed_zero_row_table`` call."""
 
+_SCOPED_OUTPUT_SCHEMAS: ContextVar[
+    dict[int, tuple[object, dict[ColumnConfig, tuple[Schema, Schema]]]] | None
+] = ContextVar("_SCOPED_OUTPUT_SCHEMAS", default=None)
+
+
+@contextmanager
+def isolated_schema_predictions() -> Iterator[None]:
+    """Read and memoize candidate schemas without using or changing live predictions."""
+    zero_rows = _ZERO_ROW_MEMO.set({})
+    schemas = _SCOPED_OUTPUT_SCHEMAS.set({})
+    try:
+        yield
+    finally:
+        _SCOPED_OUTPUT_SCHEMAS.reset(schemas)
+        _ZERO_ROW_MEMO.reset(zero_rows)
+
 
 @contextmanager
 def shared_zero_row_memo() -> Iterator[None]:
@@ -762,6 +778,49 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
     def _was_recorded_by(self, tracker: TrackerProtocol) -> bool:
         """Check recording provenance without comparing stream hashes."""
         return any(recording() is tracker for recording in self._recording_trackers)
+
+    # The pipelines and jobs that captured this stream as an input, or a stream
+    # above it (ITL-1848). Their compiled graphs hold the slot this stream names.
+    _capturing_graphs: tuple[ReferenceType[TrackerProtocol], ...] = ()
+
+    def _hold_for_capture(self, graph: TrackerProtocol) -> None:
+        """Keep this stream's inputs as they are while *graph* holds the capture."""
+        held = tuple(entry for entry in self._capturing_graphs if entry() is not None)
+        if not any(entry() is graph for entry in held):
+            self._capturing_graphs = (*held, ref(graph))
+
+    def _captured_rewire_is_noop(self, inputs: tuple[StreamProtocol, ...]) -> bool:
+        """Refuse new inputs for a stream a live pipeline or job captured (ITL-1848).
+
+        A captured stream names its slot by its content, so new inputs would rename
+        a slot a compiled graph already holds. Following such a change is ITL-1847.
+
+        Args:
+            inputs: The proposed inputs.
+
+        Returns:
+            ``True`` when the stream is held and *inputs* are its current inputs, in
+            the same positions: assigning them again changes nothing. ``False`` when
+            no live pipeline or job holds the stream.
+
+        Raises:
+            InconsistentSourceError: If a live pipeline or job holds the stream and
+                *inputs* differ from its current inputs.
+        """
+        if not any(entry() is not None for entry in self._capturing_graphs):
+            return False
+        current = self.upstreams
+        if len(inputs) == len(current) and all(
+            new is old for new, old in zip(inputs, current, strict=True)
+        ):
+            return True
+        from orcapod.errors import InconsistentSourceError
+
+        raise InconsistentSourceError(
+            f"Cannot rewire {self.label!r} because a pipeline or job captured it as "
+            "an input (ITL-1559). Create a new descriptor for the new inputs; "
+            "rewiring a captured input is ITL-1847."
+        )
 
     @property
     def _identity_hasher(self) -> SemanticHasherProtocol:
@@ -1524,9 +1583,13 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
             hash(config)
         except TypeError:
             return predict()
-        if self._output_schema_memo is None:
-            self._output_schema_memo = {}
-        memo = self._output_schema_memo
+        scoped = _SCOPED_OUTPUT_SCHEMAS.get()
+        if scoped is None:
+            if self._output_schema_memo is None:
+                self._output_schema_memo = {}
+            memo = self._output_schema_memo
+        else:
+            _, memo = scoped.setdefault(id(self), (self, {}))
         if config not in memo:
             memo[config] = predict()
         return memo[config]

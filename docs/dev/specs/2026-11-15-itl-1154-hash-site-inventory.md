@@ -1,5 +1,7 @@
 # ITL-1154 hash site inventory (draft, phase 1)
 
+ITL-1564 supersedes the plain derived-source id and content identity described in this historical document. See the [current hashing reference](../../reference/hashing.md#default-source-ids-and-row-identifiers).
+
 Draft for the coordinator's review. In phase 2 it moves into `docs/reference/hashing.md`.
 
 **One-line rule** (developer, November 15, 2026): a hash always carries its label, except
@@ -63,7 +65,7 @@ frozenset); **decide** needs a decision (listed at the end).
 | P19 | `logical_types/user_class_identity.py` `identity_string` | a user class's identity record | SHA-256 hex prefix | the extension name `name@<fingerprint>` | ok (in a name) |
 | P20 | `semantic_types/universal_converter.py` (synthesized struct class) *(code only)* | the field signature text | MD5 hex, 8 digits | a synthesized Python class name | ok (in a name) |
 | P21 | `pipeline/serialization.py` `DatabaseRegistry._make_key` | a database config, canonical JSON | SHA-256 hex, 8 digits | `db_<hex>` key in a saved job | ok (in a name) |
-| P22 | `databases/spiraldb_nullability.py` `_encode` / `read_nullability_record` | the nullability path list | SHA-256 hex | chunk key and checksum of a stored metadata record | ok (in a name, checked on read) |
+| P22 | `databases/spiraldb_keyed/nullability.py` `_encode` / `read_nullability_record` | the nullability path list | SHA-256 hex | chunk key and checksum of a stored metadata record | ok (in a name, checked on read) |
 | P23 | random ids: `job.py` `run_id` (`uuid4`), orchestrators' `run_id`, `datagram.py` `uuid7`, `data_function.py` record `uuid7`, observers' `uuid7`, `function_node.py` correlation key `uuid4` | nothing | random | ids | ok (not hashes) |
 | P24 | builtin `hash()`: `pipeline/graph.py` `_sanitize_node_id`, `core/streams/base.py` (config cache key), `ContentIdentifiableBase.__hash__` | Python objects | process-dependent | Graphviz node ids, in-memory keys | ok (display only) |
 | P25 | `hashing/arrow_utils.py` `get_pyarrow_table_hash`, `hashing/arrow_serialization.py` *(code only)* | Arrow tables | SHA-256, SHA3, BLAKE2b hex | **no caller anywhere in the library** | **decide** (D9) |

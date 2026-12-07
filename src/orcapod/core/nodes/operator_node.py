@@ -29,6 +29,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from orcapod import contexts
+from orcapod.core.base import isolating_identity_hashes
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
 from orcapod.core.data_tags import (
     mark_data_tags,
@@ -87,6 +88,7 @@ from orcapod.contexts.stored import (
     data_context_field,
     find_stale_tables,
     require_storable,
+    require_storable_path,
     keep_rows_of_data_context,
     require_same_data_context,
     describe_database_table,
@@ -106,7 +108,7 @@ from orcapod.protocols.hashing_protocols import IdentityWalkProtocol
 from orcapod.system_constants import OPERATOR_DB_SCHEMA_VERSION, constants
 import orcapod.core.row_ids as row_ids
 from orcapod.types import CacheMode, ColumnConfig, ContentHash, Schema
-from orcapod.utils import arrow_utils
+from orcapod.utils import arrow_utils, schema_utils
 
 logger = logging.getLogger(__name__)
 
@@ -130,6 +132,10 @@ def _stored_only_fields() -> "tuple[pa.Field[Any], pa.Field[Any]]":
 
 
 if TYPE_CHECKING:
+    from orcapod.protocols.core_protocols.streams import (
+        RecordBatchInput,
+        RecordBatchOutput,
+    )
     from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
 
 
@@ -426,11 +432,15 @@ class OperatorNodeBase(StreamBase):
         """Replace the node's inputs.
 
         Raises:
+            InconsistentSourceError: If a live pipeline or job captured this node as
+                an input and ``value`` holds other inputs (ITL-1848); nothing changes.
             ValueError: If the node caches (``LOG`` or ``REPLAY``) and a source
                 feeding ``value`` is restricted (ITL-1218); nothing changes.
         """
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
 
+        if self._captured_rewire_is_noop(tuple(value)):
+            return
         refuse_restricted_operator_cache(self, self.cache_mode, streams=value)
         with self._identity_lock:
             self._input_streams = value
@@ -592,13 +602,19 @@ class OperatorNodeBase(StreamBase):
         """
         if self._operator is None:
             return self._stored_pipeline_path
-        if self._node_identity_path_cache is not None:
+        isolated = isolating_identity_hashes()
+        if not isolated and self._node_identity_path_cache is not None:
             return self._node_identity_path_cache
-        # Hashes inside a path are bare hex digests: a label never enters a name.
+        path = self._identity_path_from_hashes()
+        if self._table_scope == "pipeline_hash" and not isolated:
+            self._node_identity_path_cache = path
+        return path
+
+    def _identity_path_from_hashes(self) -> tuple[str, ...]:
+        """Build a table path from the URI, scope and live or saved hashes."""
         path = self.node_uri + (f"schema:{self.pipeline_hash().to_hex()}",)
-        if self._table_scope != "pipeline_hash":
+        if self._table_scope == "content_hash":
             return path + (f"instance:{self.content_hash().to_hex()}",)
-        self._node_identity_path_cache = path
         return path
 
     @property
@@ -1054,8 +1070,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
 
         With caching on, checks the cache's own columns (``__node_content_hash``,
         ``__data_context``, and the entry id and insertion time every row is stored
-        with, ``_stored_only_fields``); the operator's output columns are checked
-        when they are written. Nothing is computed and nothing changes.
+        with, ``_stored_only_fields``). For writable SpiralDB, it also checks the
+        output columns whose Arrow types are known without reading rows.
 
         Args:
             pipeline_database: The database for the cache.
@@ -1067,6 +1083,12 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         """
         if cache_mode == CacheMode.OFF:
             return
+        require_database_keeps_marker(pipeline_database, stream_data_tags(self))
+        require_storable_path(
+            pipeline_database, lambda: self._stored_table_path, node_label=self.label
+        )
+        from orcapod.databases.spiraldb_keyed.write_scope import writable_connectors
+
         try:
             require_storable(
                 pipeline_database,
@@ -1078,6 +1100,10 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                     ]
                 ),
             )
+            if writable_connectors((pipeline_database,)):
+                output = self._typed_zero_row_table()
+                if output is not None:
+                    require_storable(pipeline_database, output.schema)
         except UnstorableColumnError as exc:
             exc.add_context(node_label=self.label)
             raise
@@ -1106,14 +1132,13 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
 
         refuse_restricted_operator_cache(self, cache_mode)
-        if cache_mode != CacheMode.OFF:
-            # A stored table states its data-tags; refuse a database that
-            # cannot, before anything runs or is written (ITL-1019).
-            require_database_keeps_marker(pipeline_database, stream_data_tags(self))
-
-        # A database that cannot store the cache refuses it now, before anything
-        # runs or changes (ITL-1162).
         self.require_storable_tables(pipeline_database, cache_mode)
+        self._attach_databases(pipeline_database, cache_mode)
+
+    def _attach_databases(
+        self, pipeline_database: ArrowDatabaseProtocol, cache_mode: CacheMode
+    ) -> None:
+        """Install a database and cache mode that have passed attachment checks."""
         self._skipped_rows_reported = False
         self._stale_tables_checked = False
         self._row_count_checked = False
@@ -1139,6 +1164,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         databases: dict[str, Any],
         job_content_hash: str | None = None,
         expected_row_count: int | None = None,
+        *,
+        restore_cache_path: bool = False,
     ) -> OperatorJobNode:
         """Construct an OperatorJobNode from a serialized descriptor.
 
@@ -1163,6 +1190,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 the job was saved, from the job file's optional ``run.expected_rows``;
                 ``None`` when not recorded. Advisory: a read returns what the database
                 holds and only warns (``OrcapodDatabaseContentWarning``) when it differs.
+            restore_cache_path: Derive the cache path from saved hashes for a source-only
+                load that skips reconstructing the operator.
 
         Returns:
             A new ``OperatorJobNode`` instance.
@@ -1259,6 +1288,13 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         node._stored_node_uri = tuple(descriptor.get("node_uri") or [])
         node._table_scope = table_scope
         node._node_identity_path_cache = None
+
+        if (
+            restore_cache_path
+            and not node._stored_pipeline_path
+            and job_content_hash is not None
+        ):
+            node._stored_pipeline_path = node._identity_path_from_hashes()
 
         # Determine load status based on DB availability and cache mode.
         # An uncached operator (cache_mode=OFF) never writes records to the
@@ -1631,7 +1667,9 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             return None
         return self._filter_by_content_hash(records)
 
-    def _read_current_context_records(self) -> "pa.Table | None":
+    def _read_current_context_records(
+        self, *, include_recorded_at: bool = False
+    ) -> "pa.Table | None":
         """Read every row of this node's stored table written under the current data context.
 
         The rows of every run that shares the table, before ``_filter_by_content_hash``
@@ -1643,8 +1681,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         (``_stream_over_stored``).
 
         The columns a row is stored with beside its key, its entry id and its
-        insertion time (``_STORED_ONLY_COLUMNS``, ITL-1471), are dropped here, so no
-        read that serves rows shows them.
+        insertion time (``_STORED_ONLY_COLUMNS``, ITL-1471), are dropped here.
+        A derived source can retain the time to choose which stored row to serve.
 
         Returns:
             The rows, with ``HASH_COLUMN_NAME`` and ``NODE_CONTENT_HASH_COL`` and without
@@ -1661,6 +1699,29 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         )
         if records is None:
             return None
+        try:
+            saved = self._descriptor.get("output_schema") if self._loaded else None
+            if saved is not None:
+                # A descriptor distinguishes a legacy user name from a system tag.
+                schema_utils.require_names_not_system(
+                    set(saved.get("tag", {})) | set(saved.get("data", {}))
+                )
+            schema_utils.require_stored_stream_column_names(
+                records.column_names,
+                (
+                    self.HASH_COLUMN_NAME,
+                    constants.NODE_CONTENT_HASH_COL,
+                    constants.DATA_CONTEXT_COL,
+                    *_STORED_ONLY_COLUMNS,
+                ),
+            )
+        except InputValidationError as exc:
+            location = "/".join(
+                self._pipeline_database.base_path + self._stored_table_path
+            )
+            raise InputValidationError(
+                f"{exc} Stored stream table: {location}"
+            ) from exc
         self._check_stored_data_tags(records.schema)
         stored_rows = records.num_rows
         records = keep_rows_of_data_context(records, self.data_context_key)
@@ -1670,9 +1731,11 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 self._pipeline_database.base_path + self._stored_table_path,
                 stored_rows - records.num_rows,
             )
-        return self._in_row_order_on_read(
-            records.drop([constants.DATA_CONTEXT_COL, *_STORED_ONLY_COLUMNS])
+        stored_only = (
+            (row_ids.ENTRY_ID_COL,) if include_recorded_at else _STORED_ONLY_COLUMNS
         )
+        drop = [constants.DATA_CONTEXT_COL, *stored_only]
+        return self._in_row_order_on_read(records.drop(drop))
 
     def _in_row_order_on_read(self, records: "pa.Table") -> "pa.Table":
         """Put a stored table's user columns in row order; bookkeeping stays in place.
@@ -1730,7 +1793,9 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             self.data_context.type_converter,
         )
 
-    def _read_run_records(self) -> "pa.Table | None":
+    def _read_run_records(
+        self, *, include_recorded_at: bool = False
+    ) -> "pa.Table | None":
         """Read the stored rows of this node's run: its content hash, current context.
 
         A loaded node names its run by the content hash its job file records (every
@@ -1740,7 +1805,9 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             The run's stored rows (``_read_stored_records``), or ``None`` when the table
             does not exist.
         """
-        stored = self._read_current_context_records()
+        stored = self._read_current_context_records(
+            include_recorded_at=include_recorded_at
+        )
         records = None if stored is None else self._filter_by_content_hash(stored)
         return records
 
@@ -2051,14 +2118,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             SourceSpecMismatchError: If a bound source now depends on a bindable slot
                 or the live inputs contain a cycle (ITL-1559).
         """
-        from orcapod.pipeline.node_run import (
-            check_sources,
-            depends_on_job_nodes,
-            refuse_unloadable_inputs,
-            run_with_dependencies,
-        )
+        from orcapod.pipeline.node_run import database_write_scope
         from orcapod.pipeline.restrictions import refuse_restriction_conflicts
-        from orcapod.pipeline.run_summary import warn_row_failures
         from orcapod.pipeline.source_consistency import (
             require_consistent_sources,
             require_live_source_bindings,
@@ -2072,6 +2133,29 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         # source, is refused before any source is checked and before anything is
         # computed or written (ITL-1218).
         refuse_restriction_conflicts([self])
+        # The write scopes of the writable SpiralDB databases the run may write are
+        # held from the source check to the end of the run.
+        with database_write_scope([self], load_only=load_only):
+            return self._run_in_write_scope(
+                load_only=load_only,
+                caller=sys._getframe(1),  # pyright: ignore[reportPrivateUsage]  # the caller's line is where the warning is shown
+            )
+
+    def _run_in_write_scope(self, *, load_only: bool, caller: Any) -> StreamView:
+        """``run`` from its source check on, the run's write scopes held.
+
+        Args:
+            load_only: As for ``run``.
+            caller: The frame of the ``run()`` caller, where a warning is shown.
+        """
+        from orcapod.pipeline.node_run import (
+            check_sources,
+            depends_on_job_nodes,
+            refuse_unloadable_inputs,
+            run_with_dependencies,
+        )
+        from orcapod.pipeline.run_summary import warn_row_failures
+
         # Every source feeding the run first takes in any new data (ITL-1102).
         unchecked = check_sources([self])
         if self.holds_current_run(load_only=load_only):
@@ -2082,7 +2166,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             )
             self._last_run = summary
             if not summary.ok:
-                warn_row_failures(summary, sys._getframe(1))  # pyright: ignore[reportPrivateUsage]  # the caller's line is where the warning is shown
+                warn_row_failures(summary, caller)
             return self._run_view(computed=False)
         if self._loaded:
             raise self._cannot_compute_error()
@@ -2277,6 +2361,15 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
     # DB retrieval
     # ------------------------------------------------------------------
 
+    def _stored_rows_for_source(self) -> "pa.Table | None":
+        """Read the node's stored rows with their recording times for derivation."""
+        if self._pipeline_database is None:
+            return None
+        records = self._read_run_records(include_recorded_at=True)
+        if self._loaded:
+            self._check_expected_rows(0 if records is None else records.num_rows)
+        return records
+
     def get_all_records(
         self,
         columns: ColumnConfig | dict[str, Any] | None = None,
@@ -2346,6 +2439,22 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
     # DerivedSource
     # ------------------------------------------------------------------
 
+    def _stored_source_schema(self) -> "pa.Schema | None":
+        """Inspect stored field metadata without fetching the operator's rows."""
+        if self._pipeline_database is None:
+            return None
+        return self._pipeline_database.get_table_schema(self._stored_table_path)
+
+    def _stored_source_unavailable_reason(self) -> str | None:
+        """Return why the node cannot present a stored source, without reading rows."""
+        if self._pipeline_database is None:
+            return "no pipeline database binding is available"
+        if self._saved_run_content_hash is None:
+            return "no cache key was saved for the operator"
+        if not self._pipeline_database.table_exists(self._stored_table_path):
+            return "no cache table exists for the saved operator"
+        return None
+
     def as_source(
         self,
         tags_as_data: "Mapping[str, str] | None" = None,
@@ -2354,26 +2463,24 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
     ):
         """Return a DerivedSource backed by the DB records of this node.
 
-        Without ``tags_as_data`` and ``source_id``, its ``source_id`` is the
-        ``DerivedSource`` default, ``derived_v1:<algorithm label>:<hex>`` of this
-        node's content hash.
+        The default id in both forms is
+        ``derived_v1:<job path>:<algorithm label>:<hex>``, using the job name and
+        this node's content hash.
 
         Args:
             tags_as_data: Maps a tag column of this node to the name of a data
                 column that receives a copy of it. When given, the result is a
-                new root source with its own provenance, which needs a
-                ``source_id``.
+                new root source with its own provenance.
 
                 :::caution[Provisional]
                 `tags_as_data` may change or be removed in a later version. Start
                 with a data-tag at the source, or start with data and promote it
                 to a data-tag if needed.
                 :::
-            source_id: The source's name. Required with ``tags_as_data``, which
-                has no default (ITL-1313).
+            source_id: The source's name. Required when there is no usable job name.
 
         Raises:
-            ValueError: If ``tags_as_data`` is given without a ``source_id``.
+            ValueError: If neither an explicit name nor a default is available.
             RuntimeError: If no database is attached.
             InputValidationError: If ``tags_as_data`` is not valid for this
                 node's columns.
@@ -2383,9 +2490,6 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
 
         from orcapod.core.sources.derived_source import DerivedSource
 
-        # Without a source_id the plain form takes the DerivedSource default
-        # (``derived_v1:<algorithm label>:<hex>`` of this node's content hash); the
-        # ``tags_as_data`` form refuses to be built without one (ITL-1313).
         return DerivedSource(
             origin=self,
             source_id=source_id,
@@ -2577,3 +2681,160 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 # A close that raises or is cancelled fails the run: no rows.
                 self.clear_cache()
                 raise
+
+    async def async_execute_batches(
+        self,
+        inputs: Sequence[RecordBatchInput],
+        output: RecordBatchOutput,
+        *,
+        observer: "ExecutionObserverProtocol | None" = None,
+        load_only: bool = False,
+    ) -> None:
+        """Run the node over input channels of Arrow record batches (ITL-1347, stage 5a).
+
+        The record-batch form of ``async_execute``, for a unary operator whose every
+        output row comes from one input row (``ROW_BY_ROW``) or that reads its whole
+        input first (a barrier), in a job's async run. Everything ``async_execute``
+        does is done here, at the same points: the loaded and restricted-cache
+        refusals, the observer hooks, ``REPLAY`` (the stored rows sent while every
+        input is read to its end), the data-context check of a ``LOG`` node before the
+        first batch, the kept output, the ``LOG`` store and the modified time.
+
+        The operator runs its record-batch form (``async_execute_batches``): a
+        row-by-row operator sends each input batch's result as it arrives, a barrier
+        reads all of its input first (``InputChannel.to_stream``). The kept output is
+        what was sent (``output.result()``, the output retains its batches). A
+        failure of an input's producer, also one after its last batch (its store,
+        modified time or end hook), reaches the operator as ``UpstreamFailedError``,
+        never as a normal end: the producer's output holds its end until its node's
+        work succeeded (``hold_end``). The operator then fails, so the node keeps and
+        stores nothing, by construction. A failure or cancellation fails ``output``
+        (also once closed, while it holds its end) and closes every input.
+
+        Args:
+            inputs: The input channels, one per upstream, in the operator's order.
+            output: The node's output channel (retaining); its stream is this node.
+            observer: Optional execution observer for hooks.
+            load_only: As for ``execute``: a ``LOG`` node stores nothing (ITL-1095).
+
+        Raises:
+            ValueError: If the node caches (``LOG`` or ``REPLAY``) and a source
+                feeding its ``upstreams`` is restricted (ITL-1218); nothing is
+                read or written, and the output fails.
+        """
+        from orcapod.core.operators.static_output_pod import close_inputs
+        from orcapod.pipeline.observer import NoOpObserver
+        from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
+
+        try:
+            # A loaded node runs only in a load-only run, with its rebuilt operator.
+            if self._loaded and (not load_only or self._operator is None):
+                raise self._cannot_compute_error()
+            refuse_restricted_operator_cache(self, self._cache_mode)
+        except BaseException as error:
+            output.fail(error)
+            await close_inputs(inputs, error)
+            raise
+
+        obs = observer if observer is not None else NoOpObserver()
+        try:
+            require_current_outputs(self)
+            node_label = self.label
+            node_hash = self.content_hash().to_string()
+            ctx_obs = obs.contextualize(*self.node_identity_path)
+            ctx_obs.on_node_start(node_label, node_hash)
+            self._run_load_only = load_only
+
+            if (
+                self._pipeline_database is not None
+                and self._cache_mode == CacheMode.REPLAY
+            ):
+                await self._replay_batches(inputs, output)
+                ctx_obs.on_node_end(node_label, node_hash)
+                await output.close()
+                return
+
+            should_store = (
+                not load_only
+                and self._pipeline_database is not None
+                and self._cache_mode == CacheMode.LOG
+            )
+            if should_store:
+                # Batches are sent while the operator runs, so an input this node
+                # will refuse to store must be refused before the first batch leaves.
+                for input_stream in self._input_streams:
+                    require_same_data_context(
+                        input_stream.data_context_key, self.data_context_key
+                    )
+            operator = cast(StaticOutputOperatorPod, self._operator)
+            # The operator closes its inputs, then the output, once it is done; it
+            # fails the output if it fails. The output holds its end from its readers
+            # until the orchestrator releases it after this method returned: a failure
+            # of the bookkeeping below fails the output, and a reader raises
+            # ``UpstreamFailedError``, never ends normally (e7).
+            await operator.async_execute_batches(inputs, output)
+            kept = output.result()
+            if kept.as_table(columns=ZERO_ROW_INPUT_COLUMNS).num_rows:
+                self._cached_output_stream = kept
+                if should_store:
+                    self._store_output_stream(kept)
+            else:
+                # A completed run with no rows keeps the operator's result over its
+                # inputs with no rows, typed as their rows are (ITL-1080, ITL-912), in
+                # the column order of a run with rows (ITL-1131). Nothing is stored.
+                empty_result = operator.process(
+                    *(
+                        StaticOutputOperatorPod._materialize_upstream(
+                            [], channel.stream, zero_rows=True
+                        )
+                        for channel in inputs
+                    )
+                )
+                _ = list(empty_result.iter_data())
+                self._cached_output_stream = (
+                    StaticOutputOperatorPod._zero_rows_in_row_order(empty_result)
+                )
+            self._update_modified_time()
+            ctx_obs.on_node_end(node_label, node_hash)
+        except BaseException as error:
+            # A run that raised or was cancelled defines no rows; no reader takes the
+            # output for complete.
+            self.clear_cache()
+            output.fail(error)
+            await close_inputs(inputs, error)
+            raise
+
+    async def _replay_batches(
+        self, inputs: Sequence[RecordBatchInput], output: RecordBatchOutput
+    ) -> None:
+        """``REPLAY`` in the record-batch form: send the stored rows, reading every
+        input to its end meanwhile, so the upstream nodes run over every row, as with
+        the sync orchestrator.
+
+        The stored rows are sent as ``execute`` hands them on (the stored table, under
+        this node's identity). The node is stamped once every input has ended.
+        """
+        from orcapod.core.operators.static_output_pod import close_inputs
+
+        async def read_to_end(channel: RecordBatchInput) -> None:
+            """Read ``channel`` to its end, discarding its batches; an input's
+            failure (``UpstreamFailedError``) is raised, which is why the replay
+            awaits these reads after it has sent every stored batch."""
+            async for _ in channel:
+                pass
+
+        reads = [asyncio.ensure_future(read_to_end(channel)) for channel in inputs]
+        try:
+            self._replay_from_cache()
+            assert self._cached_output_stream is not None
+            table = self._cached_output_stream.as_table(columns=ZERO_ROW_INPUT_COLUMNS)
+            for batch in table.to_batches():
+                if batch.num_rows:
+                    await output.send(batch)
+            _ = await asyncio.gather(*reads)
+            self._update_modified_time()
+        finally:
+            for read in reads:
+                _ = read.cancel()
+            _ = await asyncio.gather(*reads, return_exceptions=True)
+        await close_inputs(inputs)

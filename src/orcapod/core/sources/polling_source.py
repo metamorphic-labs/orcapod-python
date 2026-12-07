@@ -28,6 +28,7 @@ from orcapod.core.sources.source_ids import hash_source_name
 from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
     normalize_record_id_columns,
+    require_source_column_names,
     read_arrow_frame_input,
     require_live_logical_types,
     require_supported_nullable_types,
@@ -49,9 +50,8 @@ from orcapod.errors import (
     SchemaInconsistencyError,
 )
 from orcapod.logical_types.canonical_form import declaration_form_schema
-from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, ContentHash, Cursor, PollingConfig, Schema
-from orcapod.utils import arrow_utils, schema_utils
+from orcapod.utils import arrow_utils
 from orcapod.utils.arrow_utils import system_tag_column_names
 from orcapod.semantic_types.narrow_float_keys import (
     require_python_schema_without_narrow_float_keys,
@@ -345,7 +345,7 @@ class PollingSource(RootSource, Generic[T]):
                 if isinstance(unified_schema, pa.Schema)
                 else tuple(unified_schema.keys())
             )
-            schema_utils.require_names_not_system_tags(names)
+            require_source_column_names(names)
         if isinstance(unified_schema, pa.Schema):
             require_supported_nullable_types(unified_schema)
             require_live_logical_types(unified_schema)
@@ -586,16 +586,35 @@ class PollingSource(RootSource, Generic[T]):
         _ = self._sync_poll_and_commit()
         return self._get_combined_stream().keys(columns=columns, all_info=all_info)
 
-    def _typed_zero_row_table(self) -> pa.Table | None:
-        """The zero-row table of the rows polled so far; ``None`` before a poll.
+    @property
+    @override
+    def _generated_record_id_column(self) -> str | None:
+        """Return the field generated when the first batch was built."""
+        return self._batches[0].generated_record_id_column if self._batches else None
 
-        See ``typed_zero_row_table``. Never polls. Before the first poll the source
-        knows only the Python schema ``impl.schema()`` declares, which cannot say an
-        Arrow type such as ``int8`` (a known limitation, ITL-912).
+    def _typed_zero_row_table(self) -> pa.Table | None:
+        """The zero-row table of the rows polled so far, or, before the first poll, of
+        the declared schema; ``None`` before a poll with no schema declared.
+
+        See ``typed_zero_row_table``. Never polls and reads no row. Before the first
+        poll a source that declared its schema (``impl.schema()``) builds the zero-row
+        table a poll would give, from its declared Arrow schema (ITL-1852): every
+        batch is built under that schema, so the types are the rows'.
         """
         batches = list(self._batches)  # snapshot, as in ``_get_combined_stream``
         if not batches:
-            return None
+            if self._declared_arrow is None:
+                return None
+            declared = self._declared_arrow
+            built = SourceStreamBuilder(self.data_context).build(
+                declared.empty_table(),
+                tag_columns=self._tag_columns,
+                source_name=self._source_name,
+                kind_part=self.kind_part(),
+                record_id_columns=self._record_id_columns,
+                input_schema=declared,
+            )
+            return typed_zero_row_table(built.stream)
         # Each batch with no rows, combined as the batches themselves are (the same
         # schema check and promotion), so the cost does not grow with the rows polled.
         result: ArrowTableStream | None = None
@@ -874,11 +893,8 @@ class PollingSource(RootSource, Generic[T]):
                 committed earlier. Nothing is committed and the cursor does not move.
         """
         table = new_stream.as_table(columns={"system_tags": True})
-        (column,) = [
-            name
-            for name in table.column_names
-            if name.startswith(constants.SYSTEM_TAG_RECORD_ID_PREFIX)
-        ]
+        column = new_stream.generated_record_id_column
+        assert column is not None
         record_ids = cast("list[str]", table.column(column).to_pylist())
         repeated = sorted(self._committed_record_ids.intersection(record_ids))
         if repeated:
@@ -942,6 +958,8 @@ class PollingSource(RootSource, Generic[T]):
         skipped so that a spurious all-non-nullable schema is never recorded.
         """
 
+        require_source_column_names(df.columns)
+
         # Handle Object-dtype columns (same pattern as DataFrameSource)
         object_columns = [c for c in df.columns if df[c].dtype == pl.Object]
         if object_columns:
@@ -950,15 +968,13 @@ class PollingSource(RootSource, Generic[T]):
             )
             df = df.with_columns([pl.from_arrow(c) for c in sub_table])
 
-        schema_utils.require_names_not_system_tags(df.columns)
-        raw = df.to_arrow()
-        require_supported_nullable_types(raw.schema)
+        arrow_table = df.to_arrow()
+        require_supported_nullable_types(arrow_table.schema)
         # An Arrow input has already been checked against its authoritative schema.
         # Polars conversion can export a live, unregistered extension as storage.
         if input_schema is None:
-            input_schema = raw.schema
+            input_schema = arrow_table.schema
             require_live_logical_types(input_schema)
-        arrow_table = arrow_utils.drop_system_columns(raw)
 
         # Establish canonical schema on first call; apply it on every call.
         if self._canonical_arrow_schema is None:

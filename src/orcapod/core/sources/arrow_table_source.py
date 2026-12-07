@@ -9,12 +9,12 @@ from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
     normalize_record_id_columns,
+    require_source_column_names,
     require_supported_nullable_types,
 )
 from orcapod.utils import arrow_utils
 from orcapod.utils.schema_utils import (
     _normalize_column_list,
-    require_names_not_system_tags,
 )
 
 if TYPE_CHECKING:
@@ -26,9 +26,11 @@ logger = logging.getLogger(__name__)
 class ArrowTableSource(RootSource):
     """A source backed by an in-memory PyArrow Table.
 
-    Uses ``SourceStreamBuilder`` to strip system columns, add per-row
-    source-info provenance columns and a system tag column encoding the
-    schema hash, then wraps the result in an ``ArrowTableStream``.
+    ``SourceStreamBuilder`` refuses reserved column names beginning with ``_``.
+    Rename your own columns or drop system columns before building the source.
+    The builder adds per-row source-info provenance columns and a system tag
+    column encoding the schema hash, then wraps the result in an
+    ``ArrowTableStream``.
 
     Nullable handling
     -----------------
@@ -111,7 +113,7 @@ class ArrowTableSource(RootSource):
         super().__init__(**kwargs)
         tag_columns = _normalize_column_list(tag_columns)
 
-        require_names_not_system_tags(table.column_names)
+        require_source_column_names(table.column_names)
         if infer_nullable:
             require_supported_nullable_types(table.schema)
             logger.debug(

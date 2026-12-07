@@ -26,7 +26,6 @@ and is tested as such below.
 
 from __future__ import annotations
 
-import itertools
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -65,6 +64,9 @@ from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
 from orcapod.pipeline.sync_orchestrator import SyncPipelineOrchestrator
 from orcapod.types import CacheMode, Condition
 from orcapod.protocols.core_protocols import StreamProtocol
+
+from tests.profiles import arrangements as order_variants
+from tests.profiles import pairwise
 
 from .several_items import (
     DATA_FIRST_REVERSED,
@@ -376,7 +378,7 @@ def test_the_order_of_a_set_argument_changes_nothing(
     """Every permutation: same rows, hashes, column names AND column order."""
     arrangement = Arrangement(MAIN.tags, TAGS_FIRST, role)
     results: dict[str, dict[str, object]] = {}
-    for items in itertools.permutations(case.items):
+    for items in order_variants(case.items):
         op = _make(case, items)
         stream = op(make_source(MAIN, arrangement))
         results[repr(items)] = {
@@ -401,7 +403,7 @@ def test_polars_filter_predicates_in_any_order_choose_the_same_rows(
     """Three predicates over a data column, a tag and a data column, in every order."""
     source = make_source(MAIN, Arrangement(MAIN.tags, TAGS_FIRST, role))
     rows = {}
-    for order in itertools.permutations(PREDICATES):
+    for order in order_variants(PREDICATES):
         op = PolarsFilter(predicates=list(order))
         stream = op(source)
         rows[repr(order)] = rows_fingerprint(list(stream.iter_data()))
@@ -427,7 +429,7 @@ def test_polars_filter_predicate_order_is_not_identity(role: str) -> None:
             .to_string(),
             **fingerprint(PolarsFilter(predicates=list(order))(source)),
         }
-        for order in itertools.permutations(PREDICATES)
+        for order in order_variants(PREDICATES)
     }
     _assert_all_equal(results)
 
@@ -619,7 +621,7 @@ def test_join_result_does_not_depend_on_the_order_of_its_inputs(
     """Every permutation of the inputs: same rows, hashes, system-tag names, order."""
     specs = JOIN_INPUTS[n]
     results: dict[str, dict[str, object]] = {}
-    for permutation in itertools.permutations(range(len(specs))):
+    for permutation in order_variants(range(len(specs))):
         sources = _sources(specs, 0, TAGS_FIRST, role)
         ordered = [sources[i] for i in permutation]
         stream = Join()(*ordered)
@@ -849,6 +851,13 @@ def _several_input_sources(
 
 def _several_input_params() -> list[Any]:
     """One parameter per several-input case, role, tag order and layout."""
+    rows = [
+        (role, order_index, layout)
+        for role in ROLES
+        for order_index in range(3)
+        for layout in LAYOUTS
+    ]
+    selected = pairwise(rows, axes=lambda row: row)
     return [
         pytest.param(
             label,
@@ -858,9 +867,7 @@ def _several_input_params() -> list[Any]:
             id=f"{label}/{role}/{order_index}/{layout}",
         )
         for label in SEVERAL_INPUT_CASES
-        for role in ROLES
-        for order_index in range(3)
-        for layout in LAYOUTS
+        for role, order_index, layout in selected
     ]
 
 

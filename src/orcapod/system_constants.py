@@ -30,6 +30,7 @@ IS_EPHEMERAL_COL = "is_ephemeral"
 # component before its layout: the revision of its data function type's own record
 # (``rev1``, declared by the type, ``core/data_function_types.py``).
 PIPELINE_DB_SCHEMA_VERSION = "pdb_v2"
+PIPELINE_REPOSITORY_SCHEMA_VERSION = "prdb_v1"
 RESULT_DB_SCHEMA_VERSION = "rdb_v1"
 TRACKING_DB_SCHEMA_VERSION = "tdb_v2"
 OPERATOR_DB_SCHEMA_VERSION = "odb_v3"

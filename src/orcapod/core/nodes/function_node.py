@@ -31,8 +31,11 @@ from typing import Any, Literal, NamedTuple, cast
 
 import polars as pl
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from orcapod import contexts
+from orcapod.core.base import isolating_identity_hashes
+from orcapod.core.result_cache import read_stored_result_table
 from orcapod.core.output_bindings import (
     OutputBindings,
     capture_output_bindings,
@@ -40,6 +43,7 @@ from orcapod.core.output_bindings import (
 )
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
 from orcapod.core.function_pod import (
+    _FunctionPodBase,  # pyright: ignore[reportPrivateUsage]  # function pod dispatch within a node
     fall_through_tags,
     function_input,
     function_input_schema,
@@ -63,7 +67,9 @@ from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
     StreamBase,
     check_head_size,
+    schema_requires_io,
     short_stream_repr,
+    typed_arrow_schemas,
 )
 from orcapod.core.streams.view import (
     BLUEPRINT_NOTE,
@@ -82,6 +88,7 @@ from orcapod.core.database_writes import (
     exclude_unpublished_result,
     track_database_write,
 )
+from orcapod.core.pod_result_databases import result_databases_of_pods
 from orcapod.core.provisional_pods import CONTEXT_FUNCTION_POD, warn_provisional_pod
 from orcapod.errors import (
     EphemeralResultMissingError,
@@ -103,6 +110,7 @@ from orcapod.contexts.stored import (
     report_rows_of_other_data_contexts,
     report_unexpected_row_count,
     require_storable,
+    require_storable_path,
 )
 from orcapod.utils.database_errors import (
     commit_best_effort,
@@ -121,6 +129,10 @@ from orcapod.protocols.core_protocols import (
 )
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.protocols.hashing_protocols import IdentityWalkProtocol
+from orcapod.protocols.spiraldb_run import (
+    InOrderFlushProtocol,
+    invocation_write_database,
+)
 from orcapod.protocols.observability_protocols import (
     DataExecutionLoggerProtocol,
     ExecutionObserverProtocol,
@@ -144,6 +156,16 @@ logger = logging.getLogger(__name__)
 
 PIPELINE_RUN_ID_COL = "__pipeline_run_id"
 PIPELINE_RECORDED_AT_COL = "__recorded_at"
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class StoredFunctionTables:
+    """Listed paths and Arrow schemas for a read-only function node."""
+
+    pipeline_path: tuple[str, ...]
+    result_path: tuple[str, ...]
+    arrow_schemas: tuple[pa.Schema, pa.Schema]
+
 
 _PIPELINE_RECORDING_FIELDS = (
     pa.field(PIPELINE_RUN_ID_COL, pa.large_string()),
@@ -183,6 +205,36 @@ def _pipeline_meta_schema() -> pa.Schema:
             *_PIPELINE_RECORDING_FIELDS,
         ]
     )
+
+
+def require_discoverable_pipeline_records(
+    table: pa.Table, *, node_hash: bytes | None = None
+) -> None:
+    """Validate the table bookkeeping and read lineage for the selected node."""
+    from orcapod.core.sources.derived_source import read_stored_lineage
+
+    for field in _pipeline_meta_schema():
+        if field.name not in table.column_names:
+            raise InputValidationError(f"missing pipeline column {field.name!r}")
+        found = table.schema.field(field.name)
+        if (
+            arrow_utils.normalize_to_large_types(found.type, keep_null=True)
+            != field.type
+        ):
+            raise InputValidationError(
+                f"pipeline column {field.name!r} has type {found.type}; expected {field.type}"
+            )
+        if not field.nullable and table[field.name].null_count:
+            raise InputValidationError(
+                f"pipeline column {field.name!r} contains null values"
+            )
+    if node_hash is None:
+        read_stored_lineage(table)
+    else:
+        rows = pc.indices_nonzero(
+            pc.equal(table[constants.NODE_CONTENT_HASH_COL], pa.scalar(node_hash))
+        )
+        read_stored_lineage(table, rows=rows)
 
 
 def _large_layout(table: "pa.Table") -> "pa.Table":
@@ -370,6 +422,7 @@ def run_job_node(
         depends_on_job_nodes,
         refuse_unloadable_inputs,
         run_with_dependencies,
+        database_write_scope,
     )
     from orcapod.pipeline.restrictions import refuse_restriction_conflicts
     from orcapod.pipeline.run_summary import warn_row_failures
@@ -384,18 +437,21 @@ def run_job_node(
     # source, is refused before any source is checked and before anything is
     # computed or written (ITL-1218).
     refuse_restriction_conflicts([node])
-    # Every source feeding the run first takes in any new data (ITL-1102).
-    unchecked = check_sources([node])
-    if node.holds_current_run(load_only=load_only):
-        return
-    if depends_on_job_nodes(node):
-        summary = run_with_dependencies(
-            node, load_only=load_only, unchecked_sources=unchecked
-        )
-    else:
-        if load_only:
-            refuse_unloadable_inputs(node)
-        summary = run_alone(unchecked)
+    # The write scopes of the writable SpiralDB databases the run may write are held
+    # from the source check to the end of the run.
+    with database_write_scope([node], load_only=load_only):
+        # Every source feeding the run first takes in any new data (ITL-1102).
+        unchecked = check_sources([node])
+        if node.holds_current_run(load_only=load_only):
+            return
+        if depends_on_job_nodes(node):
+            summary = run_with_dependencies(
+                node, load_only=load_only, unchecked_sources=unchecked
+            )
+        else:
+            if load_only:
+                refuse_unloadable_inputs(node)
+            summary = run_alone(unchecked)
     if summary is None:
         return
     node._last_run = summary
@@ -414,6 +470,7 @@ class FunctionNodeBase(StreamBase):
     # ``as_table`` builds once.
     _cached_output_table: "pa.Table | None"
     _cached_content_hash_column: "pa.Array[Any] | None"
+    _discovered_storage: StoredFunctionTables | None = None
 
     def __init__(
         self,
@@ -578,12 +635,24 @@ class FunctionNodeBase(StreamBase):
 
     @property
     def upstreams(self) -> tuple[StreamProtocol, ...]:
+        if self._discovered_storage is not None:
+            return ()
         return (self._input_stream,)
 
     @upstreams.setter
     def upstreams(self, value: tuple[StreamProtocol, ...]) -> None:
+        """Replace the node's input.
+
+        Raises:
+            ValueError: If ``value`` does not hold exactly one stream.
+            InconsistentSourceError: If a live pipeline or job captured this node as
+                an input and ``value`` holds another input (ITL-1848); nothing
+                changes.
+        """
         if len(value) != 1:
             raise ValueError("FunctionPod can only have one upstream")
+        if self._captured_rewire_is_noop(tuple(value)):
+            return
         with self._identity_lock:
             self._input_stream = value[0]
             invalidate_output_lineage()
@@ -623,6 +692,13 @@ class FunctionNodeBase(StreamBase):
             ValueError: If the node was loaded and a column's saved type cannot be
                 restored to a Python type (an unregistered logical type).
         """
+        if self._discovered_storage is not None:
+            tags, data = self._discovered_storage.arrow_schemas
+            converter = self.data_context.type_converter
+            return (
+                converter.arrow_schema_to_python_schema(tags),
+                converter.arrow_schema_to_python_schema(data),
+            )
         if self._function_pod is None:
             from orcapod.logical_types.identifier import LogicalTypeIdentifierError
             from orcapod.pipeline.serialization import (
@@ -665,6 +741,9 @@ class FunctionNodeBase(StreamBase):
         columns: ColumnConfig | dict[str, Any] | None = None,
         all_info: bool = False,
     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        if self._discovered_storage is not None:
+            tags, data = self._discovered_storage.arrow_schemas
+            return tuple(tags.names), tuple(data.names)
         if self._function_pod is None:
             tag_keys = tuple(self._stored_schema.get("tag", {}).keys())
             data_keys = tuple(self._stored_schema.get("data", {}).keys())
@@ -691,6 +770,8 @@ class FunctionNodeBase(StreamBase):
         In read-only/UNAVAILABLE mode (no pod) the path stored from the
         deserialized descriptor is returned (empty tuple when absent).
         """
+        if self._discovered_storage is not None:
+            return self._discovered_storage.pipeline_path[:-1]
         if self._data_function is None:
             if (
                 isinstance(self, FunctionJobNode)
@@ -700,14 +781,16 @@ class FunctionNodeBase(StreamBase):
                     f"instance:{self.content_hash().to_hex()}",
                 )
             return self._stored_pipeline_path
-        if self._node_identity_path_cache is not None:
+        isolated = isolating_identity_hashes()
+        if not isolated and self._node_identity_path_cache is not None:
             return self._node_identity_path_cache
         pf = self._function_pod
         # Hashes inside a path are bare hex digests: a label never enters a name.
         path = pf.uri + (f"schema:{self.pipeline_hash().to_hex()}",)
         if self._table_scope != "pipeline_hash":
             return path + (f"instance:{self.content_hash().to_hex()}",)
-        self._node_identity_path_cache = path
+        if not isolated:
+            self._node_identity_path_cache = path
         return path
 
     @property
@@ -781,17 +864,34 @@ class FunctionNodeBase(StreamBase):
 
     def _zero_row_output_table(self) -> "pa.Table | None":
         """This node's rows' table with no row; see ``function_zero_row_table``."""
+        if self._discovered_storage is not None:
+            tags, data = self._discovered_storage.arrow_schemas
+            return pa.schema(
+                [*tags, *(field for field in data if field.name not in tags.names)]
+            ).empty_table()
+
         from orcapod.core.function_pod import function_zero_row_table
 
         return function_zero_row_table(
             self._input_stream,
             self.output_schema()[1],
             self.data_context,
-            output_arrow_schema=self._saved_output_arrow_schema(),
+            output_arrow_schema=self._saved_arrow_schema("data"),
         )
 
-    def _saved_output_arrow_schema(self) -> "pa.Schema | None":
-        """A loaded node's output data types as saved, or ``None`` for a live one.
+    @property
+    def arrow_schemas(self) -> "tuple[pa.Schema, pa.Schema] | None":
+        """Return a loaded node's saved Arrow pair when both schemas can be restored."""
+        if "tag" not in self._stored_schema or "data" not in self._stored_schema:
+            return None
+        tags = self._saved_arrow_schema("tag")
+        data = self._saved_arrow_schema("data")
+        if tags is None or data is None:
+            return None
+        return tags, data
+
+    def _saved_arrow_schema(self, role: Literal["tag", "data"]) -> "pa.Schema | None":
+        """A loaded node's output types for one role, or ``None`` for a live one.
 
         The saved text holds the Arrow types the node's rows were stored with; the
         Python types restored from it can stand for several (``set[int8]`` reads as
@@ -806,9 +906,9 @@ class FunctionNodeBase(StreamBase):
         nullable = saved.get("nullable")
         try:
             return arrow_schema_from_texts(
-                saved.get("data", {}),
+                saved.get(role, {}),
                 self.data_context.type_converter,
-                None if nullable is None else nullable.get("data", []),
+                None if nullable is None else nullable.get(role, []),
             )
         except (ValueError, TypeError):
             return None
@@ -985,6 +1085,9 @@ class FunctionNodeBase(StreamBase):
                 persistent result database or an ephemeral one).
 
         Raises:
+            ValueError: If a result table's path (in ``result_database`` or a
+                function's own result database) is deeper than its database allows,
+                naming this node.
             UnstorableColumnError: If the database cannot store a column, naming
                 this node.
         """
@@ -997,6 +1100,9 @@ class FunctionNodeBase(StreamBase):
         except UnstorableColumnError as exc:
             exc.add_context(node_label=self.label)
             raise
+        except ValueError as exc:
+            # A result table's path deeper than its database allows (ITL-1871).
+            raise ValueError(f"Node {self.label!r}: {exc}") from exc
 
     @abstractmethod
     def set_ephemeral_database(self, database: "ArrowDatabaseProtocol | None") -> None:
@@ -1269,9 +1375,12 @@ class _ResultDatabaseReader:
         self,
         result_database: ArrowDatabaseProtocol,
         record_path: tuple[str, ...],
+        *,
+        versioned: bool = False,
     ) -> None:
         self.result_database = result_database
         self._record_path = record_path
+        self._versioned = versioned
 
     @property
     def record_path(self) -> tuple[str, ...]:
@@ -1283,8 +1392,8 @@ class _ResultDatabaseReader:
         saved uri, whose last part is the data function type and its major; the
         revision is the one this version of Orcapod declares for that type (ITL-1259).
         """
-        if not self._record_path:
-            return ()
+        if self._versioned or not self._record_path:
+            return self._record_path
         revision = declaration_for(self._record_path[-1]).revision_component
         return self._record_path + (revision, RESULT_DB_SCHEMA_VERSION)
 
@@ -1520,6 +1629,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         self._row_count_checked: bool = False
         # Batched commits, set only while PipelineJob.run runs the node (ITL-919).
         self._commit_every_rows: int | None = None
+        self._results_in_order = False
         self._rows_since_commit = 0
         self._commit_failed = False
 
@@ -1551,6 +1661,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         All pipeline DB reads and writes use this path (not ``node_identity_path``
         directly) so that v0 and v1 schema data live at physically separate locations.
         """
+        if self._discovered_storage is not None:
+            return self._discovered_storage.pipeline_path
         return self.node_identity_path + (PIPELINE_DB_SCHEMA_VERSION,)
 
     @property
@@ -1605,6 +1717,12 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             self._current_tables_checked = False
             self._account_for_stale_tables()
 
+    def _invocation_write_database(self) -> contextlib.AbstractContextManager[None]:
+        """Register the pipeline store when the node can deliver side effects."""
+        if self._delivers_side_effects:
+            return invocation_write_database(self._pipeline_database)
+        return contextlib.nullcontext()
+
     def _refresh_stored_tables(self) -> None:
         """Read this node's stored tables from the store's current version (ITL-1408).
 
@@ -1656,7 +1774,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             SideEffectLogDataContextError: If this node delivers side effects and
                 such rows exist; nothing has been delivered or written then.
         """
-        if self._stale_tables_checked or self._pipeline_database is None:
+        if (
+            self._discovered_storage is not None
+            or self._stale_tables_checked
+            or self._pipeline_database is None
+        ):
             return
         context_key = self._stored_data_context_key
         delivers = self._delivers_side_effects
@@ -1724,6 +1846,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         """
         if self._function_pod is None:
             return
+        require_storable_path(
+            pipeline_database,
+            lambda: self._versioned_pipeline_path,
+            node_label=self.label,
+        )
         # A table must state its data-tags (ITL-1019): a database that cannot
         # is refused first, with the two ways out, as ``attach_databases`` refuses it.
         require_database_keeps_marker(
@@ -1732,8 +1859,15 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         if result_database is None:
             result_database = pipeline_database.at("_result")
         self.require_storable_results(result_database)
+        from orcapod.databases.spiraldb_keyed.write_scope import writable_connectors
+
         try:
             require_storable(pipeline_database, _pipeline_meta_schema())
+            if writable_connectors((pipeline_database,)) and not schema_requires_io(
+                self._input_stream, ColumnConfig()
+            ):
+                tags, _ = typed_arrow_schemas(self._input_stream)
+                require_storable(pipeline_database, tags)
         except UnstorableColumnError as exc:
             exc.add_context(node_label=self.label)
             raise
@@ -1780,6 +1914,16 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             self.require_storable_tables(pipeline_database, result_database)
         if ephemeral_database is not None:
             self.require_storable_results(ephemeral_database)
+        self._attach_databases(pipeline_database, result_database)
+        if ephemeral_database is not None:
+            self.set_ephemeral_database(ephemeral_database)
+
+    def _attach_databases(
+        self,
+        pipeline_database: ArrowDatabaseProtocol | None,
+        result_database: ArrowDatabaseProtocol | None,
+    ) -> None:
+        """Install the validated pipeline and result databases."""
         # Another database has its own tables of other generations to account for.
         self._stale_tables_checked = False
         self._current_tables_checked = False
@@ -1796,11 +1940,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 result_database = pipeline_database.at("_result")
 
             if self._function_pod is not None:
-                # A table must state its data-tags: refuse a database that
-                # cannot, before anything is written (ITL-1019).
-                require_database_keeps_marker(
-                    pipeline_database, fall_through_tags(self._function_pod)
-                )
                 # Normal path: wrap in CachedFunctionPod for compute + cache.
                 # A fall-through pod's results are its plain pod's (ITL-1023).
                 self._cached_function_pod = CachedFunctionPod(
@@ -1811,9 +1950,15 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 # Read-only stub path (loaded job without a live function pod).
                 # Use the record path stored from the descriptor so that
                 # get_all_records() / _load_cached_entries() can query the DB.
-                self._cached_function_pod = _ResultDatabaseReader(  # type: ignore[assignment]
+                storage = self._discovered_storage
+                self._cached_function_pod = _ResultDatabaseReader(  # pyright: ignore[reportAttributeAccessIssue]  # read-only stubs use only the reader's database and path
                     result_database=result_database,
-                    record_path=self._stored_result_record_path,
+                    record_path=(
+                        self._stored_result_record_path
+                        if storage is None
+                        else storage.result_path
+                    ),
+                    versioned=storage is not None,
                 )
                 # With a database attached, the stub can serve the results its saved
                 # run stored, though it still cannot compute.
@@ -1829,9 +1974,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             self._invalidate_content_hash_cache()
             self._invalidate_pipeline_hash_cache()
 
-        if ephemeral_database is not None:
-            self.set_ephemeral_database(ephemeral_database)
-
     # ------------------------------------------------------------------
     # from_descriptor — read-only stub for loaded jobs
     # ------------------------------------------------------------------
@@ -1844,6 +1986,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         databases: dict[str, Any] | None = None,
         job_content_hash: str | None = None,
         expected_row_count: int | None = None,
+        *,
+        stored_tables: StoredFunctionTables | None = None,
     ) -> "FunctionJobNode":
         """Create a read-only ``FunctionJobNode`` stub from a serialized descriptor.
 
@@ -1875,6 +2019,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 job file's optional ``run.expected_rows``; ``None`` when not recorded.
                 Advisory: a read always returns what the database holds and only warns
                 (``OrcapodDatabaseContentWarning``) when the database holds another number.
+            stored_tables: Paths and schemas recovered directly from a database.
 
         Returns:
             A ``FunctionJobNode`` in read-only stub mode
@@ -1926,6 +2071,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         node._load_status = LoadStatus.UNAVAILABLE
         # A run hash names historical rows. An unbound branch has no run hash.
         node._stored_content_hash = job_content_hash
+        node._discovered_storage = stored_tables
         node._stored_pipeline_hash = descriptor.get("pipeline_hash")
         node._stored_schema = descriptor.get("output_schema", {})
         node._stored_node_uri = tuple(descriptor.get("node_uri") or ())
@@ -1963,6 +2109,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         node._expected_row_count = expected_row_count
         node._row_count_checked = False
         node._commit_every_rows = None
+        node._results_in_order = False
         node._rows_since_commit = 0
         node._commit_failed = False
 
@@ -2409,18 +2556,40 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
     # Batched commits (ITL-919)
     # ------------------------------------------------------------------
 
+    def _committed_databases(self) -> list[ArrowDatabaseProtocol]:
+        """The databases this node's commits write: its pipeline database, its result
+        database, and its ephemeral result database when its results are ephemeral."""
+        databases: list[ArrowDatabaseProtocol] = []
+        if self._pipeline_database is not None:
+            databases.append(self._pipeline_database)
+        pod = self._cached_function_pod
+        if isinstance(pod, CachedFunctionPod):
+            databases.append(pod.result_database)
+        ephemeral = self._ephemeral_cached_pod
+        if self._node_config.is_result_ephemeral and isinstance(
+            ephemeral, CachedFunctionPod
+        ):
+            databases.append(ephemeral.result_database)
+        return databases
+
     @contextlib.contextmanager
-    def _batched_commits(self, rows_per_commit: int) -> Iterator[None]:
+    def _batched_commits(
+        self, rows_per_commit: int, *, results_in_order: bool = False
+    ) -> Iterator[None]:
         """Commit this node's writes every ``rows_per_commit`` rows inside the block.
 
         ``PipelineJob.run`` runs each function node inside this block. Its result
         caches stop committing after every stored result, and the node commits its
         pending writes (ephemeral results, then its result table, then the pipeline
-        records) every ``rows_per_commit`` rows and at its end. Outside the block
-        (a node run on its own) every result is committed as it is stored.
+        records) every ``rows_per_commit`` rows and at its end. A node run uses the
+        same block when ``node_run.batches_node_commits`` says so. Outside it every
+        result is committed as it is stored.
 
         Args:
             rows_per_commit: How many processed rows' writes one commit holds.
+            results_in_order: Retry failed result and pipeline-record appends one
+                row at a time up to the first failure, where the store supports
+                ordered retry (``InOrderFlushProtocol``).
 
         Yields:
             Nothing; the node commits in batches while the block runs.
@@ -2431,6 +2600,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             if isinstance(pod, CachedFunctionPod)
         ]
         self._commit_every_rows = rows_per_commit
+        self._results_in_order = results_in_order
         self._rows_since_commit = 0
         self._commit_failed = False
         for pod in pods:
@@ -2439,6 +2609,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             yield
         finally:
             self._commit_every_rows = None
+            self._results_in_order = False
             for pod in pods:
                 pod.set_auto_flush(True)
 
@@ -2452,8 +2623,18 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
     ) -> None:
         """Flush one batch and withdraw dependent records if a result write fails."""
         try:
-            if result:
+            if (
+                result
+                and self._results_in_order
+                and isinstance(database, InOrderFlushProtocol)
+            ):
+                database.flush_result_batch_in_order(
+                    path, publish_records=publish_records
+                )
+            elif result:
                 database.flush_result_batch(path, publish_records=publish_records)
+            elif self._results_in_order and isinstance(database, InOrderFlushProtocol):
+                database.flush_batch_in_order(path)
             else:
                 database.flush_batch(path)
         except BaseException as exc:
@@ -2688,6 +2869,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 than this node; raised before any row is processed, whatever the
                 error policy.
         """
+        from orcapod.databases.spiraldb_keyed.write_scope import invocation_writes
         from orcapod.pipeline.observer import NoOpObserver
 
         try:
@@ -2743,6 +2925,15 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             # successful computation), one per input: the node's rows afterwards.
             emitted_entry_ids: list[bytes] = []
             failed_rows = 0
+            execution_pod = (
+                self._ephemeral_cached_pod
+                if self._node_config.is_result_ephemeral
+                else self._cached_function_pod or self._function_pod
+            )
+            databases = [
+                self._pipeline_database,
+                *result_databases_of_pods(execution_pod),
+            ]
             for tag, data, instance_id in upstream_entries:
                 ctx_obs.on_data_start(node_label, tag, data)
 
@@ -2757,47 +2948,50 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     continue
 
                 pkt_logger = ctx_obs.create_data_logger(tag, data)
-                try:
-                    tag_out, result = self._process_data_internal(
-                        tag,
-                        data,
-                        logger=pkt_logger,
-                        run_id=run_id,
-                        instance_id=instance_id,
-                    )
-                except OrcapodDatabaseError as exc:
-                    # A failed database read or write fails the run whatever the error
-                    # policy: error_policy only decides about rows whose function
-                    # raised.
-                    exc.add_context(node_label=node_label, tag=tag.as_dict())
-                    with keep_database_error(exc, "Observer on_data_crash"):
-                        ctx_obs.on_data_crash(node_label, tag, data, exc)
-                    with keep_database_error(exc, "Observer on_node_end"):
-                        ctx_obs.on_node_end(node_label, node_hash)
-                    raise
-                except TypeIdentityError as exc:
-                    # A stored row that cannot be decoded as its class is never
-                    # skipped as a row failure, whatever the error policy (ITL-881).
-                    with keep_database_error(exc, "Observer on_data_crash"):
-                        ctx_obs.on_data_crash(node_label, tag, data, exc)
-                    with keep_database_error(exc, "Observer on_node_end"):
-                        ctx_obs.on_node_end(node_label, node_hash)
-                    raise
-                except Exception as exc:
-                    # Reported at the end of a job run (RunSummary, RowFailuresWarning),
-                    # so one traceback per failed row is only for debugging.
-                    logger.debug(
-                        "Data execution failed in %s, skipping: %s",
-                        node_label,
-                        exc,
-                        exc_info=True,
-                    )
-                    ctx_obs.on_data_crash(node_label, tag, data, exc)
-                    if error_policy == "fail_fast":
-                        ctx_obs.on_node_end(node_label, node_hash)
+                # Let the fatal database handler see a lock refusal before the
+                # enclosing scope restores the provider's original exception.
+                with invocation_writes(databases):
+                    try:
+                        tag_out, result = self._process_data_internal(
+                            tag,
+                            data,
+                            logger=pkt_logger,
+                            run_id=run_id,
+                            instance_id=instance_id,
+                        )
+                    except OrcapodDatabaseError as exc:
+                        # A failed database read or write fails the run whatever the error
+                        # policy: error_policy only decides about rows whose function
+                        # raised.
+                        exc.add_context(node_label=node_label, tag=tag.as_dict())
+                        with keep_database_error(exc, "Observer on_data_crash"):
+                            ctx_obs.on_data_crash(node_label, tag, data, exc)
+                        with keep_database_error(exc, "Observer on_node_end"):
+                            ctx_obs.on_node_end(node_label, node_hash)
                         raise
-                    failed_rows += 1
-                    continue
+                    except TypeIdentityError as exc:
+                        # A stored row that cannot be decoded as its class is never
+                        # skipped as a row failure, whatever the error policy (ITL-881).
+                        with keep_database_error(exc, "Observer on_data_crash"):
+                            ctx_obs.on_data_crash(node_label, tag, data, exc)
+                        with keep_database_error(exc, "Observer on_node_end"):
+                            ctx_obs.on_node_end(node_label, node_hash)
+                        raise
+                    except Exception as exc:
+                        # Reported at the end of a job run (RunSummary, RowFailuresWarning),
+                        # so one traceback per failed row is only for debugging.
+                        logger.debug(
+                            "Data execution failed in %s, skipping: %s",
+                            node_label,
+                            exc,
+                            exc_info=True,
+                        )
+                        ctx_obs.on_data_crash(node_label, tag, data, exc)
+                        if error_policy == "fail_fast":
+                            ctx_obs.on_node_end(node_label, node_hash)
+                            raise
+                        failed_rows += 1
+                        continue
 
                 ctx_obs.on_data_end(node_label, tag, data, result, cached=False)
                 emitted_entry_ids.append(instance_id)
@@ -2993,12 +3187,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             if from_persistent:
                 tag_out = tag
             else:
-                tag_out, output_data = self._ephemeral_cached_pod.process_data(
-                    tag,
-                    function_input(self._function_pod, data),
-                    logger=logger,
-                    run_id=run_id,
-                )
+                with self._invocation_write_database():
+                    tag_out, output_data = self._ephemeral_cached_pod._process_data(  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
+                        tag,
+                        function_input(self._function_pod, data),
+                        logger=logger,
+                        run_id=run_id,
+                    )
             if output_data is not None:
                 result_computed = bool(
                     output_data.get_meta_value(
@@ -3017,12 +3212,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         run_id=run_id,
                     )
         elif self._cached_function_pod is not None:
-            tag_out, output_data = self._cached_function_pod.process_data(
-                tag,
-                function_input(self._function_pod, data),
-                logger=logger,
-                run_id=run_id,
-            )
+            with self._invocation_write_database():
+                tag_out, output_data = self._cached_function_pod._process_data(  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
+                    tag,
+                    function_input(self._function_pod, data),
+                    logger=logger,
+                    run_id=run_id,
+                )
             if output_data is not None:
                 result_computed = bool(
                     output_data.get_meta_value(
@@ -3039,9 +3235,14 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     run_id=run_id,
                 )
         else:
-            tag_out, output_data = self._function_pod.process_data(
-                tag, data, logger=logger, run_id=run_id
-            )
+            with self._invocation_write_database():
+                pod = self._function_pod
+                process = (
+                    pod._row_processor  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
+                    if isinstance(pod, _FunctionPodBase)
+                    else pod.process_data
+                )
+                tag_out, output_data = process(tag, data, logger=logger, run_id=run_id)
 
         if ephemeral_result or self._cached_function_pod is not None:
             # The stored result is the function's; the row's data-tag columns fall
@@ -3138,12 +3339,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             if from_persistent:
                 tag_out = tag
             else:
-                (
-                    tag_out,
-                    output_data,
-                ) = await self._ephemeral_cached_pod.async_process_data(
-                    tag, function_input(self._function_pod, data), logger=logger
-                )
+                with self._invocation_write_database():
+                    (
+                        tag_out,
+                        output_data,
+                    ) = await self._ephemeral_cached_pod._async_process_data(  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
+                        tag, function_input(self._function_pod, data), logger=logger
+                    )
             if output_data is not None:
                 result_computed = bool(
                     output_data.get_meta_value(
@@ -3161,9 +3363,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         output_data_hash=output_data.content_hash(),
                     )
         elif self._cached_function_pod is not None:
-            tag_out, output_data = await self._cached_function_pod.async_process_data(
-                tag, function_input(self._function_pod, data), logger=logger
-            )
+            with self._invocation_write_database():
+                (
+                    tag_out,
+                    output_data,
+                ) = await self._cached_function_pod._async_process_data(  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
+                    tag, function_input(self._function_pod, data), logger=logger
+                )
             if output_data is not None:
                 result_computed = bool(
                     output_data.get_meta_value(
@@ -3179,9 +3385,16 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     output_data_hash=output_data.content_hash(),
                 )
         else:
-            tag_out, output_data = await self._function_pod.async_process_data(
-                tag, data, logger=logger
-            )
+            with self._invocation_write_database():
+                pod = self._function_pod
+                process = (
+                    pod._async_row_processor  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
+                    if isinstance(pod, _FunctionPodBase)
+                    else pod.async_process_data
+                )
+                tag_out, output_data = await process(
+                    tag, data, logger=logger, run_id=None
+                )
 
         if ephemeral_result or self._cached_function_pod is not None:
             # The stored result is the function's; the row's data-tag columns fall
@@ -3596,6 +3809,20 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         return joined if joined.num_rows > 0 else None
 
+    def _stored_source_schema(self) -> "pa.Schema | None":
+        """Inspect the stored tags' field metadata without fetching function rows."""
+        if self._pipeline_database is None:
+            return None
+        return self._pipeline_database.get_table_schema(self._versioned_pipeline_path)
+
+    def _stored_source_unavailable_reason(self) -> str | None:
+        """Return why the node cannot present a stored source, without reading rows."""
+        if self._stored_content_hash is None:
+            return "no run key was saved for the function"
+        if self._pipeline_database is None:
+            return "no pipeline and result database binding is available"
+        return None
+
     def as_source(
         self,
         tags_as_data: "Mapping[str, str] | None" = None,
@@ -3604,26 +3831,24 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
     ):
         """Return a DerivedSource backed by the DB records of this node.
 
-        Without ``tags_as_data`` and ``source_id``, its ``source_id`` is the
-        ``DerivedSource`` default, ``derived_v1:<algorithm label>:<hex>`` of this
-        node's content hash.
+        The default id in both forms is
+        ``derived_v1:<job path>:<algorithm label>:<hex>``, using the job name and
+        this node's content hash.
 
         Args:
             tags_as_data: Maps a tag column of this node to the name of a data
                 column that receives a copy of it. When given, the result is a
-                new root source with its own provenance, which needs a
-                ``source_id``.
+                new root source with its own provenance.
 
                 :::caution[Provisional]
                 `tags_as_data` may change or be removed in a later version. Start
                 with a data-tag at the source, or start with data and promote it
                 to a data-tag if needed.
                 :::
-            source_id: The source's name. Required with ``tags_as_data``, which
-                has no default (ITL-1313).
+            source_id: The source's name. Required when there is no usable job name.
 
         Raises:
-            ValueError: If ``tags_as_data`` is given without a ``source_id``.
+            ValueError: If neither an explicit name nor a default is available.
             RuntimeError: If no database is attached.
             InputValidationError: If ``tags_as_data`` is not valid for this
                 node's columns.
@@ -3633,9 +3858,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         from orcapod.core.sources.derived_source import DerivedSource
 
-        # Without a source_id the plain form takes the DerivedSource default
-        # (``derived_v1:<algorithm label>:<hex>`` of this node's content hash); the
-        # ``tags_as_data`` form refuses to be built without one (ITL-1313).
         return DerivedSource(
             origin=self,
             source_id=source_id,
@@ -3722,8 +3944,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             )
         for database, path in places:
             database.refresh_table(path)
-            stored = database.get_all_records(
-                path, record_id_column=constants.DATA_RECORD_ID
+            stored = read_stored_result_table(
+                database, path, record_id_column=constants.DATA_RECORD_ID
             )
             if stored is not None:
                 if path[-3:-2] == (PYTHON_FUNCTION.type_id,):
@@ -3768,7 +3990,14 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             return None
 
         self._account_for_stale_tables()
-        taginfo = self._pipeline_database.get_all_records(self._versioned_pipeline_path)
+        discovered = self._discovered_storage is not None
+        database = self._pipeline_database
+        pipeline_path = self._versioned_pipeline_path
+        taginfo = (
+            database.get_committed_records(pipeline_path)
+            if discovered
+            else database.get_all_records(pipeline_path)
+        )
 
         if taginfo is None:
             return None
@@ -3792,6 +4021,18 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         taginfo_columns = tuple(taginfo.column_names)
         taginfo_schema = taginfo.schema
+        own_hash = (
+            self.content_hash().to_prefixed_digest()
+            if discovered or self._table_scope == "pipeline_hash"
+            else None
+        )
+        if discovered:
+            try:
+                require_discoverable_pipeline_records(taginfo, node_hash=own_hash)
+            except InputValidationError as exc:
+                raise InputValidationError(
+                    f"Cannot read stored pipeline table {database.base_path + pipeline_path!r}: {exc}"
+                ) from exc
         data_tags = self._stored_data_tags(taginfo_schema)
 
         is_ephemeral_col = constants.IS_EPHEMERAL_COL
@@ -3800,8 +4041,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         # Per-node isolation: when sharing a pipeline table in pipeline_hash scope,
         # filter to rows written by this node to prevent cross-node contamination.
-        if self._table_scope == "pipeline_hash":
-            own_hash = self.content_hash().to_prefixed_digest()
+        if own_hash is not None:
             taginfo_df = taginfo_df.filter(
                 pl.col(constants.NODE_CONTENT_HASH_COL) == own_hash
             )
@@ -3828,17 +4068,28 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         eph_results: pa.Table | None = None
         persistent_df = pl.DataFrame()
         if persistent_taginfo_df.height > 0:
-            results = self._cached_function_pod.result_database.get_all_records(
+            results = read_stored_result_table(
+                self._cached_function_pod.result_database,
                 record_path,
                 record_id_column=constants.DATA_RECORD_ID,
+                committed_only=discovered,
             )
             if results is not None:
                 # A result row of another data context is not this entry's result,
                 # even when a current pipeline row names its record id: it is left
                 # out and the entry counts as having no stored result.
-                results = keep_rows_of_data_context(results, context_key).drop(
-                    [constants.DATA_CONTEXT_COL]
-                )
+                num_results = results.num_rows
+                results = keep_rows_of_data_context(results, context_key)
+                if (
+                    self._discovered_storage is not None
+                    and results.num_rows < num_results
+                ):
+                    result_db = self._cached_function_pod.result_database
+                    report_rows_of_other_data_contexts(
+                        result_db.base_path + record_path,
+                        num_results - results.num_rows,
+                    )
+                results = results.drop([constants.DATA_CONTEXT_COL])
                 if has_output_keys:
                     results = with_recorded_output_keys(results)
                 results_schema = results.schema
@@ -3859,11 +4110,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         if ephemeral_taginfo_df.height > 0:
             eph_frame: pl.DataFrame | None = None
             if self._ephemeral_cached_pod is not None:
-                eph_results = (
-                    self._ephemeral_cached_pod.result_database.get_all_records(
-                        self._ephemeral_cached_pod.record_path,
-                        record_id_column=constants.DATA_RECORD_ID,
-                    )
+                eph_results = read_stored_result_table(
+                    self._ephemeral_cached_pod.result_database,
+                    self._ephemeral_cached_pod.record_path,
+                    record_id_column=constants.DATA_RECORD_ID,
                 )
             if eph_results is not None:
                 eph_results = keep_rows_of_data_context(eph_results, context_key).drop(
@@ -4374,8 +4624,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         the rows are exactly those of that run's inputs, on either orchestrator, even
         though results of other inputs stay cached and stored (ITL-1093). A node that
         has not run in this process, whose run raised, or that is stale (its input
-        changed since its run) yields nothing (ITL-1095); ``as_source()`` reads every
-        row stored for it.
+        changed since its run) yields nothing (ITL-1095). ``as_source()`` reads the most
+        recent readable record for each lineage.
 
         Raises:
             RuntimeError: If ``load_status`` is UNAVAILABLE.
@@ -4490,7 +4740,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         """
         from dataclasses import replace
 
-        from orcapod.pipeline.node_run import commit_run
+        from orcapod.pipeline.node_run import batch_node_commits, commit_run
         from orcapod.pipeline.restrictions import restrictions_in_force
         from orcapod.pipeline.run_summary import RunCountingObserver, RunSummary
         from orcapod.utils.database_errors import flush_best_effort
@@ -4509,7 +4759,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             if database is not None
         ]
         try:
-            _ = self.execute(self._input_stream, observer=counter, load_only=load_only)
+            with batch_node_commits([self], load_only=load_only):
+                _ = self.execute(
+                    self._input_stream, observer=counter, load_only=load_only
+                )
         except Exception as run_error:
             if not load_only:
                 # Commit what succeeded; a load-only run writes nothing (ITL-1095).
@@ -5030,18 +5283,23 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         )
                         return ctx_obs.create_data_logger(clean, data)
 
-                async with asyncio.TaskGroup() as tg:
-                    tg.create_task(route_inputs())
-                    tg.create_task(
-                        execution_pod.async_execute(
-                            [compute_channel.reader],
-                            result_channel.writer,
-                            observer=_NodeLabelObserver(),
-                            error_policy=error_policy,
-                            run_id=run_id,
+                with self._invocation_write_database():
+                    async with asyncio.TaskGroup() as tg:
+                        tg.create_task(route_inputs())
+                        tg.create_task(
+                            execution_pod._async_execute(  # pyright: ignore[reportPrivateUsage]  # delegated work of this node's execution
+                                [compute_channel.reader],
+                                result_channel.writer,
+                                # The adapter forwards the pod observer callbacks.
+                                observer=cast(
+                                    ExecutionObserverProtocol,
+                                    cast(object, _NodeLabelObserver()),
+                                ),
+                                error_policy=error_policy,
+                                run_id=run_id,
+                            )
                         )
-                    )
-                    tg.create_task(record_and_forward())
+                        tg.create_task(record_and_forward())
                 # Commit the last rows inside a job (ITL-919); a no-op otherwise.
                 self._commit_at_node_end()
                 # The node's rows are those of this run's inputs, as the sync path's:
@@ -5051,7 +5309,14 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 # No-DB path: delegate dispatch entirely to the pod. The pod closes
                 # the writer it is given; that close waits for the finally below, so
                 # the node is stamped before its downstream nodes see the end.
-                await self._function_pod.async_execute(
+                pod = self._function_pod
+                execute = (
+                    pod._async_execute  # pyright: ignore[reportPrivateUsage]  # delegated work of this node's execution
+                    if isinstance(pod, _FunctionPodBase)
+                    and type(pod).async_execute is _FunctionPodBase.async_execute
+                    else getattr(pod, "async_execute")
+                )
+                await execute(
                     [input_channel],
                     _CloseDeferredWriter(output),
                     observer=ctx_obs,

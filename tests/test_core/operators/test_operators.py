@@ -19,6 +19,7 @@ from orcapod.core.operators import (
 )
 from orcapod.core.streams import ArrowTableStream
 from orcapod.protocols.core_protocols import PodProtocol, StreamProtocol
+from orcapod.types.argument_groups import SymmetricGroup
 
 # PolarsFilter is built here on purpose; the warning of every construction is tested in
 # test_polars_filter_warning.py (ITL-1296).
@@ -512,7 +513,7 @@ class TestJoinBehavior:
     def test_join_is_commutative(self, simple_stream, disjoint_stream):
         op = Join()
         sym = op.argument_symmetry([simple_stream, disjoint_stream])
-        assert isinstance(sym, frozenset)
+        assert isinstance(sym, SymmetricGroup)
 
 
 class TestJoinWithListExtensionColumn:
@@ -589,7 +590,7 @@ class TestJoinMetaColumnCollision:
                 "__computed": pa.array([meta_val] * len(id_vals), type=pa.bool_()),
             }
         )
-        return ArrowTableStream(table, tag_columns=["id"])
+        return ArrowTableStream._from_derived_table(table, tag_columns=["id"])
 
     def test_three_way_join_with_shared_meta_column_succeeds(self):
         """Three streams each carrying ``__computed`` should join without DuplicateError."""
@@ -1066,11 +1067,13 @@ class TestArgumentSymmetryType:
 
     # --- Join: commutative → frozenset ---
 
-    def test_join_argument_symmetry_is_frozenset(self, simple_stream, disjoint_stream):
+    def test_join_argument_symmetry_is_symmetric_group(
+        self, simple_stream, disjoint_stream
+    ):
         op = Join()
         sym = op.argument_symmetry([simple_stream, disjoint_stream])
-        assert isinstance(sym, frozenset)
-        assert sym == frozenset([simple_stream, disjoint_stream])
+        assert isinstance(sym, SymmetricGroup)
+        assert sym.members == (simple_stream, disjoint_stream)
 
     def test_join_argument_symmetry_order_invariant(
         self, simple_stream, disjoint_stream

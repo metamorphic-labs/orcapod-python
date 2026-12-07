@@ -8,6 +8,7 @@ Uses TypeGuard dispatch with tightened per-type async_execute signatures.
 from __future__ import annotations
 
 import asyncio
+import sys
 import contextlib
 import contextvars
 import logging
@@ -16,13 +17,14 @@ import uuid
 import warnings
 from collections import defaultdict
 from collections.abc import Callable, Coroutine
-from typing import TYPE_CHECKING, Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 from orcapod.channels import BroadcastChannel, Channel
 from orcapod.errors import (
     OrcapodDatabaseError,
     OrcapodDatabaseWriteError,
     TypeIdentityError,
+    UpstreamFailedError,
 )
 from orcapod.core.output_bindings import capture_output_bindings
 from orcapod.protocols.core_protocols import StreamProtocol
@@ -40,6 +42,8 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from orcapod.channels import WritableChannel
+    from orcapod.core.nodes.operator_node import OperatorJobNode
+    from orcapod.core.nodes.source_node import SourceJobNode
     from orcapod.pipeline.dag import GraphProtocol
     from orcapod.protocols.core_protocols import (
         DataProtocol,
@@ -68,7 +72,11 @@ class AsyncPipelineOrchestrator:
        signatures.
 
     Args:
-        buffer_size: Channel buffer size. Defaults to 64.
+        buffer_size: Channel buffer size. Defaults to 64. A row channel queues at
+            most this many rows. A reader of a batch region output queues at most
+            ``min(buffer_size, BATCH_BUFFER_SIZE)`` record batches, each of at most
+            its producer's batch size in rows (a batched source's ``batch_rows``):
+            a bound in batches, not rows or bytes. Below 1: unbounded.
     """
 
     def __init__(
@@ -212,9 +220,12 @@ class AsyncPipelineOrchestrator:
     ) -> OrchestratorResult:
         """Core async logic: wire channels, launch tasks, collect results."""
         from orcapod.core.nodes.operator_node import ordered_operator_inputs
+        from orcapod.core.record_batch_channels import BATCH_BUFFER_SIZE, OutputChannel
+        from orcapod.core.streams.base import shared_zero_row_memo
         from orcapod.core.operators.static_output_pod import (
             rows_on_read,
         )
+        from orcapod.pipeline.column_demand import read_columns
         from orcapod.pipeline.observer import NoOpObserver
 
         run_id = run_id or str(uuid.uuid4())
@@ -225,6 +236,12 @@ class AsyncPipelineOrchestrator:
         database_error: OrcapodDatabaseError | TypeIdentityError | None = None
         # id of each exception a node raised -> that node's label.
         failed_nodes: dict[int, str] = {}
+        # The snapshot batch streams the region's sources were admitted with, by node
+        # id: the orchestrator owns each until its source node's task begins and takes
+        # it (``_start_region_node``); any still here when the run ends (a setup
+        # failure, a partial admission, a cancellation before a task started) are
+        # closed by this method (``_close_owned_snapshots``).
+        snapshots: dict[int, Any] = {}
         try:
             topo_order = list(graph.topological_sort())
             buf = self._buffer_size
@@ -242,11 +259,71 @@ class AsyncPipelineOrchestrator:
                 for position, upstream in enumerate(predecessors):
                     out_edges[upstream].append((node, position))
 
+            # The batch region (ITL-1347, stage 5a): the nodes whose outputs travel
+            # as Arrow record batches. Each gets a record-batch output channel, and
+            # each of its successors a reader of it, opened before any task starts;
+            # a successor outside the region gets that reader's rows through a
+            # boundary adapter, into a row channel, as they arrive.
+            demands: dict[Any, frozenset[str] | None] = {
+                node: read_columns(node, graph)
+                for node in topo_order
+                if is_source_node(node)
+            }
+            batch_outputs: dict[Any, Any] = {}
+            adapters: list[tuple[Any, Any]] = []
+            edge_readers: dict[tuple[Any, int], Any] = {}
+            # The region's descriptions are read here, in one zero-row derivation
+            # (each node derived once, not once per channel and per upstream path);
+            # the memo ends before any task starts.
+            with shared_zero_row_memo():
+                region = _batch_region(topo_order, in_edges, held_rows, snapshots)
+                for node in topo_order:
+                    if node not in region:
+                        continue
+                    if is_source_node(node):
+                        # A region source node is a ``SourceJobNode`` (``_batch_region``).
+                        description = cast("SourceJobNode", node).batch_description(
+                            demands[node]
+                        )
+                        retain = materialize_results
+                    else:
+                        description = node
+                        retain = True
+                    # The end is shown to the readers only once the node's own work
+                    # after its last batch succeeded (``_start_region_node``). A
+                    # reader of an output that keeps no batch queues at most
+                    # ``BATCH_BUFFER_SIZE`` batches, fewer when the orchestrator's
+                    # buffer size is smaller, so lowering it bounds the region too
+                    # (``_region_buffer_size``).
+                    batch_outputs[node] = OutputChannel(
+                        description,
+                        retain=retain,
+                        buffer_size=_region_buffer_size(buf, BATCH_BUFFER_SIZE),
+                        hold_end=True,
+                    )
+                    try:
+                        batch_outputs[node].read_description()
+                    except Exception:  # noqa: BLE001  # read again, and raised, by the node's first send
+                        pass
+            for node in topo_order:
+                if node not in region:
+                    continue
+                batch_output = batch_outputs[node]
+                for downstream in out_edges.get(node, []):
+                    reader = batch_output.open_reader()
+                    if downstream[0] in region:
+                        edge_readers[downstream] = reader
+                    else:
+                        ch = Channel(buffer_size=buf)
+                        edge_readers[downstream] = ch.reader
+                        adapters.append((reader, ch.writer))
+
             # Create channels for each edge
             node_output_channels: dict[Any, Channel | BroadcastChannel] = {}
-            edge_readers: dict[tuple[Any, int], Any] = {}
 
             for node, downstreams in out_edges.items():
+                if node in region:
+                    continue
                 if len(downstreams) == 1:
                     ch = Channel(buffer_size=buf)
                     node_output_channels[node] = ch
@@ -260,7 +337,7 @@ class AsyncPipelineOrchestrator:
             # Terminal nodes need sink channels
             terminal_channels: list[Channel] = []
             for node in topo_order:
-                if node not in node_output_channels:
+                if node not in node_output_channels and node not in region:
                     ch = Channel(buffer_size=buf)
                     node_output_channels[node] = ch
                     terminal_channels.append(ch)
@@ -273,16 +350,47 @@ class AsyncPipelineOrchestrator:
                     collectors[node] = []
                     bindings_at_collection[id(node)] = capture_output_bindings(node)
 
+            # A source node that sent a narrowed read's rows (ITL-1798): its output is
+            # the whole one it returned, never the narrowed rows collected.
+            whole_outputs: dict[int, StreamProtocol] = {}
+            region_results: dict[Any, StreamProtocol] = {}
+
             def collected_output(
                 rows: list[tuple[TagProtocol, DataProtocol]], node: StreamProtocol
             ) -> StreamProtocol:
+                if node in region_results:
+                    # A region node's output (``region_results``).
+                    return region_results[node]
+                whole = whole_outputs.get(id(node))
+                if whole is not None:
+                    return whole
                 return rows_on_read(
                     rows, node, bindings=bindings_at_collection[id(node)]
                 )
 
             # Launch all nodes concurrently
             async with asyncio.TaskGroup() as tg:
+                for reader, row_writer in adapters:
+                    tg.create_task(_rows_from_batches(reader, row_writer))
                 for node in topo_order:
+                    if node in region:
+                        _start_region_node(
+                            tg,
+                            failed_nodes,
+                            node,
+                            batch_outputs[node],
+                            [
+                                edge_readers[(node, position)]
+                                for position in range(len(in_edges.get(node, [])))
+                            ],
+                            observer=effective_observer,
+                            demand=demands.get(node),
+                            whole_outputs=whole_outputs,
+                            load_only=load_only,
+                            keep_whole=materialize_results,
+                            snapshots=snapshots,
+                        )
+                        continue
                     writer = node_output_channels[node].writer
 
                     if materialize_results:
@@ -307,7 +415,14 @@ class AsyncPipelineOrchestrator:
                             tg,
                             failed_nodes,
                             node,
-                            node.async_execute(writer, observer=effective_observer),
+                            _source_execution(
+                                node,
+                                writer,
+                                effective_observer,
+                                graph,
+                                read_columns,
+                                whole_outputs,
+                            ),
                         )
                     elif is_function_node(node) or is_side_effect_function_node(node):
                         predecessors = in_edges.get(node, [])
@@ -376,6 +491,26 @@ class AsyncPipelineOrchestrator:
                 for ch in terminal_channels:
                     tg.create_task(ch.reader.collect())
 
+            if materialize_results:
+                # A region node's result is taken as the run ends, while the bindings
+                # it was computed under are current, as main collected its rows then;
+                # the stream carries those bindings, so using it after a rebind raises
+                # ``StaleOutputError``, as main's collected output does.
+                # A region node that sent no row is collected as the sync route
+                # collects it, its rows (none) as a ``RowsOnRead`` (e10), so the two
+                # routes give one form, empty or not: checked first, also for a
+                # source that sent a narrowed form of its whole read (its whole
+                # output holds no row either). A source that sent rows of a narrowed
+                # read is its whole output; any other node the batches it sent.
+                for node, output in batch_outputs.items():
+                    if not output.sent_rows:
+                        region_results[node] = rows_on_read(
+                            [], node, bindings=bindings_at_collection[id(node)]
+                        )
+                    elif id(node) in whole_outputs:
+                        region_results[node] = whole_outputs[id(node)]
+                    else:
+                        region_results[node] = output.result()
             return OrchestratorResult(
                 node_outputs=(
                     StreamsOnRead(collectors, collected_output)
@@ -402,9 +537,39 @@ class AsyncPipelineOrchestrator:
             # raises it: a row's error under fail_fast, a side effect's delivery error.
             raise _single_failure(group, topo_order, failed_nodes)
         finally:
-            # A failing on_run_end must not replace a failed database read or write.
-            with keep_database_error(database_error, "Observer on_run_end"):
-                effective_observer.on_run_end(run_id)
+            try:
+                _close_owned_snapshots(snapshots)
+            finally:
+                # A failing on_run_end must not replace a failed database read or
+                # write.
+                with keep_database_error(database_error, "Observer on_run_end"):
+                    effective_observer.on_run_end(run_id)
+
+
+async def _source_execution(
+    node: Any,
+    writer: Any,
+    observer: Any,
+    graph: Any,
+    read_columns: Callable[[Any, Any], frozenset[str] | None],
+    whole_outputs: dict[int, Any],
+) -> None:
+    """A source node's ``async_execute``, given its successors' columns when known
+    (ITL-1798); without them, called exactly as before.
+
+    When the node sends a narrowed read's rows, it returns its whole output, recorded
+    in ``whole_outputs`` (by the node's id): the run's collected output for the node
+    is that, never the narrowed rows its successors received.
+    """
+    demand = read_columns(node, graph)
+    if demand is None:
+        await node.async_execute(writer, observer=observer)
+        return
+    whole = await node.async_execute(writer, observer=observer, read_columns=demand)
+    if whole is not None:
+        whole_outputs[id(node)] = whole
+        if isinstance(writer, _CollectingWriter):
+            writer.discard_collected()
 
 
 def _run_on_own_thread(
@@ -668,6 +833,296 @@ class _RowsInFlight:
         return NoOpLogger()
 
 
+def _batch_region(
+    topo_order: list[Any],
+    in_edges: Mapping[Any, list[Any]],
+    held_rows: Mapping[Any, Any] | None,
+    snapshots: dict[int, Any],
+) -> set[Any]:
+    """The nodes of a run whose outputs travel as Arrow record batches (ITL-1347,
+    stage 5a), and the snapshot batch streams of the region's sources that read
+    their rows their own way.
+
+    The region is decided from the graph and the classes alone, never from rows:
+
+    - a source job node that is not held, whose Arrow types are declared, bound to a
+      source that reads a fixed snapshot: its async read is the default one over its
+      whole read (``StreamBase.async_iter_data``), or it reads a pinned snapshot in
+      batches (``snapshot_batch_streams``, a ``SpiralDBTableSource``). A
+      ``PollingSource`` (its own async read) stays outside;
+    - an operator job node that is not held, of exactly a library unary operator
+      class (every one is row by row or a barrier), whose one input is a region node
+      with declared Arrow types.
+
+    Every other node (a multi-input operator, a function, side-effect or held node, a
+    user's operator class) runs main's row form, its region inputs' rows given to it
+    at the boundary.
+
+    Args:
+        topo_order: The run's nodes, in topological order.
+        in_edges: Each node's inputs, in the operator's order.
+        held_rows: The nodes the run holds rather than runs.
+        snapshots: Where the snapshot batch streams asked for are put, by node id,
+            each as soon as it is acquired: the caller owns them from then on, and
+            closes those no source task took (a later admission or setup step that
+            raises leaves none open).
+
+    A source with its own ``async_iter_data`` is admitted only when its
+    ``snapshot_batch_streams``, asked here, once, before the source is wired into the
+    region, returns streams (``SourceJobNode.region_snapshot_batches``); those streams
+    are the ones the node sends. ``None`` (the protocol's answer for a kind with no
+    per-batch snapshot read) keeps it on main's row route, its own reader.
+
+    Returns:
+        The region's nodes.
+    """
+    from orcapod.core.nodes.operator_node import OperatorJobNode
+    from orcapod.core.nodes.source_node import SourceJobNode
+    from orcapod.core.sources.base import RootSource
+    from orcapod.core.streams.base import StreamBase, reads_as_its_class
+
+    unary = _library_unary_operators()
+    region: set[Any] = set()
+    # Whether each region node declares its Arrow types, asked once per node.
+    declared: dict[int, bool] = {}
+    for node in topo_order:
+        if held_rows is not None and node in held_rows:
+            continue
+        if is_source_node(node):
+            if not reads_as_its_class(node, SourceJobNode):
+                continue
+            source_node = cast("SourceJobNode", node)
+            source = source_node.bound_source
+            if source is None:
+                continue
+            declared[id(node)] = source_node.arrow_types_declared
+            if not declared[id(node)]:
+                continue
+            kind = type(source)
+            # Main's async route reads the instance's ``async_iter_data``: a source
+            # whose instance replaces one of its class's members stays outside the
+            # region, which reads it through its class's readers.
+            if not reads_as_its_class(source, kind):
+                continue
+            reads_whole = kind.async_iter_data is StreamBase.async_iter_data
+            # A source's own reader and its snapshot batches must come from one
+            # class: a subclass that replaces one of them and inherits the other
+            # (its reader filtering what the inherited scan sends) stays on main's
+            # row route.
+            in_batches = (
+                isinstance(source, RootSource)
+                and type(source).snapshot_batch_streams
+                is not RootSource.snapshot_batch_streams
+                and _defined_by(kind, "async_iter_data")
+                is _defined_by(kind, "snapshot_batch_streams")
+            )
+            if reads_whole:
+                region.add(node)
+                continue
+            # A source with its own reader joins only where its batches are read
+            # exactly as its ``snapshot_batch_streams`` gives them, asked now, before
+            # it is wired: streams admit it, and are what it sends; ``None`` (no
+            # per-batch snapshot read) keeps it on main's row route, its own
+            # ``async_iter_data``.
+            # A source that cannot answer stays there too (``_admitted_snapshot_batches``).
+            streams = _admitted_snapshot_batches(source_node) if in_batches else None
+            if streams is not None:
+                region.add(node)
+                snapshots[id(node)] = streams
+        elif is_operator_node(node):
+            if not reads_as_its_class(node, OperatorJobNode):
+                continue
+            operator_node = cast("OperatorJobNode", node)
+            predecessors = in_edges.get(node, [])
+            if (
+                type(operator_node.producer) in unary
+                and len(predecessors) == 1
+                and predecessors[0] in region
+                and declared[id(predecessors[0])]
+            ):
+                region.add(node)
+                declared[id(node)] = operator_node.arrow_types_declared
+    return region
+
+
+def _close_owned_snapshots(snapshots: dict[int, Any]) -> None:
+    """Close the snapshot batch streams no source node's task took, emptying
+    ``snapshots``.
+
+    Every one is closed, also after another's close failed. When the run is raising,
+    a close failure is noted on that exception; otherwise the first is raised.
+    """
+    failures: list[Exception] = []
+    while snapshots:
+        _, streams = snapshots.popitem()
+        close = getattr(streams, "close", None)
+        if not callable(close):
+            continue
+        try:
+            _ = close()
+        except Exception as failure:  # noqa: BLE001  # every stream is closed first
+            failures.append(failure)
+    if not failures:
+        return
+    raising = sys.exception()
+    if raising is None:
+        raise failures[0]
+    for failure in failures:
+        raising.add_note(
+            "Closing snapshot batch streams no source task took also failed: "
+            + f"{type(failure).__name__}: {failure}"
+        )
+
+
+def _admitted_snapshot_batches(source_node: Any) -> Any:
+    """A source node's snapshot batch streams, asked when the region is decided, or
+    ``None``: the node stays on main's row route.
+
+    A source that cannot answer (a closed source, a failing pin) is left on main's
+    row route rather than stopping the run before any task starts: there its own
+    task reads it and raises, as on main, while the run's other nodes start.
+    """
+    try:
+        return source_node.region_snapshot_batches()
+    except Exception:  # noqa: BLE001  # in doubt: main's row route, whose read raises it
+        return None
+
+
+def _region_buffer_size(buffer_size: int, batch_buffer_size: int) -> int:
+    """How many record batches a region output's reader queues.
+
+    At most ``batch_buffer_size``, fewer when the orchestrator's ``buffer_size`` is
+    smaller. A ``buffer_size`` below 1 makes the row channels unbounded
+    (``asyncio.Queue``), so it makes the region's queues unbounded too.
+
+    Args:
+        buffer_size: The orchestrator's buffer size (rows per row channel).
+        batch_buffer_size: The record-batch channels' default queue length.
+    """
+    if buffer_size < 1:
+        return sys.maxsize
+    return min(buffer_size, batch_buffer_size)
+
+
+def _defined_by(kind: type, name: str) -> type | None:
+    """The class of ``kind``'s method resolution order that defines ``name``."""
+    return next((base for base in kind.__mro__ if name in vars(base)), None)
+
+
+def _library_unary_operators() -> frozenset[type]:
+    """The library's unary operator classes (exactly these, never a subclass)."""
+    import inspect
+
+    import orcapod.operators as operators
+    from orcapod.core.operators.base import UnaryOperator
+
+    return frozenset(
+        value
+        for value in vars(operators).values()
+        if inspect.isclass(value) and issubclass(value, UnaryOperator)
+    )
+
+
+def _start_region_node(
+    tg: asyncio.TaskGroup,
+    failed_nodes: dict[int, str],
+    node: Any,
+    output: Any,
+    inputs: list[Any],
+    *,
+    observer: Any,
+    demand: frozenset[str] | None,
+    whole_outputs: dict[int, Any],
+    load_only: bool,
+    keep_whole: bool,
+    snapshots: dict[int, Any],
+) -> None:
+    """Start a region node's record-batch form (ITL-1347, stage 5a).
+
+    The node's output holds its end (``hold_end``): it is released when the node's
+    work returned, so a reader never ends normally before the producer's own work
+    after its last batch succeeded.
+
+    Args:
+        tg: The run's task group.
+        failed_nodes: The run's record of which node raised each exception.
+        node: A source or unary operator job node of the region.
+        output: Its output channel.
+        inputs: Its input channels (none for a source node).
+        observer: The run's observer.
+        demand: A source node's successors' columns (ITL-1798), or ``None``.
+        whole_outputs: Where a source node's whole output is recorded when it sent
+            a narrowed read.
+        load_only: Whether the run is load-only.
+        keep_whole: Whether a source node keeps its whole batches when it sends a
+            narrowed form of them (only when the run's results are collected).
+        snapshots: The snapshot batch streams the region's sources were admitted
+            with, by node id (``_batch_region``), owned by the orchestrator: a source
+            node's task takes its own when it begins, so streams of a task that
+            never began stay with the orchestrator, which closes them.
+    """
+    if is_source_node(node):
+        source_node = cast("SourceJobNode", node)
+
+        async def source_work() -> None:
+            # The streams pass to the node here, as its task begins, with no await
+            # point before ``async_execute_batches`` owns them.
+            snapshot_streams = snapshots.pop(id(node), None)
+            whole = await source_node.async_execute_batches(
+                output,
+                observer=observer,
+                read_columns=demand,
+                keep_whole=keep_whole,
+                snapshot_streams=snapshot_streams,
+            )
+            if whole is not None:
+                whole_outputs[id(node)] = whole
+            output.release_end()
+
+        _start_node(tg, failed_nodes, node, source_work())
+    else:
+
+        async def operator_work() -> None:
+            # The operator closes the output after its last batch; the node then keeps
+            # its output, stores it, moves its modified time and calls its end hook. A
+            # failure there fails the output (the node's handler), so the readers see
+            # the end only now, when all of it succeeded (e7).
+            await node.async_execute_batches(
+                inputs, output, observer=observer, load_only=load_only
+            )
+            output.release_end()
+
+        _start_node(tg, failed_nodes, node, operator_work())
+
+
+async def _rows_from_batches(reader: Any, writer: Any) -> None:
+    """Hand a region node's record batches to a successor outside the region as rows.
+
+    Each batch, as it arrives, becomes the rows of the stream it is part of
+    (``stream_from_batches`` of the batch with the producer's description,
+    read once: ``BatchStreams``), sent
+    into the successor's row channel at once. When the producer fails, the row
+    channel is closed as on ``main``, where a failing producer closed its output: the
+    successor runs as there, and the run raises the producer's own error.
+
+    Args:
+        reader: The successor's input channel on the region node's output.
+        writer: The successor's row channel.
+    """
+    streams = reader.batch_streams()
+    try:
+        async for batch in reader:
+            for pair in streams([batch]).iter_data():
+                await writer.send(pair)
+    except UpstreamFailedError:
+        pass
+    finally:
+        try:
+            await reader.close()
+        finally:
+            await writer.close()
+
+
 async def _drain(reader: Any) -> None:
     """Read ``reader`` to its end, keeping nothing."""
     async for _ in reader:
@@ -753,7 +1208,13 @@ def _single_failure(
     """
     leaves = _leaves(group)
     rank = {getattr(node, "label", None): i for i, node in enumerate(topo_order)}
-    chosen = min(leaves, key=lambda exc: rank.get(failed_nodes.get(id(exc)), len(rank)))
+    # A reader's ``UpstreamFailedError`` only stops it: its producer's own error is
+    # the run's (ITL-1347, stage 5a).
+    own = [exc for exc in leaves if not isinstance(exc, UpstreamFailedError)]
+    chosen = min(
+        own or leaves,
+        key=lambda exc: rank.get(failed_nodes.get(id(exc)), len(rank)),
+    )
     for other in leaves:
         if other is chosen:
             continue
@@ -835,6 +1296,10 @@ class _CollectingWriter:
 
     async def close(self) -> None:
         await self._writer.close()
+
+    def discard_collected(self) -> None:
+        """Forget the items collected: the node's output is held elsewhere."""
+        self._collector.clear()
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._writer, name)

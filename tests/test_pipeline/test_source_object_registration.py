@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable, Iterator
 from pathlib import Path
 from typing import Any, cast
 
+import pyarrow as pa
 import pytest
 
 from orcapod import Pipeline, PipelineJob, function_pod, side_effect_pod
@@ -18,6 +19,7 @@ from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.protocols.core_protocols import SourceProtocol, StreamProtocol
 from orcapod.side_effects import SideEffectPod
 from orcapod.sources import CSVSource, DictSource
+from orcapod.types import ColumnConfig
 
 Orchestrator = type[AsyncPipelineOrchestrator] | type[SyncPipelineOrchestrator]
 ORCHESTRATORS = [SyncPipelineOrchestrator, AsyncPipelineOrchestrator]
@@ -316,12 +318,15 @@ def test_itl_1554_loading_shared_slots_feeding_the_same_pod(tmp_path: Path) -> N
             total.pod(_source(tmp_path, "dict", slot), label=f"total_{slot}")
     source = _source(tmp_path, "csv", "shared")
     job.bind(sources={"a": source, "b": source})
-    job.run()
     path = tmp_path / "job.json"
     job.save(path)
 
     with pytest.raises(NotImplementedError, match="StreamBase.identity_structure"):
         PipelineJob.load(path, database=db)
+    with pytest.raises(
+        ValueError, match="Steps 'total_a' and 'total_b' have the same identity"
+    ):
+        job.run()
 
 
 @pytest.mark.parametrize("kind", ["equal", "different", "csv"])
@@ -850,14 +855,14 @@ def test_capture_reports_both_uses_of_slots_with_the_same_name(tmp_path: Path) -
     assert "step 'first'" in message and "step 'second'" in message
 
 
-def test_plain_derived_collision_only_suggests_reusing_the_object(
+def test_plain_derived_sources_with_different_names_can_be_captured(
     tmp_path: Path,
 ) -> None:
     job = _job(tmp_path, ("a",))
     job.run()
     first = job.result_a.as_source(source_id="left")
     second = job.result_a.as_source(source_id="right")
-    assert first.content_hash() == second.content_hash()
+    assert first.content_hash() != second.content_hash()
     assert first.source_id != second.source_id
 
     @function_pod(output_keys="answer")
@@ -866,9 +871,7 @@ def test_plain_derived_collision_only_suggests_reusing_the_object(
 
     with Pipeline("diagnostics"):
         consume.pod(first, label="first")
-        with pytest.raises(InconsistentSourceError, match="reuse the object") as error:
-            consume.pod(second, label="second")
-    assert "source_id" not in str(error.value)
+        consume.pod(second, label="second")
 
 
 def test_compile_refuses_schema_conflict_introduced_through_live_slot() -> None:
@@ -1135,20 +1138,18 @@ def test_swapping_or_rotating_slots_blocks_capture_but_preserves_rows(
     assert sorted(job.added.as_table()["out"].to_pylist()) == [-1, -1]
 
 
-def test_cached_derived_collision_only_suggests_reusing_the_object(
+def test_cached_derived_sources_with_different_names_can_be_captured(
     tmp_path: Path,
 ) -> None:
     job = _job(tmp_path, ("a",))
     job.run()
     first = job.result_a.as_source(source_id="left").cached(InMemoryArrowDatabase())
     second = job.result_a.as_source(source_id="right").cached(InMemoryArrowDatabase())
-    assert first.content_hash() == second.content_hash()
+    assert first.content_hash() != second.content_hash()
     assert first.source_id != second.source_id
     with Pipeline("diagnostics"):
         first.map_data({"out": "first_out"}, label="first")
-        with pytest.raises(InconsistentSourceError, match="reuse the object") as error:
-            second.map_data({"out": "second_out"}, label="second")
-    assert "source_id" not in str(error.value)
+        second.map_data({"out": "second_out"}, label="second")
 
 
 @pytest.mark.parametrize("setter", [False, True])
@@ -1568,6 +1569,27 @@ def test_live_derived_source_refuses_a_wrapped_foreign_slot(
         def row_limit(self) -> int | None:
             return None
 
+        def projected_table(
+            self,
+            data_columns: Collection[str],
+            *,
+            columns: ColumnConfig | dict[str, Any] | None = None,
+        ) -> pa.Table | None:
+            return None
+
+        def projected_batch_streams(
+            self, data_columns: Collection[str]
+        ) -> Iterator[StreamProtocol] | None:
+            return None
+
+        def pinned_snapshot(self) -> SourceProtocol | None:
+            return None
+
+        def snapshot_batch_streams(self) -> Iterator[StreamProtocol] | None:
+            """None: this slot implements the source protocol for the test, with no
+            per-batch snapshot read."""
+            return None
+
         def to_config(
             self, db_registry: DatabaseRegistryProtocol | None = None
         ) -> dict[str, Any]:
@@ -1867,8 +1889,9 @@ def test_transitive_stored_result_capture_leaves_active_graphs_unchanged(
         """Snapshot public topology, compiled nodes and registered sources."""
         invocations = pipeline.to_invocations()
         return (
-            tuple(pipeline.graph.nodes),
-            tuple(pipeline.graph.edges),
+            # The capture graph: the ``graph`` property is gone (ITL-1848, R-GRAPH).
+            tuple(pipeline._hash_graph.nodes),  # pyright: ignore[reportPrivateUsage]  # the capture record
+            tuple(pipeline._hash_graph.edges),  # pyright: ignore[reportPrivateUsage]  # the capture record
             {label: id(node) for label, node in pipeline.nodes.items()},
             tuple(invocations.source_streams),
             tuple(invocation.label for invocation in invocations.invocations),

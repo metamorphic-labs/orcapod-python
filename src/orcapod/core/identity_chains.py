@@ -38,6 +38,19 @@ CONTENT_HASH_LABEL = "content_hash_v1"
 NODE_HASH_LABEL = "node_hash_v1"
 
 _reading_chains: ContextVar[bool] = ContextVar("reading_identity_chains", default=False)
+_scoped_chains: ContextVar[dict[tuple[int, str, bool, bool], IdentityChains] | None] = (
+    ContextVar("scoped_identity_chains", default=None)
+)
+
+
+@contextmanager
+def isolated_identity_chains() -> Iterator[None]:
+    """Compute candidate identities without reading or changing the live chain cache."""
+    token = _scoped_chains.set({})
+    try:
+        yield
+    finally:
+        _scoped_chains.reset(token)
 
 
 @contextmanager
@@ -50,10 +63,39 @@ def _identity_read() -> Iterator[None]:
         _reading_chains.reset(token)
 
 
+_undefined_identity_notes: ContextVar[list[str] | None] = ContextVar(
+    "undefined_identity_notes", default=None
+)
+
+
+@contextmanager
+def noting_undefined_identity() -> Iterator[list[str]]:
+    """Note each undefined-identity refusal raised inside the block.
+
+    The refusal stays main's ``ValueError``; a compiled graph reads the notes to tell
+    a node without a node hash (a custom operator, and below it) from another
+    ``ValueError`` (ITL-1848).
+    """
+    notes: list[str] = []
+    token = _undefined_identity_notes.set(notes)
+    try:
+        yield notes
+    finally:
+        _undefined_identity_notes.reset(token)
+
+
+def _undefined_identity(message: str) -> ValueError:
+    """Main's refusal of an undefined identity, noted for a compiled graph."""
+    notes = _undefined_identity_notes.get()
+    if notes is not None:
+        notes.append(message)
+    return ValueError(message)
+
+
 def refuse_identity_io(reason: str = "this source requires a schema") -> None:
     """Report why an identity read would need rows or a source callback."""
     if reading_identity_chains():
-        raise ValueError(f"Pipeline identity is undefined: {reason}.")
+        raise _undefined_identity(f"Pipeline identity is undefined: {reason}.")
 
 
 def reading_identity_chains() -> bool:
@@ -67,7 +109,7 @@ def require_builtin_operator_identity(operator: object) -> None:
         from orcapod.core.operators import BUILTIN_OPERATOR_TYPES
 
         if type(operator) not in BUILTIN_OPERATOR_TYPES:
-            raise ValueError(
+            raise _undefined_identity(
                 "Pipeline identity is undefined for a custom operator in this step."
             )
 
@@ -113,6 +155,8 @@ class IdentityWalk:
 
     def depend_on(self, element: IdentityChainsMixin) -> None:
         """Record a dependency for the node whose chains are being evaluated."""
+        if _scoped_chains.get() is not None:
+            return
         consumer = self._consumer
         if consumer is not None and consumer is not element:
             element._identity_dependents[id(consumer)] = consumer
@@ -393,6 +437,8 @@ class IdentityChainsMixin(ABC):
         preimage: tuple[object, ...] | None = None,
     ) -> ContentHash:
         """Reuse hashes across chain reads and unchanged name inputs."""
+        if _scoped_chains.get() is not None:
+            return _hash(label, key_parts if preimage is None else preimage)
         if label in (SOURCE_CHAIN_HASH_LABEL, CONTENT_HASH_LABEL):
             if self._identity_source_hashes is None:
                 self._identity_source_hashes = {}
@@ -462,10 +508,17 @@ class IdentityChainsMixin(ABC):
         A full memo can satisfy a name-only walk. A name-only memo cannot
         satisfy a walk that includes sources.
         """
-        if self._identity_cache is None:
-            self._identity_cache = {}
         hasher_id = walk.hasher.hasher_id
         guarded = reading_identity_chains()
+        scoped = _scoped_chains.get()
+        if scoped is not None:
+            scoped_key = (id(self), hasher_id, walk.include_sources, guarded)
+            if scoped_key not in scoped:
+                scoped[scoped_key] = self._compute_identity_chains(walk)
+            return scoped[scoped_key]
+
+        if self._identity_cache is None:
+            self._identity_cache = {}
         full_key = (hasher_id, True, guarded)
         if not walk.include_sources and full_key in self._identity_cache:
             return self._identity_cache[full_key]

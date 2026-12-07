@@ -63,7 +63,7 @@ Among `job.run()`'s optional arguments, the tutorial
 `SyncPipelineOrchestrator(error_policy="fail_fast")` to stop at the first failing row; the
 default policy skips failed rows and continues) and `observer=` (`StatusObserver`,
 `LoggingObserver`) to record what happened during the run. Both observers raise
-`SpiralDBObserverNotSupportedError` at setup if given a SpiralDB store, so give them
+`SpiralDBObserverNotSupportedError` at setup if given a SpiralDB database, so give them
 another database such as Delta (ITL-1540). If a built-in observer cannot encode or write
 an event, the failure is logged, the run continues, the summary counts the lost events
 per observer kind in `lost_observer_events`, and one `ObserverEventsLostWarning` is
@@ -110,8 +110,9 @@ Three more things a job node offers:
   rows computed by earlier runs of the same job over the same source with other inputs.
   Pass `columns={"meta": True}` to include the record of each call (function name and
   version, time, Python version).
-- **`as_source()`** returns a `DerivedSource` over the same stored records, whether or not
-  the node has run in this process, to use as the input of another pipeline.
+- **`as_source()`** returns a `DerivedSource` that selects the most recent readable
+  stored record per input lineage. You can use it as the input of another pipeline
+  even before the node has run in this process.
 - **`upstreams`** and **`label`** let you walk the pipeline backwards.
 
 As a stopgap pending ITL-1559, a job cannot absorb steps from another job by
@@ -124,6 +125,68 @@ original bindings are in place. The ITL-1559 stopgap refuses streams built
 outside the job over one of its own slots. Build the step from the slot inside
 the job, or pass the source itself. A schema-only `SourceNode` declares an
 independent slot for each job.
+
+## Inspecting a saved job as sources
+
+Pass `read_only=True` to `PipelineJob.load()` to inspect stored results without the
+original function code or source data. This provisional option warns when first used
+in a process. The view refuses `run()` and `run_async()`, including load-only runs.
+Opening the view and reading from it make no writes to any database table. If the
+job was saved with a separate result database, pass it as `result_database=` to
+read those function results. Without that argument the function results are
+unavailable.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+with TemporaryDirectory() as directory:
+    saved = Path(directory) / "bmi.json"
+    job.save(saved)
+    view = PipelineJob.load(saved, database=database, read_only=True)
+    print(view)
+    # Read-only job 'bmi' (provisional) — 1 stored-result source, 1 without a reader
+    #   See .nodes for stored sources, .unavailable for reasons and .diagram() for the graph.
+    print(view.nodes)
+    # Stored node sources
+    #   'mice' (source) — no reader (source slots do not store their original data)
+    #   'bmi' (function pod) — reader configured (matching rows checked on read)
+    print(view.nodes["bmi"])
+    # Stored results from job 'bmi' · 'bmi' (function pod)
+    #   Tags (subject_id: str)
+    #   Data (bmi: float)
+    print(sorted(view.labels))
+    # ['bmi', 'mice']
+    print(sorted(view.nodes))
+    # ['bmi']
+    print(sorted(view.unavailable))
+    # ['mice']
+    print(view.nodes["bmi"].as_table().sort_by("subject_id").to_pylist())
+    # [{'subject_id': 'mouse_01', 'bmi': 1756.9444444444446}, {'subject_id': 'mouse_02', 'bmi': 2209.9999999999995}]
+    print(view.diagram())
+    # Job 'bmi': 2 nodes
+    #   mice (source)
+    #   bmi (function pod) <- mice
+```
+
+In a notebook, put `view` or `view.diagram()` at the end of a cell to see the saved
+graph. Select a node to see its schema and whether a stored-result reader is
+configured. Drawing the diagram uses saved source and schema metadata. Readers
+check for matching rows when used.
+Display a stored source such as `view.nodes["bmi"]` to see its columns and the same
+stored-row preview as `head()`. For columns with logical types, the notebook shows the
+saved schema and leaves row previews to an explicit `head()` call.
+
+`view.labels` lists every saved label. `view.nodes` holds the stored sources for
+function nodes with a saved run key and a result database and operators with an
+existing cache. The sources preserve the identity, Arrow schemas, provenance and
+row selection of `node.as_source()` and can feed another job.
+`view.unavailable` explains excluded labels, such as source slots, functions with
+no saved run key and uncached operators. Looking up an excluded label raises
+`KeyError` with that reason. A source whose database has no matching rows raises
+`RuntimeError` when read.
+Pass the original database instance for in-memory results and supply connector
+databases explicitly. A saved Delta database can be reopened from its configuration.
 
 ## The database
 
@@ -276,9 +339,8 @@ structs, dates or timestamps on SQLite, narrower integers and floats, logical ty
 refused. PostgreSQL also refuses column names and explicit table identifiers longer than
 63 bytes, which it would truncate (`UnstorableTableNameError` for a table).
 SQLite and PostgreSQL stores generate table names within 63 bytes from the node's
-path, using a readable hint and a digest of the full path. A database on
-`SpiralDBConnector` refuses every write for now (`SpiralDBWriteNotSupportedError`): Orcapod
-reads SpiralDB only. The full list,
+path, using a readable hint and a digest of the full path. Use `SpiralDatabase` to
+store job tables in SpiralDB. See [Keyed SpiralDB as a Job's Database](spiraldb-keyed-database.md). The full list,
 type by type, is [Data types per database](../reference/database-types.md).
 
 Orcapod's own stored tables hold such columns. A function node's result table holds
@@ -292,7 +354,8 @@ is attached to them, before anything runs:
 - every side-effect node, on SQLite;
 - every operator node with caching on (`CacheMode.LOG` or `REPLAY`), on SQLite: the SQLite
   connector has no column type for a timestamp (adding one is ITL-1482);
-- every node that stores anything, on SpiralDB.
+- every node that stores anything, on a plain SpiralDB connector (a writable SpiralDB database
+  keeps them all).
 
 An operator cache or cached source on a SQL connector is also refused when it is written, before
 anything is stored, if one of its own columns has a type or name the connector does not store. On
@@ -456,6 +519,31 @@ print(job_c.nodes["bmi"].as_table().num_rows)
 ```
 
 Every job also carries its blueprint as `job.pipeline`.
+
+## Job graph limitations
+
+Orcapod refuses to build a job graph when distinct steps would share an execution vertex (ITL-1767).
+This includes a direct self-join alongside a join of two slots bound to the same source, or the
+same function pod applied to both slots. Put the conflicting steps in separate jobs or use just
+one form in the job.
+
+Within one pipeline or job, a node hash names one node: two distinct nodes with one node
+hash are refused, never told apart. A step's inputs are fixed while a live pipeline or job
+holds it as a captured input, or as an upstream of one: setting its `upstreams` to other
+streams raises `InconsistentSourceError` (following such a change is ITL-1847); build a new
+step for the new inputs. The setter of a pipeline's or job's own compiled step
+(`job.nodes[label].upstreams`) still works as before. The same rule holds wherever nodes reach a compiled graph: adding to `job.dag` a node
+whose node hash another of its nodes holds, `job.as_pipeline()` of a job whose steps would
+give two nodes one node hash, and loading a saved file in which two distinct nodes share one
+node hash all raise `InconsistentSourceError`.
+
+The compiled graph is `job.dag` (or `pipeline.dag`), a `CompiledDAG`, which is an `OrcaDAG`;
+`job.dag.nodes()` is a `CompiledNodeView`. `job.nodes[label]` gives a node by its label. A
+pipeline or job has no `graph` attribute. `node in job.dag` answers for the
+DAG's own nodes; for any other node, stream or invocation object it raises
+`UndefinedGraphMembershipError`, since membership of a node object is not defined yet
+(ITL-1559): look the node up by label instead.
+
 
 ## Seeing the graph
 
@@ -655,6 +743,95 @@ Delta matches these option names case-insensitively.
 | OpenDAL Azure options | `opendal.azure_storage_access_key`, `opendal.azure_storage_account_key`, `opendal.azure_storage_master_key`, `opendal.azure_storage_sas_key`, `opendal.azure_storage_sas_token` |
 | OpenDAL Google Cloud and TOS options | `opendal.google_service_account_key`, `opendal.tos_secret_access_key`, `opendal.tos_security_token`, `opendal.volcengine_secret_access_key`, `opendal.volcengine_session_token` |
 | Other OpenDAL names | `opendal.access_key`, `opendal.access_key_secret`, `opendal.account_key`, `opendal.application_key`, `opendal.client_secret`, `opendal.credential`, `opendal.delegation`, `opendal.encryption_key`, `opendal.master_key`, `opendal.password`, `opendal.sas_key`, `opendal.sas_token`, `opendal.secret_access_key`, `opendal.secret_key`, `opendal.security_token`, `opendal.service_account_key`, `opendal.session_token`, `opendal.temp_url_key`, `opendal.token` |
+
+## Publishing jobs to a repository
+
+`PipelineRepository` stores saved jobs in a database so you can list them by
+name and load them later. The repository holds the same saved text as
+`PipelineJob.save`. For persisted node results, the loaded job uses its saved
+database bindings or the overrides you pass to `load`.
+
+```python
+from orcapod import PipelineRepository
+
+repository_database = InMemoryArrowDatabase()
+repository = PipelineRepository(repository_database)
+publication = repository.publish(
+    job, name=("examples", "daily"), description="Daily BMI calculation"
+)
+
+reader = PipelineRepository(repository_database)
+entries = reader.list_pipelines(prefix=("examples", "daily"))
+print([(entry.name, entry.version) for entry in entries])
+# [(('examples', 'daily'), 1)]
+
+published_job = reader.load(publication.name, ver=publication.version, database=database)
+rows = published_job.nodes["bmi"].as_source().as_table().sort_by("subject_id")
+print(rows["subject_id"].to_pylist())
+# ['mouse_02', 'mouse_03', 'mouse_11']
+
+published_sources = reader.load(publication.name, read_only=True, database=database)
+rows = published_sources.nodes["bmi"].as_table().sort_by("subject_id")
+print(rows["subject_id"].to_pylist())
+# ['mouse_02', 'mouse_03', 'mouse_11']
+```
+
+The repository name defaults to the job's pipeline name. Supply `name` to
+publish the same saved job under another name. The loaded job keeps its
+original pipeline name. Publish a changed job under the same repository name
+to create the next version. If the job matches the latest publication's
+whole-job hash, `publish` returns that publication with its original metadata.
+Use `list_versions(name)` for the history and `load(name, ver=...)` for a
+specific version. Omitting `ver` loads the latest version.
+Publishing hashes the job's recorded bindings and node identities, including
+its database locations. A change confined to the run ID, status, unbound-source
+list, or advisory row counts keeps the same version. Changes to input rows that
+leave the saved job's identities unchanged also keep the same version.
+
+`list_pipelines(prefix=("measurements",))` matches whole leading name components.
+A string such as `"bmi"` is equivalent to the one-component tuple `("bmi",)`.
+Listings include the version, UTC publication time, `pipeline_json_v1` job hash,
+function node labels, author, and optional description. Set `author` explicitly or let it
+default to the PostgreSQL session user or authenticated SpiralDB principal.
+When the backend cannot report an identity, the default is `None`.
+
+Publish to each repository name from one writer at a time. If two writers
+choose the same version, `publish` checks the committed row whether the
+duplicate is detected during the add or at commit. A matching job hash
+returns the stored publication with its original metadata, including when
+the saved run IDs differ. A different job hash raises
+`PipelinePublicationConflictError`. The losing writer can publish again
+against the current version.
+If a flush fails before committing, retry the same publication on the same
+repository instance to reuse its original saved text and publication metadata.
+If readback fails and a newer job has a different hash, the retry can
+still return the originally attempted version if its committed job hash
+matches. When the add is refused and readback fails, the repository keeps
+the attempted version for verification. If the retry finds no matching
+publication, it uses an earlier accepted candidate if one exists. Otherwise,
+it publishes using the new call's saved state, author, description, and
+timestamp.
+
+List and load use read-only operations on committed entries in the repository's
+own storage. For SpiralDB, a viewer opens the repository with
+`SpiralDBKeyedConnector(..., writable=True)` to select the keyed table format
+(ITL-1961, ITL-1962).
+
+Load only publications from publishers you would trust to give you a saved job
+file. As with `PipelineJob.load`, loading a publication reconstructs its saved
+database bindings under the reader's authority. When reopening the job's
+`database` or `result_database` binding from a saved local Delta configuration,
+the root directory must already exist. If the directory is missing, loading logs a
+warning and leaves that binding unresolved.
+
+A loaded job can run in `load_only=True` mode, and nodes with stored results
+expose them through their stored views without importing the original function
+modules.
+Pass `read_only=True` with either the latest or a pinned version to get a
+provisional `SourceOnlyPipelineJob` with stored sources, saved labels, and
+the reasons other nodes are unavailable. To read function results from a saved
+separate result database, pass `result_database=` or load from a keyed SpiralDB
+repository whose database matches the saved result binding.
 
 ## How it connects to other concepts
 

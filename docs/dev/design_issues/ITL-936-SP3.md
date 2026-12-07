@@ -1,11 +1,11 @@
-## `src/orcapod/databases/spiraldb_connector.py` — SpiralDB stores every column nullable (ITL-936)
+## `src/orcapod/databases/spiraldb_keyed/connector.py` — SpiralDB stores every column nullable (ITL-936)
 
 ### SP3 — Non-nullable columns arrive as `T | None` from SpiralDB; a null in a non-null struct field is stored as 0
 **Status:** in progress
 **Severity:** high
 **Issue:** ITL-936
 
-Live, pyspiral 0.16.33, scratch table in `edi-tutorial-v1-841226` (November 11, 2026): a
+Live, pyspiral 0.16.33, a scratch table in a live project (November 11, 2026): a
 table written with `k`, `v`, struct `g` and its field `g.x`, and list `l` with its items all
 declared non-null reports `Schema({k=i64?, l=fixed_size_list(f32)[2]?, v=i32?, w=i32?,
 g={x=i32?, y=i32?}?})`: every top-level column and struct field nullable; only list items keep
@@ -15,7 +15,7 @@ client. Writing `{k: 4, v: 40, g: {x: null, y: null}}` with `g.x` declared non-n
 
 **Fix:** Orcapod records each table's non-nullable paths in the table's key-value metadata
 (`__orcapod_nullability__`, format `orcapod.nullability` v1; `orcapod.databases.
-write_nullability_record` / `read_nullability_record`). `SpiralDBConnector` writes the record
+write_nullability_record` / `read_nullability_record`). `SpiralDBKeyedConnector` writes the record
 before the first rows of a table, checks every non-nullable path for nulls before any write,
 refuses a write that disagrees with the record, and on read restores the record in
 `get_column_info` and checks and restores every batch in `iter_batches`

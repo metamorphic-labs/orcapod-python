@@ -16,9 +16,9 @@ from typing import Any
 import pyarrow as pa
 import pytest
 
-from orcapod.databases import SpiralDBConnector
-from orcapod.databases import spiraldb_connector as connector_module
-from orcapod.databases.spiraldb_connector import KeyRangePlan, key_range_plan
+from orcapod.databases import SpiralDBKeyedConnector
+from orcapod.databases.spiraldb_keyed import connector as connector_module
+from orcapod.databases.spiraldb_keyed.connector import KeyRangePlan, key_range_plan
 from orcapod.sources import SpiralDBTableSource
 from orcapod.types import Condition
 from orcapod.types.condition import FieldPath, Term, col
@@ -268,7 +268,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 def _sent(where: Condition) -> tuple[list[Any], Any]:
     """The ``v`` of the rows read, and the key ranges the scan was sent."""
     fake.scan_log.clear()
-    batches = SpiralDBConnector("p").scan_batches("keyed", where=where)
+    batches = SpiralDBKeyedConnector("p").scan_batches("keyed", where=where)
     found = [v for b in batches for v in b.column("v").to_pylist()]
     (scan,) = fake.scan_log
     return found, scan.key_ranges
@@ -279,7 +279,7 @@ def _expected(where: Condition) -> list[Any]:
     fake.scan_log.clear()
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(connector_module, "key_range_plan", lambda *_: None)
-        batches = SpiralDBConnector("p").scan_batches("keyed", where=where)
+        batches = SpiralDBKeyedConnector("p").scan_batches("keyed", where=where)
         found = [v for b in batches for v in b.column("v").to_pylist()]
     assert fake.scan_log[-1].key_ranges is None
     return found

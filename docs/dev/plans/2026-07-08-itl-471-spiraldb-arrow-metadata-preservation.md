@@ -4,7 +4,7 @@
 
 **Goal:** Preserve Arrow table- and column-level metadata (including nested struct/list field metadata) across SpiralDB write/read cycles using the native KV store, and replace the blanket extension-type guard in `ConnectorArrowDatabase` with a per-connector `validate_records` hook.
 
-**Architecture:** Four private helpers in `spiraldb_connector.py` handle recursive metadata serialization/deserialization. `upsert_records` writes metadata to the SpiralDB KV store after each data write; `iter_batches` reads and restores it per scan. `DBConnectorProtocol` gains an abstract `validate_records` method; each connector implements it (rejecting for SQLite/PostgreSQL, no-op for SpiralDB); `ConnectorArrowDatabase` delegates to it instead of applying its own guard.
+**Architecture:** Four private helpers in `spiraldb_keyed/connector.py` handle recursive metadata serialization/deserialization. `upsert_records` writes metadata to the SpiralDB KV store after each data write; `iter_batches` reads and restores it per scan. `DBConnectorProtocol` gains an abstract `validate_records` method; each connector implements it (rejecting for SQLite/PostgreSQL, no-op for SpiralDB); `ConnectorArrowDatabase` delegates to it instead of applying its own guard.
 
 **Tech Stack:** PyArrow (`pa.Field`, `pa.DataType`, `pa.struct`, `pa.list_`, `pa.large_list`, `pa.fixed_size_list`), Python `base64` + `json` stdlib, pyspiral `Table.set_metadata` / `Table.get_metadata`, `unittest.mock`.
 
@@ -14,7 +14,7 @@
 
 | File | Action | What changes |
 |---|---|---|
-| `src/orcapod/databases/spiraldb_connector.py` | Modify | Add 4 private helpers; modify `upsert_records` and `iter_batches`; add `validate_records` no-op |
+| `src/orcapod/databases/spiraldb_keyed/connector.py` | Modify | Add 4 private helpers; modify `upsert_records` and `iter_batches`; add `validate_records` no-op |
 | `src/orcapod/protocols/db_connector_protocol.py` | Modify | Add abstract `validate_records` method |
 | `src/orcapod/databases/sqlite_connector.py` | Modify | Add rejecting `validate_records` method |
 | `src/orcapod/databases/postgresql_connector.py` | Modify | Add rejecting `validate_records` method |
@@ -22,7 +22,7 @@
 | `tests/test_databases/test_spiraldb_metadata_helpers.py` | Create | Pure-function tests for the 4 helpers |
 | `tests/test_databases/test_spiraldb_connector.py` | Modify | Add `TestUpsertRecordsMetadata`, `TestIterBatchesMetadata`, `TestValidateRecords` |
 | `tests/test_databases/test_connector_arrow_database.py` | Modify | Update `MockDBConnector` + `TestExtensionTypeWriteGuard` |
-| `tests/test_databases/test_spiraldb_connector_integration.py` | Modify | Add `TestArrowMetadataRoundTrip` |
+| `tests/test_databases/test_spiraldb_keyed_connector_integration.py` | Modify | Add `TestArrowMetadataRoundTrip` |
 
 ---
 
@@ -30,7 +30,7 @@
 
 - **Run all Python via `uv run`** — never call `python` or `pytest` directly.
 - **Branch:** `eywalker/itl-471-spiraldbconnector-preserve-arrow-table-and-column-level`
-- **`_ARROW_METADATA_KEY = "__arrow_metadata__"`** — the single reserved KV key; define it as a module-level constant in `spiraldb_connector.py`.
+- **`_ARROW_METADATA_KEY = "__arrow_metadata__"`** — the single reserved KV key; define it as a module-level constant in `spiraldb_keyed/connector.py`.
 - **`validate_records` inheritance:** Connectors do NOT inherit from `DBConnectorProtocol` (structural subtyping only). The abstract method on the Protocol is for documentation/type checking. Each connector must implement it explicitly. `MockDBConnector` in the test file also needs it.
 - **`field.with_type(new_type)`** — use this PyArrow method to create a new `pa.Field` with a different type but same name, nullability, and metadata. Check if it exists; if not, use `pa.field(f.name, new_type, f.nullable, f.metadata)`.
 - **`pa.fixed_size_list`** — `pa.fixed_size_list(value_type_or_field, list_size)`. Use `arrow_type.list_size` for the size.
@@ -67,7 +67,7 @@ Expected: all pass (integration tests skipped). Note the count — it's the base
 
 **Files:**
 - Create: `tests/test_databases/test_spiraldb_metadata_helpers.py`
-- Modify: `src/orcapod/databases/spiraldb_connector.py`
+- Modify: `src/orcapod/databases/spiraldb_keyed/connector.py`
 
 ### Step 1: Write failing tests for `_serialize_field_meta_tree`
 
@@ -83,7 +83,7 @@ import json
 import pyarrow as pa
 import pytest
 
-from orcapod.databases.spiraldb_connector import (
+from orcapod.databases.spiraldb_keyed.connector import (
     _ARROW_METADATA_KEY,
     _load_arrow_metadata,
     _restore_field,
@@ -247,7 +247,7 @@ Expected: `ImportError` or `ModuleNotFoundError` — helpers don't exist yet.
 
 - [ ] **Step 3: Implement `_ARROW_METADATA_KEY`, `_serialize_field_meta_tree`, `_serialize_arrow_metadata`**
 
-Add immediately after the existing module-level `logger = logging.getLogger(__name__)` line in `src/orcapod/databases/spiraldb_connector.py`:
+Add immediately after the existing module-level `logger = logging.getLogger(__name__)` line in `src/orcapod/databases/spiraldb_keyed/connector.py`:
 
 ```python
 import base64
@@ -353,7 +353,7 @@ Expected: all pass.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add src/orcapod/databases/spiraldb_connector.py tests/test_databases/test_spiraldb_metadata_helpers.py
+git add src/orcapod/databases/spiraldb_keyed/connector.py tests/test_databases/test_spiraldb_metadata_helpers.py
 git commit -m "feat(spiraldb): add _serialize_field_meta_tree and _serialize_arrow_metadata helpers (ITL-471)"
 ```
 
@@ -363,7 +363,7 @@ git commit -m "feat(spiraldb): add _serialize_field_meta_tree and _serialize_arr
 
 **Files:**
 - Modify: `tests/test_databases/test_spiraldb_metadata_helpers.py` (append new test classes)
-- Modify: `src/orcapod/databases/spiraldb_connector.py` (append new helpers)
+- Modify: `src/orcapod/databases/spiraldb_keyed/connector.py` (append new helpers)
 
 - [ ] **Step 1: Write failing tests for `_load_arrow_metadata` and `_restore_field`**
 
@@ -522,7 +522,7 @@ Expected: `ImportError` — `_load_arrow_metadata` and `_restore_field` not defi
 
 - [ ] **Step 3: Implement `_load_arrow_metadata`, `_restore_arrow_type`, and `_restore_field`**
 
-Append to `src/orcapod/databases/spiraldb_connector.py` (after `_serialize_arrow_metadata`):
+Append to `src/orcapod/databases/spiraldb_keyed/connector.py` (after `_serialize_arrow_metadata`):
 
 ```python
 def _load_arrow_metadata(
@@ -669,7 +669,7 @@ Expected: all pass.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add src/orcapod/databases/spiraldb_connector.py tests/test_databases/test_spiraldb_metadata_helpers.py
+git add src/orcapod/databases/spiraldb_keyed/connector.py tests/test_databases/test_spiraldb_metadata_helpers.py
 git commit -m "feat(spiraldb): add _load_arrow_metadata and _restore_field helpers (ITL-471)"
 ```
 
@@ -681,7 +681,7 @@ git commit -m "feat(spiraldb): add _load_arrow_metadata and _restore_field helpe
 - Modify: `src/orcapod/protocols/db_connector_protocol.py`
 - Modify: `src/orcapod/databases/sqlite_connector.py`
 - Modify: `src/orcapod/databases/postgresql_connector.py`
-- Modify: `src/orcapod/databases/spiraldb_connector.py`
+- Modify: `src/orcapod/databases/spiraldb_keyed/connector.py`
 - Modify: `src/orcapod/databases/connector_arrow_database.py`
 - Modify: `tests/test_databases/test_connector_arrow_database.py`
 - Modify: `tests/test_databases/test_spiraldb_connector.py`
@@ -693,7 +693,7 @@ git commit -m "feat(spiraldb): add _load_arrow_metadata and _restore_field helpe
 ```python
 class TestValidateRecords:
     def test_no_op_for_plain_columns(self, connector):
-        """validate_records is a no-op on SpiralDBConnector for plain columns."""
+        """validate_records is a no-op on SpiralDBKeyedConnector for plain columns."""
         table = pa.table({
             "id": pa.array([b"a"], type=pa.large_binary()),
             "value": pa.array([1], type=pa.int64()),
@@ -701,7 +701,7 @@ class TestValidateRecords:
         connector.validate_records(table)  # must not raise
 
     def test_no_op_for_extension_typed_columns(self, connector):
-        """SpiralDBConnector.validate_records allows extension-typed columns."""
+        """SpiralDBKeyedConnector.validate_records allows extension-typed columns."""
         ext_field = pa.field(
             "payload",
             pa.large_string(),
@@ -758,7 +758,7 @@ Add a new test at the end of `TestExtensionTypeWriteGuard`:
 uv run pytest tests/test_databases/test_spiraldb_connector.py::TestValidateRecords tests/test_databases/test_connector_arrow_database.py::TestExtensionTypeWriteGuard::test_permissive_connector_allows_extension_types -v --tb=short
 ```
 
-Expected: `AttributeError: 'SpiralDBConnector' object has no attribute 'validate_records'`
+Expected: `AttributeError: 'SpiralDBKeyedConnector' object has no attribute 'validate_records'`
 
 - [ ] **Step 3: Add `validate_records` to `DBConnectorProtocol`**
 
@@ -860,13 +860,13 @@ In `src/orcapod/databases/postgresql_connector.py`, add after the `upsert_record
             )
 ```
 
-- [ ] **Step 6: Add no-op `validate_records` to `SpiralDBConnector`**
+- [ ] **Step 6: Add no-op `validate_records` to `SpiralDBKeyedConnector`**
 
-In `src/orcapod/databases/spiraldb_connector.py`, add after the `upsert_records` method (before `def close`):
+In `src/orcapod/databases/spiraldb_keyed/connector.py`, add after the `upsert_records` method (before `def close`):
 
 ```python
     def validate_records(self, records: "pa.Table") -> None:
-        """No-op: ``SpiralDBConnector`` preserves Arrow field metadata via the native KV store."""
+        """No-op: ``SpiralDBKeyedConnector`` preserves Arrow field metadata via the native KV store."""
 ```
 
 - [ ] **Step 7: Add `validate_records` to `MockDBConnector` in the test file**
@@ -957,7 +957,7 @@ git add \
   src/orcapod/protocols/db_connector_protocol.py \
   src/orcapod/databases/sqlite_connector.py \
   src/orcapod/databases/postgresql_connector.py \
-  src/orcapod/databases/spiraldb_connector.py \
+  src/orcapod/databases/spiraldb_keyed/connector.py \
   src/orcapod/databases/connector_arrow_database.py \
   tests/test_databases/test_connector_arrow_database.py \
   tests/test_databases/test_spiraldb_connector.py
@@ -970,7 +970,7 @@ git commit -m "feat(spiraldb): add per-connector validate_records hook, replace 
 
 **Files:**
 - Modify: `tests/test_databases/test_spiraldb_connector.py` (append new test class)
-- Modify: `src/orcapod/databases/spiraldb_connector.py`
+- Modify: `src/orcapod/databases/spiraldb_keyed/connector.py`
 
 - [ ] **Step 1: Write failing tests**
 
@@ -1071,7 +1071,7 @@ Expected: `AssertionError` — `set_metadata` not called (feature not implemente
 
 - [ ] **Step 3: Modify `upsert_records` to write metadata**
 
-In `src/orcapod/databases/spiraldb_connector.py`, find the `upsert_records` method. The current structure is:
+In `src/orcapod/databases/spiraldb_keyed/connector.py`, find the `upsert_records` method. The current structure is:
 
 ```python
         if not skip_existing:
@@ -1129,7 +1129,7 @@ Expected: all pass.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add src/orcapod/databases/spiraldb_connector.py tests/test_databases/test_spiraldb_connector.py
+git add src/orcapod/databases/spiraldb_keyed/connector.py tests/test_databases/test_spiraldb_connector.py
 git commit -m "feat(spiraldb): persist Arrow metadata in upsert_records via KV store (ITL-471)"
 ```
 
@@ -1139,7 +1139,7 @@ git commit -m "feat(spiraldb): persist Arrow metadata in upsert_records via KV s
 
 **Files:**
 - Modify: `tests/test_databases/test_spiraldb_connector.py` (append new test class)
-- Modify: `src/orcapod/databases/spiraldb_connector.py`
+- Modify: `src/orcapod/databases/spiraldb_keyed/connector.py`
 
 - [ ] **Step 1: Write failing tests**
 
@@ -1232,7 +1232,7 @@ Expected: `AssertionError` — metadata not reattached (feature not implemented)
 
 - [ ] **Step 3: Modify `iter_batches` to restore metadata**
 
-In `src/orcapod/databases/spiraldb_connector.py`, find `iter_batches`. Replace the body starting from `table_name = _parse_table_name(query)` onward:
+In `src/orcapod/databases/spiraldb_keyed/connector.py`, find `iter_batches`. Replace the body starting from `table_name = _parse_table_name(query)` onward:
 
 ```python
         table_name = _parse_table_name(query)
@@ -1295,7 +1295,7 @@ Expected: all pass (integration tests skipped).
 - [ ] **Step 6: Commit**
 
 ```bash
-git add src/orcapod/databases/spiraldb_connector.py tests/test_databases/test_spiraldb_connector.py
+git add src/orcapod/databases/spiraldb_keyed/connector.py tests/test_databases/test_spiraldb_connector.py
 git commit -m "feat(spiraldb): restore Arrow metadata in iter_batches via recursive _restore_field (ITL-471)"
 ```
 
@@ -1304,11 +1304,11 @@ git commit -m "feat(spiraldb): restore Arrow metadata in iter_batches via recurs
 ## Task 7: Integration tests
 
 **Files:**
-- Modify: `tests/test_databases/test_spiraldb_connector_integration.py`
+- Modify: `tests/test_databases/test_spiraldb_keyed_connector_integration.py`
 
 - [ ] **Step 1: Append `TestArrowMetadataRoundTrip` class**
 
-Append to `tests/test_databases/test_spiraldb_connector_integration.py`:
+Append to `tests/test_databases/test_spiraldb_keyed_connector_integration.py`:
 
 ```python
 class TestArrowMetadataRoundTrip:
@@ -1521,7 +1521,7 @@ class TestArrowMetadataRoundTrip:
 - [ ] **Step 2: Verify integration tests are skipped (no credentials)**
 
 ```bash
-uv run pytest tests/test_databases/test_spiraldb_connector_integration.py -v --tb=short
+uv run pytest tests/test_databases/test_spiraldb_keyed_connector_integration.py -v --tb=short
 ```
 
 Expected: all skipped (`Set SPIRAL_INTEGRATION_TESTS=1 to run SpiralDB integration tests`).
@@ -1529,7 +1529,7 @@ Expected: all skipped (`Set SPIRAL_INTEGRATION_TESTS=1 to run SpiralDB integrati
 - [ ] **Step 3: Commit**
 
 ```bash
-git add tests/test_databases/test_spiraldb_connector_integration.py
+git add tests/test_databases/test_spiraldb_keyed_connector_integration.py
 git commit -m "test(spiraldb): add TestArrowMetadataRoundTrip integration tests (ITL-471)"
 ```
 
@@ -1540,7 +1540,7 @@ git commit -m "test(spiraldb): add TestArrowMetadataRoundTrip integration tests 
 - [ ] **Step 1: Run the complete unit test suite**
 
 ```bash
-uv run pytest tests/ -v --tb=short -q --ignore=tests/test_databases/test_spiraldb_connector_integration.py
+uv run pytest tests/ -v --tb=short -q --ignore=tests/test_databases/test_spiraldb_keyed_connector_integration.py
 ```
 
 Expected: all pass.
@@ -1572,7 +1572,7 @@ git push -u origin eywalker/itl-471-spiraldbconnector-preserve-arrow-table-and-c
 | `validate_records` on `DBConnectorProtocol` | Task 4 |
 | `SQLiteConnector.validate_records` rejecting | Task 4 |
 | `PostgreSQLConnector.validate_records` rejecting | Task 4 |
-| `SpiralDBConnector.validate_records` no-op | Task 4 |
+| `SpiralDBKeyedConnector.validate_records` no-op | Task 4 |
 | `ConnectorArrowDatabase` guard replaced | Task 4 |
 | Schema metadata integration test | Task 7 |
 | Field metadata integration test | Task 7 |

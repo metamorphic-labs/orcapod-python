@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Collection, Mapping
+import html
+import json
+import re
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -9,6 +12,7 @@ import pyarrow as pa
 from typing_extensions import override
 
 from orcapod.core.data_tags import (
+    TAG_KIND_METADATA_KEY,
     stored_data_tags,
     stream_data_tags,
     without_tag_kind_marks,
@@ -23,19 +27,19 @@ from orcapod.core.output_bindings import (
     require_current_bindings,
 )
 from orcapod.core.sources.base import RootSource
+from orcapod.core.sources.display_names import SavedSchemaDisplay, node_kind_text
 from orcapod.core.sources.provisional import (
     TagsAsDataRoute,
     warn_provisional_source,
     warn_provisional_tags_as_data,
 )
 from orcapod.core.sources.reload import same_rows
-from orcapod.core.sources.source_ids import hash_source_name
+from orcapod.core.sources.source_ids import derived_source_job_path, derived_source_name
 from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
-    _source_stream,
     normalize_record_id_columns,
     require_supported_nullable_types,
-    validate_source_table,
+    row_identifiers,
 )
 from orcapod.core.streams.base import (
     check_head_size,
@@ -47,19 +51,192 @@ from orcapod.core.streams.view import (
     StreamView,
     ViewStatus,
 )
-from orcapod.errors import InputValidationError
+from orcapod.databases.delta_arrow_types import ARROW_TYPE_KEY
+from orcapod.errors import InputValidationError, RowIdentifierError
+from orcapod.logical_types.canonical_form import (
+    EXTENSION_METADATA_KEY,
+    EXTENSION_NAME_KEY,
+)
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, Schema
 from orcapod.utils import arrow_utils, schema_utils
 from orcapod.utils.provisional import provisional_class_name
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from orcapod.core.nodes.function_node import FunctionJobNode
     from orcapod.core.nodes.operator_node import OperatorJobNode
     from orcapod.core.streams.arrow_table_stream import ArrowTableStream
     from orcapod.protocols.core_protocols import StreamProtocol
     from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
     from orcapod.types import ContentHash
+
+
+DERIVED_ROW_FOLD_LABEL = "derived_row_v1"
+"""The fold of a derived row's upstream source and record pairs by column name."""
+
+RECORD_ID_POLICY_LINEAGE_FOLD = "lineage_fold"
+"""The identity marker of the default record ids, the upstream lineage fold (ITL-1564).
+
+Every derived source whose record ids are the fold carries it in its content hash, so
+a cache kept under that hash (``CachedSource``) never holds rows of another record-id
+policy, such as the positional ids of an earlier version. It is a policy name, not a
+hash label: a new fold algorithm (a new ``DERIVED_ROW_FOLD_LABEL``) also needs a new
+marker.
+"""
+
+RECORD_ID_POLICY_POSITION = "position"
+"""The identity marker of explicit positional record ids (``record_id_columns=()``)."""
+
+
+_STORAGE_FIELD_KEYS = frozenset(
+    (ARROW_TYPE_KEY, TAG_KIND_METADATA_KEY, EXTENSION_NAME_KEY, EXTENSION_METADATA_KEY)
+)
+
+
+def _with_stored_field_metadata(
+    declared: pa.Field[Any], stored: pa.Field[Any]
+) -> pa.Field[Any]:
+    """Copy user metadata onto compatible fields while keeping declared types."""
+    target = declared.type
+    source = stored.type
+    types = pa.types
+    if types.is_struct(target) and types.is_struct(source):
+        children = {child.name: child for child in source}
+        target = pa.struct(
+            [
+                _with_stored_field_metadata(child, children[child.name])
+                if child.name in children
+                else child
+                for child in target
+            ]
+        )
+    elif types.is_map(target) and types.is_map(source):
+        key = _with_stored_field_metadata(target.key_field, source.key_field)
+        item = _with_stored_field_metadata(target.item_field, source.item_field)
+        target = pa.map_(key, item, keys_sorted=target.keys_sorted)  # pyright: ignore[reportCallIssue, reportArgumentType]  # Arrow accepts fields for both arguments.
+    elif (
+        types.is_list(source)
+        or types.is_large_list(source)
+        or types.is_fixed_size_list(source)
+    ):
+        if types.is_fixed_size_list(target):
+            item = _with_stored_field_metadata(target.value_field, source.value_field)
+            target = pa.list_(item, target.list_size)
+        elif types.is_large_list(target):
+            item = _with_stored_field_metadata(target.value_field, source.value_field)
+            target = pa.large_list(item)
+        elif types.is_list(target):
+            item = _with_stored_field_metadata(target.value_field, source.value_field)
+            target = pa.list_(item)
+
+    metadata: dict[bytes | str, bytes | str] = {
+        key: value for key, value in (declared.metadata or {}).items()
+    }
+    for key, value in (stored.metadata or {}).items():
+        if key not in _STORAGE_FIELD_KEYS:
+            metadata[key] = value
+    field = declared.with_type(target)
+    return field.with_metadata(metadata) if metadata else field
+
+
+def read_stored_lineage(
+    table: pa.Table, *, rows: pa.UInt64Array | None = None
+) -> list[tuple[str, ...]]:
+    """Read the complete source and record pairs of each selected origin row.
+
+    Args:
+        table: Origin rows with their system-tag columns.
+        rows: Optional indices limiting which rows are read after checking the columns.
+    """
+    if table.num_rows == 0:
+        return []
+    source_prefix = constants.SYSTEM_TAG_SOURCE_ID_PREFIX + constants.BLOCK_SEPARATOR
+    record_prefix = constants.SYSTEM_TAG_RECORD_ID_PREFIX + constants.BLOCK_SEPARATOR
+    source_names = {
+        name.removeprefix(source_prefix)
+        for name in table.column_names
+        if name.startswith(source_prefix)
+    }
+    record_names = {
+        name.removeprefix(record_prefix)
+        for name in table.column_names
+        if name.startswith(record_prefix)
+    }
+    if not source_names or source_names != record_names:
+        missing = [
+            *(source_prefix + name for name in sorted(record_names - source_names)),
+            *(record_prefix + name for name in sorted(source_names - record_names)),
+        ]
+        raise RowIdentifierError(
+            f"no complete system-tag pair; missing columns {missing or [source_prefix + '<schema>', record_prefix + '<schema>']}"
+        )
+    names = sorted(record_names)
+    if rows is not None:
+        table = table.select(
+            [
+                prefix + name
+                for name in names
+                for prefix in (source_prefix, record_prefix)
+            ]
+        ).take(rows)
+    columns = [
+        (
+            record_prefix + name,
+            table[source_prefix + name].to_pylist(),
+            table[record_prefix + name].to_pylist(),
+        )
+        for name in names
+    ]
+    result: list[tuple[str, ...]] = []
+    for i in range(table.num_rows):
+        lineage: list[str] = []
+        for column, source_ids, record_ids in columns:
+            source_id, record_id = source_ids[i], record_ids[i]
+            if not isinstance(source_id, str) or not isinstance(record_id, str):
+                origin_row = i if rows is None else rows[i].as_py()
+                raise RowIdentifierError(
+                    f"null or non-text system-tag pair for {column!r} in origin row {origin_row}"
+                )
+            lineage.extend((column, source_id, record_id))
+        result.append(tuple(lineage))
+    return result
+
+
+def _most_recent_rows(
+    lineages: Sequence[tuple[str, ...]],
+    recorded_at: Sequence[datetime],
+    result_ids: Sequence[bytes] | None,
+) -> tuple[list[int], dict[tuple[str, ...], tuple[int, int]]]:
+    """Select the latest stored row per lineage and report the unresolved ties.
+
+    Function rows use their result UUID bytes as the second sort key. Operator
+    rows have a recording time but no result UUID.
+
+    Returns:
+        The index of the latest row of each lineage, and for each lineage whose
+        latest rank is held by two rows, those two rows' indices (the first found
+        and the later one).
+    """
+    winners: dict[tuple[str, ...], int] = {}
+    ties: dict[tuple[str, ...], tuple[int, int]] = {}
+
+    def rank(index: int) -> tuple[datetime, bytes]:
+        return recorded_at[index], b"" if result_ids is None else result_ids[index]
+
+    for index, lineage in enumerate(lineages):
+        prior = winners.get(lineage)
+        if prior is None:
+            winners[lineage] = index
+            continue
+        current_rank, prior_rank = rank(index), rank(prior)
+        if current_rank > prior_rank:
+            winners[lineage] = index
+            ties.pop(lineage, None)
+        elif current_rank == prior_rank and lineage not in ties:
+            ties[lineage] = (prior, index)
+    return list(winners.values()), ties
 
 
 def validate_tags_as_data(
@@ -81,6 +258,7 @@ def validate_tags_as_data(
             name is already a column, is used twice, or starts with the prefix
             reserved for system columns.
     """
+    schema_utils.require_names_not_system(tags_as_data.values())
     seen: set[str] = set()
     for tag, name in tags_as_data.items():
         if tag not in tag_keys:
@@ -99,12 +277,22 @@ def validate_tags_as_data(
                 f"tags_as_data: the name {name!r} is given to more than one tag. "
                 "Each copy needs its own name."
             )
-        if name.startswith(constants.DATAGRAM_PREFIX):
-            raise InputValidationError(
-                f"tags_as_data: cannot copy tag {tag!r} to {name!r}: names starting "
-                f"with {constants.DATAGRAM_PREFIX!r} are reserved for system columns."
-            )
         seen.add(name)
+
+
+def _user_columns_in_table_order(table: pa.Table, names: Sequence[str]) -> list[str]:
+    """The origin's user columns ``names``, in the order ``table`` holds them.
+
+    A derived source presents its origin's tag and data columns as the origin lays
+    them out, and removes only provenance and bookkeeping columns (system tags,
+    source info, meta and context columns). Tag copies are appended after them.
+    """
+    wanted = set(names)
+    present = [name for name in table.column_names if name in wanted]
+    if len(present) != len(wanted):
+        # A missing column: selecting the names as given raises naming it.
+        return list(dict.fromkeys(names))
+    return present
 
 
 def _field_text(field: "pa.Field[Any]") -> str:
@@ -125,9 +313,12 @@ class DerivedSource(RootSource):
 
     **Plain** (``tags_as_data`` not given), created by ``FunctionNode.as_source()``
     or ``OperatorNode.as_source()``: a static stream backed by the computed records
-    of a DB-backed stream node. It presents the node's stored results with the
-    node's own tag and data columns. The origin must implement
-    ``get_all_records()``, ``output_schema()``, ``keys()`` and ``content_hash()``.
+    of a DB-backed stream node. It presents the node's own tag and data columns.
+    For each input lineage it reads the most recent readable stored record.
+    Function ties in recording time use the greater result UUIDv7. Rows that
+    still tie are refused, naming the lineage by its fold and both candidate rows: operator rows
+    (no result id) of one recording time, and function rows that share both the
+    recording time and the result id. Other selection rules are planned.
 
     **With ``tags_as_data``**: a new root source over any source or job node that
     exposes chosen tag columns of the origin *also* as data columns, under the
@@ -137,53 +328,57 @@ class DerivedSource(RootSource):
     input to computation. The tags are the origin's tags. The data columns are the
     origin's data columns followed by the copies, in the order of their new names
     (``{"t1": "z1", "t3": "x3"}`` appends ``x3`` before ``z1``), whatever the
-    mapping's order (ITL-1271). Each copy has
+    mapping's order (ITL-1271). The origin's columns keep the origin's layout;
+    only its provenance and bookkeeping columns are removed. Each copy has
     the tag column's exact Arrow type, nullability and field metadata. The copy
     equals the tag when the source is read; downstream it is plain data.
 
-    Being a source, this form starts provenance afresh by the rule every source
-    follows: its own system-tag columns, record IDs from each row's position (or
-    its ``record_id_columns`` values), which never hold the source id (ITL-1425),
-    and a source-info token (``<source id>::<record id>::<column>``) for every data
-    column, the copies included. It stores nothing itself; like
-    any source it can be wrapped with ``cached(database)``.
+    Both forms stamp one new system-tag pair and a fresh source-info token
+    (``<source id>::<record id>::<column>``) for every data column, including copies.
+    By default the record id folds the upstream source/record pairs in column-name
+    order. Every key policy requires complete upstream pairs that uniquely identify
+    the selected rows. The origin's stored tables keep their own provenance.
 
     Identity (``tags_as_data`` form):
-        - ``source_id`` is required: there is no default (developer, November 21,
-          2026, ITL-1313). The default this form had, a hash of the derivation,
-          was of questionable stability (``record_id_columns=None`` and ``()``,
-          one key policy, gave two ids).
+        - A job node uses the same default id in both forms (ITL-1564).
+          A derivation over another source requires a ``source_id`` (ITL-1313).
         - ``content_hash`` follows the rule of every root source (``source_id``,
           ``derived_v1:<name>``, output schema and key columns; no class name,
           ITL-1425) plus the sorted ``tags_as_data`` items,
           since two mappings can give one schema and one explicit ``source_id``.
+          The record-id policy is part of the identity: the default lineage
+          fold appends ``("record_id_policy", "lineage_fold")`` and explicit
+          ``record_id_columns=()`` appends ``("record_id_policy", "position")``;
+          key columns are already in the root rule. So a cache kept under the
+          content hash never mixes rows of two policies (ITL-1564).
         - ``pipeline_hash`` is schema-only, as for every root source.
 
     Identity (plain form):
-        - ``content_hash`` is tied to the origin node's content hash.
+        - ``content_hash`` follows the root source rule: the full source id,
+          the Arrow schema identity and the empty key tuple, plus the marker
+          ``("record_id_policy", "lineage_fold")`` of its folded record ids. The
+          default source id includes the job path and the origin's content hash
+          (ITL-1564).
         - ``pipeline_hash`` is schema-only, so plain derived sources with
           identical schemas share the same pipeline DB table.
 
     If the origin is a job node that has not run yet, the source presents zero
-    rows with the correct columns. In the ``tags_as_data`` form the rows appear
-    once the node has run.
+    rows with the correct columns. Once records are available, the source reads them.
 
     Data-tags (ITL-1019): the source carries the bindings of what it reads,
     in both forms. Over a job node they are the ones the node's stored table states
     (the marker of ``data_tags``), which must be the node's own (a name in
     both halves of its keys); a table that disagrees is refused. Over a source they
     are the source's own. A ``tags_as_data`` copy of a data-tag is a new,
-    plain data column. Nothing is added to the identity for the binding, because it
-    is already there: the plain form's ``content_hash`` is the origin's, which carries
-    it, and every ``pipeline_hash`` and the ``tags_as_data`` form's ``content_hash``
-    hash the output schema, in which a data-tag is in both halves.
+    plain data column. Both forms hash the output schema, in which a data-tag
+    appears in both the tag and data halves.
 
     Args:
         origin: The source or DB-backed job node to derive from.
         source_id: The source's name; its id is ``derived_v1:<name>`` (ITL-1425).
-            Required with ``tags_as_data``; the plain form defaults the name to
-            ``<algorithm label>:<hex>`` of the origin's content hash, so its id is
-            ``derived_v1:semantic_v1:<hex>``.
+            Required when the origin has no usable job name. Both forms default to
+            ``derived_v1:<job path>:<algorithm label>:<hex>``, using the origin's
+            job name and content hash.
         tags_as_data: Maps a tag column of the origin to the name of the data
             column that receives a copy of it.
 
@@ -192,9 +387,8 @@ class DerivedSource(RootSource):
             with a data-tag at the source, or start with data and promote it
             to a data-tag if needed.
             :::
-        record_id_columns: Key columns whose values identify a row in record IDs and
-            provenance tokens, instead of the row position. Only with
-            ``tags_as_data``.
+        record_id_columns: With ``tags_as_data``, name key columns or pass ``()``
+            to use the row's position. The default uses the upstream lineage fold.
         **kwargs: ``label``, ``data_context`` (defaults to the origin's) and
             ``config``, passed to ``RootSource``.
 
@@ -202,8 +396,8 @@ class DerivedSource(RootSource):
         InputValidationError: If ``tags_as_data`` names a column that is not a tag
             of the origin, or a new name that is already a column, is repeated,
             or is reserved.
-        ValueError: If ``tags_as_data`` is given without a ``source_id`` (before the
-            origin is read), or ``record_id_columns`` without ``tags_as_data``.
+        ValueError: If neither an explicit name nor a default is available, or
+            ``record_id_columns`` is used without ``tags_as_data``.
         TypeError: If the origin is a source and ``tags_as_data`` is not given.
 
     Example::
@@ -231,7 +425,7 @@ class DerivedSource(RootSource):
     def _missing_source_id() -> ValueError:
         """The error for a ``tags_as_data`` source built or loaded without a ``source_id``."""
         return ValueError(
-            "DerivedSource with tags_as_data needs a source_id: it has no default, "
+            "DerivedSource with tags_as_data over another source needs a source_id: it has no default, "
             "because a default built from a hash of the derivation was of "
             "questionable stability (ITL-1313). Pass source_id='<a name for this "
             "source>'."
@@ -239,24 +433,22 @@ class DerivedSource(RootSource):
 
     @classmethod
     def require_saved_source_id(cls, config: Mapping[str, Any]) -> None:
-        """Refuse a saved ``tags_as_data`` config without a saved name (ITL-1313).
+        """Validate saved names in ``tags_as_data`` configs (ITL-1313).
 
         Checks the config and every source config nested in it (under the keys of
         ``serialization.NESTED_SOURCE_CONFIG_KEYS``: a derived source's ``origin``, a
-        cached source's ``inner_source``), without rebuilding anything. A missing id is
-        an invalid config, not an unavailable source, so ``PipelineJob.load`` calls this
-        before it rebuilds the sources best-effort, and ``from_config`` before it
-        rebuilds the origin.
+        cached source's ``inner_source``), without rebuilding anything. A job-backed
+        config with no embedded ``origin`` may use its default name, recorded as
+        ``source_name=None`` and ``source_name_given=False``. This config passes name
+        validation. ``from_config`` cannot reconstruct the job node from that config.
+        ``PipelineJob.load`` checks names before it attempts to rebuild its sources.
 
         Args:
             config: A source config, as ``to_config`` writes it.
 
         Raises:
-            ValueError: If the config, or a config nested in it, is a derived source
-                with ``tags_as_data`` but no saved name (``source_name`` absent or
-                null), or one saved before ITL-1425 (a ``source_id`` without a
-                ``source_name``, refused by ``require_saved_name_fields`` with its
-                own message).
+            ValueError: If a tag-copy config requires a name and lacks one, or if
+                it has the legacy ``source_id`` field without ``source_name``.
         """
         from orcapod.pipeline.serialization import NESTED_SOURCE_CONFIG_KEYS
 
@@ -264,6 +456,10 @@ class DerivedSource(RootSource):
             config.get("source_type") == cls.SOURCE_KIND
             and config.get("tags_as_data") is not None
             and config.get("source_name") is None
+            and (
+                config.get("origin") is not None
+                or config.get("source_name_given") is not False
+            )
         ):
             # A config saved before ITL-1425 holds a source_id: say so, not that one
             # is missing.
@@ -288,6 +484,10 @@ class DerivedSource(RootSource):
         # A direct constructor call can also take a job node. The two as_source
         # methods explicitly identify their route.
         route: TagsAsDataRoute = kwargs.pop("_tags_as_data_route", "DerivedSource")
+        source_only = bool(kwargs.pop("_source_only", False))
+        self._saved_display_schema: SavedSchemaDisplay | None = kwargs.pop(
+            "_saved_display_schema", None
+        )
         key_columns = normalize_record_id_columns(record_id_columns)
         if tags_as_data is None:
             if isinstance(origin, RootSource):
@@ -299,14 +499,16 @@ class DerivedSource(RootSource):
                 raise ValueError(
                     "record_id_columns is only used together with tags_as_data."
                 )
-        elif source_id is None:
-            # No default source id (ITL-1313): refused before the origin is read.
-            raise self._missing_source_id()
-
-        if isinstance(origin, RunHoldingNode):
+        if not source_only and isinstance(origin, RunHoldingNode):
             # Constructing a stored-result source can inspect the live node's
             # schema or hash.
             require_live_source_bindings((origin,))
+        if source_id is None:
+            if isinstance(origin, RootSource) or (
+                tags_as_data is not None and not isinstance(origin, RunHoldingNode)
+            ):
+                raise self._missing_source_id()
+            derived_source_job_path(origin.job_name)
         self._tags_as_data: dict[str, str] | None = None
         if tags_as_data is not None:
             # The mapping names a set of copies: they are placed in the order of their
@@ -316,29 +518,26 @@ class DerivedSource(RootSource):
             )
             tag_keys, data_keys = origin.keys()
             validate_tags_as_data(self._tags_as_data, tag_keys, data_keys)
-            kwargs.setdefault("data_context", origin.data_context_key)
 
+        kwargs.setdefault("data_context", origin.data_context_key)
         self._explicit_source_id = source_id
-        if source_id is None:
-            # Only the plain form gets here without a source id. Its default name is
-            # the origin's content hash with its label, after the kind part
-            # (ITL-1425): ``derived_v1:<algorithm label>:<hex>``.
-            source_id = hash_source_name(origin.content_hash())
         super().__init__(source_id=source_id, **kwargs)
         if self._tags_as_data:
             warn_provisional_tags_as_data(route)
         self._origin = origin
+        self._source_only = source_only
         self._record_id_columns = key_columns
         self._key_columns = key_columns or ()
-        self._cached_table: pa.Table | None = None
         self._cached_stream: ArrowTableStream | None = None
-        # The ``tags_as_data`` form over no rows: its columns, without reading the origin.
+        # The source's columns without reading the origin.
         self._zero_row_stream: ArrowTableStream | None = None
         # The origin job node's modified time when its rows were cached: a check reads
         # its stored rows again only after it ran again (ITL-1102).
         self._origin_seen: datetime | None = None
         with identity_lock:
-            self._origin_bindings = capture_output_bindings(origin)
+            self._origin_bindings = (
+                () if source_only else capture_output_bindings(origin)
+            )
             self._origin_lineage_version = output_lineage_version()
         self._origin_rebound = False
 
@@ -353,7 +552,11 @@ class DerivedSource(RootSource):
         with identity_lock:
             self._refresh_origin_bindings()
             if self._source_name is None:
-                self._source_name = hash_source_name(self._origin.content_hash())
+                origin = self._origin
+                assert not isinstance(origin, RootSource)
+                self._source_name = derived_source_name(
+                    origin.job_name, origin.content_hash()
+                )
             return super().source_name
 
     @override
@@ -366,26 +569,75 @@ class DerivedSource(RootSource):
     def identity_structure(self) -> Any:
         """Return what the content hash is built from.
 
-        The plain form is tied to the origin node's content hash. The
-        ``tags_as_data`` form is the root source rule (``source_id``, output schema,
-        key columns) followed by the sorted mapping items: two mappings can give
-        the same schema (two tag columns of one type copied to one name) while the
-        copy holds different values, so with an explicit ``source_id`` the mapping
-        has to tell the sources apart (ITL-1000).
+        Both forms start with the root source rule: the full source id, Arrow
+        schema identity and key columns. The ``tags_as_data`` form appends the
+        sorted mapping items so two mappings with the same schema and source id
+        can still name different copies (ITL-1000). Both forms then append
+        the record-id policy when it is not key columns: the lineage fold
+        (the default) or explicit positions, so a cache kept under the content
+        hash never holds rows identified by another policy (ITL-1564).
 
         Returns:
             The identity structure.
         """
-        self._require_origin_bindings()
-        self._note_provisional_identity_use()  # a direct read is a use (ITL-1331)
-        if self._tags_as_data is None:
-            # Tied precisely to the specific node's data identity
+        if not self._source_only and not isinstance(self._origin, RootSource):
             require_bound_identity_origin(self._origin)
-            return (self._origin.content_hash(),)
-        return (
-            *super().identity_structure(),
-            ("tags_as_data", tuple(sorted(self._tags_as_data.items()))),
-        )
+        self._require_origin_bindings()
+        identity = super().identity_structure()
+        if self._tags_as_data is not None:
+            identity = (
+                *identity,
+                ("tags_as_data", tuple(sorted(self._tags_as_data.items()))),
+            )
+        if self._record_id_columns is None:
+            return (*identity, ("record_id_policy", RECORD_ID_POLICY_LINEAGE_FOLD))
+        if self._record_id_columns == ():
+            return (*identity, ("record_id_policy", RECORD_ID_POLICY_POSITION))
+        return identity
+
+    @override
+    def _foreign_record_id(self, record_ids: pa.ChunkedArray[Any]) -> str | None:
+        """Find an id whose encoding belongs to a different record-id policy.
+
+        This also works for caches written before the fold, which stored no policy
+        metadata. Key identifiers encode their ordered column names as JSON keys.
+        """
+        for record_id in record_ids.unique().to_pylist():
+            if record_id is not None and not self._matches_record_id_policy(record_id):
+                return record_id
+        return None
+
+    @property
+    @override
+    def _cache_tag_copies(self) -> Mapping[str, str]:
+        """Return the copy mapping used to validate rows at a fixed cache path."""
+        return self._tags_as_data or {}
+
+    def _matches_record_id_policy(self, record_id: str) -> bool:
+        """Match the encoding of the configured record-id policy."""
+        keys = self._record_id_columns
+        if keys is None:
+            return record_id.startswith(f"{DERIVED_ROW_FOLD_LABEL}:")
+        if not keys:
+            return re.fullmatch(r"row_(?:0|[1-9][0-9]*)", record_id) is not None
+        if not record_id.startswith("{"):
+            return False
+        try:
+            members = tuple(json.loads(record_id))
+        except json.JSONDecodeError:
+            return False
+        # The row builder writes each key column once, in key order.
+        return members == tuple(dict.fromkeys(keys))
+
+    @property
+    @override
+    def _automatic_cache_path_moved_with_policy(self) -> bool:
+        """Whether record ids are the lineage fold (the default policy).
+
+        Before the fold, this policy wrote positional ids, so a cache an earlier
+        version wrote at the automatic path holds rows of another policy.
+        """
+        return self._record_id_columns is None
 
     # -------------------------------------------------------------------------
     # Serialization
@@ -396,8 +648,7 @@ class DerivedSource(RootSource):
 
         The origin's own config is embedded when the origin is a source, which
         makes the derived source reloadable whenever its origin is. The
-        ``source_id`` is the one given (always, with ``tags_as_data``); the plain
-        form's default is not written, since it is recomputed from the origin.
+        ``source_id`` is the one given. A default is recomputed from the job node.
 
         Args:
             db_registry: Optional database registry, forwarded to the origin.
@@ -414,7 +665,7 @@ class DerivedSource(RootSource):
             "record_id_columns": None
             if self._record_id_columns is None
             else list(self._record_id_columns),
-            # The plain form's default name is not written: it is recomputed from
+            # The default name is not written: it is recomputed from
             # the origin. ``source_name_given`` says the same, as for every source.
             "source_name": self._explicit_source_id,
             "source_name_given": self._explicit_source_id is not None,
@@ -448,6 +699,12 @@ class DerivedSource(RootSource):
         }
 
     @classmethod
+    def check_saved_config(cls, config: dict[str, Any]) -> None:
+        """Validate saved tag-copy names before resolving the origin."""
+        if targets := config.get("tags_as_data"):
+            schema_utils.require_names_not_system(targets.values())
+
+    @classmethod
     def from_config(
         cls, config: dict[str, Any], db_registry: Any = None
     ) -> "DerivedSource":
@@ -463,8 +720,7 @@ class DerivedSource(RootSource):
         Raises:
             NotImplementedError: If the config holds no origin: a derived source
                 over a job node cannot be rebuilt from a config.
-            ValueError: If the config has ``tags_as_data`` but no ``source_id``,
-                before the origin is rebuilt.
+            ValueError: If a tag-copy config requires a name and lacks one.
         """
         from orcapod.pipeline.serialization import resolve_source_from_config
 
@@ -476,6 +732,7 @@ class DerivedSource(RootSource):
         if provisional is not None:
             warn_provisional_source(provisional)
         cls.require_saved_source_id(config)
+        cls.check_saved_config(config)
 
         if config.get("origin") is None:
             raise NotImplementedError(
@@ -494,6 +751,49 @@ class DerivedSource(RootSource):
     # Stream interface
     # -------------------------------------------------------------------------
 
+    @override
+    def __repr__(self) -> str:
+        """Describe a saved job's stored source without reading its rows."""
+        schema = self._saved_display_schema
+        if schema is None:
+            return super().__repr__()
+        # The read-only loader only provides display metadata for saved job nodes.
+        origin = cast("FunctionJobNode | OperatorJobNode", self._origin)
+        name = ".".join(origin.job_name or ())
+        header = f"Stored results from job {name!r} · {origin.label!r} ({node_kind_text(origin.node_type)})"
+        lines = [header]
+        for group, fields in (("Tags", schema.tags), ("Data", schema.data)):
+            columns = ", ".join(f"{key}: {text}" for key, text in fields)
+            lines.append(f"  {group} ({columns or 'none'})")
+        return "\n".join(lines)
+
+    @override
+    def __str__(self) -> str:
+        """Use the saved source's description when printed."""
+        if self._source_only:
+            return repr(self)
+        return super().__str__()
+
+    @override
+    def _display_name(self) -> str:
+        """Use the saved node label in the notebook preview."""
+        if self._source_only:
+            return self._origin.label
+        return super()._display_name()
+
+    @override
+    def _repr_html_(self) -> str:
+        """Show the saved source's metadata alongside its usual head preview."""
+        schema = self._saved_display_schema
+        if schema is None:
+            return super()._repr_html_()
+        header = f"<pre>{html.escape(repr(self))}</pre>"
+        if schema.has_logical_types:
+            return (
+                header + "<p>Use .head() to preview stored rows with logical types.</p>"
+            )
+        return header + super()._repr_html_()
+
     def output_schema(
         self,
         *,
@@ -501,11 +801,7 @@ class DerivedSource(RootSource):
         all_info: bool = False,
     ) -> tuple[Schema, Schema]:
         self._require_origin_bindings()
-        if self._tags_as_data is None:
-            return self._origin.output_schema(columns=columns, all_info=all_info)
-        return self._columns_stream(self._tags_as_data).output_schema(
-            columns=columns, all_info=all_info
-        )
+        return self._columns_stream().output_schema(columns=columns, all_info=all_info)
 
     def keys(
         self,
@@ -514,29 +810,22 @@ class DerivedSource(RootSource):
         all_info: bool = False,
     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
         self._require_origin_bindings()
-        if self._tags_as_data is None:
-            return self._origin.keys(columns=columns, all_info=all_info)
-        return self._columns_stream(self._tags_as_data).keys(
-            columns=columns, all_info=all_info
-        )
+        return self._columns_stream().keys(columns=columns, all_info=all_info)
 
-    def _columns_stream(self, tags_as_data: Mapping[str, str]) -> ArrowTableStream:
-        """A stream with this ``tags_as_data`` source's columns, read without its rows.
+    @property
+    @override
+    def _generated_record_id_column(self) -> str | None:
+        """Return the exact name of this derivation's generated record ID field."""
+        self._require_origin_bindings()
+        return self._columns_stream().generated_record_id_column
 
-        The rows held, or else the derivation over the origin's zero-row table: the
-        schema is never computed from rows (ITL-912), so asking for it never reads the
-        origin's database (ITL-1197: a diagram or a downstream schema prediction must
-        not read).
-
-        Args:
-            tags_as_data: The source's ``tags_as_data`` mapping.
-        """
-        if self._cached_stream is not None:
-            return self._cached_stream
+    def _columns_stream(self) -> ArrowTableStream:
+        """Return the held stream or predict its columns without reading rows."""
+        self._refresh_origin_bindings()
+        if (cached := self._current_cached_stream()) is not None:
+            return cached
         if self._zero_row_stream is None:
-            self._zero_row_stream = self._derive_from(
-                self._empty_origin_table(), tags_as_data
-            )
+            self._zero_row_stream, _ = self._derive_from(self._empty_origin_table())
         return self._zero_row_stream
 
     def _data_tags(self) -> tuple[str, ...]:
@@ -562,7 +851,9 @@ class DerivedSource(RootSource):
     @property
     def stored_result_origin(self) -> StreamProtocol | None:
         """Return the stored-result node whose live schema and keys this source uses."""
-        return self._origin if self.live_source_inputs is None else None
+        if self._source_only or self.live_source_inputs is not None:
+            return None
+        return self._origin
 
     def _require_origin_bindings(self) -> None:
         """Check the origin before obtaining even cached rows or metadata."""
@@ -572,6 +863,8 @@ class DerivedSource(RootSource):
 
     def _refresh_origin_bindings(self) -> bool:
         """Drop rows from the previous binding and notify this source's readers."""
+        if self._source_only:
+            return False
         if self._origin_lineage_version == output_lineage_version() and not (
             bindings_changed(self._origin_bindings)
         ):
@@ -595,7 +888,8 @@ class DerivedSource(RootSource):
                 self._origin_lineage_version = version
                 return False
             self._origin_rebound = True
-            self._cached_table = None
+            self._zero_row_stream = None
+            self._arrow_schemas_cache = None
             self._cached_stream = None
             self._origin_seen = None
             self._invalidate_content_hash_cache()
@@ -629,21 +923,27 @@ class DerivedSource(RootSource):
         Raises:
             InputValidationError: If a job node's stored rows mark other data-tags than the node's keys declare, or carry an invalid marker.
         """
-        if isinstance(self._origin, RootSource):
-            return self._origin.as_table()
-        records = self._origin.get_all_records(all_info=True)
+        from orcapod.core.nodes.operator_node import OperatorJobNode
+
+        origin = self._origin
+        if isinstance(origin, RootSource):
+            return origin.as_table(columns={"system_tags": True})
+        try:
+            if isinstance(origin, OperatorJobNode):
+                records = origin._stored_rows_for_source()  # pyright: ignore[reportPrivateUsage]  # internal stored read for derivation
+            else:
+                records = origin.get_all_records(all_info=True)
+        except Exception as exc:
+            if self._source_only:
+                exc.add_note(f"Reading stored results of node {origin.label!r}.")
+            raise
+        if self._source_only and (records is None or records.num_rows == 0):
+            raise RuntimeError(
+                f"Node {origin.label!r} has no stored results: no matching stored rows"
+            )
         if records is None:
             return None
         require_supported_nullable_types(records.schema)
-        records = arrow_utils.drop_columns_with_prefix(
-            records,
-            (
-                constants.META_PREFIX,
-                constants.SOURCE_PREFIX,
-                constants.INPUT_SOURCE_PREFIX,
-                constants.SYSTEM_TAG_PREFIX,
-            ),
-        )
         try:
             stored = stored_data_tags(records.schema)
         except ValueError as exc:
@@ -701,7 +1001,7 @@ class DerivedSource(RootSource):
         typed = typed_zero_row_table(self._origin)
         if isinstance(typed, pa.Table):
             require_supported_nullable_types(typed.schema)
-            return typed.select(names)
+            return typed.select(_user_columns_in_table_order(typed, names))
         # An origin that cannot type its zero-row table states its Arrow types (a
         # read-only loaded operator, from its saved text), or gives its declared
         # Python schema, converted (``typed_arrow_schemas``).
@@ -712,14 +1012,42 @@ class DerivedSource(RootSource):
         return schema.empty_table()
 
     def _compute_arrow_schemas(self) -> "tuple[pa.Schema, pa.Schema]":
-        """This source's Arrow schemas: its origin's columns (ITL-640).
+        """Return the declared Arrow schemas with any available stored metadata."""
+        table = self._empty_origin_table()
+        origin = self._origin
+        if self._source_only and not isinstance(origin, RootSource):
+            try:
+                stored = origin._stored_source_schema()  # pyright: ignore[reportPrivateUsage]  # metadata for stored derivation
+                if stored is not None:
+                    fields: list[pa.Field[Any]] = []
+                    for field in table.schema:
+                        if (
+                            field.name in stored.names
+                            and not schema_utils.stored_type_mismatch(
+                                pa.schema([field]),
+                                stored,
+                                self.data_context.arrow_hasher,
+                            )
+                        ):
+                            field = _with_stored_field_metadata(
+                                field, stored.field(field.name)
+                            )
+                        fields.append(field)
+                    table = pa.schema(fields).empty_table()
+            except Exception as exc:
+                exc.add_note(f"Reading stored schema of node {origin.label!r}.")
+                raise
+        return self._arrow_schemas_from_origin_table(table)
 
-        Taken from the origin's typed zero-row table (``_empty_origin_table``) with the
-        ``tags_as_data`` copies, never from rows, so its identity does not change when
-        the origin stores rows. Rows read later must have these types
-        (``_origin_records``).
-        """
-        return self._arrow_schemas_from_origin_table(self._empty_origin_table())
+    @override
+    def _schema_identity(self) -> tuple[ContentHash, ContentHash]:
+        """Use the saved declaration for a stored source's identity."""
+        if self._source_only:
+            return schema_utils.arrow_schema_identity(
+                *self._arrow_schemas_from_origin_table(self._empty_origin_table()),
+                self.data_context,
+            )
+        return super()._schema_identity()
 
     def _arrow_schemas_from_origin(
         self, tags: pa.Schema, data: pa.Schema
@@ -734,65 +1062,182 @@ class DerivedSource(RootSource):
         self, table: pa.Table
     ) -> tuple[pa.Schema, pa.Schema]:
         """Project the derived tag and data schemas from an origin's empty table."""
+        schema = table.schema
+        tags, data = self._origin.keys()
+        copies = [
+            schema.field(tag).with_name(name)
+            for tag, name in (self._tags_as_data or {}).items()
+        ]
+        return (
+            pa.schema([schema.field(name) for name in tags]),
+            pa.schema([*(schema.field(name) for name in data), *copies]),
+        )
+
+    def _read_lineage(self, table: pa.Table) -> list[tuple[str, ...]]:
+        """Read and validate all origin system-tag pairs."""
+        try:
+            return read_stored_lineage(table)
+        except RowIdentifierError as exc:
+            raise RowIdentifierError(
+                f"DerivedSource over {self._origin.label!r}: {exc}"
+            ) from exc
+
+    def _select_origin_rows(
+        self, table: pa.Table
+    ) -> tuple[list[int] | None, list[tuple[str, ...]]]:
+        """Validate lineage and return selected lineages and any gather indices."""
+        from orcapod.core.nodes.function_node import PIPELINE_RECORDED_AT_COL
+
+        node_origin = not isinstance(self._origin, RootSource)
+        lineages = self._read_lineage(table)
+        if node_origin and len(set(lineages)) < len(lineages):
+            recorded_at = cast(
+                "list[datetime]", table[PIPELINE_RECORDED_AT_COL].to_pylist()
+            )
+            result_ids = (
+                cast("list[bytes]", table[constants.DATA_RECORD_ID].to_pylist())
+                if constants.DATA_RECORD_ID in table.column_names
+                else None
+            )
+            indices, ties = _most_recent_rows(lineages, recorded_at, result_ids)
+            if ties:
+                raise self._tie_error(ties, recorded_at, result_ids)
+            return indices, [lineages[i] for i in indices]
+        seen: set[tuple[str, ...]] = set()
+        for lineage in lineages:
+            if lineage in seen:
+                raise RowIdentifierError(
+                    f"DerivedSource over {self._origin.label!r}: the origin's rows "
+                    "are not uniquely identified by their system tags. "
+                    f"Repeated pair {lineage[:3]!r} in lineage {lineage!r}."
+                )
+            seen.add(lineage)
+        return None, lineages
+
+    def _tie_error(
+        self,
+        ties: Mapping[tuple[str, ...], tuple[int, int]],
+        recorded_at: Sequence[datetime],
+        result_ids: Sequence[bytes] | None,
+    ) -> RowIdentifierError:
+        """The refusal of two stored rows of one lineage that tie for the latest.
+
+        Names the first tied lineage by its fold and both candidates by their
+        stored row indices, recording times and result ids (if present).
+
+        Args:
+            ties: The candidate row indices for each tied lineage.
+            recorded_at: The recording time of each stored row.
+            result_ids: The stored result IDs, when the origin has them.
+        """
+        import uuid
+
+        lineage = min(ties)
+        lineage_id = arrow_utils.fold_system_tag_values(
+            lineage, label=DERIVED_ROW_FOLD_LABEL
+        )
+
+        def candidate(index: int) -> str:
+            result = (
+                ""
+                if result_ids is None
+                else f", result id {uuid.UUID(bytes=result_ids[index])}"
+            )
+            return f"stored row {index}, recorded at {recorded_at[index].isoformat()}{result}"
+
+        first, second = ties[lineage]
+        if result_ids is None:
+            cause = (
+                "An operator cache can hold tied rows when one batch already "
+                "repeated the same system tags."
+            )
+        else:
+            cause = (
+                "One result id was stored for two versions of the lineage with "
+                "one recording time, so neither is the most recent."
+            )
+        return RowIdentifierError(
+            f"DerivedSource over {self._origin.label!r}: two stored rows of lineage "
+            f"{lineage_id!r} tie for the most recent: ({candidate(first)}) and "
+            f"({candidate(second)}). {cause} Nothing was read."
+        )
+
+    def _build_derived_stream(self) -> ArrowTableStream:
+        """Read the origin and enrich its selected rows without computing it."""
+        table = self._origin_records()
+        stream, _ = self._derive_from(
+            self._empty_origin_table() if table is None else table
+        )
+        return stream
+
+    def _derive_from(
+        self,
+        table: pa.Table,
+        *,
+        limit: int | None = None,
+        with_source_info: bool = True,
+    ) -> tuple[ArrowTableStream, int]:
+        """Give the selected rows this source's system tags and data tokens.
+
+        Args:
+            table: The origin rows and their provenance columns.
+            limit: Maximum number of rows to enrich after validating lineage and keys.
+            with_source_info: Whether to build source-info tokens for the data columns.
+
+        Returns:
+            The enriched stream and the total number of selected rows before limiting.
+        """
+        indices, lineages = self._select_origin_rows(table)
+        total_rows = len(lineages)
+        tags, data = self._origin.keys()
+        table = table.select(_user_columns_in_table_order(table, (*tags, *data)))
         for tag, name in (self._tags_as_data or {}).items():
             table = table.append_column(
                 table.schema.field(tag).with_name(name), table.column(tag)
             )
-        tag_schema, data_schema = self.output_schema()
-        schema = table.schema
-        return (
-            pa.schema([schema.field(name) for name in tag_schema]),
-            pa.schema([schema.field(name) for name in data_schema]),
+        key_columns = self._record_id_columns
+        key_table = None
+        if indices is not None:
+            if key_columns and limit is not None and limit < total_rows:
+                # Validate every winner's key, even outside the preview. Leave
+                # missing keys to row_identifiers so it reports the full layout.
+                key_table = table
+                if set(key_columns).issubset(table.column_names):
+                    key_table = table.select(list(dict.fromkeys(key_columns))).take(
+                        indices
+                    )
+            table = table.take(indices[:limit])
+        keyed_ids = (
+            row_identifiers(table if key_table is None else key_table, key_columns)
+            if key_columns
+            else None
         )
-
-    def _build_derived_stream(
-        self, tags_as_data: Mapping[str, str]
-    ) -> tuple[ArrowTableStream, bool]:
-        """Read the origin's rows, append the tag copies and enrich as a source.
-
-        Args:
-            tags_as_data: Maps a tag column of the origin to the name of its copy.
-
-        Returns:
-            The enriched stream, and whether the origin had rows to give. A job
-            node that has not run yet has none; the stream is then empty.
-        """
-        table = self._origin_records()
-        has_rows = table is not None
-        if table is None:
-            table = self._empty_origin_table()
-        return self._derive_from(table, tags_as_data), has_rows
-
-    def _derive_from(
-        self, table: "pa.Table", tags_as_data: Mapping[str, str]
-    ) -> ArrowTableStream:
-        """Append the tag copies to the origin rows ``table`` and enrich it as a source.
-
-        Args:
-            table: Rows of the origin.
-            tags_as_data: Maps a tag column of the origin to the name of its copy.
-        """
-        require_supported_nullable_types(table.schema)
-        table = arrow_utils.drop_columns_with_prefix(
-            table, (constants.SYSTEM_TAG_PREFIX,)
+        if indices is None and limit is not None:
+            table = table.slice(0, limit)
+        if keyed_ids is not None:
+            identifiers = keyed_ids[:limit]
+        elif key_columns is None:
+            identifiers = [
+                arrow_utils.fold_system_tag_values(
+                    lineage, label=DERIVED_ROW_FOLD_LABEL
+                )
+                for lineage in lineages[:limit]
+            ]
+        else:
+            identifiers = row_identifiers(table, ())
+        schema_hash = schema_utils.compute_schema_hash(
+            *self.arrow_schemas, self.data_context
         )
-        for tag, name in tags_as_data.items():
-            # The copy is the tag's own Arrow column under a renamed field, so its
-            # type, nullability and field metadata are the tag's exactly.
-            table = table.append_column(
-                table.schema.field(tag).with_name(name), table.column(tag)
-            )
-        builder = SourceStreamBuilder(self.data_context)
-        result = builder.build(
+        stream = SourceStreamBuilder(self.data_context)._attach_provenance(  # pyright: ignore[reportPrivateUsage]  # derived rows already have identifiers
             table,
-            tag_columns=self._origin.keys()[0],
+            tag_columns=tags,
+            schema_hash=schema_hash,
+            source_id=self.source_id,
+            row_identifiers=identifiers,
             data_tags=self._data_tags(),
-            source_name=self.source_name,
-            kind_part=self.kind_part(),
-            record_id_columns=self._record_id_columns or (),
-            from_origin=True,
+            with_source_info=with_source_info,
         )
-        return result.stream
+        return stream, total_rows
 
     def _current_cached_stream(self) -> ArrowTableStream | None:
         """Return cached rows if they reflect the origin's latest run after rebinding."""
@@ -803,41 +1248,27 @@ class DerivedSource(RootSource):
         return None
 
     def _get_stream(self) -> ArrowTableStream:
-        # Every read of rows notes the provisional use, also of rows kept from an
-        # earlier read (ITL-1331), as a provisional operator's stream does.
+        """Read and cache the enriched rows for the current origin binding."""
         self._require_origin_bindings()
         self._note_provisional_identity_use()
         self._refresh_origin_bindings()
         bindings = self._origin_bindings
         if (cached := self._current_cached_stream()) is not None:
             return cached
-        if self._tags_as_data is not None:
-            seen = self._origin.last_modified
-            stream, has_rows = self._build_derived_stream(self._tags_as_data)
-            require_current_bindings(bindings)
-            self._origin_seen = seen
-            # An origin node that has not run yet is not cached, so the rows
-            # appear on this object once it has.
-            self._cached_stream = stream if has_rows else None
-            return stream
-
         seen = self._origin.last_modified
-        records = self._origin_records()
-        table = self._empty_origin_table() if records is None else records
-        stream = self._stream_over(table)
+        stream = self._build_derived_stream()
         require_current_bindings(bindings)
+        self._cached_stream = stream if stream.as_table().num_rows else None
         self._origin_seen = seen
-        self._cached_table = table
-        self._cached_stream = stream
         return stream
 
-    def _held_rows(self) -> "pa.Table | None":
-        """The rows this source holds from its origin, or ``None`` before a read."""
-        if self._tags_as_data is not None:
-            return (
-                None if self._cached_stream is None else self._cached_stream.as_table()
-            )
-        return self._cached_table
+    @override
+    def snapshot_batch_streams(self) -> "Iterator[StreamProtocol] | None":
+        """``None``: a ``DerivedSource`` has no per-batch snapshot read of its own, so a job's
+        async route reads it whole (ITL-1347, stage 5a). It answers for itself, never
+        by asking what it wraps.
+        """
+        return None
 
     @override
     def check_for_new_data(self) -> bool:
@@ -848,7 +1279,7 @@ class DerivedSource(RootSource):
         its modified time moved since this source last read them: a source origin that
         took in new data, by this check or by a check made through another source over
         it, or a job node that ran again. The rows read are compared with the rows
-        held (in any order only when a ``record_id_columns`` gives the record ids); when
+        held (order matters only when the source uses positional record ids). When
         they differ the source holds the new ones and moves its
         modified time. A read or comparison that raises leaves everything as it was, so
         the next check reads again. A source that holds nothing (it has not read its
@@ -867,33 +1298,23 @@ class DerivedSource(RootSource):
         seen = self._origin.last_modified
         if seen == self._origin_seen:
             return rebound
-        held = self._held_rows()
-        if held is None:
+        if self._cached_stream is None:
             self._origin_seen = seen
             self._update_modified_time()
             return True
-        if self._tags_as_data is not None:
-            stream, has_rows = self._build_derived_stream(self._tags_as_data)
-            unchanged = same_rows(
-                held, stream.as_table(), ordered=not self._record_id_columns
-            )
-            self._origin_seen = seen
-            if unchanged:
-                return False
-            self._cached_stream = stream if has_rows else None
-        else:
-            records = self._origin_records()
-            read = self._empty_origin_table() if records is None else records
-            # The stored rows' ids may not be theirs to keep in another order: order
-            # counts unless a record_id_columns were given (never assume).
-            unchanged = same_rows(held, read, ordered=not self._record_id_columns)
-            if unchanged:
-                self._origin_seen = seen
-                return False
-            stream = self._stream_over(read)
-            self._origin_seen = seen
-            self._cached_table = read
-            self._cached_stream = stream
+        bindings = self._origin_bindings
+        stream = self._build_derived_stream()
+        require_current_bindings(bindings)
+        columns = {"system_tags": True, "source": True}
+        unchanged = same_rows(
+            self._cached_stream.as_table(columns=columns),
+            stream.as_table(columns=columns),
+            ordered=self._record_id_columns == (),
+        )
+        self._origin_seen = seen
+        if unchanged:
+            return False
+        self._cached_stream = stream if stream.as_table().num_rows else None
         self._update_modified_time()
         return True
 
@@ -912,12 +1333,12 @@ class DerivedSource(RootSource):
         """Return the first rows of the origin's records, without computing.
 
         The records are the ones this source already read. Otherwise, an origin source
-        gives its own ``head(n)`` (so a polling or caching origin is never polled or
-        written), and an origin job node gives its stored rows, read now and not kept.
-        An origin job node that has not run gives no rows. With ``sort_by_tags`` (or
-        ``all_info``), the rows are sorted by tag as ``as_table`` sorts them: all the
-        stored rows of an origin job node, but only the rows an origin source reads for
-        its head (see ``StreamBase.head``).
+        gives a preview, without polling or writing a cache, and an origin job node
+        gives its stored rows, read now and not kept. An origin job node that has not
+        run gives no rows. When the origin holds all its rows, validate them together
+        before slicing so a duplicate lineage outside the preview still raises. A
+        bounded origin read validates only the rows it read. With ``sort_by_tags`` (or
+        ``all_info``), the rows are sorted by tag before slicing (see ``StreamBase.head``).
         """
         check_head_size(n)
         self._require_origin_bindings()
@@ -928,27 +1349,29 @@ class DerivedSource(RootSource):
         self._refresh_origin_bindings()
         if (cached := self._current_cached_stream()) is not None:
             return cached.head(n, columns=config).for_stream(self, origin=origin_kind)
+        limit = None if config.sort_by_tags else n
+        with_source_info = bool(config.source or config.content_hash)
         if isinstance(self._origin, RootSource):
-            origin_head = self._origin.head(n)
+            origin_columns = {"system_tags": True}
+            origin_head = self._origin.head(n, columns=origin_columns)
             if (
-                config.sort_by_tags
-                and origin_head.status is ViewStatus.ROWS
+                origin_head.status is ViewStatus.ROWS
                 and not origin_head.total_is_estimate
                 and origin_head.total_rows is not None
-                and origin_head.total_rows > n
+                and origin_head.total_rows > origin_head.table.num_rows
             ):
-                # The origin has all its rows (its total is exact): sorting needs them
-                # all, and the system tags this source adds follow the origin's row
-                # order, so the origin is not sorted first. A bounded origin (an
-                # estimated total) is sorted among the rows it read.
-                origin_head = self._origin.head(origin_head.total_rows)
+                # Validate all held lineages even for a short, unsorted head. Keep
+                # the origin's order for an explicitly positional record-id policy.
+                origin_head = self._origin.head(
+                    origin_head.total_rows, columns=origin_columns
+                )
             if origin_head.status is not ViewStatus.ROWS:
                 if origin_head.table.num_columns == 0:
                     # The origin's columns are not known without polling it.
                     return origin_head.for_stream(self)
                 # No rows: this source's own columns (tag copies included), with the
                 # origin's status and explanation.
-                empty = self._stream_over(origin_head.table.slice(0, 0))
+                empty, _ = self._derive_from(origin_head.table.slice(0, 0))
                 return dataclasses.replace(
                     StreamView.without_rows(
                         self,
@@ -961,7 +1384,11 @@ class DerivedSource(RootSource):
                     total_is_estimate=origin_head.total_is_estimate,
                     description=origin_head.description,
                 )
-            stream = self._stream_over(origin_head.table)
+            stream, _ = self._derive_from(
+                origin_head.table,
+                limit=limit,
+                with_source_info=with_source_info,
+            )
             return dataclasses.replace(
                 stream.head(n, columns=config).for_stream(self),
                 total_rows=origin_head.total_rows,
@@ -970,8 +1397,12 @@ class DerivedSource(RootSource):
                 note=origin_head.note,
             )
         records = self._origin_records()
-        if records is None or records.num_rows == 0:
-            stream = self._stream_over(self._empty_origin_table())
+        stream, total_rows = self._derive_from(
+            self._empty_origin_table() if records is None else records,
+            limit=limit,
+            with_source_info=with_source_info,
+        )
+        if not total_rows:
             return StreamView.without_rows(
                 self,
                 ViewStatus.NOTHING_STORED,
@@ -979,25 +1410,17 @@ class DerivedSource(RootSource):
                 tag_columns=stream.keys(columns=config)[0],
                 note="nothing stored: its origin has not run",
             )
-        # Without sorting only the shown rows are enriched. With sorting every stored
-        # row is (they are all read already), so the head is as_table cut to n rows.
-        # The total is the whole stored count.
-        rows = records if config.sort_by_tags else records.slice(0, n)
-        head = self._stream_over(rows).head(n, columns=config)
         return dataclasses.replace(
-            head.for_stream(self, origin="stored"), total_rows=records.num_rows
+            stream.head(n, columns=config).for_stream(self, origin="stored"),
+            total_rows=total_rows,
         )
 
-    def _stream_over(self, table: "pa.Table") -> ArrowTableStream:
-        """Return this source's stream over the origin rows ``table``."""
-        if self._tags_as_data is not None:
-            return self._derive_from(table, self._tags_as_data)
-        return _source_stream(
-            validate_source_table(table),
-            self.data_context.type_converter,
-            tag_columns=self._origin.keys()[0],
-            data_tags=self._data_tags(),
-        )
+    @override
+    def run(self) -> StreamView:
+        """Read the derived source through the stream run interface, when supported."""
+        if self._source_only:
+            raise RuntimeError("A source-only pipeline job cannot run")
+        return super().run()
 
     def iter_data(self):
         stream = self._get_stream()

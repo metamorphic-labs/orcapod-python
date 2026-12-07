@@ -25,6 +25,7 @@ import datetime
 import os
 import uuid
 from collections.abc import Iterator
+from contextlib import ExitStack
 from typing import Any, cast
 from unittest.mock import DEFAULT, patch
 
@@ -33,7 +34,7 @@ import pyarrow as pa
 import pytest
 from psycopg import sql
 
-from orcapod import PipelineJob
+from orcapod import PipelineJob, PipelineRepository
 from orcapod.databases import (
     ConnectorArrowDatabase,
     InMemoryArrowDatabase,
@@ -56,6 +57,11 @@ from tests.test_core.test_result_cache import (
     check_result_lookup_timestamp_tie,
 )
 from tests.test_pipeline.test_job_attached_database_commit import JOB_RUNNERS, _run
+from tests.test_pipeline.test_pipeline_repository import (
+    _check_overlapping_publications,
+    _run_job,
+    _totals,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -996,6 +1002,43 @@ def test_function_node_job_refused(connector: PostgreSQLConnector) -> None:
             _ = double.pod(source, label="dbl")
     assert exc_info.value.column == "__pf_var_output_keys"
     assert connector.get_table_names() == []
+
+
+@pytest.mark.postgres
+def test_pipeline_repository(connector: PostgreSQLConnector) -> None:
+    results = InMemoryArrowDatabase()
+    first = _run_job("daily", results, 10)
+    second = _run_job(("measurements", "weekly"), results, 20)
+    repository = PipelineRepository(ConnectorArrowDatabase(connector))
+    second_entry = repository.publish(second)
+    first_entry = repository.publish(first)
+    assert (
+        first_entry.author
+        == second_entry.author
+        == os.environ.get("PGUSER", "postgres")
+    )
+
+    reader = PipelineRepository(ConnectorArrowDatabase(connector))
+    assert reader.list_pipelines() == [first_entry, second_entry]
+    assert reader.list_versions(second.name) == [second_entry]
+    assert _totals(reader.load("daily", ver=1, database=results)) == [11, 12]
+    assert _totals(reader.load(second.name, database=results)) == [21, 22]
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("overlap_at_flush", [False, True], ids=["add", "flush"])
+def test_pipeline_repository_overlapping_publications(
+    connector: PostgreSQLConnector, overlap_at_flush: bool
+) -> None:
+    with ExitStack() as cleanup:
+
+        def open_repository_database() -> ConnectorArrowDatabase:
+            session = cleanup.enter_context(PostgreSQLConnector(connector._dsn))
+            return ConnectorArrowDatabase(session)
+
+        _check_overlapping_publications(
+            open_repository_database, overlap_at_flush=overlap_at_flush
+        )
 
 
 @pytest.mark.postgres

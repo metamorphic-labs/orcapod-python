@@ -69,7 +69,7 @@ What it shows ([Looking at data](streams.md#looking-at-data) states each rule in
 - **The header line** names the object (its kind and its name) and says which rows are shown:
   here `first 10 of 64 rows, sorted by tags`. A source that reads only part of its table
   says so, as a [SpiralDB source](sources.md) does ("10 rows read, sorted by tags, of about
-  63,349").
+  25,000").
 - **Tag columns** come first and are marked, and so are data columns: in a notebook a tag's
   header is bold (in an accent colour), a data column's is underlined, a vertical rule
   separates the tags from the data columns, and a line under the header names the marks,
@@ -108,7 +108,7 @@ print(units.head(3))
 # │ mouse_01    ┆ s1       ┆ imec0  ┆ 2     ┆ V1     ┆ 600      ┆ 662      │
 # └─────────────┴──────────┴────────┴───────┴────────┴──────────┴──────────┘
 print(job.nodes["rates"].head())
-# FunctionJobNode[rates] — not run; run() fills it; node.as_source() shows every stored result
+# FunctionJobNode[rates] — not run; run() fills it; node.as_source() reads stored results
 # * = tag
 # shape: (0, 5)
 # ┌─────────────┬──────────┬────────┬───────┬─────────┐

@@ -1,5 +1,7 @@
 # ITL-939 design spike: a value that is both a tag and data
 
+ITL-1564 supersedes the derived-source ids and content identities described in this historical document, for both forms. A job-backed derivation, plain or with tag copies (`tags_as_data`), takes the default id `derived_v1:<job path>:content_hash_v1:<hex>`. A derivation over another source, tag copies included, has no hash-based default: it requires an explicit `source_id` (ITL-1313). Both forms put their record-id policy into the content hash. See the [current hashing reference](../../reference/hashing.md#default-source-ids-and-row-identifiers).
+
 **Status:** the developer has decided the form (November 11, 2026). Design C, the operator
 `CopyTagsToData`, is **rejected**: "if we have CopyTagToData that cannot be treated as an
 operator as that is actively introducing new data into data." The chosen direction is the
@@ -21,11 +23,9 @@ output next to it as `expNN_*.out`; rerun with `uv run python <script>`).
   predict a stream with the name in both groups. That stream then fails when it is
   materialised, with a raw `KeyError` or `ValueError`, or (for the pod) yields diverging
   values through `iter_data()`.
-* **The need is real but narrow.** In the 27 EDI tables, the key that a pod wants per row as
-  data is essentially one column: `session_start_datetime` (a key in 20 tables). It is needed
-  for session-level time arithmetic: session duration, experiment onset, age at session,
-  days since implant. Index and `timestamp` keys mostly reach pods after a `GroupBy`, which
-  already turns non-key tags into list-valued data. Hash keys are never inputs.
+* **Timestamp keys as inputs.** A pod that computes session duration needs the
+  start time as a scalar input even when it is a primary key. The original
+  `GroupBy` behavior supplied non-key timestamps as lists for grouped calculations.
 * **Workarounds.** Of today's options only one is correct: copy the column under another name
   before building the source (one line). Choosing `tag_columns` so the column stays data, or
   reading the table twice and joining, gives silently wrong joins: 9 rows instead of 5 on the
@@ -41,21 +41,21 @@ output next to it as `expNN_*.out`; rerun with `uv run python <script>`).
   sources.
 * **Not recommended:** a column that belongs to both groups (A), or two same-named columns
   (B). Both touch every operator and every stored table, and B turns today's crash on
-  `Join(penetration, probe)` into a silently wrong cross product. Also not recommended: pods
+  `Join(inspection, probe)` into a silently wrong cross product. Also not recommended: pods
   that read tags (D). The result cache keys on the input data hash only, so such a pod
   would get wrong cache hits.
 * **Related defects found** (filed as ITL-940, see section 7): `Join`/`MergeJoin` miss a
   tag-vs-data name collision across inputs. A pod output key may equal a tag name. Both
-  surface as late, unclear errors. The first one hits a natural EDI join (`penetration` with
+  surface as late, unclear errors. The first one hits a synthetic foreign-key join (`inspection` with
   `probe` on `probe_id`).
 
 ## 2. What happens today (experiments 01, 02 and 04)
 
-Fixtures: EDI-shaped `session` (keys `subject_id`, `session_start_datetime`) and `experiment`
+Fixtures: synthetic `session` (keys `subject_id`, `session_start_datetime`) and `experiment`
 (keys `subject_id`, `session_start_datetime`, `experiment_index`; data
 `experiment_start_timestamp` as u64 microseconds, `task_id`). Subject `m1` has two sessions,
 each with `experiment_index` 0 and 1, so `experiment_index` alone does not identify an
-experiment, as in the real tables. All timestamps are UTC: a naive `datetime` returned by a pod
+experiment. All timestamps are UTC: a naive `datetime` returned by a pod
 is rejected by the strict timezone policy.
 
 ### 2.1 Where the one-name-one-group rule is enforced (exp01)
@@ -88,7 +88,7 @@ the shared keys. The correct answer has 5 rows.
 | W1 | `tag_columns` without `session_start_datetime`, so it stays data | 1 changed argument; for a DB source the user lists the other primary keys by hand | **9 rows: silently wrong.** The pod output lost the session identity; the join pairs every `m1` experiment with both sessions | new schema hash, so new `pipeline_hash` and system-tag column names (`_tag_source_id::a7dc…` instead of `::2f50…`) |
 | W2 | copy the column before the source: `t.append_column("session_start", t["session_start_datetime"])` | 1 line, plus pod parameter `session_start` | **5 rows: correct** | new schema hash (extra data column); the copy gets a normal source-info token; record ids unchanged |
 | W2' | same, mid-pipeline: `as_table()`, copy, new `ArrowTableSource` | 3 lines | correct | **lineage cut**: `upstreams == ()`; new root, so the downstream `pipeline_hash` no longer chains to the real sources |
-| W2 on a DB source | `SpiralDBTableSource(...).as_table()`, copy, `ArrowTableSource(..., source_id="experiment")` | 3 lines | correct | the pipeline cannot be reloaded: `ArrowTableSource.from_config` raises `NotImplementedError`. The `source_id` must be passed by hand, or it defaults to the table hash and record ids move with the data |
+| W2 on a DB source | `SpiralDBTableSource(...).as_table()`, copy, `ArrowTableSource(..., source_id="session_event", record_id_columns=EXPERIMENT_KEYS)` | 3 steps | correct | the source has a new identity. Reusing the key columns retains the row keys. `ArrowTableSource.from_config` raises `NotImplementedError` |
 | W3 | read the table twice (once with the column as data), `MapData` to a new name, `Join` | 3 lines | **9 rows: silently wrong.** The two reads share only `subject_id`, `experiment_index` as tags | two sources, two schema hashes |
 | W4 | an operator that copies a tag into data | none exists: `MapTags`/`MapData` rename within a group; Select/Drop only remove; `Pick`/`Index` read data; `InvocationContext` (`ctx_arg`) carries hashes, not tag values | | |
 
@@ -97,12 +97,11 @@ computation and are not a way to feed it.
 
 ### 2.3 The inverse direction: a data column wanted as a tag (exp04)
 
-Nine EDI tables carry another table's key as data: `experiment.task_id`/`task_version`,
-`penetration.probe_id`/`chamber_id`, `lfp_location.chamber_id`, `sample_unit.atlas_label_region_short`,
-and others. Joining on such a foreign key needs it as a tag on both sides.
+A table can carry another table’s key as data. Joining on that foreign key needs
+it as a tag on both sides.
 
-* `Join(penetration, probe)` with primary keys as tags: `probe_id` is a tag in `probe` and
-  data in `penetration`. `keys()` is accepted. Materialising raises
+* `Join(inspection, probe)` with primary keys as tags: `probe_id` is a tag in `probe` and
+  data in `inspection`. `keys()` is accepted. Materialising raises
   `KeyError: Field "probe_id" exists 2 times`. This is the defect in 2.1, met on a natural
   workshop join.
 * Today's recipe works at the source: `tag_columns=[*primary_keys, "probe_id"]` gives the
@@ -111,38 +110,14 @@ and others. Joining on such a foreign key needs it as a tag on both sides.
 
 ## 3. How common is the need?
 
-From `edi_sample_v1` (27 tables, mean key width 4.4, widest 9):
+A timestamp key can be a per-row input for arithmetic, such as calculating the
+duration of a session from its start and end times. For event statistics, grouping
+by the full non-timestamp key can supply a list of timestamps to each invocation.
+Categorical labels, ordinal keys and hashes typically identify or order rows.
 
-| Key column | Tables keyed on it | Plausibly a per-row computation input? |
-|---|---|---|
-| `subject_id` | 22 | no (categorical label) |
-| `session_start_datetime` | 20 | **yes**: time arithmetic against other timestamps and dates |
-| `recording_index`, `probe_index`, `experiment_index`, `unit_id` | 11, 10, 8, 4 | rarely (ordinals; used for ordering after grouping) |
-| `*_hash` (preprocessing, extraction, localization) | 18 total | never |
-| `timestamp` | 6 (event and time-series tables) | yes, but normally consumed per group (spike trains, gaze traces), where `GroupBy` already hands it to the pod as list data |
-| `trial_index`, `frame_index` | 1 each | as for `timestamp` |
-| `atlas_id`, `atlas_label_region_short`, `chamber_id`, `probe_id`, `name`, `task_*` | 1 to 5 | as labels, rarely as inputs |
-
-Workshop-style computations that need a key as data:
-
-1. **Session duration**: `session_end_datetime - session_start_datetime` on `session`. Needs the
-   key per row.
-2. **Experiment onset within the session**: `experiment_start_timestamp - session_start_datetime`
-   on `experiment`. Likewise `recording_start_timestamp` on `recording`. Needs the key per row.
-3. **Age at session**: `session_start_datetime - date_of_birth` after `Join(session, subject)`.
-   Needs the key per row.
-4. **Days since chamber implant**: `session_start_datetime - chamber_implant_date`. This needs
-   the key as data, and also `chamber_id` promoted from data to tag in `penetration` to join
-   `chamber`. Both directions in one exercise.
-5. **Spike-train statistics per unit** (rate, ISI, PSTH): `spike_event.timestamp` is a key, but
-   `GroupBy(by=[... "unit_id"])` already passes the timestamps to the pod as a `list[int]` data
-   column (exp03 section 6 shows the mechanism). **No feature needed.**
-
-Plainly: the need comes down to one column, `session_start_datetime` (and any similar date
-key). It shows up in perhaps 2 to 4 workshop exercises, all of them session-level time
-arithmetic. It is not a general pattern across keys. The inverse need, a foreign key as a tag
-for a join, is more common (9 tables), and the source-level `tag_columns` recipe already
-covers it, except after a pod.
+Foreign keys are a separate case. A join can use a foreign key once it is exposed as
+a tag on both sides. The source-level `tag_columns` option supports this for a
+stored foreign key, while a key produced by a pod may require re-rooting.
 
 ## 4. The four designs
 
@@ -157,7 +132,7 @@ covers it, except after a pod.
 | Pod binding | parameter `x` | parameter `x` | parameter `x2` | parameter `x` plus a declared `tag_inputs=["x"]` |
 | Values equal? | by construction, until an operator must split them | no: independent once created | equal at copy time, independent after (an ordinary data column) | n/a |
 | Operators | not closed: `MapData`/`MapTags` rename, `GroupBy` (key stays a scalar tag, data must become a list) and Drop of one side all force a split into B | every name lookup must say which group; `PolarsFilter` (one namespace) becomes ambiguous; `GroupBy` turns a non-key tag `x` into data, colliding with the data twin `x`; `Join` data overlap rule must handle twins | unchanged; the copy is an ordinary data column | unchanged |
-| `Join(penetration[data probe_id], probe[tag probe_id])` | still a collision | **legal and silently a cross product** (no shared tag) | unchanged (should be a clear error, section 7) | unchanged |
+| `Join(inspection[data probe_id], probe[tag probe_id])` | still a collision | **legal and silently a cross product** (no shared tag) | unchanged (should be a clear error, section 7) | unchanged |
 | Source info, record ids | membership must be stored | twin needs its own `_source_` | copy's `_source_` is null, as `GroupBy` does for tags it moves into data; record ids unchanged | unchanged |
 | `content_hash`, `pipeline_hash` | schema hash must encode membership | schema hash sees `x` in both schemas | only for streams that use the operator (a new node) | pod identity must include `tag_inputs`; **the result cache keys on the input data hash only** (`result_cache.py:186`), so the key must gain the tag values, or rows with equal data and different tags share a cached result (exp03 #4) |
 | Existing hashes, golden values | unchanged if membership is absent by default | unchanged if the prefix appears only with twins | unchanged | unchanged |
@@ -196,7 +171,7 @@ This matches the developer's "more simply" option, and per-row datagrams already
 * `GroupBy` collides with itself: grouping by other keys turns the non-key tag `x` into a
   data `x`, and a data twin `x` already exists.
 * The worst problem is that B legalises the state that today crashes on
-  `Join(penetration, probe)`. Under B, `probe_id` is a tag in one input and data in the other,
+  `Join(inspection, probe)`. Under B, `probe_id` is a tag in one input and data in the other,
   they share no tag, and the join becomes a silent cross product. Today's accidental error
   would become a silent wrong answer.
 * Every stored table (function-node results, operator nodes, `DerivedSource`) gains a reserved
@@ -238,7 +213,7 @@ The prototype in exp03 (about 50 lines, defined in the script, not in `src/`) sh
   the hand-made recipe. Source info does not enter the data hash.
 * Two rows with equal data and different tags get different data hashes once the tag is
   copied. That is what makes caching correct, where D would fail.
-* A nullable tag gives a nullable copy (`datetime | None`): all EDI keys are nullable in the
+* A nullable tag gives a nullable copy (`datetime | None`): the example keys are nullable in the
   DB schema.
 * After the copy, `GroupBy` turns the copy into a list like any data column. `MapData` on the
   copy leaves the tag alone. Equality is a snapshot at copy time; after that the copy is just
@@ -257,7 +232,7 @@ Not recommended now.
 **Inverse (C'), `CopyDataToTags`:** promote a data column into the tags while keeping it as
 data. It would cover the foreign-key join after a pod. It is a bigger step for the principle:
 the data values would then drive `Join` matching, which is what operators deliberately avoid.
-The source-level recipe (`tag_columns=[*pks, "probe_id"]`) covers the EDI tables for the
+The source-level recipe (`tag_columns=[*pks, "probe_id"]`) covers both tables in the
 workshop. Defer.
 
 ### 4.5 Design D: pods read declared tags
@@ -392,17 +367,18 @@ from datetime import datetime
 from orcapod import function_pod
 from orcapod.sources import SpiralDBTableSource
 
-PROJECT, DATASET = "...", "edi_sample_v1"
+PROJECT, DATASET = "my-project-123456", "my_dataset"
 EXPERIMENT_KEYS = [
     "experiment_preprocessing_hash", "subject_id", "session_start_datetime", "experiment_index",
 ]
 
-session = SpiralDBTableSource(PROJECT, "session", dataset=DATASET)
+session = SpiralDBTableSource(
+    PROJECT, "machine_session", dataset=DATASET, tag_only_columns=True
+)
 
-# EDI keys and columns are nullable in the DB schema, so the parameters are Optional.
+# The example uses nullable keys and data columns.
 @function_pod(output_keys="onset_s")
-# Illustrative only: in the EDI tutorial data experiment_start_timestamp is a relative clock,
-# not microseconds since the epoch, so this formula does not compute an onset on that table.
+# This example assumes the event timestamp measures microseconds since the epoch.
 def onset_s(session_start: datetime | None, experiment_start_timestamp: int | None) -> float | None:
     if session_start is None or experiment_start_timestamp is None:
         return None
@@ -414,9 +390,17 @@ def onset_s(session_start: datetime | None, experiment_start_timestamp: int | No
 ```python
 from orcapod.sources import ArrowTableSource
 
-raw = SpiralDBTableSource(PROJECT, "experiment", dataset=DATASET).as_table()
+raw = SpiralDBTableSource(
+    PROJECT, "session_event", dataset=DATASET, tag_only_columns=True
+).as_table()
 raw = raw.append_column("session_start", raw["session_start_datetime"])
-experiment = ArrowTableSource(raw, tag_columns=EXPERIMENT_KEYS, source_id="experiment")
+experiment = ArrowTableSource(
+    raw,
+    tag_columns=EXPERIMENT_KEYS,
+    tag_only_columns=True,
+    record_id_columns=EXPERIMENT_KEYS,
+    source_id="session_event",
+)
 
 onsets = onset_s.pod(experiment.select_data_columns(["session_start", "experiment_start_timestamp"]))
 result = onsets.join(session)  # keyed on subject_id, session_start_datetime
@@ -425,7 +409,9 @@ result = onsets.join(session)  # keyed on subject_id, session_start_datetime
 **After** (`CopyTagsToData`):
 
 ```python
-experiment = SpiralDBTableSource(PROJECT, "experiment", dataset=DATASET)
+experiment = SpiralDBTableSource(
+    PROJECT, "session_event", dataset=DATASET, tag_only_columns=True
+)
 
 onsets = onset_s.pod(
     experiment.copy_tags_to_data({"session_start_datetime": "session_start"})
@@ -437,7 +423,7 @@ result = onsets.join(session)  # keyed on subject_id, session_start_datetime
 The pod is the same in both. The "after" version keeps the DB source (it reloads from its
 config, and `source_id`, nullability and record ids come from the source as usual) and works at
 any point in a pipeline, not only at the source. The unit of `experiment_start_timestamp`
-(microseconds since the epoch here) is an assumption to confirm against the EDI data.
+(microseconds since the epoch here) is a requirement for the input data.
 
 Scope: one operator file, a stream method, `__all__`, sync and async paths, `to_config`,
 tests (public interface; schema prediction against `static_process`; async/sync equivalence;
@@ -460,7 +446,9 @@ For `SpiralDBTableSource`, the recipe in full (the shared block in 6.1 defines `
 from orcapod.sources import ArrowTableSource, SpiralDBTableSource
 
 # 1. Load the DB table and take its Arrow table (user columns; types and nullability kept).
-raw = SpiralDBTableSource(PROJECT, "experiment", dataset=DATASET).as_table()
+raw = SpiralDBTableSource(
+    PROJECT, "session_event", dataset=DATASET, tag_only_columns=True
+).as_table()
 # 2. Copy the key under a second name, which becomes a data column.
 #    (Pass the field, not just a name, when the key is NOT NULL: a bare name makes the
 #    copy nullable, and a pod with a non-optional parameter then rejects it. exp07 #8.)
@@ -468,8 +456,14 @@ raw = raw.append_column(
     raw.schema.field("session_start_datetime").with_name("session_start"),
     raw["session_start_datetime"],
 )
-# 3. Re-root as an in-memory source with the same keys as tags and an explicit source_id.
-experiment = ArrowTableSource(raw, tag_columns=EXPERIMENT_KEYS, source_id="experiment")
+# 3. Re-root as an in-memory source. Reuse the key columns for row identity.
+experiment = ArrowTableSource(
+    raw,
+    tag_columns=EXPERIMENT_KEYS,
+    tag_only_columns=True,
+    record_id_columns=EXPERIMENT_KEYS,
+    source_id="session_event",
+)
 
 onsets = onset_s.pod(experiment.select_data_columns(["session_start", "experiment_start_timestamp"]))
 result = onsets.join(session)
@@ -516,7 +510,7 @@ and can diverge later. The docs should say the copy is a snapshot.
 6. **Fix the `Join`/`MergeJoin` tag-vs-data collision** (filed as ITL-940) so it raises `InputValidationError` at
    graph-build time, naming the column and which input has it as a tag and which as data,
    instead of a raw `KeyError` at materialisation. Recommendation: yes, as a separate issue
-   before the workshop, because `Join(penetration, probe)` hits it.
+   before the workshop, because `Join(inspection, probe)` hits it.
 7. **Reject a pod whose output key equals a tag name** (filed as ITL-940) when the pod is applied (today
    `keys()` accepts it, `as_table()` fails and `iter_data()` yields diverging values).
    Recommendation: yes, a separate issue, after the workshop.
@@ -608,11 +602,12 @@ Otherwise `InputValidationError` naming the column.
 **Before and after, on a Spiral source.** Shared by both (as in section 6.1):
 
 ```python
-session = SpiralDBTableSource(PROJECT, "session", dataset=DATASET)
+session = SpiralDBTableSource(
+    PROJECT, "machine_session", dataset=DATASET, tag_only_columns=True
+)
 
 @function_pod(output_keys="onset_s")
-# Illustrative only: in the EDI tutorial data experiment_start_timestamp is a relative clock,
-# not microseconds since the epoch, so this formula does not compute an onset on that table.
+# This example assumes the event timestamp measures microseconds since the epoch.
 def onset_s(session_start: datetime | None, experiment_start_timestamp: int | None) -> float | None:
     if session_start is None or experiment_start_timestamp is None:
         return None
@@ -622,20 +617,31 @@ def onset_s(session_start: datetime | None, experiment_start_timestamp: int | No
 Before (the recipe; cannot be reloaded, `source_id` and nullability handled by hand):
 
 ```python
-raw = SpiralDBTableSource(PROJECT, "experiment", dataset=DATASET).as_table()
+raw = SpiralDBTableSource(
+    PROJECT, "session_event", dataset=DATASET, tag_only_columns=True
+).as_table()
 raw = raw.append_column(
     raw.schema.field("session_start_datetime").with_name("session_start"),
     raw["session_start_datetime"],
 )
-experiment = ArrowTableSource(raw, tag_columns=EXPERIMENT_KEYS, source_id="experiment")
+experiment = ArrowTableSource(
+    raw,
+    tag_columns=EXPERIMENT_KEYS,
+    tag_only_columns=True,
+    record_id_columns=EXPERIMENT_KEYS,
+    source_id="session_event",
+)
 ```
 
 After:
 
 ```python
 experiment = DerivedSource(
-    SpiralDBTableSource(PROJECT, "experiment", dataset=DATASET),
+    SpiralDBTableSource(
+        PROJECT, "session_event", dataset=DATASET, tag_only_columns=True
+    ),
     tags_as_data={"session_start_datetime": "session_start"},
+    source_id="session_event_with_start",
 )
 ```
 
@@ -646,7 +652,7 @@ onsets = onset_s.pod(experiment.select_data_columns(["session_start", "experimen
 result = onsets.join(session)  # keyed on subject_id, session_start_datetime
 ```
 
-On the EDI-shaped in-memory tables the "after" line is the same with an `ArrowTableSource` as
+On the synthetic in-memory tables the "after" line is the same with an `ArrowTableSource` as
 origin. exp07 #4 runs it: 5 rows, the correct answer.
 
 **What the derived source is** (exp07 #1 to #3, #6):
@@ -905,8 +911,8 @@ a root source, so `derived.cached(database)` works the same way. Whether more is
 with the developer.
 
 Implementation: branch `eywalker/itl-939-derived-source-tags-as-data`, pull request #317. A
-read-only check against the live SpiralDB tutorial project passed there. It also showed that
+read-only check against a live SpiralDB table passed there. It also showed that
 `experiment_start_timestamp` in that dataset is a relative clock, not microseconds since the
 epoch, so the elapsed-time formula in sections 6.1 and 8.3 is an illustration of the
-mechanism, not a correct computation on the EDI tables.
+mechanism, not a correct computation on a table with a relative clock.
 This document and its experiments stay in the design pull request (#310).

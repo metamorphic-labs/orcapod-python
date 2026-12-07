@@ -1,4 +1,4 @@
-"""C3 repro: memory used to build a source over a spike_event-shaped table.
+"""C3 repro: memory used to build a source over a sensor_reading-shaped table.
 
 Run from the repository root:
 
@@ -21,7 +21,7 @@ from orcapod.sources import ArrowTableSource
 n = int(sys.argv[1]) if len(sys.argv) > 1 else 200_000
 table = pa.table(
     {
-        "spike_extraction_hash": pa.array(["h"] * n),
+        "processing_hash": pa.array(["h"] * n),
         "subject_id": pa.array(["m1"] * n),
         "session_start_datetime": pa.array(
             np.full(n, np.datetime64("2026-01-01T09:00:00", "us"))
@@ -38,7 +38,7 @@ scale = (
 )  # ru_maxrss: bytes on macOS, KiB on Linux
 before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / scale
 start = time.time()
-ArrowTableSource(table, tag_columns=table.column_names[:7], source_id="spike_event")
+ArrowTableSource(table, tag_columns=table.column_names[:7], source_id="sensor_reading")
 after = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / scale
 print(
     f"rows={n} arrow={table.nbytes / 1e6:.1f} MB build={time.time() - start:.1f}s "

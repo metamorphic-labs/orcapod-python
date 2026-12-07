@@ -919,7 +919,7 @@ New test file: `tests/test_core/side_effect_pod/test_side_effect_pod.py`
   `on_error` vocabulary defined here.
 - ITL-528 (fire-and-forget mode) — deferred; will add `async_delivery` to
   `SideEffectPodConfig`.
-- PLT-1950 (EDI provenance) — the per-pipeline-hash invocation tables are a natural
+- PLT-1950 (provenance tracking) — the per-pipeline-hash invocation tables are a natural
   data source for provenance stamping. Schema should be coordinated when that work begins.
 
 **Risks:**

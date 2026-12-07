@@ -5,7 +5,7 @@
 **Severity:** medium
 **Issue:** ITL-943
 
-Many value columns are nullable by specification (EDI, Spiral tables), and a pod written as
+Many value columns are nullable by specification (for example, in a SpiralDB table), and a pod written as
 `def f(x: int)` is refused on an `int | None` column. `PolarsFilter` could drop the null rows,
 but the column stayed `T | None`, so the pod was still refused; a nullable key column likewise
 could not be joined with a non-nullable one.

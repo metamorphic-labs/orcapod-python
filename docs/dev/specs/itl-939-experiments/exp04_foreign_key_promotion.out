@@ -1,4 +1,4 @@
-=== F1. primary keys only: Join(penetration, probe) shares no tag
+=== F1. primary keys only: Join(inspection, probe) shares no tag
 keys(): (('probe_id', 'subject_id', 'session_start_datetime', 'recording_index', 'probe_index'), ('probe_model', 'probe_id', 'probe_plan_chamber_z_um'))
 RAISES KeyError: 'Field "probe_id" exists 2 times in schema'
 

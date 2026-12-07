@@ -257,7 +257,7 @@ Out of scope:
 - Operator pod hooks
 - Pipeline-level hooks
 - Async hooks
-- Built-in hook implementations (logging sink, metrics, EDI provenance)
+- Built-in hook implementations (logging sink, metrics, provenance tracking)
 - Remote / cross-process hook execution
 
 ---

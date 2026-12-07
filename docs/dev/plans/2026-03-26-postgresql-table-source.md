@@ -896,7 +896,7 @@ Expected: All tests PASS.
 ```bash
 pytest tests/ -v --ignore=tests/test_databases/test_postgresql_connector_integration.py \
                   --ignore=tests/test_databases/test_spiraldb_connector.py \
-                  --ignore=tests/test_databases/test_spiraldb_connector_integration.py \
+                  --ignore=tests/test_databases/test_spiraldb_keyed_connector_integration.py \
                   -m "not postgres"
 ```
 
@@ -1204,7 +1204,7 @@ Run the full unit test suite one last time to confirm everything is clean.
 pytest tests/ -v \
   --ignore=tests/test_databases/test_postgresql_connector_integration.py \
   --ignore=tests/test_databases/test_spiraldb_connector.py \
-  --ignore=tests/test_databases/test_spiraldb_connector_integration.py \
+  --ignore=tests/test_databases/test_spiraldb_keyed_connector_integration.py \
   -m "not postgres"
 ```
 

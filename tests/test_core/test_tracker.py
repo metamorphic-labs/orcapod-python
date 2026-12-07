@@ -590,7 +590,11 @@ class TestPipelineRecording:
         tracker.compile()
         assert len(tracker._graph_edges) == 1
         upstream_hash, node_hash = tracker._graph_edges[0]
-        assert upstream_hash == stream.content_hash().to_string()
+        # Compiled maps hold nodes under their node hash (ITL-1848).
+        assert upstream_hash == tracker._compiled_key(stream.content_hash().to_string())
+        assert (
+            upstream_hash == tracker._upstreams[upstream_hash].node_hash().to_string()
+        )
         assert node_hash in tracker._node_lut
 
     def test_record_function_pod_stores_upstream_stream(self):
@@ -611,8 +615,10 @@ class TestPipelineRecording:
         tracker.compile()
         from orcapod.core.nodes.source_node import SourceNode
 
-        assert stream_hash in tracker._upstreams
-        assert isinstance(tracker._upstreams[stream_hash], SourceNode)
+        # Compiled maps hold nodes under their node hash (ITL-1848).
+        assert isinstance(
+            tracker._upstreams[tracker._compiled_key(stream_hash)], SourceNode
+        )
 
     def test_record_operator_pod_creates_operator_node(self):
         stream = _make_stream()

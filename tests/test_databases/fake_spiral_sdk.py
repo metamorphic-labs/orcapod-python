@@ -7,7 +7,8 @@ conformance tests run on it and, opt-in, on the service
 
 Each rule of ``RULES`` was seen on the service with spiral-sdk 0.16.74 and 0.16.75 on
 November 24, 2026, on throwaway tables, unless it says otherwise; its name is cited where
-the rule is applied.
+the rule is applied. The table-metadata and store-codec conformance tests passed live with
+spiral-sdk 0.16.78 on November 26, 2026 (ITL-1495, ITL-1497).
 """
 
 from __future__ import annotations
@@ -16,10 +17,13 @@ import json
 import operator
 import os
 import struct
+import threading
 import types
 import urllib.parse
 import uuid
-from collections.abc import Iterator
+import warnings
+from bisect import bisect_left, bisect_right
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,7 +33,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from orcapod.databases.spiraldb_schema_table import SCHEMA_TABLE
+from orcapod.databases.spiraldb_keyed.schema_table import SCHEMA_TABLE
 
 RULES = {
     "missing": "a missing table or dataset: SpiralError 'resource not found: "
@@ -60,11 +64,19 @@ RULES = {
     "null-key": "a null key is refused",
     "key-only": "a write without a value column is refused",
     "no-key": "a write without a key column is refused",
-    "reserved": "a value column starting with '__' or '$', or any with '.', is refused",
-    "nul": "a column name is cut at a NUL character",
+    "reserved": "a value column or struct field starting with '__' or '$', any with '.', "
+    "and one named '' or '*' (spiral-sdk 0.16.78, November 26, 2026) is refused",
+    "time-of-day": "spiral-sdk 0.16.78 (November 26, 2026): a time32 or time64 value outside "
+    "one day, at any depth, refuses the whole write",
+    "nul": "a column name is cut at a NUL character; so is a struct field name, at every "
+    "depth (spiral-sdk 0.16.78, November 26, 2026)",
     "type-conflict": "a column of another type than stored is refused",
-    "unsupported": "duration, interval, fixed-size binary, union, an empty struct and a "
-    "null struct outside a list are refused",
+    "deprecated": "spiral-sdk 0.16.79 and later (read in the 0.16.80 wheel, December 1, "
+    "2026): keyed_table, keyed_table_by_id and create_keyed_table warn 'Keyed tables are "
+    "deprecated.' (DeprecationWarning, stacklevel=3: attributed to the calling module)",
+    "unsupported": "interval, fixed-size binary, union, an empty struct and a null "
+    "struct outside a list are refused; a duration is accepted and read back as given "
+    "(spiral-sdk 0.16.80, December 1, 2026: a duration[s] column, which 0.16.78 refused)",
     "non-null": "a null in a column, struct field or list item declared or stored "
     "non-null is refused",
     "literal": "a literal must have the column's exact type (large_string is none)",
@@ -75,7 +87,18 @@ RULES = {
     "rows": "rows come in key order; filter before limit",
     "list": "the documented listing filters a dataset and pages; a page can be empty "
     "(documented, not seen)",
+    "table-metadata": "spiral-sdk 0.16.78 (November 26, 2026): get_metadata and "
+    "set_metadata hold bytes by text key, an upsert that never deletes (an empty value is "
+    "stored); not versioned (every snapshot, asof included, sees the latest; a write makes "
+    "no snapshot); readable before any row; a key over 255 UTF-8 bytes, or an entry whose "
+    "key and value together are over 8,192 bytes: 'status 400' and nothing written",
 }
+
+_MAX_METADATA_KEY_BYTES = 255
+# Upserts of metadata are atomic on the service (two clients' keys are all kept); the
+# fake's stores are in one process.
+_metadata_lock = threading.Lock()
+_MAX_METADATA_ENTRY_BYTES = 8192
 
 _ROOT_ENV = "FAKE_SPIRAL_SDK_ROOT"
 _API_URL = "https://api.fake.invalid"
@@ -104,9 +127,9 @@ class ScanRecord:
     columns: list[str] | None
     filter: Any
     limit: int | None
-    key_ranges: list[KeyRange] | None = None
     batches_read: int = 0
     closed: bool = False
+    key_ranges: Sequence[FakeKeyRange] | None = None
 
     @property
     def kwargs(self) -> dict[str, Any]:
@@ -177,8 +200,7 @@ def _refused_type(t: pa.DataType) -> str | None:
     if isinstance(t, pa.BaseExtensionType):
         return _refused_type(t.storage_type)
     if (
-        pa.types.is_duration(t)
-        or pa.types.is_interval(t)
+        pa.types.is_interval(t)
         or pa.types.is_fixed_size_binary(t)
         or pa.types.is_union(t)
     ):
@@ -199,9 +221,126 @@ def _refused_type(t: pa.DataType) -> str | None:
 
 def _reserved(name: str) -> str | None:
     """Return the refusal of a reserved column name (``reserved``)."""
-    if name.startswith(("__", "$")) or "." in name:
+    if name.startswith(("__", "$")) or "." in name or name in ("", "*"):
         return f'Column name "{name}" is reserved'
     return None
+
+
+_DAY = {"s": 86_400, "ms": 86_400_000, "us": 86_400_000_000, "ns": 86_400_000_000_000}
+
+
+def _decoded(array: Any) -> Any:
+    """``array`` with every dictionary and run-end encoding at its top undone, as the
+    service stores it (``types``); a run-end-encoded struct included, which pyarrow
+    cannot decode itself."""
+    if isinstance(array, pa.ExtensionArray):
+        array = array.storage
+    if pa.types.is_dictionary(array.type):
+        return _decoded(array.dictionary_decode())
+    if pa.types.is_run_end_encoded(array.type):
+        return _decoded(array.values.take(pa.array(_run_indices(array), pa.int64())))
+    return array
+
+
+def _run_indices(array: Any) -> list[int]:
+    """The run of each row of a run-end-encoded array (a slice of one included): only
+    the runs that overlap the slice are expanded, and only where they overlap it."""
+    start, stop = array.offset, array.offset + len(array)
+    indices: list[int] = []
+    begin = 0
+    for run, end in enumerate(array.run_ends.to_pylist()):
+        low, high = max(begin, start), min(end, stop)
+        if low < high:
+            indices.extend([run] * (high - low))
+        if end >= stop:
+            break
+        begin = end
+    return indices
+
+
+def _needs_decoding(t: Any, *, in_extension: bool = False) -> bool:
+    """Whether a column must be rebuilt as the service stores it before its names are
+    cut (``types``, ``nul``): it holds a dictionary or run-end encoding at any depth, or
+    an extension type whose storage holds a struct field name with NUL."""
+    if pa.types.is_dictionary(t) or pa.types.is_run_end_encoded(t):
+        return True
+    if isinstance(t, pa.BaseExtensionType):
+        return _needs_decoding(t.storage_type, in_extension=True)
+    if in_extension and pa.types.is_struct(t):
+        if any("\0" in t.field(i).name for i in range(t.num_fields)):
+            return True
+    return any(
+        _needs_decoding(t.field(i).type, in_extension=in_extension)
+        for i in range(t.num_fields)
+    )
+
+
+def _deep_decoded(array: Any) -> Any:
+    """``array`` with every dictionary and run-end encoding undone, at any depth, as the
+    service stores it (``types``), so nested names are cut as at the top (``nul``)."""
+    a = _decoded(array)
+    if a.offset:
+        a = pa.concat_arrays([a])  # rebuilt from offset zero: pyarrow builds no slice
+    t = a.type
+    mask = a.is_null() if a.null_count else None
+    if pa.types.is_struct(t):
+        children = [_deep_decoded(a.field(i)) for i in range(t.num_fields)]
+        fields = [t.field(i).with_type(c.type) for i, c in enumerate(children)]
+        return pa.StructArray.from_arrays(children, fields=fields, mask=mask)
+    if pa.types.is_list(t) or pa.types.is_large_list(t):
+        values = _deep_decoded(a.values)
+        kind: Any = pa.list_ if pa.types.is_list(t) else pa.large_list
+        cls: Any = pa.ListArray if pa.types.is_list(t) else pa.LargeListArray
+        target = kind(t.value_field.with_type(values.type))
+        return cls.from_arrays(a.offsets, values, type=target, mask=mask)
+    if pa.types.is_fixed_size_list(t):
+        size = t.list_size
+        values = _deep_decoded(a.values.slice(a.offset * size, len(a) * size))
+        target = pa.list_(t.value_field.with_type(values.type), size)
+        if size == 0:  # no values to count the rows by: from buffers
+            valid = pc.is_valid(a).buffers()[1] if a.null_count else None
+            return pa.Array.from_buffers(
+                target,
+                len(a),
+                cast(Any, [valid]),  # the stubs take no None for an absent buffer
+                null_count=a.null_count,
+                children=[values],
+            )
+        return cast(Any, pa.FixedSizeListArray).from_arrays(
+            values, type=target, mask=mask
+        )
+    if pa.types.is_map(t):
+        keys, items = _deep_decoded(a.keys), _deep_decoded(a.items)
+        target = cast(Any, pa.map_)(
+            t.key_field.with_type(keys.type),
+            t.item_field.with_type(items.type),
+            keys_sorted=t.keys_sorted,
+        )
+        return cast(Any, pa.MapArray).from_arrays(
+            a.offsets, keys, items, type=target, mask=mask
+        )
+    return a
+
+
+def _time_outside_a_day(array: Any) -> bool:
+    """Whether a time value outside one day is in ``array``, at any depth (``time-of-day``)."""
+    array = _decoded(array)
+    t = array.type
+    if pa.types.is_time(t):
+        ticks = array.view(pa.int32() if pa.types.is_time32(t) else pa.int64())
+        day = _DAY[t.unit]
+        return any(v is not None and not 0 <= v < day for v in ticks.to_pylist())
+    if pa.types.is_struct(t):
+        return any(_time_outside_a_day(array.field(i)) for i in range(t.num_fields))
+    if pa.types.is_map(t):
+        return _time_outside_a_day(array.keys) or _time_outside_a_day(array.items)
+    if (
+        pa.types.is_list(t)
+        or pa.types.is_large_list(t)
+        or pa.types.is_fixed_size_list(t)
+    ):
+        return _time_outside_a_day(array.flatten())
+    return False
 
 
 def _stored_array(array: pa.Array[Any], target: pa.DataType) -> pa.Array[Any]:
@@ -217,10 +356,7 @@ def _stored_array(array: pa.Array[Any], target: pa.DataType) -> pa.Array[Any]:
     a: Any = array
     if isinstance(a, pa.ExtensionArray):
         a = a.storage
-    if pa.types.is_dictionary(a.type):
-        a = a.dictionary_decode()
-    if pa.types.is_run_end_encoded(a.type):
-        a = cast(Any, pc).run_end_decode(a)
+    a = _decoded(a)
     if a.type == target:
         return a
     t: Any = target
@@ -254,10 +390,52 @@ def _stored_array(array: pa.Array[Any], target: pa.DataType) -> pa.Array[Any]:
         values = _stored_array(
             a.values.slice(a.offset * t.list_size, len(a) * t.list_size), t.value_type
         )
+        if t.list_size == 0:  # no values to count the rows by: from buffers
+            valid = pc.is_valid(a).buffers()[1] if a.null_count else None
+            return pa.Array.from_buffers(
+                t,
+                len(a),
+                cast(Any, [valid]),  # the stubs take no None for an absent buffer
+                null_count=a.null_count,
+                children=[values],
+            )
         return cast(Any, pa.FixedSizeListArray).from_arrays(
             values, type=t, mask=a.is_null() if a.null_count else None
         )
     return a.cast(target)
+
+
+def _names_cut_at_nul(t: Any) -> Any:
+    """Return ``t`` with every struct field name cut at its first NUL (``nul``)."""
+    if isinstance(t, pa.BaseExtensionType):
+        return t
+    if pa.types.is_struct(t):
+        return pa.struct(
+            [
+                pa.field(
+                    f.name.split("\0")[0],
+                    _names_cut_at_nul(f.type),
+                    f.nullable,
+                    f.metadata,
+                )
+                for f in t
+            ]
+        )
+    if pa.types.is_large_list(t) or pa.types.is_list(t):
+        item = t.value_field
+        kind: Any = pa.large_list if pa.types.is_large_list(t) else pa.list_
+        return kind(item.with_type(_names_cut_at_nul(item.type)))
+    if pa.types.is_fixed_size_list(t):
+        item = t.value_field
+        return pa.list_(item.with_type(_names_cut_at_nul(item.type)), t.list_size)
+    if pa.types.is_map(t):
+        map_of: Any = pa.map_  # the stubs take no fields and keys_sorted together
+        return map_of(
+            t.key_field.with_type(_names_cut_at_nul(t.key_type)),
+            t.item_field.with_type(_names_cut_at_nul(t.item_type)),
+            keys_sorted=t.keys_sorted,
+        )
+    return t
 
 
 def _check_nulls(array: Any, field: pa.Field[Any], *, in_list: bool) -> None:
@@ -369,6 +547,33 @@ class _Store:
             path.unlink()
         folder.rmdir()
 
+    def metadata(self, table_id: str) -> dict[str, bytes]:
+        """Return a table's metadata (``table-metadata``)."""
+        _ = self.by_id(table_id)
+        path = self.root / table_id / "metadata.json"
+        if not path.exists():
+            return {}
+        stored = cast("dict[str, str]", json.loads(path.read_text()))
+        return {k: bytes.fromhex(v) for k, v in stored.items()}
+
+    def set_metadata(self, table_id: str, entries: dict[str, bytes]) -> None:
+        """Upsert ``entries`` into a table's metadata (``table-metadata``)."""
+        for key, value in entries.items():
+            size = len(key.encode())
+            if (
+                size > _MAX_METADATA_KEY_BYTES
+                or size + len(value) > _MAX_METADATA_ENTRY_BYTES
+            ):
+                raise _status(400)
+        with _metadata_lock:  # one upsert at a time: concurrent keys are all kept
+            stored = self.metadata(table_id)
+            stored.update(entries)
+            # Written beside, then put in place: a reader sees a whole mapping.
+            target = self.root / table_id / "metadata.json"
+            written = target.with_suffix(".json.tmp")
+            _ = written.write_text(json.dumps({k: v.hex() for k, v in stored.items()}))
+            _ = written.replace(target)
+
     def keys(self, table_id: str) -> pa.Schema:
         """Return a table's key schema."""
         raw = (self.root / table_id / "keys.arrow").read_bytes()
@@ -399,10 +604,74 @@ class _Store:
         return version
 
 
+def _check_list_child_offsets(array: Any) -> None:
+    """Model the keyed append bug for list children with sliced offsets."""
+    t = array.type
+    if isinstance(array, pa.ExtensionArray):
+        _check_list_child_offsets(array.storage)
+    elif pa.types.is_struct(t):
+        for i in range(t.num_fields):
+            _check_list_child_offsets(array.field(i))
+    elif pa.types.is_map(t):
+        _check_list_child_offsets(array.keys)
+        _check_list_child_offsets(array.items)
+    elif pa.types.is_dictionary(t):
+        _check_list_child_offsets(array.dictionary)
+    elif pa.types.is_run_end_encoded(t):
+        _check_list_child_offsets(array.values)
+    elif (
+        pa.types.is_list(t)
+        or pa.types.is_large_list(t)
+        or pa.types.is_fixed_size_list(t)
+    ):
+        if array.values.offset:
+            raise SpiralError(
+                "Scandal:Internal: the offset of the new Buffer cannot exceed "
+                "the existing length (sliced list child)"
+            )
+        _check_list_child_offsets(array.values)
+
+
+def _physical_key_array(array: Any) -> Any:
+    """Keep temporal values as their stored counts, including off-midnight dates."""
+    if pa.types.is_temporal(array.type):
+        width = pa.int32() if array.type.bit_width == 32 else pa.int64()
+        return array.cast(width)
+    return array
+
+
+def _physical_keys(table: pa.Table, keys: Sequence[str]) -> list[tuple[Any, ...]]:
+    """Read physical key tuples for duplicate checks, ordering, and range lookup."""
+    return list(
+        zip(
+            *(_physical_key_array(table.column(k)).to_pylist() for k in keys),
+            strict=True,
+        )
+    )
+
+
 def _staged(rows: pa.Table, keys: list[str], stored: pa.Schema) -> pa.Table:
     """Validate ``rows`` and return them as they are stored (``stage``)."""
     names = [name.split("\0")[0] for name in rows.column_names]  # nul
     rows = rows.rename_columns(names)
+    for column in rows.columns:
+        for chunk in column.chunks:
+            _check_list_child_offsets(chunk)
+    for i, field in enumerate(rows.schema):  # nul, at every depth
+        if _needs_decoding(field.type):
+            # Stored as its values (``types``): decoded first, so its names are cut.
+            chunks = rows.column(i).chunks or [pa.array([], field.type)]  # no chunk
+            decoded = pa.chunked_array([_deep_decoded(c) for c in chunks])
+            rows = rows.set_column(i, field.with_type(decoded.type), decoded)
+            field = rows.schema.field(i)
+        cut = _names_cut_at_nul(field.type)
+        if cut != field.type:
+            column = rows.column(i)
+            rows = rows.set_column(
+                i,
+                field.with_type(cut),  # the field, flag and metadata kept
+                pa.chunked_array([c.view(cut) for c in column.chunks], type=cut),
+            )
     for key in keys:
         if key not in names:
             raise _refuse(f"Input batch is missing key field '{key}'")
@@ -410,7 +679,7 @@ def _staged(rows: pa.Table, keys: list[str], stored: pa.Schema) -> pa.Table:
             raise _refuse(f"Key field '{key}' contains null values")
     if set(names) <= set(keys):
         raise _refuse("Write contains no data columns")
-    tuples = list(zip(*(rows.column(k).to_pylist() for k in keys)))
+    tuples = _physical_keys(rows, keys)
     if len(set(tuples)) != len(tuples):
         raise _refuse("Duplicate keys found in input batch")
     fields, arrays = [], []
@@ -423,6 +692,11 @@ def _staged(rows: pa.Table, keys: list[str], stored: pa.Schema) -> pa.Table:
             rows.column(field.name).chunks or [pa.array([], field.type)]
         )
         _check_nulls(array, field, in_list=False)
+        if _time_outside_a_day(array):
+            raise SpiralError(
+                "Scandal:Internal (message: Vortex error: Invalid time scalar: adding "
+                "duration to time overflowed)"
+            )
         target = _stored_type(field.type)
         if field.name in stored.names:
             kept = stored.field(field.name).type
@@ -477,12 +751,9 @@ def _upserted(stored: pa.Table, rows: pa.Table, keys: list[str]) -> pa.Table:
     values = _order([f for name, f in fields.items() if name not in keys])
     schema = pa.schema([*(fields[k] for k in keys), *values])
 
-    def key_of(table: pa.Table) -> list[tuple[Any, ...]]:
-        return list(zip(*(table.column(k).to_pylist() for k in keys)))
-
-    old = {key: i for i, key in enumerate(key_of(stored))}
-    new = {key: i for i, key in enumerate(key_of(rows))}
-    # Python's order of these key values is the service's: text by code point.
+    old = {key: i for i, key in enumerate(_physical_keys(stored, keys))}
+    new = {key: i for i, key in enumerate(_physical_keys(rows, keys))}
+    # Order by the stored values, including temporal counts and text code points.
     ordered = sorted({**old, **new})
     columns = []
     for field in schema:
@@ -525,11 +796,73 @@ class _Literal:
     type: pa.DataType
 
 
+class FakeKeyBound(NamedTuple):
+    """An inclusive or exclusive prefix bound, like the SDK."""
+
+    values: tuple[_Literal, ...]
+    inclusive: bool = True
+
+
+class FakeKeyRange(NamedTuple):
+    """A pair of prefix bounds. An absent bound leaves the endpoint open."""
+
+    start: FakeKeyBound | None = None
+    end: FakeKeyBound | None = None
+
+
+def _range_endpoint(
+    keys: Sequence[tuple[Any, ...]],
+    key_types: Sequence[pa.DataType],
+    bound: FakeKeyBound,
+    *,
+    start: bool,
+) -> int:
+    """Find a prefix endpoint in the fake snapshot's key order."""
+    values = bound.values
+    if not 0 < len(values) <= len(key_types):
+        raise SpiralError("range endpoints require a nonempty key prefix")
+    counts: list[Any] = []
+    for item, kind in zip(values, key_types):
+        if not isinstance(item, _Literal) or item.value is None:
+            raise SpiralError("range endpoints require non-null typed literals")
+        if item.type != kind:
+            raise SpiralError(
+                "range endpoint literal type differs from the primary key"
+            )
+        counts.append(item.value)
+    search = bisect_left if start == bound.inclusive else bisect_right
+    return search(keys, tuple(counts), key=lambda row: row[: len(values)])
+
+
+def _replay_key_ranges(
+    rows: pa.Table, key_columns: Sequence[str], key_ranges: Sequence[FakeKeyRange]
+) -> pa.Table:
+    """Replay the given ranges in request order, retaining overlaps."""
+    key_types = [rows.schema.field(column).type for column in key_columns]
+    keys = _physical_keys(rows, key_columns)
+    selected: list[pa.Table] = []
+    for bounds in key_ranges:
+        start = (
+            0
+            if bounds.start is None
+            else _range_endpoint(keys, key_types, bounds.start, start=True)
+        )
+        end = (
+            len(keys)
+            if bounds.end is None
+            else _range_endpoint(keys, key_types, bounds.end, start=False)
+        )
+        if end > start:
+            selected.append(rows.slice(start, end - start))
+    return pa.concat_tables(selected) if selected else rows.slice(0, 0)
+
+
 @dataclass(frozen=True)
 class FakePredicate:
     """Comparisons a row must all match: ``(column, literal, operator)``."""
 
     terms: tuple[tuple[str, _Literal, str], ...]
+    disjunctions: tuple[tuple[FakePredicate, FakePredicate], ...] = ()
 
     @property
     def equalities(self) -> list[tuple[str, Any]]:
@@ -550,12 +883,11 @@ def literal(value: Any, type: Any = None) -> _Literal:
     """Stand in for ``spiral.literal`` (``literal``): an explicit scalar type."""
     if type is None or pa.types.is_large_string(type) or pa.types.is_large_binary(type):
         raise TypeError(f"unsupported literal Arrow type {type}")
-    if pa.types.is_timestamp(type):
-        scalar = pa.scalar(value, type)
-        # Kept as its integer count, never a Python value: an instant at either end of
-        # a count (year 1 east of UTC, the ends of timestamp[ns]) has no datetime or
-        # pandas Timestamp in its zone. The scan reads the count as the same type.
-        return _Literal(scalar.value, type)
+    if pa.types.is_temporal(type):
+        # Keep physical counts, including off-midnight date64 literals and
+        # timestamp counts outside the Python datetime range.
+        scalar = _physical_key_array(pa.array([value], type=type))[0]
+        return _Literal(scalar.as_py(), type)
     if (
         pa.types.is_floating(type)
         and isinstance(value, int)
@@ -592,68 +924,49 @@ def gte(left: _Column, right: _Literal) -> FakePredicate:
 
 def and_(left: FakePredicate, right: FakePredicate) -> FakePredicate:
     """Stand in for ``spiral.and_``."""
-    return FakePredicate(left.terms + right.terms)
+    return FakePredicate(
+        left.terms + right.terms, left.disjunctions + right.disjunctions
+    )
 
 
-class KeyBound(NamedTuple):
-    """Stands in for ``spiral.KeyBound``: a key or a key prefix, in key order."""
-
-    values: tuple[_Literal, ...]
-    inclusive: bool = True
+def or_(left: FakePredicate, right: FakePredicate) -> FakePredicate:
+    """Stand in for the SDK's disjunction."""
+    return FakePredicate((), ((left, right),))
 
 
-class KeyRange(NamedTuple):
-    """Stands in for ``spiral.KeyRange``; an absent bound leaves that end open."""
-
-    start: KeyBound | None = None
-    end: KeyBound | None = None
-
-
-def _in_key_range(rows: pa.Table, keys: list[str], key_range: KeyRange) -> list[bool]:
-    """Return which rows lie in ``key_range`` (``key-range``).
-
-    A bound compares a key by as many leading key columns as it holds values, as
-    SpiralDB does: the prefix ``("a",)``, inclusive, takes every key that starts with
-    ``"a"`` at either end.
-    """
-    width = max((len(b.values) for b in key_range if b is not None), default=0)
-    columns: list[list[Any]] = []
-    for name, position in zip(keys, range(width)):
-        stored: Any = rows.column(name)
-        for bound in key_range:
-            if bound is not None and position < len(bound.values):
-                if stored.type != bound.values[position].type:
-                    raise SpiralError(
-                        "key range is unsupported: requires the key column's dtype, got "
-                        f"{bound.values[position].type} for {stored.type}"
-                    )
-        if pa.types.is_temporal(stored.type):
-            stored = stored.cast(
-                pa.int32() if pa.types.is_date32(stored.type) else pa.int64()
+def _predicate_mask(rows: pa.Table, predicate: FakePredicate) -> pa.BooleanArray:
+    """Evaluate the fake scan expression against the unprojected table."""
+    mask = pa.array([True] * rows.num_rows, pa.bool_())
+    for name, wanted, op in predicate.terms:
+        if rows.schema.field(name).type != wanted.type:
+            raise SpiralError(
+                "scan filter is unsupported: Comparison requires equal dtypes, got "
+                f"{rows.schema.field(name).type} and {wanted.type}"
             )
-        columns.append(stored.to_pylist())
-    wanted: list[bool] = []
-    for row in range(rows.num_rows):
-        key = tuple(column[row] for column in columns)
-        inside = True
-        if key_range.start is not None:
-            bound = tuple(_bound_value(v) for v in key_range.start.values)
-            head = key[: len(bound)]
-            inside = head >= bound if key_range.start.inclusive else head > bound
-        if inside and key_range.end is not None:
-            bound = tuple(_bound_value(v) for v in key_range.end.values)
-            head = key[: len(bound)]
-            inside = head <= bound if key_range.end.inclusive else head < bound
-        wanted.append(inside)
-    return wanted
-
-
-def _bound_value(value: _Literal) -> Any:
-    """Return a bound's value as ``_in_key_range`` compares it: temporal as a count."""
-    if pa.types.is_temporal(value.type) and not isinstance(value.value, int):
-        width = pa.int32() if pa.types.is_date32(value.type) else pa.int64()
-        return pa.scalar(value.value, value.type).cast(width).as_py()
-    return value.value
+        # Temporal values as their counts: a date64 may be off midnight.
+        stored: Any = rows.column(name)
+        given: Any = pa.array([wanted.value], wanted.type)
+        if pa.types.is_temporal(wanted.type):
+            stored, given = _physical_key_array(stored), _physical_key_array(given)
+        elif op == "==" and pa.types.is_floating(wanted.type):
+            # Read raw bits before to_pylist() can quiet a signaling NaN.
+            bits = {16: pa.uint16(), 32: pa.uint32(), 64: pa.uint64()}[
+                wanted.type.bit_width
+            ]
+            stored = pa.chunked_array(
+                [chunk.view(bits) for chunk in stored.chunks], bits
+            )
+            given = given.view(bits)
+        values, (value,) = stored.to_pylist(), given.to_pylist()
+        matches = pa.array(
+            [v is not None and _compares(v, op, value) for v in values], pa.bool_()
+        )
+        mask = pc.and_(mask, matches)
+    for left, right in predicate.disjunctions:
+        mask = pc.and_(
+            mask, pc.or_(_predicate_mask(rows, left), _predicate_mask(rows, right))
+        )
+    return mask
 
 
 # -------------------------------------------------------------------------------- the client
@@ -737,6 +1050,14 @@ class FakeKeyedTable:
         """The key columns, in key order."""
         return tuple(self._table["keys"])
 
+    def get_metadata(self) -> dict[str, bytes]:
+        """Return the table's metadata, the latest whatever the snapshot (``table-metadata``)."""
+        return self._store.metadata(self.resource_id)
+
+    def set_metadata(self, metadata: dict[str, bytes]) -> None:
+        """Upsert entries of the table's metadata (``table-metadata``)."""
+        self._store.set_metadata(self.resource_id, metadata)
+
     def schema(self) -> pa.Schema:
         """Return the snapshot's schema."""
         return self._store.read(self.resource_id, self._version).schema
@@ -748,46 +1069,14 @@ class FakeKeyedTable:
         filter: FakePredicate | None = None,
         limit: int | None = None,
         batch_rows: int | None = None,
-        key_ranges: list[KeyRange] | None = None,
+        key_ranges: Sequence[FakeKeyRange] | None = None,
     ) -> FakeScan:
-        """Plan a scan (``rows``, ``literal``, ``float-eq``, ``float-order``,
-        ``key-range``)."""
+        """Plan a scan (``rows``, ``literal``, ``float-eq``, ``float-order``)."""
         rows = self._store.read(self.resource_id, self._version)
+        if filter is not None:
+            rows = rows.filter(_predicate_mask(rows, filter))
         if key_ranges is not None:
-            # One range is all Orcapod sends; several would be replayed in turn.
-            parts = [
-                rows.filter(pa.array(_in_key_range(rows, self._table["keys"], r)))
-                for r in key_ranges
-            ]
-            rows = pa.concat_tables(parts) if parts else rows.slice(0, 0)
-        for name, wanted, op in filter.terms if filter else ():
-            if rows.schema.field(name).type != wanted.type:
-                raise SpiralError(
-                    "scan filter is unsupported: Comparison requires equal dtypes, got "
-                    f"{rows.schema.field(name).type} and {wanted.type}"
-                )
-            # Temporal values as their counts: a date64 may be off midnight.
-            stored: Any = rows.column(name)
-            given: Any = pa.array([wanted.value], wanted.type)
-            if pa.types.is_temporal(wanted.type):
-                width = pa.int32() if pa.types.is_date32(wanted.type) else pa.int64()
-                stored, given = stored.cast(width), given.cast(width)
-            elif op == "==" and pa.types.is_floating(wanted.type):
-                # Read raw bits before to_pylist() can quiet a signaling NaN.
-                bits = {16: pa.uint16(), 32: pa.uint32(), 64: pa.uint64()}[
-                    wanted.type.bit_width
-                ]
-                stored = pa.chunked_array(
-                    [chunk.view(bits) for chunk in stored.chunks], bits
-                )
-                given = given.view(bits)
-            values, (value,) = stored.to_pylist(), given.to_pylist()
-            rows = rows.filter(
-                pa.array(
-                    [v is not None and _compares(v, op, value) for v in values],
-                    pa.bool_(),
-                )
-            )
+            rows = _replay_key_ranges(rows, self.key_columns, key_ranges)
         if columns is not None:
             rows = rows.select(columns)
         if limit is not None:
@@ -798,7 +1087,7 @@ class FakeKeyedTable:
             columns,
             filter,
             limit,
-            None if key_ranges is None else list(key_ranges),
+            key_ranges=key_ranges,
         )
         size = (
             scan_batch_rows if batch_rows is None else min(batch_rows, scan_batch_rows)
@@ -823,22 +1112,12 @@ class FakeWriter:
         """Hold the parts it is made of."""
         self._store, self._table = store, table
         self._parts: list[pa.Table] = []
-        self._keys_to_delete: list[pa.Table] = []
-        self._drop: list[str] = []
         self.aborted = False
 
     def append(self, data: pa.Table) -> None:
         """Validate and stage rows (``stage``)."""
         latest = self._latest()
         self._parts.append(_staged(data, self._table["keys"], latest.schema))
-
-    def delete_keys(self, data: pa.Table) -> None:
-        """Stage the deletion of rows."""
-        self._keys_to_delete.append(data)
-
-    def alter_schema(self, changes: list[str]) -> None:
-        """Stage column drops (``drop_column`` gives the name here)."""
-        self._drop.extend(changes)
 
     def finish(self) -> FakeKeyedTable:
         """Publish what was staged (``zero-rows``)."""
@@ -849,15 +1128,6 @@ class FakeWriter:
         for part in self._parts:
             if part.num_rows:
                 rows = _upserted(rows, part, keys)
-        for dropped in self._keys_to_delete:
-            gone = set(zip(*(dropped.column(k).to_pylist() for k in keys)))
-            kept = [
-                key not in gone
-                for key in zip(*(rows.column(k).to_pylist() for k in keys))
-            ]
-            rows = rows.filter(pa.array(kept, pa.bool_()))
-        if self._drop:
-            rows = rows.drop_columns(self._drop)
         if rows is not before:
             self._store.write(self._table["id"], rows)
         return _open(self._store, self._table, None)
@@ -873,11 +1143,6 @@ class FakeWriter:
         return self._store.read(self._table["id"], max([0, *versions]))
 
 
-def drop_column(name: str) -> str:
-    """Stand in for ``spiral.drop_column``."""
-    return name
-
-
 def _open(store: _Store, table: dict[str, Any], asof: int | None) -> FakeKeyedTable:
     """Open a table at ``asof`` or its latest version (``asof``, ``version-0``)."""
     versions = store.versions(table["id"])
@@ -887,6 +1152,13 @@ def _open(store: _Store, table: dict[str, Any], asof: int | None) -> FakeKeyedTa
         existing = [v for v in versions if v <= asof]
         version = existing[-1] if existing else asof
     return FakeKeyedTable(store, table, version)
+
+
+def _warn_deprecated() -> None:
+    """Warn as spiral-sdk 0.16.79 and later do on every keyed-table open and creation
+    (``deprecated``): from a helper at ``stacklevel=3``, so the warning is attributed to
+    the module that called the SDK."""
+    warnings.warn("Keyed tables are deprecated.", DeprecationWarning, stacklevel=3)
 
 
 class FakeProject:
@@ -899,7 +1171,15 @@ class FakeProject:
     def create_keyed_table(
         self, dataset: str, name: str, key_schema: pa.Schema, *, exist_ok: bool = False
     ) -> FakeKeyedTable:
-        """Create a table (``create-409``, ``create-key-types``, ``names``)."""
+        """Create a table (``create-409``, ``create-key-types``, ``names``,
+        ``deprecated``)."""
+        _warn_deprecated()
+        return self._create(dataset, name, key_schema, exist_ok=exist_ok)
+
+    def _create(
+        self, dataset: str, name: str, key_schema: pa.Schema, *, exist_ok: bool
+    ) -> FakeKeyedTable:
+        """Create a table, with no deprecation warning: the fake's own creations."""
         if not dataset or not name:
             raise ValueError("dataset and table names must be nonempty")
         if len(name) > 255:
@@ -945,7 +1225,8 @@ class FakeClient:
     def keyed_table(
         self, project: str, dataset: str, name: str, *, asof: int | None = None
     ) -> FakeKeyedTable:
-        """Open a table by name (``missing``)."""
+        """Open a table by name (``missing``, ``deprecated``)."""
+        _warn_deprecated()
         table = self._store.find(project, dataset, name)
         if table is None:
             raise SpiralError(f"resource not found: {project}.{dataset}.{name}")
@@ -954,7 +1235,8 @@ class FakeClient:
     def keyed_table_by_id(
         self, table_id: str, *, asof: int | None = None
     ) -> FakeKeyedTable:
-        """Open a table by its id."""
+        """Open a table by its id (``deprecated``)."""
+        _warn_deprecated()
         return _open(self._store, self._store.by_id(table_id), asof)
 
 
@@ -996,6 +1278,8 @@ def fake_http_get_json(url: str, token: str | None) -> dict[str, Any]:
 
 fake_module = types.SimpleNamespace(
     Client=FakeClient,
+    KeyBound=FakeKeyBound,
+    KeyRange=FakeKeyRange,
     SpiralError=SpiralError,
     column=column,
     literal=literal,
@@ -1005,9 +1289,7 @@ fake_module = types.SimpleNamespace(
     gt=gt,
     gte=gte,
     and_=and_,
-    KeyBound=KeyBound,
-    KeyRange=KeyRange,
-    drop_column=drop_column,
+    or_=or_,
 )
 
 
@@ -1078,10 +1360,13 @@ def install(root: Path | str):
     """Route Orcapod's SpiralDB calls to the fake, with tables stored under ``root``."""
     with (
         patch.dict(os.environ, {_ROOT_ENV: str(root)}),
-        patch("orcapod.databases.spiraldb_connector.sp", fake_module),
-        patch("orcapod.databases.spiraldb_connector.require_sign_in", lambda: None),
+        patch("orcapod.databases.spiraldb_keyed.connector.sp", fake_module),
         patch(
-            "orcapod.databases.spiraldb_connector._http_get_json", fake_http_get_json
+            "orcapod.databases.spiraldb_keyed.connector.require_sign_in", lambda: None
+        ),
+        patch(
+            "orcapod.databases.spiraldb_keyed.connector._http_get_json",
+            fake_http_get_json,
         ),
     ):
         yield
@@ -1105,11 +1390,11 @@ def migrate(
         dataset: The dataset.
         complete: Whether to write the marker.
     """
-    from orcapod.databases import spiraldb_schema_table as st
+    from orcapod.databases.spiraldb_keyed import schema_table as st
     from orcapod.utils import arrow_utils
 
     store = _store()
-    handle = FakeProject(store, project).create_keyed_table(
+    handle = FakeProject(store, project)._create(
         dataset, SCHEMA_TABLE, st.KEY_SCHEMA, exist_ok=True
     )
     stored = store.read(handle.resource_id, int(handle.version_id))

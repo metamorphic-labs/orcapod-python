@@ -5,12 +5,11 @@ owning all record-management logic: record_path → table name mapping,
 ``__record_id`` column convention, in-memory pending-batch management,
 deduplication and flush.
 
-Connector implementations (SQLiteConnector, PostgreSQLConnector, SpiralDBConnector)
+Connector implementations (SQLiteConnector, PostgreSQLConnector, SpiralDBKeyedConnector)
 need only satisfy DBConnectorProtocol; they do not implement ArrowDatabaseProtocol.
 
-Example::
-
-    connector = SQLiteConnector(":memory:")   # PLT-1076
+Examples:
+    connector = SQLiteConnector(":memory:")
     db = ConnectorArrowDatabase(connector)
     db.add_record(("results", "my_fn"), record_id=b"sha256:abc", record=table)
     db.flush()
@@ -22,8 +21,9 @@ import re
 from collections import defaultdict
 from collections.abc import Callable, Collection, Mapping
 from contextlib import AbstractContextManager, nullcontext
+from functools import wraps
 from threading import Lock
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, TypeVar, cast
 from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import pyarrow as pa
@@ -42,8 +42,18 @@ from orcapod.databases._sql_store import (
     stored_path,
 )
 from orcapod.databases.postgresql_connector import PostgreSQLConnector
+from orcapod.databases.spiraldb_keyed.connector import SpiralDBKeyedConnector
+from orcapod.databases.spiraldb_keyed.identity import (
+    SpiralTableCollisionError,
+    refuse_other_format_path,
+)
+from orcapod.databases.spiraldb_keyed.tables import (
+    SpiralDBTables,
+    declared_keeping_identifier,
+)
 from orcapod.databases.store_table_names import (
     STORE_TABLE_NAME_PREFIX,
+    require_store_path_domain,
     store_table_name,
     store_table_path_json,
     table_name_hint,
@@ -56,18 +66,26 @@ from orcapod.databases.utils import (
     sql_table_identifier,
 )
 from orcapod.errors import (
+    TableListingNotSupportedError,
     InputValidationError,
     OrcapodDatabaseError,
     OrcapodDatabaseReadError,
     UnstorableColumnError,
     UnstorableTableNameError,
 )
+from orcapod.logical_types.canonical_form import storage_form_schema
+from orcapod.protocols.database_protocols import PublisherIdentityProtocol
 from orcapod.protocols.db_connector_protocol import ColumnInfo, DBConnectorProtocol
 from orcapod.utils.arrow_utils import (
     normalize_schema_to_large_types,
     normalize_table_to_large_types,
     normalize_to_large_types,
 )
+
+if TYPE_CHECKING:
+    from orcapod.logical_types.protocols import (
+        TypeConverterProtocol as LogicalTypeConverterProtocol,
+    )
 
 #: The ``type`` of a connector database's saved configuration.
 CONNECTOR_DATABASE_TYPE = "connector_arrow_database"
@@ -107,6 +125,92 @@ def _arrow_schema_to_column_infos(schema: pa.Schema) -> list[ColumnInfo]:
     ]
 
 
+def _with_live_logical_types(
+    records: pa.Table, converter: "LogicalTypeConverterProtocol"
+) -> pa.Table:
+    """Return ``records`` with each column given in a logical type's storage form live,
+    when that changes nothing about its identifier.
+
+    For a writable SpiralDB database only (ITL-1840): rows are buffered and recorded in
+    one form, so a column given in storage form (its identifier as ``ARROW:extension:*``
+    field metadata) is wrapped as the live type the rows' data context resolves for it,
+    the one rule a read and a table's schema apply too (``declared_keeping_identifier``:
+    a registered type, or one a factory rebuilds from the identifier). A column is
+    wrapped only when the live type states
+    exactly the identifier bytes given: one the reader also reads under other bytes (an
+    older identifier) is kept as given, so the bytes are never replaced
+    (ITL-1371). Any other column, an identifier nothing resolves included, is kept
+    exactly as given.
+
+    Args:
+        records: The rows, in their large variants.
+        converter: The type converter of the rows' data context.
+
+    Returns:
+        The rows, with the columns wrapped.
+
+    Raises:
+        LogicalTypeIdentifierError: If a column names a known logical type with
+            metadata or storage that type does not read, naming the column.
+    """
+    for position, field in enumerate(records.schema):
+        if isinstance(field.type, pa.BaseExtensionType):
+            continue
+        declared = declared_keeping_identifier(field, converter)
+        live = declared.type
+        if not isinstance(live, pa.ExtensionType) or live.storage_type != field.type:
+            continue  # kept as given: no logical type, or another identifier's bytes
+        column = live.wrap_array(records.column(position))
+        records = records.set_column(position, declared, column)
+    return records
+
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _one_spiral_operation(
+    method: "Callable[Concatenate[ConnectorArrowDatabase, _P], _R]",
+) -> "Callable[Concatenate[ConnectorArrowDatabase, _P], _R]":
+    """Run a public method as one operation of a writable SpiralDB database.
+
+    One ``SpiralDBTables.operation``: each table name is opened once inside it and its
+    handle reused. Any other
+    connector calls the method as it is.
+    """
+
+    @wraps(method)
+    def wrapped(
+        self: ConnectorArrowDatabase, *args: _P.args, **kwargs: _P.kwargs
+    ) -> _R:
+        if self._spiral_connector is None:  # pyright: ignore[reportPrivateUsage]
+            return method(self, *args, **kwargs)
+        tables = self._spiral  # pyright: ignore[reportPrivateUsage]
+        assert tables is not None
+        with tables.operation():
+            return method(self, *args, **kwargs)
+
+    return wrapped
+
+
+def _spiral_write_call(
+    method: Callable[Concatenate[ConnectorArrowDatabase, _P], _R],
+) -> Callable[Concatenate[ConnectorArrowDatabase, _P], _R]:
+    """Group a direct flush and its retries in one write scope."""
+
+    @wraps(method)
+    def wrapped(
+        self: ConnectorArrowDatabase, *args: _P.args, **kwargs: _P.kwargs
+    ) -> _R:
+        tables = self._spiral  # pyright: ignore[reportPrivateUsage]  # wrapper for this class
+        if tables is None or not self._pending_batches:  # pyright: ignore[reportPrivateUsage]  # wrapper for this class
+            return method(self, *args, **kwargs)
+        with tables.write_scope(), tables.operation():
+            return method(self, *args, **kwargs)
+
+    return wrapped
+
+
 def _alike(parts: list[pa.Table]) -> list[pa.Table]:
     """Stored and queued rows under one schema when they differ only in a column's
     nullability: a store may read a column back ``NOT NULL`` (PostgreSQL's primary
@@ -144,6 +248,13 @@ class ConnectorArrowDatabase:
     on ``flush()``. SQLite and PostgreSQL table names use a readable path hint
     and a digest of the full path. A catalog records the original path.
 
+    A writable SpiralDB database, ``SpiralDBKeyedConnector(..., writable=True)`` (provisional
+    in 0.4.0), is read and written through its database tables (``spiraldb_keyed.tables``):
+    names computed from the full path, identity and manifest in each table's metadata,
+    rows through the database codec. Its writes use a write scope
+    (``spiraldb_keyed.write_scope``). A plain ``SpiralDBKeyedConnector`` refuses every write, as
+    before.
+
     Args:
         connector: A ``DBConnectorProtocol`` implementation providing the
             underlying DB access (connection, type mapping, queries, writes).
@@ -173,6 +284,13 @@ class ConnectorArrowDatabase:
         self._connector = connector
         self._sql_store: SQLStoreConnector | None = (
             connector if isinstance(connector, SQLStoreConnector) else None
+        )
+        # A writable SpiralDB connector; ``None`` for any other (ITL-1840).
+        self._spiral_connector: SpiralDBKeyedConnector | None = (
+            connector
+            if isinstance(connector, SpiralDBKeyedConnector)
+            and connector._writable_tables() is not None  # pyright: ignore[reportPrivateUsage]  # the database's one reader and writer
+            else None
         )
         self.max_hierarchy_depth = max_hierarchy_depth
         self._path_prefix = _path_prefix
@@ -225,6 +343,17 @@ class ConnectorArrowDatabase:
                 connector, self._pending_commits
             )
 
+    @property
+    def _spiral(self) -> SpiralDBTables | None:
+        """The writable SpiralDB database's tables, or ``None`` for any other connector.
+
+        Raises:
+            RuntimeError: If the database's connector has been closed.
+        """
+        if self._spiral_connector is None:
+            return None
+        return self._spiral_connector._writable_tables()  # pyright: ignore[reportPrivateUsage]  # the database's one reader and writer
+
     def _discard_pending_state(self, key: str) -> None:
         """Forget indexes when an entire queued batch is discarded."""
         self._pending_skip_existing.pop(key, None)
@@ -237,6 +366,12 @@ class ConnectorArrowDatabase:
     def _get_record_key(self, record_path: tuple[str, ...]) -> str:
         full_path = self._plain_path(self._path_prefix + record_path)
         if self._sql_store is None:
+            if self._spiral_connector is not None:
+                # A path list_table_paths gives a table of another table format,
+                # then the one path domain of a writable SpiralDB database (its identity
+                # record and manifest apply it too).
+                refuse_other_format_path(full_path)
+                _ = require_store_path_domain(full_path)
             return "/".join(full_path)
         self._validate_path_components(full_path)
         return f"{self._sql_store.get_current_store_schema()}\0{'/'.join(full_path)}"
@@ -261,6 +396,8 @@ class ConnectorArrowDatabase:
 
     def _path_to_table_name(self, record_path: tuple[str, ...]) -> str:
         """Map a full record path to a name the connector can store."""
+        if (tables := self._spiral) is not None:
+            return tables.table_name(self._plain_path(record_path))
         if self._sql_store is not None and record_path:
             return store_table_name(
                 self._plain_path(record_path),
@@ -276,13 +413,19 @@ class ConnectorArrowDatabase:
     def _validate_record_path(self, record_path: tuple[str, ...]) -> None:
         if not record_path:
             raise ValueError("record_path cannot be empty")
-        if len(self._path_prefix) + len(record_path) > self.max_hierarchy_depth:
-            raise ValueError(
-                f"record_path depth {len(record_path)} exceeds maximum "
-                f"{self.max_hierarchy_depth - len(self._path_prefix)} "
-                f"(base_path uses {len(self._path_prefix)} components)"
-            )
+        if self._spiral_connector is not None:
+            refuse_other_format_path(record_path)
         self._validate_path_components(record_path)
+        self.require_storable_path(record_path)
+
+    def require_storable_path(self, record_path: tuple[str, ...]) -> None:
+        """Refuse a record path whose full depth exceeds this database's limit."""
+        full_path = self.base_path + record_path
+        if len(full_path) > self.max_hierarchy_depth:
+            raise ValueError(
+                f"record_path depth {len(full_path)} exceeds maximum "
+                f"{self.max_hierarchy_depth} for {'/'.join(full_path)!r}"
+            )
 
     @staticmethod
     def _validate_path_components(path: tuple[str, ...]) -> None:
@@ -351,6 +494,8 @@ class ConnectorArrowDatabase:
         self, table_name: str, full_path: tuple[str, ...], *, schema: str | None
     ) -> tuple[str | None, str] | None:
         """Return the verified schema and name of a committed table."""
+        if (tables := self._spiral) is not None:
+            return (None, table_name) if tables.has_table(table_name) else None
         if self._sql_store is None:
             if table_name in self._connector.get_table_names():
                 return None, table_name
@@ -367,24 +512,66 @@ class ConnectorArrowDatabase:
         return None
 
     def _get_committed_table(
-        self, record_path: tuple[str, ...], *, schema: str | None
+        self,
+        record_path: tuple[str, ...],
+        *,
+        schema: str | None,
+        columns: Collection[str] | None = None,
+        project_spiral: bool = False,
     ) -> pa.Table | None:
-        """Fetch all committed records for a path from the connector."""
+        """Fetch committed records for a path, with an optional column selection.
+
+        SpiralDB job reads reuse the run's cached whole-table scan. Committed
+        publication metadata reads can project at the service to omit the payload.
+
+        Raises:
+            OrcapodDatabaseReadError: If the table cannot be found or read, on
+                every connector (finding it reads the database too): a lookup that
+                cannot read the stored table fails the run rather than one row
+                (``job.run``'s contract for an unreadable stored table), as
+                ``get_table_schema`` does.
+            SpiralTableCollisionError: If the table under the name is not this
+                path's database table.
+        """
         full_path = self._path_prefix + record_path
         table_name = self._path_to_table_name(full_path)
+        # Outside the ``try``: an invalid path is no table, so its refusal must
+        # not be reported as a stored table that could not be read.
         self._require_table_name(table_name)
-        table = self._find_committed_table(table_name, full_path, schema=schema)
-        if table is None:
-            return None
-        schema, name = table
-        batches = list(
-            self._connector.iter_batches(
-                f"SELECT * FROM {sql_table_identifier(name, schema)}"
-            )
-        )
-        if not batches:
-            return None
-        return pa.Table.from_batches(batches)
+        try:
+            # Finding the table reads the database too (a SpiralDB table's metadata, a
+            # SQL catalog): a failure there is a read error, as in ``get_table_schema``.
+            table = self._find_committed_table(table_name, full_path, schema=schema)
+            if table is None:
+                return None
+            schema, name = table
+            if (tables := self._spiral) is not None:
+                rows = (
+                    tables.scan(name, columns=columns)
+                    if project_spiral and columns is not None
+                    else tables.scan(name)
+                )
+                batches = [
+                    batch if columns is None else batch.select(columns)
+                    for batch in rows
+                ]
+            else:
+                projection = (
+                    "*"
+                    if columns is None
+                    else ", ".join(map(sql_table_identifier, columns))
+                )
+                batches = list(
+                    self._connector.iter_batches(
+                        f"SELECT {projection} FROM {sql_table_identifier(name, schema)}"
+                    )
+                )
+        except (OrcapodDatabaseError, SpiralTableCollisionError):
+            # A table that is not this path's is refused as such, never as unreadable.
+            raise
+        except Exception as exc:
+            raise OrcapodDatabaseReadError(table_name, full_path) from exc
+        return pa.Table.from_batches(batches) if batches else None
 
     def _stored_conflicts(
         self, table: tuple[str | None, str], input_ids: set[bytes]
@@ -392,6 +579,8 @@ class ConnectorArrowDatabase:
         """Return input IDs found in the committed table."""
         schema, name = table
         column = self.RECORD_ID_COLUMN
+        if (tables := self._spiral) is not None:
+            return tables.existing_record_ids(name, input_ids)
         if self._sql_store is not None:
             assert schema is not None
             return self._sql_store.existing_record_ids(
@@ -399,12 +588,32 @@ class ConnectorArrowDatabase:
             )
         return self._connector.existing_record_ids(name, column, input_ids)
 
+    def list_exact_table_paths(
+        self, prefix: tuple[str, ...] = ()
+    ) -> list[tuple[str, ...]]:
+        """List the original paths from the connector's table catalog."""
+        if self._spiral_connector is None and self._sql_store is None:
+            raise TableListingNotSupportedError(
+                f"{type(self._connector).__name__} cannot list exact stored table paths."
+            )
+        return self.list_table_paths(prefix)
+
+    @_one_spiral_operation
     def list_table_paths(self, prefix: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
         """List the paths of the tables stored under ``prefix``.
 
         SQLite and PostgreSQL match the original path components from the
         catalog and pending batches. Other connectors list by sanitized names.
         No record table is read.
+
+        A writable SpiralDB database lists its tables by the paths their identity
+        records hold. A table whose record names another table format is listed with
+        the last component ``"<recorded layout>/<format>"``, which no layout and no
+        database table path can equal (a component never holds ``/``): stale-layout
+        detection reports it as a table of another layout, and opening that path raises
+        ``ValueError`` saying what it is. A partial or unreadable record, or a record of
+        a path whose table has another name, refuses the whole listing
+        (``SpiralTableCollisionError``).
 
         Args:
             prefix: Leading path components, relative to ``self.base_path``.
@@ -413,6 +622,15 @@ class ConnectorArrowDatabase:
             The table paths, relative to ``self.base_path``, sorted.
         """
         full_prefix = self._path_prefix + prefix
+        if (tables := self._spiral) is not None:
+            full_prefix = self._plain_path(full_prefix)
+            pending = [self._record_path_from_key(key) for key in self._pending_batches]
+            return sorted(
+                {
+                    path[len(self._path_prefix) :]
+                    for path in tables.table_paths(full_prefix, pending)
+                }
+            )
         if self._sql_store is not None:
             full_prefix = self._plain_path(full_prefix)
             stem = STORE_TABLE_NAME_PREFIX + table_name_hint(
@@ -456,6 +674,7 @@ class ConnectorArrowDatabase:
                 found.add(prefix + tuple(name[len(stem) + 2 :].split("__")))
         return sorted(found)
 
+    @_one_spiral_operation
     def table_exists(self, record_path: tuple[str, ...]) -> bool:
         """Return ``True`` if a table exists at ``record_path``.
 
@@ -482,6 +701,7 @@ class ConnectorArrowDatabase:
 
     # ── Storable columns ──────────────────────────────────────────────────────
 
+    @_one_spiral_operation
     def get_table_schema(self, record_path: tuple[str, ...]) -> pa.Schema | None:
         """Read the committed or queued schema without fetching rows.
 
@@ -505,6 +725,9 @@ class ConnectorArrowDatabase:
                 pending = self._pending_batches.get(record_key)
                 return None if pending is None else pending.schema
             schema, name = table
+            if (tables := self._spiral) is not None:
+                # As recorded: field and schema metadata included, as a read gives.
+                return tables.arrow_schema(name)
             return pa.schema(
                 pa.field(column.name, column.arrow_type, nullable=column.nullable)
                 for column in self._column_info(name, schema)
@@ -531,12 +754,17 @@ class ConnectorArrowDatabase:
             UnstorableColumnError: For the first column the connector cannot
                 store, naming the connector, the column, its Arrow type and why.
         """
+        tables = self._spiral
         for field in schema:
-            reason = self._connector.unstorable_column_reason(
-                field.name,
-                field.type,
-                primary_key=field.name == self.RECORD_ID_COLUMN,
-            )
+            primary_key = field.name == self.RECORD_ID_COLUMN
+            if tables is not None:
+                reason = tables.unstorable_column_reason(
+                    field.name, field.type, primary_key
+                )
+            else:
+                reason = self._connector.unstorable_column_reason(
+                    field.name, field.type, primary_key=primary_key
+                )
             if reason is not None:
                 raise UnstorableColumnError(
                     database_kind=type(self._connector).__name__,
@@ -593,6 +821,12 @@ class ConnectorArrowDatabase:
 
         return keeps_field_metadata(self._connector)
 
+    def get_publisher_identity(self) -> str | None:
+        """Return the connector's authenticated identity when it exposes one."""
+        if isinstance(self._connector, PublisherIdentityProtocol):
+            return self._connector.get_publisher_identity()
+        return None
+
     def validate_records(self, records: pa.Table) -> None:
         """Raise ``ValueError`` if the connector could not store ``records`` as given.
 
@@ -601,8 +835,12 @@ class ConnectorArrowDatabase:
         Args:
             records: The rows (any number, none included) to check.
         """
+        if (tables := self._spiral) is not None:
+            tables.validate(records, None)
+            return
         self._connector.validate_records(records)
 
+    @_one_spiral_operation
     def add_records(
         self,
         record_path: tuple[str, ...],
@@ -652,9 +890,45 @@ class ConnectorArrowDatabase:
         table_name = self._path_to_table_name(full_path)
         self._require_table_name(table_name)
         records = normalize_table_to_large_types(records, keep_null=True)
-        self._connector.validate_records(records)
+        # The schemas a writable SpiralDB database holds for the table, as recorded.
+        recorded: list[pa.Schema] = []
+        if (tables := self._spiral) is not None:
+            from orcapod.contexts import resolve_context
+
+            # The identifier bytes as given, against those held as recorded, before
+            # any form is converted (ITL-1371).
+            recorded = self._recorded_schemas(record_path)
+            self._refuse_changed_columns(
+                record_path,
+                storage_form_schema(records.schema),
+                recorded,
+                identity_only=True,
+            )
+            # A logical type given in its storage form is the same column as one given
+            # live: buffered and stored in one form, resolved under the rows' own data
+            # context. That context is checked against the one the table records,
+            # before the rows are buffered.
+            converter = resolve_context(tables.data_context(records)).type_converter
+            records = _with_live_logical_types(
+                records,
+                cast("LogicalTypeConverterProtocol", cast(object, converter)),
+            )
+            tables.validate(records, table_name)
+        else:
+            self._connector.validate_records(records)
 
         record_key = self._get_record_key(record_path)
+        if tables is not None:
+            # One data context per database table, as its write requires: rows of
+            # another one than those pending for the table are refused here, never
+            # buffered.
+            pending = self._pending_batches.get(record_key)
+            if pending is not None:
+                from orcapod.contexts.stored import require_same_data_context
+
+                require_same_data_context(
+                    tables.data_context(records), tables.data_context(pending)
+                )
         committed_table = None
         pending_owner_key: tuple[str, str] | None = None
         if self._sql_store is not None:
@@ -675,10 +949,21 @@ class ConnectorArrowDatabase:
         # A column of another logical type is refused first, on the raw identifier
         # bytes, before the reorder compares types (ITL-1371).
         # The held schemas are gathered once for both checks (one table listing).
-        held = self._held_schemas(record_path)
-        self._refuse_changed_columns(record_path, records, held, identity_only=True)
-        records = in_held_column_order(records, self._held_column_order(record_path))
-        self._refuse_changed_columns(record_path, records, held)
+        if tables is not None:
+            # Compared as recorded: every logical type in its storage form.
+            records = in_held_column_order(
+                records, self._held_column_order(record_path)
+            )
+            self._refuse_changed_columns(
+                record_path, storage_form_schema(records.schema), recorded
+            )
+        else:
+            held = self._held_schemas(record_path)
+            self._refuse_changed_columns(record_path, records, held, identity_only=True)
+            records = in_held_column_order(
+                records, self._held_column_order(record_path)
+            )
+            self._refuse_changed_columns(record_path, records, held)
 
         records = self._deduplicate_within_table(records)
         input_ids = set(cast(list[bytes], records[self.RECORD_ID_COLUMN].to_pylist()))
@@ -770,6 +1055,8 @@ class ConnectorArrowDatabase:
 
     def _column_info(self, table_name: str, schema: str | None) -> list[ColumnInfo]:
         """Inspect the relation selected by the catalog when a schema was verified."""
+        if (tables := self._spiral) is not None:
+            return tables.column_info(table_name)
         if self._sql_store is not None:
             return self._sql_store.get_column_info(table_name, schema=schema)
         return self._connector.get_column_info(table_name)
@@ -815,10 +1102,34 @@ class ConnectorArrowDatabase:
             held.append(stored)
         return held
 
+    def _recorded_schemas(self, record_path: tuple[str, ...]) -> list[pa.Schema]:
+        """The schemas a writable SpiralDB database holds for a table, as recorded: the
+        pending batch's and the stored manifest's, every logical type in its storage
+        form with the identifier bytes it was given with (``_with_live_logical_types``
+        never replaces them). For the identifier check, before any form is converted.
+
+        Args:
+            record_path: The table's path, relative to ``base_path``.
+
+        Returns:
+            The schemas, pending first.
+        """
+        tables = self._spiral
+        assert tables is not None
+        held: list[pa.Schema] = []
+        record_key = self._get_record_key(record_path)
+        pending = self._pending_batches.get(record_key)
+        if pending is not None:
+            held.append(storage_form_schema(pending.schema))
+        table_name = self._path_to_table_name(self._path_prefix + record_path)
+        if tables.has_table(table_name):
+            held.append(tables.recorded_schema(table_name))
+        return held
+
     def _refuse_changed_columns(
         self,
         record_path: tuple[str, ...],
-        records: pa.Table,
+        records: pa.Table | pa.Schema,
         held: list[pa.Schema] | None,
         *,
         identity_only: bool = False,
@@ -844,7 +1155,8 @@ class ConnectorArrowDatabase:
         # A column of another logical type would read back as the held one (ITL-1371).
         changed = first_logical_identity_change(held, records)
         if changed is None and not identity_only:
-            changed = first_changed_column(held, records.schema)
+            schema = records if isinstance(records, pa.Schema) else records.schema
+            changed = first_changed_column(held, schema)
         if changed is not None:
             raise InputValidationError(
                 f"Cannot append to the table at {record_path!r}: column "
@@ -857,8 +1169,10 @@ class ConnectorArrowDatabase:
         """The schema a read of the stored table gives, its field metadata included.
 
         Read without rows from a connector that offers ``get_arrow_schema``
-        (``SpiralDBConnector``); from any other, the schema of its first batch.
+        (``SpiralDBKeyedConnector``); from any other, the schema of its first batch.
         """
+        if (tables := self._spiral) is not None:
+            return tables.arrow_schema(table_name)
         get_arrow_schema = getattr(self._connector, "get_arrow_schema", None)
         if callable(get_arrow_schema):
             return cast("pa.Schema", get_arrow_schema(table_name))
@@ -917,7 +1231,9 @@ class ConnectorArrowDatabase:
         """Return a commit dependency for a buffered result, or verify it is stored."""
         key = self._get_record_key(record_path)
         if record_id in self._pending_record_ids.get(key, ()):
-            return self._pending_commits.attempt(key)
+            # Each result its own attempt: ``flush_result_batch_in_order`` can commit
+            # a batch's results one at a time and release only their records.
+            return self._pending_commits.attempt(key, record_id)
         if self.get_record_by_id(record_path, record_id) is None:
             raise ValueError("The referenced result is neither stored nor pending.")
         return None
@@ -945,6 +1261,7 @@ class ConnectorArrowDatabase:
             self._get_record_key(record_path), check
         )
 
+    @_spiral_write_call
     def flush(self) -> None:
         """Insert all ready batches into the connector."""
         for record_key in list(self._pending_batches):
@@ -959,12 +1276,58 @@ class ConnectorArrowDatabase:
         """Commit a durable result table even if no pipeline records are stored."""
         self.flush_batch(record_path)
 
+    @_spiral_write_call
     def flush_batch(self, record_path: tuple[str, ...]) -> None:
         """Commit one table's ready records."""
         self._flush_by_key(self._get_record_key(record_path))
 
-    def _flush_by_key(self, record_key: str) -> None:
-        """Commit the ready records at a key shared by all views."""
+    @_spiral_write_call
+    def flush_batch_in_order(self, record_path: tuple[str, ...]) -> None:
+        """Commit ready pipeline records, retrying a failed append in row order."""
+        self._flush_by_key(self._get_record_key(record_path), in_order=True)
+
+    @_spiral_write_call
+    def flush_result_batch_in_order(
+        self, record_path: tuple[str, ...], *, publish_records: bool
+    ) -> None:
+        """Commit a result table's ready records, retrying a failed SpiralDB append
+        one row at a time, in order, up to the first row that fails.
+
+        A node run that batches its commits (``node_run.batch_node_commits``) uses
+        this for its result tables, so a permanent failure keeps the results before
+        the failing row durable, and their records publishable, as a node committing
+        after every row does. The failing row's and every later row's records are
+        withdrawn. A write of one row reads the keys the table holds again, so a
+        row the failed batch stored after all is never written twice.
+
+        For a definite failure, the durable rows are those a node committing after
+        every row keeps. After an ambiguous reply, every row before the first
+        failing row is published, including a row the service had already accepted
+        (the retry finds it stored and does not append it again). Only a row the
+        service accepted beyond that prefix, from the failing row on, can stay
+        stored with no pipeline record pointing to it, which is harmless: results
+        are a cache keyed by input hash, a later run reuses it, and no pipeline
+        record dangles.
+
+        Args:
+            record_path: The result table's path.
+            publish_records: As for ``flush_result_batch`` (this store publishes
+                every committed result).
+
+        Raises:
+            Exception: The first failing row's error, with the batch's error as a
+                note, or the original error if the batch failed before an append.
+        """
+        self._flush_by_key(self._get_record_key(record_path), in_order=True)
+
+    def _flush_by_key(self, record_key: str, *, in_order: bool = False) -> None:
+        """Commit the ready records at a key shared by all views.
+
+        Args:
+            record_key: The table's record key.
+            in_order: After a failed SpiralDB append, write the rows one at a time
+                (``flush_result_batch_in_order``).
+        """
         queued_schema = self._schema_from_record_key(record_key)
         if self._sql_store is not None:
             active_schema = self._sql_store.get_current_store_schema()
@@ -978,50 +1341,137 @@ class ConnectorArrowDatabase:
         if ready is None:
             return
         pending, ids = ready
-        skip_duplicates = self._pending_skip_existing.get(record_key, False)
+        append_failed = False
+
+        def note_append_failure() -> None:
+            nonlocal append_failed
+            append_failed = True
+
         try:
-            record_path = self._record_path_from_key(record_key)
-            table_name = self._path_to_table_name(record_path)
-            self._require_table_name(table_name)
-            if self._sql_store is None:
-                transaction = nullcontext(
-                    (None, table_name in self._connector.get_table_names())
-                )
-            else:
-                assert queued_schema is not None
-                transaction = self._sql_store.store_table_transaction(
-                    table_name,
-                    store_table_path_json(record_path).decode(),
-                    schema=queued_schema,
-                )
-            with transaction as (schema, table_exists):
-                self._write_ready_batch(
-                    record_key,
-                    table_name,
-                    pending,
-                    skip_duplicates,
-                    table_exists,
-                    schema,
-                )
+            self._write_pending(
+                record_key,
+                pending,
+                queued_schema,
+                on_append_error=note_append_failure if in_order else None,
+            )
+        except Exception as batch_error:
+            if not append_failed or pending.num_rows < 2:
+                self._pending_commits.fail_batch(record_key, pending, ids)
+                raise
+            # Raises, having failed the rows from the first failing one on.
+            self._write_rows_in_order(
+                record_key, pending, ids, queued_schema, batch_error
+            )
+            self._committed(record_key, ids)
         except BaseException:
             self._pending_commits.fail_batch(record_key, pending, ids)
             raise
         else:
-            self._pending_commits.forget(record_key, ids)
-            self._pending_commits.finish(record_key, committed=True)
-            if self._receipt_peers is not None:
-                with _receipt_queue_lock:
-                    peers = tuple(self._receipt_peers.items())
-                for peer, connector in peers:
-                    if peer is not self._pending_commits:
-                        peer.note_peer_receipts(
-                            record_key,
-                            ids,
-                            same_connection=connector is self._connector,
-                        )
+            self._committed(record_key, ids)
         finally:
             if record_key not in self._pending_batches:
                 self._discard_pending_state(record_key)
+
+    def _committed(self, record_key: str, ids: set[bytes]) -> None:
+        """Release committed rows' dependents and tell the receipt peers."""
+        self._pending_commits.forget(record_key, ids)
+        self._pending_commits.finish(
+            record_key,
+            committed=True,
+            ids=ids if record_key in self._pending_batches else None,
+        )
+        if self._receipt_peers is not None:
+            with _receipt_queue_lock:
+                peers = tuple(self._receipt_peers.items())
+            for peer, connector in peers:
+                if peer is not self._pending_commits:
+                    peer.note_peer_receipts(
+                        record_key,
+                        ids,
+                        same_connection=connector is self._connector,
+                    )
+
+    def _write_pending(
+        self,
+        record_key: str,
+        pending: pa.Table,
+        queued_schema: str | None,
+        *,
+        on_append_error: Callable[[], None] | None = None,
+    ) -> None:
+        """Write rows taken from a table's queue, in the table's transaction."""
+        skip_duplicates = self._pending_skip_existing.get(record_key, False)
+        record_path = self._record_path_from_key(record_key)
+        table_name = self._path_to_table_name(record_path)
+        self._require_table_name(table_name)
+        if (tables := self._spiral) is not None:
+            transaction = nullcontext((None, tables.has_table(table_name)))
+        elif self._sql_store is None:
+            transaction = nullcontext(
+                (None, table_name in self._connector.get_table_names())
+            )
+        else:
+            assert queued_schema is not None
+            transaction = self._sql_store.store_table_transaction(
+                table_name,
+                store_table_path_json(record_path).decode(),
+                schema=queued_schema,
+            )
+        with transaction as (schema, table_exists):
+            self._write_ready_batch(
+                record_key,
+                table_name,
+                pending,
+                skip_duplicates,
+                table_exists,
+                schema,
+                on_append_error=on_append_error,
+            )
+
+    def _write_rows_in_order(
+        self,
+        record_key: str,
+        pending: pa.Table,
+        ids: set[bytes],
+        queued_schema: str | None,
+        batch_error: Exception,
+    ) -> None:
+        """Write a failed batch's rows one at a time, in order, up to the first that
+        fails (``flush_result_batch_in_order``); release each committed row's records.
+
+        Args:
+            record_key: The table's record key.
+            pending: The rows the failed write held.
+            ids: Their record ids.
+            queued_schema: The store schema they were queued under.
+            batch_error: The failed write's error.
+
+        Raises:
+            BaseException: The first failing row's error, noted with the batch error's type;
+                the rows from it on are failed as the batch would have been.
+        """
+        row_ids = cast("list[bytes]", pending[self.RECORD_ID_COLUMN].to_pylist())
+        for position, record_id in enumerate(row_ids):
+            try:
+                self._write_pending(
+                    record_key, pending.slice(position, 1), queued_schema
+                )
+            except BaseException as row_error:
+                self._pending_commits.fail_batch(
+                    record_key,
+                    pending.slice(position),
+                    ids.difference(row_ids[:position]),
+                )
+                row_error.add_note(
+                    f"Writing the {pending.num_rows} rows as one batch failed first "
+                    f"({type(batch_error).__name__}). The "
+                    f"{position} rows before this one were written one at a time."
+                )
+                raise
+            self._pending_commits.forget(
+                record_key, {record_id}, keep_schema_check=True
+            )
+            self._pending_commits.finish(record_key, committed=True, ids={record_id})
 
     def _write_ready_batch(
         self,
@@ -1031,16 +1481,44 @@ class ConnectorArrowDatabase:
         skip_duplicates: bool,
         table_exists: bool,
         schema: str | None,
+        *,
+        on_append_error: Callable[[], None] | None,
     ) -> None:
         """Check the current schema and write the ready rows."""
+        tables = self._spiral
+        if tables is not None:
+            # The rows against the table as it is now: it may have been made since
+            # they were buffered, recording another data context or other identifiers
+            # (compared as recorded, before any form is converted: ITL-1371).
+            tables.validate(pending, table_name)
+            if table_exists:
+                self._refuse_changed_columns(
+                    self._record_path_from_key(record_key),
+                    storage_form_schema(pending.schema),
+                    [tables.recorded_schema(table_name)],
+                )
         columns = _arrow_schema_to_column_infos(pending.schema)
         # Look up the held schema inside the write transaction (ITL-1367).
         existing = self._stored_columns(table_name, schema) if table_exists else None
         check = self._pending_commits.schema_check(record_key)
         if check is not None:
-            check(pending.schema if existing is None else pa.schema(existing))
+            if existing is None:
+                schema_now = pending.schema
+            elif tables is not None:
+                # As recorded: field and schema metadata included, as
+                # ``get_table_schema`` gives it.
+                schema_now = tables.arrow_schema(table_name)
+            else:
+                schema_now = pa.schema(existing)
+            if tables is None:
+                check(schema_now)
+            else:
+                # The caller's check runs outside this operation. Its public calls
+                # and the following write each open a fresh snapshot.
+                with tables.outside_operation():
+                    check(schema_now)
         if existing is not None:
-            if self.keeps_field_metadata:
+            if self.keeps_field_metadata and tables is None:
                 # A different handle may have created the table after this batch
                 # was queued. The connector's ColumnInfo omits field metadata.
                 held = self._read_stored_schema(table_name, schema)
@@ -1074,7 +1552,10 @@ class ConnectorArrowDatabase:
 
         # Another writer can commit an ID after it was checked at add time.
         # Use the connector's atomic insert-if-missing for both modes.
-        if self._sql_store is None:
+        if tables is not None:
+            # Write only keys that are absent from the scope's key index.
+            tables.write(table_name, pending, on_append_error=on_append_error)
+        elif self._sql_store is None:
             self._connector.create_table_if_not_exists(
                 table_name, columns, pk_column=self.RECORD_ID_COLUMN
             )
@@ -1109,12 +1590,113 @@ class ConnectorArrowDatabase:
 
     # ── Read methods ──────────────────────────────────────────────────────────
 
+    @_one_spiral_operation
+    def spiral_records_match_context(
+        self, record_path: tuple[str, ...], current: str
+    ) -> bool:
+        """Whether a writable SpiralDB path has no rows of another data context."""
+        tables = self._spiral
+        if tables is None:
+            return False
+        full_path = self._path_prefix + record_path
+        name = self._path_to_table_name(full_path)
+        self._require_table_name(name)
+        try:
+            stored = tables.recorded_data_context(name)
+        except (OrcapodDatabaseError, SpiralTableCollisionError):
+            raise
+        except Exception as exc:
+            raise OrcapodDatabaseReadError(name, full_path) from exc
+        pending = self._pending_batches.get(self._get_record_key(record_path))
+        return (stored is None or stored == current) and (
+            pending is None or tables.data_context(pending) == current
+        )
+
+    @property
+    def spiral_writable(self) -> bool:
+        """Whether this database uses writable SpiralDB scopes."""
+        return self._spiral_connector is not None
+
+    def spiral_write_scope(self) -> AbstractContextManager[None]:
+        """Use this writable database's run scope or open a direct one."""
+        tables = self._spiral
+        return (
+            tables.write_scope(invocation=True) if tables is not None else nullcontext()
+        )
+
+    def spiral_acquire_write_lock(self) -> None:
+        """Acquire the active write scope's lock for this writable SpiralDB database."""
+        if (tables := self._spiral) is not None:
+            tables.acquire_write_lock()
+
+    def spiral_completion_lookup(
+        self, record_path: tuple[str, ...]
+    ) -> Callable[[bytes], bool] | None:
+        """Create a completion lookup for one execution of a side-effect node.
+
+        Each lookup consults this database's pending receipts, then the committed
+        receipts as the run's shared key index has them. Every connector of the
+        dataset in the run's scope updates that index as it commits, so a receipt
+        committed during the execution, by any of them, is seen at once. Without a
+        write scope the committed ids are read once, at the
+        first lookup that needs them.
+
+        Args:
+            record_path: The invocation log's path.
+
+        Returns:
+            An existence lookup for a writable SpiralDB log, or None for other stores.
+        """
+        tables = self._spiral
+        if tables is None:
+            return None
+        record_key = self._get_record_key(record_path)
+        full_path = self._path_prefix + record_path
+        stored_ids: set[bytes] | None = None
+
+        def committed(record_id: bytes) -> bool:
+            nonlocal stored_ids
+            table_name = self._path_to_table_name(full_path)
+            self._require_table_name(table_name)
+            try:
+                held = tables.holds_record_id(table_name, record_id)
+            except (OrcapodDatabaseError, SpiralTableCollisionError):
+                raise
+            except Exception as exc:
+                raise OrcapodDatabaseReadError(table_name, full_path) from exc
+            if held is not None:
+                return held
+            if stored_ids is None:
+                with tables.operation():
+                    table = self._get_committed_table(record_path, schema=None)
+                stored_ids = (
+                    set()
+                    if table is None
+                    else set(
+                        cast("list[bytes]", table[self.RECORD_ID_COLUMN].to_pylist())
+                    )
+                )
+            return record_id in stored_ids
+
+        def completed(record_id: bytes) -> bool:
+            if record_id in self._pending_record_ids.get(record_key, ()):
+                return True
+            if committed(record_id):
+                report_records(record_key, added=set(), durable={record_id})
+                return True
+            return False
+
+        return completed
+
+    @_one_spiral_operation
     def get_record_by_id(
         self,
         record_path: tuple[str, ...],
         record_id: str | bytes,
         record_id_column: str | None = None,
         flush: bool = False,
+        *,
+        committed_only: bool = False,
     ) -> pa.Table | None:
         if flush:
             self.flush()
@@ -1123,7 +1705,9 @@ class ConnectorArrowDatabase:
         schema = self._schema_from_record_key(record_key)
 
         # Check pending first
-        if record_id in self._pending_record_ids.get(record_key, set()):
+        if not committed_only and record_id in self._pending_record_ids.get(
+            record_key, set()
+        ):
             pending = self._pending_batches[record_key]
             filtered = pending.filter(pc.field(self.RECORD_ID_COLUMN) == record_id)
             if filtered.num_rows > 0:
@@ -1158,6 +1742,7 @@ class ConnectorArrowDatabase:
         report_records(record_key, added=set(), durable={record_id})
         return self._handle_record_id_column(filtered, record_id_column)
 
+    @_one_spiral_operation
     def get_all_records(
         self,
         record_path: tuple[str, ...],
@@ -1189,6 +1774,20 @@ class ConnectorArrowDatabase:
         table = parts[0] if len(parts) == 1 else pa.concat_tables(_alike(parts))
         return self._handle_record_id_column(table, record_id_column)
 
+    @_one_spiral_operation
+    def get_committed_records(
+        self, record_path: tuple[str, ...], record_id_column: str | None = None
+    ) -> pa.Table | None:
+        """Return committed records without reading the pending batch."""
+        key = self._get_record_key(record_path)
+        table = self._get_committed_table(
+            record_path, schema=self._schema_from_record_key(key)
+        )
+        if table is None or table.num_rows == 0:
+            return None
+        return self._handle_record_id_column(table, record_id_column)
+
+    @_one_spiral_operation
     def get_records_by_ids(
         self,
         record_path: tuple[str, ...],
@@ -1213,25 +1812,52 @@ class ConnectorArrowDatabase:
             return None
         return self._handle_record_id_column(filtered, record_id_column)
 
+    @_one_spiral_operation
     def get_records_with_column_value(
         self,
         record_path: tuple[str, ...],
         column_values: Collection[tuple[str, Any]] | Mapping[str, Any],
         record_id_column: str | None = None,
         flush: bool = False,
+        *,
+        columns: Collection[str] | None = None,
+        committed_only: bool = False,
     ) -> pa.Table | None:
         if flush:
             self.flush()
-        all_records = self.get_all_records(
-            record_path, record_id_column=self.RECORD_ID_COLUMN
+        pairs = (
+            list(cast(Mapping[str, Any], column_values).items())
+            if isinstance(column_values, Mapping)
+            else list(cast(Collection[tuple[str, Any]], column_values))
         )
+
+        if columns is None:
+            read_records = (
+                self.get_committed_records if committed_only else self.get_all_records
+            )
+            all_records = read_records(
+                record_path, record_id_column=self.RECORD_ID_COLUMN
+            )
+        else:
+            # Keep the requested and predicate columns for readback and filtering.
+            required = list(dict.fromkeys([*columns, self.RECORD_ID_COLUMN]))
+            required.extend(name for name, _ in pairs if name not in required)
+            key = self._get_record_key(record_path)
+            committed = self._get_committed_table(
+                record_path,
+                schema=self._schema_from_record_key(key),
+                columns=required,
+                project_spiral=committed_only,
+            )
+            pending = None if committed_only else self._pending_batches.get(key)
+            parts = [
+                part.select(required)
+                for part in (committed, pending)
+                if part is not None and part.num_rows
+            ]
+            all_records = pa.concat_tables(_alike(parts)) if parts else None
         if all_records is None:
             return None
-
-        if isinstance(column_values, Mapping):
-            pairs = list(column_values.items())
-        else:
-            pairs = cast(list[tuple[str, Any]], list(column_values))
 
         expr = None
         for col, val in pairs:
@@ -1241,6 +1867,8 @@ class ConnectorArrowDatabase:
         filtered = all_records.filter(expr)
         if filtered.num_rows == 0:
             return None
+        if columns is not None:
+            filtered = filtered.select([*columns, self.RECORD_ID_COLUMN])
         return self._handle_record_id_column(filtered, record_id_column)
 
     # ── Config ────────────────────────────────────────────────────────────────

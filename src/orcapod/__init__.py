@@ -33,7 +33,15 @@ from .side_effects import (
     tap_pod,
 )
 from .core.nodes.source_node import SourceNode
-from .pipeline import Pipeline, PipelineJob
+from .core.sources.discovery import discover_function_results
+from .pipeline import (
+    Pipeline,
+    PipelineJob,
+    PipelinePublication,
+    PipelinePublicationConflictError,
+    PipelineRepository,
+    SourceOnlyPipelineJob,
+)
 
 # Subpackage re-exports for clean public API
 from . import databases  # noqa: F401
@@ -98,6 +106,11 @@ __all__ = [
     "side_effect_function_pod",
     "Pipeline",
     "PipelineJob",
+    "PipelinePublication",
+    "PipelinePublicationConflictError",
+    "PipelineRepository",
+    "SourceOnlyPipelineJob",
+    "discover_function_results",
     "SourceNode",
     "databases",
     "nodes",

@@ -60,6 +60,8 @@ These exceptions and warnings report problems identifying, binding, or reading s
 
 ::: orcapod.errors.CachedSourceIdMismatchError
 
+::: orcapod.errors.CachedSourceChangedRowError
+
 ::: orcapod.errors.SourceSlotNameCollisionError
 
 ## Pipeline execution
@@ -67,6 +69,8 @@ These exceptions and warnings report problems identifying, binding, or reading s
 These exceptions and warnings report problems running pipelines, processing rows, or tracing results.
 
 ::: orcapod.errors.PipelineJobRequiredError
+
+::: orcapod.errors.UndefinedGraphMembershipError
 
 ::: orcapod.errors.DataFunctionUnavailableError
 
@@ -128,9 +132,13 @@ These exceptions and warnings report storage, schema, and connector problems.
 
 ::: orcapod.errors.NullabilityRecordMismatchError
 
+::: orcapod.errors.SpiralDBWritePermissionError
+
 ::: orcapod.errors.SpiralDBWriteNotSupportedError
 
 ::: orcapod.errors.SpiralDBObserverNotSupportedError
+
+::: orcapod.errors.SpiralDBScopeOpenError
 
 ::: orcapod.errors.SpiralDBSignInError
 

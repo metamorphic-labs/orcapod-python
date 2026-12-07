@@ -48,7 +48,7 @@ from orcapod.errors import PolarsFilterWarning, UpstreamFailedError
 from orcapod.protocols.core_protocols import StreamProtocol
 from tests.test_core.operators.test_async_sync_equivalence import (
     AFTER_OPERATOR_CASES,
-    CASES,
+    PROFILE_CASES,
     Case,
     _zero_row_cases,
     source_a,
@@ -187,7 +187,9 @@ def assert_equals_sync(case: Case, sizes: tuple[int, ...] | None) -> None:
 
 
 @pytest.mark.parametrize("layout", list(LAYOUTS))
-@pytest.mark.parametrize("case", CASES, ids=[case.label for case in CASES])
+@pytest.mark.parametrize(
+    "case", PROFILE_CASES, ids=[case.label for case in PROFILE_CASES]
+)
 def test_the_channel_result_is_the_sync_result(case: Case, layout: str) -> None:
     """Every operator, every way its input's record batches are cut."""
     assert_equals_sync(case, LAYOUTS[layout])
@@ -241,7 +243,7 @@ def test_inputs_with_no_rows_give_the_typed_zero_row_result(case: Case) -> None:
 
 def test_every_operator_is_in_the_matrix() -> None:
     """A new operator fails here until the matrix has a case for it."""
-    covered = {type(case.make_op()).__name__ for case in CASES}
+    covered = {type(case.make_op()).__name__ for case in PROFILE_CASES}
     exported = {
         name
         for name in operators.__all__
@@ -286,7 +288,11 @@ def _row_by_row_cases() -> list[Case]:
     (ITL-1296, tested in test_polars_filter_warning.py) is ignored for this block."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", PolarsFilterWarning)
-        return [case for case in CASES if type(case.make_op()).__name__ in ROW_BY_ROW]
+        return [
+            case
+            for case in PROFILE_CASES
+            if type(case.make_op()).__name__ in ROW_BY_ROW
+        ]
 
 
 @pytest.mark.parametrize("case", _row_by_row_cases(), ids=lambda case: case.label)
@@ -465,7 +471,7 @@ def test_a_barrier_operator_sees_its_input_as_a_job_gives_it(label: str) -> None
 
 def test_batch_takes_nullable_token_fields_across_arrivals() -> None:
     """``AddTags`` sends nullable token fields in batches with and without nulls."""
-    raw = ArrowTableStream(
+    raw = ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "k": pa.array([1, 2, 3, 4], pa.int64()),
@@ -556,7 +562,7 @@ def test_a_meta_column_does_not_travel() -> None:
     """A raw stream with a meta column: neither it nor a source-info column of it is
     in the record batches or in the stream rebuilt from them, as in the table built
     from the stream's rows."""
-    raw = ArrowTableStream(
+    raw = ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "k": pa.array([1, 2], pa.int64()),
@@ -649,7 +655,7 @@ def test_empty_source_info_lists_keep_their_columns_type(layout: str) -> None:
     lists: the channel's result equals the job's sync path, and both keep the column's
     two list levels. The pipeline determines a token column's type; it is never taken
     from the tokens, which here show one level only (ITL-1491)."""
-    raw = ArrowTableStream(
+    raw = ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "k": pa.array([1, 2], pa.int64()),

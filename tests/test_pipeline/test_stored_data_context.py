@@ -39,6 +39,7 @@ from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.operators import SelectDataColumns
 from orcapod.core.sources.cached_source import CachedSource
+from orcapod.core.sources.derived_source import DerivedSource
 from orcapod.core.streams import ArrowTableStream
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.errors import (
@@ -1242,7 +1243,9 @@ def _other_context_stream(column: str = "x") -> ArrowTableStream:
         {"k": ["a", "b"], column: [1, 2], "_context_key": [OTHER, OTHER]},
         schema=schema,
     )
-    return ArrowTableStream(table, tag_columns=["k"], data_context=OTHER)
+    return ArrowTableStream._from_derived_table(
+        table, tag_columns=["k"], data_context=OTHER
+    )
 
 
 def _assert_names_both_contexts(error: InputValidationError) -> None:
@@ -1309,8 +1312,9 @@ class TestInputOfAnotherDataContext:
 
         assert node.head(10).status is ViewStatus.NOT_COMPUTED
         assert node.as_table().num_rows == 0
-        stored = node.as_source().as_table().to_pylist()
-        assert sorted(row["double"] for row in stored) == [2, 4]
+        stored = node.get_all_records()
+        assert stored is not None
+        assert sorted(row["double"] for row in stored.to_pylist()) == [2, 4]
 
     def test_add_pipeline_record_refuses_an_input_of_another_data_context(
         self, store: Store
@@ -1486,6 +1490,35 @@ class TestInputOfAnotherDataContext:
         assert stored_data_contexts(reopened(store), table_path(store, "sdb_v2")) == {
             OTHER: 2
         }
+
+    @pytest.mark.filterwarnings("ignore::orcapod.errors.ProvisionalHashWarning")
+    @pytest.mark.parametrize(
+        "copies", [None, {"k": "k_copy"}], ids=["plain", "tag-copy"]
+    )
+    def test_direct_derived_source_inherits_its_origins_data_context(
+        self, copies: dict[str, str] | None
+    ) -> None:
+        """Both direct constructor forms keep the stored origin's data context."""
+        store = InMemoryArrowDatabase()
+        origin = FunctionJobNode(
+            function_pod=FunctionPod.from_fn(
+                _triple, output_keys="tripled", data_context=OTHER
+            ),
+            input_stream=DictSource(
+                ROWS, tag_columns=["k"], tag_only_columns=True, data_context=OTHER
+            ),
+            pipeline_database=store,
+            result_database=store,
+        )
+        _ = origin.run()
+
+        source = DerivedSource(origin, source_id="derived", tags_as_data=copies)
+        assert origin.data_context_key == OTHER
+        assert source.data_context_key == OTHER
+        assert [data.data_context_key for _, data in source.iter_data()] == [
+            OTHER,
+            OTHER,
+        ]
 
     def test_cached_source_raises_and_writes_nothing(self, store: Store):
         """A cached source of ``CURRENT`` over a source of ``OTHER`` raises on read."""

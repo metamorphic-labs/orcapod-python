@@ -5,11 +5,15 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from importlib import import_module
+from inspect import getdoc
 from pathlib import Path
 from typing import cast
 
 import griffe
+import pytest
 from griffe import Alias, Module, Object
+
+from orcapod.databases import SpiralDatabase
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PUBLIC_MODULES = (
@@ -140,3 +144,23 @@ def test_public_exports_have_api_reference_entries() -> None:
     assert not missing, (
         "Add API reference entries or reasoned exclusions for:\n" + "\n".join(missing)
     )
+
+
+@pytest.mark.parametrize(
+    "module_name",
+    [
+        "orcapod.databases.spiraldb_keyed.connector",
+        "orcapod.databases.connector_arrow_database",
+    ],
+)
+def test_database_module_examples_use_google_style(module_name: str) -> None:
+    docstring = getdoc(import_module(module_name))
+    assert docstring is not None
+    assert "Examples:" in docstring.splitlines()
+    assert "Example::" not in docstring
+
+
+def test_spiral_database_documents_connector_options() -> None:
+    docstring = getdoc(SpiralDatabase)
+    assert docstring is not None
+    assert "    **connector_options:" in docstring

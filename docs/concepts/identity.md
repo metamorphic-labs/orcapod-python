@@ -18,9 +18,11 @@ slot, the slot name is `<label>:<content hash hex>`, so a rebind of the upgraded
 needs the new name after the content-hash switch (ITL-1700 tracks content-independent
 slot names).
 
-Most sources use their schema, `source_id` and key columns in their identity (the
-`record_id_columns` that name its rows, or none when rows are named by position). What the
-`source_id` is depends on how the source was created:
+A root source's base identity is `(full source id, Arrow schema identity, key columns)`.
+The full ID includes the source kind and implementation version. The key columns are the
+resolved `record_id_columns`, with an empty tuple for rows named by position. Some sources
+extend the base recipe with their own options. How the source was created determines its
+name:
 
 - If you do not pass `source_id`, an in-memory source such as `DictSource` or
   `ArrowTableSource` derives it from the data, so two sources with different rows have
@@ -28,11 +30,9 @@ Most sources use their schema, `source_id` and key columns in their identity (th
 - File- and table-backed sources default to a name derived from their location (the file
   path for `CSVSource`, the table folder's path or URI for `DeltaTableSource`), not from the
   rows.
-- If you pass `source_id` yourself, you are naming the source. The kind is part of the
-  canonical ID. For sources whose identity uses only the ID, schema and key columns,
-  matching those fields gives the same content hash even when the rows differ.
-  `DerivedSource(tags_as_data=...)` also hashes the tag-copy mapping. A derived source
-  without tag copies takes its identity from the producing node's content hash.
+- If you pass `source_id` yourself, you are naming the source: two sources with the same
+  full ID, Arrow schema identity, key columns and any source-specific identity options have
+  the same content hash even when their rows differ.
   A pipeline or job registers one source object per content hash at capture, binding,
   loading and execution.
   See [source consistency](sources.md#source-ids-name-the-kind-that-reads-the-data).

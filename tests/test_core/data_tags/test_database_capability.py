@@ -20,14 +20,14 @@ import pytest
 
 import orcapod as op
 from orcapod.contexts import resolve_context
-from orcapod.core.operators import Join
 from orcapod.core.data_tags import mark_data_tags
+from orcapod.core.operators import Join
 from orcapod.databases import (
     ConnectorArrowDatabase,
     DeltaTableDatabase,
     InMemoryArrowDatabase,
     NoOpArrowDatabase,
-    SpiralDBConnector,
+    SpiralDBKeyedConnector,
 )
 from orcapod.databases.extension_aware_database import ExtensionAwareDatabase
 from orcapod.databases.sqlite_connector import SQLiteConnector
@@ -111,7 +111,7 @@ def _source() -> op.sources.DictSource:
 
 def test_each_database_states_the_capability(tmp_path: Path, spiral: None) -> None:
     sqlite = ConnectorArrowDatabase(SQLiteConnector(":memory:"))
-    spiraldb = ConnectorArrowDatabase(SpiralDBConnector("p"))
+    spiraldb = ConnectorArrowDatabase(SpiralDBKeyedConnector("p"))
     stated = {
         "in memory": InMemoryArrowDatabase(),
         "delta": DeltaTableDatabase(tmp_path / "delta"),

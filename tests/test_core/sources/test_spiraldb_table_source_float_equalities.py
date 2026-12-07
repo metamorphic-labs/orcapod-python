@@ -343,3 +343,12 @@ def test_fake_nan_equality_requires_matching_bits(
             fake_spiral_sdk.column("v"), fake_spiral_sdk.literal(value, arrow_type)
         )
         assert table.scan(filter=predicate).to_table()["id"].to_pylist() == [row]
+
+
+def test_half_float_membership_filters_before_limit_with_spiraldb_equality(project):
+    source = _source(limit=2).where(col("h").is_in([0.0, 0.5, 1.5]), col("id") >= 0)
+
+    assert _ids(source) == [1, 3]
+    (scan,) = fake_spiral_sdk.scan_log
+    assert scan.limit is None
+    assert scan.filter.terms[0][0] == "id"

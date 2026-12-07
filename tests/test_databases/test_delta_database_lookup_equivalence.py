@@ -12,10 +12,12 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, cast
 
+import deltalake
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 
+from orcapod.contexts import get_default_context
 from orcapod.databases import DeltaTableDatabase
 
 PATH = ("results", "v1")
@@ -71,6 +73,161 @@ def _assert_same(actual: pa.Table | None, expected: pa.Table | None) -> None:
     assert actual is not None
     assert actual.schema == expected.schema
     assert _sorted(actual) == _sorted(expected)
+
+
+def test_projected_lookup_omits_unqueried_partition_columns(tmp_path: Path) -> None:
+    """The file partition still has a type when the projection omits it."""
+    deltalake.write_deltalake(
+        tmp_path.joinpath(*PATH),
+        pa.table(
+            {
+                "__record_id": [b"a", b"b", b"c"],
+                "key": [1, 1, 2],
+                "value": ["a", "b", "c"],
+                "region": ["west", None, "east"],
+                "year": [2025, 2026, 2026],
+            }
+        ),
+        partition_by=["region", "year"],
+    )
+    db = DeltaTableDatabase(tmp_path)
+    predicate = {"key": 1}
+    expected = _expected(db, predicate)
+    assert expected is not None and expected.num_rows == 2
+    actual = db.get_records_with_column_value(
+        PATH, predicate, record_id_column="rid", columns=["value"]
+    )
+    _assert_same(actual, expected.select(["value", "rid"]))
+
+
+@pytest.mark.parametrize(
+    ("predicate", "selected"),
+    [
+        ({"pending_only": "added"}, "stored_only"),
+        ({"stored_only": "held"}, "pending_only"),
+        ({"group": "match"}, "pending_only"),
+        ({"group": "pending"}, "stored_only"),
+        ({"key": 200}, "group"),
+    ],
+    ids=[
+        "pending-predicate",
+        "stored-predicate",
+        "pending-column",
+        "omitted-column",
+        "unsigned-predicate",
+    ],
+)
+def test_projected_lookup_matches_full_schema_with_pending_rows(
+    tmp_path: Path, predicate: dict[str, Any], selected: str
+) -> None:
+    """Projection retains typed nulls across schema evolution and restores predicate types."""
+    db = DeltaTableDatabase(tmp_path)
+    db.add_records(
+        PATH,
+        pa.table(
+            {
+                "rid": [b"a"],
+                "key": pa.array([200], pa.uint8()),
+                "group": ["match"],
+                "stored_only": ["held"],
+            }
+        ),
+        record_id_column="rid",
+    )
+    db.flush()
+    db.add_records(
+        PATH,
+        pa.table(
+            {
+                "rid": [b"b", b"c"],
+                "key": pa.array([100, 101], pa.uint8()),
+                "group": ["pending", "match"],
+                "pending_only": ["added", "also added"],
+            }
+        ),
+        record_id_column="rid",
+    )
+    expected = _expected(db, predicate)
+    assert expected is not None
+    actual = db.get_records_with_column_value(
+        PATH, predicate, record_id_column="rid", columns=[selected]
+    )
+    _assert_same(actual, expected.select([selected, "rid"]))
+
+
+@pytest.mark.parametrize("columns", [("maybe", "score"), ("score", "maybe")])
+@pytest.mark.parametrize(
+    "predicates",
+    [(("key", b"key-3"), ("group", "match")), (("group", "match"), ("key", b"key-3"))],
+)
+def test_projected_lookup_preserves_column_order_and_matches_both_predicates(
+    tmp_path: Path, columns: tuple[str, str], predicates: tuple[tuple[str, Any], ...]
+) -> None:
+    """Both predicate orders match the same committed and pending rows."""
+    db = DeltaTableDatabase(tmp_path)
+    db.add_record(PATH, b"committed", _row(3, "match", 10))
+    db.add_record(PATH, b"wrong-group", _row(3, "other", 11))
+    db.flush()
+    db.add_record(PATH, b"pending", _row(10, "match", 20))
+    db.add_record(PATH, b"wrong-key", _row(4, "match", 21))
+
+    expected = _expected(db, dict(predicates))
+    assert expected is not None
+    assert set(expected["rid"].to_pylist()) == {b"committed", b"pending"}
+    actual = db.get_records_with_column_value(
+        PATH, predicates, record_id_column="rid", columns=columns
+    )
+    _assert_same(actual, expected.select([*columns, "rid"]))
+
+
+@pytest.mark.parametrize("kind", ["scalar", "list", "struct", "extension"])
+def test_projected_pending_only_match_has_the_flushed_schema(
+    tmp_path: Path, kind: str
+) -> None:
+    """Only the pending row matches, but the committed schema still applies."""
+    if kind == "scalar":
+        stored, pending = pa.array([10]), pa.nulls(1)
+    elif kind == "list":
+        stored = pa.array([[{"x": 10, "y": 20}]])
+        pending = pa.array([[{"x": 30}]])
+    elif kind == "struct":
+        stored = pa.array([{"x": 10, "y": 20}])
+        pending = pa.array([{"x": 30}])
+    else:
+        converter = get_default_context().type_converter
+        path_type = converter.python_type_to_arrow_type(Path)
+        assert isinstance(path_type, pa.ExtensionType)
+        stored = pa.ExtensionArray.from_storage(
+            path_type, pa.array(["/first"], type=path_type.storage_type)
+        )
+        pending = pa.ExtensionArray.from_storage(
+            path_type, pa.array(["/second"], type=path_type.storage_type)
+        )
+
+    db = DeltaTableDatabase(tmp_path)
+    for record_id, key, values in [(b"a", 100, stored), (b"b", 200, pending)]:
+        row = pa.table({"key": [key], "unselected": ["payload"]}).append_column(
+            pa.field(
+                "out",
+                values.type,
+                nullable=kind != "extension",
+                metadata={"unit": "sample"},
+            ),
+            values,
+        )
+        db.add_record(PATH, record_id, row)
+        if key == 100:
+            db.flush()
+
+    before = db.get_records_with_column_value(
+        PATH, {"key": 200}, record_id_column="rid", columns=["out"]
+    )
+    db.flush()
+    after = db.get_records_with_column_value(
+        PATH, {"key": 200}, record_id_column="rid", columns=["out"]
+    )
+    assert before is not None and after is not None and after.num_rows == 1
+    assert before.equals(after, check_metadata=True)
 
 
 LOOKUPS: list[dict[str, Any]] = [

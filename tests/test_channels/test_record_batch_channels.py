@@ -1277,7 +1277,7 @@ def test_a_reordered_batch_must_still_have_the_streams_columns(declared: bool) -
 def test_what_a_description_does_not_say_is_accepted() -> None:
     """A ``null`` column travels as ``large_string``, and a source-info field's
     nullability is set over the complete table: neither is a mismatch."""
-    stream = ArrowTableStream(
+    stream = ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "k": pa.array([1, 2, 3], pa.int64()),
@@ -2439,7 +2439,7 @@ def test_concrete_channel_refuses_first_batch_with_a_different_token_type(
     from orcapod.core.operators.static_output_pod import SourceInfoTypesDisagree
 
     declared = pa.large_list(pa.field("leaf", TOKEN, metadata={b"kind": b"token"}))
-    stream = ArrowTableStream(
+    stream = ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "amplitude": pa.array([[1]], pa.large_list(pa.int64())),
@@ -2518,3 +2518,99 @@ def test_unbound_slot_settles_only_its_provisional_token_type() -> None:
             )
 
     run(write)
+
+
+# --- The token-shape rule on every batch sent (ITL-1845, in part ITL-1526) -----------
+
+
+@pytest.mark.parametrize(
+    ("column", "tokens", "kind", "found"),
+    [
+        # One list layer over scalar data.
+        ("amplitude", ["a::row_0::amplitude"], TOKENS, "_source_amplitude"),
+        # A null token list over list data.
+        ("trace", None, TOKENS, "_source_trace"),
+    ],
+    ids=["list_over_scalar", "null_list"],
+)
+def test_a_sent_batch_whose_tokens_break_the_shape_rule_is_refused(
+    column: str, tokens: list[str] | None, kind: pa.DataType, found: str
+) -> None:
+    """A batch sent into an output channel is held to the token-shape rule, as a
+    stream built from a table is: the first batch of a stream that declares no token
+    type, carrying list tokens over a scalar column or a null token list, is refused at
+    send, naming the column, and a valid batch is still taken after it."""
+    from orcapod.errors import InputValidationError
+
+    stream = _UntypedStream._from_derived_table(
+        source().as_table(columns=ALL),
+        tag_columns=["subject", "trial"],
+        data_tags=["trial"],
+    )
+    (batch,) = batches_of(stream)
+    token_column = f"_source_{column}"
+    index = batch.schema.get_field_index(token_column)
+    shaped = pa.RecordBatch.from_arrays(
+        [
+            *batch.columns[:index],
+            pa.array([tokens] * batch.num_rows, type=kind),
+            *batch.columns[index + 1 :],
+        ],
+        schema=batch.schema.set(index, pa.field(token_column, kind)),
+    )
+
+    async def write() -> int:
+        output = OutputChannel(stream)
+        with pytest.raises(InputValidationError, match=found):
+            await output.send(shaped)
+        await output.send(batch)
+        await output.close()
+        return output.result().as_table(columns=ALL).num_rows
+
+    assert run(write) == batch.num_rows
+
+
+@pytest.mark.parametrize("retain", [True, False], ids=["retained", "bounded"])
+@pytest.mark.parametrize("ending", ["released", "failed"])
+def test_an_output_that_holds_its_end_ends_its_readers_only_when_released(
+    retain: bool, ending: str
+) -> None:
+    """``hold_end``: after ``close`` the readers get every batch but not the end, and
+    ``result`` is there; ``release_end`` ends them normally, and a ``fail`` before it
+    reaches them as ``UpstreamFailedError``, never as a normal end (independent review
+    of PR #696, B1)."""
+    stream = source(5)
+    batches = batches_of(stream, rows=2)
+
+    async def read() -> None:
+        output = OutputChannel(stream, retain=retain, hold_end=True)
+        readers = [output.open_reader(), output.open_reader()]
+        for batch in batches:
+            await output.send(batch)
+        await output.close()
+        if retain:
+            assert output.result().as_table().num_rows == 5
+        got: list[list[int]] = [[], []]
+
+        async def drain(position: int) -> None:
+            async for batch in readers[position]:
+                got[position].append(batch.num_rows)
+
+        tasks = [asyncio.create_task(drain(i)) for i in (0, 1)]
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert got == [[2, 2, 1], [2, 2, 1]]
+        assert not any(task.done() for task in tasks)
+        if ending == "released":
+            output.release_end()
+            await asyncio.gather(*tasks)
+        else:
+            output.fail(RuntimeError("the store refused the write"))
+            for task in tasks:
+                with pytest.raises(UpstreamFailedError):
+                    await task
+            # A failed output has no result.
+            with pytest.raises(RuntimeError):
+                _ = output.result()
+
+    run(read)

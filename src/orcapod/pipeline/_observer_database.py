@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, cast
 from orcapod.databases import (
     ConnectorArrowDatabase,
     ExtensionAwareDatabase,
-    SpiralDBConnector,
+    SpiralDBKeyedConnector,
 )
 from orcapod.errors import SpiralDBObserverNotSupportedError
 
@@ -52,8 +52,8 @@ def require_observer_database(database: ArrowDatabaseProtocol) -> None:
         return
 
     connector = _stored_reference(backend, "_connector")
-    if issubclass(type(connector), SpiralDBConnector):
+    if issubclass(type(connector), SpiralDBKeyedConnector):
         raise SpiralDBObserverNotSupportedError(
-            "Observers cannot record to a SpiralDB store in this version. "
+            "Observers cannot record to a SpiralDB database in this version. "
             + "Give the observer another database, for example Delta."
         )

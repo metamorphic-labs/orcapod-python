@@ -1,5 +1,7 @@
 # DerivedSource `tags_as_data` Implementation Plan (ITL-939)
 
+ITL-1564 supersedes the derived-source ids and content identities described in this historical document, for both forms. A job-backed derivation, plain or with tag copies (`tags_as_data`), takes the default id `derived_v1:<job path>:content_hash_v1:<hex>`. A derivation over another source, tag copies included, has no hash-based default: it requires an explicit `source_id` (ITL-1313). Both forms put their record-id policy into the content hash. See the [current hashing reference](../../reference/hashing.md#default-source-ids-and-row-identifiers).
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use sensei:subagent-driven-development (recommended) or sensei:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** `DerivedSource(origin, tags_as_data={tag: data_name})` — a root source derived from a
@@ -83,7 +85,7 @@ origin is a `RootSource`), plus `_identity_config()`. `from_config` rebuilds the
 
 **Files:** Create `tests/test_core/sources/test_derived_source_tags_as_data.py`
 
-- [x] Fixtures: EDI-shaped `session` and `experiment` Arrow tables (`session_start_datetime`
+- [x] Fixtures: synthetic `session` and `experiment` Arrow tables (`session_start_datetime`
       `timestamp[us, tz=UTC]`, not null; `experiment_index` `uint32`), `ArrowTableSource`s.
 - [x] Tests: columns and schema; copy equals tag; exact Arrow field (type, not-null, nullable,
       logical type `Path`, field metadata); fresh provenance (system-tag names differ from the

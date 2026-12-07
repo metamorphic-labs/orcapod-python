@@ -16,14 +16,20 @@ from decimal import Decimal
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import Mock
 
 import numpy as np
 import pyarrow as pa
 import pytest
 
 from orcapod import PipelineJob, function_pod
-from orcapod.databases import DeltaTableDatabase
-from orcapod.errors import InconsistentSourceError, RestrictedAggregationWarning
+from orcapod.databases import DeltaTableDatabase, SpiralDBKeyedConnector
+from orcapod.errors import (
+    InconsistentSourceError,
+    InputValidationError,
+    RestrictedAggregationWarning,
+    SourceTooLargeError,
+)
 from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
 from orcapod.pipeline.restrictions import restrictions_in_force
 from orcapod.core.sources.base import RootSource
@@ -1774,7 +1780,7 @@ class TestOperatorCacheOverARestriction:
         self, project, tmp_path, mode, restricted
     ):
         """A join of two tables caches only when neither source is restricted."""
-        project.create_table("default.unit", key_schema=_KEYS).write(
+        project.create_table("default.sensor_calibration", key_schema=_KEYS).write(
             pa.table(
                 {
                     "subject_id": ["m1", "m1", "m2"],
@@ -1785,7 +1791,7 @@ class TestOperatorCacheOverARestriction:
         )
         events = self._events()
         units = SpiralDBTableSource(
-            _PROJECT, "unit", source_id="units", tag_only_columns=True
+            _PROJECT, "sensor_calibration", source_id="units", tag_only_columns=True
         )
         sources = {"events": events, "units": units}
         for name in restricted:
@@ -2641,14 +2647,13 @@ class TestSummaryKeys:
         assert set(restrictions_in_force([second, first])) == {"a", "b"}
 
 
-class TestWhereTakesEqualitiesAndRanges:
-    """``where`` refuses every condition but equalities and ranges, pointing to
+class TestWhereRefusesUnsupportedConditions:
+    """``where`` refuses conditions it cannot apply, pointing to
     ``filter`` (ITL-1374, ITL-998)."""
 
     @pytest.mark.parametrize(
         "build",
         [
-            lambda: col("subject_id").is_in(["m1", "m2"]),
             lambda: col("note").is_null(),
             lambda: (col("subject_id") == "m1") | (col("subject_id") == "m2"),
             lambda: ~(col("subject_id") == "m1"),
@@ -2659,7 +2664,6 @@ class TestWhereTakesEqualitiesAndRanges:
             lambda: (col("timestamp") >= 3) & ~(col("timestamp") < 5),
         ],
         ids=[
-            "is_in",
             "null test",
             "or",
             "not",
@@ -2695,4 +2699,631 @@ class TestWhereTakesEqualitiesAndRanges:
 
     def test_the_constructor_refuses_it_too(self, project):
         with pytest.raises(TypeError, match=r"equalities .* and ranges"):
-            _source(where=col("timestamp").is_in([3]))
+            _source(where=col("note").is_null())
+
+
+class TestMembership:
+    def test_scan_pushes_membership_with_equality_range_and_limit(self, project):
+        source = _source(limit=2)
+        first = col("timestamp").is_in([5, 4, 2, 1])
+        second = col("timestamp").is_in([1, 2, 4, 5, 4])
+        restricted = [
+            source.where(condition, col("timestamp") > 1, subject_id="m2")
+            for condition in (first, second)
+        ]
+        whole = _rows_by_key(_source())
+        fake_spiral_sdk.scan_log.clear()
+
+        for member_source in restricted:
+            assert _rows_by_key(member_source) == {t: whole[t] for t in (4, 5)}
+            assert member_source.content_hash() == source.content_hash()
+            assert member_source.pipeline_hash() == source.pipeline_hash()
+            assert member_source.source_id == source.source_id
+        assert first == second
+        assert hash(first) == hash(second)
+        assert "timestamp in [" in first.text()
+        assert restricted[0].to_config()["where"] == restricted[1].to_config()["where"]
+        assert len(fake_spiral_sdk.scan_log) == 2
+        for scan in fake_spiral_sdk.scan_log:
+            assert scan.limit == 2
+            assert not scan.filter.disjunctions
+            assert scan.filter.equalities == [("subject_id", "m2")]
+            assert _point_keys(scan) == [("m2", 1), ("m2", 2), ("m2", 4), ("m2", 5)]
+
+    def test_constructor_and_run_summary_keep_membership(self, project, tmp_path):
+        condition = col("subject_id").is_in(["m2", "m1"])
+        source = _source(where=condition, source_id="events", tag_only_columns=True)
+        job = TestRunsAndSavedJobs._job(tmp_path / "membership", source, [])
+        assert job.run().conditions == {"events": condition}
+        config = source.to_config()
+        assert Condition.from_config(config["where"]) == condition
+
+    @pytest.mark.parametrize(
+        ("column", "values", "error", "message"),
+        [
+            ("timestamp", [1, -1], TypeError, "unsigned"),
+            ("timestamp", [True], TypeError, "int"),
+            ("timestamp", [], ValueError, "at least one"),
+            ("timestamp", [1, None], ValueError, "None is refused"),
+            ("amplitude", [0.5, 0.1], TypeError, "exactly"),
+            ("amplitude", [0.0, -0.0], TypeError, "ITL-1480"),
+            ("amplitude", [-0.0, 0.0], TypeError, "ITL-1480"),
+            ("amplitude", [0.5, math.nan], TypeError, "ITL-1480"),
+        ],
+    )
+    def test_every_member_obeys_equality_rules(
+        self, project, column, values, error, message
+    ):
+        source = _source()
+        with pytest.raises(error, match=message):
+            source.where(col(column).is_in(values))
+        assert fake_spiral_sdk.scan_log == []
+
+    def test_combining_equal_memberships_cannot_hide_negative_zero(self, project):
+        positive = col("amplitude").is_in([0.0, 1.5])
+        negative = col("amplitude").is_in([1.5, -0.0])
+        with pytest.raises(TypeError, match="ITL-1480"):
+            _source(where=positive & negative)
+
+    @pytest.mark.parametrize("collection", [list, tuple, set, frozenset])
+    def test_mapping_and_keyword_collections_use_membership(self, project, collection):
+        source = _source()
+        values = collection([4, 2])
+        from_mapping = _source(where={"timestamp": values})
+        from_keywords = source.where(timestamp=values)
+        explicit = source.where(col("timestamp").is_in([2, 4]))
+
+        for restricted in (from_mapping, from_keywords):
+            assert _timestamps(restricted) == [2, 4]
+            assert restricted.condition == explicit.condition
+            assert restricted.to_config()["where"] == explicit.to_config()["where"]
+
+    def test_large_membership_bounds_the_scan_and_filters_before_limit(self, project):
+        source = _source(limit=2)
+        values = [1, 4, 5, *range(10, 1007)]
+        first, second = [
+            source.where(col("timestamp").is_in(members), col("timestamp") > 1)
+            for members in (values, list(reversed(values)))
+        ]
+
+        assert first.to_config()["where"] == second.to_config()["where"]
+        for restricted in (first, second):
+            assert _timestamps(restricted) == [4, 5]
+        assert len(fake_spiral_sdk.scan_log) == 2
+        for scan in fake_spiral_sdk.scan_log:
+            assert scan.limit is None
+            assert not scan.filter.disjunctions
+            assert [
+                (name, literal.value, op) for name, literal, op in scan.filter.terms
+            ] == [
+                ("timestamp", 1, ">"),
+                ("timestamp", 1, ">="),
+                ("timestamp", 1006, "<="),
+            ]
+
+    def test_large_membership_filters_an_unprojected_data_column(self, project):
+        values = ["n4", *(f"missing{i}" for i in range(999))]
+        condition = col("note").is_in(values)
+        with SpiralDBKeyedConnector(_PROJECT, "default") as connector:
+            table = connector.lookup_table("event")
+            (batch,) = list(
+                table.scan_batches(where=condition, columns=["timestamp"], limit=1)
+            )
+
+        assert batch.column("timestamp").to_pylist() == [4]
+        assert batch.schema.names == ["timestamp"]
+        assert set(fake_spiral_sdk.count_log[-1].columns or ()) == {"timestamp", "note"}
+
+
+def test_membership_order_does_not_change_display(project, tmp_path):
+    root = _source(source_id="events", tag_only_columns=True)
+    a = root.where(timestamp=[4, 2, 4])
+    b = root.where(timestamp=[2, 4])
+    summaries = [
+        TestRunsAndSavedJobs._job(tmp_path / f"store{i}", source, []).run()
+        for i, source in enumerate((a, b))
+    ]
+    lines = [
+        next(
+            line for line in repr(summary).splitlines() if "restricted sources:" in line
+        )
+        for summary in summaries
+    ]
+    assert (a.condition.text(), lines[0]) == (b.condition.text(), lines[1])
+    assert a.condition.text() == "timestamp in [2, 4]"
+
+
+def test_membership_accepts_each_exact_float_column_literal(project):
+    source = _source()
+    assert _timestamps(source.where(amplitude=1)) == []
+    assert _timestamps(source.where(amplitude=1.5)) == [1]
+    explicit = source.where(col("amplitude").is_in([1.5, 1]))
+    shorthand = source.where(amplitude=[1, 1.5])
+    assert _timestamps(shorthand) == _timestamps(explicit) == [1]
+    assert shorthand.condition == explicit.condition
+    assert hash(shorthand.condition) == hash(explicit.condition)
+    assert (
+        shorthand.condition.canonical_form()
+        != col("amplitude").is_in([1.0, 1.5]).canonical_form()
+    )
+    with pytest.raises(InputValidationError, match="int"):
+        source.filter(explicit.condition)
+    assert Condition.from_config(shorthand.condition.to_config()) == explicit.condition
+    with pytest.raises(TypeError, match="int"):
+        source.where(timestamp=[1, 1.5])
+
+
+def test_equivalent_or_memberships_cannot_hide_negative_zero(project):
+    positive = col("amplitude").is_in([0.0, 1.5])
+    negative = col("amplitude").is_in([-0.0, 1.5])
+    source = _source()
+    bound = col("timestamp") > 0
+    for condition in (
+        positive | negative,
+        negative | positive,
+        (positive & bound) | (negative & bound),
+        (negative & bound) | (positive & bound),
+    ):
+        with pytest.raises(TypeError, match="ITL-1480"):
+            source.where(condition)
+
+
+def test_fallback_ranges_respect_expression_cap(project, monkeypatch):
+    calls = []
+    for name in ("gte", "lte", "and_"):
+        instrumented = Mock(wraps=getattr(fake_spiral_sdk.fake_module, name))
+        monkeypatch.setattr(fake_spiral_sdk.fake_module, name, instrumented)
+        calls.append(instrumented)
+    source = _source().where(*(col("timestamp").is_in([4, i]) for i in range(10, 1060)))
+    assert _timestamps(source) == [4]
+    assert sum(mock.call_count for mock in calls) <= 4096
+    assert [mock.call_count for mock in calls] == [1, 1, 1]
+
+
+def test_non_range_membership_cap_counts_matching_rows(project):
+    misses = [f"missing{i}" for i in range(513)]
+    source = _source(max_rows=1).where(note=["n4", *misses])
+    assert _timestamps(source) == [4]
+    scan = fake_spiral_sdk.scan_log[-1]
+    assert scan.filter is None and scan.limit is None
+    with pytest.raises(SourceTooLargeError):
+        _timestamps(_source(max_rows=1).where(note=["n4", "n5", *misses]))
+
+
+@pytest.mark.parametrize("large", [False, True], ids=["pushed", "local"])
+@pytest.mark.parametrize(
+    "values",
+    [(math.nan,), (-0.0,), (1.5, math.nan), (0.0, 1.5, -0.0)],
+    ids=["nan", "negative-zero", "mixed-nan", "mixed-negative-zero"],
+)
+def test_connector_refuses_unsafe_float_members_on_both_scan_paths(
+    project, large, values
+):
+    extras = [float(i) for i in range(1000, 1513)] if large else []
+    where = col("amplitude").is_in([*values, *extras])
+    with SpiralDBKeyedConnector(_PROJECT, "default") as connector:
+        with pytest.raises(
+            TypeError, match=r"where takes no equality to (nan|-0\.0).*ITL-1480"
+        ):
+            list(connector.scan_batches("event", where=where))
+    assert fake_spiral_sdk.scan_log == []
+
+
+@pytest.mark.parametrize("large", [False, True], ids=["pushed", "local"])
+def test_connector_accepts_ordinary_float_members_on_both_scan_paths(project, large):
+    extras = [float(i) for i in range(1000, 1513)] if large else []
+    where = col("amplitude").is_in([1.5, 4.5, *extras])
+    with SpiralDBKeyedConnector(_PROJECT, "default") as connector:
+        rows = pa.Table.from_batches(connector.scan_batches("event", where=where))
+    assert rows["timestamp"].to_pylist() == [1, 4]
+
+
+@pytest.mark.parametrize("bad", [math.nan, -0.0], ids=["nan", "negative-zero"])
+def test_where_checks_float_members_before_validating_other_literals(project, bad):
+    source = _source()
+    with pytest.raises(
+        TypeError, match=r"where takes no equality to (nan|-0\.0).*ITL-1480"
+    ) as equality:
+        source.where(amplitude=bad)
+
+    for args, keywords in [
+        ((col("amplitude").is_in([0.1, 0.0, bad]),), {}),
+        (({"amplitude": [0.1, 0.0, bad]},), {}),
+        ((), {"amplitude": [0.1, 0.0, bad]}),
+    ]:
+        with pytest.raises(TypeError) as membership:
+            source.where(*args, **keywords)
+        assert str(membership.value) == str(equality.value)
+
+    with pytest.raises(
+        TypeError, match=r"where takes no equality to (nan|-0\.0).*ITL-1480"
+    ):
+        _source(where={"amplitude": [0.1, 0.0, bad]})
+    assert fake_spiral_sdk.scan_log == []
+
+
+@pytest.mark.parametrize("bad", [math.nan, -0.0])
+def test_constructor_float_equality_retains_schema_validation(project, bad):
+    for condition in ({"missing_column": bad}, col("missing_column") == bad):
+        with pytest.raises(
+            ValueError, match="where names columns that the table does not have"
+        ):
+            _source(where=condition)
+
+    for condition in ({"timestamp": bad}, col("timestamp") == bad):
+        with pytest.raises(TypeError, match=r"holds uint64 .*the value .* is a float"):
+            _source(where=condition)
+
+
+def _point_keys(scan) -> list[tuple[object, ...]]:
+    """Return the inclusive point keys passed to the fake SDK."""
+    assert scan.key_ranges is not None
+    assert all(
+        point.start == point.end and point.start.inclusive for point in scan.key_ranges
+    )
+    return [
+        tuple(value.value for value in point.start.values) for point in scan.key_ranges
+    ]
+
+
+@pytest.mark.parametrize("size", [0, 1000], ids=["small", "large"])
+def test_leading_membership_sorts_distinct_prefix_points(project, size):
+    source = _source()
+    absent = ["absent", *(f"missing{i}" for i in range(size))]
+    first = source.where(col("subject_id").is_in(["m2", "m1", "m2", *absent]))
+    second = source.where(col("subject_id").is_in([*reversed(absent), "m1", "m2"]))
+    first_rows, second_rows = (view.as_table(all_info=True) for view in (first, second))
+    assert first_rows.equals(second_rows)
+    assert first_rows["timestamp"].to_pylist() == [1, 2, 3, 4, 5]
+    assert first.condition == second.condition
+    assert hash(first.condition) == hash(second.condition)
+    assert first.condition.canonical_form() == second.condition.canonical_form()
+    assert first.condition.text() == second.condition.text()
+    assert first.to_config()["where"] == second.to_config()["where"]
+    assert first.content_hash() == second.content_hash() == source.content_hash()
+    assert first.pipeline_hash() == second.pipeline_hash() == source.pipeline_hash()
+    assert first.source_id == second.source_id == source.source_id
+    assert len(fake_spiral_sdk.scan_log) == 2
+    for scan in fake_spiral_sdk.scan_log:
+        assert _point_keys(scan) == [
+            (value,) for value in sorted(["m1", "m2", *absent])
+        ]
+        assert scan.filter is None
+
+
+def test_key_memberships_intersect_at_the_longest_fixed_prefix(project):
+    source = _source()
+    restricted = source.where(
+        col("timestamp").is_in([999, 5, 4]),
+        col("subject_id").is_in(["m1", "m2"]),
+        col("timestamp").is_in([2, 4, 5, 4]),
+        subject_id="m2",
+    )
+    assert _timestamps(restricted) == [4, 5]
+    (scan,) = fake_spiral_sdk.scan_log
+    assert _point_keys(scan) == [("m2", 4), ("m2", 5)]
+    assert scan.filter.equalities == [("subject_id", "m2")]
+
+    empty = source.where(col("subject_id").is_in(["m1"]), subject_id="m2")
+    assert _timestamps(empty) == []
+    assert fake_spiral_sdk.scan_log == [scan]
+
+
+def test_membership_without_fixed_prefix_uses_scan_filter(project):
+    source = _source().where(col("timestamp").is_in([4, 2, 4]))
+    assert _timestamps(source) == [2, 4]
+    (scan,) = fake_spiral_sdk.scan_log
+    assert scan.key_ranges is None
+    assert scan.filter.disjunctions
+
+
+def test_point_scan_applies_limit_after_local_membership(project):
+    source = _source(limit=1).where(
+        subject_id=["m2", "m1"],
+        note=["n4", "n3", *(f"missing{i}" for i in range(513))],
+    )
+    assert _timestamps(source) == [3]
+    (scan,) = fake_spiral_sdk.scan_log
+    assert _point_keys(scan) == [("m1",), ("m2",)]
+    assert scan.limit is None
+
+
+def test_float_key_memberships_keep_the_existing_scan_filter(project):
+    keys = pa.schema([("f", pa.float64()), ("k", pa.int64())])
+    project.create_table("default.float_keys", key_schema=keys).write(
+        pa.table({"f": [-2.0, 1.5, 4.0], "k": [1, 2, 3], "payload": [10, 20, 30]})
+    )
+    source = SpiralDBTableSource(_PROJECT, "float_keys", record_id_columns=("k",))
+    for restricted, expected in (
+        (source.where(f=[4.0, -2.0]), [1, 3]),
+        (source.where(f=-2.0, k=[1, 3]), [1]),
+    ):
+        assert restricted.as_table()["k"].to_pylist() == expected
+    for scan in fake_spiral_sdk.scan_log:
+        assert scan.key_ranges is None
+        assert scan.filter.disjunctions
+    for bad in (math.nan, -0.0):
+        with pytest.raises(TypeError, match="ITL-1480"):
+            source.where(col("f").is_in([0.0, bad]))
+
+
+def test_point_ranges_require_each_preceding_key_equality(project):
+    keys = pa.schema([("group", pa.string()), ("shard", pa.int32()), ("k", pa.int64())])
+    project.create_table("default.compound_keys", key_schema=keys).write(
+        pa.table(
+            {
+                "group": ["a", "a", "a", "b"],
+                "shard": pa.array([0, 0, 1, 0], pa.int32()),
+                "k": [-3, 2, -3, 2],
+                "payload": [10, 20, 30, 40],
+            }
+        )
+    )
+    source = SpiralDBTableSource(_PROJECT, "compound_keys")
+    member = col("k").is_in([2, -3, 99, 2])
+    exact = source.where(col("shard") == 0, member, col("group") == "a")
+    assert exact.as_table()["payload"].to_pylist() == [10, 20]
+    assert _point_keys(fake_spiral_sdk.scan_log[-1]) == [
+        ("a", 0, -3),
+        ("a", 0, 2),
+        ("a", 0, 99),
+    ]
+
+    gap = source.where(member, group="a")
+    assert gap.as_table()["payload"].to_pylist() == [10, 20, 30]
+    assert fake_spiral_sdk.scan_log[-1].key_ranges is None
+
+
+def test_date64_prefix_point_uses_physical_key_order(project):
+    rows = pa.table(
+        {
+            "day": pa.array([3_600_000, 0], pa.int64()).view(pa.date64()),
+            "suffix": ["a", "z"],
+            "payload": [10, 20],
+        }
+    )
+    keys = pa.schema([rows.schema.field(name) for name in ("day", "suffix")])
+    project.create_table("default.temporal", key_schema=keys).write(rows)
+    source = SpiralDBTableSource(_PROJECT, "temporal")
+    midnight = dt.date(1970, 1, 1)
+    result = source.where(col("day").is_in([midnight])).as_table()
+    assert result["payload"].to_pylist() == [20]
+
+    sp = fake_spiral_sdk.fake_module
+    day = sp.column("day")
+    predicate = sp.or_(
+        sp.eq(day, sp.literal(midnight, pa.date64())),
+        sp.eq(day, sp.literal(dt.date(1970, 1, 2), pa.date64())),
+    )
+    table = fake_spiral_sdk.FakeClient().keyed_table(_PROJECT, "default", "temporal")
+    assert table.scan(filter=predicate).to_table()["payload"].to_pylist() == [20]
+
+
+def test_date64_keys_on_the_same_day_keep_distinct_counts(project):
+    rows = pa.table(
+        {
+            "day": pa.array([3_600_000, 0], pa.int64()).view(pa.date64()),
+            "suffix": ["a", "a"],
+            "payload": [10, 20],
+        }
+    )
+    keys = pa.schema([rows.schema.field(name) for name in ("day", "suffix")])
+    table = project.create_table("default.temporal", key_schema=keys)
+    table.write(rows)
+    table.write(rows.slice(1).set_column(2, "payload", pa.array([30], pa.int64())))
+    stored = fake_spiral_sdk.FakeClient().keyed_table(_PROJECT, "default", "temporal")
+    scanned = stored.scan().to_table()
+    assert scanned["day"].cast(pa.int64()).to_pylist() == [0, 3_600_000]
+    assert scanned["payload"].to_pylist() == [30, 10]
+
+
+def test_point_intersection_does_not_hide_an_invalid_uint8_member(project):
+    rows = pa.table({"k": pa.array([0, 2], pa.uint8()), "payload": [10, 20]})
+    keys = pa.schema([rows.schema.field("k")])
+    project.create_table("default.small_key", key_schema=keys).write(rows)
+    where = Condition.of(col("k").is_in([2, 256]), k=2)
+    with SpiralDBKeyedConnector(_PROJECT, "default") as connector:
+        with pytest.raises((TypeError, ValueError, pa.ArrowInvalid)):
+            list(connector.scan_batches("small_key", where=where))
+
+
+@pytest.mark.parametrize("route", ["points", "or", "span", "local"])
+@pytest.mark.parametrize(
+    "bad", [256, -1, 2.5], ids=["overflow", "negative", "fraction"]
+)
+@pytest.mark.parametrize(
+    "equality", [False, True], ids=["no-equality", "with-equality"]
+)
+def test_direct_scan_rejects_invalid_literals_before_routing(
+    project, monkeypatch, route, bad, equality
+):
+    from orcapod.databases.spiraldb_keyed import connector as connector_module
+
+    rows = pa.table(
+        {"prefix": ["a", "b"], "k": pa.array([0, 2], pa.uint8()), "payload": [10, 20]}
+    )
+    keys = {
+        "points": ["k"],
+        "or": ["prefix", "k"],
+        "span": ["prefix", "k"],
+        "local": ["prefix"],
+    }
+    project.create_table(
+        "default.small_key",
+        key_schema=pa.schema([rows.schema.field(k) for k in keys[route]]),
+    ).write(rows)
+    where = col("k").is_in([0, 2, bad, 17])
+    if equality:
+        where = where & (col("k") == 2)
+    if route == "span":
+        # The four values exceed the OR budget of two, leaving room for both bounds.
+        cap = 2 * len(where.root.children) + 2
+        monkeypatch.setattr(connector_module, "_MAX_SCAN_COMPARISONS", cap)
+    elif route == "local":
+        monkeypatch.setattr(connector_module, "_MAX_SCAN_COMPARISONS", 0)
+
+    with SpiralDBKeyedConnector(_PROJECT, "default") as connector:
+        table = connector.lookup_table("small_key")
+        with pytest.raises(TypeError, match="column 'k' holds uint8"):
+            list(table.scan_batches(where=where))
+        if equality:
+            invalid_equality = col("k").is_in([0, 2]) & (col("k") == bad)
+            with pytest.raises(TypeError, match="column 'k' holds uint8"):
+                list(table.scan_batches(where=invalid_equality))
+        assert fake_spiral_sdk.scan_log == []
+
+        if route == "span":
+            valid = col("k").is_in([0, 2, 8, 17])
+            if equality:
+                valid = valid & (col("k") == 2)
+            assert len(valid.root.children) == len(where.root.children)
+            rows = pa.Table.from_batches(table.scan_batches(where=valid))
+            assert rows["k"].to_pylist() == ([2] if equality else [0, 2])
+            (scan,) = fake_spiral_sdk.scan_log
+            assert scan.key_ranges is None
+            assert not scan.filter.disjunctions
+            assert [
+                (literal.value, op)
+                for column, literal, op in scan.filter.terms
+                if column == "k" and op in (">=", "<=")
+            ] == [(0, ">="), (17, "<=")]
+
+
+@pytest.mark.parametrize(
+    "bad", [256, -1, 2.5], ids=["overflow", "negative", "fraction"]
+)
+def test_empty_point_intersection_still_validates_non_key_members(project, bad):
+    rows = pa.table(
+        {"k": pa.array([0, 2], pa.uint8()), "other": pa.array([0, 2], pa.uint8())}
+    )
+    project.create_table(
+        "default.small_key", key_schema=pa.schema([rows.schema.field("k")])
+    ).write(rows)
+    where = Condition.of(col("k").is_in([0]), k=2) & col("other").is_in([0, 2, bad, 17])
+    with SpiralDBKeyedConnector(_PROJECT, "default") as connector:
+        with pytest.raises(TypeError, match="column 'other' holds uint8"):
+            list(connector.scan_batches("small_key", where=where))
+    assert fake_spiral_sdk.scan_log == []
+
+
+def test_fake_date64_point_literal_retains_milliseconds(project):
+    rows = pa.table(
+        {
+            "day": pa.array([3_600_000, 0], pa.int64()).view(pa.date64()),
+            "suffix": ["a", "a"],
+            "payload": [10, 20],
+        }
+    )
+    keys = pa.schema([rows.schema.field(name) for name in ("day", "suffix")])
+    project.create_table("default.temporal", key_schema=keys).write(rows)
+    sp = fake_spiral_sdk.fake_module
+    table = fake_spiral_sdk.FakeClient().keyed_table(_PROJECT, "default", "temporal")
+    literal = sp.literal(3_600_000, pa.date64())
+    point = sp.KeyBound((literal,))
+    assert table.scan(key_ranges=[sp.KeyRange(point, point)]).to_table()[
+        "payload"
+    ].to_pylist() == [10]
+    assert table.scan(filter=sp.eq(sp.column("day"), literal)).to_table()[
+        "payload"
+    ].to_pylist() == [10]
+
+
+@pytest.mark.parametrize(
+    "bad", [256, -1, 2.5], ids=["overflow", "negative", "fraction"]
+)
+def test_uint8_scan_validation_agrees_with_sdk_encoder(project, bad):
+    sdk = pytest.importorskip("spiral")
+    members = [0, 2, bad, 17]
+    for control in (0, 2, 17):
+        sdk.literal(control, pa.uint8())
+    with pytest.raises((TypeError, ValueError)):
+        sdk.literal(bad, pa.uint8())
+
+    rows = pa.table({"k": pa.array([0, 2], pa.uint8()), "payload": [10, 20]})
+    keys = pa.schema([rows.schema.field("k")])
+    project.create_table("default.small_key", key_schema=keys).write(rows)
+    with SpiralDBKeyedConnector(_PROJECT, "default") as connector:
+        with pytest.raises(TypeError, match="column 'k' holds uint8"):
+            list(connector.scan_batches("small_key", where=col("k").is_in(members)))
+    assert fake_spiral_sdk.scan_log == []
+
+
+def test_mixed_where_shorthand_displays_mapping_then_keyword_order(project, tmp_path):
+    source = _source(source_id="events", tag_only_columns=True)
+    first = source.where(
+        {"subject_id": "m1", "timestamp": [3, 2]}, flag=True, note=["n3", "n2"]
+    )
+    second = source.where(
+        {"timestamp": [2, 3], "subject_id": "m1"}, note=["n2", "n3"], flag=True
+    )
+    expected = (
+        "subject_id='m1', timestamp in [2, 3], flag=True, note in ['n2', 'n3']",
+        "timestamp in [2, 3], subject_id='m1', note in ['n2', 'n3'], flag=True",
+    )
+
+    for index, (restricted, text) in enumerate(
+        zip((first, second), expected, strict=True)
+    ):
+        assert restricted.condition.text() == text
+        summary = TestRunsAndSavedJobs._job(
+            tmp_path / f"store{index}", restricted, []
+        ).run()
+        assert text in repr(summary)
+        assert restricted.content_hash() == source.content_hash()
+        assert restricted.pipeline_hash() == source.pipeline_hash()
+        assert restricted.source_id == source.source_id
+
+    assert first.condition == second.condition
+    assert hash(first.condition) == hash(second.condition)
+    assert first.condition.canonical_form() == second.condition.canonical_form()
+    assert first.to_config() == second.to_config()
+
+
+def test_mixed_where_shorthand_keeps_conflicting_equality_diagnostics(project):
+    source = _source()
+    with pytest.raises(ValueError, match="named twice in one call.*as a keyword"):
+        source.where({"subject_id": "m1", "timestamp": [2, 3]}, subject_id="m2")
+    with pytest.raises(ValueError, match="named twice in one call.*in two mappings"):
+        source.where({"subject_id": "m1", "timestamp": [2, 3]}, {"subject_id": "m2"})
+
+
+def test_where_keeps_positional_conditions_on_either_side_of_mapping(project):
+    source = _source()
+    mapping = {"note": ["n4"]}
+    explicit = col("channel").is_in([0])
+    first = source.where(mapping, explicit)
+    second = source.where(explicit, mapping)
+
+    assert first.condition.text() == "note in ['n4'], channel in [0]"
+    assert second.condition.text() == "channel in [0], note in ['n4']"
+    assert first.condition == second.condition
+    assert hash(first.condition) == hash(second.condition)
+    assert first.condition.canonical_form() == second.condition.canonical_form()
+    assert first.content_hash() == second.content_hash() == source.content_hash()
+    assert first.pipeline_hash() == second.pipeline_hash() == source.pipeline_hash()
+    assert first.source_id == second.source_id == source.source_id
+    assert first.to_config() == second.to_config()
+
+
+@pytest.mark.parametrize(
+    ("mapping_first", "pushed_column"),
+    [(True, "note"), (False, "channel")],
+    ids=["mapping-first", "explicit-first"],
+)
+def test_where_positional_order_selects_membership_pushdown(
+    project, mapping_first, pushed_column
+):
+    source = _source()
+    mapping = {"flag": True, "note": ["n4", *(f"miss{i}" for i in range(299))]}
+    explicit = col("channel").is_in([0, *range(1000, 1299)])
+    arguments = (mapping, explicit) if mapping_first else (explicit, mapping)
+    assert source.where(*arguments).as_table()["timestamp"].to_pylist() == [4]
+
+    (scan,) = fake_spiral_sdk.scan_log
+    pending = [scan.filter]
+    pushed = set()
+    while pending:
+        predicate = pending.pop()
+        pushed.update(name for name, _, _ in predicate.terms)
+        pending.extend(child for pair in predicate.disjunctions for child in pair)
+    assert pushed == {"flag", pushed_column}

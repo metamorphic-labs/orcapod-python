@@ -16,7 +16,16 @@ from orcapod.core.base import ContentIdentifiableBase
 from orcapod.core.identity_chains import graph_hash
 from orcapod.core.nodes.function_node import FunctionNodeBase
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
-from orcapod.pipeline.dag import OrcaDAG
+from orcapod.errors import InconsistentSourceError, InputValidationError
+from orcapod.pipeline.dag import CompiledDAG, OrcaDAG
+from orcapod.pipeline.graph_keys import (
+    compiled_graph_key,
+    is_legacy_graph_key,
+    rekeyed,
+    rekeyed_edges,
+    shared_graph_keys,
+    shared_node_hash_error,
+)
 from orcapod.pipeline.pod_invocation import (
     FunctionInvocation,
     OperatorInvocation,
@@ -47,6 +56,7 @@ else:
 logger = logging.getLogger(__name__)
 
 NodeT = TypeVar("NodeT", bound=Hashable)
+_V = TypeVar("_V")
 
 
 def _refuse_sources_sharing_a_slot_name(
@@ -84,6 +94,56 @@ def _refuse_sources_sharing_a_slot_name(
         f"{len(sources)} different sources would take the slot name {slot_name!r}: "
         f"{described}. A slot is named by the source's name without its kind part; "
         "give each source its own name with source_id=... when it is built."
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class CaptureLeaf:
+    """A leaf a pipeline captured: the slot its compiled graph will hold (ITL-1848).
+
+    Args:
+        capture_key: The key the leaf was recorded under.
+        name: The slot name the compiled graph gives it.
+        node_hash: The slot's node hash as text, or ``None`` when it cannot be
+            read at capture (compiling then decides).
+        described: How a refusal names the leaf (``declared slot 'x'``).
+        leaf: The object captured: the stream an explicit slot was declared from,
+            or the stream itself. ``None`` when it is not known.
+        declared: Whether the leaf came through an explicit slot declaration.
+        root: Whether the leaf is a source captured directly.
+        compiled: Whether the leaf is a slot a pipeline's compile built.
+    """
+
+    capture_key: str
+    name: str
+    node_hash: str | None
+    described: str
+    leaf: ReferenceType[Any] | None
+    declared: bool
+    root: bool
+    compiled: bool = False
+
+    def is_object(self, other: CaptureLeaf) -> bool:
+        """Whether both leaves are one live object."""
+        if self.leaf is None or other.leaf is None:
+            return False
+        mine = self.leaf()
+        return mine is not None and mine is other.leaf()
+
+
+def _one_object_on_two_slots(leaf: Any, first: str, second: str) -> str:
+    """The refusal for one object captured under an explicit name and directly."""
+    from orcapod.core.sources.base import RootSource
+
+    what = (
+        f"Source {leaf.source_id!r}"
+        if isinstance(leaf, RootSource)
+        else f"Stream {leaf.label!r}"
+    )
+    return (
+        f"{what} would be read by slots {first!r} and {second!r}. One source object "
+        "on two slots is not supported yet (ITL-1559, step 6). Read it through one "
+        "slot and branch from that slot."
     )
 
 
@@ -165,6 +225,18 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         self._upstreams: dict[str, Any] = {}  # hash → source compiled node
         self._graph_edges: list[tuple[str, str]] = []  # edge list from _hash_graph
 
+        # --- Graph keys (ITL-1848) -----------------------------------------
+        # The compiled maps above are keyed by graph keys (graph_keys.py): a node's
+        # node hash, pinned at the first compile of its capture key and never
+        # recomputed. The capture registries keep their capture keys.
+        self._graph_key_of: dict[str, str] = {}  # capture key -> graph key
+        self._capture_key_of: dict[str, str] = {}  # graph key -> capture key
+        self._pinned_slot_names: dict[str, str] = {}  # capture key -> slot name
+        # Leaves recorded so far, by capture key, checked at each new capture. A
+        # key holds one leaf per origin: declarations of one slot from several
+        # streams share the key, and each origin is kept.
+        self._capture_leaves: dict[str, list[CaptureLeaf]] = {}
+
     # ------------------------------------------------------------------
     # Properties
     # ------------------------------------------------------------------
@@ -173,11 +245,6 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
     def name(self) -> tuple[str, ...]:
         """Pipeline name tuple."""
         return self._name
-
-    @property
-    def graph(self) -> "nx.DiGraph":
-        """Directed hash graph of accumulated pipeline structure."""
-        return self._hash_graph
 
     @property
     def nodes(self) -> dict[str, Any]:
@@ -402,10 +469,266 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         # slot rebound since the last invocation changes what they read).
         require_consistent_sources(uses)
         require_one_restriction(stream for _, stream in uses)
+        # The rules of a compiled graph keyed by node hash (ITL-1848), checked after
+        # main's own checks so that their refusals come first.
+        leaves = self._new_capture_leaves(inputs, input_keys)
 
         if remember_streams:
             self._remember_capture_stream_keys(capture_streams.maps[0])
+            self._commit_capture_leaves(leaves, zip(input_keys, inputs, strict=True))
         return key, input_keys
+
+    def _commit_capture_leaves(
+        self,
+        leaves: Iterable[CaptureLeaf],
+        streams: Iterable[tuple[str, StreamProtocol]],
+    ) -> None:
+        """Record admitted leaves and hold what lies beneath them (ITL-1848).
+
+        Args:
+            leaves: Leaves ``_new_capture_leaves`` admitted.
+            streams: Capture key and stream of each input, leaves among them.
+        """
+        new_keys: set[str] = set()
+        for leaf in leaves:
+            self._capture_leaves.setdefault(leaf.capture_key, []).append(leaf)
+            self._prune_capture_leaves(leaf.capture_key)
+            new_keys.add(leaf.capture_key)
+        held: set[str] = set()
+        for input_key, stream in streams:
+            if input_key in new_keys and input_key not in held:
+                held.add(input_key)
+                self._hold_captured(stream)
+
+    # ------------------------------------------------------------------
+    # Capture leaves (ITL-1848)
+    # ------------------------------------------------------------------
+
+    def _prune_capture_leaves(self, key: str) -> None:
+        """Drop the leaves of *key* whose declared origin has died.
+
+        Every leaf of one capture key describes one slot (one name and schema), so
+        the first is kept when none is alive: the structural checks still see the
+        slot. A key holds at most one leaf per live origin, or one leaf.
+        """
+        leaves = self._capture_leaves.get(key)
+        if leaves is None or len(leaves) < 2:
+            return
+        # A leaf with no reference names no live object (its origin was gone at
+        # capture, or it cannot be referenced weakly): it is kept only as the first.
+        live = [
+            leaf for leaf in leaves if leaf.leaf is not None and leaf.leaf() is not None
+        ]
+        if len(live) < len(leaves):
+            self._capture_leaves[key] = live or leaves[:1]
+
+    def _origin_ref(
+        self, origin: StreamProtocol, key: str
+    ) -> ReferenceType[StreamProtocol]:
+        """A weak reference to a declared origin that prunes *key* when it dies."""
+        owner = ref(self)
+
+        def prune(_dead: ReferenceType[StreamProtocol]) -> None:
+            graph = owner()
+            if graph is not None:
+                graph._prune_capture_leaves(key)
+
+        return ref(origin, prune)
+
+    def _new_capture_leaves(
+        self, inputs: tuple[StreamProtocol, ...], input_keys: tuple[str, ...]
+    ) -> list[CaptureLeaf]:
+        """Describe the leaves this capture adds and refuse the ones A refuses.
+
+        Refused, before anything is recorded: one object captured through an
+        explicit slot declaration and directly (spec rows 53, 54, 66 and 68), and a
+        new leaf whose slot would have the node hash of another leaf's slot (rows 37
+        and 38: a node hash is unique within a pipeline). Two sources sharing one
+        slot name are left to main's own refusals.
+
+        A known capture key is skipped, except a declaration from a stream no leaf
+        of that key was declared from: declarations of one slot name and schema
+        share their key, and each origin is kept, so the refusal of one object
+        captured both ways does not depend on which declaration came first.
+
+        Raises:
+            InconsistentSourceError: Naming the slot and both leaves.
+        """
+        staged: list[CaptureLeaf] = []
+        for stream, key in zip(inputs, input_keys, strict=True):
+            same_key = [
+                *self._capture_leaves.get(key, ()),
+                *(leaf for leaf in staged if leaf.capture_key == key),
+            ]
+            if (
+                same_key or key in self._invocation_lut or key in self._source_streams
+            ) and not self._declared_from_new_origin(stream, same_key):
+                continue
+            leaf = self._describe_capture_leaf(stream, key)
+            known = [
+                *chain.from_iterable(self._capture_leaves.values()),
+                *staged,
+            ]
+            self._refuse_one_object_twice(leaf, known)
+            self._refuse_shared_node_hash(leaf, known)
+            staged.append(leaf)
+        return staged
+
+    @staticmethod
+    def _declared_from_new_origin(
+        stream: StreamProtocol, same_key: list[CaptureLeaf]
+    ) -> bool:
+        """Whether ``stream`` declares a known slot from a stream no leaf names."""
+        from orcapod.core.nodes.source_node import SourceNode
+
+        if not isinstance(stream, SourceNode):
+            return False
+        declared_from = stream._declared_from  # pyright: ignore[reportPrivateUsage]  # the stream the slot was declared from
+        origin = declared_from() if declared_from is not None else None
+        if origin is None:
+            return False
+        return not any(
+            leaf.leaf is not None and leaf.leaf() is origin for leaf in same_key
+        )
+
+    def _describe_capture_leaf(self, stream: StreamProtocol, key: str) -> CaptureLeaf:
+        """Describe a new leaf: the slot name and node hash compiling will give it."""
+        from orcapod.core.nodes.source_node import (
+            SourceNode,
+            SourceNodeBase,
+            slot_name_for,
+        )
+        from orcapod.core.sources.base import RootSource
+        from orcapod.types import ContentHash
+
+        declared = isinstance(stream, SourceNode)
+        compiled = declared and stream._built_by_compile  # pyright: ignore[reportPrivateUsage]  # set by a compile
+        if declared:
+            name = stream.name
+            described = (
+                f"compiled slot {name!r}" if compiled else f"declared slot {name!r}"
+            )
+            declared_from = stream._declared_from  # pyright: ignore[reportPrivateUsage]  # the stream the slot was declared from
+            origin = declared_from() if declared_from is not None else None
+            leaf = self._origin_ref(origin, key) if origin is not None else None
+        else:
+            name = slot_name_for(stream, ContentHash.from_string(key))
+            if isinstance(stream, RootSource):
+                described = f"source {stream.source_id!r}"
+            elif isinstance(stream, SourceNodeBase):
+                described = f"slot {name!r}"
+            elif stream.producer is None:
+                described = f"raw stream {name!r}"
+            else:
+                described = f"prebuilt stream {name!r}"
+            try:
+                leaf = ref(stream)
+            except TypeError:
+                leaf = None
+        try:
+            node_hash: str | None = (
+                SourceNode.from_stream(stream, name=None if declared else name)
+                .node_hash()
+                .to_string()
+            )
+        except (
+            InputValidationError,
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+            RuntimeError,
+        ):
+            # A leaf that cannot be a slot (a joined stream's system tags): main's
+            # own checks refuse it, at capture or at compile, with main's error.
+            node_hash = None
+        return CaptureLeaf(
+            capture_key=key,
+            name=name,
+            node_hash=node_hash,
+            described=described,
+            leaf=leaf,
+            declared=declared,
+            root=isinstance(stream, RootSource),
+            compiled=compiled,
+        )
+
+    @staticmethod
+    def _refuse_one_object_twice(leaf: CaptureLeaf, known: list[CaptureLeaf]) -> None:
+        """Refuse one object captured through a declaration and directly (R-53/54, R-MIX)."""
+        mixed = [
+            other
+            for other in known
+            if other.declared != leaf.declared and other.is_object(leaf)
+        ]
+        if not mixed:
+            return
+        obj = leaf.leaf() if leaf.leaf is not None else None
+        for other in mixed:
+            if other.name != leaf.name:
+                raise InconsistentSourceError(
+                    _one_object_on_two_slots(obj, other.name, leaf.name)
+                )
+        raise InconsistentSourceError(
+            "The same stream is captured directly and through a slot declared from "
+            f"it (slot {leaf.name!r}). Use the slot declaration or capture the "
+            "stream directly, not both (ITL-1559)."
+        )
+
+    @staticmethod
+    def _refuse_shared_node_hash(leaf: CaptureLeaf, known: list[CaptureLeaf]) -> None:
+        """Refuse a second leaf whose slot takes another leaf's node hash (rows 37, 38)."""
+        if leaf.node_hash is None:
+            return
+        for other in known:
+            if (
+                other.node_hash != leaf.node_hash
+                or other.capture_key == leaf.capture_key
+            ):
+                continue
+            if other.root and leaf.root:
+                # Two sources with one slot name: main refuses them itself, when
+                # capturing (one content hash) or compiling (one slot name).
+                continue
+            remedy = (
+                # A compiled slot keeps its name: from_stream returns it unchanged.
+                "Capture the source itself in place of the compiled slot, or read "
+                "every use through one slot declared with "
+                "SourceNode.from_stream(source, name=...)."
+                if other.compiled or leaf.compiled
+                else "Read the source through one of them, or give the second its own "
+                "slot name with SourceNode.from_stream(stream, name=...)."
+            )
+            raise InconsistentSourceError(
+                f"Slot {leaf.name!r} would be two slots with one node hash: "
+                f"{other.described} and {leaf.described} are distinct objects. A node "
+                "hash names one node within a pipeline (ITL-1559), and a slot holds "
+                "one source object until source equivalence is defined (ITL-1553). "
+                f"{remedy}"
+            )
+
+    def _hold_captured(self, stream: StreamProtocol) -> None:
+        """Keep a captured leaf's inputs, and those beneath it, as they are (ITL-1848).
+
+        The leaf names its slot by its content, so a rewire beneath it would rename
+        a slot this graph holds. This graph's own compiled nodes are not held.
+        """
+        from orcapod.core.streams.base import StreamBase
+
+        own = {id(node) for node in self._persistent_node_map.values()}
+        seen: set[int] = set()
+        pending: list[Any] = [stream]
+        while pending:
+            current = pending.pop()
+            if id(current) in seen or id(current) in own:
+                continue
+            seen.add(id(current))
+            if isinstance(current, StreamBase):
+                current._hold_for_capture(self)  # pyright: ignore[reportPrivateUsage]  # the capturing graph holds it
+            try:
+                pending.extend(current.upstreams)
+            except (AttributeError, TypeError, ValueError, RuntimeError):
+                continue
 
     def _input_graph_key(self, upstream: StreamProtocol) -> str:
         """Return the capture graph key for an invocation input."""
@@ -471,7 +794,16 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
     def _source_node_from_recording(self, key: str) -> Any:
         """Create the source node for a recorded leaf."""
-        return self.source_node_class.from_stream(self._source_streams[key])
+        stream = self._source_streams[key]
+        node = self.source_node_class.from_stream(stream)
+        if node is not stream:
+            # A slot a compile builds is not a declaration: it has no origin to
+            # refuse as R-53/54. Captured beside its source in another pipeline it is
+            # refused as two slots with one node hash (ROWS-37-38, ITL-1848). A slot
+            # the user declared (returned as it is) keeps its origin.
+            node._declared_from = None
+            node._built_by_compile = True
+        return node
 
     # ------------------------------------------------------------------
     # Diagram (ITL-1197)
@@ -598,6 +930,12 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             ValueError: If one source is read under two different restrictions
                 (ITL-1218), judged from what the recorded streams read now.
         """
+        self._compile_nodes()
+
+    def _compile_nodes(
+        self, validate_nodes: Callable[[Iterable[NodeT]], None] | None = None
+    ) -> None:
+        """Build and publish compiled nodes, optionally checking them first."""
         import networkx as _nx
 
         from orcapod.pipeline.restrictions import require_one_restriction
@@ -718,20 +1056,25 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                     i += 1
 
         node_map = self._ordered_node_map(node_map, self._hash_graph)
+        if validate_nodes is not None:
+            validate_nodes(node_map.values())
+        # Every refusal comes before anything is published (ITL-1848).
+        graph_keys = self._graph_keys_for(node_map)
         self._persistent_node_map = node_map
         self._nodes.clear()
         self._nodes.update((node.label, node) for node in node_map.values())
 
         # 5. Build node_graph (OrcaDAG with node objects as vertices).
         graph_edges = sorted(self._hash_graph.edges())
-        node_dag: OrcaDAG[NodeT] = OrcaDAG()
-        for node in node_map.values():
-            node_dag.add_node(node)
-        for up_hash, down_hash in graph_edges:
-            up_node = node_map.get(up_hash)
-            down_node = node_map.get(down_hash)
-            if up_node is not None and down_node is not None:
-                node_dag.add_edge(up_node, down_node)
+        # The node hashes were checked above (_require_one_node_per_graph_key).
+        node_dag: OrcaDAG[NodeT] = CompiledDAG._from_checked(  # pyright: ignore[reportPrivateUsage]  # node hashes checked by _graph_keys_for
+            node_map.values(),
+            (
+                (node_map[up_hash], node_map[down_hash])
+                for up_hash, down_hash in graph_edges
+                if up_hash in node_map and down_hash in node_map
+            ),
+        )
         self._node_graph = node_dag
 
         # 6. Enrich hash_graph node attributes (used by serialization).
@@ -758,8 +1101,112 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             h: n for h, n in node_map.items() if isinstance(n, source_node_cls)
         }
         self._graph_edges = graph_edges
+        self._publish_graph_keys(graph_keys)
+        self._pinned_slot_names.update(
+            (key, node.name)
+            for key, node in node_map.items()
+            if isinstance(node, source_node_cls)
+        )
 
         self._compiled = True
+
+    # ------------------------------------------------------------------
+    # Graph keys (ITL-1848)
+    # ------------------------------------------------------------------
+
+    def _graph_keys_for(self, node_map: Mapping[str, Any]) -> dict[str, str]:
+        """Give each compiled node its graph key, pinned at its first compile.
+
+        Args:
+            node_map: The compiled nodes by capture key, slots first.
+
+        Returns:
+            Capture key to graph key.
+
+        Raises:
+            InconsistentSourceError: If a slot's name or schema, or a step's node
+                hash, changed since its first compile (row 87; following such a
+                change is ITL-1847), or two distinct nodes would share one node
+                hash.
+        """
+        keys: dict[str, str] = {}
+        for capture_key, node in node_map.items():
+            current = compiled_graph_key(node, capture_key)
+            pinned = self._graph_key_of.get(capture_key)
+            if pinned is None or is_legacy_graph_key(pinned):
+                keys[capture_key] = current if pinned is None else pinned
+                continue
+            if pinned != current:
+                if capture_key in self._pinned_slot_names:
+                    raise InconsistentSourceError(
+                        "Cannot recompile source slot "
+                        f"{self._pinned_slot_names[capture_key]!r}: its name or schema "
+                        f"changed since it was captured (now {node.name!r}) "
+                        "(ITL-1559). Build a new pipeline or job; following such a "
+                        "change is ITL-1847."
+                    )
+                raise InconsistentSourceError(
+                    f"Cannot recompile step {node.label!r}: its node hash changed "
+                    "since it was captured (ITL-1559). Build a new pipeline or job; "
+                    "following such a change is ITL-1847."
+                )
+            keys[capture_key] = pinned
+        self._require_one_node_per_graph_key(node_map, keys)
+        return keys
+
+    @staticmethod
+    def _require_one_node_per_graph_key(
+        nodes: Mapping[str, Any], keys: Mapping[str, str | None]
+    ) -> None:
+        """A node hash is unique within a pipeline: refuse two nodes under one key.
+
+        Asserted at every compile, and when a graph is built from another or loaded
+        (ITL-1848). Never resolved by a tie-break.
+
+        Args:
+            nodes: The nodes by capture key.
+            keys: Each capture key's graph key (``None``: a node without one).
+
+        Raises:
+            InconsistentSourceError: Naming both nodes: two slots when slots share a
+                node hash (the steps below them then share one too), so the error
+                names what its remedy renames.
+        """
+        pairs = shared_graph_keys(keys)
+        if not pairs:
+            return
+        slots = [
+            pair
+            for pair in pairs
+            if getattr(nodes[pair[1]], "node_type", None) == "source"
+        ]
+        _, first, second = (slots or pairs)[0]
+        raise shared_node_hash_error(nodes[first], nodes[second])
+
+    def _publish_graph_keys(self, keys: Mapping[str, str]) -> None:
+        """Re-key the compiled maps, given by capture key, to their graph keys."""
+        self._persistent_node_map = rekeyed(self._persistent_node_map, keys)
+        self._node_lut = rekeyed(self._node_lut, keys)
+        self._upstreams = rekeyed(self._upstreams, keys)
+        self._graph_edges = rekeyed_edges(self._graph_edges, keys)
+        self._graph_key_of.update(keys)
+        self._capture_key_of = {graph: capture for capture, graph in keys.items()}
+
+    def _capture_key(self, graph_key: str) -> str:
+        """The capture key of a compiled node's graph key."""
+        return self._capture_key_of.get(graph_key, graph_key)
+
+    def _compiled_key(self, capture_key: str) -> str:
+        """The graph key of a capture key."""
+        return self._graph_key_of.get(capture_key, capture_key)
+
+    def _capture_keyed(self, mapping: Mapping[str, _V]) -> dict[str, _V]:
+        """A compiled map re-keyed by capture keys, in its order."""
+        return rekeyed(mapping, self._capture_key_of)
+
+    def _capture_keyed_edges(self) -> list[tuple[str, str]]:
+        """The compiled edge list by capture keys, in its order."""
+        return rekeyed_edges(self._graph_edges, self._capture_key_of)
 
     @staticmethod
     def _ordered_node_map(
@@ -820,7 +1267,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         # from _hash_graph align with inv_by_node_hash.
         inv_by_node_hash: dict[str, PodInvocation] = {}
 
-        for node_hash, node in self._persistent_node_map.items():
+        for node_hash, node in self._capture_keyed(self._persistent_node_map).items():
             if isinstance(node, source_node_cls):
                 source_streams[
                     graph_hash(cast("IdentityChainProtocol", node)).to_string()
@@ -911,6 +1358,13 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         instance._validate_capture_sources(inputs)
         require_live_source_bindings(inputs)
         require_consistent_sources(invocation_source_uses(graph.invocations))
+        # The leaves pass the checks a direct capture applies, and are held as a
+        # direct capture holds them (ITL-1848).
+        imported = tuple(graph.source_streams.items())
+        leaves = instance._new_capture_leaves(
+            tuple(stream for _, stream in imported), tuple(key for key, _ in imported)
+        )
+        instance._commit_capture_leaves(leaves, imported)
         instance._source_streams = dict(graph.source_streams)
         capture_streams = instance._capture_key_memo()
         for inv in graph.invocations:

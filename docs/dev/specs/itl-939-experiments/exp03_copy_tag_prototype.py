@@ -214,7 +214,7 @@ print(
     [d.content_hash().to_hex()[:16] for _, d in s_c.iter_data()],
 )
 
-# 5. Nullable keys (every EDI key column is nullable in the DB schema).
+# 5. Nullable keys (the fixture uses nullable key columns).
 section("5. nullable tag -> nullable copy")
 tn = pa.Table.from_arrays(
     [t["subject_id"], t["session_start_datetime"], t["experiment_start_timestamp"]],

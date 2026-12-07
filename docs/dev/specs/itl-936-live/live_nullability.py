@@ -3,10 +3,11 @@
 Run from the repository root after ``spiral login``, with the ``spiraldb`` extra
 (``uv sync --all-extras``). Prints a JSON report; exit status 0 when every check passed.
 
-**Write mode** (scratch tables only; repeat the project id to allow writes):
+**Write mode** uses scratch tables in a dedicated project whose ID starts with ``test-``.
+Repeat the project ID to allow writes:
 
-    uv run python superpowers/specs/itl-936-live/live_nullability.py write \
-        --project edi-tutorial-v1-841226 --allow-writes edi-tutorial-v1-841226 \
+    uv run python docs/dev/specs/itl-936-live/live_nullability.py write \
+        --project test-example --allow-writes test-example \
         [--dataset meta] [--report write.json]   # dataset defaults to meta
 
 Creates tables ``<dataset>.itl936_<run>_*`` and drops every one of them at the end, even on
@@ -15,7 +16,7 @@ may be left behind). Checks:
 
 1. ``fresh``: right after ``create_table`` the schema holds only the key columns (the
    connector's test for "a table with no rows yet", where it writes the record).
-2. ``record``: ``SpiralDBConnector.upsert_records`` writes the record; SpiralDB's own schema
+2. ``record``: ``SpiralDBKeyedConnector.upsert_records`` writes the record; SpiralDB's own schema
    is all nullable; ``get_column_info`` and ``iter_batches`` restore the written nullability
    at every depth; ``SpiralDBTableSource`` gives ``T``; a pod ``x: float`` runs; a ``Join`` of
    two recorded tables runs; the saved job loads in a fresh process, with every row and
@@ -28,14 +29,14 @@ may be left behind). Checks:
    nullable struct field. Reports the rows and the child arrays as read back.
    ``struct_null_without_push_down``: a null struct written straight through pyspiral without
    ``push_down_nulls`` (refused, or what is stored); ``struct_null_connector``: the same rows
-   through ``SpiralDBConnector`` are refused by Orcapod before anything is written.
+   through ``SpiralDBKeyedConnector`` are refused by Orcapod before anything is written.
 5. ``metadata``: several keys in one ``set_metadata`` call; a 400-column record (chunked);
    an entry over 8 KiB (expected refused).
 
-**Read mode** (read-only; for the tutorial tables once they carry the record):
+**Read mode** checks existing tables that carry the record:
 
-    uv run python superpowers/specs/itl-936-live/live_nullability.py read \
-        --project edi-tutorial-v1-841226 --tables session,experiment \
+    uv run python docs/dev/specs/itl-936-live/live_nullability.py read \
+        --project my-project-123456 --tables session,session_event \
         --float-column <a required float column of the second table> [--report read.json]
 
 For each table: the record, the source's ``output_schema``, and that every recorded
@@ -194,7 +195,7 @@ def write_mode(project: str, dataset: str, report: dict[str, Any]) -> bool:
     import spiral as sp  # pyright: ignore[reportMissingImports]  (spiraldb extra, absent in the type-check job)
 
     from orcapod.databases import (
-        SpiralDBConnector,
+        SpiralDBKeyedConnector,
         read_nullability_record,  # pyright: ignore[reportAttributeAccessIssue]  # historical: measured with pyspiral, removed in ITL-1186
         write_nullability_record,  # pyright: ignore[reportAttributeAccessIssue]  # historical: measured with pyspiral, removed in ITL-1186
     )
@@ -216,7 +217,7 @@ def write_mode(project: str, dataset: str, report: dict[str, Any]) -> bool:
     created: list[str] = []
     ok = True
     try:
-        connector = SpiralDBConnector(project, dataset=dataset)
+        connector = SpiralDBKeyedConnector(project, dataset=dataset)
         # 1. fresh
         key_info = [ColumnInfo("k", pa.int64(), nullable=False)]
         connector.create_table_if_not_exists(names["a"], key_info, pk_column="k")
@@ -456,7 +457,9 @@ def read_mode(
     """
     import spiral as sp  # pyright: ignore[reportMissingImports]  (spiraldb extra, absent in the type-check job)
 
-    from orcapod.databases import read_nullability_record  # pyright: ignore[reportAttributeAccessIssue]  # historical: measured with pyspiral, removed in ITL-1186
+    from orcapod.databases import (
+        read_nullability_record,  # pyright: ignore[reportAttributeAccessIssue]  # historical: measured with pyspiral, removed in ITL-1186
+    )
     from orcapod.sources import SpiralDBTableSource
 
     proj = sp.Spiral().project(project)  # pyright: ignore[reportAttributeAccessIssue]  # historical: measured with pyspiral, removed in ITL-1186
@@ -510,8 +513,10 @@ def main() -> int:
     if args.mode == "write":
         if args.allow_writes != args.project:
             parser.error("write mode needs --allow-writes repeating --project")
-        if args.project.startswith("edi-sample-v"):
-            parser.error("never write to an edi-sample-v* project")
+        if not args.project.startswith("test-"):
+            parser.error(
+                "write mode requires a dedicated project whose ID starts with 'test-'"
+            )
         ok = write_mode(args.project, args.dataset or "meta", report)
     else:
         tables = [t for t in args.tables.split(",") if t]

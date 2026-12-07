@@ -1,4 +1,4 @@
-"""SpiralDBConnector — DBConnectorProtocol implementation backed by SpiralDB (spiral-sdk).
+"""SpiralDBKeyedConnector — DBConnectorProtocol implementation backed by SpiralDB (spiral-sdk).
 
 Requires the ``spiraldb`` optional extra: ``pip install orcapod[spiraldb]``.
 Authentication is spiral-sdk's: ``SPIRAL_*`` environment variables, or the credentials
@@ -6,16 +6,16 @@ Authentication is spiral-sdk's: ``SPIRAL_*`` environment variables, or the crede
 
 The connector is dataset-scoped: all tables are read from and written to
 a single ``(project_id, dataset)`` pair. They are SpiralDB's keyed tables. The schema each
-is read with is in the dataset's schema table (``spiraldb_schema_table``).
+is read with is in the dataset's schema table (``spiraldb_keyed.schema_table``).
 
-Example::
-
-    connector = SpiralDBConnector(project_id="my-project-123456", dataset="default")
+Examples:
+    connector = SpiralDBKeyedConnector(project_id="my-project-123456", dataset="default")
     rows = pa.Table.from_batches(connector.scan_batches("units"))
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -24,28 +24,35 @@ import re
 import urllib.parse
 import urllib.request
 import warnings
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import copy
-from threading import local
+from threading import Lock, local
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from weakref import WeakValueDictionary, proxy
 
 import pyarrow as pa
 import pyarrow.compute as pc
 from typing_extensions import override
 
-from orcapod.databases.spiraldb_nullability import (
+from orcapod.databases.spiraldb_keyed.nullability import (
     cast_changed_columns,
     check_no_nulls,
     schema_paths,
 )
-from orcapod.databases.spiraldb_schema_table import (
+from orcapod.databases.spiraldb_keyed.schema_table import (
     SCHEMA_TABLE,
+    KeptRows,
     SchemaTable,
     compared_columns,
     describe_difference,
 )
-from orcapod.databases.spiraldb_sign_in import require_sign_in
+from orcapod.databases.spiraldb_keyed.sign_in import require_sign_in, saved_login_path
+from orcapod.databases.spiraldb_keyed.tables import SpiralDBTables
+from orcapod.databases.spiraldb_keyed.writable_registry import (
+    register_writable_connector,
+)
+from orcapod.databases.write_lock import NoWriteLock, WriteLock
 from orcapod.errors import (
     NullInNonNullableColumnError,
     SpiralDBWriteNotSupportedError,
@@ -57,7 +64,10 @@ from orcapod.types.condition import (
     EQUALS,
     ColumnOperand,
     Condition,
+    Operator,
     Term,
+    check_float_equality,
+    check_value_for_column,
     is_range_type,
     timestamp_count,
 )
@@ -65,6 +75,8 @@ from orcapod.utils import arrow_utils
 from orcapod.utils.warning_utils import outside_orcapod_stacklevel
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     import spiral as sp
 else:
     from orcapod.utils.lazy_module import LazyModule
@@ -75,11 +87,14 @@ logger = logging.getLogger(__name__)
 
 # The largest batch a scan hands out. SpiralDB's default is 1,024 rows.
 _SCAN_BATCH_ROWS = 8_192
+# ScanDAL accepts up to 4,096 expression nodes. One equality leaf and its OR
+# consume five nodes. Reserve additional space for regular and fallback predicates.
+_MAX_SCAN_COMPARISONS = 512
 _LIST_TIMEOUT_S = 60
 _NO_WRITES = (
-    "Orcapod does not write SpiralDB tables through spiral-sdk yet; it reads them. Writing "
-    "is a follow-up of ITL-1186. Nothing was written. Store a job's results in another "
-    "database, for example DeltaTableDatabase."
+    "a plain SpiralDBKeyedConnector only reads SpiralDB tables; nothing was written. A job "
+    "keeps its tables in SpiralDB through a writable SpiralDB database: "
+    "ConnectorArrowDatabase(SpiralDBKeyedConnector(..., writable=True))"
 )
 # Tables a warning was issued for in this process (``UnrecordedTableSchemaWarning``).
 _warned_unrecorded: set[tuple[str, str]] = set()
@@ -135,7 +150,7 @@ def _about_table(table: str) -> Iterator[None]:
 
 
 # ---------------------------------------------------------------------------
-# SpiralDBConnector
+# SpiralDBKeyedConnector
 # ---------------------------------------------------------------------------
 
 
@@ -144,12 +159,14 @@ class SpiralDBTableNotFoundError(ValueError):
 
 
 @contextmanager
-def _service_call(doing: str) -> Iterator[None]:
+def _service_call(doing: str, health: _Health | None = None) -> Iterator[None]:
     """Note on a failing SDK call what Orcapod was doing: SpiralDB's errors often hold a
     status only.
 
     Args:
         doing: What the call does, and to what.
+        health: That of the client the call is made through: a failing call keeps the
+            client from new connectors (``_client_for``).
     """
     try:
         yield
@@ -157,25 +174,122 @@ def _service_call(doing: str) -> Iterator[None]:
         # The SDK's own error class is not named here: it may not be installed.
         if not isinstance(exc, (TableSchemaError, NullInNonNullableColumnError)):
             exc.add_note(f"SpiralDB: could not {doing}")
+            if health is not None:
+                health.failed = True
         raise
 
 
+# spiral-sdk 0.16.79 and later warn on every keyed-table open, attributed to the module
+# that calls the SDK (``stacklevel=3``): this one, for every open Orcapod makes. Orcapod
+# reads and writes keyed tables until it moves to spiral-sdk's Table format (ITL-1846), so
+# this one message is ignored for this module's own opens only: a user's own call to the
+# SDK, another message, and another category still warn.
+_KEYED_TABLE_DEPRECATION = r"Keyed tables are deprecated\.\Z"
+_THIS_MODULE = re.escape(__name__) + r"\Z"
+# The filter as ``warnings.filterwarnings`` stores it, to find it in ``warnings.filters``.
+_KEYED_TABLE_FILTER = (
+    "ignore",
+    re.compile(_KEYED_TABLE_DEPRECATION, re.IGNORECASE),
+    DeprecationWarning,
+    re.compile(_THIS_MODULE),
+    0,
+)
+
+
+def _ignore_keyed_table_deprecation() -> None:
+    """Ignore spiral-sdk's keyed-table deprecation for this module's own opens.
+
+    Called before each open, not once at import: a ``warnings.catch_warnings`` block
+    (pytest wraps every test in one) drops a filter added inside it. The first matching
+    filter wins, so the filter is kept FIRST, not merely present: a filter added after
+    an earlier open (``simplefilter("error")``, ``pytest.warns``, a recording
+    ``catch_warnings``) would otherwise rank ahead of it. ``filterwarnings`` removes the
+    older copy before inserting at the front, so the list never grows; in steady state
+    the filter is already first and the list does not change. No ``catch_warnings``
+    here: it swaps the process-wide filter list and is not safe with threads.
+    """
+    if not warnings.filters or warnings.filters[0] != _KEYED_TABLE_FILTER:
+        warnings.filterwarnings(
+            "ignore",
+            message=_KEYED_TABLE_DEPRECATION,
+            category=DeprecationWarning,
+            module=_THIS_MODULE,
+        )
+
+
 def _open_keyed_table(
-    client: Any, project_id: str, dataset: str, name: str
+    client: Any,
+    project_id: str,
+    dataset: str,
+    name: str,
+    health: _Health | None = None,
 ) -> Any | None:
     """Return the latest snapshot of a keyed table, or ``None`` if there is none.
 
     SpiralDB has no error class for a missing table. Only its exact message for this
     name means "no such table"; a missing project, a refused sign-in or a transport
     failure has another and is raised.
+
+    Args:
+        client: The SDK client.
+        project_id: The project containing the table.
+        dataset: The dataset containing the table.
+        name: The plain table name.
+        health: Optional connector client health to update on failure.
     """
-    with _service_call(f"open table {project_id}/{dataset}/{name}"):
+    with _service_call(f"open table {project_id}/{dataset}/{name}", health):
         try:
+            _ignore_keyed_table_deprecation()
             return client.keyed_table(project_id, dataset, name)
         except sp.SpiralError as exc:
             if str(exc).strip() != f"resource not found: {project_id}.{dataset}.{name}":
                 raise
             return None
+
+
+def _open_keyed_table_by_id(client: Any, table_id: str, asof: int | None = None) -> Any:
+    """Open a keyed table by its id, at version ``asof`` or the latest.
+
+    The one place Orcapod opens a keyed table by id, covered by the same filter as its
+    opens by name; the SDK's errors are raised as they are.
+
+    Args:
+        client: The spiral-sdk client.
+        table_id: The table's immutable id.
+        asof: The version to open, or ``None`` for the latest.
+    """
+    _ignore_keyed_table_deprecation()
+    if asof is None:
+        return client.keyed_table_by_id(table_id)
+    return client.keyed_table_by_id(table_id, asof=asof)
+
+
+def _create_keyed_table(
+    client: Any,
+    project_id: str,
+    dataset: str,
+    name: str,
+    key_schema: pa.Schema,
+    *,
+    exist_ok: bool,
+) -> Any:
+    """Create a keyed table and return it, with the SDK's errors as they are.
+
+    The one place Orcapod creates a keyed table, so that its creation is attributed to
+    this module and covered by the same filter as its opens (ITL-1837).
+
+    Args:
+        client: The spiral-sdk client.
+        project_id: The project.
+        dataset: The dataset.
+        name: The table.
+        key_schema: Its key columns, in key order.
+        exist_ok: Whether a table already there with these key columns is returned.
+    """
+    _ignore_keyed_table_deprecation()
+    return client.project(project_id).create_keyed_table(
+        dataset, name, key_schema, exist_ok=exist_ok
+    )
 
 
 def _warn_unrecorded(table: str, table_id: str) -> None:
@@ -266,10 +380,11 @@ def _api_url(overrides: Mapping[str, str] | None) -> str | None:
     return api_url
 
 
-def _new_client(overrides: Mapping[str, str] | None) -> Any:
-    """Return a spiral-sdk client.
+def _client_class(overrides: Mapping[str, str] | None) -> tuple[str | None, Any]:
+    """Return the service address and spiral-sdk's client class, a sign-in being present.
 
     Raises:
+        ValueError: As ``_api_url``.
         SpiralDBSignInError: If spiral-sdk would have to ask a person to sign in.
         ImportError: If spiral-sdk is not installed, or another package provides the
             ``spiral`` module (``pyspiral``, which must not be installed beside it).
@@ -284,7 +399,111 @@ def _new_client(overrides: Mapping[str, str] | None) -> Any:
             'install "orcapod[spiraldb]"'
         ) from exc
     require_sign_in()
-    return client_class(api_url=api_url)
+    return api_url, client_class
+
+
+class _Health:
+    """Whether a call of one SDK client failed (``_SharedClient``)."""
+
+    failed = False
+
+
+class _SharedClient:
+    """One spiral-sdk client, used by every connector of one service address and sign-in
+    in a process (ITL-1457).
+
+    Connectors hold it; the registry of clients does not, so it is released when the last
+    connector that uses it is closed.
+
+    Attributes:
+        sdk: spiral-sdk's client.
+        health: Whether a call through it failed: it is then given to no new connector,
+            which signs in again.
+        counts: The row counts taken through it, by table id and version
+            (``SpiralDBTable.count_rows``): a version never changes.
+    """
+
+    def __init__(self, sdk: Any) -> None:
+        self.sdk = sdk
+        self.health = _Health()
+        self.counts: dict[tuple[str, str], tuple[int, bool]] = {}
+
+
+# The clients of this process, and the rows of the schema tables it read. A forked child
+# starts with neither (``_forget_in_child``): a client of the parent hangs there, and a
+# lock a thread of the parent held stays locked.
+_clients: WeakValueDictionary[Any, _SharedClient] = WeakValueDictionary()
+_kept_rows: dict[tuple[str | None, str, str], KeptRows] = {}
+_registry_lock = Lock()  # held for the registries' own operations only
+
+
+def _forget_in_child() -> None:
+    """In a forked child: leave the parent's clients, kept rows and lock."""
+    global _clients, _kept_rows, _registry_lock
+    _clients = WeakValueDictionary()
+    _kept_rows = {}
+    _registry_lock = Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_in_child)
+
+
+def _sign_in_key() -> Any | None:
+    """Return what decides whom a new client signs in as, without keeping a credential.
+
+    It is a digest of the whole environment (spiral-sdk documents ``SPIRAL_*`` and takes
+    more: proxies, a home folder) and the state of the saved login's file, whose content
+    is not read. ``None`` when it cannot be told: the client is then not shared.
+    """
+    try:
+        environ = dict(os.environ)
+        path = saved_login_path(environ)
+        digest = hashlib.sha256(repr(sorted(environ.items())).encode()).hexdigest()
+    except (KeyError, RuntimeError, UnicodeError):
+        return None  # changed while it was read, or no home folder
+    try:
+        found = path.stat()
+        state = (found.st_dev, found.st_ino, found.st_size)
+        state = (*state, found.st_mtime_ns, found.st_ctime_ns)
+    except OSError:
+        state = None
+    return digest, str(path), state
+
+
+def _client_for(overrides: Mapping[str, str] | None) -> _SharedClient:
+    """Return this process's client of one service address and sign-in, made on first
+    use (ITL-1457).
+
+    Connectors built at the same time may each make one; they all use the first that was
+    registered. No lock is held while a client is made.
+
+    Raises:
+        ValueError: As ``_api_url``; ``ImportError`` and ``SpiralDBSignInError`` as
+            ``_client_class``.
+    """
+    api_url, client_class = _client_class(overrides)
+    sign_in = _sign_in_key()
+    key = (os.getpid(), client_class, api_url, sign_in)
+    with _registry_lock:
+        shared = None if sign_in is None else _clients.get(key)
+    if shared is not None and not shared.health.failed:
+        return shared
+    made = _SharedClient(client_class(api_url=api_url))
+    if sign_in is None or sign_in != _sign_in_key():
+        return made  # the sign-in changed meanwhile: whose it is is not known
+    with _registry_lock:
+        other = _clients.get(key)
+        if other is not None and not other.health.failed:
+            return other
+        _clients[key] = made
+        return made
+
+
+def _kept_rows_for(api_url: str | None, project_id: str, dataset: str) -> KeptRows:
+    """Return where this process keeps the rows of a dataset's schema table (ITL-1457)."""
+    with _registry_lock:
+        return _kept_rows.setdefault((api_url, project_id, dataset), KeptRows())
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -313,8 +532,38 @@ def _http_get_json(url: str, token: str | None) -> dict[str, Any]:
         return json.load(response)
 
 
-def _list_keyed_tables(client: Any, project_id: str, dataset: str) -> dict[str, str]:
-    """Return a dataset's keyed tables: their names by table id.
+STORE_KEY_REFUSAL = (
+    "a SpiralDB connector configuration with a 'store' key is not read: the writable "
+    "SpiralDB database is SpiralDBKeyedConnector(..., writable=True), saved as "
+    "'writable': true"
+)
+"""The refusal of a saved SpiralDB connector configuration that names ``store``."""
+
+
+def _service_address(client: Any) -> str:
+    """Return the service address a spiral-sdk client resolved, without a final ``/``.
+
+    The client's address and sign-in are not public API of the SDK: the pinned version
+    has them, and a version without them is refused here rather than guessed.
+
+    Args:
+        client: A spiral-sdk client.
+
+    Raises:
+        RuntimeError: If the client does not expose its resolved address.
+    """
+    native = getattr(client, "_native", None)  # no public accessor of the address
+    address = getattr(native, "api_url", None)
+    if not isinstance(address, str) or not address:
+        raise RuntimeError(
+            "this spiral-sdk client does not expose the service address it resolved "
+            "(_native.api_url); Orcapod needs the spiral-sdk version it pins"
+        )
+    return address.rstrip("/")
+
+
+def _list_dataset(client: Any, project_id: str, dataset: str) -> dict[str, str]:
+    """Return every keyed table name of a dataset by ID.
 
     spiral-sdk offers no listing of keyed tables, so this is the documented endpoint
     (docs.spiraldb.com, "List Keyed tables"), called with the client's address and
@@ -325,9 +574,9 @@ def _list_keyed_tables(client: Any, project_id: str, dataset: str) -> dict[str, 
         project_id: The project.
         dataset: The dataset; matched exactly by the service.
     """
-    native = client._native  # no public accessor of the address and sign-in
+    native = client._native  # no public accessor of the sign-in
     base = (
-        f"{str(native.api_url).rstrip('/')}/api/keyed-tables/projects/"
+        f"{_service_address(client)}/api/keyed-tables/projects/"
         f"{urllib.parse.quote(project_id, safe='')}/tables"
     )
     names: dict[str, str] = {}
@@ -341,9 +590,10 @@ def _list_keyed_tables(client: Any, project_id: str, dataset: str) -> dict[str, 
             f"{base}?{urllib.parse.urlencode(query)}", native.access_token()
         )
         # A page can be empty before the last one.
-        names.update(
-            (t["id"], t["table"]) for t in page["items"] if t["dataset"] == dataset
-        )
+        entries = cast("list[dict[str, str]]", page["items"])
+        for entry in entries:
+            if entry["dataset"] == dataset:
+                names[entry["id"]] = entry["table"]
         following = page.get("nextPageToken")
         if following is None:
             return names
@@ -365,7 +615,7 @@ def _literal(value: Any, arrow_type: pa.DataType) -> Any:
         arrow_type = pa.string()
     elif pa.types.is_large_binary(arrow_type):
         arrow_type = pa.binary()
-    if pa.types.is_float64(arrow_type):
+    if pa.types.is_float32(arrow_type) or pa.types.is_float64(arrow_type):
         return sp.literal(value, arrow_type)
     if pa.types.is_timestamp(arrow_type):
         # As a count of the unit: the SDK takes no datetime between two of them.
@@ -378,10 +628,6 @@ def _literal(value: Any, arrow_type: pa.DataType) -> Any:
         or pa.types.is_date(arrow_type)
     ):
         return sp.literal(value, arrow_type)
-    if pa.types.is_float32(arrow_type):
-        scalar_value = float(value) if type(value) is int else value
-        if math.isnan(value) or pa.scalar(scalar_value, arrow_type).as_py() == value:
-            return sp.literal(value, arrow_type)
     return None
 
 
@@ -389,51 +635,49 @@ _COMPARE = {"<": "lt", "<=": "lte", ">": "gt", ">=": "gte"}
 """The SDK function of each order comparison."""
 
 
-def _range_predicate(
-    column: str, operator: str, value: object, arrow_type: pa.DataType
-) -> Any:  # pyright: ignore[reportExplicitAny]  # an SDK expression, untyped
-    """Return the scan predicate ``column operator value``, applied by SpiralDB.
+class _ScanTerm(NamedTuple):
+    """A scan requirement with validated values and its available SDK literals."""
 
-    Only a column whose values SpiralDB orders as Orcapod does (``is_range_type``:
-    integers, timestamps, dates); a range is never read and compared here, since it
-    exists to bound the read.
-
-    Args:
-        column: The column's name.
-        operator: ``<``, ``<=``, ``>`` or ``>=``.
-        value: A bound checked against the column (``check_restriction``).
-        arrow_type: The column's type as SpiralDB stores it.
-
-    Raises:
-        ValueError: If the column's type takes no range.
-    """
-    literal = _literal(value, arrow_type) if is_range_type(arrow_type) else None
-    if literal is None:
-        raise ValueError(
-            f"column {column!r} holds {arrow_type}, which takes no range in a scan"
-        )
-    return getattr(sp, _COMPARE[operator])(sp.column(column), literal)
+    column: str
+    operator: Operator
+    values: tuple[object, ...]
+    literals: tuple[Any, ...]
 
 
-def _scan_terms(where: Condition | None) -> list[Term]:
-    """Return the requirements of a scan's condition, refusing what a scan cannot apply.
-
-    Raises:
-        ValueError: If a requirement is not a plain column equal to, or ordered against,
-            a value (``check_restriction`` refuses these before a source reads).
-    """
-    terms: list[Term] = []
+def _scan_terms(where: Condition | None, schema: pa.Schema) -> list[_ScanTerm]:
+    """Validate and encode all scan literals before deciding how to read."""
+    terms: list[_ScanTerm] = []
     for node in () if where is None else where.root.children:
         if not (
             isinstance(node, Term)
             and not node.path.fields
             and not isinstance(node.value, ColumnOperand)
-            and (node.operator == EQUALS or node.operator in _COMPARE)
+            and (node.operator in (EQUALS, "is_in") or node.operator in _COMPARE)
         ):
             raise ValueError(
-                f"a scan applies equalities and ranges of a column only; got {where}"
+                f"a scan applies equalities, memberships and ranges of a column only; got {where}"
             )
-        terms.append(node)
+        column = node.path.column
+        field = schema.field(column)
+        if node.operator in _COMPARE and not is_range_type(field.type):
+            raise ValueError(
+                f"column {column!r} holds {field.type}, which takes no range in a scan"
+            )
+        values: tuple[object, ...] = (node.value,)
+        if node.operator == "is_in":
+            assert isinstance(node.value, tuple) and node.value
+            values = node.value
+
+        literals: list[Any] = []
+        for value in values:
+            if node.operator == "is_in":
+                check_float_equality(column, value)
+            try:
+                check_value_for_column(value, field, require_exact=True)
+                literals.append(_literal(value, field.type))
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise TypeError(f"column {column!r} {exc}") from exc
+        terms.append(_ScanTerm(column, node.operator, values, tuple(literals)))
     return terms
 
 
@@ -564,6 +808,121 @@ def _key_range(plan: KeyRangePlan, column_types: Mapping[str, pa.DataType]) -> A
     return sp.KeyRange(start, end)
 
 
+def _physical_key_value(value: object, arrow_type: pa.DataType) -> Any:
+    """Return a point key in its stored order, using counts for timestamps."""
+    if isinstance(arrow_type, pa.TimestampType):
+        return timestamp_count(cast("datetime", value), arrow_type)
+    return value
+
+
+def _intersect_point_members(
+    member_sets: Sequence[_ScanTerm], kind: pa.DataType
+) -> dict[Any, Any] | None:
+    """Intersect the previously validated membership literals in physical key order."""
+    points: dict[Any, Any] | None = None
+    for term in member_sets:
+        if any(literal is None for literal in term.literals):
+            return None
+        typed = {
+            _physical_key_value(value, kind): literal
+            for value, literal in zip(term.values, term.literals, strict=True)
+        }
+        points = (
+            typed
+            if points is None
+            else {value: literal for value, literal in points.items() if value in typed}
+        )
+    return points
+
+
+def _key_point_ranges(
+    terms: Sequence[_ScanTerm], key_columns: Sequence[str], schema: pa.Schema
+) -> tuple[list[Any] | None, set[str]]:
+    """Return disjoint sorted point ranges and the memberships they enforce.
+
+    A deeper membership can replace a shallower one only if earlier fields have
+    fixed equalities. Those fixed fields must also satisfy any memberships on them.
+    An empty range list means the restriction matches no row.
+    """
+    memberships: dict[str, list[_ScanTerm]] = {}
+    equalities: dict[str, _ScanTerm] = {}
+    for term in terms:
+        if term.operator == "is_in":
+            memberships.setdefault(term.column, []).append(term)
+        elif term.operator == EQUALS:
+            equalities[term.column] = term
+    handled: set[str] = set()
+    if not memberships:
+        return None, handled
+
+    ranges: list[Any] | None = None
+    prefix: list[Any] = []
+    for column in key_columns:
+        kind = schema.field(column).type
+        # The float equality rule distinguishes the signs of zero. Key-bound
+        # behavior has not been verified for float fields, including in a prefix.
+        if pa.types.is_floating(kind):
+            break
+        equality = equalities.get(column)
+        literal = equality.literals[0] if equality is not None else None
+        if member_sets := memberships.get(column):
+            points = _intersect_point_members(member_sets, kind)
+            if points is not None:
+                values = points.keys()
+                if equality is not None and literal is not None:
+                    values = values & {_physical_key_value(equality.values[0], kind)}
+                if ranges != []:
+                    # Keep a contradiction from any earlier field, while still
+                    # planning the remaining fixed key fields.
+                    ranges = []
+                    for value in sorted(values):
+                        bound = sp.KeyBound((*prefix, points[value]))
+                        ranges.append(sp.KeyRange(bound, bound))
+                handled.add(column)
+        if literal is None:
+            break
+        prefix.append(literal)
+    return ranges, handled
+
+
+def _balanced_predicate(
+    predicates: list[Any], combine: Callable[[Any, Any], Any]
+) -> Any:
+    """Combine scan predicates in a tree of logarithmic depth."""
+    while len(predicates) > 1:
+        combined = [
+            combine(predicates[i], predicates[i + 1])
+            for i in range(0, len(predicates) - 1, 2)
+        ]
+        if len(predicates) % 2:
+            combined.append(predicates[-1])
+        predicates = combined
+    return predicates[0] if predicates else None
+
+
+def _membership_mask(array: Any, values: pa.Array[Any]) -> Any:
+    """Compare membership locally, using the same signed-zero rule as SpiralDB."""
+    compute: Any = pc
+    if pa.types.is_floating(array.type):
+        array = array.cast(pa.float64()).view(pa.uint64())
+    return compute.is_in(array, value_set=values)
+
+
+def _membership_values(
+    values: tuple[object, ...], arrow_type: pa.DataType
+) -> pa.Array[Any]:
+    """Build a local membership lookup using floating-point bits when needed."""
+    if pa.types.is_floating(arrow_type):
+        floats = [float(value) if isinstance(value, int) else value for value in values]
+        return pa.array(floats, type=pa.float64()).view(pa.uint64())
+    if isinstance(arrow_type, pa.TimestampType):
+        counts = [
+            timestamp_count(cast("datetime", value), arrow_type) for value in values
+        ]
+        return pa.array(counts, type=arrow_type)
+    return pa.array(values, type=arrow_type)
+
+
 def _equals(array: Any, value: Any) -> Any:
     """Return where ``array`` equals ``value``, as SpiralDB compares: floats as 64-bit
     numbers, ``0.0`` not equal to ``-0.0`` and NaN equal to NaN; a null is no match.
@@ -589,7 +948,7 @@ def _equals(array: Any, value: Any) -> Any:
 
 
 class SpiralDBTable:
-    """One SpiralDB table, looked up once (``SpiralDBConnector.lookup_table``).
+    """One SpiralDB table, looked up once (``SpiralDBKeyedConnector.lookup_table``).
 
     Every lookup of a table by name is a round trip to SpiralDB. A caller that needs
     several items of one table (a source's id, key, schema and version when it is built,
@@ -604,7 +963,7 @@ class SpiralDBTable:
     """
 
     def __init__(
-        self, connector: SpiralDBConnector, table: Any, table_name: str
+        self, connector: SpiralDBKeyedConnector, table: Any, table_name: str
     ) -> None:
         """Wrap the keyed ``table`` that ``connector`` looked up as ``table_name``."""
         self._connector = connector
@@ -614,7 +973,7 @@ class SpiralDBTable:
         # The SDK's handle of each other version opened (``_at``), by version.
         self._versions: dict[str, Any] = {}
 
-    def with_connector(self, connector: SpiralDBConnector) -> SpiralDBTable:
+    def with_connector(self, connector: SpiralDBKeyedConnector) -> SpiralDBTable:
         """Return this table read through ``connector``, which shares its SDK client.
 
         What was worked out per version is shared: a snapshot never changes.
@@ -626,12 +985,19 @@ class SpiralDBTable:
         duplicate._connector = connector
         return duplicate
 
-    def _reading(self, table: Any) -> _Reading:
-        """Return how a snapshot of this table is read, worked out once per version."""
+    def _reading(self, table: Any, *, found: pa.Schema | None = None) -> _Reading:
+        """Return how a snapshot of this table is read, worked out once per version.
+
+        Args:
+            table: The SDK's handle of the snapshot.
+            found: The snapshot's schema as SpiralDB reports it, if already known.
+        """
         self._connector._require_open()  # pyright: ignore[reportPrivateUsage]  # owns the handle
         version = str(table.version_id)
         if version not in self._readings:
-            self._readings[version] = self._connector._reading(table, self._table_name)  # pyright: ignore[reportPrivateUsage]  # owns the handle
+            self._readings[version] = self._connector._reading(  # pyright: ignore[reportPrivateUsage]  # owns the handle
+                table, self._table_name, found=found
+            )
         return self._readings[version]
 
     @property
@@ -644,17 +1010,46 @@ class SpiralDBTable:
         """The primary-key column names in declaration order (no round trip)."""
         return list(self._table.key_columns)
 
-    def arrow_schema(self, asof: int | None = None) -> pa.Schema:
+    def arrow_schema(
+        self, asof: int | None = None, *, reuse_snapshot_of: SpiralDBTable | None = None
+    ) -> pa.Schema:
         """The schema of the batches ``scan_batches`` yields (``get_arrow_schema``).
 
         Args:
             asof: Of this version; ``None`` for the version of the lookup.
+            reuse_snapshot_of: An earlier lookup by the same connector. Reuse the
+                exact snapshot's reported schema and, for an older version, its SDK
+                handle if the requested version already existed (ITL-1791). This
+                lookup still validates the recorded schema.
 
         Raises:
             TableSchemaError: If the table's row in the schema table cannot be read, or
                 disagrees with the table.
         """
-        return self._reading(self._at(asof)).schema
+        found = None
+        earlier = reuse_snapshot_of
+        if (
+            earlier is not None
+            and earlier._connector is self._connector
+            and earlier.table_id == self.table_id
+        ):
+            own = str(self._table.version_id)
+            version = own if asof is None else str(asof)
+            earlier_latest = str(earlier._table.version_id)
+            opened = None
+            if version == earlier_latest:
+                opened = earlier._table
+            elif int(version) < int(earlier_latest):
+                # An asof ahead of the earlier lookup can have resolved to an
+                # empty snapshot that reports the requested version anyway.
+                opened = earlier._versions.get(version)
+            if opened is not None and str(opened.version_id) == version:
+                if version != own:
+                    self._versions.setdefault(version, opened)
+                reading = earlier._readings.get(version)
+                if reading is not None:
+                    found = reading.found
+        return self._reading(self._at(asof), found=found).schema
 
     def version(self) -> int:
         """The table's version at the lookup (``get_table_version``)."""
@@ -669,8 +1064,10 @@ class SpiralDBTable:
         opened = self._versions.get(str(asof))
         if opened is None:
             with self._connector._service_call("open a version of", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
-                opened = self._connector._client.keyed_table_by_id(  # pyright: ignore[reportPrivateUsage]  # owns the handle
-                    self.table_id, asof=asof
+                opened = _open_keyed_table_by_id(
+                    self._connector._client,  # pyright: ignore[reportPrivateUsage]  # owns the handle
+                    self.table_id,
+                    asof,
                 )
             self._versions[str(asof)] = opened
         return opened
@@ -681,53 +1078,121 @@ class SpiralDBTable:
         where: Condition | None = None,
         limit: int | None = None,
         asof: int | None = None,
+        columns: Sequence[str] | None = None,
     ) -> Iterator[pa.RecordBatch]:
         """Yield prepared Arrow batches from this resolved table in key order.
 
         Args:
-            where: Equalities and ranges of columns, all of which must hold
-                (``SpiralDBConnector.scan_batches``).
+            where: Equalities, memberships and ranges of columns, all of which must hold
+                (``SpiralDBKeyedConnector.scan_batches``).
             limit: Read at most this many matching rows.
             asof: Read this version.
+            columns: The columns to read; ``None`` reads every column. Each batch
+                holds them in the snapshot's order. The columns of ``where`` are
+                scanned too, and removed after any comparison made here (ITL-1776).
 
         Raises:
             ValueError: If ``where`` holds anything else, or a range of a column whose
                 type takes none.
+            TypeError: If a literal does not fit its stored type exactly, or a
+                membership contains NaN or negative zero.
         """
         connector = self._connector
         table = self._at(asof)
         reading = self._reading(table)
-        predicate = None
+        terms = _scan_terms(where, reading.found)
+        key_columns = self.key_columns
+        key_ranges, handled = _key_point_ranges(terms, key_columns, reading.found)
+        if key_ranges == []:
+            return
+        if key_ranges is None and where is not None:
+            range_terms = [
+                node for node in where.root.children if isinstance(node, Term)
+            ]
+            column_types = {field.name: field.type for field in reading.found}
+            plan = key_range_plan(range_terms, list(key_columns), column_types)
+            if plan is not None:
+                key_ranges = [_key_range(plan, column_types)]
+        terms = [
+            term
+            for term in terms
+            if term.operator != "is_in" or term.column not in handled
+        ]
+        wanted: list[str] | None = None
+        scanned: list[str] | None = None
+        if columns is not None:
+            needed = set(columns) | {t.column for t in terms}
+            wanted = [n for n in reading.found.names if n in set(columns)]
+            scanned = [n for n in reading.found.names if n in needed]
+            reading = reading.projected(scanned)
+        predicates: list[Any] = []
+        membership_budget = max(0, _MAX_SCAN_COMPARISONS - 2 * len(terms))
+        pushed_comparisons = sum(term.operator != "is_in" for term in terms)
+        fallback_bounds: dict[str, tuple[tuple[Any, Any], tuple[Any, Any]]] = {}
         # Every equality compared here, in the order given: two of one column both hold.
         local: list[tuple[str, object]] = []
-        terms = _scan_terms(where)
+        local_memberships: list[tuple[str, pa.Array[Any]]] = []
         for term in terms:
-            column, value = term.path.column, term.value
+            column, values, literals = term.column, term.values, term.literals
             column_type = reading.found.field(column).type
-            if term.operator != EQUALS:
-                bound = _range_predicate(column, term.operator, value, column_type)
-                predicate = bound if predicate is None else sp.and_(predicate, bound)
+            if term.operator == "is_in":
+                if len(values) <= membership_budget:
+                    if all(literal is not None for literal in literals):
+                        field = sp.column(column)
+                        predicates.append(
+                            _balanced_predicate(
+                                [sp.eq(field, literal) for literal in literals], sp.or_
+                            )
+                        )
+                        membership_budget -= len(values)
+                        pushed_comparisons += len(values)
+                        continue
+                local_memberships.append(
+                    (
+                        column,
+                        _membership_values(values, reading.schema.field(column).type),
+                    )
+                )
+                if column in key_columns and is_range_type(column_type):
+                    ordered = [
+                        (_physical_key_value(member, column_type), literal)
+                        for member, literal in zip(values, literals, strict=True)
+                    ]
+                    low = min(ordered, key=lambda item: item[0])
+                    high = max(ordered, key=lambda item: item[0])
+                    if column in fallback_bounds:
+                        previous_low, previous_high = fallback_bounds[column]
+                        low = max(low, previous_low, key=lambda item: item[0])
+                        high = min(high, previous_high, key=lambda item: item[0])
+                    fallback_bounds[column] = low, high
                 continue
-            literal = _literal(value, column_type)
-            if literal is None and pa.types.is_float32(column_type):
-                # No float32 is exactly this value. The SDK would round it, so 0.1 would
-                # match the float32 nearest to it; a comparison of the values does not.
-                return
-            if literal is None:
-                local.append((column, value))
-                continue
-            equals = sp.eq(sp.column(column), literal)
-            predicate = equals if predicate is None else sp.and_(predicate, equals)
-        column_types = {field.name: field.type for field in reading.found}
-        plan = key_range_plan(terms, list(table.key_columns), column_types)
+            (literal,) = literals
+            if term.operator in _COMPARE:
+                predicates.append(
+                    getattr(sp, _COMPARE[term.operator])(sp.column(column), literal)
+                )
+            elif literal is None:
+                local.append((column, values[0]))
+            else:
+                predicates.append(sp.eq(sp.column(column), literal))
+        # The bounds only narrow the candidate scan. Skip them if the required
+        # comparisons already use the budget, and still check every membership locally.
+        for column, (low, high) in fallback_bounds.items():
+            if pushed_comparisons + 2 > _MAX_SCAN_COMPARISONS:
+                break
+            field = sp.column(column)
+            predicates.extend((sp.gte(field, low[1]), sp.lte(field, high[1])))
+            pushed_comparisons += 2
+        predicate = _balanced_predicate(predicates, sp.and_)
+        has_local = bool(local or local_memberships)
         with connector._service_call("read", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
             reader = table.scan(
+                scanned,
                 filter=predicate,
-                # Only narrows what is read: the filter still applies every term.
-                key_ranges=None if plan is None else [_key_range(plan, column_types)],
                 # The limit counts rows that match every condition.
-                limit=None if local else limit,
+                limit=None if has_local else limit,
                 batch_rows=_SCAN_BATCH_ROWS,
+                **({"key_ranges": key_ranges} if key_ranges is not None else {}),
             ).to_reader()
         left = limit
         try:
@@ -736,13 +1201,17 @@ class SpiralDBTable:
                     batch = next(reader, None)
                 if batch is None:
                     return
-                batch = reading.prepare(batch)
-                for column, value in local:
-                    batch = batch.filter(_equals(batch.column(column), value))
-                if local and left is not None:
-                    batch = batch.slice(0, left)
+                batch = reading.prepare(
+                    batch,
+                    memberships=local_memberships,
+                    equalities=local,
+                    limit=left if has_local else None,
+                )
+                if has_local and left is not None:
                     left -= batch.num_rows
-                if batch.num_rows or not local:
+                if wanted is not None and wanted != scanned:
+                    batch = batch.select(wanted)
+                if batch.num_rows or not has_local:
                     yield batch
         finally:
             reader.close()
@@ -823,8 +1292,43 @@ class _Reading:
         # The batch schema last found to have the snapshot's columns.
         self._accepted = found
 
-    def prepare(self, batch: pa.RecordBatch) -> pa.RecordBatch:
-        """Return a scanned batch under ``schema``, its non-null columns checked.
+    def projected(self, names: Sequence[str]) -> _Reading:
+        """Return this reading restricted to the columns ``names`` (ITL-1776).
+
+        The schemas keep the snapshot's column order and metadata; the non-null
+        checks keep only the paths under a kept column.
+        """
+        duplicate = copy(self)
+        kept = set(names)
+        duplicate.found = pa.schema(
+            [f for f in self.found if f.name in kept],
+            metadata=cast("dict[bytes | str, bytes | str] | None", self.found.metadata),
+        )
+        duplicate.schema = pa.schema(
+            [f for f in self.schema if f.name in kept],
+            metadata=cast(
+                "dict[bytes | str, bytes | str] | None", self.schema.metadata
+            ),
+        )
+        duplicate._paths = frozenset(p for p in self._paths if p[0] in kept)
+        duplicate._accepted = duplicate.found
+        return duplicate
+
+    def prepare(
+        self,
+        batch: pa.RecordBatch,
+        *,
+        memberships: Sequence[tuple[str, pa.Array[Any]]] = (),
+        equalities: Sequence[tuple[str, object]] = (),
+        limit: int | None = None,
+    ) -> pa.RecordBatch:
+        """Check layout, filter and limit the batch, then validate the returned rows.
+
+        Args:
+            batch: A batch as returned by the SDK.
+            memberships: Local membership conditions and their Arrow value sets.
+            equalities: Local equality conditions and their literals.
+            limit: The remaining number of matching rows to return.
 
         Raises:
             TableSchemaError: If the batch's columns are not the snapshot's.
@@ -841,6 +1345,12 @@ class _Reading:
                     table=self._table,
                 )
             self._accepted = batch.schema
+        for column, values in memberships:
+            batch = batch.filter(_membership_mask(batch.column(column), values))
+        for column, value in equalities:
+            batch = batch.filter(_equals(batch.column(column), value))
+        if limit is not None:
+            batch = batch.slice(0, limit)
         with _about_table(self._table):
             check_no_nulls(batch, self._paths)
         if batch.schema.equals(self.schema, check_metadata=True):
@@ -848,7 +1358,7 @@ class _Reading:
         return cast_changed_columns(batch, self.schema)
 
 
-class SpiralDBConnector:
+class SpiralDBKeyedConnector:
     """DBConnectorProtocol implementation backed by SpiralDB (spiral-sdk).
 
     Scoped to a single dataset within a SpiralDB project, and to its keyed tables. Auth
@@ -861,6 +1371,18 @@ class SpiralDBConnector:
         dataset: Dataset within the project. Defaults to ``"default"``.
         overrides: Optional: ``{"server.url": "https://api.spiraldb.dev"}``, the address
             of the service. Any other key is refused.
+        writable: Open the dataset as a writable SpiralDB database, a job's database
+            (ITL-1844), for ``ConnectorArrowDatabase``: tables named from their paths,
+            rows through the database codec. Its tables are read and written only
+            through ``ConnectorArrowDatabase``. One writer process per dataset at a time
+            is assumed, not checked (ITL-1899): concurrent writers are not supported,
+            and with two a run can store results twice, deliver side effects twice and
+            overwrite a cached source instead of refusing (``spiraldb_keyed.write_scope``).
+            Provisional in 0.4.0: the table format may change in a later version,
+            which may not read tables written now.
+        write_lock: Optional, for a writable connector: the ``WriteLock`` acquired
+            before a scope's first write to the dataset and released when the scope
+            ends (``write_lock``). ``None``: ``NoWriteLock``, which takes no lock.
     """
 
     def __init__(
@@ -868,33 +1390,160 @@ class SpiralDBConnector:
         project_id: str,
         dataset: str = "default",
         overrides: dict[str, str] | None = None,
+        *,
+        writable: bool = False,
+        write_lock: WriteLock | None = None,
     ) -> None:
+        if not isinstance(writable, bool):  # pyright: ignore[reportUnnecessaryIsInstance]  # a saved or user value
+            raise TypeError(f"writable must be True or False, got {writable!r}")
+        if write_lock is not None and not writable:
+            raise ValueError("write_lock is for a writable SpiralDB connector only")
+        if write_lock is not None and not callable(
+            getattr(write_lock, "acquire", None)
+        ):
+            raise TypeError(f"write_lock must have acquire(), got {write_lock!r}")
+        self._write_lock: WriteLock = (
+            NoWriteLock() if write_lock is None else write_lock
+        )
         self._project_id = project_id
         self._dataset = dataset
+        # A copy: a later change to the caller's mapping must not change the service
+        # this connector reads, saves or writes.
+        overrides = None if overrides is None else dict(overrides)
         self._overrides = overrides
         self._closed = False
-        self._client = _new_client(overrides)
+        # One client per service address and sign-in in the process (ITL-1457).
+        shared = _client_for(overrides)
+        self._shared = shared
+        self._client = client = shared.sdk
+        # Kept after close(): a read may end after it.
+        self._health = health = shared.health
         self._pid = os.getpid()
-        # Shared by every connector on this client (``share_client``).
-        self._counts: dict[tuple[str, str], tuple[int, bool]] = {}
-        client = self._client
+        # Shared by every connector on this client.
+        self._counts = shared.counts
         self._schemas = SchemaTable(
             project_id,
             dataset,
-            lambda: _open_keyed_table(client, project_id, dataset, SCHEMA_TABLE),
-            lambda doing: _service_call(f"{doing} of {project_id}/{dataset}"),
+            lambda: _open_keyed_table(
+                client, project_id, dataset, SCHEMA_TABLE, health
+            ),
+            lambda doing: _service_call(f"{doing} of {project_id}/{dataset}", health),
+            _kept_rows_for(_api_url(overrides), project_id, dataset),
         )
+        # Kept after ``close`` releases the tables, so a closed writable connector never
+        # acts as a plain one.
+        self._writable = writable
+        self._tables: SpiralDBTables | None = None
+        if writable:
+            # A run opens write scopes only while a writable connector exists.
+            register_writable_connector(self)
+            self._tables = self._new_tables()
+
+    def _new_tables(self) -> SpiralDBTables:
+        """The database tables of this connector's dataset, over its SDK client.
+
+        Each writable connector has its own, so a run's write scope attached to one
+        connector's tables is not another connector's (``share_client`` too).
+        """
+        from orcapod.databases.spiraldb_keyed.write_scope import one_call_scope
+
+        client, health = self._client, self._health
+        project_id, dataset = self._project_id, self._dataset
+        connector = proxy(self)  # the tables must not own their connector
+        return SpiralDBTables(
+            sp,
+            project_id,
+            dataset,
+            lambda name: _open_keyed_table(client, project_id, dataset, name, health),
+            lambda table_id: _open_keyed_table_by_id(client, table_id),
+            lambda name, key: _create_keyed_table(
+                client, project_id, dataset, name, key, exist_ok=False
+            ),
+            lambda: _list_dataset(client, project_id, dataset),
+            lambda doing: _service_call(f"{doing} of {project_id}/{dataset}", health),
+            lambda invocation: one_call_scope(connector, invocation=invocation),
+        )
+
+    @property
+    def write_lock(self) -> WriteLock:
+        """The ``WriteLock`` a write scope of this connector's dataset acquires before
+        its first write (``NoWriteLock`` unless one was given)."""
+        return self._write_lock
 
     def _require_open(self) -> None:
         """Raise RuntimeError if this connector has been closed."""
         if self._closed:
-            raise RuntimeError("SpiralDBConnector is closed")
+            raise RuntimeError("SpiralDBKeyedConnector is closed")
         require_same_process(self._pid)
 
-    def share_client(self) -> SpiralDBConnector:
-        """Return an independently closable connector in the same SDK client scope."""
+    def _writable_tables(self) -> SpiralDBTables | None:
+        """The database tables, or ``None`` on a plain connector.
+
+        For ``ConnectorArrowDatabase``, the only reader and writer of these tables.
+
+        Raises:
+            RuntimeError: If this is a writable connector and it has been closed.
+        """
+        if not self._writable:
+            return None
         self._require_open()
-        return copy(self)
+        return self._tables
+
+    def get_publisher_identity(self) -> str | None:
+        """Return the type and stable ID of the SDK's authenticated caller."""
+        self._require_open()
+        authorization = getattr(self._client, "authorization", None)
+        if authorization is None:
+            return None
+        with _service_call("read the authenticated caller", self._health):
+            principal = authorization.read_caller().principal
+            kind = principal.type
+            if kind not in (
+                "user",
+                "workload",
+                "application",
+                "installation",
+                "service",
+            ):
+                return None
+            identity = getattr(getattr(principal, kind), f"{kind}_id")
+            return f"{kind}:{identity}"
+
+    def _write_scope_key(self) -> tuple[str, str, str]:
+        """The dataset a write scope is opened for: service address, project, dataset.
+
+        The address is the one the client resolved, so connectors that reach one
+        service share one scope however their address was given (none, or the
+        default's).
+
+        Raises:
+            RuntimeError: If this connector is closed or its client does not expose
+                its resolved address.
+        """
+        self._require_open()
+        return (_service_address(self._client), self._project_id, self._dataset)
+
+    def _refuse_if_writable(self) -> None:
+        """Refuse an operation on raw tables of a writable connector."""
+        if self._writable:
+            raise ValueError(
+                "a writable SpiralDB connector reads and writes its tables through "
+                "ConnectorArrowDatabase only, never as raw tables"
+            )
+
+    def share_client(self) -> SpiralDBKeyedConnector:
+        """Return an independently closable connector in the same SDK client scope.
+
+        A writable connector's copy is writable too, registered as one, with the same
+        ``WriteLock``. It has its own tables: a run's write scope attached through one
+        of the two is not the other's.
+        """
+        self._require_open()
+        shared = copy(self)
+        if self._writable:
+            shared._tables = shared._new_tables()  # pyright: ignore[reportPrivateUsage]  # a copy of this class
+            register_writable_connector(shared)
+        return shared
 
     def _qualified(self, table_name: str) -> str:
         """Return ``"<project>/<dataset>/<table>"``, the table as errors name it."""
@@ -902,10 +1551,10 @@ class SpiralDBConnector:
 
     def _service_call(self, doing: str, table_name: str) -> Any:
         """Return a context that notes on a failing SDK call what it was doing."""
-        return _service_call(f"{doing} {self._qualified(table_name)}")
+        return _service_call(f"{doing} {self._qualified(table_name)}", self._health)
 
     def _require_user_table(self, table_name: str) -> None:
-        """Refuse the reserved name of the dataset's schema table."""
+        """Refuse names reserved for the dataset's internal tables."""
         if table_name == SCHEMA_TABLE:
             raise ValueError(
                 f"{SCHEMA_TABLE!r} is reserved: it is where Orcapod keeps the schemas of "
@@ -915,8 +1564,8 @@ class SpiralDBConnector:
     def get_table_names(self) -> list[str]:
         """Return all table names in this connector's dataset, sorted alphabetically.
 
-        The dataset's schema table is not one of them. A table it records that the
-        dataset no longer holds is warned about.
+        The listing excludes the internal schema table. A table recorded in
+        the schema table that the dataset no longer holds is warned about.
 
         Raises:
             TableSchemaError: If the dataset's schema table is not complete.
@@ -925,8 +1574,9 @@ class SpiralDBConnector:
             Sorted list of plain table name strings (no ``dataset.`` prefix).
         """
         self._require_open()
+        self._refuse_if_writable()
         with self._service_call("list the tables of", "*"):
-            listed = _list_keyed_tables(self._client, self._project_id, self._dataset)
+            listed = _list_dataset(self._client, self._project_id, self._dataset)
         with _about_table(f"{self._project_id}/{self._dataset}"):
             recorded = (
                 (self._schemas.rows() or {}) if SCHEMA_TABLE in listed.values() else {}
@@ -951,9 +1601,11 @@ class SpiralDBConnector:
 
         Raises:
             SpiralDBTableNotFoundError: If there is no such table.
-            ValueError: If the name is the schema table's.
+            ValueError: If the table is the internal schema table, or this
+                connector is writable.
         """
         self._require_open()
+        self._refuse_if_writable()
         self._require_user_table(table_name)
         missing = f"Table not found: {self._project_id}.{self._dataset}.{table_name}"
         if (
@@ -964,7 +1616,7 @@ class SpiralDBConnector:
         ):
             raise SpiralDBTableNotFoundError(missing)
         table = _open_keyed_table(
-            self._client, self._project_id, self._dataset, table_name
+            self._client, self._project_id, self._dataset, table_name, self._health
         )
         if table is None:
             raise SpiralDBTableNotFoundError(missing)
@@ -1006,16 +1658,26 @@ class SpiralDBConnector:
             )
         return row.schema
 
-    def _reading(self, table: Any, table_name: str) -> _Reading:
+    def _reading(
+        self, table: Any, table_name: str, found: pa.Schema | None = None
+    ) -> _Reading:
         """Return how an opened snapshot of ``table_name`` is read.
+
+        Args:
+            table: The SDK's handle of the snapshot.
+            table_name: Plain table name.
+            found: The snapshot's schema as SpiralDB reports it, when known already;
+                ``None`` reads it (a round trip).
 
         Raises:
             TableSchemaError: If the table's row cannot be read or disagrees with it.
         """
         self._require_open()
         qualified = self._qualified(table_name)
-        with self._service_call("read the schema of", table_name):
-            found = table.schema()
+        if found is None:
+            with self._service_call("read the schema of", table_name):
+                reported: pa.Schema = table.schema()
+            found = reported
         with _about_table(qualified):
             recorded = self._recorded_schema(table, table_name, found)
         return _Reading(found, recorded, qualified)
@@ -1092,15 +1754,16 @@ class SpiralDBConnector:
                 non-nullable column (naming the table and the column).
         """
         self._require_open()
+        self._refuse_if_writable()
         if params is not None:
             logger.warning(
-                "SpiralDBConnector does not support query parameters; "
+                "SpiralDBKeyedConnector does not support query parameters; "
                 "ignoring params=%r",
                 params,
             )
         if batch_size != 1000:
             logger.warning(
-                "SpiralDBConnector does not support batch_size; "
+                "SpiralDBKeyedConnector does not support batch_size; "
                 "batch sizing is controlled by the Spiral execution engine. "
                 "Ignoring batch_size=%r",
                 batch_size,
@@ -1118,15 +1781,17 @@ class SpiralDBConnector:
         """Scan a table, optionally restricted, and yield prepared Arrow batches.
 
         The restrictions are applied by SpiralDB, before any row reaches this
-        process, except a condition on a column its literals do not cover (``float16``):
-        that one is applied here, to the rows the other conditions select, and ``limit``
-        after it, so rows are transferred that are not returned. Batches arrive in key order; their sizes are SpiralDB's. Each batch has
-        the types, metadata and nullability ``iter_batches`` documents.
+        process, except memberships too large for one expression and conditions
+        on columns its literals do not cover (``float16``):
+        those are applied here before ``limit``, so a scan may transfer additional rows.
+        For large memberships on integer, timestamp or date key columns, SpiralDB can
+        also apply a range spanning the membership values. Batches arrive in key order
+        with the types, metadata and nullability ``iter_batches`` documents.
 
         Args:
             table_name: Plain table name (no dataset prefix).
             where: PROVISIONAL. Takes a ``Condition`` accepted by ``check_restriction``.
-                A row is read only if all equalities and ranges hold. SpiralDB applies
+                A row is read only if all equalities, memberships and ranges hold. SpiralDB applies
                 ranges of integer, timestamp or date columns.
             limit: Read at most this many rows, the first in key order.
             asof: Read the table as of this version (a ``get_table_version`` value).
@@ -1159,7 +1824,7 @@ class SpiralDBConnector:
         return self.lookup_table(table_name).arrow_schema()
 
     def get_spiral_table_id(self, table_name: str) -> str:
-        """Return SpiralDB's own id of the table (for example ``table_W7C01nkLTmEJ``).
+        """Return SpiralDB's own id of the table (for example ``table_example12345``).
 
         The id stays the same when the table is renamed. A table dropped and created
         again under the same name gets a new one.
@@ -1201,7 +1866,7 @@ class SpiralDBConnector:
         return self.lookup_table(table_name).row_count_estimate(asof=asof)
 
     def delete_table(self, table_name: str) -> None:
-        """Refuse to drop a table: Orcapod does not write SpiralDB yet.
+        """Refuse to drop a table: this connector writes nothing directly.
 
         Raises:
             SpiralDBWriteNotSupportedError: Always (ITL-1186).
@@ -1215,12 +1880,14 @@ class SpiralDBConnector:
         columns: list[ColumnInfo],
         pk_column: str,
     ) -> None:
-        """Refuse to create a table: Orcapod does not write SpiralDB yet.
+        """Refuse to create a table: this connector writes nothing directly.
 
         Raises:
-            SpiralDBWriteNotSupportedError: Always (ITL-1186).
+            ValueError: If the name is reserved for an internal table.
+            SpiralDBWriteNotSupportedError: For user tables (ITL-1186).
         """
         self._require_open()
+        self._require_user_table(table_name)
         raise SpiralDBWriteNotSupportedError(_NO_WRITES)
 
     def existing_record_ids(
@@ -1237,7 +1904,7 @@ class SpiralDBConnector:
         id_column: str,
         skip_existing: bool = False,
     ) -> None:
-        """Refuse to write rows: Orcapod does not write SpiralDB yet.
+        """Refuse to write rows: this connector writes nothing directly.
 
         Raises:
             SpiralDBWriteNotSupportedError: Always (ITL-1186).
@@ -1255,8 +1922,9 @@ class SpiralDBConnector:
     def unstorable_column_reason(
         self, name: str, arrow_type: pa.DataType, *, primary_key: bool
     ) -> str | None:
-        """Refuse every column: Orcapod does not write SpiralDB yet. A job whose database
-        is on this connector is refused when the database is attached, before it runs.
+        """Refuse every column: a plain connector writes nothing. A job whose database is
+        on a plain connector is refused when the database is attached, before it runs (a
+        writable SpiralDB database checks its columns itself).
 
         Args:
             name: The column's name.
@@ -1282,8 +1950,8 @@ class SpiralDBConnector:
         return None
 
     def validate_records(self, records: pa.Table) -> None:
-        """Refuse the rows: Orcapod does not write SpiralDB yet. Called before a database
-        on this connector buffers them.
+        """Refuse the rows: a plain connector writes nothing. Called before a database on
+        a plain connector buffers them.
 
         Args:
             records: The rows.
@@ -1297,11 +1965,16 @@ class SpiralDBConnector:
         """Close this connector and release its SDK client. Idempotent."""
         if not self._closed:
             self._closed = True
-            # spiral-sdk's client has no close method. Drop the owning references.
+            # spiral-sdk's client has no close method. Drop the owning references: the
+            # client goes with the last connector that uses it.
             del self._client
+            del self._shared
             del self._schemas
+            # The database tables hold the client too; a connector from
+            # ``share_client`` has its own.
+            self._tables = None
 
-    def __enter__(self) -> SpiralDBConnector:
+    def __enter__(self) -> SpiralDBKeyedConnector:
         return self
 
     def __exit__(self, *args: Any) -> None:
@@ -1310,42 +1983,52 @@ class SpiralDBConnector:
     def to_config(self) -> dict[str, Any]:
         """Serialize connection configuration to a JSON-compatible dict.
 
+        No credential is saved: spiral-sdk signs in from its environment or saved
+        login.
+
         Returns:
             Dict with ``connector_type``, ``project_id``, ``dataset``, and
-            ``overrides`` keys.
+            ``overrides`` keys, and ``writable: True`` for a writable connector.
 
         Raises:
             RuntimeError: If this connector has been closed.
         """
         self._require_open()
-        return {
-            "connector_type": "spiraldb",
+        config: dict[str, Any] = {
+            "connector_type": "spiraldb_keyed",
             "project_id": self._project_id,
             "dataset": self._dataset,
-            "overrides": self._overrides,
+            "overrides": None if self._overrides is None else dict(self._overrides),
         }
+        if self._writable:
+            config["writable"] = True
+        return config
 
     @classmethod
-    def from_config(cls, config: dict[str, Any]) -> SpiralDBConnector:
-        """Reconstruct a SpiralDBConnector from a config dict.
+    def from_config(cls, config: dict[str, Any]) -> SpiralDBKeyedConnector:
+        """Reconstruct a SpiralDBKeyedConnector from a config dict.
 
         Args:
             config: Dict with ``connector_type``, ``project_id``, and optionally
-                ``dataset`` and ``overrides`` keys.
+                ``dataset``, ``overrides`` and ``writable`` keys.
 
         Returns:
-            A new, open SpiralDBConnector instance.
+            A new, open SpiralDBKeyedConnector instance.
 
         Raises:
-            ValueError: If ``connector_type`` is not ``"spiraldb"``.
+            ValueError: If ``connector_type`` is not ``"spiraldb_keyed"``, or the config holds
+                a ``store`` key (not an option: ``writable``).
         """
-        if config.get("connector_type") != "spiraldb":
+        if config.get("connector_type") != "spiraldb_keyed":
             raise ValueError(
-                f"Expected connector_type 'spiraldb', "
+                f"Expected connector_type 'spiraldb_keyed', "
                 f"got {config.get('connector_type')!r}"
             )
+        if "store" in config:
+            raise ValueError(STORE_KEY_REFUSAL)
         return cls(
             project_id=config["project_id"],
             dataset=config.get("dataset", "default"),
             overrides=config.get("overrides"),
+            writable=config.get("writable", False),
         )

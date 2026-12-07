@@ -2,8 +2,8 @@
 
 Run after ``spiral login``, from the repository root:
 
-    uv run python superpowers/specs/itl-926-live/scan_cost_probe.py edi-sample-v1-855632 \
-        unit unit_location > scan_cost.txt
+    uv run python docs/dev/specs/itl-926-live/scan_cost_probe.py my-project-123456 \
+        sensor_reading sensor_location > scan_cost.txt
 
 For each table it prints the number of column groups and fragments (from the manifests, no
 data scan), then times one scan per column group (SpiralDB cannot scan the key columns

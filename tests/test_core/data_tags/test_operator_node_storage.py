@@ -39,6 +39,7 @@ from orcapod.pipeline import (
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.system_constants import OPERATOR_DB_SCHEMA_VERSION, constants
 from orcapod.types import CacheMode
+from orcapod.utils.arrow_utils import add_system_tag_columns
 
 JOB = "ops"
 
@@ -453,7 +454,7 @@ def test_operator_storage_keeps_one_declared_token_schema(
     origin = op.sources.DictSource(
         [{"k": 0, "x": 1}], tag_columns=["k"], tag_only_columns=True, source_id="seed"
     )
-    schema = pa.schema(
+    value_schema = pa.schema(
         [
             pa.field("k", pa.int64(), nullable=False),
             pa.field(
@@ -469,6 +470,10 @@ def test_operator_storage_keeps_one_declared_token_schema(
             ),
         ]
     )
+
+    schema = add_system_tag_columns(
+        value_schema.empty_table(), "fixture", origin.source_id, ()
+    ).schema
 
     def stream(mixed: bool) -> ArrowTableStream:
         rows: list[dict[str, int | str | list[list[int]] | list[list[str]] | None]] = [
@@ -486,8 +491,13 @@ def test_operator_storage_keeps_one_declared_token_schema(
                     "_source_x": [] if nested else None,
                 }
             )
-        return ArrowTableStream(
-            pa.Table.from_pylist(rows, schema=schema),
+        return ArrowTableStream._from_derived_table(
+            add_system_tag_columns(
+                pa.Table.from_pylist(rows, schema=value_schema),
+                "fixture",
+                origin.source_id,
+                [f"row_{i}" for i in range(len(rows))],
+            ),
             tag_columns=["k"],
             producer=op_filter,
             upstreams=(origin,),
@@ -504,7 +514,7 @@ def test_operator_storage_keeps_one_declared_token_schema(
         def iter_data(self):
             return self.current.iter_data()
 
-    stream_value = Snapshots(
+    stream_value = Snapshots._from_derived_table(
         schema.empty_table(), tag_columns=["k"], producer=op_filter, upstreams=(origin,)
     )
     store = make_store(tmp_path)
@@ -546,7 +556,7 @@ def test_operator_storage_keeps_one_declared_token_schema(
             ).to_prefixed_digest()
             == saved
         )
-    assert node.as_source().as_table().sort_by("k").to_pylist() == [
+    assert node.as_source(source_id="stored").as_table().sort_by("k").to_pylist() == [
         {"k": 0, "x": [[1]] if nested else 1},
         {"k": 1, "x": [[2]] if nested else 2},
     ]

@@ -5,8 +5,7 @@
 **Severity:** medium
 **Issue:** ITL-939
 
-A name cannot be in both the tag and the data group, so a key that a pod needs as data (EDI
-`session_start_datetime`, for elapsed-time arithmetic) could not reach a pod without a
+A name cannot be in both the tag and the data group, so a key that a pod needs as data (a session start timestamp for elapsed-time arithmetic) could not reach a pod without a
 workaround, and two of the obvious workarounds (keeping the column out of `tag_columns`, or
 reading the table twice and joining) give silently wrong joins. The developer rejected an
 operator for this (an operator must not put new content into the data group) and chose a
@@ -20,7 +19,7 @@ nullability, fresh source provenance, a schema-only `pipeline_hash`, and a defau
 saved job when its origin is. No existing hash or stored schema changed.
 
 Left open, tracked elsewhere: the same-name collisions that fail late in `Join`/`MergeJoin`
-and for a pod output key equal to a tag name (ITL-940); the gaps of the plain
-`node.as_source()` form, which has no system tags and cannot be saved, and whose zero-row
-table before the node has run takes its Arrow types from the Python schema (ITL-956);
+and for a pod output key equal to a tag name (ITL-940); the original gaps of the plain
+`node.as_source()` form (ITL-956). ITL-1564 adds one fresh system-tag pair and new
+source-info tokens to plain reads. The broader save/load work is part of ITL-1466.
 `GroupBy` promoting non-key tags into data (ITL-955, fixed separately).

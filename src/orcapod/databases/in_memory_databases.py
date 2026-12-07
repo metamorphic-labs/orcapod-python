@@ -539,6 +539,12 @@ class InMemoryArrowDatabase:
                 seen.add(key[len(prefix_slash) :])
         return sorted(tuple(k.split("/")) for k in seen if k)
 
+    def list_exact_table_paths(
+        self, prefix: tuple[str, ...] = ()
+    ) -> list[tuple[str, ...]]:
+        """List the original stored paths relative to this view."""
+        return self.list_table_paths(prefix)
+
     def list_table_paths(self, prefix: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
         """List the paths of the tables stored under ``prefix``.
 
@@ -610,6 +616,8 @@ class InMemoryArrowDatabase:
         record_id: str | bytes,
         record_id_column: str | None = None,
         flush: bool = False,
+        *,
+        committed_only: bool = False,
     ) -> "pa.Table | None":
         if flush:
             self.flush()
@@ -618,7 +626,7 @@ class InMemoryArrowDatabase:
         record_key = self._get_record_key(record_path)
 
         # Check pending first
-        if record_id in self._pending_record_ids[record_key]:
+        if not committed_only and record_id in self._pending_record_ids[record_key]:
             pending = self._pending_batches[record_key]
             filtered = pending.filter(pc.field(self.RECORD_ID_COLUMN) == record_id)
             if filtered.num_rows > 0:
@@ -644,6 +652,17 @@ class InMemoryArrowDatabase:
         if table is None:
             return None
         return self._handle_record_id_column(table, record_id_column)
+
+    def get_committed_records(
+        self, record_path: tuple[str, ...], record_id_column: str | None = None
+    ) -> pa.Table | None:
+        """Return committed records without reading the pending batch."""
+        table = self._tables.get(self._get_record_key(record_path))
+        return (
+            None
+            if table is None
+            else self._handle_record_id_column(table, record_id_column)
+        )
 
     def get_records_by_ids(
         self,
@@ -712,6 +731,9 @@ class InMemoryArrowDatabase:
         column_values: "Collection[tuple[str, Any]] | Mapping[str, Any]",
         record_id_column: str | None = None,
         flush: bool = False,
+        *,
+        columns: Collection[str] | None = None,
+        committed_only: bool = False,
     ) -> "pa.Table | None":
         if flush:
             self.flush()
@@ -720,7 +742,7 @@ class InMemoryArrowDatabase:
         committed = self._tables.get(record_key)
         if committed is not None and committed.num_rows == 0:
             committed = None
-        pending = self._pending_batches.get(record_key)
+        pending = None if committed_only else self._pending_batches.get(record_key)
         if pending is not None and pending.num_rows == 0:
             pending = None
         if committed is None and pending is None:
@@ -747,6 +769,8 @@ class InMemoryArrowDatabase:
         filtered = parts[0] if len(parts) == 1 else pa.concat_tables(parts)
         if filtered.num_rows == 0:
             return None
+        if columns is not None:
+            filtered = filtered.select([*columns, self.RECORD_ID_COLUMN])
         return self._handle_record_id_column(filtered, record_id_column)
 
     def _filter_committed(

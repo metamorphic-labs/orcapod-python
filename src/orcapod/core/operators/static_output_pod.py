@@ -6,6 +6,7 @@ import logging
 from abc import abstractmethod
 from collections.abc import (
     AsyncIterator,
+    Callable,
     Collection,
     Iterable,
     Iterator,
@@ -57,6 +58,7 @@ from orcapod.core.output_bindings import (
 )
 from orcapod.core.streams.arrow_table_stream import (
     ArrowTableStream,
+    WholeRead,
 )
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
@@ -266,22 +268,26 @@ class StaticOutputOperatorPod(TraceableBase):
         """Describe symmetry/ordering constraints on input arguments.
 
         Returns a structure encoding which arguments can be reordered:
-        - ``frozenset``: Arguments commute (order doesn't matter).
+        - ``SymmetricGroup``: Arguments commute (order doesn't matter); every
+          occurrence is kept, so an input given twice counts twice.
+        - ``frozenset``: Arguments commute too, but a set collapses repeated inputs
+          and hashes its members (the streams); prefer ``SymmetricGroup``.
         - ``tuple``: Arguments have fixed positions.
         - Nesting expresses partial symmetry.
 
         Examples:
             Full symmetry (Join)::
 
-                return frozenset([a, b, c])
+                return SymmetricGroup((a, b, c))
 
             No symmetry (Concatenate)::
 
                 return (a, b, c)
 
-            Partial symmetry::
+            Partial symmetry (``a`` and ``b`` are interchangeable, ``c`` has a
+            fixed position)::
 
-                return (frozenset([a, b]), c)
+                return (SymmetricGroup((a, b)), c)
         """
         ...
 
@@ -1015,10 +1021,11 @@ class StaticOutputOperatorPod(TraceableBase):
     ) -> None:
         """Run this operator over input channels of Arrow record batches.
 
-        The Arrow-record-batch form of ``async_execute`` (ITL-1347, stage 5); the
-        nodes and the orchestrator still call the row form until they are wired to
-        this one, which then takes its name. The operator has one body for both
-        paths, ``static_process``: each input's description is its channel's stream
+        The Arrow-record-batch form of ``async_execute`` (ITL-1347, stage 5). A job's
+        async run calls it through ``OperatorJobNode.async_execute_batches`` for the
+        operator nodes of its batch region (stage 5a, ITL-1845); every other node
+        still calls the row form. The operator has one body for both paths,
+        ``static_process``: each input's description is its channel's stream
         (identity, pipeline hash, data context, keys), as on the sync path.
 
         A row-by-row operator (``ROW_BY_ROW``) is applied to each record batch as it
@@ -1036,7 +1043,9 @@ class StaticOutputOperatorPod(TraceableBase):
         When the operator is done its inputs are closed, then its output
         (``finish_operator``), so a failing close fails the output. If the operator
         fails or is cancelled, the output fails instead, so no reader takes it for
-        complete; every input is closed in either case.
+        complete; every input is closed in either case. In a job the output holds its
+        end (``OutputChannel(hold_end=True)``): its readers see the end only once the
+        node's own work after the close succeeded.
 
         Args:
             inputs: One input channel per input stream, in the operator's order.
@@ -1049,9 +1058,10 @@ class StaticOutputOperatorPod(TraceableBase):
                 # The input's token types across its batches: a batch that declares
                 # another type than the earlier ones is refused, never processed alone.
                 settled: dict[str, pa.DataType] = {}
+                streams = channel.batch_streams()
                 async for batch in channel:
                     settled = settle_token_types(batch, settled)
-                    await self._send_processed([batch], channel.stream, output)
+                    await self._send_processed([batch], streams, output)
             else:
                 streams = await _streams_of(inputs)
                 await self._send_result(self.static_process(*streams), output)
@@ -1064,7 +1074,7 @@ class StaticOutputOperatorPod(TraceableBase):
     async def _send_processed(
         self,
         batches: Sequence[pa.RecordBatch],
-        stream: StreamProtocol,
+        streams: Callable[[Sequence[pa.RecordBatch]], StreamProtocol],
         output: RecordBatchOutput,
     ) -> None:
         """Apply this operator to some record batches of one input and send the result.
@@ -1074,12 +1084,10 @@ class StaticOutputOperatorPod(TraceableBase):
 
         Args:
             batches: Record batches of the input's rows, in order.
-            stream: The input's describing stream.
+            streams: Makes streams of the input's describing stream.
             output: The channel to send the result into.
         """
-        await self._send_result(
-            self.static_process(stream_from_batches(stream, batches)), output
-        )
+        await self._send_result(self.static_process(streams(batches)), output)
 
     @staticmethod
     async def _send_result(result: StreamProtocol, output: RecordBatchOutput) -> None:
@@ -1222,15 +1230,17 @@ def stream_from_batches(
 
     The one place a stream is made from Arrow record batches: what an output channel
     gives once closed (``OutputChannel.result``), what an input channel delivered
-    (``InputChannel.to_stream``), and the record batches a row-by-row operator is
-    applied to. The batches are put under one another in the order given, and the
+    (``InputChannel.to_stream``), the record batches a row-by-row operator is
+    applied to, and the rows a job hands a node outside its batch region. The
+    batches are put under one another in the order given, and the
     table is handed on as a node hands its rows to its successors
     (``_output_stream``): declared system-tag flags are restored, and source-info
     fields are nullable and keep the stream's declared types. If the stream
     has no token types yet, the populated batches establish them.
     The result keeps ``stream``'s producer, upstreams, pipeline hash and data context.
     With no batch it is ``stream``'s zero-row input, or the accepted channel schema
-    if the stream cannot supply a typed zero-row input.
+    if the stream cannot supply a typed zero-row input. ``BatchStreams`` makes
+    several such streams of one description, reading the description once.
 
     Args:
         stream: The describing stream: the node or stream the rows are of.
@@ -1240,29 +1250,119 @@ def stream_from_batches(
     Returns:
         A complete, re-readable stream over the rows.
     """
-    typed = typed_zero_row_table(stream)
-    if declared_schema is None and typed is not None:
-        declared_schema = typed.schema
-    if declared_schema is None and batches:
-        declared_schema = batches[0].schema
-    table = concatenate_batches(
-        batches,
-        declared_schema=declared_schema,
-        declared_tokens=declared_token_types(stream),
-    )
-    if table is None:
-        if typed is not None or declared_schema is None:
-            return StaticOutputOperatorPod._materialize_upstream([], stream)  # pyright: ignore[reportPrivateUsage]  # the zero-row input of an operator
-        table = declared_schema.empty_table()
-        tag_keys, data_keys = _keys_in_delivered_order(
-            stream.keys(), table.column_names
+    return BatchStreams(stream, declared_schema=declared_schema)(batches)
+
+
+class BatchStreams:
+    """Makes streams of record batches of one describing stream (``stream_from_batches``).
+
+    The description's zero-row table and token types are read once, at the first
+    stream that needs them, not once per stream: a channel's batches are made into
+    streams one by one (a row-by-row operator's input, a job's rows at the edge of
+    its batch region, ITL-1347), and the description does not change while they are
+    (its bindings are checked where the batches are read). Every stream it makes is
+    exactly what ``stream_from_batches`` gives for the same batches.
+
+    Args:
+        stream: The describing stream.
+        declared_schema: The declaration already accepted by an output channel.
+    """
+
+    def __init__(
+        self, stream: StreamProtocol, *, declared_schema: pa.Schema | None = None
+    ) -> None:
+        """Hold the description; nothing is read until a stream is made."""
+        self.stream = stream
+        self._declared_schema = declared_schema
+        self._typed: pa.Table | None = None
+        self._typed_known = False
+        self._tokens: dict[str, pa.DataType] | None = None
+        self._keys: tuple[Sequence[str], Sequence[str]] | None = None
+        self._bindings: OutputBindings | None = None
+
+    def _description_keys(self) -> tuple[Sequence[str], Sequence[str]]:
+        """The description's keys, read once."""
+        if self._keys is None:
+            self._keys = self.stream.keys()
+        return self._keys
+
+    def _description_bindings(self) -> OutputBindings:
+        """The description's bindings, captured at the first stream made."""
+        if self._bindings is None:
+            self._bindings = capture_output_bindings(self.stream)
+        return self._bindings
+
+    def read_description(
+        self, declared_tokens: Mapping[str, pa.DataType] | None = None
+    ) -> None:
+        """Read the description's zero-row table, token types and output bindings
+        now (reads no row): the streams made later carry the bindings as they are
+        now.
+
+        Args:
+            declared_tokens: The description's token types, when already read
+                (``declared_token_types`` of the same stream).
+        """
+        _ = self._typed_table()
+        _ = self._description_bindings()
+        if self._tokens is None:
+            self._tokens = (
+                declared_token_types(self.stream)
+                if declared_tokens is None
+                else dict(declared_tokens)
+            )
+
+    def _typed_table(self) -> pa.Table | None:
+        """The description's typed zero-row table, read once."""
+        if not self._typed_known:
+            self._typed = typed_zero_row_table(self.stream)
+            self._typed_known = True
+        return self._typed
+
+    def __call__(
+        self,
+        batches: Sequence[pa.RecordBatch],
+        *,
+        declared_schema: pa.Schema | None = None,
+    ) -> StreamProtocol:
+        """Return ``batches`` as a stream of the description (``stream_from_batches``).
+
+        Args:
+            batches: The record batches, in order.
+            declared_schema: The declaration an output channel accepted, in place of
+                the one given at construction.
+        """
+        stream = self.stream
+        if declared_schema is None:
+            declared_schema = self._declared_schema
+        typed = self._typed_table()
+        if declared_schema is None and typed is not None:
+            declared_schema = typed.schema
+        if declared_schema is None and batches:
+            declared_schema = batches[0].schema
+        if self._tokens is None:
+            self._tokens = declared_token_types(stream)
+        table = concatenate_batches(
+            batches,
+            declared_schema=declared_schema,
+            declared_tokens=self._tokens,
         )
-        return StaticOutputOperatorPod._as_upstream_stream(  # pyright: ignore[reportPrivateUsage]  # the zero-row result under the channel declaration
-            table, tag_keys, data_tag_names(tag_keys, data_keys), stream
+        if table is None:
+            if typed is not None or declared_schema is None:
+                return StaticOutputOperatorPod._materialize_upstream([], stream)  # pyright: ignore[reportPrivateUsage]  # the zero-row input of an operator
+            table = declared_schema.empty_table()
+            tag_keys, data_keys = _keys_in_delivered_order(
+                self._description_keys(), table.column_names
+            )
+            return StaticOutputOperatorPod._as_upstream_stream(  # pyright: ignore[reportPrivateUsage]  # the zero-row result under the channel declaration
+                table, tag_keys, data_tag_names(tag_keys, data_keys), stream
+            )
+        return StaticOutputOperatorPod._output_stream(  # pyright: ignore[reportPrivateUsage]  # F and the identity, stage 2's
+            table,
+            _keys_in_delivered_order(self._description_keys(), table.column_names),
+            stream,
+            bindings=self._description_bindings(),
         )
-    return StaticOutputOperatorPod._output_stream(  # pyright: ignore[reportPrivateUsage]  # F and the identity, stage 2's
-        table, _keys_in_delivered_order(stream.keys(), table.column_names), stream
-    )
 
 
 def _keys_in_delivered_order(
@@ -1449,6 +1549,10 @@ class RowsOnRead(MaterializedOutput):
     # Not a stream the row-built form already made: a channel opened on it reads it.
     _orcapod_row_built_output = False
 
+    # A projected source node's output (ITL-1798): its rows are this whole read's,
+    # made when they are first read (``rows_on_read_of``).
+    _row_loader: WholeRead | None = None
+
     def __init__(
         self,
         rows: Iterable[tuple[TagProtocol, DataProtocol]],
@@ -1475,9 +1579,17 @@ class RowsOnRead(MaterializedOutput):
         self._require_current_output()
         if self._stream is None:
             refuse_identity_io("this stream requires materializing rows")
-            stream = StaticOutputOperatorPod._materialize_upstream(
-                self._rows, self._node
-            )
+            # Read once: a concurrent ``iter_data`` clears it after taking the rows.
+            loader = self._row_loader
+            if loader is not None:
+                # Rows not read yet: the stream reads them on its first row access.
+                stream = whole_on_read(
+                    self._node, loader, bindings=self._output_bindings
+                )
+            else:
+                stream = StaticOutputOperatorPod._materialize_upstream(
+                    self._rows, self._node
+                )
             assert isinstance(stream, ArrowTableStream)
             stream._output_bindings = self._output_bindings  # pyright: ignore[reportPrivateUsage]  # The view represents these same rows.
             self._stream = stream
@@ -1495,6 +1607,12 @@ class RowsOnRead(MaterializedOutput):
     def iter_data(self) -> Iterator[tuple[TagProtocol, DataProtocol]]:
         """The rows it holds, unchanged (their meta columns included), as ``main``."""
         self._require_current_output()
+        # Read once: a concurrent reader clears it after taking the rows (the rows
+        # are set first, so a reader that finds no loader finds them).
+        loader = self._row_loader
+        if loader is not None:
+            self._rows = list(loader().iter_data())
+            self._row_loader = None
         if not self._output_bindings:
             return iter(self._rows)
         return self._iter_current_rows()
@@ -1677,6 +1795,54 @@ def rows_on_read(
     # ``RowsOnRead`` stands for the stream it builds; the checker cannot see that
     # through its delegation, so the cast goes through object.
     return cast(StreamProtocol, cast(object, RowsOnRead(rows, node, bindings=bindings)))
+
+
+def whole_on_read(
+    node: StreamProtocol, loader: WholeRead, *, bindings: OutputBindings
+) -> StreamProtocol:
+    """A projected source node's output: main's stream, its rows read when first read.
+
+    The stream the whole read gives (``_output_stream``: the node's table as the
+    node's stream), built now from the node's zero-row table, so that every member
+    that describes it reads nothing; its first row access takes ``loader``'s whole
+    read (ITL-1798).
+
+    Args:
+        node: The source node.
+        loader: The node's whole read.
+        bindings: The bindings at production.
+    """
+    table = typed_zero_row_table(node)
+    if table is None:  # pragma: no cover - a projected node types its rows
+        raise RuntimeError("A projected source node types its rows.")
+    tag_keys, data_keys = loader.keys
+    stream = StaticOutputOperatorPod._as_upstream_stream(
+        StaticOutputOperatorPod._in_row_order(table, tag_keys),
+        tag_keys,
+        data_tag_names(tag_keys, data_keys),
+        node,
+        bindings=bindings,
+    )
+    stream._row_loader = loader  # pyright: ignore[reportPrivateUsage]  # its rows, read when first read
+    return stream
+
+
+def rows_on_read_of(
+    node: StreamProtocol, loader: WholeRead, *, bindings: OutputBindings
+) -> StreamProtocol:
+    """A projected source node's output as the async route collects it (``RowsOnRead``).
+
+    It holds no row: its rows are ``loader``'s whole read, made when they are first
+    read, and its stream, until then, ``whole_on_read`` (ITL-1798).
+
+    Args:
+        node: The source node.
+        loader: The node's whole read.
+        bindings: The bindings at production.
+    """
+    output = RowsOnRead([], node, bindings=bindings)
+    output._row_loader = loader  # pyright: ignore[reportPrivateUsage]  # its rows, read when first read
+    return cast(StreamProtocol, cast(object, output))
 
 
 def at_edge(stream: StreamProtocol) -> StreamProtocol:

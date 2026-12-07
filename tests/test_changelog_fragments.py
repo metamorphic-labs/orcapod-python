@@ -97,6 +97,17 @@ def test_repository_fragments_directory_has_a_readme() -> None:
     assert (REPO_ROOT / "changelog.d" / "README.md").is_file()
 
 
+def test_unreleased_fragments_do_not_advertise_removed_spiraldb_lease_apis() -> None:
+    for fragment in (REPO_ROOT / "changelog.d").glob("*.md"):
+        text = fragment.read_text(encoding="utf-8")
+        for retired_api in (
+            "spiraldb_lease.clear",
+            "LeaseBusyError",
+            "SpiralDBLeaseRequiredError",
+        ):
+            assert retired_api not in text, fragment.name
+
+
 # --- --check ------------------------------------------------------------------------
 
 

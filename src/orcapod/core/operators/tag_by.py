@@ -81,7 +81,6 @@ class TagBy(UnaryOperator):
 
     def __init__(self, columns: str | Iterable[str], **kwargs: Any) -> None:
         names = _tag_by_names(columns)
-        schema_utils.require_names_not_meta(names)
         schema_utils.require_names_not_system(names)
         schema_utils.require_names_without_separator(names)
         self.columns: tuple[str, ...] = names

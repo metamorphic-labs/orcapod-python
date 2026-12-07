@@ -23,7 +23,7 @@ from orcapod.pipeline.serialization import resolve_source_from_config
 from orcapod.sources import SpiralDBTableSource
 from tests.test_databases import fake_spiral_sdk
 
-_PROJECT = "edi-sample"
+_PROJECT = "example-project"
 _KEYS = pa.schema(
     [pa.field("subject_id", pa.string()), pa.field("timestamp", pa.uint64())]
 )
@@ -325,13 +325,14 @@ class TestRowCap:
     """``max_rows`` refuses a read that could exceed it."""
 
     def test_a_read_over_the_cap_is_refused_before_scanning(self, project):
-        """A read over ``max_rows`` fails before any scan, saying how to narrow it."""
+        """A read that hands rows on over ``max_rows`` fails before any scan, saying
+        how to narrow it."""
         source = SpiralDBTableSource(
             _PROJECT, "event", max_rows=3, tag_only_columns=True
         )
 
         with pytest.raises(SourceTooLargeError) as raised:
-            source.as_table()
+            next(source.iter_data())
 
         assert fake_spiral_sdk.scan_log == []
         message = str(raised.value)
@@ -339,8 +340,24 @@ class TestRowCap:
         # Counting stopped one past the cap.
         assert [c.limit for c in fake_spiral_sdk.count_log] == [4]
         assert "limit=" in message and "where=" in message
-        with pytest.raises(SourceTooLargeError):
-            list(source.iter_data())
+
+    def test_a_whole_table_over_the_cap_is_refused_without_a_count(self, project):
+        """``as_table`` hands no row on before it ends: it reads one row past the cap
+        and refuses with the error a counted read gives, with no separate count
+        (ITL-1457)."""
+        source = SpiralDBTableSource(
+            _PROJECT, "event", max_rows=3, tag_only_columns=True
+        )
+
+        with pytest.raises(SourceTooLargeError) as raised:
+            source.as_table()
+
+        assert fake_spiral_sdk.count_log == []
+        assert [s.limit for s in fake_spiral_sdk.scan_log] == [4]
+        with pytest.raises(SourceTooLargeError) as counted:
+            next(source.iter_data())
+        assert [c.limit for c in fake_spiral_sdk.count_log] == [4]
+        assert str(raised.value) == str(counted.value)
 
     def test_a_limit_within_the_cap_is_read(self, project):
         """A ``limit`` within ``max_rows`` lets a larger table be read."""
@@ -540,11 +557,11 @@ class TestSaveAndLoad:
         """A datetime value in ``where`` survives the config round trip."""
         keys = pa.schema([pa.field("start", pa.timestamp("us"))])
         start = dt.datetime(2026, 3, 24, 17, 54, 17)
-        project.create_table("default.session", key_schema=keys).write(
+        project.create_table("default.machine_session", key_schema=keys).write(
             pa.table({"start": pa.array([start], pa.timestamp("us")), "n": [1]})
         )
         source = SpiralDBTableSource(
-            _PROJECT, "session", where={"start": start}, tag_only_columns=True
+            _PROJECT, "machine_session", where={"start": start}, tag_only_columns=True
         )
 
         loaded = SpiralDBTableSource.from_config(source.to_config())

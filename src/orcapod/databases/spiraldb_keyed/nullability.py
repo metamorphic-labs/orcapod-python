@@ -2,7 +2,7 @@
 
 SpiralDB reports every top-level column (key columns included) and every struct field as
 nullable, whatever was written; only list items keep a non-null flag (ITL-936). Orcapod
-records each table's schema in the dataset's schema table (``spiraldb_schema_table``) and
+records each table's schema in the dataset's schema table (``spiraldb_keyed.schema_table``) and
 enforces its non-nullable paths on read.
 
 A path starts with a top-level column name; each further segment is a struct field name, or

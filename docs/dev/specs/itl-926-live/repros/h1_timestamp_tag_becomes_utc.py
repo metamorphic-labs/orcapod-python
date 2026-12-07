@@ -6,7 +6,7 @@ Run from the repository root:
 
 No SpiralDB needed. Expected: the tag stays ``timestamp[us]`` on every read path. Observed on
 main (ebf2511b): ``as_table()`` gives ``timestamp[us, tz=UTC]``; ``get_all_records()`` gives
-``timestamp[us]``. The EDI sample keys include ``session_start_datetime`` (timestamp, µs).
+``timestamp[us]``. A composite key may include a timestamp with microsecond precision.
 """
 
 import datetime as dt

@@ -31,6 +31,8 @@ from typing import Any
 import pyarrow as pa
 import pytest
 
+from tests.profiles import pairwise
+
 from orcapod import PipelineJob
 from orcapod.types import CacheMode
 
@@ -60,6 +62,7 @@ from .jobs import (
     natural_keys,
     produce,
     run_job,
+    scaled_source_oracle,
 )
 
 RunKey = tuple[str, str, str, str, str]
@@ -99,7 +102,7 @@ def all_run_keys() -> list[RunKey]:
         "async_run_async": list(ENTRY_POINT_ORDERS),
         "async_in_loop": list(ENTRY_POINT_ORDERS),
     }
-    return [
+    rows = [
         (scenario, input_order, mode, order, store_kind)
         for store_kind in STORES
         for scenario in SCENARIOS
@@ -107,6 +110,16 @@ def all_run_keys() -> list[RunKey]:
         for mode in MODES
         for order in orders_of[mode]
     ]
+    # Scenario, input order, orchestrator entry point, completion order and store.
+    return list(
+        pairwise(
+            rows,
+            axes=lambda key: key,
+            sentinel=lambda key: (
+                key[:4] == ("duplicate", "reversed", "async_run", "reversed")
+            ),
+        )
+    )
 
 
 def is_async(key: RunKey) -> bool:
@@ -124,16 +137,12 @@ def run_keys(marks: Callable[[RunKey], list[Any]] | None = None) -> list[Any]:
 
 def run_view_params(keys: list[RunKey], views: tuple[View, ...] = VIEWS) -> list[Any]:
     """``(run key, view)`` for each key and view."""
+    rows = [(key, view) for key in keys for view in views]
+    # Keep run coverage above, then pair the observed view with each run axis.
     return [
         pytest.param(key, view, id=f"{'-'.join(key)}-{view.name}")
-        for key in keys
-        for view in views
+        for key, view in pairwise(rows, axes=lambda row: (*row[0], row[1].name))
     ]
-
-
-# A derived source's table has no system tags, so its rows have no record ids to be
-# matched by; its rows are checked by recomputation in the test above.
-KEYED_VIEWS = tuple(v for v in VIEWS if v.call != "as_source")
 
 
 def check_every_config(
@@ -152,6 +161,9 @@ def check_every_config(
     failures: list[str] = []
     dropped = DROPPED_TAGS.get(view.node, ())
     node = job.nodes[view.node]
+    if view.call == "as_source":
+        oracle = scaled_source_oracle(node.as_source(), oracle)
+        tokens = None
     kept = set(node.keys()[0]) | set(node.keys()[1]) | set(node.output_schema()[0])
     if present := [t for t in dropped if t in kept]:
         failures.append(f"the dropped tags {present} are in keys() or the schema")
@@ -216,7 +228,7 @@ def test_stored_records_are_aligned(key: RunKey, runs: Callable[[RunKey], Run]) 
 
 @pytest.mark.parametrize(
     ("key", "view"),
-    run_view_params([k for k in all_run_keys() if is_async(k)], KEYED_VIEWS),
+    run_view_params([k for k in all_run_keys() if is_async(k)]),
 )
 def test_async_equals_sync_row_by_row(
     key: RunKey, view: View, runs: Callable[[RunKey], Run]
@@ -225,6 +237,7 @@ def test_async_equals_sync_row_by_row(
     scenario, input_order, _, _, store_kind = key
     sync = runs((scenario, input_order, "sync", "natural", store_kind))
     run = runs(key)
+    ignore = () if view.call == "as_source" else PER_RUN_COLUMNS
     failures = []
     compared = 0
     for name, config in COLUMN_CONFIGS.items():
@@ -234,7 +247,7 @@ def test_async_equals_sync_row_by_row(
         compared += 1
         try:
             assert_same_rows_by_identity(
-                expected, produce(run.job, view, config), ignore=PER_RUN_COLUMNS
+                expected, produce(run.job, view, config), ignore=ignore
             )
         except AssertionError as exc:
             failures.append(f"[{name}]: {exc}")
@@ -323,20 +336,18 @@ def readback_params() -> list[Any]:
     A loaded job's ``grouped`` has rows too: a load-only run runs the rebuilt ``GroupBy``
     over the rows ``scaled`` loaded (ITL-1095).
     """
-    params = []
+    rows: list[tuple[ReadKey, View]] = []
     for scenario in SCENARIOS:
         for input_order in INPUT_ORDERS:
             for store_kind in STORES:
                 for write in WRITES:
                     for how in READS:
                         key = (scenario, input_order, store_kind, write, how)
-                        for view in VIEWS:
-                            params.append(
-                                pytest.param(
-                                    key, view, id=f"{'-'.join(key)}-{view.name}"
-                                )
-                            )
-    return params
+                        rows.extend((key, view) for view in VIEWS)
+    return [
+        pytest.param(key, view, id=f"{'-'.join(key)}-{view.name}")
+        for key, view in pairwise(rows, axes=lambda row: (*row[0], row[1].name))
+    ]
 
 
 @pytest.mark.parametrize(("key", "view"), readback_params())

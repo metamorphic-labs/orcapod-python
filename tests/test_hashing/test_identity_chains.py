@@ -1240,8 +1240,11 @@ def test_unbound_slot_binding_has_no_source_chain(inner_job: bool) -> None:
 
 @pytest.mark.parametrize("threaded", [False, True])
 @pytest.mark.parametrize("wrapped", [False, True])
-def test_rebind_under_nested_composite_bindings(threaded: bool, wrapped: bool) -> None:
-    """A warmed chain follows a rebind through other jobs' stored-result sources."""
+@pytest.mark.parametrize("named", [False, True], ids=["default", "explicit"])
+def test_rebind_under_nested_composite_bindings(
+    threaded: bool, wrapped: bool, named: bool
+) -> None:
+    """A warmed chain follows default derived IDs across jobs after a rebind."""
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
@@ -1254,6 +1257,8 @@ def test_rebind_under_nested_composite_bindings(threaded: bool, wrapped: bool) -
     replacement = _source("rebound", False)
     database = InMemoryArrowDatabase()
     select = SelectDataColumns(["x"])
+    inner_id = "inner_result" if named else None
+    middle_id = "middle_result" if named else None
 
     def bindable() -> tuple[PipelineJob, StreamProtocol]:
         job = PipelineJob(name="inner", database=database)
@@ -1263,7 +1268,7 @@ def test_rebind_under_nested_composite_bindings(threaded: bool, wrapped: bool) -
         projection = job.nodes["projection"]
         assert isinstance(slot, SourceJobNode)
         assert isinstance(projection, OperatorJobNode)
-        stored = projection.as_source(source_id="inner_result")
+        stored = projection.as_source(source_id=inner_id)
         upstream = CachedSource(stored, database) if wrapped else stored
         stream = select(upstream)
         assert isinstance(stream, StreamProtocol)
@@ -1288,7 +1293,7 @@ def test_rebind_under_nested_composite_bindings(threaded: bool, wrapped: bool) -
         outer.bind(sources={"outer_input": live})
     middle_projection = middle.nodes["projection"]
     assert isinstance(middle_projection, OperatorJobNode)
-    outer_bound = middle_projection.as_source(source_id="middle_result")
+    outer_bound = middle_projection.as_source(source_id=middle_id)
     outer.bind(sources={"outer_input": outer_bound})
     result = outer.nodes["result"]
     assert isinstance(result, OperatorJobNode)
@@ -1318,14 +1323,14 @@ def test_rebind_under_nested_composite_bindings(threaded: bool, wrapped: bool) -
         inner.bind(sources={"reading": replacement})
         after = read()
 
-    assert after[0] != before[0]
-    assert after[1] != before[1]
+    assert (after[0] == before[0]) is named
+    assert (after[1] == before[1]) is named
     assert after[2] == before[2]
     fresh_job, fresh = bindable()
     fresh_job.bind(sources={"reading": replacement})
     middle.bind(sources={"middle_input": fresh})
     outer.bind(
-        sources={"outer_input": middle_projection.as_source(source_id="middle_result")}
+        sources={"outer_input": middle_projection.as_source(source_id=middle_id)}
     )
     assert read() == after
 
@@ -1680,17 +1685,32 @@ def test_capture_distinguishes_joins_by_multiplicity(
 
 
 def test_capture_keys_follow_a_rewired_join() -> None:
-    """A key memo must pick up a changed repeat count through a held stream."""
+    """A key memo must pick up a changed repeat count through a held stream.
+
+    Since ITL-1848 a captured input cannot be rewired (REWIRE-87; following it is
+    ITL-1847): the rewire is refused and the graph keeps what it captured. A join
+    rewired before any capture is captured with its new repeat count.
+    """
     from orcapod.core.nodes.operator_node import OperatorNode
+    from orcapod.errors import InconsistentSourceError
 
     a, b = _data_tags("a"), _data_tags("b")
     stream = OperatorNode(Join(), (a, b), label="external")
     graph = Pipeline("rewired")
     with graph:
         _ = stream.select_tag_columns(["region", "item"], label="original")
-        stream.upstreams = (a, b, b)
-        _ = stream.select_tag_columns(["region", "item"], label="rewired")
-    assert {"original", "rewired"} <= set(graph.nodes)
+        with pytest.raises(InconsistentSourceError, match="ITL-1847"):
+            stream.upstreams = (a, b, b)
+    assert len(stream.upstreams) == 2
+    assert "original" in graph.nodes
+
+    fresh = OperatorNode(Join(), (a, b), label="fresh")
+    fresh.upstreams = (a, b, b)
+    other = Pipeline("rewired before capture")
+    with other:
+        _ = fresh.select_tag_columns(["region", "item"], label="rewired")
+    assert len(other.nodes["rewired"].upstreams) == 1
+    assert len(fresh.upstreams) == 3
 
 
 @pytest.mark.parametrize("reverse", [False, True])

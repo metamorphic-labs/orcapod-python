@@ -1,4 +1,4 @@
-"""Observer setup rejects SpiralDB stores before any recording can start."""
+"""Observer setup rejects SpiralDB databases before any recording can start."""
 
 from __future__ import annotations
 
@@ -17,7 +17,8 @@ from orcapod.databases import (
     ExtensionAwareDatabase,
     InMemoryArrowDatabase,
     NoOpArrowDatabase,
-    SpiralDBConnector,
+    SpiralDatabase,
+    SpiralDBKeyedConnector,
     SQLiteConnector,
 )
 from orcapod.errors import SpiralDBObserverNotSupportedError
@@ -40,8 +41,8 @@ class _DerivedExtensionWrapper(ExtensionAwareDatabase):
     """An extension wrapper subclass must be unwrapped too."""
 
 
-class _DerivedSpiralConnector(SpiralDBConnector):
-    """A SpiralDB connector subclass still uses the same store."""
+class _DerivedSpiralConnector(SpiralDBKeyedConnector):
+    """A SpiralDB connector subclass still uses the same database."""
 
 
 class _SlottedExtensionWrapper(ExtensionAwareDatabase):
@@ -83,11 +84,11 @@ class _DatabaseWithCustomAttributeLookup(InMemoryArrowDatabase):
 
 
 @pytest.fixture
-def spiral_connector(tmp_path: Path) -> Iterator[SpiralDBConnector]:
+def spiral_connector(tmp_path: Path) -> Iterator[SpiralDBKeyedConnector]:
     """Open a real connector backed by the fake SpiralDB SDK."""
     with (
         fake_spiral_sdk.install(tmp_path / "spiral"),
-        SpiralDBConnector("p") as connector,
+        SpiralDBKeyedConnector("p") as connector,
     ):
         yield connector
 
@@ -100,10 +101,10 @@ def capture_install() -> Iterator[Mock]:
 
 
 @pytest.fixture(params=["wrapper-slot", "connector-slot"])
-def slotted_spiral_store(
-    request: pytest.FixtureRequest, spiral_connector: SpiralDBConnector
+def slotted_spiral_database(
+    request: pytest.FixtureRequest, spiral_connector: SpiralDBKeyedConnector
 ) -> ArrowDatabaseProtocol:
-    """Build a SpiralDB store with one of the inspected references in a slot."""
+    """Build a SpiralDB database with one of the inspected references in a slot."""
     if cast(str, request.param) == "wrapper-slot":
         return _SlottedExtensionWrapper(
             ConnectorArrowDatabase(spiral_connector), UniversalTypeConverter()
@@ -112,7 +113,7 @@ def slotted_spiral_store(
 
 
 def _wrap(db: ArrowDatabaseProtocol) -> ExtensionAwareDatabase:
-    """Wrap a store in the extension-aware read layer."""
+    """Wrap a database in the extension-aware read layer."""
     return ExtensionAwareDatabase(db, UniversalTypeConverter())
 
 
@@ -126,7 +127,7 @@ def _wrap(db: ArrowDatabaseProtocol) -> ExtensionAwareDatabase:
         "doubly-wrapped",
     ]
 )
-def store_view(
+def database_view(
     request: pytest.FixtureRequest,
 ) -> Callable[[ArrowDatabaseProtocol], ArrowDatabaseProtocol]:
     """Build each supported arrangement of scopes and extension wrappers."""
@@ -143,19 +144,19 @@ def store_view(
 
 _OBSERVERS = [StatusObserver, LoggingObserver]
 _REFUSAL = (
-    r"^Observers cannot record to a SpiralDB store in this version\. "
+    r"^Observers cannot record to a SpiralDB database in this version\. "
     + r"Give the observer another database, for example Delta\.$"
 )
 
 
 @pytest.mark.parametrize("observer_class", _OBSERVERS)
-def test_spiral_store_is_refused_at_setup(
+def test_spiral_database_is_refused_at_setup(
     observer_class: type[StatusObserver] | type[LoggingObserver],
-    spiral_connector: SpiralDBConnector,
-    store_view: Callable[[ArrowDatabaseProtocol], ArrowDatabaseProtocol],
+    spiral_connector: SpiralDBKeyedConnector,
+    database_view: Callable[[ArrowDatabaseProtocol], ArrowDatabaseProtocol],
     capture_install: Mock,
 ) -> None:
-    db = store_view(ConnectorArrowDatabase(spiral_connector))
+    db = database_view(ConnectorArrowDatabase(spiral_connector))
     with (
         patch.object(spiral_connector, "get_table_names") as get_table_names,
         patch.object(spiral_connector, "create_table_if_not_exists") as create_table,
@@ -172,7 +173,7 @@ def test_spiral_store_is_refused_at_setup(
 
 
 @pytest.mark.parametrize("observer_class", _OBSERVERS)
-def test_spiral_store_subclasses_are_refused(
+def test_spiral_database_subclasses_are_refused(
     observer_class: type[StatusObserver] | type[LoggingObserver],
     tmp_path: Path,
     capture_install: Mock,
@@ -191,34 +192,34 @@ def test_spiral_store_subclasses_are_refused(
 
 
 @pytest.mark.parametrize("observer_class", _OBSERVERS)
-def test_spiral_store_with_slotted_reference_is_refused(
+def test_spiral_database_with_slotted_reference_is_refused(
     observer_class: type[StatusObserver] | type[LoggingObserver],
-    slotted_spiral_store: ArrowDatabaseProtocol,
+    slotted_spiral_database: ArrowDatabaseProtocol,
     capture_install: Mock,
 ) -> None:
     with pytest.raises(SpiralDBObserverNotSupportedError, match=_REFUSAL):
-        _ = observer_class(slotted_spiral_store)
+        _ = observer_class(slotted_spiral_database)
 
     capture_install.assert_not_called()
 
 
 @pytest.mark.parametrize("use_resolver", [False, True])
-def test_nested_composite_refuses_slotted_spiral_store_before_capture(
+def test_nested_composite_refuses_slotted_spiral_database_before_capture(
     use_resolver: bool,
-    slotted_spiral_store: ArrowDatabaseProtocol,
+    slotted_spiral_database: ArrowDatabaseProtocol,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capture_install: Mock,
 ) -> None:
-    class RegisteredStore:
+    class RegisteredDatabase:
         @classmethod
         def from_config(cls, _config: dict[str, object]) -> ArrowDatabaseProtocol:
-            return slotted_spiral_store
+            return slotted_spiral_database
 
     monkeypatch.setattr(
         serialization, "DATABASE_REGISTRY", serialization.DATABASE_REGISTRY.copy()
     )
-    serialization.register_database("test_slotted_spiral", RegisteredStore)
+    serialization.register_database("test_slotted_spiral", RegisteredDatabase)
     delta_path = tmp_path / "delta"
     config: dict[str, object] = {
         "type": "composite",
@@ -287,7 +288,7 @@ def test_wrapper_without_stored_database_is_accepted(
 def test_composite_refusal_does_not_install_capture(
     logging_first: bool,
     nested: bool,
-    spiral_connector: SpiralDBConnector,
+    spiral_connector: SpiralDBKeyedConnector,
     monkeypatch: pytest.MonkeyPatch,
     capture_install: Mock,
 ) -> None:
@@ -316,16 +317,16 @@ def test_composite_refusal_does_not_install_capture(
     if not logging_first:
         children.reverse()
 
-    with pytest.raises(SpiralDBObserverNotSupportedError, match=r"SpiralDB store"):
+    with pytest.raises(SpiralDBObserverNotSupportedError, match=r"SpiralDB database"):
         _ = CompositeObserver.from_config({"observers": children})
 
     capture_install.assert_not_called()
 
 
 @pytest.mark.parametrize("observer_class", _OBSERVERS)
-def test_spiral_store_resolved_from_config_is_refused(
+def test_spiral_database_resolved_from_config_is_refused(
     observer_class: type[StatusObserver] | type[LoggingObserver],
-    spiral_connector: SpiralDBConnector,
+    spiral_connector: SpiralDBKeyedConnector,
     monkeypatch: pytest.MonkeyPatch,
     capture_install: Mock,
 ) -> None:
@@ -345,11 +346,11 @@ def test_spiral_store_resolved_from_config_is_refused(
 
 @pytest.mark.parametrize("observer_class", _OBSERVERS)
 @pytest.mark.parametrize("backend", ["memory", "delta", "sqlite", "noop"])
-def test_other_stores_are_accepted(
+def test_other_databases_are_accepted(
     observer_class: type[StatusObserver] | type[LoggingObserver],
     backend: str,
     tmp_path: Path,
-    store_view: Callable[[ArrowDatabaseProtocol], ArrowDatabaseProtocol],
+    database_view: Callable[[ArrowDatabaseProtocol], ArrowDatabaseProtocol],
     capture_install: Mock,
 ) -> None:
     with SQLiteConnector() as sqlite:
@@ -359,7 +360,7 @@ def test_other_stores_are_accepted(
             "sqlite": ConnectorArrowDatabase(sqlite),
             "noop": NoOpArrowDatabase(),
         }
-        observer = observer_class(store_view(roots[backend]))
+        observer = observer_class(database_view(roots[backend]))
         composite = CompositeObserver(observer).contextualize("node")
         composite.on_run_start("test-run")
         composite.on_run_end("test-run")
@@ -367,7 +368,21 @@ def test_other_stores_are_accepted(
     assert capture_install.call_count == int(observer_class is LoggingObserver)
 
 
-def test_every_database_class_exported_from_orcapod_databases_is_classified() -> None:
+@pytest.mark.parametrize("observer_class", _OBSERVERS)
+def test_spiral_database_factory_is_refused_at_observer_setup(
+    observer_class: type[StatusObserver] | type[LoggingObserver],
+    tmp_path: Path,
+    capture_install: Mock,
+) -> None:
+    with fake_spiral_sdk.install(tmp_path / "spiral"):
+        database = SpiralDatabase("p", "d")
+        with pytest.raises(SpiralDBObserverNotSupportedError, match=_REFUSAL):
+            _ = observer_class(database)
+
+    capture_install.assert_not_called()
+
+
+def test_every_database_export_from_orcapod_databases_is_classified() -> None:
     """Require an explicit classification for names exported through ``__all__``."""
     assert set(databases.__all__) == {
         # Roots kept as-is by the observer check.
@@ -377,8 +392,10 @@ def test_every_database_class_exported_from_orcapod_databases_is_classified() ->
         # The wrapper is unwrapped, then the connector decides the result.
         "ExtensionAwareDatabase",
         "ConnectorArrowDatabase",
+        # The factory returns a keyed connector database, refused at setup.
+        "SpiralDatabase",
         # Connectors: SpiralDB is refused; SQLite and PostgreSQL pass.
-        "SpiralDBConnector",
+        "SpiralDBKeyedConnector",
         "SQLiteConnector",
         "PostgreSQLConnector",
     }

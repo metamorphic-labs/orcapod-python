@@ -197,7 +197,7 @@ on origin, and the ruleset `protect-release-tags` forbids deleting a `v*` tag, s
                                                  └─ linear-sync ──────────────────────┴─ linear-complete
    ```
 
-   - Pre-flight: branch validation, then tests on Python 3.11, 3.12 and 3.13 and license check (parallel after validation); the tests are skipped only with `skip_tests`
+   - Pre-flight: resolve the branch to an immutable commit and verify green full CI. Then run the locked main suite on Python 3.11, 3.12 and 3.13 and the license check in parallel. The test rerun is skipped only with `skip_tests`.
    - Build: classifies the version input (`check_golden_tags.py --classify-version`, the one normalization: it strips one leading `v`, says final or pre-release, and refuses a version not in its PEP 440 normal form; every later step uses its output), checks the golden release step (for a pre-release: that HEAD does not record it) and the release tags, creates the local tag, builds wheel + sdist with `uv build`, aborts if the tag already exists on origin, pushes the tag, uploads `dist/` as an artifact
    - TestPyPI: in the `testpypi` environment, `uv publish --publish-url https://test.pypi.org/legacy/ dist/*` with an OIDC token (`id-token: write`) — a staging upload
    - PyPI: in the `pypi` environment, after TestPyPI succeeds and a reviewer approves, `uv publish dist/*` with an OIDC token, then creates the GitHub Release for the tag with generated release notes and the dist files attached; a pre-release is marked as one, and its notes start with a paragraph saying that it freezes nothing
@@ -211,14 +211,19 @@ The Release workflow has a boolean input, `skip_tests` (a checkbox in the Run wo
 labelled *Skip the test jobs …*, default unchecked; developer, November 16, 2026, ITL-1188).
 Checked, the `test` jobs (Python 3.11, 3.12 and 3.13) do not run; everything else does: branch validation,
 the license check, the build with its golden checks, the tag, TestPyPI, PyPI and the GitHub
-Release. Unchecked, the workflow is exactly what it was before the input existed.
+Release. Unchecked, the release test jobs rerun the locked main suite. Both modes require
+successful full runs from a push or manual dispatch at the exact release SHA.
+The release test step enables `--locked-hash-contract` when the selected checkout registers
+it. Older hotfix commits run their full test suite with the original pytest options.
 
 This is an exception, for a pinch: the release tests take a long time and repeat what
 `Run Tests` already ran on the same commit. Use it only when all of these hold:
 
-- The exact commit being released (the tip of the **Branch** input) has green CI: the
-  `Run Tests` workflow on that commit passed on Python 3.11, 3.12 and 3.13 (checks
-  `Tests (3.11)`, `Tests (3.12)` and `Tests (3.13)`). Check the commit id, not the branch name.
+- The exact commit being released has successful full runs of **Run Tests**,
+  **Run Specification Tests**, and **Run PostgreSQL Tests** from a push or a manual
+  workflow dispatch. Release validation enforces this in both modes and pins
+  the test, license and build jobs to the SHA it checked. PR and merge-queue runs cannot
+  satisfy the gate.
 - The pre-release checklist above holds, the full suite included.
 - The developer chose it for this run. An agent never runs the Release workflow, with or
   without the option.
@@ -305,9 +310,9 @@ Key) from the environment. It requests no GitHub OIDC token. The job fails at it
 first step, naming each missing setting, when one of the three below is not set or the key
 is not a private JWK naming its `kid`. No agent creates, reads or sets any of them.
 
-The tests read through Orcapod and write their fixed tables through spiral-sdk, in the dataset
-`orcapod_conformance` of the test project. spiral-sdk cannot drop a keyed table, so they stay;
-each run writes the same rows.
+The tests read through Orcapod and seed a fixed set of keyed tables through spiral-sdk in
+the test project. Later runs reuse the read fixture snapshots. The write tests still exercise
+their own fixed tables.
 
 On `metamorphic-labs/orcapod-python` and in SpiralDB, the developer sets:
 
@@ -334,14 +339,42 @@ If the key may have been exposed (for example printed in a log), remove it from 
 first (`spiral workloads keys rm`), so it stops signing in at once, then add a new key and
 replace the secret as above. The job fails in between; that is the price of containment.
 
+### Live SpiralDB source tests
+
+The read-only `SpiralDBTableSource` tests are opt-in. Sign in with spiral-sdk and set
+`ORCAPOD_SPIRALDB_TEST_PROJECT`, `ORCAPOD_SPIRALDB_TEST_DATASET` and
+`ORCAPOD_SPIRALDB_TEST_TABLE` to select a keyed table you can read. Set these optional
+variables to match the table's column names.
+
+| Variable | Default | Role |
+|---|---|---|
+| `ORCAPOD_SPIRALDB_TEST_PREFIX_COLUMN` | `sensor_id` | A key column for the equality filter |
+| `ORCAPOD_SPIRALDB_TEST_TIME_COLUMN` | `timestamp` | The time key column for range filters |
+| `ORCAPOD_SPIRALDB_TEST_VALUE_COLUMN` | `reading_value` | A floating-point data column |
+
+The first row supplies the values used in the prefix filters. For full coverage, use more
+than 1,000 rows and at least eight timestamps for the first full key prefix.
+
+```sh
+uv run --extra spiraldb pytest tests/test_core/sources/test_spiraldb_table_source_live.py
+```
+
+These tests skip when any of the three settings is missing. The `spiral-integration`
+job runs the connector conformance tests on a separate test project.
+
 ### Moving the spiral-sdk pin
 
 `pyproject.toml` pins one version of `spiral-sdk` (the `spiraldb` extra): a pre-alpha that
 releases daily, of which Orcapod uses two attributes that are not public API
 (`Client._native.api_url` and `Client._native.access_token`, for the documented table listing).
 To move the pin: change it there, run `uv lock`, and run the conformance tests live
-(`tests/test_databases/test_spiraldb_connector_integration.py`, see its docstring). A refusal or a
+(`tests/test_databases/test_spiraldb_keyed_connector_integration.py`, see its docstring). A refusal or a
 value that changed is a change of `tests/test_databases/fake_spiral_sdk.py` (its `RULES`) first.
+From 0.16.79 spiral-sdk warns on every keyed-table open; Orcapod's connector ignores that one
+message for its own opens (`spiraldb_keyed.connector._ignore_keyed_table_deprecation`), and
+`tests/test_databases/test_spiraldb_keyed_table_deprecation.py` fails if a new release changes
+the message, the category or the module it is attributed to. The move off keyed tables is
+ITL-1846.
 
 ### Migrating a SpiralDB dataset from pyspiral
 
@@ -358,12 +391,12 @@ uv run --no-project --isolated --python 3.12 \
 
 uv run --no-project --isolated --python 3.12 \
   --with "orcapod[spiraldb] @ git+https://github.com/metamorphic-labs/orcapod-python@<new>" \
-  --with spiral-sdk==0.16.74 scripts/migrate_spiral_schemas.py \
+  --with spiral-sdk==0.16.80 scripts/migrate_spiral_schemas.py \
   write --project <project> --dataset <dataset> --plan plan.json --digest <printed digest>
 
 uv run --no-project --isolated --python 3.12 \
   --with "orcapod[spiraldb] @ git+https://github.com/metamorphic-labs/orcapod-python@<new>" \
-  --with spiral-sdk==0.16.74 scripts/migrate_spiral_schemas.py \
+  --with spiral-sdk==0.16.80 scripts/migrate_spiral_schemas.py \
   verify --project <project> --dataset <dataset> --plan plan.json
 ```
 

@@ -14,8 +14,15 @@ Tests are structured in two layers:
 
 from __future__ import annotations
 
+import importlib
+import inspect
+import pkgutil
+import typing
+
 import pyarrow as pa
 import pytest
+
+from orcapod.errors import InputValidationError
 import polars as pl
 
 from orcapod.core.sources import (
@@ -127,6 +134,65 @@ class TestProtocolConformance:
         assert isinstance(src, SourceProtocol), (
             f"{type(src).__name__} does not satisfy SourceProtocol"
         )
+
+
+def _protocol_members(protocol: type) -> set[str]:
+    """The public members a runtime protocol declares, its protocol bases' included."""
+    members: set[str] = set()
+    for klass in protocol.__mro__:
+        if klass in (object, typing.Protocol, typing.Generic):
+            continue
+        if not getattr(klass, "_is_protocol", False):
+            continue
+        members |= {n for n in vars(klass) if not n.startswith("_")}
+        members |= {
+            n for n in getattr(klass, "__annotations__", {}) if not n.startswith("_")
+        }
+    return members
+
+
+def _library_source_classes() -> list[type]:
+    """Every concrete source class the library defines: the subclasses of the abstract
+    ``RootSource``."""
+    package = importlib.import_module("orcapod.core.sources")
+    for module in pkgutil.iter_modules(package.__path__):
+        _ = importlib.import_module(f"orcapod.core.sources.{module.name}")
+    found: list[type] = []
+    pending: list[type] = [RootSource]
+    while pending:
+        klass = pending.pop()
+        concrete = klass is not RootSource and not inspect.isabstract(klass)
+        if concrete and klass.__module__.startswith("orcapod.") and klass not in found:
+            found.append(klass)
+        pending.extend(klass.__subclasses__())
+    return sorted(found, key=lambda k: f"{k.__module__}.{k.__qualname__}")
+
+
+def test_every_library_source_class_answers_every_source_protocol_member() -> None:
+    """``SourceProtocol`` is internal: every member it declares, ``pinned_snapshot``
+    included (ITL-1798), is answered by every library source class, so adding a
+    member changes no library source's ``isinstance`` (review of PR 687 at 267a5edc,
+    finding 1, declined)."""
+    members = _protocol_members(SourceProtocol)
+    assert {"pinned_snapshot", "projected_table", "source_id"} <= members
+    classes = _library_source_classes()
+    assert len(classes) >= 14
+    for klass in classes:
+        missing = sorted(
+            m for m in members if inspect.getattr_static(klass, m, _ABSENT) is _ABSENT
+        )
+        assert missing == [], f"{klass.__qualname__} lacks {missing}"
+
+
+def test_a_library_source_answers_pinned_snapshot_without_a_version(
+    arrow_src: ArrowTableSource,
+) -> None:
+    """A source that keeps no version answers ``None`` (the ``RootSource`` default)."""
+    assert arrow_src.pinned_snapshot() is None
+    assert isinstance(arrow_src, SourceProtocol)
+
+
+_ABSENT = object()
 
 
 # ---------------------------------------------------------------------------
@@ -460,16 +526,12 @@ class TestEdgeCases:
         with pytest.raises(ValueError, match="not found"):
             DataFrameSource(data=df, tag_columns="nonexistent", tag_only_columns=True)
 
-    def test_arrow_source_strips_system_columns_from_input(self):
-        """Source-info columns in the input table are stripped."""
+    def test_arrow_source_refuses_system_columns_in_input(self):
         table = pa.table(
             {
                 "x": pa.array([1, 2], type=pa.int64()),
                 "_source_x": pa.array(["a", "b"], type=pa.large_string()),
             }
         )
-        src = ArrowTableSource(table=table, infer_nullable=True)
-        # system columns should not appear in data keys
-        tag_keys, data_keys = src.keys()
-        assert "_source_x" not in tag_keys
-        assert "_source_x" not in data_keys
+        with pytest.raises(InputValidationError, match="'_source_x'.*drop them first"):
+            ArrowTableSource(table=table, infer_nullable=True)

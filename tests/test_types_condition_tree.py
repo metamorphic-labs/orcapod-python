@@ -127,7 +127,7 @@ class TestRefusedWhenBuilt:
             (lambda: Condition.of(u=[3, 7]), TypeError, r"is_in"),
             (lambda: col("u").is_in([]), ValueError, "at least one"),
             (lambda: col("u").is_in([3, None]), ValueError, "None"),
-            (lambda: col("u").is_in([3, 7.0]), TypeError, "one type"),
+            (lambda: col("u").is_in([3, True]), TypeError, "one type"),
             (lambda: col("u").is_in("ab"), TypeError, "collection"),
             (lambda: col("u").is_in(3), TypeError, "collection"),  # pyright: ignore[reportArgumentType]  # the refusal under test
             (lambda: col("t").between(1, 2.0), TypeError, "one type"),
@@ -772,7 +772,7 @@ class TestSavedTreesMeetTheBuildChecks:
                     "column": "k",
                     "fields": [],
                     "op": "is_in",
-                    "values": [1, {"float": "nan"}],
+                    "values": [1, True],
                 },
                 TypeError,
             ),
@@ -1005,7 +1005,7 @@ class TestCanonicalText:
     def test_the_words_are_those_of_text(self):
         condition = col("u").is_in([3, 7]) & (col("t") >= 1.0)
         assert condition.canonical_text() == "t >= 1.0, u in [3, 7]"
-        assert condition.text() == "u in [3, 7], t >= 1.0"  # text keeps the order given
+        assert condition.text() == "u in [3, 7], t >= 1.0"  # text keeps the term order
         assert Condition().canonical_text() == "no condition"
 
 

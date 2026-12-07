@@ -25,6 +25,9 @@ from typing import Any, TypeAlias, cast
 import pyarrow as pa
 import pytest
 
+from tests.profiles import is_quick
+from tests.quick_inventory import QUICK_OPERATOR_CASES
+
 from orcapod.channels import Channel
 from orcapod.contexts import (
     get_default_arrow_hasher,
@@ -931,6 +934,11 @@ CASES = [
         lambda: (source_a(with_data_tags=True),),
     ),
     Case(
+        "ref_pick",
+        lambda: Pick("d", "q", out="picked"),
+        lambda: (source_a(with_data_tags=True),),
+    ),
+    Case(
         "ref_drop_nulls_all",
         lambda: DropNulls(),
         lambda: (source_a(with_data_tags=True),),
@@ -1014,7 +1022,12 @@ CASES = [
         lambda: (source_a(),),
     ),
 ]
-CASE = pytest.mark.parametrize("case", CASES, ids=[c.label for c in CASES])
+PROFILE_CASES = [
+    case for case in CASES if not is_quick() or case.label in QUICK_OPERATOR_CASES
+]
+CASE = pytest.mark.parametrize(
+    "case", PROFILE_CASES, ids=[c.label for c in PROFILE_CASES]
+)
 
 
 @CASE
@@ -1414,10 +1427,10 @@ def _first_after_operator_case(case: Case) -> Case:
 
 
 AFTER_OPERATOR_CASES = [
-    pytest.param(_after_operator_case(c), id=f"{c.label}-all") for c in CASES
+    pytest.param(_after_operator_case(c), id=f"{c.label}-all") for c in PROFILE_CASES
 ] + [
     pytest.param(_first_after_operator_case(c), id=f"{c.label}-first")
-    for c in CASES
+    for c in PROFILE_CASES
     if len(c.make_sources()) > 1
 ]
 
@@ -1542,7 +1555,7 @@ def test_async_execute_requires_input_pipeline_hashes(case: Case) -> None:
     "case",
     [
         c
-        for c in CASES
+        for c in PROFILE_CASES
         if c.label
         in (
             "join_2",
@@ -1592,7 +1605,7 @@ def no_rows(source: StreamProtocol) -> StreamProtocol:
 def _zero_row_cases() -> list[Any]:
     """Every case with all inputs empty, and each multi-input case with one input empty."""
     params: list[Any] = []
-    for case in CASES:
+    for case in PROFILE_CASES:
         if "exact_values" in case.label:
             # ``no_rows`` filters with ``PolarsFilter``, which carries every column
             # through Polars and panics on ``decimal256``; these cases' zero-row
@@ -1713,7 +1726,7 @@ def test_drop_nulls_without_tag_columns() -> None:
 
 # Every case: the async path carries the sync path's source info (ITL-838 / ITL-1040 fixed
 # the select and drop cases, whose dropped columns' source info used to survive).
-PROVENANCE_CASES = [pytest.param(c, id=c.label) for c in CASES]
+PROVENANCE_CASES = [pytest.param(c, id=c.label) for c in PROFILE_CASES]
 
 
 def test_group_by_keeps_only_key_tags_on_both_paths() -> None:
@@ -1856,7 +1869,7 @@ def _meta_case(case: Case) -> Case:
 
 # Every operator, with each input carrying its own meta columns. No operator keeps
 # them, on either path (ITL-1080; see ``test_no_operator_carries_raw_stream_meta``).
-META_CASES = [pytest.param(_meta_case(c), id=c.label) for c in CASES]
+META_CASES = [pytest.param(_meta_case(c), id=c.label) for c in PROFILE_CASES]
 
 
 @pytest.mark.parametrize("case", META_CASES)
@@ -2426,7 +2439,7 @@ def _assert_no_input_meta(rows: list[Row]) -> None:
 
 
 @pytest.mark.parametrize(
-    "case", [pytest.param(_meta_case(c), id=c.label) for c in CASES]
+    "case", [pytest.param(_meta_case(c), id=c.label) for c in PROFILE_CASES]
 )
 def test_no_operator_carries_raw_stream_meta(case: Case) -> None:
     """A raw ``ArrowTableStream``'s ``__`` columns reach no operator output, on either path.
@@ -2608,13 +2621,13 @@ def _table_with_meta_named_column() -> pa.Table:
 
 
 def test_a_stream_refuses_a_tag_named_with_the_meta_prefix() -> None:
-    with pytest.raises(InputValidationError, match="'__g'.*reserved for meta"):
+    with pytest.raises(InputValidationError, match="'__g'.*reserved for Orcapod"):
         _ = ArrowTableStream(_table_with_meta_named_column(), tag_columns=["k", "__g"])
 
 
 def test_a_source_refuses_a_tag_named_with_the_meta_prefix() -> None:
-    """Not "tag column not found": the source would drop the meta column first."""
-    with pytest.raises(InputValidationError, match="'__g'.*reserved for meta"):
+    """The source reports the reserved name even when it was requested as a tag."""
+    with pytest.raises(InputValidationError, match="'__g'.*drop them first"):
         _ = ArrowTableSource(
             _table_with_meta_named_column(),
             tag_columns=["k", "__g"],
@@ -2625,7 +2638,7 @@ def test_a_source_refuses_a_tag_named_with_the_meta_prefix() -> None:
 
 def test_map_tags_refuses_a_meta_named_target() -> None:
     """Refused when built, so neither path nor the prediction can produce one."""
-    with pytest.raises(InputValidationError, match="'__t'.*reserved for meta"):
+    with pytest.raises(InputValidationError, match="'__t'.*reserved for Orcapod"):
         _ = MapTags({"ta": "__t"})
 
 
@@ -2720,7 +2733,7 @@ def test_map_tags_dropping_every_tag_agrees_on_both_paths() -> None:
 
 def test_map_data_refuses_a_meta_named_target() -> None:
     """A data column never gets a meta column's name: refused when built."""
-    with pytest.raises(InputValidationError, match="'__x'.*reserved for meta"):
+    with pytest.raises(InputValidationError, match="'__x'.*reserved for Orcapod"):
         _ = MapData({"i8": "__x"})
 
 

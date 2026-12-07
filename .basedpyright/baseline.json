@@ -27176,7 +27176,7 @@
                 }
             }
         ],
-        "./src/orcapod/databases/spiraldb_connector.py": [
+        "./src/orcapod/databases/spiraldb_keyed/connector.py": [
             {
                 "code": "reportMissingImports",
                 "range": {
@@ -184110,7 +184110,7 @@
                 }
             }
         ],
-        "./tests/test_databases/test_spiraldb_connector_integration.py": [
+        "./tests/test_databases/test_spiraldb_keyed_connector_integration.py": [
             {
                 "code": "reportUnknownParameterType",
                 "range": {

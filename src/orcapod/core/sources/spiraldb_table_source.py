@@ -8,36 +8,37 @@ primary-key (key-schema) columns are the tag columns by default.
 Requires the ``spiraldb`` optional extra: ``pip install orcapod[spiraldb]``.
 Authentication is spiral-sdk's: ``SPIRAL_*`` environment variables, or the credentials
 ``spiral login`` saved.
-The SDK client is reused for reads and freshness checks, including on restricted copies.
-Use a new source after changing the SDK endpoint, credentials or options. Use the source
-as a context manager or call ``close()`` after its reads and jobs have finished.
+The SDK client is used by every source of one service address and sign-in in a process
+(ITL-1457), and by its restricted copies. Use a new source after changing the SDK
+endpoint, credentials or options: it signs in again. Use the source as a context manager
+or call ``close()`` after its reads and jobs have finished; no other source is affected.
 
 Example::
 
     # Default dataset, PK columns become tag columns automatically
-    source = SpiralDBTableSource("my-project-123456", "spike_event", limit=1000)
+    source = SpiralDBTableSource("my-project-123456", "sensor_reading", limit=1000)
 
-    # Only the rows of one unit
+    # Only the rows of one sensor
     source = SpiralDBTableSource(
-        "my-project-123456", "spike_event", where={"unit_id": 106}
+        "my-project-123456", "sensor_reading", where={"sensor_id": 106}
     )
 
     # The same restriction added to a built source: a new source, same identity
-    source = SpiralDBTableSource("my-project-123456", "spike_event").where(unit_id=106)
+    source = SpiralDBTableSource("my-project-123456", "sensor_reading").where(sensor_id=106)
 
     # Only a window of a column, half-open: col("timestamp") >= start and < stop
-    source = SpiralDBTableSource("my-project-123456", "spike_event").where(
+    source = SpiralDBTableSource("my-project-123456", "sensor_reading").where(
         col("timestamp") >= start, col("timestamp") < stop
     )
 
-    # The spike time is a key column (a tag); also offer it as data
+    # The reading time is a key column (a tag); also offer it as data
     source = SpiralDBTableSource(
-        "my-project-123456", "spike_event", tags_as_data={"timestamp": "spike_time_us"}
+        "my-project-123456", "sensor_reading", tags_as_data={"timestamp": "reading_time"}
     )
 
     # Explicit dataset, tag columns overridden
     source = SpiralDBTableSource(
-        "my-project-123456", "spike_event", dataset="prod", tag_columns=["unit_id"]
+        "my-project-123456", "sensor_reading", dataset="my_dataset", tag_columns=["sensor_id"]
     )
 """
 
@@ -47,11 +48,18 @@ import asyncio
 import copy
 import dataclasses
 import os
-from collections.abc import AsyncIterator, Collection, Generator, Iterator, Mapping
+from collections.abc import (
+    AsyncIterator,
+    Collection,
+    Generator,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, cast
 
 import pyarrow as pa
 from typing_extensions import override
@@ -66,6 +74,7 @@ from orcapod.core.sources.stream_builder import (
     key_column_type_allowed,
     normalize_record_id_columns,
     require_live_logical_types,
+    require_source_column_names,
     require_supported_nullable_types,
     row_identifiers,
 )
@@ -74,20 +83,18 @@ from orcapod.core.streams.arrow_table_stream import (
 )
 from orcapod.core.streams.base import check_head_size
 from orcapod.core.streams.view import StreamView, ViewStatus
-from orcapod.databases.spiraldb_connector import (
-    SpiralDBConnector,
+from orcapod.databases.spiraldb_keyed.connector import (
+    SpiralDBKeyedConnector,
     SpiralDBTable,
     SpiralDBTableNotFoundError,
     require_same_process,
 )
 from orcapod.errors import InputValidationError, RowIdentifierError, SourceTooLargeError
+from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, ColumnRef, Condition
-from orcapod.types.condition import check_float_equalities, check_restriction
+from orcapod.types.condition import check_float_equalities, check_restriction, col
 from orcapod.utils import arrow_utils
-from orcapod.utils.schema_utils import (
-    _normalize_column_list,
-    require_names_not_system_tags,
-)
+from orcapod.utils.schema_utils import _normalize_column_list
 
 if TYPE_CHECKING:
     from orcapod import contexts
@@ -200,6 +207,43 @@ def spiraldb_table_address(
     return address
 
 
+def _where_condition(
+    *conditions: Mapping[str, object] | Condition | ColumnRef | None,
+    **columns: object,
+) -> Condition:
+    """Expand mappings at their argument positions, followed by keywords."""
+    scalar_mappings: list[dict[str, object]] = []
+    scalar_positions: dict[int, str] = {}
+    ordered: list[Condition | ColumnRef | None] = []
+
+    def split(mapping: Mapping[str, object]) -> dict[str, object]:
+        scalar: dict[str, object] = {}
+        for column, value in mapping.items():
+            if isinstance(value, (list, tuple, set, frozenset)):
+                ordered.append(col(column).is_in(value))
+            else:
+                scalar[column] = value
+                scalar_positions[len(ordered)] = column
+                ordered.append(None)
+        return scalar
+
+    for argument in conditions:
+        if isinstance(argument, Mapping):
+            scalar_mappings.append(split(argument))
+        else:
+            ordered.append(argument)
+    keywords = split(columns)
+    if all(part is None for part in ordered):
+        return Condition.of(*conditions, **columns)
+
+    if scalar_positions:
+        # Check repeated scalar values across all mappings and keywords together.
+        equalities = Condition.of(*scalar_mappings, **keywords).equalities
+        for index, column in scalar_positions.items():
+            ordered[index] = col(column) == equalities[column]
+    return Condition.of(*ordered)
+
+
 class SpiralDBTableSource(RootSource):
     """A read-only Source over a table in a SpiralDB dataset, read in batches.
 
@@ -257,9 +301,8 @@ class SpiralDBTableSource(RootSource):
             single column name. If ``None`` (default), the table's primary-key
             (key-schema) columns are used.
         where: Column name to value, or a ``Condition`` (``orcapod.types``) of
-            equalities and ranges. Only the rows that meet it are read; SpiralDB
-            applies it before any row is transferred. Values follow the same type
-            and exactness rules as ``where()``.
+            equalities, set memberships and ranges. Only matching rows are returned.
+            Values follow the same type and exactness rules as ``where()``.
         limit: Read at most this many rows: the first in key order (after ``where``).
         asof: Read the table as of this version (microseconds, as SpiralDB's
             transaction timestamps). If ``None`` (default), the version the table has
@@ -277,7 +320,7 @@ class SpiralDBTableSource(RootSource):
         data_context: Data context governing type conversion and hashing.
         config: OrcaPod configuration.
         overrides: Optional: ``{"server.url": "https://api.spiraldb.dev"}``, the
-            address of the service, passed to ``SpiralDBConnector``.
+            address of the service, passed to ``SpiralDBKeyedConnector``.
         tag_only_columns: Tag columns kept as tags only, not data, exactly as in
             v0.3; ``True`` for all of them. Keyword-only. Every other tag column is
             a data-tag: also a data column of the same name (ITL-1023).
@@ -352,11 +395,16 @@ class SpiralDBTableSource(RootSource):
                 raise ValueError(
                     f"{name} must be a positive integer or None, got {value!r}"
                 )
-        # What needs no table (the values' types, None) is checked before connecting.
+        location = f"SpiralDB project {project_id!r}, dataset {dataset!r}"
+        # Check membership before merging. Scalar equalities need the table schema.
+        try:
+            check_float_equalities((where,), memberships_only=True)
+        except TypeError as exc:
+            raise TypeError(f"{location}, table {table_name!r}: {exc}") from exc
         if isinstance(where, Condition):
             requested = where
         else:
-            requested = Condition.of(where) if where else Condition()
+            requested = _where_condition(where) if where else Condition()
         if not _is_positive_int(batch_rows):
             raise ValueError(
                 f"batch_rows must be a positive integer, got {batch_rows!r}"
@@ -369,7 +417,7 @@ class SpiralDBTableSource(RootSource):
         self._dataset = dataset
         self._table_name = table_name
         self._overrides = None if overrides is None else dict(overrides)
-        self._connection: SpiralDBConnector | None = None
+        self._connection: SpiralDBKeyedConnector | None = None
         self._connection_lock = Lock()
         # Checks of one source run one at a time: the refusal is the latest's verdict.
         self._check_lock = Lock()
@@ -383,8 +431,6 @@ class SpiralDBTableSource(RootSource):
         self._tags_as_data: dict[str, str] = dict(tags_as_data) if tags_as_data else {}
         if self._tags_as_data:
             warn_provisional_tags_as_data("SpiralDBTableSource")
-        location = f"SpiralDB project {project_id!r}, dataset {dataset!r}"
-
         try:
             try:
                 table = self._connector().lookup_table(table_name)
@@ -406,7 +452,7 @@ class SpiralDBTableSource(RootSource):
             # The version every read scans is prepared now (its schema and schema
             # record), also a given older one, so a read makes no metadata call.
             schema = table.arrow_schema(asof=asof)
-            require_names_not_system_tags(schema.names)
+            require_source_column_names(schema.names)
             require_supported_nullable_types(schema)
             # One version for every read of this source object. A given version is
             # used as it is; a table that was never written has no version to pin.
@@ -418,6 +464,10 @@ class SpiralDBTableSource(RootSource):
             # a schema record that cannot be read): every read refuses with it, before
             # scanning, until a check accepts the table again.
             self._refusal: ValueError | InputValidationError | None = None
+            # The source a pinned snapshot was taken of (``pinned_snapshot``): its
+            # snapshot batch streams refuse, before their first scan, what a read of
+            # that source would refuse then. ``None`` for every other source.
+            self._snapshot_of: SpiralDBTableSource | None = None
 
             # The default tags are the primary key, whatever identifies the rows.
             resolved_tags = (
@@ -560,37 +610,48 @@ class SpiralDBTableSource(RootSource):
         row this source reads, record id included; it adds no step to a pipeline. A
         pipeline that must select rows as part of what it computes uses an operator
         (``SemiJoin``, ``Filter``) instead. SpiralDB applies the conditions in
-        the scan, as for the ``where=`` argument: the two are one mechanism, and the
-        conditions are added to any the source already has. Everything else is carried
+        the scan where possible. Both ``where()`` and the ``where=`` argument add
+        conditions to any the source already has. Everything else is carried
         over (the pinned table version, ``limit``, ``max_rows``, tags, data-tags,
         ``tags_as_data``, key columns, source id, label, data context). With a
         ``limit``, the new source reads the first ``limit`` rows that match.
 
-        Two kinds of condition are taken, all of which must hold: a column equal to a
+        All conditions must hold. A column can be equal to a
         value (a keyword, a mapping, ``col(c) == v``; a bare ``col(c)`` of a boolean
         column is ``col(c) == True`` and ``~col(c)`` is ``col(c) == False``, sent to
-        SpiralDB as those equalities, so a null row is read by neither), and a range
-        of an integer,
+        SpiralDB as those equalities, so a null row is read by neither), a member of a
+        nonempty set (``col(c).is_in(values)``), or in a range of an integer,
         timestamp or date column (``col("t") >= start``, ``col("t") < stop``,
         ``col("t").between(a, b)``, which includes both ends). Write a window half-open,
         ``>= start`` and ``< stop``: adjacent windows then neither overlap nor leave a
         gap. Ranges of one column add up, and may select no row; a null meets no
         condition. Float ranges are refused for now (ITL-1477). Use ``filter`` for
         ranges of unsupported types such as floats and strings. Anything else
-        (``is_in``, a null test, ``!=``, two columns, ``|``, ``~``) is refused too.
+        (``is_null()``, ``!=``, two columns, ``|``, or negation of a comparison) is refused.
+
+        Membership uses the equality rules for each value. None and empty sets are
+        refused. Order and duplicates have no effect. A leading key or a later key
+        with every preceding key fixed by equality uses exact point ranges at every
+        list size, unless a key in the prefix is floating-point. Other memberships
+        use a balanced OR of equalities when the SDK supports the literals and the
+        scan has room in its shared budget of up to 512 membership equalities.
+        Larger memberships or unsupported literals are checked locally before
+        applying ``limit``. An integer, timestamp or date key can also use a scan range
+        from its least to greatest member. With no pushed predicate, the scan may
+        transfer the entire table. ``max_rows`` caps matching output.
 
         For now, ``where()`` refuses float equality values that the column's Arrow
         type cannot hold exactly. For example, a plain float32 column accepts
         ``0.5`` and ``1`` and raises ``TypeError`` for ``0.1`` at the call.
         An equality sent to SpiralDB uses the service's own comparison. For a float column,
-        ``0.0`` does not select the ``-0.0`` rows. An equality to ``-0.0`` or a NaN is
-        refused for now (``TypeError``). SpiralDB matches them by their bits, while Orcapod
+        ``0.0`` does not select the ``-0.0`` rows. Equalities and memberships containing
+        ``-0.0`` or a NaN raise ``TypeError``. SpiralDB matches them by their bits, while Orcapod
         counts ``-0.0`` equal to ``0.0`` and NaN equal to NaN, so the rows read would
         depend on which of two equal values a condition kept. ITL-1480 tracks revisiting
         the float refusals. Use ``filter`` to compare these values by Orcapod's rules.
 
-        A convenience: the arguments are given to ``Condition.of``, which builds the
-        ``Condition`` (``orcapod.types``); the source checks it against its table and
+        A list, tuple, set or frozenset in a mapping or keyword also means membership.
+        The source builds a ``Condition`` (``orcapod.types``), checks it against its table and
         adds it to the condition it has (``Condition.combined``). A ``Condition``
         built beforehand is accepted as it is. The source's ``limit`` is its own and
         is not changed.
@@ -616,18 +677,17 @@ class SpiralDBTableSource(RootSource):
                 scalar or a date given as a string) or cannot be held exactly by the
                 column's Arrow type (for example, ``-1`` for an unsigned column).
                 Values are never converted, rounded or clamped. This error also
-                applies to unsupported conditions. For now, float equalities with
-                ``-0.0``, NaN, or values the column cannot hold exactly raise this
+                applies to unsupported conditions. For now, float equalities and
+                memberships with ``-0.0``, NaN, or inexact values raise this
                 error (ITL-1480).
                 Use ``filter`` for unsupported conditions.
         """
         try:
-            # As given, before merging: merging may keep 0.0 of 0.0 and -0.0, or
-            # refuse -0.0 beside another value as two values (ITL-1480).
-            check_float_equalities(*conditions, **columns)
+            # Check the original equality and membership values before merging.
+            check_float_equalities(conditions, columns)
         except TypeError as exc:
             raise TypeError(f"SpiralDB table {self._qualified!r}: {exc}") from exc
-        condition = Condition.of(*conditions, **columns)
+        condition = _where_condition(*conditions, **columns)
         restricted = self._copy()
         try:
             restricted._apply_restriction(condition)
@@ -666,6 +726,7 @@ class SpiralDBTableSource(RootSource):
         duplicate._check_lock = Lock()
         duplicate._content_hash_cache = {}
         duplicate._pipeline_hash_cache = {}
+        duplicate._snapshot_of = None
         return duplicate
 
     def _apply_restriction(self, condition: Condition) -> None:
@@ -684,7 +745,7 @@ class SpiralDBTableSource(RootSource):
         Raises:
             ValueError: If a column is not in the table, or a column must equal two
                 different values.
-            TypeError: If the condition holds anything but equalities and ranges, a
+            TypeError: If the condition holds anything but equalities, memberships and ranges, a
                 range names a column of another type, or a value is not of its
                 column's type or does not fit it.
         """
@@ -739,14 +800,14 @@ class SpiralDBTableSource(RootSource):
     # Reading
     # -------------------------------------------------------------------------
 
-    def _connector(self) -> SpiralDBConnector:
+    def _connector(self) -> SpiralDBKeyedConnector:
         """Return the connector owned by this source."""
         require_same_process(self._pid)  # before a lock inherited by a fork
         with self._connection_lock:
             if self._closed:
                 raise RuntimeError("SpiralDBTableSource is closed")
             if self._connection is None:
-                self._connection = SpiralDBConnector(
+                self._connection = SpiralDBKeyedConnector(
                     project_id=self._project_id,
                     dataset=self._dataset,
                     overrides=self._overrides,
@@ -794,7 +855,7 @@ class SpiralDBTableSource(RootSource):
                 again, other columns (build the source again to read it), or a schema
                 record that cannot be read (``TableSchemaError``).
             InputValidationError: If the latest check refused the table for a column
-                in the system-tag namespace.
+                in the reserved namespace.
         """
         self._connector()  # the source is open, and in the process that made it
         refusal = self._refusal
@@ -884,7 +945,7 @@ class SpiralDBTableSource(RootSource):
         sources first: a table this check refuses (dropped and created again, other
         columns, a schema record that cannot be read) is refused by every read of this
         source too, before it scans, until a later check accepts the table. A
-        column in the system-tag namespace is refused and held the same way.
+        column in the reserved namespace is refused and held the same way.
         A source built with ``asof`` is checked too (the table id, and its own
         version's schema record), and its pin never moves. A missing table is refused
         the same way. ``has_newer_version`` tells whether a newer version exists
@@ -898,8 +959,7 @@ class SpiralDBTableSource(RootSource):
                 or its columns changed: build the source again to read it.
             TableSchemaError: If the table's row in the dataset's schema table cannot
                 be read, or disagrees with the table.
-            InputValidationError: If the table now has a column in the system-tag
-                namespace.
+            InputValidationError: If the table now has a reserved column name.
         """
         require_same_process(self._pid)  # before a lock inherited by a fork
         with self._check_lock:
@@ -920,8 +980,7 @@ class SpiralDBTableSource(RootSource):
             ValueError: If the table was dropped and created again, or its columns
                 changed.
             TableSchemaError: If its schema record cannot be read.
-            InputValidationError: If the table now has a column in the system-tag
-                namespace.
+            InputValidationError: If the table now has a reserved column name.
         """
         # One lookup per check (ITL-1350): a table dropped and created again since
         # is found by this lookup, and its schema and version come from it.
@@ -929,8 +988,13 @@ class SpiralDBTableSource(RootSource):
         # A given asof never moves: its own version's record is read again (a new
         # handle reads it afresh) and compared, as reads used to do before ITL-1774.
         given = self._given_asof
-        raw_schema = table.arrow_schema(asof=given)
-        require_names_not_system_tags(raw_schema.names)
+        # The snapshot this check reads, when the pinned handle opened it, costs no
+        # further round trip for its schema as SpiralDB reports it (ITL-1791). Only
+        # that exact version is taken over, so a moving source keeps one snapshot.
+        # Its recorded schema is still read again, so a schema recorded again since
+        # is refused here.
+        raw_schema = table.arrow_schema(asof=given, reuse_snapshot_of=self._handle)
+        require_source_column_names(raw_schema.names)
         schema = arrow_utils.drop_system_columns(raw_schema.empty_table()).schema
         if not schema.equals(self._table_schema, check_metadata=True):
             raise ValueError(
@@ -953,7 +1017,7 @@ class SpiralDBTableSource(RootSource):
         return SourceTooLargeError(
             f"SpiralDB table {self._qualified!r}: {found}, more than "
             f"max_rows={self._max_rows}{self._under_condition()}. Read fewer rows "
-            "with limit=<n> or a narrower where= or where(...) (equalities, and ranges "
+            "with limit=<n> or a narrower where= or where(...) (equalities, memberships, and ranges "
             "such as col(c) >= start, col(c) < stop), or raise max_rows "
             "(max_rows=None removes the cap; a pipeline job keeps every row in memory)."
         )
@@ -984,7 +1048,11 @@ class SpiralDBTableSource(RootSource):
             ) from exc
 
     def _batch_streams(
-        self, *, with_source_info: bool = True
+        self,
+        *,
+        with_source_info: bool = True,
+        table_columns: Sequence[str] | None = None,
+        count_first: bool = True,
     ) -> Generator["ArrowTableStream", None, None]:
         """Scan the table once and yield its rows as streams of at most ``batch_rows`` rows.
 
@@ -992,6 +1060,8 @@ class SpiralDBTableSource(RootSource):
 
         Args:
             with_source_info: As for ``_read_batches``.
+            table_columns: As for ``_read_batches``.
+            count_first: As for ``_read_batches``.
 
         Raises:
             SourceTooLargeError: If the read would return, or returns, more than
@@ -1007,6 +1077,8 @@ class SpiralDBTableSource(RootSource):
             limit=self._limit,
             max_rows=self._max_rows,
             with_source_info=with_source_info,
+            table_columns=table_columns,
+            count_first=count_first,
         )
 
     def _read_batches(
@@ -1017,6 +1089,8 @@ class SpiralDBTableSource(RootSource):
         limit: int | None,
         max_rows: int | None,
         with_source_info: bool = True,
+        table_columns: Sequence[str] | None = None,
+        count_first: bool = True,
     ) -> Generator["ArrowTableStream", None, None]:
         """Scan the table once, reading at most ``limit`` rows, in streams of ``batch_rows``.
 
@@ -1030,6 +1104,14 @@ class SpiralDBTableSource(RootSource):
             with_source_info: Whether each stream holds its rows' source-info tokens.
                 ``False`` only where the caller returns no source-info column and
                 hashes no row (``_whole_table``): the streams then hold null tokens.
+            table_columns: The table columns to scan, in the table's order; ``None``
+                scans every column. Only ``projected_table`` passes them, and they
+                always hold every tag and key column (ITL-1776).
+            count_first: Whether an unrestricted read that ``limit`` does not keep under
+                ``max_rows`` counts the table's rows before it hands any row on. A
+                caller that hands no row on before the read ends (``as_table`` or
+                ``projected_table``) passes ``False``: the scan then stops one row past
+                ``max_rows`` and raises the same error, with no separate count (ITL-1457).
 
         Raises:
             SourceTooLargeError: If the read would return, or returns, more than
@@ -1037,46 +1119,65 @@ class SpiralDBTableSource(RootSource):
             ValueError: If a batch's columns differ from the source's schema, or a
                 key column holds a null.
         """
-        if (
-            max_rows is not None
-            and self._condition.is_empty
-            and (limit is None or limit > max_rows)
-        ):
-            # Nothing but limit bounds the read, and the limit does not keep it
-            # under the cap: the table's row count decides, before any row is
-            # handed on (so no row reaches a function of a job that would fail).
-            # Counting stops one past the cap.
-            if table.count_rows(asof=asof, at_most=max_rows + 1) > max_rows:
-                bound = "" if limit is None else f" (limit={limit:,})"
-                raise self._too_large(
-                    f"the table has more than {max_rows:,} rows{bound}"
-                )
+        # Nothing but limit bounds the read, and the limit does not keep it under the
+        # cap: the table's row count decides.
+        cap = (
+            max_rows
+            if self._condition.is_empty and (limit is None or limit > (max_rows or 0))
+            else None
+        )
+        bound = "" if limit is None else f" (limit={limit:,})"
+        too_many = f"the table has more than {cap or 0:,} rows{bound}"
+        scan_limit = limit
+        if cap is not None and count_first:
+            # Before any row is handed on (so no row reaches a function of a job that
+            # would fail). Counting stops one past the cap.
+            if table.count_rows(asof=asof, at_most=cap + 1) > cap:
+                raise self._too_large(too_many)
+        elif cap is not None:
+            # The rows are held until the read ends: read one past the cap and count.
+            scan_limit = cap + 1
         seen = 0
         # Keys must be unique across the whole read, not only within a slice.
         identifiers: set[str] = set()
+        expected_schema = self._table_schema
+        if table_columns is not None:
+            scanned = set(table_columns)
+            expected_schema = pa.schema(
+                [f for f in self._table_schema if f.name in scanned],
+                metadata=cast(
+                    "dict[bytes | str, bytes | str] | None",
+                    self._table_schema.metadata,
+                ),
+            )
         for batch in table.scan_batches(
             where=None if self._condition.is_empty else self._condition,
-            limit=limit,
+            limit=scan_limit,
             asof=asof,
+            columns=None if table_columns is None else expected_schema.names,
         ):
             for start in range(0, max(batch.num_rows, 1), self._batch_rows):
                 raw = pa.Table.from_batches([batch.slice(start, self._batch_rows)])
-                require_names_not_system_tags(raw.column_names)
+                require_source_column_names(raw.column_names)
                 require_supported_nullable_types(raw.schema)
                 require_live_logical_types(raw.schema)
                 rows = arrow_utils.drop_system_columns(raw)
                 # Metadata too: field metadata is how a column's logical type is
                 # recorded, and the schema hash was computed at construction.
-                if not rows.schema.equals(self._table_schema, check_metadata=True):
+                if not rows.schema.equals(expected_schema, check_metadata=True):
                     raise ValueError(
                         f"SpiralDB table {self._qualified!r}: "
-                        f"{_schema_difference(rows.schema, self._table_schema)}. "
+                        f"{_schema_difference(rows.schema, expected_schema)}. "
                         "The table changed after the source was built; build the "
                         "source again to read it as it is now."
                     )
                 seen += rows.num_rows
                 if max_rows is not None and seen > max_rows:
-                    raise self._too_large("the read returned more rows")
+                    raise self._too_large(
+                        too_many
+                        if cap is not None and not count_first
+                        else "the read returned more rows"
+                    )
                 # Tokens first: they refuse a null key before it is copied into
                 # a non-nullable column.
                 tokens = self._key_tokens(rows)
@@ -1137,10 +1238,152 @@ class SpiralDBTableSource(RootSource):
         """Scan the table and return its rows as one PyArrow table (all held in memory)."""
         config = ColumnConfig.handle_config(columns, all_info=all_info)
         return self._whole_table(
-            self._batch_streams(with_source_info=_reads_source_info(config)),
+            # The rows are held until the read ends: no separate count (ITL-1457).
+            self._batch_streams(
+                with_source_info=_reads_source_info(config), count_first=False
+            ),
             columns=columns,
             all_info=all_info,
         )
+
+    PROJECTS_COLUMNS: ClassVar[bool] = True
+
+    @override
+    def snapshot_batch_streams(self) -> "Iterator[ArrowTableStream]":
+        """The table's rows as ``async_iter_data`` reads them: streams of at most
+        ``batch_rows`` rows, the pinned version scanned once, one SpiralDB batch held
+        at a time, read as they are asked for (ITL-1347, stage 5a).
+
+        Nothing is read until the first stream is asked for; the caller closes the
+        generator (on the thread that reads it) when it stops early. On a pinned
+        snapshot (``pinned_snapshot``), the first stream asked for first checks the
+        source it was taken of as that source's own first scan would: a closed source,
+        or a refusal its latest check recorded, raises before anything is scanned, as
+        ``async_iter_data`` of that source raises then.
+        """
+        return self._snapshot_streams()
+
+    def _snapshot_streams(
+        self, *, table_columns: Sequence[str] | None = None
+    ) -> Generator["ArrowTableStream", None, None]:
+        """Check the origin before scanning this source's pinned handle in batches."""
+        origin = self._snapshot_of
+        if origin is not None:
+            # Closed, another process, or a held refusal: raised as its read would.
+            _ = origin._pinned_table()
+        yield from self._batch_streams(table_columns=table_columns)
+
+    @override
+    def pinned_snapshot(self) -> "SpiralDBTableSource":
+        """A copy of this source that reads its pinned version (``_copy``).
+
+        Every read scans the pinned table handle, an immutable snapshot of one
+        version; a later ``check_for_new_data`` on this source replaces this source's
+        handle and pin, never the copy's. The copy has this source's identity, keys,
+        restriction and modified time. Its full and projected batch readers refuse,
+        before their first scan, what a read of this source would refuse then.
+        """
+        snapshot = self._copy()
+        snapshot._snapshot_of = self
+        return snapshot
+
+    @override
+    def projected_table(
+        self,
+        data_columns: Collection[str],
+        *,
+        columns: ColumnConfig | dict[str, Any] | None = None,
+    ) -> "pa.Table | None":
+        """Scan only the columns needed for ``data_columns`` (ITL-1776).
+
+        The table is ``as_table(columns=columns)`` without the data columns not in
+        ``data_columns`` and their source-info columns: the other columns, rows,
+        values, types, record ids, system tags (named with the whole source's
+        schema hash) and source-info tokens are those of the whole read. The scan
+        reads every tag column, every key column (the record ids are built from
+        them), the key column behind each ``tags_as_data`` copy, and the columns of
+        the ``where`` condition (dropped after the comparison); of the other
+        columns, only those in ``data_columns``. With no rows, the whole source's
+        zero-row table without the same columns: never computed from a read.
+
+        Returns:
+            The table, or ``None`` when there are no data columns to omit or the
+            column configuration requests a hash of each whole row.
+        """
+        config = ColumnConfig.handle_config(columns)
+        if config.content_hash:
+            # A row hash covers every data column, not only those read.
+            return None
+        scan = self._projected_scan(data_columns)
+        if scan is None:
+            return None
+        table_columns, unread = scan
+        table = self._whole_table(
+            self._batch_streams(
+                with_source_info=_reads_source_info(config),
+                table_columns=table_columns,
+                count_first=False,
+            ),
+            columns=columns,
+            all_info=False,
+        )
+        dropped = unread | {f"{constants.SOURCE_PREFIX}{c}" for c in unread}
+        return table.drop_columns([c for c in table.column_names if c in dropped])
+
+    @override
+    def projected_batch_streams(
+        self, data_columns: Collection[str]
+    ) -> "Iterator[ArrowTableStream] | None":
+        """Scan only the columns needed for ``data_columns``, in batches (ITL-1798).
+
+        As ``iter_data`` reads the table, one SpiralDB batch held at a time, the
+        count first, in streams of at most ``batch_rows`` rows: each stream holds the
+        rows ``iter_data`` gives for its batch, without the data columns not in
+        ``data_columns`` and their source-info columns. The columns scanned are
+        those of ``projected_table``.
+
+        Returns:
+            The streams, read as they are asked for, or ``None`` when there are no
+            data columns to omit.
+        """
+        scan = self._projected_scan(data_columns)
+        if scan is None:
+            return None
+        table_columns, unread = scan
+        return self._narrowed_streams(table_columns, unread)
+
+    def _projected_scan(
+        self, data_columns: Collection[str]
+    ) -> tuple[list[str], set[str]] | None:
+        """The table columns a read of ``data_columns`` scans, and the data columns it
+        leaves out; ``None`` when it leaves none out (see ``projected_table``)."""
+        tag_columns, data_keys = self._stream.keys()
+        wanted = set(data_columns)
+        unread = {c for c in data_keys if c not in wanted and c not in tag_columns}
+        if not unread:
+            return None
+        keys = set(self._key_columns)
+        table_columns = [
+            c for c in self._table_schema.names if c not in unread or c in keys
+        ]
+        return table_columns, unread
+
+    def _narrowed_streams(
+        self, table_columns: list[str], unread: set[str]
+    ) -> Generator["ArrowTableStream", None, None]:
+        """Snapshot batches over ``table_columns``, each without ``unread``."""
+        dropped = unread | {f"{constants.SOURCE_PREFIX}{c}" for c in unread}
+        enriched = {"source": True, "system_tags": True}
+        for stream in self._snapshot_streams(table_columns=table_columns):
+            table = stream.as_table(columns=enriched)
+            yield ArrowTableStream._from_derived_table(
+                table=table.drop_columns(
+                    [c for c in table.column_names if c in dropped]
+                ),
+                tag_columns=self._tag_columns,
+                data_tags=self._data_tags,
+                data_context=stream.data_context,
+            )
 
     def _whole_table(
         self,
