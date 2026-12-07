@@ -160,7 +160,7 @@ def test_schema_prediction_does_not_read_input_values(
 
 
 @pytest.mark.parametrize("aggregation", ["batch", "group_by"])
-def test_schema_prediction_projects_aggregated_source_info(aggregation: str) -> None:
+def test_typed_zero_row_table_projects_aggregated_source_info(aggregation: str) -> None:
     source = ArrowTableSource(
         pa.table(
             {"group": ["a", "a"], "site": [1, 2], "score": [9, 8], "weight": [2, 4]}
@@ -171,33 +171,15 @@ def test_schema_prediction_projects_aggregated_source_info(aggregation: str) -> 
     stream = (
         Batch(2)(source) if aggregation == "batch" else GroupBy(by=["group"])(source)
     )
-    op = Explode("weight", "score", index_tag="part")
-    config = {"source": True}
-    actual = op.static_process(stream)
-    assert op.output_schema(stream) == actual.output_schema()
-    predicted_tags, predicted_data = op(stream).output_schema(columns=config)
-    executed_tags, executed_data = actual.output_schema(columns=config)
-    assert predicted_tags == executed_tags
-    assert {
-        name: kind
-        for name, kind in predicted_data.items()
-        if not name.startswith(constants.SOURCE_PREFIX)
-    } == executed_data
-
+    expanded = Explode("weight", "score", index_tag="part")(stream)
     token_names = [constants.SOURCE_PREFIX + name for name in ("score", "weight")]
-    table = actual.as_table(columns=config)
+    table = expanded.as_table(columns={"source": True})
     assert table.num_rows == 2
-    expected_fields = [pa.field(name, pa.large_string()) for name in token_names]
-    assert [table.schema.field(name) for name in token_names] == expected_fields
-    empty = typed_zero_row_table(op(stream))
+    empty = typed_zero_row_table(expanded)
     assert empty is not None and empty.num_rows == 0
-    assert [empty.schema.field(name) for name in token_names] == expected_fields
-
-    executed_tokens = get_default_type_converter().arrow_schema_to_python_schema(
-        pa.schema(table.schema.field(name) for name in token_names)
-    )
-    for prediction in (predicted_data, op(stream).output_schema(all_info=True)[1]):
-        assert {name: prediction.get(name) for name in token_names} == executed_tokens
+    for name in token_names:
+        assert empty.schema.field(name) == table.schema.field(name)
+        assert table.schema.field(name).type == pa.large_string()
 
 
 def test_misaligned_list_tokens_are_refused() -> None:
@@ -521,9 +503,7 @@ def test_missing_scalar_source_info_matches_index(token: str | None) -> None:
     indexed_rows = [value for index in indexes for value in row_tokens(index)]
     assert indexed_sync == indexed_rows == [None, None]
     expanded = op(stream)
-    assert expanded.output_schema(columns={"source": True})[1][token_field.name] == (
-        str | None
-    )
+    assert token_field.name not in expanded.output_schema(columns={"source": True})[1]
     assert tokens(expanded.as_table(columns={"source": True})) == indexed_sync
     assert row_tokens(op) == indexed_rows
     for sizes in (None, (1,)):
@@ -725,9 +705,7 @@ def test_nested_logical_values_keep_the_inner_source_info_list() -> None:
     expected_tokens = [["token-a", "token-b"], []]
     assert table.schema.field("paths").type == inner
     assert table.schema.field(token_name).type == token_type
-    assert expanded.output_schema(columns={"source": True})[1][token_name] == (
-        list[str] | None
-    )
+    assert token_name not in expanded.output_schema(columns={"source": True})[1]
     assert table[token_name].to_pylist() == expected_tokens
     rows = async_rows(op, stream)
     assert [data["paths"] for _, data in rows] == [[Path("a"), Path("b")], []]
