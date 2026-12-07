@@ -98,6 +98,9 @@ SPIRALDB_ENTRY_STORAGE = pa.struct(
 class SpiralDBEntry:
     """A reference to one entry of a SpiralDB table, at one version of the table.
 
+    SpiralDB entry references are provisional as a whole in 0.4.0, and their API and
+    behavior may change in a later release.
+
     ``SpiralDBTableSource`` gives one for each row of a column stored in an encoding
     Orcapod does not read (a Vortex encoding). The reference names the version the source
     read and the service that holds the table. Its fields are provenance only: its value
