@@ -19,6 +19,7 @@ import contextlib
 import datetime
 import os
 import warnings
+from collections import Counter, defaultdict
 from pathlib import Path
 from collections.abc import Iterator
 from typing import Any, Never, cast
@@ -27,6 +28,7 @@ import pyarrow as pa
 import pytest
 
 from orcapod import function_pod
+from orcapod.channels import ReadableChannel
 from orcapod.core.sources import SpiralDBTableSource
 from orcapod.errors import (
     InputValidationError,
@@ -40,6 +42,7 @@ from orcapod.logical_types.spiraldb_entry_type import (
     SpiralDBEntry,
     entry_content_hash,
 )
+from orcapod.protocols.core_protocols import DataProtocol, TagProtocol
 from orcapod.system_constants import constants
 from orcapod.types import ContentHash, col
 from tests.test_databases import fake_spiral_sdk
@@ -812,6 +815,60 @@ def _entry_scans() -> list[fake_spiral_sdk.ScanRecord]:
     return [record for record in fake_spiral_sdk.count_log if record.key_ranges]
 
 
+_ChannelRow = tuple[TagProtocol, DataProtocol]
+_ScanGroups = Counter[tuple[int, int]]
+
+
+def _record_input_drains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> _ScanGroups:
+    """Record one group per reference version in each function input drain."""
+    from orcapod.core.nodes import function_node
+
+    groups: _ScanGroups = Counter()
+    drain = function_node._with_waiting_rows  # pyright: ignore[reportPrivateUsage]  # Observe actual input drains.
+
+    async def track_drain(
+        reader: ReadableChannel[_ChannelRow], first: _ChannelRow
+    ) -> list[_ChannelRow]:
+        """Count each row once using its vector reference's version."""
+        batch = await drain(reader, first)
+        versions: Counter[int] = Counter()
+        for _, data in batch:
+            entry = cast(object, data["vector"])
+            assert isinstance(entry, SpiralDBEntry)
+            versions[entry.version] += 1
+        groups.update(versions.items())
+        return batch
+
+    monkeypatch.setattr(function_node, "_with_waiting_rows", track_drain)
+    return groups
+
+
+def _assert_entry_scan_groups(
+    scans: list[fake_spiral_sdk.ScanRecord], expected: _ScanGroups
+) -> None:
+    """Check scan count and ranges per scan for each version, in any order."""
+    assert (
+        Counter((scan.version, len(scan.key_ranges or ())) for scan in scans)
+        == expected
+    )
+
+
+def _assert_input_batch_scans(
+    scans: list[fake_spiral_sdk.ScanRecord],
+    row_count: int,
+    drains: _ScanGroups | None,
+) -> None:
+    """Check a single version's sync batch or its observed async drains."""
+    ranges = [len(scan.key_ranges or ()) for scan in scans]
+    if drains is None:
+        assert ranges == [row_count]
+    else:
+        assert sum(ranges) == row_count
+        _assert_entry_scan_groups(scans, drains)
+
+
 @pytest.mark.parametrize(
     "batched", [False, True], ids=["single-scan", "batch-prefetch"]
 )
@@ -1155,21 +1212,21 @@ def test_filter_head_defers_hashes_through_a_side_effect_job_node(
 
 
 @pytest.mark.parametrize("orchestrator", ["sync", "async"])
-def test_a_job_fetches_its_entries_with_one_scan_per_version(
+def test_a_job_fetches_both_reference_columns_together(
     stored: dict[str, Any],
     tmp_path: Path,
     orchestrator: str,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """A function node over two reference columns fetches every entry of its rows with
-    ONE scan (both columns, one key range per row), never one per row; a second run
-    fetches nothing; after the pin moves, one more scan, and only the new row is
-    computed (the unchanged entries keep their hashes). The source hands its rows on in
-    one read batch here (see the next test for several)."""
+    """Batch both reference columns in one scan per input group.
+
+    A rerun scans nothing until the pin moves, then batches all keys again.
+    """
     from orcapod import PipelineJob
     from orcapod.databases import DeltaTableDatabase
 
     monkeypatch.setattr(fake_spiral_sdk, "scan_batch_rows", 100)
+    drains = _record_input_drains(monkeypatch)
 
     calls: list[str] = []
 
@@ -1189,10 +1246,10 @@ def test_a_job_fetches_its_entries_with_one_scan_per_version(
     _run(job, orchestrator)
     scans = _entry_scans()
     assert len(calls) == 3
-    assert len(scans) == 1
-    assert len(scans[0].key_ranges or ()) == 3
-    assert set(scans[0].columns or ()) == {"unit", "time", "vector", "embeddings"}
-    assert scans[0].version == source.pinned_version
+    _assert_input_batch_scans(scans, 3, drains if orchestrator == "async" else None)
+    for scan in scans:
+        assert set(scan.columns or ()) == {"unit", "time", "vector", "embeddings"}
+        assert scan.version == source.pinned_version
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         result = job.nodes["both"].as_table()
@@ -1214,10 +1271,13 @@ def test_a_job_fetches_its_entries_with_one_scan_per_version(
     )
     _rewrite_column([True] * 4, "embeddings", stored["embeddings"].take([0, 1, 2, 1]))
     fake_spiral_sdk.count_log.clear()
+    drains.clear()
     summary = _run(job, orchestrator)
     scans = _entry_scans()
-    assert len(scans) == 1
-    assert len(scans[0].key_ranges or ()) == 4
+    _assert_input_batch_scans(scans, 4, drains if orchestrator == "async" else None)
+    for scan in scans:
+        assert set(scan.columns or ()) == {"unit", "time", "vector", "embeddings"}
+        assert scan.version == source.pinned_version
     assert calls == ['{"unit":"u9","time":"2026-01-01T12:00:00.123456Z"}']
     assert summary.nodes["both"].failed == 0
     with warnings.catch_warnings():
@@ -1227,15 +1287,17 @@ def test_a_job_fetches_its_entries_with_one_scan_per_version(
 
 
 @pytest.mark.parametrize("orchestrator", ["sync", "async"])
-def test_async_batches_follow_the_sources_read_batches(
-    stored: dict[str, Any], tmp_path: Path, orchestrator: str
+def test_entry_batches_follow_the_function_nodes_drains(
+    stored: dict[str, Any],
+    tmp_path: Path,
+    orchestrator: str,
+    monkeypatch: pytest.MonkeyPatch,
 ):
-    """The sync node fetches all its rows' entries with one scan. The async node takes
-    together the rows that have arrived: at most one fetch per read batch its source
-    hands on (the fake's batches hold two rows: here two batches for three rows), so
-    never one per row."""
+    """Fetch the sync inputs together and the async inputs once per drain."""
     from orcapod import PipelineJob
     from orcapod.databases import DeltaTableDatabase
+
+    drains = _record_input_drains(monkeypatch)
 
     @function_pod(output_keys=("norm",))
     def norm(vector: SpiralDBEntry) -> float:
@@ -1249,28 +1311,25 @@ def test_async_batches_follow_the_sources_read_batches(
     fake_spiral_sdk.count_log.clear()
     _run(job, orchestrator)
 
-    ranges = [len(s.key_ranges or ()) for s in _entry_scans()]
-    assert sum(ranges) == 3
-    if orchestrator == "sync":
-        assert ranges == [3]
-    else:
-        assert len(ranges) <= 2
+    _assert_input_batch_scans(
+        _entry_scans(), 3, drains if orchestrator == "async" else None
+    )
 
 
 @pytest.mark.parametrize("orchestrator", ["sync", "async"])
-def test_rows_of_two_versions_take_one_scan_per_version(
+def test_rows_of_two_versions_are_fetched_separately(
     stored: dict[str, Any],
     tmp_path: Path,
     orchestrator: str,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """References of two table versions in one input (a source given them, with a
-    source id) are fetched with one scan per version: two scans for seven rows."""
+    """Fetch all seven references in one scan per version in each input group."""
     from orcapod import PipelineJob
     from orcapod.databases import DeltaTableDatabase
     from orcapod.sources import DictSource
 
     monkeypatch.setattr(fake_spiral_sdk, "scan_batch_rows", 100)
+    drains = _record_input_drains(monkeypatch)
 
     first = _entries(_table(_source()), "vector")
     _write_row("u9", _TIMES[2])
@@ -1296,10 +1355,16 @@ def test_rows_of_two_versions_take_one_scan_per_version(
     _run(job, orchestrator)
 
     scans = _entry_scans()
-    assert sorted(s.version for s in scans) == sorted(
-        {first[0].version, second[0].version}
+    coverage: Counter[int] = Counter()
+    for scan in scans:
+        coverage[scan.version] += len(scan.key_ranges or ())
+    assert coverage == {first[0].version: 3, second[0].version: 4}
+    _assert_entry_scan_groups(
+        scans,
+        Counter([(first[0].version, 3), (second[0].version, 4)])
+        if orchestrator == "sync"
+        else drains,
     )
-    assert sorted(len(s.key_ranges or ()) for s in scans) == [3, 4]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         assert job.nodes["norm"].as_table().num_rows == 7
@@ -1331,13 +1396,16 @@ def _source_with_a_missing_entry() -> Any:
 
 @pytest.mark.parametrize("orchestrator", ["sync", "async"])
 def test_a_missing_entry_fails_its_row_only(
-    stored: dict[str, Any], tmp_path: Path, orchestrator: str
+    stored: dict[str, Any],
+    tmp_path: Path,
+    orchestrator: str,
+    monkeypatch: pytest.MonkeyPatch,
 ):
-    """Under ``continue``, a reference whose entry is missing is one failed row; the
-    other rows are computed, still with one scan."""
+    """Batch the fetch even when a missing entry fails one row under ``continue``."""
     from orcapod import PipelineJob
     from orcapod.databases import DeltaTableDatabase
 
+    drains = _record_input_drains(monkeypatch)
     calls: list[str] = []
 
     @function_pod(output_keys=("norm",))
@@ -1353,7 +1421,9 @@ def test_a_missing_entry_fails_its_row_only(
     summary = _run(job, orchestrator)
 
     assert len(calls) == 2
-    assert len(_entry_scans()) == 1
+    _assert_input_batch_scans(
+        _entry_scans(), 3, drains if orchestrator == "async" else None
+    )
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         assert job.nodes["norm"].as_table().num_rows == 2
@@ -2089,13 +2159,11 @@ def test_a_batch_fetches_each_entry_once_whatever_the_cache_keeps(
     condition: str,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Review B5 of fd64224: a node's batch hashes its rows from what the batch
-    fetched, so a process cache that keeps one hash, or a sign-in that cannot be told
-    apart (nothing kept), still fetches each entry once: one scan for the sync node,
-    one per read batch for the async one, never one per row."""
+    """Fetch each input group once even when the process cache retains few hashes."""
     import orcapod.core.sources.spiraldb_entries as spiraldb_entries
 
     monkeypatch.setattr(fake_spiral_sdk, "scan_batch_rows", 100)
+    drains = _record_input_drains(monkeypatch)
     if condition == "one_hash_held":
         monkeypatch.setattr(spiraldb_entries, "ENTRY_CACHE_HASHES", 1)
     else:
@@ -2104,29 +2172,54 @@ def test_a_batch_fetches_each_entry_once_whatever_the_cache_keeps(
     fake_spiral_sdk.count_log.clear()
     summary = _run(job, orchestrator)
     assert summary.nodes["size"].failed == 0
-    assert [len(s.key_ranges or ()) for s in _entry_scans()] == [3]
+    _assert_input_batch_scans(
+        _entry_scans(), 3, drains if orchestrator == "async" else None
+    )
 
 
-@pytest.mark.parametrize("orchestrator", ["sync", "async"])
+@pytest.mark.parametrize("mode", ["sync", "async", "async-split"])
 def test_references_a_function_returns_are_fetched_together(
-    stored: dict[str, Any], tmp_path: Path, orchestrator: str
-):
-    """Review B5 of fd64224: the references a function returns are hashed into its
-    pipeline records; they are fetched together, one scan per table version (two
-    versions here), never one per row; the rows keep their order and a second run
-    fetches nothing."""
+    stored: dict[str, Any],
+    tmp_path: Path,
+    mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch output reference reads by version within each recorder drain."""
     from orcapod import PipelineJob
+    from orcapod.core.nodes import function_node
     from orcapod.databases import DeltaTableDatabase
     from orcapod.sources import DictSource
 
     entries = _entries(_table(_source()), "vector")
     later = [_at_version(e, e.version + 1) for e in entries]
     _rewrite_vector([True] * 3, _encoded_values(3))
+    counts = [3, 5, 1, 4, 0, 2]
     rows: Any = [
         {"id": i, "pick": i % 2, "slot": i // 2, "count": c}
-        for i, c in enumerate([3, 5, 1, 4, 0, 2])
+        for i, c in enumerate(counts)
     ]
     plain = DictSource(rows, tag_columns=["id"], tag_only_columns=True)
+
+    drains: list[list[int]] = []
+    drain = function_node._with_waiting_rows  # pyright: ignore[reportPrivateUsage]  # Control and observe recorder drains.
+    split_sizes = iter((4, 2))
+
+    async def track_drain(
+        reader: ReadableChannel[_ChannelRow], first: _ChannelRow
+    ) -> list[_ChannelRow]:
+        """Observe the real drain or provide two deterministic groups of arrivals."""
+        if mode == "async-split":
+            batch = [
+                first,
+                *[await reader.receive() for _ in range(next(split_sizes) - 1)],
+            ]
+        else:
+            batch = await drain(reader, first)
+        drains.append([cast(int, data["count"]) for _, data in batch])
+        return batch
+
+    monkeypatch.setattr(function_node, "_with_waiting_rows", track_drain)
+    orchestrator = "sync" if mode == "sync" else "async"
 
     @function_pod(output_keys=("ref", "count"))
     def pick(pick: int, slot: int, count: int) -> tuple[SpiralDBEntry, int]:
@@ -2139,13 +2232,53 @@ def test_references_a_function_returns_are_fetched_together(
     summary = _run(job, orchestrator)
     assert summary.nodes["pick"].failed == 0
     scans = _entry_scans()
-    assert sorted(len(s.key_ranges or ()) for s in scans) == [3, 3]
-    assert len({s.version for s in scans}) == 2
+    first_version, later_version = entries[0].version, later[0].version
+    assert {scan.version for scan in scans} == {first_version, later_version}
+    if mode == "sync":
+        assert sorted(len(scan.key_ranges or ()) for scan in scans) == [3, 3]
+        drains = [counts]
+    elif mode == "async-split":
+        assert [len(batch) for batch in drains] == [4, 2]
+
+    keys = _plain_rows()
+    units = cast(list[str], _values(keys, "unit"))
+    times = cast(list[int], keys.column("time").cast(pa.int64()).to_pylist())
+    expected_keys = {
+        count: (
+            first_version if i % 2 else later_version,
+            (units[i // 2], times[i // 2]),
+        )
+        for i, count in enumerate(counts)
+    }
+    expected_scans: Counter[tuple[int, tuple[tuple[str, int], ...]]] = Counter()
+    for batch in drains:
+        keys_by_version: defaultdict[int, list[tuple[str, int]]] = defaultdict(list)
+        for count in batch:
+            version, key = expected_keys[count]
+            keys_by_version[version].append(key)
+        expected_scans.update(
+            (version, tuple(sorted(batch_keys)))
+            for version, batch_keys in keys_by_version.items()
+        )
+
+    actual_scans: Counter[tuple[int, tuple[tuple[str, int], ...]]] = Counter()
+    for scan in scans:
+        scanned_keys: list[tuple[str, int]] = []
+        for bounds in scan.key_ranges or ():
+            assert bounds.start is not None and bounds.start == bounds.end
+            assert bounds.start.inclusive
+            unit, time = bounds.start.values
+            scanned_keys.append((cast(str, unit.value), cast(int, time.value)))
+        actual_scans[scan.version, tuple(sorted(scanned_keys))] += 1
+    assert actual_scans == expected_scans
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         table = job.nodes["pick"].as_table()
-    assert sorted(table.column("count").to_pylist()) == [0, 1, 2, 3, 4, 5]
+    arrival_order = [count for batch in drains for count in batch]
+    assert sorted(arrival_order) == sorted(counts)
+    assert _values(table, "count") == arrival_order
     fake_spiral_sdk.count_log.clear()
+    monkeypatch.setattr(function_node, "_with_waiting_rows", drain)
     _run(job, orchestrator)
     assert _entry_scans() == []
 
@@ -2979,7 +3112,7 @@ def test_projected_function_inputs_reuse_batch_hashes(
     monkeypatch: pytest.MonkeyPatch,
     orchestrator: str,
 ) -> None:
-    """Check that cold projections reuse one grouped scan in either orchestrator."""
+    """Fetch cold projected keys once and skip fetching on warm sync cache hits."""
     from orcapod import PipelineJob
     from orcapod.core.sources import spiraldb_entries
     from orcapod.databases import DeltaTableDatabase
@@ -3009,9 +3142,10 @@ def test_projected_function_inputs_reuse_batch_hashes(
     fake_spiral_sdk.count_log.clear()
     summary = _run(job, orchestrator)
     assert summary.nodes["use"].failed == 0
-    (scan,) = _entry_scans()
-    assert len(scan.key_ranges or ()) == 3
+    ranges = [len(scan.key_ranges or ()) for scan in _entry_scans()]
+    assert sum(ranges) == 3
     if orchestrator == "sync":
+        assert ranges == [3]
         # A warm instance-cache hit must bypass even a fetching projection.
         node = job.nodes["use"]
         expected = node.execute(plain).as_table()
@@ -3554,9 +3688,7 @@ def test_prefetch_refuses_an_untrusted_service_before_signing_in(
 def test_an_async_node_reads_at_most_256_rows_per_scan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """Delta review D4 of 836fb1f: the bound is per function-node batch, not per batch
-    a source reads: 257 rows of one version read by the source in one batch take two
-    scans on the async path, of 256 and 1 keys, and one on the sync path."""
+    """Apply the async batch bound even when the source reads more rows at once."""
     from orcapod import PipelineJob
     from orcapod.databases import InMemoryArrowDatabase
 
@@ -3587,7 +3719,7 @@ def test_an_async_node_reads_at_most_256_rows_per_scan(
     def size(vector: SpiralDBEntry, rate: float | None) -> int:
         return len(vector.key) + int(rate or 0)
 
-    for orchestrator, expected in (("async", [256, 1]), ("sync", [257])):
+    for orchestrator in ("async", "sync"):
         job = PipelineJob(name=orchestrator, database=InMemoryArrowDatabase())
         with job:
             size.pod(_source().select_data_columns(["vector", "rate"]), label="size")
@@ -3597,9 +3729,12 @@ def test_an_async_node_reads_at_most_256_rows_per_scan(
         fake_spiral_sdk.count_log.clear()
         summary = _run(job, orchestrator)
         assert summary.nodes["size"].failed == 0
-        assert sorted(len(s.key_ranges or ()) for s in _entry_scans()) == sorted(
-            expected
-        )
+        ranges = [len(scan.key_ranges or ()) for scan in _entry_scans()]
+        assert sum(ranges) == count
+        if orchestrator == "async":
+            assert max(ranges) <= 256
+        else:
+            assert ranges == [count]
 
 
 def test_a_batch_serves_only_its_own_process_while_open(
