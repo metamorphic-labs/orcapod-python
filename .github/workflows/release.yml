@@ -12,10 +12,10 @@ on:
         required: false
         type: string
         default: main
-      skip_tests:
+      rerun_tests:
         description: >-
-          Skip the test jobs (an exception: only when this exact commit has green full-suite CI
-          on metamorphic-labs; see RELEASING.md). Validation, license check and build still run.
+          Rerun the main test suite on Python 3.11, 3.12 and 3.13 after validating full CI
+          for the release commit.
         required: false
         type: boolean
         default: false
@@ -50,28 +50,36 @@ jobs:
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
+      - name: Check out the release workflow's gate script
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/check_release_ci.py
+          sparse-checkout-cone-mode: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d  # v10.0.1
+        with:
+          enable-cache: false
+
       - name: Require successful full CI for the release commit
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ steps.resolve.outputs.sha }}
+          RERUN_TESTS: ${{ inputs.rerun_tests }}
         run: |
-          for workflow in run-tests.yml run-specification-tests.yml run-postgres-tests.yml; do
-            completed="$(gh api --method GET \
-              "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs" \
-              -f head_sha="$SHA" -f status=success \
-              --jq 'any(.workflow_runs[]; .event == "push" or .event == "workflow_dispatch")')"
-            if [[ "$completed" != true ]]; then
-              echo "::error::No successful full $workflow run for $SHA."
-              exit 1
-            fi
-          done
+          args=()
+          if [[ "$RERUN_TESTS" == true ]]; then
+            args+=(--rerun-tests)
+          fi
+          uv run --no-project python scripts/check_release_ci.py "$GITHUB_REPOSITORY" "$SHA" "${args[@]}"
 
   test:
     name: Test (Python ${{ matrix.python-version }})
     needs: [validate-branch]
-    # No status function here, so GitHub prepends success(): the tests run only after a
-    # successful validation, and not at all when skip_tests is set (ITL-1188).
-    if: ${{ !inputs.skip_tests }}
+    # GitHub prepends success(), so the opt-in tests require successful validation.
+    if: ${{ inputs.rerun_tests }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -119,17 +127,16 @@ jobs:
     # A job whose need was skipped is itself skipped unless its `if` names a status
     # function, and that holds for every later job too, so each job below states its
     # condition itself (ITL-1188). The build runs only when validation and the license check
-    # succeeded and the tests succeeded, or were skipped because skip_tests was set. A
-    # failed or cancelled test job stops the release in both modes; !cancelled() keeps a
-    # cancelled run from starting it.
+    # succeeded and the opt-in tests passed or were skipped by default. !cancelled()
+    # keeps a cancelled run from starting it.
     if: >-
       ${{
         !cancelled()
         && needs.validate-branch.result == 'success'
         && needs.license-check.result == 'success'
         && (
-          needs.test.result == 'success'
-          || (needs.test.result == 'skipped' && inputs.skip_tests)
+          (inputs.rerun_tests && needs.test.result == 'success')
+          || (!inputs.rerun_tests && needs.test.result == 'skipped')
         )
       }}
     runs-on: ubuntu-latest
@@ -142,20 +149,6 @@ jobs:
       # decided by scripts/check_golden_tags.py, the one rule (ITL-1329).
       prerelease: ${{ steps.classify.outputs.prerelease }}
     steps:
-      - name: Report skipped tests
-        if: ${{ inputs.skip_tests }}
-        env:
-          ACTOR: ${{ github.actor }}
-        run: |
-          echo "::warning title=Tests skipped::The release tests were skipped (skip_tests: true, chosen by ${ACTOR})."
-          {
-            echo "### :warning: Tests skipped"
-            echo
-            echo "The release tests (Python 3.11, 3.12, 3.13) did not run in this release:"
-            echo "\`skip_tests\` was set to \`true\` by **${ACTOR}**."
-            echo "Validation, the license check and the build ran as usual."
-          } >> "$GITHUB_STEP_SUMMARY"
-
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
         with:
           fetch-depth: 0  # required: hatch-vcs reads tag to set version

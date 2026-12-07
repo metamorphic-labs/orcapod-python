@@ -82,9 +82,9 @@ Do these on `main` before the Release workflow runs:
    tag check (`scripts/check_golden_tags.py`) there, so a branch that changed what an earlier
    release of the data context shipped is not released. Tags of earlier data contexts are
    not checked, so the first release of a data context passes with nothing to check.
-3. **Check that `main` is green** — the `Run Tests` workflow on the commit you are
-   releasing. The Release workflow re-runs the unit tests on Python 3.11, 3.12 and 3.13
-   and the license check, but not the PostgreSQL or SpiralDB integration jobs.
+3. **Check full CI on the release commit.** Confirm that **Run Tests**,
+   **Run Specification Tests**, and **Run PostgreSQL Tests** each passed on Python 3.11,
+   3.12, and 3.13. Release validates these runs before it starts the license check.
 4. **Check the version is free** — the tag must not exist on `metamorphic-labs`, and the
    version must not exist on PyPI or TestPyPI; neither index allows a version to be uploaded twice, even
    after it is deleted.
@@ -182,8 +182,8 @@ on origin, and the ruleset `protect-release-tags` forbids deleting a `v*` tag, s
    **[Actions → Release → Run workflow](https://github.com/metamorphic-labs/orcapod-python/actions/workflows/release.yml)**
    in the GitHub UI, keep **Use workflow from** on `main`, enter the version (e.g. `0.4.0`),
    optionally enter a branch name (defaults to `main`), and click **Run workflow**. A leading
-   `v` is stripped automatically. Leave the `skip_tests` checkbox (labelled *Skip the test
-   jobs …*) unchecked; it is an exception, described in *Skipping the release tests* below.
+   `v` is stripped automatically. Leave the `rerun_tests` checkbox unchecked for the normal
+   release path. Check it to rerun the main suite after validation.
    The developer does this; no agent runs the workflow.
 
 2. **Approve the PyPI deployment** — `publish-pypi` runs in the `pypi` environment, which
@@ -192,12 +192,14 @@ on origin, and the ruleset `protect-release-tags` forbids deleting a `v*` tag, s
 3. **CI takes over** — the workflow runs the following jobs:
 
    ```
-   validate-branch ─┬─ test ──────────┐
+   validate-branch ─┬─ test (opt-in) ─┐
                     └─ license-check ──┤─ build ─┬─ publish-testpypi ─ publish-pypi ─┐
                                                  └─ linear-sync ──────────────────────┴─ linear-complete
    ```
 
-   - Pre-flight: resolve the branch to an immutable commit and verify green full CI. Then run the locked main suite on Python 3.11, 3.12 and 3.13 and the license check in parallel. The test rerun is skipped only with `skip_tests`.
+   - Pre-flight validates full CI on the resolved commit and runs the license check.
+     With `rerun_tests` enabled, it runs the locked main suite on Python 3.11, 3.12,
+     and 3.13 alongside the license check.
    - Build: classifies the version input (`check_golden_tags.py --classify-version`, the one normalization: it strips one leading `v`, says final or pre-release, and refuses a version not in its PEP 440 normal form; every later step uses its output), checks the golden release step (for a pre-release: that HEAD does not record it) and the release tags, creates the local tag, builds wheel + sdist with `uv build`, aborts if the tag already exists on origin, pushes the tag, uploads `dist/` as an artifact
    - TestPyPI: in the `testpypi` environment, `uv publish --publish-url https://test.pypi.org/legacy/ dist/*` with an OIDC token (`id-token: write`) — a staging upload
    - PyPI: in the `pypi` environment, after TestPyPI succeeds and a reviewer approves, `uv publish dist/*` with an OIDC token, then creates the GitHub Release for the tag with generated release notes and the dist files attached; a pre-release is marked as one, and its notes start with a paragraph saying that it freezes nothing
@@ -205,45 +207,28 @@ on origin, and the ruleset `protect-release-tags` forbids deleting a `v*` tag, s
 
 The tag is created by the workflow in this repository; there is nothing to fetch back.
 
-## Skipping the release tests
+## Release CI gate and optional test rerun
 
-The Release workflow has a boolean input, `skip_tests` (a checkbox in the Run workflow form,
-labelled *Skip the test jobs …*, default unchecked; developer, November 16, 2026, ITL-1188).
-Checked, the `test` jobs (Python 3.11, 3.12 and 3.13) do not run; everything else does: branch validation,
-the license check, the build with its golden checks, the tag, TestPyPI, PyPI and the GitHub
-Release. Unchecked, the release test jobs rerun the locked main suite. Both modes require
-successful full runs from a push or manual dispatch at the exact release SHA.
+Release validation requires one successful push or manual workflow dispatch run per suite
+at the exact release SHA. Each run's latest attempt must include successful jobs for
+Python 3.11, 3.12, and 3.13, identified by the names `Tests (3.x)`,
+`Specification tests (3.x)`, and `PostgreSQL tests (3.x)` in their respective workflows.
+Missing and skipped jobs block validation. Use **Re-run all jobs** if a run needs another
+attempt. The run summary links the qualifying runs, and the test, license, and build jobs
+all use the SHA that validation checked.
+
+By default, `rerun_tests` is off, and validation leads to the license check and build.
+The summary records that the release tests are not rerun. With `rerun_tests` on, the build
+also waits for a fresh run of the main suite on all three Python versions. The jobs run
+independently, so a failure on one version leaves the others running (`fail-fast: false`).
 The release test step enables `--locked-hash-contract` when the selected checkout registers
 it. Older hotfix commits run their full test suite with the original pytest options.
-
-This is an exception, for a pinch: the release tests take a long time and repeat what
-`Run Tests` already ran on the same commit. Use it only when all of these hold:
-
-- The exact commit being released has successful full runs of **Run Tests**,
-  **Run Specification Tests**, and **Run PostgreSQL Tests** from a push or a manual
-  workflow dispatch. Release validation enforces this in both modes and pins
-  the test, license and build jobs to the SHA it checked. PR and merge-queue runs cannot
-  satisfy the gate.
-- The pre-release checklist above holds, the full suite included.
-- The developer chose it for this run. An agent never runs the Release workflow, with or
-  without the option.
-
-What the workflow guarantees:
-
-- Only the input skips the tests. A test job that failed or was cancelled still stops the
-  build and everything after it, as do a failed validation, license check or build.
-- The test jobs do not cancel each other (`fail-fast: false`, ITL-1429): a failure on one
-  Python version leaves the others running, so one run shows every version's result. To
-  repeat a run after an intermittent failure, use **Re-run all jobs**: the build needs all
-  three to pass in one attempt.
-- A run with the tests skipped says so: the build job writes a `Tests skipped` warning
-  annotation and a run summary section naming who started the run (`github.actor`).
 
 Every job after the tests carries its own condition. A GitHub job whose need was skipped is
 itself skipped, and so is every job after it, unless its `if` names a status function; so
 `build`, `publish-testpypi`, `publish-pypi`, `linear-sync` and `linear-complete` each check
 the results of the jobs they need (`!cancelled() && needs.<job>.result == 'success'`), and
-`build` accepts a skipped `test` only when `skip_tests` is set. A new job after the tests
+`build` accepts a skipped `test` only when `rerun_tests` is off. A new job after the tests
 needs the same.
 
 ## One-time setup (only the developer can do this)
@@ -475,8 +460,8 @@ workflow.
 4. Set **Branch** to `hotfix/0.1.x`
 5. Click **Run workflow**
 
-The workflow will confirm the branch exists, run tests against it (unless `skip_tests` is
-set; see *Skipping the release tests*), create the `v0.1.1` tag at its tip, and publish to TestPyPI and PyPI — identical to a normal release.
+The workflow validates full CI on the branch tip, reruns the main suite if `rerun_tests`
+is on, creates the `v0.1.1` tag at that commit, and publishes to TestPyPI and PyPI.
 
 ## If a Run Fails Part-Way
 

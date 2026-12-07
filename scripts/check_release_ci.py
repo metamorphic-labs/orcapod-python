@@ -1,0 +1,156 @@
+"""Require successful Python matrix jobs for the exact release commit."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import TypedDict, cast
+
+SUITES = {
+    "run-tests.yml": "Tests",
+    "run-specification-tests.yml": "Specification tests",
+    "run-postgres-tests.yml": "PostgreSQL tests",
+}
+PYTHON_VERSIONS = ("3.11", "3.12", "3.13")
+
+
+class Run(TypedDict):
+    """Workflow run metadata returned by GitHub Actions."""
+
+    id: int
+    head_sha: str
+    event: str
+    status: str
+    conclusion: str | None
+    run_attempt: int
+
+
+class Job(TypedDict):
+    """Job metadata from a particular attempt of a workflow run."""
+
+    name: str
+    conclusion: str | None
+
+
+GetPages = Callable[[str], list[dict[str, object]]]
+
+
+def github_pages(path: str) -> list[dict[str, object]]:
+    """Read all pages of a GitHub REST API collection."""
+    response = subprocess.check_output(
+        ["gh", "api", "--paginate", "--slurp", path], text=True
+    )
+    return cast("list[dict[str, object]]", json.loads(response))
+
+
+def records(pages: list[dict[str, object]], key: str) -> Iterator[object]:
+    """Yield records from a paginated collection."""
+    for page in pages:
+        yield from cast("list[object]", page[key])
+
+
+def check_release_ci(
+    repository: str, sha: str, get_pages: GetPages = github_pages
+) -> tuple[dict[str, int], list[str]]:
+    """Find one qualifying run per suite and report every failing suite."""
+    actions = f"repos/{repository}/actions"
+    matches: dict[str, int] = {}
+    errors: list[str] = []
+    for workflow, suite in SUITES.items():
+        required = [f"{suite} ({version})" for version in PYTHON_VERSIONS]
+        failures: list[str] = []
+        try:
+            runs = cast(
+                "Iterator[Run]",
+                records(
+                    get_pages(f"{actions}/workflows/{workflow}/runs?head_sha={sha}"),
+                    "workflow_runs",
+                ),
+            )
+            for run in runs:
+                if run["head_sha"] != sha or run["event"] not in {
+                    "push",
+                    "workflow_dispatch",
+                }:
+                    continue
+                run_id = run["id"]
+                attempt = run["run_attempt"]
+                jobs = cast(
+                    "Iterator[Job]",
+                    records(
+                        get_pages(f"{actions}/runs/{run_id}/attempts/{attempt}/jobs"),
+                        "jobs",
+                    ),
+                )
+                passed = {job["name"] for job in jobs if job["conclusion"] == "success"}
+                missing = [name for name in required if name not in passed]
+                if (
+                    not missing
+                    and run["status"] == "completed"
+                    and run["conclusion"] == "success"
+                ):
+                    matches[workflow] = run_id
+                    break
+                reason = (
+                    f"missing successful jobs: {', '.join(missing)}"
+                    if missing
+                    else f"workflow result: {run['conclusion'] or run['status']}"
+                )
+                failures.append(f"run {run_id} attempt {attempt}: {reason}")
+        except (
+            OSError,
+            subprocess.CalledProcessError,
+            ValueError,
+            KeyError,
+            TypeError,
+        ):
+            failures.append(f"could not verify jobs: {', '.join(required)}")
+        if workflow not in matches:
+            if not failures:
+                failures.append(f"missing successful jobs: {', '.join(required)}")
+            errors.extend(f"{workflow} at {sha}: {failure}" for failure in failures)
+    return matches, errors
+
+
+class Arguments(argparse.Namespace):
+    """Command-line arguments for the release gate."""
+
+    repository: str = ""
+    sha: str = ""
+    rerun_tests: bool = False
+
+
+def main() -> int:
+    """Validate release CI and write the selected runs to the Actions summary."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    _ = parser.add_argument("repository", help="GitHub owner/repository")
+    _ = parser.add_argument("sha", help="The resolved release commit")
+    _ = parser.add_argument("--rerun-tests", action="store_true")
+    args = Arguments()
+    _ = parser.parse_args(namespace=args)
+    matches, errors = check_release_ci(args.repository, args.sha)
+    if errors:
+        for error in errors:
+            print(f"::error::{error}", file=sys.stderr)
+        return 1
+
+    lines = ["### Full CI for the release commit", "", f"Commit: `{args.sha}`", ""]
+    if not args.rerun_tests:
+        lines += ["Release tests are not rerun (`rerun_tests` is off).", ""]
+    for workflow, run_id in matches.items():
+        url = (
+            f"{os.environ['GITHUB_SERVER_URL']}/{args.repository}/actions/runs/{run_id}"
+        )
+        lines.append(f"- {SUITES[workflow]}: [run {run_id}]({url})")
+    with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+        _ = summary.write("\n".join(lines) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

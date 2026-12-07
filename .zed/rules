@@ -325,7 +325,10 @@ What runs where (developer, November 16, 2026; ITL-1181):
   PostgreSQL and fresh dependency-range hashing jobs also run whole on PRs.
 - Pushes to `main` run the full main, specification and PostgreSQL suites on Python
   3.11, 3.12 and 3.13. They also run both dependency-range hashing jobs and the live
-  integration where configured. The release gate checks full CI for the exact release SHA.
+  integration where configured. The release gate requires a successful push or manual
+  dispatch run of each of these three suites at the exact release SHA, with successful
+  jobs on Python 3.11, 3.12 and 3.13 in each run's latest attempt. The summary links the
+  qualifying runs. Release reruns the main suite only when `rerun_tests` is enabled.
 - Plain `uv run pytest tests/` and explicit file or node selection retain full behavior.
 - Each test job names its suite, so no two checks share a name (ITL-1212): `Tests (3.x)`
   (`run-tests.yml`), `Specification tests (3.x)` (`run-specification-tests.yml`, `test-specification/`)
