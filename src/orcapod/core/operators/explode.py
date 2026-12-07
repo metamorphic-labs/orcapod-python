@@ -416,7 +416,7 @@ class Explode(UnaryOperator):
                 values = cast("list[str | None]", token.take(parents).to_pylist())
                 expanded = pa.array(
                     [
-                        arrow_utils.indexed_provenance_value(value, pos)
+                        arrow_utils.indexed_provenance_value(value or None, pos)
                         for value, pos in zip(values, positions, strict=True)
                     ],
                     type=token.type,

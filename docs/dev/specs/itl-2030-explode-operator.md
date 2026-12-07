@@ -123,7 +123,8 @@ stored record IDs without changing any of those recipes.
 An expanded data column's list-valued source-info token contributes token `i` to row `i`,
 as with `Index`'s list-token case. Drop exactly one token list layer. Validate token-list
 length against its data list and name the owning column if they disagree. Append `[i]` to a
-plain string token using the same helper as `Index`. Repeat a null string token as null.
+non-empty string token using the same helper as `Index`. An empty or null scalar token
+gives each element a null `large_string` token.
 Copy source info for unselected data unchanged. A plain tag has no data token. This applies equally to
 an expanded column that gains the tag role or already has it. Keep surviving nested token
 layers and nullable string leaves under the existing token-shape rules.

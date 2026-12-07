@@ -631,9 +631,10 @@ both roles. Repeated elements in an expanded tag within a single input row emit
 The lists in each input row must all have the same length, including `tag_from`.
 Parallel empty lists yield zero rows. A null list, unequal lengths, or a null element in
 any expanded list raises `InputValidationError`. Expansion removes one list layer and
-preserves the Arrow element type. An expanded data element carries its corresponding list token,
-or its parent token with `[i]` appended for a scalar string token. The system record ID
-also gains `[i]`, so two expansions of one upstream can match the same positions in
+preserves the Arrow element type. An expanded data element carries its corresponding list token
+or its parent token with `[i]` appended for a non-empty scalar string token. An empty or
+null scalar token gives each element a null token. The system record ID also gains `[i]`,
+so two expansions of one upstream can match the same positions in
 `Rejoin`. `Explode` is [provisional](#provisional-operators).
 
 [Provenance tracing](provenance.md) does not yet pass through `Explode`, including for

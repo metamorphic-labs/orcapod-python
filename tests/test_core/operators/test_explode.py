@@ -24,7 +24,7 @@ from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.core.streams.base import typed_zero_row_table
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.errors import ExplodeRepeatedTagWarning, InputValidationError
-from orcapod.operators import Batch, Explode, Rejoin
+from orcapod.operators import Batch, Explode, Index, Rejoin
 from orcapod.pipeline import PipelineJob
 from orcapod.protocols.core_protocols import DataProtocol, StreamProtocol, TagProtocol
 from orcapod.sources import ArrowTableSource, DeltaTableSource
@@ -405,6 +405,90 @@ def test_source_info_length_error_precedes_later_parent_validation_and_warnings(
         with pytest.warns(ExplodeRepeatedTagWarning, match="tag column 'tag'") as retry:
             assert count_rows(repeated) == 2
         assert len(retry) == 1, route
+
+
+@pytest.mark.parametrize("route", ["sync", "whole-batch", "one-row-batches", "row"])
+def test_source_info_length_error_precedes_repeat_warning_in_same_parent(
+    route: str,
+) -> None:
+    stream = ArrowTableStream(
+        pa.table({"group": ["bad"], "site": [1], "tag": [[2, 2]], "value": [[4, 5]]}),
+        tag_columns=["group", "site", "tag"],
+        source_info={"value": ["short"]},
+    )
+    op = Explode("tag", "value")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ExplodeRepeatedTagWarning)
+        with pytest.raises(
+            InputValidationError,
+            match="source-info length for column 'value' is 1, expected 2",
+        ):
+            if route == "sync":
+                op(stream).as_table()
+            elif route == "row":
+                async_rows(op, stream)
+            else:
+                sizes = None if route == "whole-batch" else (1,)
+                run_on_channels(op, [stream], sizes)
+    assert not [w for w in caught if w.category is ExplodeRepeatedTagWarning]
+
+
+@pytest.mark.parametrize("token", ["", None], ids=["empty", "null"])
+def test_missing_scalar_source_info_matches_index(token: str | None) -> None:
+    kind = pa.list_(pa.int64())
+    table = pa.table(
+        {"group": ["a"], "site": [1], "x": [[1, 2]], "w": [[3, 4]]},
+        schema=pa.schema(
+            [
+                pa.field("group", pa.string()),
+                pa.field("site", pa.int64()),
+                pa.field("x", kind, nullable=False),
+                pa.field("w", kind, nullable=False),
+            ]
+        ),
+    )
+    tags = ["group", "site"]
+    stream = ArrowTableStream(table, tag_columns=tags, source_info={"x": token})
+    token_field = pa.field(constants.SOURCE_PREFIX + "x", pa.large_string())
+    op = Explode("x", "w", index_tag="part")
+
+    def tokens(result: pa.Table) -> list[Any]:
+        assert result.schema.field(token_field.name) == token_field
+        return result[token_field.name].to_pylist()
+
+    def row_tokens(operator: Explode | Index) -> list[Any]:
+        return [
+            value
+            for _, data in async_rows(operator, stream)
+            for value in tokens(data.as_table(columns={"source": True}))
+        ]
+
+    indexes = [Index("x", i) for i in range(2)]
+    indexed_sync = [
+        value
+        for index in indexes
+        for value in tokens(index(stream).as_table(columns={"source": True}))
+    ]
+    indexed_rows = [value for index in indexes for value in row_tokens(index)]
+    assert indexed_sync == indexed_rows == [None, None]
+    expanded = op(stream)
+    assert tokens(expanded.as_table(columns={"source": True})) == indexed_sync
+    assert row_tokens(op) == indexed_rows
+    for sizes in (None, (1,)):
+        result = run_on_channels(op, [stream], sizes)
+        assert tokens(result.as_table(columns={"source": True})) == indexed_sync
+
+    predicted = typed_zero_row_table(expanded)
+    assert predicted is not None and predicted.num_rows == 0
+    assert tokens(predicted) == []
+    empty = ArrowTableStream(
+        table.slice(0, 0), tag_columns=tags, source_info={"x": token}
+    )
+    assert tokens(op(empty).as_table(columns={"source": True})) == []
+    assert (
+        tokens(run_on_channels(op, [empty], None).as_table(columns={"source": True}))
+        == []
+    )
 
 
 @pytest.mark.asyncio
