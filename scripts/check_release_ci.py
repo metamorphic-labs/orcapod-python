@@ -25,8 +25,6 @@ class Run(TypedDict):
     id: int
     head_sha: str
     event: str
-    status: str
-    conclusion: str | None
     run_attempt: int
 
 
@@ -41,7 +39,7 @@ GetPages = Callable[[str], list[dict[str, object]]]
 
 
 def github_pages(path: str) -> list[dict[str, object]]:
-    """Read all pages of a GitHub REST API collection."""
+    """Read GitHub REST API responses as a list of objects."""
     response = subprocess.check_output(
         ["gh", "api", "--paginate", "--slurp", path], text=True
     )
@@ -89,18 +87,25 @@ def check_release_ci(
                 )
                 passed = {job["name"] for job in jobs if job["conclusion"] == "success"}
                 missing = [name for name in required if name not in passed]
-                if (
-                    not missing
-                    and run["status"] == "completed"
-                    and run["conclusion"] == "success"
-                ):
-                    matches[workflow] = run_id
-                    break
-                reason = (
-                    f"missing successful jobs: {', '.join(missing)}"
-                    if missing
-                    else f"workflow result: {run['conclusion'] or run['status']}"
-                )
+                if missing:
+                    reason = f"missing successful jobs: {', '.join(missing)}"
+                else:
+                    # A new attempt can start while the API still serves the old jobs.
+                    (current,) = get_pages(f"{actions}/runs/{run_id}")
+                    current_attempt = current["run_attempt"]
+                    status = current["status"]
+                    conclusion = current["conclusion"]
+                    if (
+                        current_attempt == attempt
+                        and status == "completed"
+                        and conclusion == "success"
+                    ):
+                        matches[workflow] = run_id
+                        break
+                    reason = (
+                        f"current attempt {current_attempt} has status {status} "
+                        f"and conclusion {conclusion}"
+                    )
                 failures.append(f"run {run_id} attempt {attempt}: {reason}")
         except (
             OSError,

@@ -23,6 +23,11 @@ def runs(workflow: str) -> str:
     return f"{ACTIONS}/workflows/{workflow}/runs?head_sha={SHA}"
 
 
+def run_details(run_id: int) -> str:
+    """Return the API path for the latest state of a specific run."""
+    return f"{ACTIONS}/runs/{run_id}"
+
+
 def jobs(run_id: int, attempt: int = 1) -> str:
     """Return the API path for jobs in a specific attempt."""
     return f"{ACTIONS}/runs/{run_id}/attempts/{attempt}/jobs"
@@ -33,21 +38,19 @@ def github() -> dict[str, list[dict[str, object]]]:
     """Provide a qualifying push or dispatch run for each suite."""
     responses: dict[str, list[dict[str, object]]] = {}
     for run_id, (workflow, suite) in enumerate(SUITES, start=1):
+        run: dict[str, object] = {
+            "id": run_id,
+            "head_sha": SHA,
+            "event": "push" if run_id == 1 else "workflow_dispatch",
+            "status": "completed",
+            "conclusion": "success",
+            "run_attempt": 1,
+        }
         responses[runs(workflow)] = [
             {"workflow_runs": []},
-            {
-                "workflow_runs": [
-                    {
-                        "id": run_id,
-                        "head_sha": SHA,
-                        "event": "push" if run_id == 1 else "workflow_dispatch",
-                        "status": "completed",
-                        "conclusion": "success",
-                        "run_attempt": 1,
-                    }
-                ]
-            },
+            {"workflow_runs": [run]},
         ]
+        responses[run_details(run_id)] = [run.copy()]
         responses[jobs(run_id)] = [
             {"jobs": [{"name": f"{suite} (3.11)", "conclusion": "success"}]},
             {
@@ -123,6 +126,33 @@ def test_failed_latest_attempt_cannot_use_earlier_success(
     assert "run-postgres-tests.yml" not in matches
     assert len(errors) == 1
     assert "attempt 2" in errors[0] and "PostgreSQL tests (3.13)" in errors[0]
+
+
+@pytest.mark.parametrize(
+    ("attempt", "status", "conclusion"),
+    [
+        (2, "completed", "success"),
+        (1, "in_progress", "success"),
+        (1, "completed", "failure"),
+    ],
+)
+def test_recheck_rejects_changed_run(
+    github: dict[str, list[dict[str, object]]],
+    attempt: int,
+    status: str,
+    conclusion: str,
+) -> None:
+    """Reject a green matrix when the re-read no longer confirms its attempt."""
+    github[run_details(1)][0].update(
+        run_attempt=attempt, status=status, conclusion=conclusion
+    )
+    matches, errors = check_release_ci.check_release_ci(
+        REPOSITORY, SHA, github.__getitem__
+    )
+    assert matches == {"run-specification-tests.yml": 2, "run-postgres-tests.yml": 3}
+    assert len(errors) == 1
+    assert f"run 1 attempt 1: current attempt {attempt}" in errors[0]
+    assert status in errors[0] and conclusion in errors[0]
 
 
 @pytest.mark.parametrize(
