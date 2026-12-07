@@ -721,12 +721,12 @@ read, sorted, not the first `n` of the table in tag order. The header line says 
 shown, for example `SpiralDBTableSource[sensor_reading] — 10 rows read, sorted by tags, of
 about 25,000` (the table's row count, from its keys; above 100,000 rows, or `max_rows` when
 that is smaller, it says `of more than 100,000`), `all 4 rows, sorted
-by tags` when the source reads no more than that, or `10 of 120 matching rows read, sorted
-by tags (where sensor_id=106)` with `where=`. A restricted preview counts matching keys
-within the bound when key ranges cover every condition. If a separate count would need
-a residual filter, the preview shows an unknown total. The unsorted `head()`
-says `first 10 rows of about 25,000`. Tag columns come first, and the line above the table
-names them. To see more rows, use `as_df()` with a `limit=` or `where=` source.
+by tags` when the unrestricted source reads no more than that, or `10 matching rows read,
+sorted by tags (where sensor_id=106); total not counted` with `where=`. A restricted
+preview uses one scan to get the rows and leaves the matching total unknown. The unsorted
+unrestricted `head()` says `first 10 rows of about 25,000`. Tag columns come first, and
+the line above the table names them. To see more rows, use `as_df()` with a `limit=` or
+`where=` source.
 
 **Restrictions are not part of identity.** `where`, `limit` and `asof` choose rows of the
 same table, so two sources on one table have the same `source_id` and `content_hash`

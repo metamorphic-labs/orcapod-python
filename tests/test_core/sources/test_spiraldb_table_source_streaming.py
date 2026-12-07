@@ -804,7 +804,7 @@ class TestNotebookPreview:
 
         assert self._scan_limits() == [10]
         assert head.header().endswith(
-            " — first 10 of 25 matching rows (where subject_id='m1')"
+            " — first 10 matching rows (where subject_id='m1'); total not counted"
         )
 
     def test_the_header_is_escaped_in_the_display(self, project):
@@ -819,7 +819,8 @@ class TestNotebookPreview:
         html = source._repr_html_()
 
         assert (
-            "10 of 25 matching rows read, sorted by tags (where subject_id='&lt;b&gt;')"
+            "10 matching rows read, sorted by tags (where subject_id='&lt;b&gt;'); "
+            "total not counted"
         ) in html
         assert "<b>'" not in html
 
