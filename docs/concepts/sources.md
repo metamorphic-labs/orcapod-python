@@ -722,8 +722,9 @@ shown, for example `SpiralDBTableSource[sensor_reading] — 10 rows read, sorted
 about 25,000` (the table's row count, from its keys; above 100,000 rows, or `max_rows` when
 that is smaller, it says `of more than 100,000`), `all 4 rows, sorted
 by tags` when the source reads no more than that, or `10 of 120 matching rows read, sorted
-by tags (where sensor_id=106)` with `where=`. A restricted preview's bounded count uses
-the same restriction and reads only the columns needed for counting. The unsorted `head()`
+by tags (where sensor_id=106)` with `where=`. A restricted preview counts matching keys
+within the bound when key ranges cover every condition. If a separate count would need
+a residual filter, the preview shows an unknown total. The unsorted `head()`
 says `first 10 rows of about 25,000`. Tag columns come first, and the line above the table
 names them. To see more rows, use `as_df()` with a `limit=` or `where=` source.
 

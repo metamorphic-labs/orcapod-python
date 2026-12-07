@@ -320,7 +320,7 @@ def test_an_unverified_timestamp_unit_uses_the_filter_alone(column: str) -> None
     membership = _ScanTerm(column, "is_in", (_T0,), (_T0,))
     assert connector_module._key_point_ranges(
         [membership], [column, "a"], pa.schema(_TYPES)
-    ) == (None, set())
+    ) == (None, set(), 0)
 
 
 def test_a_range_on_a_string_key_column() -> None:
@@ -540,7 +540,7 @@ def test_integer_prefix_bounds_keep_the_filter_and_apply_before_head(
 @pytest.mark.parametrize(
     ("restriction", "matching"),
     [
-        (Condition.of(col("b") >= 0, col("b") < 2, col("v") >= 0, a="x"), 6),
+        (Condition.of(col("b") >= 0, col("b") < 2, a="x"), 6),
         (Condition.of(col("b").is_in([-1]), a="x"), 3),
     ],
     ids=["prefix-range", "key-membership"],
@@ -560,7 +560,7 @@ def test_restricted_preview_counts_only_matching_keys(
     head = source.where(restriction).head(2)
 
     (count,) = fake.count_log
-    assert count.key_ranges is not None and count.filter is not None
+    assert count.key_ranges is not None and count.filter is None
     assert count.columns == ["a"]
     assert count.limit == 11
     if schema_only:
@@ -569,11 +569,60 @@ def test_restricted_preview_counts_only_matching_keys(
     else:
         (read,) = fake.scan_log
         assert read.key_ranges == count.key_ranges
-        assert read.filter == count.filter
+        assert read.filter is not None
         assert head.table.num_rows == 2
     assert head.total_rows == matching
     assert not head.total_is_estimate
     assert f"{matching} matching rows" in head.header()
+
+
+@pytest.mark.parametrize("schema_only", [False, True])
+@pytest.mark.parametrize("local", [False, True], ids=["remote", "local"])
+def test_restricted_preview_does_not_count_past_residual_filter(
+    project: Any, schema_only: bool, local: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = SpiralDBTableSource("p", "keyed", tag_only_columns=True)
+    monkeypatch.setattr(SpiralDBTableSource, "_preview_reads_rows", not schema_only)
+    if local:
+        monkeypatch.setattr(connector_module, "_MAX_SCAN_COMPARISONS", 0)
+    source = source.where(col("v").is_in([15, 16, 17]), a="x")
+    fake.scan_log.clear()
+    fake.count_log.clear()
+
+    head = source.head(2)
+
+    assert head.total_rows is None
+    assert "total unknown" in head.header()
+    assert fake.count_log == []
+    assert len(fake.scan_log) == (0 if schema_only else 1)
+
+
+def test_preview_count_uses_the_version_that_supplied_its_rows(
+    project: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = SpiralDBTableSource("p", "keyed", tag_only_columns=True).where(
+        col("b").between(0, 1), a="x"
+    )
+    read = SpiralDBTableSource._read_batches
+
+    def advance_pin(*args: Any, **kwargs: Any) -> Any:
+        yield from read(*args, **kwargs)
+        project.table("default.keyed").write(
+            pa.Table.from_pylist(
+                [{"a": "x", "b": 0, "t": _T0 + dt.timedelta(seconds=20), "v": 100}],
+                schema=_ROWS_SCHEMA,
+            )
+        )
+        assert source.check_for_new_data()
+
+    monkeypatch.setattr(SpiralDBTableSource, "_read_batches", advance_pin)
+    fake.scan_log.clear()
+    fake.count_log.clear()
+
+    assert source.head(2).total_rows == 6
+    (preview,) = fake.scan_log
+    (count,) = fake.count_log
+    assert count.version == preview.version
 
 
 def test_preview_count_cache_does_not_mix_restrictions_or_unrestricted_counts(
@@ -658,7 +707,9 @@ def test_timestamp_prefix_uses_the_filter_literal_count(
     )
 
     fake.scan_log.clear()
-    assert restricted.head(10).as_table()["payload"].to_pylist() == [2, 3]
+    head = restricted.head(1)
+    assert head.as_table()["payload"].to_pylist() == [2]
+    assert head.total_rows == 2
     assert restricted.as_table()["payload"].to_pylist() == [2, 3]
     for scan in fake.scan_log:
         assert scan.key_ranges is not None
