@@ -98,6 +98,22 @@ MAIN = Spec(
     mixed_plain="t2",
 )
 
+PARALLEL_LISTS = Spec(
+    source_id="parallel",
+    tags=("k", "t2", "t3"),
+    data=MAIN.data,
+    columns={
+        **{name: values for name, values in MAIN.columns.items() if name != "t1"},
+        "k": _array([1, 2, 3, 1, 2, 3], pa.int64()),
+        "t2": _array([[i, i + 1] for i in range(6)], pa.large_list(pa.int64())),
+        "d1": _array([[i * 3, i * 3 + 1] for i in range(6)], pa.large_list(pa.int64())),
+        "d2": _array(
+            [[float(i), float(i) + 0.25] for i in range(6)], pa.large_list(pa.float64())
+        ),
+    },
+    mixed_plain=MAIN.mixed_plain,
+)
+
 # Join partners. Each shares tags with ``MAIN`` and with each other, never a data name.
 P = Spec(
     source_id="p",

@@ -46,6 +46,7 @@ from orcapod.core.operators import (
     DropDataColumns,
     DropNulls,
     DropTagColumns,
+    Explode,
     Filter,
     GroupBy,
     Index,
@@ -77,6 +78,7 @@ from orcapod.protocols.core_protocols import (
 )
 from orcapod.types import CacheMode, Condition, col
 from orcapod.utils import arrow_utils
+from tests.test_core.operators.several_items import PARALLEL_LISTS, make_source
 
 # The ``semijoin_shared_data_column`` case shares a data column name on purpose; SemiJoin
 # warns that it is not a match key (ITL-1088), which is tested in test_semijoin_tag_keys.
@@ -646,6 +648,16 @@ CASES = [
         lambda: (source_exact_colliding("e", 0),),
     ),
     Case("batch_2", lambda: Batch(batch_size=2), lambda: (source_a(),)),
+    Case(
+        "explode_index",
+        lambda: Explode("d2", "d1", "t2", index_tag="member"),
+        lambda: (make_source(PARALLEL_LISTS),),
+    ),
+    Case(
+        "explode_tag",
+        lambda: Explode("d1", "d2", tag_from="t2"),
+        lambda: (make_source(PARALLEL_LISTS),),
+    ),
     Case("batch_all", Batch, lambda: (source_a(),)),
     Case("group_by", lambda: GroupBy(["ta"]), lambda: (source_a(),)),
     # A bare string is one column name (ITL-1221).

@@ -127,6 +127,7 @@ QUICK_OPERATOR_CASES = frozenset(
     merge_join merge_join_nullable_key merge_join_exact_values_data_tags
     semijoin semijoin_nested semijoin_left_nullable_key semijoin_right_nullable_key
     batch_2 ref_batch_2_drop_partial batch_all group_by ref_group_by_after_demoted
+    explode_index explode_tag
     polars_filter map_tags ref_map_tags_drop_unmapped map_data map_columns
     select_tag_columns select_data_columns drop_tag_columns drop_data_columns
     drop_columns select_columns index pick drop_nulls_many drop_nulls_all

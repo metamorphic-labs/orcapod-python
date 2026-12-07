@@ -1124,6 +1124,13 @@ class RejoinDifferingColumnWarning(UserWarning):
     """
 
 
+class ExplodeRepeatedTagWarning(UserWarning):
+    """A tag value appears at several positions within one expanded input row.
+
+    All elements are emitted. Warn once per operator.
+    """
+
+
 class EmptyDataAccessError(Exception):
     """Raised when a payload-access method is called on an ``EmptyData`` instance.
 

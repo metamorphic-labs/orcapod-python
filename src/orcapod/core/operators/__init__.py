@@ -11,6 +11,7 @@ from .column_selection import (
     SelectTagColumns,
 )
 from .drop_nulls import DropNulls
+from .explode import Explode
 from .filter import Filter
 from .filters import PolarsFilter
 from .group_by import GroupBy
@@ -33,6 +34,7 @@ __all__ = [
     "MapData",
     "MapColumns",
     "Batch",
+    "Explode",
     "GroupBy",
     "SelectTagColumns",
     "SelectDataColumns",

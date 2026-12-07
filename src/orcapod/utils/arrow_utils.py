@@ -1587,6 +1587,11 @@ def add_system_tag_columns(
     return table
 
 
+def indexed_provenance_value(value: str | None, position: int) -> str | None:
+    """Append a position to a text provenance value, preserving missing values."""
+    return None if value is None else f"{value}[{position}]"
+
+
 def append_to_system_tags(table: "pa.Table", value: str) -> "pa.Table":
     """Append a value to the system tags column in an Arrow table."""
     if not table.column_names:

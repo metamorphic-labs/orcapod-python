@@ -1532,6 +1532,8 @@ def test_the_repository_cases_declare_exactly_the_measured_cases() -> None:
         ("pipeline", "merge_join"): ("MergeJoin",),
         ("pipeline", "join_key_nullability"): ("MergeJoin",),
         ("pipeline", "batch"): ("Batch",),
+        ("pipeline", "explode_index"): (cases.EXPLODE_NAME,),
+        ("pipeline", "explode_tag"): ("Batch", cases.EXPLODE_NAME),
         ("pipeline", "group_by"): ("GroupBy",),
         ("pipeline", "index_pick"): ("Index", "Pick"),
         ("pipeline", "map_columns"): ("MapColumns",),

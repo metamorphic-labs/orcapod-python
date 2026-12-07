@@ -42,6 +42,7 @@ import pydantic
 import orcapod as op
 from orcapod import dataclass as structural_dataclass
 from orcapod import function_pod
+from orcapod.core.operators.provisional import EXPLODE_NAME
 
 CaseFn = Callable[[], dict[str, Any]]
 
@@ -2211,6 +2212,61 @@ def pipeline_batch() -> dict[str, Any]:
     from orcapod.operators import Batch
 
     return stream_summary(Batch(batch_size=2)(_subjects()))
+
+
+@case("pipeline", "explode_index", provisional=(EXPLODE_NAME,))
+def pipeline_explode_index() -> dict[str, Any]:
+    from orcapod.sources import ArrowTableSource
+
+    source = ArrowTableSource(
+        pa.table(
+            {
+                "cohort": ["a", "b"],
+                "run": [1, 2],
+                "scores": [[9, 8], [5, 6, 7]],
+                "weights": [[1, 2], [4, 3, 2]],
+            }
+        ),
+        source_id="expand_index",
+        tag_columns=["cohort", "run"],
+        tag_only_columns=True,
+    )
+    expanded = source.explode("scores", "weights", index_tag="position")
+    out = stream_summary(expanded)
+    for tag, data in expanded.iter_data():
+        out[f"row[{_row_key(tag.as_dict())}].tokens"] = _jsonable(data.source_info())
+    return out
+
+
+@case("pipeline", "explode_tag", provisional=("Batch", EXPLODE_NAME))
+def pipeline_explode_tag() -> dict[str, Any]:
+    from orcapod.sources import ArrowTableSource
+
+    source = ArrowTableSource(
+        pa.table(
+            {
+                "cohort": ["a", "a", "b"],
+                "run": [1, 1, 2],
+                "sample": ["u", "v", "w"],
+                "scores": [9, 8, 5],
+                "weights": [1, 2, 4],
+            }
+        ),
+        source_id="expand_tag",
+        tag_columns=["cohort", "run"],
+        tag_only_columns=True,
+    )
+    expanded = source.batch(2).explode("scores", "weights", tag_from="sample")
+    out = stream_summary(expanded)
+    out.update(
+        _prefixed(
+            "downstream",
+            stream_summary(expanded.select_data_columns(["scores", "sample"])),
+        )
+    )
+    for tag, data in expanded.iter_data():
+        out[f"row[{_row_key(tag.as_dict())}].tokens"] = _jsonable(data.source_info())
+    return out
 
 
 @case("pipeline", "group_by", provisional=("GroupBy",))

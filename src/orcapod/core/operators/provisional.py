@@ -26,6 +26,8 @@ from orcapod.utils.provisional import (
     warn_provisional_use,
 )
 
+EXPLODE_NAME = "Explode"
+
 PROVISIONAL_OPERATORS: Mapping[str, str] = MappingProxyType(
     {
         # Developer, November 19, 2026 (ITL-1279): "anything whose identity choice isn't
@@ -62,6 +64,7 @@ PROVISIONAL_OPERATORS: Mapping[str, str] = MappingProxyType(
         # New (developer, November 22, 2026): a general row filter over a Condition;
         # shipped provisional for the workshop, frozen after it (ITL-1374).
         "Filter": "ITL-1374",
+        EXPLODE_NAME: "ITL-2030",
     }
 )
 """The provisional operators: class name to the issue that decides its identity."""

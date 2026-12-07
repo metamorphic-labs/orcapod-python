@@ -1133,6 +1133,33 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
             self, label=label
         )
 
+    def explode(
+        self,
+        *columns: str,
+        index_tag: str | None = None,
+        tag_from: str | None = None,
+        label: str | None = None,
+    ) -> StreamBase:
+        """Expand parallel list columns into one row per element.
+
+        This API is provisional and likely to change. Expand a list-valued tag
+        or specify ``index_tag`` or ``tag_from`` to tag the output rows.
+
+        Args:
+            *columns: Names of one or more list columns.
+            index_tag: Name of a new tag for the zero-based element position.
+            tag_from: Existing list column to expand and use as a tag instead.
+            label: Optional node label for the pipeline graph.
+
+        Returns:
+            A stream with the selected columns expanded by one list layer.
+        """
+        from orcapod.core.operators import Explode
+
+        return Explode(*columns, index_tag=index_tag, tag_from=tag_from)(
+            self, label=label
+        )
+
     def group_by(
         self,
         by: str | Collection[str],

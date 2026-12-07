@@ -96,6 +96,7 @@ from orcapod.operators import (
     DropDataColumns,
     DropNulls,
     DropTagColumns,
+    Explode,
     Filter,
     GroupBy,
     Index,
@@ -137,6 +138,7 @@ from .operators.several_items import (
     INTERLEAVED,
     MAIN,
     MIXED,
+    PARALLEL_LISTS,
     PLAIN,
     ROLES,
     TAGS_FIRST,
@@ -434,6 +436,20 @@ OPERATOR_CASES: dict[str, tuple[OperatorCase, ...]] = {
         ),
     ),
     "Batch": (OperatorCase("batch", _plain(lambda: Batch(batch_size=4))),),
+    Explode.__name__: (
+        OperatorCase(
+            "explode_index",
+            lambda names: Explode(*names, index_tag="part"),
+            ("d1", "d2", "t2"),
+            inputs=(PARALLEL_LISTS,),
+        ),
+        OperatorCase(
+            "explode_tag",
+            lambda names: Explode(*names, tag_from="t2"),
+            ("d1", "d2"),
+            inputs=(PARALLEL_LISTS,),
+        ),
+    ),
     "GroupBy": (
         OperatorCase("group_by_t1_t2", _names(GroupBy), ("t1", "t2")),
         # Two tags outside the key order the members, in name order (ITL-1226).
@@ -554,8 +570,8 @@ def test_every_operator_keeps_its_identity_chains_after_job_load(
         rows = table(spec, 0, TAGS_FIRST)
         if case.rows is not None:
             rows = rows.take(case.rows)
-        if spec is NESTED:
-            # Pick and Index need nested columns, which CSV cannot represent.
+        if spec is NESTED or spec is PARALLEL_LISTS:
+            # CSV cannot represent these operators' nested inputs.
             path = tmp_path / spec.source_id
             write_deltalake(str(path), rows)
             source_type = DeltaTableSource
