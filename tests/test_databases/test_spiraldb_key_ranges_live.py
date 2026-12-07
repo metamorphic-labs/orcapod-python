@@ -153,17 +153,17 @@ def test_live_source_ranges_match_the_filter(
     _assert_live_range(seeded_table, _TABLE, condition, monkeypatch)
 
 
-def test_live_restricted_preview_counts_matching_rows(seeded_table: Any) -> None:
-    """A preview larger than its display counts only the matching key interval."""
+def test_live_restricted_preview_leaves_the_total_unknown(seeded_table: Any) -> None:
+    """A restricted preview shows the first rows with an unknown total."""
     source = SpiralDBTableSource(
         _PROJECT, _TABLE, asof=int(seeded_table.version_id), tag_only_columns=True
     ).where(col("tick") >= -9, col("tick") < 5, region="x", stream=-3)
 
     head = source.head(10)
     assert head.table.num_rows == 10
-    assert head.total_rows == 12
-    assert not head.total_is_estimate
-    assert "first 10 of 12 matching rows" in head.header()
+    assert head.total_rows is None
+    assert "first 10 matching rows" in head.header()
+    assert head.header().endswith("total not counted")
 
 
 def _assert_live_range(

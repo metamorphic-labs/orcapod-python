@@ -320,7 +320,7 @@ def test_an_unverified_timestamp_unit_uses_the_filter_alone(column: str) -> None
     membership = _ScanTerm(column, "is_in", (_T0,), (_T0,))
     assert connector_module._key_point_ranges(
         [membership], [column, "a"], pa.schema(_TYPES)
-    ) == (None, set(), 0)
+    ) == (None, set())
 
 
 def test_a_range_on_a_string_key_column() -> None:
@@ -538,71 +538,73 @@ def test_integer_prefix_bounds_keep_the_filter_and_apply_before_head(
 
 @pytest.mark.parametrize("schema_only", [False, True])
 @pytest.mark.parametrize(
-    ("restriction", "matching"),
+    ("restriction", "local"),
     [
-        (Condition.of(col("b") >= 0, col("b") < 2, a="x"), 6),
-        (Condition.of(col("b").is_in([-1]), a="x"), 3),
+        (Condition.of(col("b") >= 0, col("b") < 2, a="x"), False),
+        (Condition.of(col("b").is_in([1, -1]), a="x"), False),
+        (Condition.of(col("v").is_in([15, 16, 17]), a="x"), False),
+        (Condition.of(col("v").is_in([15, 16, 17]), a="x"), True),
     ],
-    ids=["prefix-range", "key-membership"],
+    ids=["prefix-range", "key-membership", "remote-residual", "local-residual"],
 )
-def test_restricted_preview_counts_only_matching_keys(
+def test_restricted_preview_skips_the_matching_row_count(
     project: Any,
     restriction: Condition,
-    matching: int,
+    local: bool,
     schema_only: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    source = SpiralDBTableSource("p", "keyed", max_rows=10, tag_only_columns=True)
-    monkeypatch.setattr(SpiralDBTableSource, "_preview_reads_rows", not schema_only)
-    fake.scan_log.clear()
-    fake.count_log.clear()
-
-    head = source.where(restriction).head(2)
-
-    (count,) = fake.count_log
-    assert count.key_ranges is not None and count.filter is None
-    assert count.columns == ["a"]
-    assert count.limit == 11
-    if schema_only:
-        assert fake.scan_log == []
-        assert head.table.num_rows == 0
-    else:
-        (read,) = fake.scan_log
-        assert read.key_ranges == count.key_ranges
-        assert read.filter is not None
-        assert head.table.num_rows == 2
-    assert head.total_rows == matching
-    assert not head.total_is_estimate
-    assert f"{matching} matching rows" in head.header()
-
-
-@pytest.mark.parametrize("schema_only", [False, True])
-@pytest.mark.parametrize("local", [False, True], ids=["remote", "local"])
-def test_restricted_preview_does_not_count_past_residual_filter(
-    project: Any, schema_only: bool, local: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    source = SpiralDBTableSource("p", "keyed", tag_only_columns=True)
+    source = SpiralDBTableSource("p", "keyed", tag_only_columns=True).where(restriction)
     monkeypatch.setattr(SpiralDBTableSource, "_preview_reads_rows", not schema_only)
     if local:
         monkeypatch.setattr(connector_module, "_MAX_SCAN_COMPARISONS", 0)
-    source = source.where(col("v").is_in([15, 16, 17]), a="x")
+    expected = source.as_table().slice(0, 2)
     fake.scan_log.clear()
     fake.count_log.clear()
 
     head = source.head(2)
 
     assert head.total_rows is None
-    assert "total unknown" in head.header()
+    assert head.total_is_estimate
     assert fake.count_log == []
-    assert len(fake.scan_log) == (0 if schema_only else 1)
+    if schema_only:
+        assert fake.scan_log == []
+        assert head.table.num_rows == 0
+        assert head.description == "rows not read; matching rows not counted"
+        return
+
+    (read,) = fake.scan_log
+    assert read.key_ranges is not None
+    assert read.limit == (None if local else 2)
+    assert head.table.equals(expected)
+    assert head.description == (
+        f"first 2 matching rows (where {restriction.text()}); total not counted"
+    )
+
+
+@pytest.mark.parametrize("limit", [None, 2])
+def test_restricted_preview_leaves_small_totals_unknown(
+    project: Any, limit: int | None
+) -> None:
+    source = SpiralDBTableSource("p", "keyed", limit=limit, tag_only_columns=True)
+    restricted = source.where(a="x", b=0)
+    expected = restricted.as_table()
+    fake.scan_log.clear()
+    fake.count_log.clear()
+
+    head = restricted.head(10)
+
+    assert head.table.equals(expected)
+    assert head.total_rows is None
+    assert head.header().endswith("total not counted")
+    assert fake.count_log == []
+    assert len(fake.scan_log) == 1
 
 
 def test_preview_count_uses_the_version_that_supplied_its_rows(
     project: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    source = SpiralDBTableSource("p", "keyed", tag_only_columns=True).where(
-        col("b").between(0, 1), a="x"
-    )
+    source = SpiralDBTableSource("p", "keyed", tag_only_columns=True)
     read = SpiralDBTableSource._read_batches
 
     def advance_pin(*args: Any, **kwargs: Any) -> Any:
@@ -619,31 +621,23 @@ def test_preview_count_uses_the_version_that_supplied_its_rows(
     fake.scan_log.clear()
     fake.count_log.clear()
 
-    assert source.head(2).total_rows == 6
+    assert source.head(2).total_rows == 60
     (preview,) = fake.scan_log
     (count,) = fake.count_log
     assert count.version == preview.version
 
 
-def test_preview_count_cache_does_not_mix_restrictions_or_unrestricted_counts(
-    project: Any,
-) -> None:
+def test_unrestricted_preview_counts_and_reuses_the_table_total(project: Any) -> None:
     source = SpiralDBTableSource("p", "keyed", tag_only_columns=True)
-    by_range = source.where(col("b").between(0, 1), a="x")
-    by_member = source.where(col("b").is_in([-1]), a="x")
     fake.count_log.clear()
 
-    assert by_range.head(2).total_rows == 6
     unrestricted = source.head(2)
     assert (unrestricted.total_rows, unrestricted.total_is_estimate) == (60, True)
     assert unrestricted.header().endswith("first 2 rows of about 60")
-    assert by_member.head(2).total_rows == 3
     assert source.head(2).total_rows == 60
-    assert [entry.key_ranges is None for entry in fake.count_log] == [
-        False,
-        True,
-        False,
-    ]
+    (count,) = fake.count_log
+    assert count.columns == ["a"]
+    assert count.key_ranges is None
 
 
 @pytest.mark.parametrize("kind", [pa.binary(), pa.large_binary()])
@@ -709,7 +703,7 @@ def test_timestamp_prefix_uses_the_filter_literal_count(
     fake.scan_log.clear()
     head = restricted.head(1)
     assert head.as_table()["payload"].to_pylist() == [2]
-    assert head.total_rows == 2
+    assert head.total_rows is None
     assert restricted.as_table()["payload"].to_pylist() == [2, 3]
     for scan in fake.scan_log:
         assert scan.key_ranges is not None
