@@ -1125,6 +1125,12 @@ schema that release read it with, so schemas, hashes and source ids stay the sam
 
 #### Columns stored in a Vortex encoding
 
+SpiralDB entry references are provisional as a whole in 0.4.0, so `orcapod.SpiralDBEntry`
+and its fields, `read()`, `scan()`, `prefetch`, the trusted-service rule for automatic
+sign-in, `SpiralDBUntrustedServiceError`, `SpiralDBEntryMissingError`,
+the entry cache and its limits, and the `orcapod.spiraldb.entry` value hash and stored
+identity may change in a later release.
+
 SpiralDB can store a column in an encoding of its own, such as `vortex.turboquant`, a lossy
 quantized form of a float vector. SpiralDB reports such a column with its encoding's Arrow
 extension name and parameters on a field. `spiraldb_entries.encoded_columns` finds
@@ -1330,8 +1336,7 @@ as any logical type there; and inside an Arrow struct or map column, raised when
 is built (`InputValidationError`). A class is stored and hashed as its fields are stored,
 so a reference inside one would be hashed by its fields, not by its entry's content.
 
-References are [provisional](arrays.md#provisional-value-hashes): their value hash and stored
-identity may change in a later release, and using them issues `ProvisionalHashWarning`. Any
+Using a reference issues [`ProvisionalHashWarning`](arrays.md#provisional-value-hashes). Any
 other stored extension type that is not a Vortex encoding is still refused when the source
 is built (`InputValidationError`).
 
