@@ -401,13 +401,27 @@ def test_ci_command_blocks_match() -> None:
     assert blocks[0] == blocks[1]
 
 
-def test_release_docs_require_full_ci_in_both_modes() -> None:
-    """Document that rerunning tests still requires successful prior full CI."""
+def test_release_docs_describe_ci_gate_and_opt_in_rerun() -> None:
+    """Keep the exact-commit gate and rerun default visible in the release guide."""
     release_docs = (ROOT / "RELEASING.md").read_text()
-    assert (
-        "both modes require successful full runs from a push or manual dispatch at the exact release sha"
-        in " ".join(release_docs.lower().split())
-    )
+    release_ci = release_docs.split("\n## Release CI gate", 1)[1].split("\n## ", 1)[0]
+    requirements = " ".join(release_ci.lower().split())
+    for term in (
+        "exact release sha",
+        "push",
+        "manual workflow dispatch",
+        "latest attempt",
+        "successful jobs",
+        "3.11",
+        "3.12",
+        "3.13",
+        "`tests (3.x)`",
+        "`specification tests (3.x)`",
+        "`postgresql tests (3.x)`",
+        "by default",
+        "`rerun_tests` is off",
+    ):
+        assert term in requirements
 
 
 def test_profile_artifact_pin_matches_release() -> None:
