@@ -589,6 +589,57 @@ same = source.group_by("subject_id")
 assert same.content_hash() == grouped.content_hash()
 ```
 
+### Explode
+
+`Explode` expands parallel lists into one row per element. This API is provisional and
+likely to change. Select list columns by passing their names as positional arguments or
+use `tag_from` alone. Expand a list-valued tag or choose a new index tag or a list column
+whose elements will be the tag. Columns outside the expansion repeat unchanged on every
+output row.
+
+```python
+import pyarrow as pa
+from orcapod.sources import ArrowTableSource
+
+samples = ArrowTableSource(
+    pa.table({
+        "cohort": ["A", "B"],
+        "run": [1, 2],
+        "sample": [["s1", "s2"], ["s3"]],
+        "readings": [[10, 20], [30]],
+        "weights": [[0.25, 0.75], [1.0]],
+    }),
+    tag_columns=["cohort", "run"],
+    tag_only_columns=True,
+)
+
+by_index = samples.explode("readings", "weights", index_tag="member")
+by_sample = samples.explode("readings", "weights", tag_from="sample")
+rows = by_index.as_table().select(["cohort", "member"]).to_pylist()
+print(sorted((row["cohort"], row["member"]) for row in rows))
+# [('A', 0), ('A', 1), ('B', 0)]
+print(sorted(by_sample.as_table()["sample"].to_pylist()))
+# ['s1', 's2', 's3']
+```
+
+The index starts at zero for each input row. `tag_from` expands the named column and
+gives its elements the tag role. A data column chosen this way becomes a data-tag.
+An existing tag named in `tag_from` behaves like a positional column. A data-tag keeps
+both roles. Repeated elements in an expanded tag within a single input row emit
+`ExplodeRepeatedTagWarning` once per operator and every element is still emitted.
+
+The lists in each input row must all have the same length, including `tag_from`.
+Parallel empty lists yield zero rows. A null list, unequal lengths, or a null element in
+any expanded list raises `InputValidationError`. Expansion removes one list layer and
+preserves the Arrow element type. An expanded data element carries its corresponding list token
+or its parent token with `[i]` appended for a non-empty scalar string token. An empty or
+null scalar token gives each element a null token. The system record ID also gains `[i]`,
+so two expansions of one upstream can match the same positions in
+`Rejoin`. `Explode` is [provisional](#provisional-operators).
+
+[Provenance tracing](provenance.md) does not yet pass through `Explode`, including for
+unchanged columns.
+
 ### Column selection
 
 Four operators for including or excluding columns:
@@ -1285,7 +1336,7 @@ The provisional operators are listed in one place:
 from orcapod.operators import PROVISIONAL_OPERATORS
 
 print(sorted(PROVISIONAL_OPERATORS))
-# ['AddTags', 'Batch', 'Filter', 'GroupBy', 'Index', 'MapColumns', 'MapTags', 'MergeJoin', 'Pick', 'PolarsFilter', 'Rejoin', 'TagBy']
+# ['AddTags', 'Batch', 'Explode', 'Filter', 'GroupBy', 'Index', 'MapColumns', 'MapTags', 'MergeJoin', 'Pick', 'PolarsFilter', 'Rejoin', 'TagBy']
 ```
 
 They are the operators whose identity choice is not yet obvious and solid (developer,
@@ -1294,6 +1345,7 @@ November 19, 2026). Each name maps to the issue that decides its identity or out
 | Operator | Why it is provisional |
 |---|---|
 | `GroupBy`, `Batch` | their output for a data-tag and its data column (ITL-1017) |
+| `Explode` | the list expansion API and identity may change (ITL-2030) |
 | `MergeJoin` | its rules for data-tags (ITL-1018); it became ordered in this release |
 | `MapTags` | its rename rules for data-tags (ITL-1018) |
 | `MapColumns` | its behaviour with data-tags (ITL-1022) |

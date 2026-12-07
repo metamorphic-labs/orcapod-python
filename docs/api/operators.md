@@ -18,6 +18,8 @@ Operators perform structural transformations on streams without inspecting or sy
 
 ::: orcapod.core.operators.Batch
 
+::: orcapod.core.operators.Explode
+
 ::: orcapod.core.operators.GroupBy
 
 ::: orcapod.core.operators.SelectTagColumns

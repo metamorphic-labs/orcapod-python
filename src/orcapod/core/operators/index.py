@@ -370,7 +370,7 @@ class Index(UnaryOperator):
                     )
                 new_src = pa.scalar(element, type=remaining)
         else:
-            new_src = f"{old_src}[{self.i}]" if old_src else None
+            new_src = arrow_utils.indexed_provenance_value(old_src or None, self.i)
 
         element_field = pa.field(
             self.out or self.column,

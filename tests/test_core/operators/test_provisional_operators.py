@@ -188,6 +188,7 @@ APPROVED = {
     "Rejoin": "ITL-1336",
     # Developer, November 22, 2026 (ITL-1374): provisional for the workshop.
     "Filter": "ITL-1374",
+    operators.Explode.__name__: "ITL-2030",
 }
 # The operators frozen with data context v1 (ITL-1279).
 FROZEN = {
@@ -430,6 +431,7 @@ def _other() -> ArrowTableSource:
 BY_STREAM_METHOD: dict[str, Any] = {
     "GroupBy": lambda: _stream().group_by("subject"),
     "Batch": lambda: _stream().batch(2),
+    operators.Explode.__name__: lambda: _lists().explode("values", index_tag="item"),
     "TagBy": lambda: _non_null_stream().tag_by("age"),
     "AddTags": lambda: _stream().add_tags(cohort="A", run=3),
     "MapTags": lambda: _stream().map_tags({"subject": "animal"}),

@@ -621,6 +621,16 @@ class StreamWithOperationsProtocol(StreamProtocol, Protocol):
         """
         ...
 
+    def explode(
+        self,
+        *columns: str,
+        index_tag: str | None = None,
+        tag_from: str | None = None,
+        label: str | None = None,
+    ) -> "StreamProtocol":
+        """Expand parallel list columns. This provisional API is likely to change."""
+        ...
+
     def batch(
         self,
         batch_size: int = 0,

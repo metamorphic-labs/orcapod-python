@@ -96,6 +96,8 @@ These exceptions and warnings report problems running pipelines, processing rows
 
 ::: orcapod.errors.RejoinDifferingColumnWarning
 
+::: orcapod.errors.ExplodeRepeatedTagWarning
+
 ::: orcapod.errors.PolarsFilterWarning
 
 ::: orcapod.errors.UpstreamFailedError

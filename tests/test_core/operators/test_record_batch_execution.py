@@ -267,6 +267,7 @@ ROW_BY_ROW = {
     "DropNulls",
     "Index",
     "Pick",
+    "Explode",
 }
 
 
