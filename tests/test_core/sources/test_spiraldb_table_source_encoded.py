@@ -44,7 +44,7 @@ from orcapod.logical_types.spiraldb_entry_type import (
 )
 from orcapod.protocols.core_protocols import DataProtocol, TagProtocol
 from orcapod.system_constants import constants
-from orcapod.types import ContentHash, col
+from orcapod.types import ContentHash, PodConfig, col
 from tests.test_databases import fake_spiral_sdk
 
 _PROJECT = "test-project-123456"
@@ -2673,25 +2673,31 @@ def _missing_reference(entry: SpiralDBEntry) -> SpiralDBEntry:
 
 
 def _picking_job(
-    tmp_path: Path, returned: list[SpiralDBEntry], calls: list[int]
+    tmp_path: Path,
+    returned: list[SpiralDBEntry],
+    calls: list[int],
+    *,
+    pod_config: PodConfig | None = None,
 ) -> Any:
     """A job whose node ``pick`` returns ``returned[slot]`` for rows ``id = slot``,
     recording the slots it is called with."""
     from orcapod import PipelineJob
+    from orcapod.core.function_pod import FunctionPod
     from orcapod.databases import DeltaTableDatabase
     from orcapod.sources import DictSource
 
     rows: Any = [{"id": i, "slot": i, "count": 10 * i} for i in range(len(returned))]
     plain = DictSource(rows, tag_columns=["id"], tag_only_columns=True)
 
-    @function_pod(output_keys=("ref", "count"))
     def pick(slot: int, count: int) -> tuple[SpiralDBEntry, int]:
         calls.append(slot)
         return returned[slot], count
 
     job = PipelineJob(name="out", database=DeltaTableDatabase(tmp_path / "db"))
     with job:
-        pick.pod(plain, label="pick")
+        FunctionPod.from_fn(pick, output_keys=["ref", "count"], pod_config=pod_config)(
+            plain, label="pick"
+        )
     return job
 
 
@@ -4738,7 +4744,16 @@ def test_record_write_failure_recovery_reuses_fetched_output_hashes(
     sends: list[int] = []
     hashes: dict[int, ContentHash] = {}
     fetches: list[int] = []
-    job = _picking_job(tmp_path, entries, calls)
+    pod_config = None
+    if queued:
+        # Exercise a single-CPU default. The reversed sends need every row in flight.
+        monkeypatch.setattr(
+            os,
+            "process_cpu_count" if hasattr(os, "process_cpu_count") else "cpu_count",
+            lambda: 1,
+        )
+        pod_config = PodConfig(max_concurrency=len(row_ids))
+    job = _picking_job(tmp_path, entries, calls, pod_config=pod_config)
     original = OrcapodDatabaseWriteError(("pipeline-records",))
     unavailable = False
     asynchronous = orchestrator == "async"
@@ -5452,7 +5467,6 @@ def test_async_transport_failure_keeps_results_already_recorded(
     from orcapod.core.function_pod import FunctionPod
     from orcapod.databases import DeltaTableDatabase
     from orcapod.sources import DictSource
-    from orcapod.types import PodConfig
 
     table = _table(_source())
     vector = _entries(table, "vector")[1]

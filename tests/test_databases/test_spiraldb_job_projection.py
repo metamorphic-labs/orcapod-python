@@ -14,6 +14,7 @@ import asyncio
 import copy
 import dataclasses
 import datetime
+import os
 import threading
 from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
@@ -24,6 +25,7 @@ import pytest
 
 from orcapod import PipelineJob, function_pod
 from orcapod.channels import _ChannelWriter  # pyright: ignore[reportPrivateUsage]
+from orcapod.core.function_pod import FunctionPod
 from orcapod.core.nodes.function_node import (
     _TAG_NODE_INPUT_REF,  # pyright: ignore[reportPrivateUsage]
     FunctionJobNode,
@@ -50,7 +52,7 @@ from orcapod.pipeline.dag import OrcaDAG
 from orcapod.pipeline.observer import NoOpObserver
 from orcapod.protocols.core_protocols import SourceProtocol, StreamProtocol
 from orcapod.sources import DictSource, SpiralDBTableSource
-from orcapod.types import CacheMode, ColumnConfig, Condition
+from orcapod.types import CacheMode, ColumnConfig, Condition, PodConfig
 from tests.test_databases import fake_spiral_sdk as fake
 
 if TYPE_CHECKING:
@@ -1518,7 +1520,10 @@ def _gate_scan(
 
 
 def _function_job(
-    monkeypatch: pytest.MonkeyPatch, database: InMemoryArrowDatabase | None = None
+    monkeypatch: pytest.MonkeyPatch,
+    database: InMemoryArrowDatabase | None = None,
+    *,
+    pod_config: PodConfig | None = None,
 ) -> PipelineJob:
     """A source read one row per record batch, a select and ``x_twice``."""
     monkeypatch.setattr(fake, "scan_batch_rows", 1)
@@ -1527,7 +1532,9 @@ def _function_job(
         selected = SpiralDBTableSource(
             "p", "wide", tag_only_columns=True, batch_rows=1
         ).select_data_columns(["x"], label="sx")
-        x_twice.pod(selected, label="fn")
+        FunctionPod(x_twice.pod.data_function, pod_config=pod_config)(
+            selected, label="fn"
+        )
     return job
 
 
@@ -1600,8 +1607,14 @@ def test_a_failing_scan_leaves_the_rows_before_it_computed(
     monkeypatch.setattr(_ChannelWriter, "send", reverse_results)
     monkeypatch.setattr(FunctionJobNode, "_add_pipeline_record", record)
     _gate_scan(monkeypatch, 3, fail_after_recording)
+    # Exercise a single-CPU default. The first send needs the second row in flight.
+    monkeypatch.setattr(
+        os,
+        "process_cpu_count" if hasattr(os, "process_cpu_count") else "cpu_count",
+        lambda: 1,
+    )
     database = InMemoryArrowDatabase()
-    job = _function_job(monkeypatch, database)
+    job = _function_job(monkeypatch, database, pod_config=PodConfig(max_concurrency=2))
     with pytest.raises(Exception, match="third batch"):
         asyncio.run(
             job.run_async(orchestrator=AsyncPipelineOrchestrator(error_policy=policy))
