@@ -359,6 +359,54 @@ def test_repeated_tag_warning_before_invalid_parent_is_independent_of_batch_cuts
     assert messages == [messages[0]] * 4
 
 
+@pytest.mark.parametrize(
+    "second_value", [[4, 5], [4, None]], ids=["later-repeat", "later-null-element"]
+)
+def test_source_info_length_error_precedes_later_parent_validation_and_warnings(
+    second_value: list[int | None],
+) -> None:
+    stream = ArrowTableStream(
+        pa.table(
+            {
+                "group": ["a", "b"],
+                "site": [1, 2],
+                "tag": [[1], [2, 2]],
+                "value": [[3], second_value],
+            }
+        ),
+        tag_columns=["group", "site", "tag"],
+        source_info={"value": ["token1", "token2"]},
+    )
+    repeated = ArrowTableStream(
+        pa.table({"group": ["b"], "site": [2], "tag": [[2, 2]], "value": [[4, 5]]}),
+        tag_columns=["group", "site", "tag"],
+    )
+    expected_error = (
+        "Explode: source-info length for column 'value' is 2, expected 1, "
+        "input row tags {'group': 'a', 'site': 1, 'tag': [1]}"
+    )
+    for route in ("sync", "row", "whole-batch", "one-row-batches"):
+        op = Explode("tag", "value")
+
+        def count_rows(source: StreamProtocol) -> int:
+            if route == "sync":
+                return op(source).as_table().num_rows
+            if route == "row":
+                return len(async_rows(op, source))
+            sizes = (2,) if route == "whole-batch" else (1,)
+            return run_on_channels(op, [source], sizes).as_table().num_rows
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ExplodeRepeatedTagWarning)
+            with pytest.raises(InputValidationError) as exc:
+                count_rows(stream)
+        assert str(exc.value) == expected_error, route
+        assert not [w for w in caught if w.category is ExplodeRepeatedTagWarning], route
+        with pytest.warns(ExplodeRepeatedTagWarning, match="tag column 'tag'") as retry:
+            assert count_rows(repeated) == 2
+        assert len(retry) == 1, route
+
+
 @pytest.mark.asyncio
 async def test_row_channel_emits_expansion_before_the_input_ends() -> None:
     source = make_source(PARALLEL_LISTS)

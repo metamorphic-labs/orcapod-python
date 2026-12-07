@@ -313,6 +313,7 @@ class Explode(UnaryOperator):
         self,
         selected: dict[str, pa.Array[Any]],
         expanded: dict[str, pa.Array[Any]],
+        source_tokens: dict[str, pa.Array[Any]],
         table: pa.Table,
         tags: Sequence[str],
     ) -> list[int]:
@@ -323,6 +324,13 @@ class Explode(UnaryOperator):
         }
         expanded_tags = {
             name: expanded[name] for name in self._expanded_tags(tags, expanded)
+        }
+        # The input stream enforces token types and the shape of nested lists.
+        # Explode also requires the outer token list to align with this parent.
+        token_lengths = {
+            name: _lengths(token)
+            for name, token in source_tokens.items()
+            if is_list_kind(token.type)
         }
         lengths: list[int] = []
         offset = 0
@@ -355,6 +363,12 @@ class Explode(UnaryOperator):
                         )
                         raise InputValidationError(
                             f"column {name!r} has a null element at position {position}"
+                        )
+                for name, counts in token_lengths.items():
+                    if (token_size := counts[row]) != size:
+                        raise InputValidationError(
+                            f"source-info length for column {name!r} is {token_size}, "
+                            f"expected {size}"
                         )
             except InputValidationError as error:
                 # The parent tags give the same context for every channel cut.
@@ -390,28 +404,13 @@ class Explode(UnaryOperator):
 
     @staticmethod
     def _source_tokens(
-        table: pa.Table,
-        selected: Iterable[str],
-        lengths: list[int],
+        tokens: dict[str, pa.Array[Any]],
         parents: pa.Array[Any],
         positions: list[int],
     ) -> Iterator[tuple[pa.Field[Any], pa.Array[Any]]]:
-        """Project selected columns' source info to the element positions."""
-        for name in selected:
-            token_name = constants.SOURCE_PREFIX + name
-            index = table.schema.get_field_index(token_name)
-            if index < 0:
-                continue
-            token = table.column(index).combine_chunks()
+        """Project validated source info to the element positions."""
+        for name, token in tokens.items():
             if is_list_kind(token.type):
-                for row, (token_size, size) in enumerate(
-                    zip(_lengths(token), lengths, strict=True)
-                ):
-                    if token_size != size:
-                        raise InputValidationError(
-                            f"{EXPLODE_NAME}: source-info length for column {name!r} is {token_size} "
-                            f"in input row {row}, expected {size}"
-                        )
                 expanded = _flatten(token)
             else:
                 values = cast("list[str | None]", token.take(parents).to_pylist())
@@ -422,6 +421,7 @@ class Explode(UnaryOperator):
                     ],
                     type=token.type,
                 )
+            token_name = constants.SOURCE_PREFIX + name
             yield arrow_utils.source_info_field(token_name, expanded.type), expanded
 
     @override
@@ -436,17 +436,21 @@ class Explode(UnaryOperator):
         selected = {
             name: values_of(table.column(name).combine_chunks()) for name in projection
         }
+        source_tokens = {
+            name: table.column(index).combine_chunks()
+            for name in projection
+            if (index := table.schema.get_field_index(constants.SOURCE_PREFIX + name))
+            >= 0
+        }
         # Each validated parent occupies the same slice in every flattened column.
         expanded = {name: _flatten(array) for name, array in selected.items()}
-        lengths = self._parent_lengths(selected, expanded, table, tags)
+        lengths = self._parent_lengths(selected, expanded, source_tokens, table, tags)
         indices = np.repeat(np.arange(table.num_rows, dtype=np.int64), lengths)
         parents = pa.array(indices, type=pa.int64())
         positions = [position for size in lengths for position in range(size)]
         projected_columns = {
             field.name: (field, tokens)
-            for field, tokens in self._source_tokens(
-                table, projection, lengths, parents, positions
-            )
+            for field, tokens in self._source_tokens(source_tokens, parents, positions)
         }
         for name, field in projection.items():
             values = expanded[name]
