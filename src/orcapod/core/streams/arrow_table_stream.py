@@ -5,7 +5,7 @@ import logging
 import threading
 from collections.abc import Callable, Collection, Iterator
 from datetime import datetime
-from typing import Any, Self
+from typing import Any, Self, cast
 
 import pyarrow as pa
 
@@ -22,6 +22,7 @@ from orcapod.core.streams.base import (
 from orcapod.core.streams.view import StreamView
 from orcapod.errors import InputValidationError
 from orcapod.hashing.orcapod_table import OrcapodTable
+from orcapod.hashing.prefetch import prefetched_rows
 from orcapod.protocols.core_protocols import PodProtocol, StreamProtocol, TagProtocol
 from orcapod.protocols.hashing_protocols import (
     IdentityChains,
@@ -590,27 +591,16 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
     ) -> StreamView:
         """Return the first ``n`` rows of the table this stream holds.
 
-        Without sorting only those rows are assembled: content hashes, when asked for,
-        are computed for them alone. With ``sort_by_tags`` (or ``all_info``) the rows are
-        sorted first, as ``as_table`` sorts them, and the first ``n`` of those are
-        returned, so the head is always ``as_table(...)`` cut to ``n`` rows. See
-        ``StreamBase.head``.
+        With ``sort_by_tags`` (or ``all_info``) the rows use the same presentation
+        order as ``as_table``. Requested content hashes are computed only for the
+        displayed rows. See ``StreamBase.head``.
         """
         check_head_size(n)
         config = ColumnConfig.handle_config(columns, all_info=all_info)
         # Read once: a concurrent full read of this stream clears it after taking the
         # whole rows (``_load_rows``), and its count is then the table's.
         loader = self._row_loader
-        if config.sort_by_tags and (n or loader is None or config.content_hash):
-            # A stream that holds its rows always sorts them all, as main does. Only a
-            # projected output with its whole read pending (ITL-1798) asked for no row
-            # and no row hash reads no row: its zero-row table is sorted instead, which
-            # refuses exactly what sorting its rows would (the refusal is the tag
-            # type's). A row hash is computed from the rows, so asking for one reads
-            # them whole and hashes them all, raising what main raises.
-            table = self._assemble_table(config, limit=None).slice(0, n)
-        else:
-            table = self._assemble_table(config, limit=n)
+        table = self._assemble_table(config, limit=n)
         return StreamView.of_rows(
             self,
             table,
@@ -629,7 +619,8 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
 
         Args:
             columns_config: The column groups to include, and whether to sort by tags.
-            limit: Assemble only the first ``limit`` rows; ``None`` for all of them.
+            limit: Assemble the first ``limit`` rows in presentation order;
+                ``None`` for all of them.
         """
         self._require_current_output()
         if limit != 0:
@@ -637,18 +628,73 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
         output_table = self._table
         data_context_table = self._data_context_table
         source_info_table = self._source_info_table
+        sort_by_tags = columns_config.sort_by_tags and (
+            bool(self._tag_columns) or columns_config.system_tags
+        )
+        indices = None
         if limit is not None:
-            output_table = output_table.slice(0, limit)
-            data_context_table = data_context_table.slice(0, limit)
-            source_info_table = source_info_table.slice(0, limit)
+            if sort_by_tags:
+                # A zero-row head still validates the tag types without loading rows.
+                candidates = output_table if limit else output_table.slice(0, 0)
+                indices = arrow_utils.tag_sort_indices(
+                    candidates, tuple(self._tag_columns)
+                )
+            if indices is None:
+                output_table = output_table.slice(0, limit)
+                data_context_table = data_context_table.slice(0, limit)
+                source_info_table = source_info_table.slice(0, limit)
+            else:
+                selected = indices.slice(0, limit)
+                output_table = output_table.take(selected)
+                # Arrow's take loses the row count on a table with no columns.
+                data_context_table = (
+                    data_context_table.take(selected)
+                    if data_context_table.num_columns
+                    else data_context_table.slice(0, len(selected))
+                )
+                source_info_table = (
+                    source_info_table.take(selected)
+                    if source_info_table.num_columns
+                    else source_info_table.slice(0, len(selected))
+                )
+
+        uses_table_rows = (
+            getattr(self.iter_data, "__func__", None) is ArrowTableStream.iter_data
+        )
 
         def hashes() -> pa.Array[Any]:
-            rows = self.iter_data()
-            if limit is not None:
-                rows = itertools.islice(rows, limit)
-            return pa.array(
-                [str(data.content_hash()) for _, data in rows], type=pa.large_string()
-            )
+            if indices is None:
+                rows = self.iter_data()
+                if limit is not None:
+                    rows = itertools.islice(rows, limit)
+                datas = [data for _, data in rows]
+            elif uses_table_rows:
+                datas = list(self._data_rows(output_table, source_info_table))
+                self._require_current_output()
+            else:
+                positions = cast("list[int]", indices.slice(0, limit).to_pylist())
+                wanted = set(positions)
+                selected_data = {
+                    i: data
+                    for i, (_, data) in enumerate(
+                        itertools.islice(
+                            self.iter_data(), max(positions, default=-1) + 1
+                        )
+                    )
+                    if i in wanted
+                }
+                datas = [selected_data[i] for i in positions]
+            # What hashing the rows needs is fetched together, and the rows are
+            # hashed from that batch (ITL-1789).
+            with prefetched_rows(
+                datas,
+                self.data_context.type_converter,
+                self.data_context.semantic_hasher,
+            ):
+                return pa.array(
+                    [str(data.content_hash()) for data in datas],
+                    type=pa.large_string(),
+                )
 
         def shape(carried: "pa.Table") -> "pa.Table":
             table_stack = (carried,)
@@ -657,9 +703,7 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
             if columns_config.source:
                 table_stack += (source_info_table,)
             table = arrow_utils.hstack_tables(*table_stack)
-            if columns_config.sort_by_tags and (
-                self._tag_columns or columns_config.system_tags
-            ):
+            if sort_by_tags and limit is None:
                 # The presentation sort (the identity has no row order, see
                 # ``_identity_table``). A stream with no tag column is sorted only when
                 # the system tags are asked for. The system tags stay in the table
@@ -675,6 +719,7 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
             hashes,
             shape,
             nullable=False,
+            deferred_context_key=self.data_context_key if uses_table_rows else None,
         )
 
     def clear_cache(self) -> None:
@@ -687,6 +732,13 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
     def _iter_tags(self, table: pa.Table) -> Iterator[Tag]:
         """Build this stream's tags in table order."""
         return Tag.rows_of(table, self.data_context)
+
+    def _data_rows(self, table: pa.Table, source_info: pa.Table) -> Iterator[Data]:
+        """Build data rows with the Arrow types of their source-info columns."""
+        rows = table.select(self._data_columns)
+        for name in source_info.column_names:
+            rows = rows.append_column(source_info.schema.field(name), source_info[name])
+        return Data.rows_of(rows, self.data_context)
 
     def iter_data(self) -> Iterator[tuple[TagProtocol, Data]]:
         """Iterates over the rows of the stream as ``(Tag, Data)`` pairs.
@@ -703,27 +755,12 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
         if self._cached_elements is None:
             cached_elements = []
             tag_columns = list(self._all_tag_columns)
-            # Each row's source info goes to ``Data`` as Arrow columns, so it
-            # keeps the type it has here: re-typing it from Python values
-            # (``to_pylist``) would infer a type the stream already knows.
-            source_columns = list(self._source_info_table.column_names)
-            data_columns = list(self._data_columns) + source_columns
-
-            # The source-info columns go beside the data columns they describe: the
-            # rows of this one table are read together, however each column is
-            # chunked (``rows_of`` reads batch by batch, cut at every column's chunk
-            # boundaries, so no row is dropped or paired with another's).
-            rows = self._table
-            for name in source_columns:
-                rows = rows.append_column(
-                    self._source_info_table.schema.field(name),
-                    self._source_info_table.column(name),
-                )
             # The table is prepared once for all of its rows (ITL-1348): building
             # ``Tag(row)`` and ``Data(row)`` from one-row slices normalized every row
             # three times and split its columns again.
+            rows = self._table
             tags = self._iter_tags(rows.select(tag_columns)) if tag_columns else None
-            for data in Data.rows_of(rows.select(data_columns), self.data_context):
+            for data in self._data_rows(rows, self._source_info_table):
                 # A fresh empty tag per row, so rows never share one object.
                 tag = next(tags) if tags is not None else Tag({})
 

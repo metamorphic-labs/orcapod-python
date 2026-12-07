@@ -24,7 +24,8 @@ with all of the above handlers.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
@@ -60,6 +61,11 @@ from orcapod.logical_types.polars_type import (
     POLARS_DATAFRAME_HASH_LABEL,
     POLARS_SERIES_EXTENSION_NAME,
     POLARS_SERIES_HASH_LABEL,
+)
+from orcapod.logical_types.spiraldb_entry_type import (
+    SPIRALDB_ENTRY_EXTENSION_NAME,
+    SPIRALDB_ENTRY_HASH_LABEL,
+    SpiralDBEntry,
 )
 from orcapod.types import ContentHash, Schema
 from orcapod.utils.canonical_type_names import canonical_type_name
@@ -102,6 +108,55 @@ class UUIDHandler:
         if isinstance(obj, UUID):
             return Encoded("uuid", {"hex": obj.hex})
         raise TypeError(f"UUIDHandler: expected uuid.UUID, got {type(obj)!r}")
+
+
+class SpiralDBEntryHandler:
+    """Hasher for a ``SpiralDBEntry``: the content of the entry it names (ITL-1789).
+
+    The hash is ``entry_content_hash`` of the entry's value as SpiralDB holds it, labelled
+    ``SPIRALDB_ENTRY_HASH_LABEL``; the reference's own fields (table, version, key,
+    column, service) are not part of it. A retained outcome for the current sign-in is
+    reused; otherwise the value is fetched (again after eviction or under another
+    sign-in). A node fetches the entries of many rows together through ``prefetched``
+    first.
+    """
+
+    EXTENSION_NAME = SPIRALDB_ENTRY_EXTENSION_NAME
+    HASH_LABEL = SPIRALDB_ENTRY_HASH_LABEL
+
+    def handle(self, obj: Any, hasher: "SemanticHasherProtocol") -> ContentHash:
+        """Return the content hash of the entry ``obj`` names.
+
+        Args:
+            obj: A ``SpiralDBEntry``.
+            hasher: The semantic hasher (unused).
+
+        Returns:
+            The entry's content hash.
+
+        Raises:
+            TypeError: If ``obj`` is not a ``SpiralDBEntry``.
+            SpiralDBEntryMissingError: If the entry's version holds no row with its key.
+        """
+        if isinstance(obj, SpiralDBEntry):
+            return obj.content_hash()
+        raise TypeError(
+            f"SpiralDBEntryHandler: expected SpiralDBEntry, got {type(obj)!r}"
+        )
+
+    def prefetched(self, values: Sequence[object]) -> AbstractContextManager[None]:
+        """Fetch the entries of ``values`` together; inside the block they are hashed
+        from that batch (``SpiralDBEntry.prefetched``).
+
+        Args:
+            values: ``SpiralDBEntry`` references; anything else is left to ``handle``.
+
+        Returns:
+            A context manager.
+        """
+        return SpiralDBEntry.prefetched(
+            v for v in values if isinstance(v, SpiralDBEntry)
+        )
 
 
 class BytesHandler:

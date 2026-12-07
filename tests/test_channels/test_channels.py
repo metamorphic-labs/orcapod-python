@@ -600,3 +600,102 @@ class TestConfigTypes:
         node = PodConfig()
         pipeline = PipelineConfig()
         assert resolve_concurrency(node, pipeline) == 4
+
+
+# ---------------------------------------------------------------------------
+# take_ready: the items already waiting, without waiting (ITL-1789)
+# ---------------------------------------------------------------------------
+
+
+class TestTakeReady:
+    """``take_ready`` takes what is buffered, in order, up to a limit, never waits, and
+    leaves the end of the stream for ``receive`` to tell."""
+
+    @pytest.mark.asyncio
+    async def test_takes_waiting_items_in_order_up_to_the_limit(self) -> None:
+        ch = Channel[int](buffer_size=8)
+        for item in (1, 2, 3, 4, 5):
+            await ch.writer.send(item)
+
+        assert ch.reader.take_ready(3) == [1, 2, 3]
+        assert await ch.reader.receive() == 4
+        assert ch.reader.take_ready(10) == [5]
+        assert ch.reader.take_ready(10) == []
+
+    @pytest.mark.asyncio
+    async def test_leaves_the_end_for_receive(self) -> None:
+        ch = Channel[int](buffer_size=8)
+        for item in (1, 2):
+            await ch.writer.send(item)
+        await ch.writer.close()
+
+        assert ch.reader.take_ready(10) == [1, 2]
+        assert ch.reader.take_ready(10) == []
+        with pytest.raises(ChannelClosed):
+            await ch.reader.receive()
+        assert ch.reader.take_ready(10) == []
+
+    @pytest.mark.asyncio
+    async def test_a_close_found_with_a_full_queue_ends_after_the_items(self) -> None:
+        ch = Channel[int](buffer_size=2)
+        await ch.writer.send(1)
+        await ch.writer.send(2)
+        await ch.writer.close()  # the queue is full: the close is recorded
+
+        assert ch.reader.take_ready(10) == [1, 2]
+        with pytest.raises(ChannelClosed):
+            await ch.reader.receive()
+
+    @pytest.mark.asyncio
+    async def test_makes_room_for_a_waiting_sender(self) -> None:
+        ch = Channel[int](buffer_size=2)
+        await ch.writer.send(1)
+        await ch.writer.send(2)
+        sender = asyncio.ensure_future(ch.writer.send(3))
+        await asyncio.sleep(0)
+        assert not sender.done()
+
+        assert ch.reader.take_ready(10) == [1, 2]
+        await asyncio.wait_for(sender, 1)
+        assert await ch.reader.receive() == 3
+
+    @pytest.mark.asyncio
+    async def test_broadcast_readers_take_their_own_items(self) -> None:
+        bc = BroadcastChannel[int](buffer_size=8)
+        first, second = bc.add_reader(), bc.add_reader()
+        for item in (1, 2, 3):
+            await bc.writer.send(item)
+        await bc.writer.close()
+
+        assert first.take_ready(2) == [1, 2]
+        assert second.take_ready(10) == [1, 2, 3]
+        assert await first.receive() == 3
+        for reader in (first, second):
+            with pytest.raises(ChannelClosed):
+                await reader.receive()
+            assert reader.take_ready(10) == []
+
+
+@pytest.mark.asyncio
+async def test_an_operator_input_tap_takes_ready_rows_and_keeps_the_first() -> None:
+    """The operator job's input tap passes ``take_ready`` through and keeps the rows it
+    takes as ``receive`` does (ITL-1789)."""
+    from orcapod.core.datagrams import Data, Tag
+    from orcapod.core.nodes.operator_node import _InputTap  # pyright: ignore[reportPrivateUsage]
+    from orcapod.sources import DictSource
+
+    stream = DictSource(
+        [{"id": 1, "x": 10}, {"id": 2, "x": 20}],
+        tag_columns=["id"],
+        tag_only_columns=True,
+        source_id="rows",
+    )
+    rows = list(stream.iter_data())
+    ch = Channel[tuple[Tag, Data]](buffer_size=4)
+    for row in rows:
+        await ch.writer.send(row)  # pyright: ignore[reportArgumentType]
+    tap = _InputTap(ch.reader, stream)  # pyright: ignore[reportArgumentType]
+
+    assert tap.take_ready(10) == rows
+    assert tap.rows == rows[:1]
+    assert tap.take_ready(10) == []

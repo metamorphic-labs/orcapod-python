@@ -94,6 +94,7 @@ EXPECTED_CLASSIFICATION: dict[str, bool] = {
     "orcapod.path": False,
     "orcapod.polars.dataframe": True,
     "orcapod.polars.series": True,
+    "orcapod.spiraldb.entry": True,
     "orcapod.torch.tensor": True,
     "orcapod.upath": False,
     "orcapod.uuid": False,
@@ -596,18 +597,26 @@ def _holder_classes(name: str) -> dict[str, Any]:
     return {"exact class field": exact, "structural class field": structural}
 
 
+_NOT_IN_A_CLASS = frozenset({"orcapod.spiraldb.entry"})
+"""Types a user class may not hold (ITL-1789: a reference lives in a column of its
+own); their class-field forms are refused, as ``test_a_class_field_is_refused_for``
+checks."""
+
+
 def _orcapod_containers(name: str) -> dict[str, pa.DataType]:
-    """Orcapod's containers of the named type: native containers and user classes."""
+    """Orcapod's containers of the named type: native containers and user classes
+    (for a type a class may hold)."""
     python_type = _python_type(name)
-    holders = _holder_classes(name)
-    exact = holders["exact class field"]
     types: dict[str, Any] = {
         "list[T]": list[python_type],
         "set[T]": set[python_type],
         "list[list[T]]": list[list[python_type]],
-        **holders,
-        "list[exact class]": list[exact],
     }
+    if name not in _NOT_IN_A_CLASS:
+        holders = _holder_classes(name)
+        types.update(holders)
+        exact = holders["exact class field"]
+        types["list[exact class]"] = list[exact]
     return {label: _arrow_type(python_type) for label, python_type in types.items()}
 
 
@@ -661,13 +670,29 @@ class TestContainers:
 def test_containers_of_two_types_differ_in_every_form(label: str) -> None:
     """A container of one named type never hashes as a container of another."""
     per_type = {
-        name: _schema(_orcapod_containers(name)[label]) for name in _available_names()
+        name: _schema(_orcapod_containers(name)[label])
+        for name in _available_names()
+        if label in _orcapod_containers(name)
     }
     for form in ("live", "metadata", "unregistered"):
         hashes = {
             name: _hash(_forms(schema)[form]) for name, schema in per_type.items()
         }
         assert len(set(hashes.values())) == len(hashes), form
+
+
+@pytest.mark.parametrize("name", sorted(_NOT_IN_A_CLASS))
+def test_a_class_field_is_refused_for(name: str) -> None:
+    """A type a user class may not hold is refused when an exact or a structural
+    class with a field of it, or of a list of it, is converted (ITL-1789)."""
+    list_holder = dataclasses.make_dataclass(
+        f"HoldsList_{_safe(name)}", [("f", list[_python_type(name)])]
+    )
+    list_holder.__module__ = __name__
+    holders = [*_holder_classes(name).values(), list_holder]
+    for holder in holders:
+        with pytest.raises(NestedTypeNotStorableError, match="inside a field"):
+            _arrow_type(holder)
 
 
 # ── 4. identity paths: sources, slots, saved jobs, sync and async ────────────

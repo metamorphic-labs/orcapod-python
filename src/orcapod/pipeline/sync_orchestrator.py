@@ -10,9 +10,9 @@ import logging
 import uuid
 from typing import TYPE_CHECKING, Any, Literal
 
-from orcapod.errors import OrcapodDatabaseError, TypeIdentityError
+from orcapod.errors import OrcapodDatabaseError
 from orcapod.pipeline.result import OrchestratorResult
-from orcapod.utils.database_errors import keep_database_error
+from orcapod.utils.database_errors import keep_run_error
 from orcapod.protocols.node_protocols import (
     is_function_node,
     is_operator_node,
@@ -92,7 +92,7 @@ class SyncPipelineOrchestrator:
         effective_observer = observer if observer is not None else NoOpObserver()
         effective_observer.on_run_start(run_id, pipeline_uri=pipeline_uri)
 
-        database_error: OrcapodDatabaseError | TypeIdentityError | None = None
+        run_error: BaseException | None = None
         current: Any = None
         try:
             topo_order = list(graph.topological_sort())
@@ -162,20 +162,14 @@ class SyncPipelineOrchestrator:
                 outputs.clear()
 
             return OrchestratorResult(node_outputs=outputs)
-        except OrcapodDatabaseError as exc:
+        except BaseException as exc:
+            run_error = exc
             # Name the node the failure belongs to, if the raising site did not.
-            if current is not None:
+            if isinstance(exc, OrcapodDatabaseError) and current is not None:
                 exc.add_context(node_label=current.label)
-            database_error = exc
-            raise
-        except TypeIdentityError as exc:
-            # A stored row that cannot be decoded as its class stops the run as a
-            # database error does; on_run_end must not replace it (ITL-881).
-            database_error = exc
             raise
         finally:
-            # A failing on_run_end must not replace a failed database write.
-            with keep_database_error(database_error, "Observer on_run_end"):
+            with keep_run_error(run_error, "Observer on_run_end"):
                 effective_observer.on_run_end(run_id)
 
     @staticmethod
