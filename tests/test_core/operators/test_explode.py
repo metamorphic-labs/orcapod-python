@@ -14,10 +14,13 @@ from tests.test_core.operators.several_items import (
     make_source,
     ordered_rows_fingerprint,
 )
+from tests.test_core.operators.test_record_batch_execution import run_on_channels
 
 from orcapod.channels import Channel
 from orcapod.contexts import get_default_type_converter
+from orcapod.core.datagrams import Data, Tag
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+from orcapod.core.streams.base import typed_zero_row_table
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.errors import ExplodeRepeatedTagWarning, InputValidationError
 from orcapod.operators import Batch, Explode, Rejoin
@@ -105,6 +108,30 @@ def test_empty_parent_emits_no_rows_and_keeps_the_next_parents_exact_bits() -> N
     )
 
 
+@pytest.mark.parametrize("items", [[], [None]], ids=["empty", "null-element"])
+def test_inferred_null_child_has_a_nullable_preview(items: list[None]) -> None:
+    stream = _raw(values=[items], weights=[[1] * len(items)])
+    op = Explode("values", "weights", index_tag="part")
+    expanded = op(stream)
+    expected = pa.field("values", pa.null())
+    preview = expanded.head().table
+    assert preview.num_rows == 0
+    assert preview.schema.field("values") == expected
+    empty = typed_zero_row_table(expanded)
+    assert empty is not None and empty.num_rows == 0
+    assert empty.schema.field("values") == expected
+    if items:
+        with pytest.raises(InputValidationError, match="'values'.*null element"):
+            expanded.as_table()
+        with pytest.raises(InputValidationError, match="'values'.*null element"):
+            async_rows(op, stream)
+    else:
+        assert expanded.as_table().equals(preview)
+        assert async_rows(op, stream) == []
+        batch_result = run_on_channels(op, [stream], (1,)).as_table()
+        assert batch_result.select(preview.column_names).equals(preview)
+
+
 def test_schema_prediction_does_not_read_input_values(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -151,6 +178,35 @@ def test_existing_tag_normalizes_to_a_positional_column() -> None:
     assert implicit.pipeline_hash() == positional.pipeline_hash()
     assert implicit.content_hash() == positional.content_hash()
     assert implicit.as_table().equals(positional.as_table())
+
+
+def test_promoted_data_tag_drops_redundant_positional_name() -> None:
+    stream = _raw(x=[[1, 2]], w=[[3, 4]], s=[["u", "v"]])
+    implicit = stream.explode("x", "w", tag_from="s")
+    redundant = stream.explode("s", "x", "w", tag_from="s")
+    op = redundant.producer
+    other = implicit.producer
+    assert isinstance(op, Explode) and isinstance(other, Explode)
+    assert op.to_config() == other.to_config()
+    assert op.to_config()["config"] == {"columns": ["w", "x"], "tag_from": "s"}
+    assert implicit.pipeline_hash() == redundant.pipeline_hash()
+    assert implicit.content_hash() == redundant.content_hash()
+    assert implicit.as_table().equals(redundant.as_table())
+    assert ordered_rows_fingerprint(async_rows(op, stream)) == ordered_rows_fingerprint(
+        async_rows(other, stream)
+    )
+
+
+def test_promoted_data_tag_alone_round_trips_its_canonical_config() -> None:
+    stream = _raw(s=[["u", "v"]], value=[10])
+    out = stream.explode("s", tag_from="s")
+    op = out.producer
+    assert isinstance(op, Explode)
+    config = op.to_config()
+    assert config["config"] == {"columns": [], "tag_from": "s"}
+    restored = Explode.from_config(config)(stream)
+    assert restored.pipeline_hash() == out.pipeline_hash()
+    assert restored.as_table().equals(out.as_table())
 
 
 def test_requires_an_expanded_tag_or_a_tag_option() -> None:
@@ -214,6 +270,31 @@ def test_repeated_values_warn_once_across_expanded_tag_columns() -> None:
         assert op(stream).as_table().num_rows == 2
         assert len(async_rows(op, stream)) == 2
     assert len(warnings) == 1
+
+
+def test_repeated_tag_warning_is_independent_of_batch_cuts() -> None:
+    stream = ArrowTableStream(
+        pa.table(
+            {
+                "a": [[1, 2], [3, 4], [5, 5]],
+                "b": [[6, 7], [8, 8], [9, 10]],
+                "x": [[11, 12], [13, 14], [15, 16]],
+                "w": [[17, 18], [19, 20], [21, 22]],
+            }
+        ),
+        tag_columns=["b", "a"],
+    )
+    with pytest.warns(ExplodeRepeatedTagWarning, match="tag column 'b'") as sync:
+        assert stream.explode("b", "x", "a", "w").as_table().num_rows == 6
+    with pytest.warns(ExplodeRepeatedTagWarning, match="tag column 'b'") as rows:
+        assert len(async_rows(Explode("b", "x", "a", "w"), stream)) == 6
+    assert [str(w.message) for w in sync] == [str(rows[0].message)]
+    assert len(rows) == 1
+    for sizes in (None, (1,), (2, 1), (1, 2)):
+        with pytest.warns(ExplodeRepeatedTagWarning, match="tag column 'b'") as batches:
+            result = run_on_channels(Explode("b", "x", "a", "w"), [stream], sizes)
+            assert result.as_table().num_rows == 6
+        assert [str(w.message) for w in batches] == [str(sync[0].message)]
 
 
 @pytest.mark.asyncio
@@ -326,6 +407,87 @@ def test_logical_element_and_empty_result_keep_their_types() -> None:
         stream.as_table().slice(0, 0), tag_columns=["group", "site"]
     )
     assert op(empty).as_table().schema == out.schema
+
+
+def test_nested_logical_values_keep_the_inner_source_info_list() -> None:
+    converter = get_default_type_converter()
+    outer = converter.python_type_to_arrow_type(list[list[Path]])
+    inner = converter.python_type_to_arrow_type(list[Path])
+    assert isinstance(outer, pa.ExtensionType)
+    paths = outer.wrap_array(pa.array([[["a", "b"], []]], outer.storage_type))
+    token_name = constants.SOURCE_PREFIX + "paths"
+    token_type = pa.large_list(pa.large_string())
+    stream = ArrowTableStream(
+        pa.table(
+            {"group": ["a"], "site": [1], "paths": paths, "flags": [[True, False]]}
+        ),
+        tag_columns=["group", "site"],
+        source_info={"paths": [["token-a", "token-b"], []]},
+    )
+    op = Explode("paths", "flags", index_tag="part")
+    expanded = op(stream)
+    table = expanded.as_table(columns={"source": True})
+    expected_tokens = [["token-a", "token-b"], []]
+    assert table.schema.field("paths").type == inner
+    assert table.schema.field(token_name).type == token_type
+    assert table[token_name].to_pylist() == expected_tokens
+    rows = async_rows(op, stream)
+    assert [data["paths"] for _, data in rows] == [[Path("a"), Path("b")], []]
+    assert [data.source_info()["paths"] for _, data in rows] == expected_tokens
+    for _, data in rows:
+        row = data.as_table(columns={"source": True})
+        assert row.schema.field("paths").type == inner
+        assert row.schema.field(token_name).type == token_type
+    empty = typed_zero_row_table(expanded)
+    assert empty is not None and empty.num_rows == 0
+    assert empty.schema.field("paths").type == inner
+    assert empty.schema.field(token_name).equals(
+        table.schema.field(token_name), check_metadata=True
+    )
+
+
+async def _expand_row(
+    op: Explode, tag: TagProtocol, data: DataProtocol
+) -> list[tuple[TagProtocol, DataProtocol]]:
+    upstream: Channel[tuple[TagProtocol, DataProtocol]] = Channel(buffer_size=4)
+    downstream: Channel[tuple[TagProtocol, DataProtocol]] = Channel(buffer_size=4)
+    await upstream.writer.send((tag, data))
+    await upstream.writer.close()
+    await op.async_execute(
+        [upstream.reader],
+        downstream.writer,
+        input_pipeline_hashes=[_raw(value=[1]).pipeline_hash()],
+    )
+    return await downstream.reader.collect()
+
+
+@pytest.mark.asyncio
+async def test_row_channel_suffixes_bare_system_record_ids() -> None:
+    record = constants.SYSTEM_TAG_RECORD_ID_PREFIX
+    source = constants.SYSTEM_TAG_SOURCE_ID_PREFIX
+    tag = Tag({"group": "a", "site": 1}, system_tags={record: "row_3", source: "s"})
+    data = Data(pa.table({"x": [[1, 2]], "w": [[3, 4]]}))
+    rows = await _expand_row(Explode("x", "w", index_tag="part"), tag, data)
+    suffix = constants.BLOCK_SEPARATOR + _raw(value=[1]).pipeline_hash().to_hex()
+    assert [
+        tag.as_table(columns={"system_tags": True})[record + suffix][0].as_py()
+        for tag, _ in rows
+    ] == ["row_3[0]", "row_3[1]"]
+    assert [
+        tag.as_table(columns={"system_tags": True})[source + suffix][0].as_py()
+        for tag, _ in rows
+    ] == ["s", "s"]
+
+
+@pytest.mark.asyncio
+async def test_row_channel_takes_data_tag_values_from_data() -> None:
+    tag = Tag({"group": "a", "x": [0, 1], "site": 1})
+    data = Data(pa.table({"x": [[8, 9]], "w": [[10, 11]]}))
+    rows = await _expand_row(Explode("x", "w"), tag, data)
+    assert [(tag["x"], data["x"], data["w"]) for tag, data in rows] == [
+        (8, 8, 10),
+        (9, 9, 11),
+    ]
 
 
 def test_rejoin_can_distinguish_elements_of_one_parent() -> None:

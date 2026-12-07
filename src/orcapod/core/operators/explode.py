@@ -12,7 +12,8 @@ import pyarrow.compute as pc
 from typing_extensions import override
 
 from orcapod.channels import ReadableChannel, WritableChannel
-from orcapod.core.data_tags import stream_data_tags
+from orcapod.core.data_tags import data_tag_names, stream_data_tags
+from orcapod.core.datagrams import Tag
 from orcapod.core.operators.arrow_keys import is_list_kind, part_without_rule, values_of
 from orcapod.core.operators.base import UnaryOperator
 from orcapod.core.operators.match_keys import frozen_scalar
@@ -82,7 +83,7 @@ class Explode(UnaryOperator):
     ``InputValidationError``.
 
     Args:
-        *columns: Names of one or more list columns.
+        *columns: List columns to expand. ``tag_from`` also selects its column.
         index_tag: New plain tag holding the zero-based position.
         tag_from: List column to expand and use as the tag. An input data column
             also keeps its data role. Repeated values within a parent warn.
@@ -100,7 +101,7 @@ class Explode(UnaryOperator):
         tag_from: str | None = None,
         **kwargs: Any,
     ) -> None:
-        if not columns or "" in columns:
+        if (not columns and tag_from is None) or "" in columns:
             raise ValueError(f"{EXPLODE_NAME}: expected nonempty column names")
         names = schema_utils.column_names(columns)
         if index_tag is not None and tag_from is not None:
@@ -118,7 +119,7 @@ class Explode(UnaryOperator):
         all_names = names if tag is None else (*names, tag)
         schema_utils.require_names_not_system(all_names)
         schema_utils.require_names_without_separator(all_names)
-        self.columns: tuple[str, ...] = tuple(sorted(set(names)))
+        self.columns: tuple[str, ...] = tuple(sorted(set(names) - {tag_from}))
         self.index_tag: str | None = index_tag
         self.tag_from: str | None = tag_from
         self._warned_tags: set[str] = set()
@@ -179,7 +180,7 @@ class Explode(UnaryOperator):
     ) -> dict[str, pa.Field[Any]]:
         """Resolve the Arrow element fields for the columns to expand."""
         expanded = self.columns
-        if self.tag_from is not None and self.tag_from not in expanded:
+        if self.tag_from is not None:
             expanded = tuple(sorted((*expanded, self.tag_from)))
         if self.index_tag is not None and self.index_tag in schema.names:
             raise InputValidationError(
@@ -189,10 +190,10 @@ class Explode(UnaryOperator):
             raise InputValidationError(
                 f"{EXPLODE_NAME}: input has no columns {missing}"
             )
-        result = {
-            name: _element_field(schema.field(name), converter).with_nullable(False)
-            for name in expanded
-        }
+        result = {}
+        for name in expanded:
+            element = _element_field(schema.field(name), converter)
+            result[name] = element.with_nullable(pa.types.is_null(element.type))
         expanded_tags = self._expanded_tags(tag_names, result)
         if self.index_tag is None and not expanded_tags:
             raise InputValidationError(
@@ -251,11 +252,8 @@ class Explode(UnaryOperator):
         self, table: pa.Table, positions: list[int], pipeline_hash: ContentHash
     ) -> pa.Table:
         """Extend system-tag names and distinguish each parent's record ids."""
-        record_id_prefix = (
-            constants.SYSTEM_TAG_RECORD_ID_PREFIX + constants.BLOCK_SEPARATOR
-        )
         for index, field in enumerate(table.schema):
-            if field.name.startswith(record_id_prefix):
+            if field.name.startswith(constants.SYSTEM_TAG_RECORD_ID_PREFIX):
                 record_ids = cast("list[str | None]", table.column(index).to_pylist())
                 values = [
                     arrow_utils.indexed_provenance_value(value, position)
@@ -343,26 +341,27 @@ class Explode(UnaryOperator):
         return lengths
 
     def _check_tag_elements(
-        self, name: str, tags: pa.Array[Any], lengths: list[int]
+        self, tags: dict[str, pa.Array[Any]], lengths: list[int]
     ) -> None:
-        """Warn once when an expanded tag repeats a key within an input row."""
-        if self._warned_tags:
+        """Warn for the first repeated key, scanning rows then column names."""
+        if not tags or self._warned_tags:
             return
         offset = 0
-        for row, length in enumerate(lengths):
-            positions: dict[object, int] = {}
-            for position, scalar in enumerate(tags.slice(offset, length)):
-                key = frozen_scalar(scalar)
-                previous = positions.setdefault(key, position)
-                if previous != position:
-                    warnings.warn(
-                        f"{EXPLODE_NAME}: tag column {name!r} repeats a value in input row {row} "
-                        f"at positions {previous} and {position}; both elements are emitted",
-                        ExplodeRepeatedTagWarning,
-                        stacklevel=outside_orcapod_stacklevel(),
-                    )
-                    self._warned_tags.add(name)
-                    return
+        for length in lengths:
+            for name, values in tags.items():
+                positions: dict[object, int] = {}
+                for position, scalar in enumerate(values.slice(offset, length)):
+                    key = frozen_scalar(scalar)
+                    previous = positions.setdefault(key, position)
+                    if previous != position:
+                        warnings.warn(
+                            f"{EXPLODE_NAME}: tag column {name!r} repeats a value within one "
+                            f"parent at positions {previous} and {position}; both elements are emitted",
+                            ExplodeRepeatedTagWarning,
+                            stacklevel=outside_orcapod_stacklevel(),
+                        )
+                        self._warned_tags.add(name)
+                        return
             offset += length
 
     @staticmethod
@@ -425,8 +424,10 @@ class Explode(UnaryOperator):
                     f"{EXPLODE_NAME}: column {name!r} has a null element at position "
                     f"{positions[index]} in input row {indices[index]}"
                 )
-        for name in self._expanded_tags(tags, expanded):
-            self._check_tag_elements(name, expanded[name], lengths)
+        self._check_tag_elements(
+            {name: expanded[name] for name in self._expanded_tags(tags, expanded)},
+            lengths,
+        )
 
         projected_columns = {
             field.name: (field, tokens)
@@ -476,8 +477,24 @@ class Explode(UnaryOperator):
         try:
             (reader,) = inputs
             (pipeline_hash,) = input_pipeline_hashes
-            async for row in reader:
-                source = self._materialize_input_stream([row], pipeline_hash, reader)
+            async for tag, data in reader:
+                if shared := data_tag_names(tag.keys(), data.keys()):
+                    # The shared materializer represents each data-tag in its tag
+                    # columns. Put the authoritative data arrays there first.
+                    tag_table = tag.as_table(columns={"system_tags": True})
+                    data_table = data.as_table()
+                    for name in shared:
+                        tag_table = tag_table.set_column(
+                            tag_table.schema.get_field_index(name),
+                            data_table.schema.field(name),
+                            data_table.column(name),
+                        )
+                    tag = next(
+                        Tag.rows_of(tag_table, data_context=data.data_context_key)
+                    )
+                source = self._materialize_input_stream(
+                    [(tag, data)], pipeline_hash, reader
+                )
                 for expanded in self.static_process(source).iter_data():
                     await output.send(expanded)
         finally:

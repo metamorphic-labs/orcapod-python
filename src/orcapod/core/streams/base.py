@@ -1146,7 +1146,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         or specify ``index_tag`` or ``tag_from`` to tag the output rows.
 
         Args:
-            *columns: Names of one or more list columns.
+            *columns: List columns to expand. ``tag_from`` also selects its column.
             index_tag: Name of a new tag for the zero-based element position.
             tag_from: Existing list column to expand and use as a tag instead.
             label: Optional node label for the pipeline graph.
