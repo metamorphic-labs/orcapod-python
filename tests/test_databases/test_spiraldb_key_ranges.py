@@ -21,6 +21,7 @@ from orcapod.sources import SpiralDBTableSource
 from orcapod.types import Condition
 from orcapod.types.condition import Term, col
 from tests.test_databases import fake_spiral_sdk as fake
+from tests.test_databases import test_spiraldb_key_ranges_live as live
 
 _UTC = dt.timezone.utc
 _T0 = dt.datetime(2026, 1, 1)
@@ -42,6 +43,32 @@ _TYPES: dict[str, pa.DataType] = {
     "bin": pa.binary(),
     "v": pa.int64(),
 }
+
+
+def test_missing_live_fixture_is_skipped_without_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(live, "sp", fake.fake_module)
+    monkeypatch.setattr(live, "_PROJECT", "example")
+    with (
+        fake.install(tmp_path),
+        pytest.raises(
+            pytest.skip.Exception, match="Configured fixture is absent.*pre-provisioned"
+        ),
+    ):
+        live._preprovisioned_table("missing", "ORCAPOD_SPIRAL_KEY_RANGES_TABLE")
+
+
+def test_live_fixture_open_failure_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*_args: object) -> Any:
+        raise fake.SpiralError("remote service returned an unknown error (status 404)")
+
+    monkeypatch.setattr(live, "sp", fake.fake_module)
+    monkeypatch.setattr(fake.FakeClient, "keyed_table", fail)
+    with fake.install(tmp_path), pytest.raises(fake.SpiralError, match="status 404"):
+        live._preprovisioned_table("configured", "ORCAPOD_SPIRAL_KEY_RANGES_TABLE")
 
 
 def _terms(*conditions: Any, **columns: Any) -> list[_ScanTerm]:

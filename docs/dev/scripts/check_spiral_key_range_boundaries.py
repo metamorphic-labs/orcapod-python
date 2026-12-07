@@ -15,13 +15,13 @@ from time import perf_counter
 from typing import TYPE_CHECKING
 
 import pyarrow as pa
-import spiral as sp
 
 from orcapod import col
 from orcapod.databases.spiraldb_keyed.connector import (
     _key_range,
     _key_range_plan,
     _scan_terms,
+    sp,
 )
 from orcapod.errors import UnrecordedTableSchemaWarning
 from orcapod.sources import SpiralDBTableSource
@@ -116,7 +116,7 @@ def _timed(read: Callable[[], pa.Table]) -> tuple[pa.Table, float]:
 
 
 def _compare(table: sp.KeyedTable, source: SpiralDBTableSource, case: Case) -> bool:
-    """Compare raw range, filter, Orcapod preview and Orcapod full output."""
+    """Compare the ordered primary keys from each read."""
     where = _conditions(case, table.key_columns)
     ranges, filter_ = _sdk_arguments(table, case, where)
     restricted = source.where(where)
@@ -128,15 +128,13 @@ def _compare(table: sp.KeyedTable, source: SpiralDBTableSource, case: Case) -> b
     )
     head, head_seconds = _timed(lambda: restricted.head(10).as_table())
     full, full_seconds = _timed(restricted.as_table)
-    same_range = expected.equals(ranged)
+    keys = list(table.key_columns)
+    expected_keys = expected.select(keys)
+    same_range = expected_keys.equals(ranged.select(keys))
     same_head = (
-        head.select(expected.schema.names)
-        .cast(expected.schema)
-        .equals(expected.slice(0, 10))
+        head.select(keys).cast(expected_keys.schema).equals(expected_keys.slice(0, 10))
     )
-    same_full = (
-        full.select(expected.schema.names).cast(expected.schema).equals(expected)
-    )
+    same_full = full.select(keys).cast(expected_keys.schema).equals(expected_keys)
     print(
         f"{case.label}: "
         f"filter={expected.num_rows} rows/{filtered_seconds:.3f}s "

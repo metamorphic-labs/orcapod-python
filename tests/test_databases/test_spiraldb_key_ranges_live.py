@@ -2,7 +2,8 @@
 
 Set ``SPIRAL_INTEGRATION_TESTS=1``, ``SPIRAL_PROJECT_ID`` and
 ``ORCAPOD_SPIRAL_KEY_RANGES_TABLE`` to opt into this write test. The configured
-legacy keyed table must be empty. The test deletes its rows after the run.
+legacy keyed table must be pre-provisioned and empty. The test deletes its rows
+after the run.
 For the timestamp cases, also configure empty, pre-provisioned legacy tables
 through ``ORCAPOD_SPIRAL_NAIVE_KEY_TABLE`` and ``ORCAPOD_SPIRAL_ZONED_KEY_TABLE``.
 Set ``ORCAPOD_SPIRAL_DATE_KEY_TABLE`` for the pre-provisioned date fixture.
@@ -20,6 +21,7 @@ import pyarrow as pa
 import pytest
 
 from orcapod import col
+from orcapod.databases.spiraldb_keyed.connector import _open_keyed_table, sp
 from orcapod.sources import SpiralDBTableSource
 from orcapod.types import Condition
 
@@ -46,14 +48,7 @@ _KEYS = pa.schema(
 @pytest.fixture(scope="module")
 def seeded_table() -> Iterator[Any]:
     """Write boundary rows and remove only those keys after the test."""
-    import spiral as sp
-
-    if not _TABLE:
-        pytest.skip("Set ORCAPOD_SPIRAL_KEY_RANGES_TABLE to an empty throwaway table")
-    client = sp.Client()
-    table = client.project(_PROJECT).create_keyed_table(
-        "default", _TABLE, _KEYS, exist_ok=True
-    )
+    client, table = _preprovisioned_table(_TABLE, "ORCAPOD_SPIRAL_KEY_RANGES_TABLE")
     keys = pa.Table.from_pylist(
         [
             dict(zip(_KEYS.names, key, strict=True))
@@ -68,6 +63,18 @@ def seeded_table() -> Iterator[Any]:
     )
     with _seed(client, _TABLE, table, keys) as seeded:
         yield seeded
+
+
+def _preprovisioned_table(name: str, variable: str) -> tuple[Any, Any]:
+    """Open an existing fixture or skip if it has not been provisioned."""
+    reason = f"Set {variable} to an empty, pre-provisioned legacy keyed table"
+    if not name:
+        pytest.skip(reason)
+    client = sp.Client()
+    table = _open_keyed_table(client, _PROJECT, "default", name)
+    if table is None:
+        pytest.skip(f"Configured fixture is absent. {reason}")
+    return client, table
 
 
 @contextmanager
@@ -183,16 +190,11 @@ def _assert_live_range(
 def test_live_microsecond_timestamp_prefix_and_bounds(
     zoned: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import spiral as sp
-
     variable = (
         "ORCAPOD_SPIRAL_ZONED_KEY_TABLE" if zoned else "ORCAPOD_SPIRAL_NAIVE_KEY_TABLE"
     )
     name = os.environ.get(variable, "")
-    if not name:
-        pytest.skip(f"Set {variable} to an empty timestamp-keyed throwaway table")
-    client = sp.Client()
-    table = client.keyed_table(_PROJECT, "default", name)
+    client, table = _preprovisioned_table(name, variable)
     schema = table.schema()
     values = {
         "region": "x",
@@ -236,15 +238,8 @@ def test_live_microsecond_timestamp_prefix_and_bounds(
 def test_live_date_key_ranges_preserve_non_midnight_values(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import spiral as sp
-
     name = os.environ.get("ORCAPOD_SPIRAL_DATE_KEY_TABLE", "")
-    if not name:
-        pytest.skip(
-            "Set ORCAPOD_SPIRAL_DATE_KEY_TABLE to an empty date-keyed throwaway"
-        )
-    client = sp.Client()
-    table = client.keyed_table(_PROJECT, "default", name)
+    client, table = _preprovisioned_table(name, "ORCAPOD_SPIRAL_DATE_KEY_TABLE")
     schema = table.schema()
     key_schema = pa.schema([schema.field(key) for key in table.key_columns])
     rows = [
