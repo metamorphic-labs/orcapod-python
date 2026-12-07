@@ -2218,6 +2218,7 @@ def pipeline_batch() -> dict[str, Any]:
 
 @case("pipeline", "explode_index", provisional=(EXPLODE_NAME,))
 def pipeline_explode_index() -> dict[str, Any]:
+    """Pin indexed expansion and its scalar-token suffixes."""
     from orcapod.sources import ArrowTableSource
 
     source = ArrowTableSource(
@@ -2242,6 +2243,7 @@ def pipeline_explode_index() -> dict[str, Any]:
 
 @case("pipeline", "explode_tag", provisional=("Batch", EXPLODE_NAME))
 def pipeline_explode_tag() -> dict[str, Any]:
+    """Pin batched tag expansion and its member-token projection."""
     from orcapod.sources import ArrowTableSource
 
     source = ArrowTableSource(

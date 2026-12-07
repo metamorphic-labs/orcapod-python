@@ -25,7 +25,7 @@ from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.core.streams.base import typed_zero_row_table
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.errors import ExplodeRepeatedTagWarning, InputValidationError
-from orcapod.operators import Batch, Explode, Index, Rejoin
+from orcapod.operators import Batch, Explode, GroupBy, Index, Rejoin
 from orcapod.pipeline import PipelineJob
 from orcapod.protocols.core_protocols import DataProtocol, StreamProtocol, TagProtocol
 from orcapod.sources import ArrowTableSource, DeltaTableSource
@@ -76,9 +76,9 @@ def test_expanding_one_parent_preserves_arrow_fields_and_list_order() -> None:
     assert table[token].to_pylist() == [
         f"{parent}[{i}]" for parent in parents for i in range(2)
     ]
-    assert op.output_schema(stream, all_info=True) == actual.output_schema(
-        all_info=True
-    )
+    assert op.output_schema(
+        stream, columns={"system_tags": True}
+    ) == actual.output_schema(columns={"system_tags": True})
     assert ordered_rows_fingerprint(async_rows(op, stream)) == ordered_rows_fingerprint(
         list(actual.iter_data())
     )
@@ -157,6 +157,47 @@ def test_schema_prediction_does_not_read_input_values(
     predicted = op(stream).output_schema()
     assert predicted[0]["part"] is int
     assert predicted[1]["first"] is int
+
+
+@pytest.mark.parametrize("aggregation", ["batch", "group_by"])
+def test_schema_prediction_projects_aggregated_source_info(aggregation: str) -> None:
+    source = ArrowTableSource(
+        pa.table(
+            {"group": ["a", "a"], "site": [1, 2], "score": [9, 8], "weight": [2, 4]}
+        ),
+        tag_columns=["group", "site"],
+        tag_only_columns=True,
+    )
+    stream = (
+        Batch(2)(source) if aggregation == "batch" else GroupBy(by=["group"])(source)
+    )
+    op = Explode("weight", "score", index_tag="part")
+    config = {"source": True}
+    actual = op.static_process(stream)
+    assert op.output_schema(stream) == actual.output_schema()
+    predicted_tags, predicted_data = op(stream).output_schema(columns=config)
+    executed_tags, executed_data = actual.output_schema(columns=config)
+    assert predicted_tags == executed_tags
+    assert {
+        name: kind
+        for name, kind in predicted_data.items()
+        if not name.startswith(constants.SOURCE_PREFIX)
+    } == executed_data
+
+    token_names = [constants.SOURCE_PREFIX + name for name in ("score", "weight")]
+    table = actual.as_table(columns=config)
+    assert table.num_rows == 2
+    expected_fields = [pa.field(name, pa.large_string()) for name in token_names]
+    assert [table.schema.field(name) for name in token_names] == expected_fields
+    empty = typed_zero_row_table(op(stream))
+    assert empty is not None and empty.num_rows == 0
+    assert [empty.schema.field(name) for name in token_names] == expected_fields
+
+    executed_tokens = get_default_type_converter().arrow_schema_to_python_schema(
+        pa.schema(table.schema.field(name) for name in token_names)
+    )
+    for prediction in (predicted_data, op(stream).output_schema(all_info=True)[1]):
+        assert {name: prediction.get(name) for name in token_names} == executed_tokens
 
 
 def test_misaligned_list_tokens_are_refused() -> None:
@@ -480,6 +521,9 @@ def test_missing_scalar_source_info_matches_index(token: str | None) -> None:
     indexed_rows = [value for index in indexes for value in row_tokens(index)]
     assert indexed_sync == indexed_rows == [None, None]
     expanded = op(stream)
+    assert expanded.output_schema(columns={"source": True})[1][token_field.name] == (
+        str | None
+    )
     assert tokens(expanded.as_table(columns={"source": True})) == indexed_sync
     assert row_tokens(op) == indexed_rows
     for sizes in (None, (1,)):
@@ -561,7 +605,8 @@ def test_list_token_and_tag_role(source_role: str) -> None:
     ):
         token = constants.SOURCE_PREFIX + name
         assert table[token].to_pylist() == original[token].to_pylist()
-    assert op.output_schema(batch, all_info=True) == out.output_schema(all_info=True)
+    config = {"system_tags": True}
+    assert op.output_schema(batch, columns=config) == out.output_schema(columns=config)
     assert ordered_rows_fingerprint(async_rows(op, batch)) == ordered_rows_fingerprint(
         list(out.iter_data())
     )
@@ -680,6 +725,9 @@ def test_nested_logical_values_keep_the_inner_source_info_list() -> None:
     expected_tokens = [["token-a", "token-b"], []]
     assert table.schema.field("paths").type == inner
     assert table.schema.field(token_name).type == token_type
+    assert expanded.output_schema(columns={"source": True})[1][token_name] == (
+        list[str] | None
+    )
     assert table[token_name].to_pylist() == expected_tokens
     rows = async_rows(op, stream)
     assert [data["paths"] for _, data in rows] == [[Path("a"), Path("b")], []]

@@ -77,6 +77,13 @@ def _flatten(column: pa.Array[Any]) -> pa.Array[Any]:
     return cast("pa.Array[Any]", pc.list_flatten(column))
 
 
+def _projected_source_field(name: str, kind: pa.DataType) -> pa.Field[Any]:
+    """Declare the token field after projecting one element from its parent."""
+    if isinstance(kind, (pa.ListType, pa.LargeListType, pa.FixedSizeListType)):
+        kind = kind.value_type
+    return arrow_utils.source_info_field(name, kind)
+
+
 class Explode(UnaryOperator):
     """Expand list columns in parallel, with one row for each element position.
 
@@ -308,9 +315,36 @@ class Explode(UnaryOperator):
                     for name, kind in system_tags.items()
                 }
             )
-        return Schema(user_tags), Schema(
-            {name: projected.get(name, kind) for name, kind in data.items()}
-        )
+        output_data = {name: projected.get(name, kind) for name, kind in data.items()}
+        if ColumnConfig.handle_config(columns, all_info=all_info).source:
+            prefix = constants.SOURCE_PREFIX
+            source_fields = {
+                field.name: field for field in schema if field.name.startswith(prefix)
+            }
+            # Streams without a typed zero-row table can still declare token types.
+            declared_sources = {
+                name: kind
+                for name, kind in data.items()
+                if name.startswith(prefix) and name not in source_fields
+            }
+            if declared_sources:
+                source_fields.update(
+                    (field.name, field)
+                    for field in schema_utils.declared_arrow_schema(
+                        declared_sources, converter
+                    )
+                )
+            output_data.update(
+                converter.arrow_schema_to_python_schema(
+                    pa.schema(
+                        _projected_source_field(name, field.type)
+                        if name.removeprefix(prefix) in projection
+                        else field
+                        for name, field in source_fields.items()
+                    )
+                )
+            )
+        return Schema(user_tags), Schema(output_data)
 
     def _parent_lengths(
         self,
@@ -424,8 +458,8 @@ class Explode(UnaryOperator):
                     ],
                     type=token.type,
                 )
-            token_name = constants.SOURCE_PREFIX + name
-            yield arrow_utils.source_info_field(token_name, expanded.type), expanded
+            field = _projected_source_field(constants.SOURCE_PREFIX + name, token.type)
+            yield field, expanded
 
     @override
     def unary_static_process(self, stream: StreamProtocol) -> StreamProtocol:
