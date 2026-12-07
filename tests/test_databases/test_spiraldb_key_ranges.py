@@ -1,10 +1,4 @@
-"""Key ranges sent to a SpiralDB scan beside its filter (ITL-1775).
-
-``key_range_plan`` decides, from a where clause's terms, the key range a scan reads: only
-when the terms on the key columns are equalities of a key prefix, optionally followed by
-a range on the next key column. Every other shape reads with the filter alone. The rows a
-read returns never change: the filter still applies every term.
-"""
+"""Key ranges sent to a SpiralDB scan beside its filter (ITL-1775)."""
 
 from __future__ import annotations
 
@@ -18,10 +12,14 @@ import pytest
 
 from orcapod.databases import SpiralDBKeyedConnector
 from orcapod.databases.spiraldb_keyed import connector as connector_module
-from orcapod.databases.spiraldb_keyed.connector import KeyRangePlan, key_range_plan
+from orcapod.databases.spiraldb_keyed.connector import (
+    _KeyRangePlan,
+    _key_range_plan,
+    _ScanTerm,
+)
 from orcapod.sources import SpiralDBTableSource
 from orcapod.types import Condition
-from orcapod.types.condition import FieldPath, Term, col
+from orcapod.types.condition import Term, col
 from tests.test_databases import fake_spiral_sdk as fake
 
 _UTC = dt.timezone.utc
@@ -32,31 +30,43 @@ _TYPES: dict[str, pa.DataType] = {
     "b": pa.int64(),
     "t": pa.timestamp("us"),
     "tz": pa.timestamp("us", tz="UTC"),
+    "seconds": pa.timestamp("s"),
+    "millis": pa.timestamp("ms"),
+    "ns": pa.timestamp("ns"),
     "d": pa.date32(),
+    "d64": pa.date64(),
     "u": pa.uint64(),
+    "h": pa.float16(),
+    "f32": pa.float32(),
     "f": pa.float64(),
     "bin": pa.binary(),
     "v": pa.int64(),
 }
 
 
-def _terms(*conditions: Any, **columns: Any) -> list[Any]:
-    return list(Condition.of(*conditions, **columns).root.children)
+def _terms(*conditions: Any, **columns: Any) -> list[_ScanTerm]:
+    terms = []
+    for node in Condition.of(*conditions, **columns).root.children:
+        assert isinstance(node, Term)
+        terms.append(
+            _ScanTerm(node.path.column, node.operator, (node.value,), (node.value,))
+        )
+    return terms
 
 
 def _plan(*conditions: Any, keys: list[str] = _KEYS, **columns: Any) -> Any:
-    return key_range_plan(_terms(*conditions, **columns), keys, _TYPES)
+    return _key_range_plan(_terms(*conditions, **columns), keys, pa.schema(_TYPES))
 
 
-def _shape(plan: KeyRangePlan | None) -> Any:
+def _shape(plan: _KeyRangePlan | None) -> Any:
     """The plan as plain values: prefix ``(column, value)``s and the two bounds."""
     if plan is None:
         return None
 
     def bound(term: Any) -> Any:
-        return None if term is None else (term.path.column, term.operator, term.value)
+        return None if term is None else (term.column, term.operator, term.values[0])
 
-    prefix = tuple((t.path.column, t.value) for t in plan.prefix)
+    prefix = tuple((t.column, t.values[0]) for t in plan.prefix)
     return prefix, bound(plan.lower), bound(plan.upper)
 
 
@@ -146,12 +156,54 @@ def test_an_unsigned_range_after_a_prefix() -> None:
     )
 
 
+@pytest.mark.parametrize("kind", [pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64()])
+def test_unsigned_widths_can_supply_equalities_and_integer_bounds(
+    kind: pa.DataType,
+) -> None:
+    maximum = 2**kind.bit_width - 1
+    schema = pa.schema({"partition": kind, "tick": kind})
+    keys = schema.names
+    plan = _key_range_plan(
+        _terms(col("tick") > 0, col("tick") <= maximum, partition=maximum),
+        keys,
+        schema,
+    )
+    assert _shape(plan) == (
+        (("partition", maximum),),
+        ("tick", ">", 0),
+        ("tick", "<=", maximum),
+    )
+    assert (
+        _key_range_plan(
+            _terms(col("tick") >= maximum, col("tick") < 0, partition=maximum),
+            keys,
+            schema,
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("kind", ["t", "tz"])
+def test_microsecond_timestamp_prefix_and_range_plan(kind: str) -> None:
+    value = _T0.replace(tzinfo=_UTC) if kind == "tz" else _T0
+    assert _shape(_plan(col("u") > 2**63, {kind: value}, keys=[kind, "u"])) == (
+        ((kind, value),),
+        ("u", ">", 2**63),
+        None,
+    )
+    assert _shape(_plan(col(kind) <= value, a="x", keys=["a", kind])) == (
+        (("a", "x"),),
+        None,
+        (kind, "<=", value),
+    )
+
+
 # ------------------------------------------------------------- shapes with no key range
 
 
 def test_no_term_on_a_key_column() -> None:
     assert _plan(v=1) is None
-    assert key_range_plan([], _KEYS, _TYPES) is None
+    assert _key_range_plan([], _KEYS, pa.schema(_TYPES)) is None
 
 
 def test_a_gap_in_the_key_prefix() -> None:
@@ -200,9 +252,10 @@ def test_an_empty_timestamp_range() -> None:
     ("keys", "where"),
     [
         (["f", "a"], {"f": 0.5}),
-        (["bin", "a"], {"bin": b"q"}),
+        (["f32", "a"], {"f32": 0.5}),
+        (["h", "a"], {"h": 0.5}),
     ],
-    ids=["float key", "binary key"],
+    ids=["float64", "float32", "float16"],
 )
 def test_a_key_equality_of_an_unconfirmed_type(
     keys: list[str], where: dict[str, Any]
@@ -212,19 +265,41 @@ def test_a_key_equality_of_an_unconfirmed_type(
 
 @pytest.mark.parametrize(
     ("column", "low"),
-    [("d", dt.date(2026, 1, 2)), ("t", _T0), ("tz", _T0.replace(tzinfo=_UTC))],
-    ids=["date", "unzoned timestamp", "zoned timestamp"],
+    [
+        ("d", dt.date(2026, 1, 2)),
+        ("d64", dt.date(2026, 1, 2)),
+    ],
+    ids=["date32", "date64"],
 )
-def test_a_key_column_spiral_sdk_cannot_create(column: str, low: Any) -> None:
-    # No live table could confirm their key order: the filter alone.
-    assert _plan(col(column) >= low, a="x", keys=["a", column]) is None
-    assert _plan({column: low}, keys=[column, "a"]) is None
+def test_date_keys_can_supply_prefix_equalities_and_bounds(
+    column: str, low: Any
+) -> None:
+    assert _shape(_plan(col(column) >= low, a="x", keys=["a", column])) == (
+        (("a", "x"),),
+        (column, ">=", low),
+        None,
+    )
+    assert _shape(_plan({column: low}, keys=[column, "a"])) == (
+        ((column, low),),
+        None,
+        None,
+    )
+
+
+@pytest.mark.parametrize("column", ["seconds", "millis", "ns"])
+def test_an_unverified_timestamp_unit_uses_the_filter_alone(column: str) -> None:
+    assert _plan(col(column) >= _T0, a="x", keys=["a", column]) is None
+    assert _plan({column: _T0}, keys=[column, "a"]) is None
+    membership = _ScanTerm(column, "is_in", (_T0,), (_T0,))
+    assert connector_module._key_point_ranges(
+        [membership], [column, "a"], pa.schema(_TYPES)
+    ) == (None, set())
 
 
 def test_a_range_on_a_string_key_column() -> None:
     # A string range is not a restriction a source takes, and never a key range.
-    terms = [Term(FieldPath("a"), ">", "m")]
-    assert key_range_plan(terms, _KEYS, _TYPES) is None
+    terms = [_ScanTerm("a", ">", ("m",), ("m",))]
+    assert _key_range_plan(terms, _KEYS, pa.schema(_TYPES)) is None
 
 
 # ------------------------------------------------------------------ what the scan is sent
@@ -278,7 +353,7 @@ def _expected(where: Condition) -> list[Any]:
     """The rows the filter alone selects, in key order."""
     fake.scan_log.clear()
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(connector_module, "key_range_plan", lambda *_: None)
+        patch.setattr(connector_module, "_key_range_plan", lambda *_: None)
         batches = SpiralDBKeyedConnector("p").scan_batches("keyed", where=where)
         found = [v for b in batches for v in b.column("v").to_pylist()]
     assert fake.scan_log[-1].key_ranges is None
@@ -317,6 +392,25 @@ def _bounds(key_range: Any) -> Any:
             Condition.of(col("v") > 10, a="y"),
             ((("y",), True), (("y",), True)),
         ),
+        (
+            Condition.of(
+                col("t") >= _T0 + dt.timedelta(seconds=1),
+                col("t") < _T0 + dt.timedelta(seconds=2),
+                a="x",
+                b=2,
+            ),
+            (
+                (("x", 2, 1_767_225_601_000_000), True),
+                (("x", 2, 1_767_225_602_000_000), False),
+            ),
+        ),
+        (
+            Condition.of(a="xa", b=-1, t=_T0 + dt.timedelta(seconds=2)),
+            (
+                (("xa", -1, 1_767_225_602_000_000), True),
+                (("xa", -1, 1_767_225_602_000_000), True),
+            ),
+        ),
     ],
     ids=[
         "prefix",
@@ -326,6 +420,8 @@ def _bounds(key_range: Any) -> Any:
         "upper excluded",
         "upper included",
         "with a non-key term",
+        "timestamp window",
+        "timestamp equality",
     ],
 )
 def test_the_scan_is_sent_the_key_range_and_reads_the_same_rows(
@@ -345,13 +441,6 @@ def test_the_scan_is_sent_the_key_range_and_reads_the_same_rows(
         Condition.of(col("b") > 0, a="x", b=1),
         Condition.of(v=3),
         Condition.of(Condition.of(a="x"), Condition.of(a="y")),
-        Condition.of(
-            col("t") >= _T0 + dt.timedelta(seconds=1),
-            col("t") < _T0 + dt.timedelta(seconds=2),
-            a="x",
-            b=2,
-        ),
-        Condition.of(a="xa", b=-1, t=_T0 + dt.timedelta(seconds=2)),
     ],
     ids=[
         "no first column",
@@ -360,8 +449,6 @@ def test_the_scan_is_sent_the_key_range_and_reads_the_same_rows(
         "equality and range",
         "no key column",
         "two equalities",
-        "timestamp window",
-        "timestamp equality",
     ],
 )
 def test_the_scan_is_sent_no_key_range(project: Any, where: Condition) -> None:
@@ -377,7 +464,7 @@ def test_a_source_reads_the_same_rows_sync_and_async(project: Any) -> None:
     )
     fake.scan_log.clear()
     table = source.as_table()
-    assert fake.scan_log[-1].key_ranges is None
+    assert fake.scan_log[-1].key_ranges is not None
     assert table.column("v").to_pylist() == _expected(source.condition)
 
     async def rows() -> list[Any]:
@@ -386,3 +473,116 @@ def test_a_source_reads_the_same_rows_sync_and_async(project: Any) -> None:
     sync = [d.as_dict()["v"] for _, d in source.iter_data()]
     assert sync == table.column("v").to_pylist()
     assert asyncio.run(rows()) == sync
+
+
+def test_integer_prefix_bounds_keep_the_filter_and_apply_before_head(
+    project: Any,
+) -> None:
+    rows = pa.table(
+        {
+            "stream": pa.array([-2, -2, -2, -2, -1], pa.int64()),
+            "epoch": pa.array([9, 9, 9, 10, 9], pa.int64()),
+            "tick": pa.array([-3, -2, 0, -2, -2], pa.int64()),
+            "payload": [0, 1, 2, 3, 4],
+        }
+    )
+    names = ["stream", "epoch", "tick"]
+    project.create_table(
+        "default.ticks", key_schema=[rows.schema.field(name) for name in names]
+    ).write(rows)
+    source = SpiralDBTableSource("p", "ticks", tag_only_columns=True)
+    restricted = source.where(
+        col("tick") > -3, col("payload") < 2, col("tick") <= 0, epoch=9, stream=-2
+    )
+
+    fake.scan_log.clear()
+    assert restricted.head(10).as_table()["payload"].to_pylist() == [1]
+    (scan,) = fake.scan_log
+    assert scan.key_ranges is not None
+    assert [_bounds(r) for r in scan.key_ranges] == [
+        (((-2, 9, -3), False), ((-2, 9, 0), True))
+    ]
+    assert scan.filter is not None
+    assert scan.filter.equalities == [("epoch", 9), ("stream", -2)]
+    assert source.output_schema()[0]["epoch"] == int | None
+    with pytest.raises(TypeError, match="holds int64"):
+        source.where(epoch=_T0)
+
+
+@pytest.mark.parametrize("kind", [pa.binary(), pa.large_binary()])
+def test_binary_and_boolean_key_prefixes_narrow_an_integer_range(
+    project: Any, kind: pa.DataType
+) -> None:
+    rows = pa.table(
+        {
+            "partition": pa.array([b"x", b"x", b"x", b"xa"], kind),
+            "active": [False, True, True, True],
+            "tick": [-1, -1, 0, -1],
+            "payload": [0, 1, 2, 3],
+        }
+    )
+    names = ["partition", "active", "tick"]
+    project.create_table(
+        "default.flags", key_schema=[rows.schema.field(name) for name in names]
+    ).write(rows)
+    source = SpiralDBTableSource(
+        "p", "flags", record_id_columns=("payload",), tag_only_columns=True
+    )
+    restricted = source.where(col("tick") < 0, active=True, partition=b"x")
+
+    fake.scan_log.clear()
+    assert restricted.as_table()["payload"].to_pylist() == [1]
+    (scan,) = fake.scan_log
+    assert scan.key_ranges is not None
+    assert [_bounds(r) for r in scan.key_ranges] == [
+        (((b"x", True), True), ((b"x", True, 0), False))
+    ]
+    assert scan.filter is not None
+
+
+@pytest.mark.parametrize("zone", [None, "UTC"], ids=["naive", "zoned"])
+def test_timestamp_prefix_uses_the_filter_literal_count(
+    project: Any, zone: str | None
+) -> None:
+    kind = pa.timestamp("us", tz="UTC") if zone else pa.timestamp("us")
+    max_tick = 2**64 - 1
+    rows = pa.table(
+        {
+            "region": ["x"] * 4,
+            "opened": pa.array([-2, -1, -1, -1], pa.int64()).view(kind),
+            "shard": pa.array([7] * 4, pa.uint32()),
+            "tick": pa.array([max_tick, 0, 1, max_tick], pa.uint64()),
+            "payload": [0, 1, 2, 3],
+        }
+    )
+    names = ["region", "opened", "shard", "tick"]
+    project.create_table(
+        "default.timestamp_keys",
+        key_schema=[rows.schema.field(name) for name in names],
+    ).write(rows)
+    source = SpiralDBTableSource("p", "timestamp_keys", tag_only_columns=True)
+    naive = dt.datetime(1969, 12, 31, 23, 59, 59, 999_999)
+    offset = dt.timezone(dt.timedelta(hours=5, minutes=30))
+    aware = naive.replace(tzinfo=_UTC).astimezone(offset)
+    opened = aware if zone else naive
+    restricted = source.where(
+        col("tick") > 0, col("tick") <= max_tick, shard=7, opened=opened, region="x"
+    )
+
+    fake.scan_log.clear()
+    assert restricted.head(10).as_table()["payload"].to_pylist() == [2, 3]
+    assert restricted.as_table()["payload"].to_pylist() == [2, 3]
+    for scan in fake.scan_log:
+        assert scan.key_ranges is not None
+        assert [_bounds(r) for r in scan.key_ranges] == [
+            ((("x", -1, 7, 0), False), (("x", -1, 7, max_tick), True))
+        ]
+        assert scan.filter is not None
+        (_, timestamp_literal, _), *_ = [
+            term for term in scan.filter.terms if term[0] == "opened"
+        ]
+        assert timestamp_literal.type == kind
+        assert timestamp_literal.value == -1
+    assert source.output_schema()[0]["opened"] == dt.datetime | None
+    with pytest.raises(TypeError, match="datetime"):
+        source.where(opened=naive if zone else aware)

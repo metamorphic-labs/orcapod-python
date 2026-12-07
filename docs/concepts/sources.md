@@ -777,14 +777,12 @@ converted, rounded or clamped. Ranges of strings, binary values, booleans and ot
 unsupported types are refused. The source also refuses null tests, `!=`, comparisons
 between columns, `|` and negation of a comparison.
 
-How much of the table SpiralDB reads depends on the key columns. When the conditions fix
-the first key columns by equality, in key order, optionally followed by a range on the next
-key column (and name no later key column), the source also sends SpiralDB that part of the
-key as a key range, and only that part of the table is read. Any other condition (for
-example one with no condition on the first key column) reads through the whole table,
-keeping the matching rows. Either way the rows are the same. A key range is sent only for
-string and integer key columns. Conditions on timestamp, date and other key types use
-the filter alone until their key order can be verified.
+SpiralDB can use a key range to narrow a scan before applying its filter. A restriction
+can fix a leading key prefix by equality, add a range on the next key column, or range
+over the first key column directly. Equality bounds support string, binary, boolean,
+integer, date and microsecond timestamp keys. Range bounds support integers, dates and
+microsecond timestamps. A gap or a condition on a later key column prevents this
+optimization. Timestamps in other units still use scan filters.
 
 Use `filter` for float ranges. Orcapod evaluates `filter` after the read, treating `0.0` and
 `-0.0` as equal and all NaNs as one value ordered after every number. `where` pushes the

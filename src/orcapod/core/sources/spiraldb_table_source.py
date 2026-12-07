@@ -632,7 +632,8 @@ class SpiralDBTableSource(RootSource):
         Membership uses the equality rules for each value. None and empty sets are
         refused. Order and duplicates have no effect. A leading key or a later key
         with every preceding key fixed by equality uses exact point ranges at every
-        list size, unless a key in the prefix is floating-point. Other memberships
+        list size when the participating keys are strings, binary values, booleans,
+        integers, dates or microsecond timestamps. Other memberships
         use a balanced OR of equalities when the SDK supports the literals and the
         scan has room in its shared budget of up to 512 membership equalities.
         Larger memberships or unsupported literals are checked locally before

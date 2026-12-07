@@ -681,8 +681,8 @@ def _scan_terms(where: Condition | None, schema: pa.Schema) -> list[_ScanTerm]:
     return terms
 
 
-class KeyRangePlan(NamedTuple):
-    """The key range a scan's condition fixes (``key_range_plan``).
+class _KeyRangePlan(NamedTuple):
+    """The key interval fixed by a scan's equalities and bounds.
 
     Attributes:
         prefix: The equalities of the leading key columns, in key order.
@@ -690,71 +690,79 @@ class KeyRangePlan(NamedTuple):
         upper: The ``<`` or ``<=`` term of the next key column, if any.
     """
 
-    prefix: tuple[Term, ...]
-    lower: Term | None
-    upper: Term | None
+    prefix: tuple[_ScanTerm, ...]
+    lower: _ScanTerm | None
+    upper: _ScanTerm | None
 
 
-def _is_key_bound_type(arrow_type: pa.DataType) -> bool:
-    """Return whether an integer key column may supply an ordered bound."""
-    return pa.types.is_integer(arrow_type)
-
-
-def _is_key_equality_type(arrow_type: pa.DataType) -> bool:
-    """Return whether an equality of a key column of ``arrow_type`` may enter a key
-    bound: a ``_is_key_bound_type`` or a string."""
+def _is_key_range_type(arrow_type: pa.DataType) -> bool:
+    """Return whether a stored type can supply ordered SDK key bounds."""
     return (
-        pa.types.is_string(arrow_type)
-        or pa.types.is_large_string(arrow_type)
-        or _is_key_bound_type(arrow_type)
+        pa.types.is_integer(arrow_type)
+        or pa.types.is_date(arrow_type)
+        or (isinstance(arrow_type, pa.TimestampType) and arrow_type.unit == "us")
     )
 
 
-def key_range_plan(
-    terms: list[Term], key_columns: list[str], column_types: Mapping[str, pa.DataType]
-) -> KeyRangePlan | None:
+def _is_key_equality_type(arrow_type: pa.DataType) -> bool:
+    """Return whether a key type has verified equality in SDK bounds."""
+    return (
+        pa.types.is_string(arrow_type)
+        or pa.types.is_large_string(arrow_type)
+        or pa.types.is_binary(arrow_type)
+        or pa.types.is_large_binary(arrow_type)
+        or pa.types.is_boolean(arrow_type)
+        or _is_key_range_type(arrow_type)
+    )
+
+
+def _key_range_plan(
+    terms: Sequence[_ScanTerm], key_columns: Sequence[str], schema: pa.Schema
+) -> _KeyRangePlan | None:
     """Decide the key range a scan may send beside its filter, or ``None`` for none.
 
     A key range is planned only when the terms on the key columns are exactly, in key
     order, equalities of a prefix of the key columns (one per column), optionally
     followed by a range on the next key column (at most one lower and one upper bound,
     not empty), and no term names a later key column. Every column of the prefix holds a
-    string or an integer, and the range column holds an integer. Timestamps, dates and
-    other key types use the filter alone until their key order can be verified.
+    verified type, and the range column holds an integer, date or microsecond
+    timestamp. Other key types use the filter alone.
     Any other shape (a gap in the prefix, a key column with an equality and a
     range, two bounds on one side, an empty range, a term on a key column after the
     range, another type) plans none. Terms on other columns do not matter: the filter
     still applies every term, so the key range only narrows what is read.
 
     Args:
-        terms: The scan's terms (``_scan_terms``), each a plain column equal to, or
-            ordered against, a value.
+        terms: The scan's validated terms and encoded literals.
         key_columns: The table's key columns in key order.
-        column_types: The type of each column as SpiralDB stores it.
+        schema: The stored schema of the snapshot.
 
     Returns:
         The plan, or ``None`` when the scan sends the filter alone.
     """
-    by_column: dict[str, list[Term]] = {}
+    by_column: dict[str, list[_ScanTerm]] = {}
     for term in terms:
-        by_column.setdefault(term.path.column, []).append(term)
-    prefix: list[Term] = []
-    lower: Term | None = None
-    upper: Term | None = None
+        by_column.setdefault(term.column, []).append(term)
+    prefix: list[_ScanTerm] = []
+    lower: _ScanTerm | None = None
+    upper: _ScanTerm | None = None
     covered = 0  # the key columns the plan accounts for
     for column in key_columns:
         on_column = by_column.get(column, [])
         if not on_column:
             break
-        arrow_type = column_types[column]
-        equalities = [t for t in on_column if t.operator == EQUALS]
-        if equalities:
-            if len(on_column) > 1 or not _is_key_equality_type(arrow_type):
+        arrow_type = schema.field(column).type
+        if len(on_column) == 1 and on_column[0].operator == EQUALS:
+            equality = on_column[0]
+            if not _is_key_equality_type(arrow_type) or equality.literals[0] is None:
                 return None
-            prefix.append(equalities[0])
+            prefix.append(equality)
             covered += 1
             continue
-        if not _is_key_bound_type(arrow_type):
+        if not _is_key_range_type(arrow_type) or any(
+            term.operator not in _COMPARE or term.literals[0] is None
+            for term in on_column
+        ):
             return None
         lowers = [t for t in on_column if t.operator in (">", ">=")]
         uppers = [t for t in on_column if t.operator in ("<", "<=")]
@@ -763,8 +771,8 @@ def key_range_plan(
         lower = lowers[0] if lowers else None
         upper = uppers[0] if uppers else None
         if lower is not None and upper is not None:
-            low = cast("int", lower.value)
-            high = cast("int", upper.value)
+            low = _physical_key_value(lower.values[0], arrow_type)
+            high = _physical_key_value(upper.values[0], arrow_type)
             if low > high or (
                 low == high and (lower.operator == ">" or upper.operator == "<")
             ):
@@ -775,10 +783,10 @@ def key_range_plan(
         return None
     if not prefix and lower is None and upper is None:
         return None
-    return KeyRangePlan(tuple(prefix), lower, upper)
+    return _KeyRangePlan(tuple(prefix), lower, upper)
 
 
-def _key_range(plan: KeyRangePlan, column_types: Mapping[str, pa.DataType]) -> Any:  # pyright: ignore[reportExplicitAny]  # an SDK key range, untyped
+def _key_range(plan: _KeyRangePlan) -> sp.KeyRange:
     """Return the SDK's key range of ``plan``.
 
     A bound of SpiralDB compares a key by as many leading columns as the bound holds,
@@ -786,24 +794,20 @@ def _key_range(plan: KeyRangePlan, column_types: Mapping[str, pa.DataType]) -> A
     the prefix and a range value takes or leaves every key that starts with both.
 
     Args:
-        plan: A plan of ``key_range_plan``.
-        column_types: The type of each column as SpiralDB stores it.
+        plan: A plan of ``_key_range_plan``.
     """
 
-    def literal(term: Term) -> Any:  # pyright: ignore[reportExplicitAny]  # an SDK expression
-        return _literal(term.value, column_types[term.path.column])
-
-    prefix = tuple(literal(term) for term in plan.prefix)
+    prefix = tuple(term.literals[0] for term in plan.prefix)
     whole = sp.KeyBound(prefix, inclusive=True) if prefix else None
     start = whole
     if plan.lower is not None:
         start = sp.KeyBound(
-            (*prefix, literal(plan.lower)), inclusive=plan.lower.operator == ">="
+            (*prefix, plan.lower.literals[0]), inclusive=plan.lower.operator == ">="
         )
     end = whole
     if plan.upper is not None:
         end = sp.KeyBound(
-            (*prefix, literal(plan.upper)), inclusive=plan.upper.operator == "<="
+            (*prefix, plan.upper.literals[0]), inclusive=plan.upper.operator == "<="
         )
     return sp.KeyRange(start, end)
 
@@ -859,9 +863,7 @@ def _key_point_ranges(
     prefix: list[Any] = []
     for column in key_columns:
         kind = schema.field(column).type
-        # The float equality rule distinguishes the signs of zero. Key-bound
-        # behavior has not been verified for float fields, including in a prefix.
-        if pa.types.is_floating(kind):
+        if not _is_key_equality_type(kind):
             break
         equality = equalities.get(column)
         literal = equality.literals[0] if equality is not None else None
@@ -1105,14 +1107,10 @@ class SpiralDBTable:
         key_ranges, handled = _key_point_ranges(terms, key_columns, reading.found)
         if key_ranges == []:
             return
-        if key_ranges is None and where is not None:
-            range_terms = [
-                node for node in where.root.children if isinstance(node, Term)
-            ]
-            column_types = {field.name: field.type for field in reading.found}
-            plan = key_range_plan(range_terms, list(key_columns), column_types)
+        if key_ranges is None:
+            plan = _key_range_plan(terms, key_columns, reading.found)
             if plan is not None:
-                key_ranges = [_key_range(plan, column_types)]
+                key_ranges = [_key_range(plan)]
         terms = [
             term
             for term in terms
