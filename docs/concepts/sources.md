@@ -714,15 +714,17 @@ with `max_rows=None`, but it cannot yet be run through a job on a laptop.
 
 **Looking at a table in a notebook.** A Spiral source shown at the end of a notebook cell
 (its `head()`, see [Looking at data](streams.md#looking-at-data)) reads only its first 10
-rows, in one scan to which the row cap does not apply, so a table of any size can be looked
-at; `head(n)` reads `n`. The preview shows the rows it read in tag order (it asks for
+rows, with no row cap on that read. `head(n)` shows up to `n`. The preview shows the rows
+it read in tag order (it asks for
 `sort_by_tags`, as does `head(columns={"sort_by_tags": True})` or `all_info=True`): the rows
 read, sorted, not the first `n` of the table in tag order. The header line says what is
 shown, for example `SpiralDBTableSource[sensor_reading] — 10 rows read, sorted by tags, of
 about 25,000` (the table's row count, from its keys; above 100,000 rows, or `max_rows` when
 that is smaller, it says `of more than 100,000`), `all 4 rows, sorted
-by tags` when the source reads no more than that, or `10 matching rows read, sorted by tags
-(where sensor_id=106); the table has about 25,000 rows` with `where=`. The unsorted `head()`
+by tags` when the source reads no more than that, or `10 of 120 matching rows read, sorted
+by tags (where sensor_id=106)` with `where=`. A restricted preview counts matching keys
+within the bound when key ranges cover every condition. If a separate count would need
+a residual filter, the preview shows an unknown total. The unsorted `head()`
 says `first 10 rows of about 25,000`. Tag columns come first, and the line above the table
 names them. To see more rows, use `as_df()` with a `limit=` or `where=` source.
 
@@ -776,6 +778,13 @@ column, a microsecond for `timestamp[s]`, a naive `datetime` for a zoned column)
 converted, rounded or clamped. Ranges of strings, binary values, booleans and other
 unsupported types are refused. The source also refuses null tests, `!=`, comparisons
 between columns, `|` and negation of a comparison.
+
+SpiralDB can use a key range to narrow a scan before applying its filter. A restriction
+can fix a leading key prefix by equality, add a range on the next key column, or range
+over the first key column directly. Equality bounds support string, binary, boolean,
+integer, date and microsecond timestamp keys. Range bounds support integers, dates and
+microsecond timestamps. A gap or a condition on a later key column prevents this
+optimization. Timestamps in other units still use scan filters.
 
 Use `filter` for float ranges. Orcapod evaluates `filter` after the read, treating `0.0` and
 `-0.0` as equal and all NaNs as one value ordered after every number. `where` pushes the
