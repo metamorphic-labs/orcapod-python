@@ -155,6 +155,24 @@ def test_recheck_rejects_changed_run(
     assert status in errors[0] and conclusion in errors[0]
 
 
+def test_final_recheck_rejects_rerun_during_later_suite(
+    github: dict[str, list[dict[str, object]]],
+) -> None:
+    """Reject the first suite if it reruns while the last suite is checked."""
+
+    def get_pages(path: str) -> list[dict[str, object]]:
+        if path == jobs(3):
+            github[run_details(1)][0]["run_attempt"] = 2
+        return github[path]
+
+    matches, errors = check_release_ci.check_release_ci(REPOSITORY, SHA, get_pages)
+
+    assert matches == {"run-specification-tests.yml": 2, "run-postgres-tests.yml": 3}
+    assert len(errors) == 1
+    assert "run-tests.yml" in errors[0]
+    assert "run 1 attempt 1: current attempt 2" in errors[0]
+
+
 @pytest.mark.parametrize(
     ("head_sha", "event"),
     [("b" * 40, "push"), (SHA, "pull_request"), (SHA, "merge_group")],

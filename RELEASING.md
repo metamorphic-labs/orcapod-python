@@ -217,6 +217,8 @@ Python 3.11, 3.12, and 3.13, identified by the names `Tests (3.x)`,
 Missing and skipped jobs block validation. Use **Re-run all jobs** if a run needs another
 attempt. The run summary links the qualifying runs, and the test, license, and build jobs
 all use the SHA that validation checked.
+The gate rechecks every accepted run at the end of validation and can only see the state
+GitHub reports at each check, so reruns started after validation are outside its view.
 
 On `main`, `rerun_tests` is off by default and validation leads to the license check and
 build. The summary records when Release reuses the qualifying CI runs without rerunning

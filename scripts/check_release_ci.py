@@ -17,6 +17,7 @@ SUITES = {
     "run-postgres-tests.yml": "PostgreSQL tests",
 }
 PYTHON_VERSIONS = ("3.11", "3.12", "3.13")
+API_ERRORS = (OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError)
 
 
 class Run(TypedDict):
@@ -52,12 +53,23 @@ def records(pages: list[dict[str, object]], key: str) -> Iterator[object]:
         yield from cast("list[object]", page[key])
 
 
+def attempt_failure(get_pages: GetPages, path: str, attempt: int) -> str | None:
+    """Report why the checked attempt is no longer current and successful."""
+    (current,) = get_pages(path)
+    current_attempt = current["run_attempt"]
+    status = current["status"]
+    conclusion = current["conclusion"]
+    if current_attempt == attempt and status == "completed" and conclusion == "success":
+        return None
+    return f"current attempt {current_attempt} has status {status} and conclusion {conclusion}"
+
+
 def check_release_ci(
     repository: str, sha: str, get_pages: GetPages = github_pages
 ) -> tuple[dict[str, int], list[str]]:
     """Find one qualifying run per suite and report every failing suite."""
     actions = f"repos/{repository}/actions"
-    matches: dict[str, int] = {}
+    matches: dict[str, tuple[int, int]] = {}
     errors: list[str] = []
     for workflow, suite in SUITES.items():
         required = [f"{suite} ({version})" for version in PYTHON_VERSIONS]
@@ -91,35 +103,36 @@ def check_release_ci(
                     reason = f"missing successful jobs: {', '.join(missing)}"
                 else:
                     # A new attempt can start while the API still serves the old jobs.
-                    (current,) = get_pages(f"{actions}/runs/{run_id}")
-                    current_attempt = current["run_attempt"]
-                    status = current["status"]
-                    conclusion = current["conclusion"]
-                    if (
-                        current_attempt == attempt
-                        and status == "completed"
-                        and conclusion == "success"
-                    ):
-                        matches[workflow] = run_id
-                        break
-                    reason = (
-                        f"current attempt {current_attempt} has status {status} "
-                        f"and conclusion {conclusion}"
+                    reason = attempt_failure(
+                        get_pages, f"{actions}/runs/{run_id}", attempt
                     )
+                    if reason is None:
+                        matches[workflow] = (run_id, attempt)
+                        break
                 failures.append(f"run {run_id} attempt {attempt}: {reason}")
-        except (
-            OSError,
-            subprocess.CalledProcessError,
-            ValueError,
-            KeyError,
-            TypeError,
-        ):
+        except API_ERRORS:
             failures.append(f"could not verify jobs: {', '.join(required)}")
         if workflow not in matches:
             if not failures:
                 failures.append(f"missing successful jobs: {', '.join(required)}")
             errors.extend(f"{workflow} at {sha}: {failure}" for failure in failures)
-    return matches, errors
+
+    run_ids = {workflow: run_id for workflow, (run_id, _) in matches.items()}
+    if errors:
+        return run_ids, errors
+
+    # An earlier suite can start a new attempt while a later suite is checked.
+    for workflow, (run_id, attempt) in matches.items():
+        try:
+            reason = attempt_failure(get_pages, f"{actions}/runs/{run_id}", attempt)
+        except API_ERRORS:
+            reason = "could not verify current attempt"
+        if reason is not None:
+            del run_ids[workflow]
+            errors.append(
+                f"{workflow} at {sha}: final recheck of run {run_id} attempt {attempt}: {reason}"
+            )
+    return run_ids, errors
 
 
 class Arguments(argparse.Namespace):
