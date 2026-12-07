@@ -717,7 +717,7 @@ def open_table_version(client: Any, table_id: str, version: int) -> Any:  # pyri
     return table  # pyright: ignore[reportAny]
 
 
-def _key_range(key: Sequence[pa.Array[Any]]) -> Any:  # pyright: ignore[reportExplicitAny]  # an SDK object, untyped
+def _full_key_range(key: Sequence[pa.Array[Any]]) -> Any:  # pyright: ignore[reportExplicitAny]  # an SDK object, untyped
     """Return the key range of the one full key ``key``: both bounds that key, inclusive."""
     literals: list[Any] = []
     for array in key:
@@ -744,7 +744,7 @@ def scan_one_key(table: Any, column: str, key: Sequence[pa.Array[Any]]) -> Any: 
         key: One single-element array per primary-key column, in key order, each of
             its column's type as SpiralDB stores it.
     """
-    return table.scan([column], key_ranges=[_key_range(key)])  # pyright: ignore[reportAny]
+    return table.scan([column], key_ranges=[_full_key_range(key)])  # pyright: ignore[reportAny]
 
 
 def scan_keys(
@@ -766,7 +766,7 @@ def scan_keys(
     """
     with _service_call(f"read {len(keys)} keys of table {table.resource_id}"):  # pyright: ignore[reportAny]
         scan = table.scan(  # pyright: ignore[reportAny]
-            list(columns), key_ranges=[_key_range(key) for key in keys]
+            list(columns), key_ranges=[_full_key_range(key) for key in keys]
         )
         return scan.to_table()  # pyright: ignore[reportAny]
 
