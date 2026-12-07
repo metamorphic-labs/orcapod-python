@@ -28,7 +28,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import copy
 from threading import Lock, local
-from typing import TYPE_CHECKING, Any, NamedTuple, cast, overload
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 from weakref import WeakValueDictionary, proxy
 
 import pyarrow as pa
@@ -1106,8 +1106,8 @@ def _intersect_point_members(
 
 def _key_point_ranges(
     terms: Sequence[_ScanTerm], key_columns: Sequence[str], schema: pa.Schema
-) -> tuple[list[sp.KeyRange] | None, set[str], int]:
-    """Return disjoint point ranges, covered memberships, and the equality count.
+) -> tuple[list[sp.KeyRange] | None, set[str]]:
+    """Return disjoint point ranges and the memberships they enforce.
 
     A deeper membership can replace a shallower one only if earlier fields have
     fixed equalities. Those fixed fields must also satisfy any memberships on them.
@@ -1122,10 +1122,9 @@ def _key_point_ranges(
             equalities[term.column] = term
     handled: set[str] = set()
     if not memberships:
-        return None, handled, 0
+        return None, handled
 
     ranges: list[sp.KeyRange] | None = None
-    equality_count = 0
     prefix: list[Any] = []
     for column in key_columns:
         kind = schema.field(column).type
@@ -1143,7 +1142,6 @@ def _key_point_ranges(
                     # Keep a contradiction from any earlier field, while still
                     # planning the remaining fixed key fields.
                     ranges = []
-                    equality_count = len(prefix) + int(literal is not None)
                     for value in sorted(values):
                         bound = sp.KeyBound((*prefix, points[value]))
                         ranges.append(sp.KeyRange(bound, bound))
@@ -1151,38 +1149,18 @@ def _key_point_ranges(
         if literal is None:
             break
         prefix.append(literal)
-    return ranges, handled, equality_count
-
-
-class _ScanKeyRanges(NamedTuple):
-    """The SDK ranges and the scan terms they enforce."""
-
-    ranges: list[sp.KeyRange] | None
-    memberships: set[str]
-    covers_all_terms: bool
+    return ranges, handled
 
 
 def _scan_key_ranges(
     terms: Sequence[_ScanTerm], key_columns: Sequence[str], schema: pa.Schema
-) -> _ScanKeyRanges:
-    """Plan key ranges and record whether they enforce the entire restriction."""
-    ranges, memberships, equality_count = _key_point_ranges(terms, key_columns, schema)
+) -> tuple[list[sp.KeyRange] | None, set[str]]:
+    """Plan the SDK key ranges and identify the memberships they enforce."""
+    ranges, memberships = _key_point_ranges(terms, key_columns, schema)
     if ranges is not None:
-        membership_count = sum(
-            term.operator == "is_in" and term.column in memberships for term in terms
-        )
-        return _ScanKeyRanges(
-            ranges, memberships, equality_count + membership_count == len(terms)
-        )
+        return ranges, memberships
     interval = _key_range_plan(terms, key_columns, schema)
-    if interval is None:
-        return _ScanKeyRanges(None, memberships, False)
-    covered = (
-        len(interval.prefix)
-        + int(interval.lower is not None)
-        + int(interval.upper is not None)
-    )
-    return _ScanKeyRanges([_key_range(interval)], memberships, covered == len(terms))
+    return (None if interval is None else [_key_range(interval)]), memberships
 
 
 def _balanced_predicate(
@@ -1409,7 +1387,7 @@ class SpiralDBTable:
         reading = self._reading(table)
         terms = _scan_terms(where, reading.found)
         key_columns = self.key_columns
-        key_ranges, handled, _ = _scan_key_ranges(terms, key_columns, reading.found)
+        key_ranges, handled = _scan_key_ranges(terms, key_columns, reading.found)
         if key_ranges == []:
             return
         terms = [
@@ -1516,46 +1494,25 @@ class SpiralDBTable:
         finally:
             reader.close()
 
-    @overload
-    def count_rows(
-        self, *, asof: int | None = None, at_most: int | None = None, where: None = None
-    ) -> int: ...
-
-    @overload
-    def count_rows(
-        self, *, asof: int | None = None, at_most: int | None = None, where: Condition
-    ) -> int | None: ...
-
     def count_rows(
         self,
         *,
         asof: int | None = None,
         at_most: int | None = None,
-        where: Condition | None = None,
-    ) -> int | None:
+    ) -> int:
         """Count rows using a projection of one key column.
 
-        The unrestricted count is remembered by version. A restricted count uses
-        exact key ranges from the read planner and bypasses the shared count cache.
+        The count is remembered by version.
 
         Args:
             asof: Count this version; ``None`` for the version of the lookup.
             at_most: Stop at this many rows; ``None`` counts them all.
-            where: Count the rows matching this condition.
 
         Returns:
             The number of rows, or ``at_most`` when there are at least that many.
-            ``None`` when matching rows require filtering the key ranges or table.
         """
         table = self._at(asof)
-        reading = self._reading(table)
-        if where is not None and not where.is_empty:
-            plan = _scan_key_ranges(
-                _scan_terms(where, reading.found), self.key_columns, reading.found
-            )
-            if not plan.covers_all_terms:
-                return None
-            return self._count_key_rows(table, at_most, key_ranges=plan.ranges)
+        self._reading(table)
         connector = self._connector
         counts = connector._counts  # pyright: ignore[reportPrivateUsage]  # owns the handle
         known = (self.table_id, str(table.version_id))
@@ -1566,22 +1523,13 @@ class SpiralDBTable:
             counts[known] = (counted, exact)
         return counted if at_most is None else min(counted, at_most)
 
-    def _count_key_rows(
-        self,
-        table: Any,
-        at_most: int | None,
-        *,
-        key_ranges: list[sp.KeyRange] | None = None,
-    ) -> int:
-        """Count a bounded key scan without applying any residual filter."""
-        if key_ranges == []:
-            return 0
+    def _count_key_rows(self, table: Any, at_most: int | None) -> int:
+        """Count rows with a bounded scan of one key column."""
         with self._connector._service_call("count the rows of", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
             reader = table.scan(
                 self.key_columns[:1],
                 limit=at_most,
                 batch_rows=_SCAN_BATCH_ROWS,
-                **({"key_ranges": key_ranges} if key_ranges is not None else {}),
             ).to_reader()
             try:
                 return sum(batch.num_rows for batch in reader)

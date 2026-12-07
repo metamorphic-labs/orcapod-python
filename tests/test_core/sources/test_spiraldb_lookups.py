@@ -486,9 +486,8 @@ def test_each_read_resolves_once_and_reuses_its_client(
     head = source.head(1)
     assert head.table.num_rows == 1
     if restricted:
-        # A matching count is possible only when subject leads the key.
-        count_here = _ARRANGED["keys"][0] == "subject"
-        assert head.total_rows == (len(expected) if count_here else None)
+        assert head.total_rows is None
+        count_here = False
     else:
         assert head.total_rows == len(expected)
         # The first async read already cached the unrestricted count.

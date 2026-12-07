@@ -586,6 +586,11 @@ Orcapod pins the hashes it stores or embeds in names in the golden folder of the
   its identity, firing rule, stored tables, and downstream hashes are outside the freeze.
   Golden cases declare provisional=("FunctionPod with a context argument",).
   Ordinary function pods retain their 0.4.0 freeze.
+- SpiralDB entry references are provisional as a whole in 0.4.0 (ITL-2031). The
+  `SpiralDBEntry` API and behavior may change in a later release, including its fields,
+  `read()`, `scan()`, `prefetch`, the trusted-service rule, the two entry errors, and the
+  cache and its limits. The `orcapod.spiraldb.entry` value hash and stored identity are
+  outside the freeze under the existing provisional library value type rules.
 - `PipelineJob.load(read_only=True)` is provisional (ITL-1966). It uses
   `utils/provisional.warn_provisional_use` with `record_identity=False`; the load
   interface introduces no hash recipe. The view lists every saved label, exposes
