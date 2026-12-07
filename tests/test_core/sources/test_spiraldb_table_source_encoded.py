@@ -44,7 +44,7 @@ from orcapod.logical_types.spiraldb_entry_type import (
 )
 from orcapod.protocols.core_protocols import DataProtocol, TagProtocol
 from orcapod.system_constants import constants
-from orcapod.types import ContentHash, col
+from orcapod.types import ContentHash, PodConfig, col
 from tests.test_databases import fake_spiral_sdk
 
 _PROJECT = "test-project-123456"
@@ -2673,25 +2673,31 @@ def _missing_reference(entry: SpiralDBEntry) -> SpiralDBEntry:
 
 
 def _picking_job(
-    tmp_path: Path, returned: list[SpiralDBEntry], calls: list[int]
+    tmp_path: Path,
+    returned: list[SpiralDBEntry],
+    calls: list[int],
+    *,
+    pod_config: PodConfig | None = None,
 ) -> Any:
     """A job whose node ``pick`` returns ``returned[slot]`` for rows ``id = slot``,
     recording the slots it is called with."""
     from orcapod import PipelineJob
+    from orcapod.core.function_pod import FunctionPod
     from orcapod.databases import DeltaTableDatabase
     from orcapod.sources import DictSource
 
     rows: Any = [{"id": i, "slot": i, "count": 10 * i} for i in range(len(returned))]
     plain = DictSource(rows, tag_columns=["id"], tag_only_columns=True)
 
-    @function_pod(output_keys=("ref", "count"))
     def pick(slot: int, count: int) -> tuple[SpiralDBEntry, int]:
         calls.append(slot)
         return returned[slot], count
 
     job = PipelineJob(name="out", database=DeltaTableDatabase(tmp_path / "db"))
     with job:
-        pick.pod(plain, label="pick")
+        FunctionPod.from_fn(pick, output_keys=["ref", "count"], pod_config=pod_config)(
+            plain, label="pick"
+        )
     return job
 
 
@@ -4738,7 +4744,16 @@ def test_record_write_failure_recovery_reuses_fetched_output_hashes(
     sends: list[int] = []
     hashes: dict[int, ContentHash] = {}
     fetches: list[int] = []
-    job = _picking_job(tmp_path, entries, calls)
+    pod_config = None
+    if queued:
+        # Exercise a single-CPU default. The reversed sends need every row in flight.
+        monkeypatch.setattr(
+            os,
+            "process_cpu_count" if hasattr(os, "process_cpu_count") else "cpu_count",
+            lambda: 1,
+        )
+        pod_config = PodConfig(max_concurrency=len(row_ids))
+    job = _picking_job(tmp_path, entries, calls, pod_config=pod_config)
     original = OrcapodDatabaseWriteError(("pipeline-records",))
     unavailable = False
     asynchronous = orchestrator == "async"
@@ -4797,7 +4812,9 @@ def test_record_write_failure_recovery_reuses_fetched_output_hashes(
                     raise RuntimeError("cleanup node-end observer failed")
 
     if asynchronous:
-        fourth_queued = asyncio.Event()
+        result_arrived = [asyncio.Event() for _ in row_ids]
+        batch_selected = asyncio.Event()
+        result_writer: _ChannelWriter[_ChannelRow] | None = None
         execute = FunctionJobNode.async_execute
 
         class TraceWriter:
@@ -4823,24 +4840,43 @@ def test_record_write_failure_recovery_reuses_fetched_output_hashes(
 
         send = _ChannelWriter.send
 
-        async def mark_fourth_queued(self: Any, item: Any) -> None:
-            """Signal when the fourth output is in the actual result channel."""
-            await send(self, item)
+        async def reverse_results(self: _ChannelWriter[_ChannelRow], item: Any) -> None:
+            """Publish results in reverse input order and keep their channel open."""
+            nonlocal result_writer
             if isinstance(item, tuple) and len(item) == 2:
                 tag, data = item
-                if tag.as_dict().get("id") == 3 and "ref" in data:
-                    fourth_queued.set()
+                if "ref" in data:
+                    result_writer = self
+                    row = tag.as_dict()["id"]
+                    if row < row_ids[-1]:
+                        await asyncio.wait_for(
+                            result_arrived[row + 1].wait(), timeout=5
+                        )
+                    await send(self, item)
+                    result_arrived[row].set()
+                    if row == 0:
+                        await asyncio.wait_for(batch_selected.wait(), timeout=5)
+                    return
+            await send(self, item)
 
-        async def grouped(reader: Any, first: Any) -> list[Any]:
-            """Ensure the whole batch is held and row zero is recorded first."""
-            batch = [first, await reader.receive(), await reader.receive()]
+        async def grouped(
+            reader: ReadableChannel[_ChannelRow], first: _ChannelRow
+        ) -> list[_ChannelRow]:
+            """Hash rows zero to two first, leaving the fourth result for recovery."""
+            batch = [first, *[await reader.receive() for _ in row_ids[1:]]]
             if queued:
-                await asyncio.wait_for(fourth_queued.wait(), timeout=5)
-                assert sorted(tag.as_dict()["id"] for tag, _ in batch) == [0, 1, 2]
-            return sorted(batch, key=lambda row: row[0].as_dict()["id"])
+                assert [tag.as_dict()["id"] for tag, _ in batch] == [3, 2, 1, 0]
+            batch.sort(key=lambda row: cast(int, row[0].as_dict()["id"]))
+            if queued:
+                # Put the completed fourth result back in the real channel so
+                # recovery sees it queued outside the initial hash batch.
+                assert result_writer is not None
+                await send(result_writer, batch.pop())
+                batch_selected.set()
+            return batch
 
         if queued:
-            monkeypatch.setattr(_ChannelWriter, "send", mark_fourth_queued)
+            monkeypatch.setattr(_ChannelWriter, "send", reverse_results)
         monkeypatch.setattr(FunctionJobNode, "async_execute", trace_output)
         monkeypatch.setattr(function_node, "_with_waiting_rows", grouped)
 
@@ -5431,7 +5467,6 @@ def test_async_transport_failure_keeps_results_already_recorded(
     from orcapod.core.function_pod import FunctionPod
     from orcapod.databases import DeltaTableDatabase
     from orcapod.sources import DictSource
-    from orcapod.types import PodConfig
 
     table = _table(_source())
     vector = _entries(table, "vector")[1]

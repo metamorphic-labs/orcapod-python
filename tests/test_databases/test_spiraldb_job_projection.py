@@ -14,6 +14,7 @@ import asyncio
 import copy
 import dataclasses
 import datetime
+import os
 import threading
 from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
@@ -23,6 +24,12 @@ import pyarrow as pa
 import pytest
 
 from orcapod import PipelineJob, function_pod
+from orcapod.channels import _ChannelWriter  # pyright: ignore[reportPrivateUsage]
+from orcapod.core.function_pod import FunctionPod
+from orcapod.core.nodes.function_node import (
+    _TAG_NODE_INPUT_REF,  # pyright: ignore[reportPrivateUsage]
+    FunctionJobNode,
+)
 from orcapod.core.nodes.source_node import SourceJobNode
 from orcapod.core.operators.static_output_pod import (
     BatchStreams,
@@ -45,7 +52,7 @@ from orcapod.pipeline.dag import OrcaDAG
 from orcapod.pipeline.observer import NoOpObserver
 from orcapod.protocols.core_protocols import SourceProtocol, StreamProtocol
 from orcapod.sources import DictSource, SpiralDBTableSource
-from orcapod.types import CacheMode, ColumnConfig, Condition
+from orcapod.types import CacheMode, ColumnConfig, Condition, PodConfig
 from tests.test_databases import fake_spiral_sdk as fake
 
 if TYPE_CHECKING:
@@ -1513,7 +1520,10 @@ def _gate_scan(
 
 
 def _function_job(
-    monkeypatch: pytest.MonkeyPatch, database: InMemoryArrowDatabase | None = None
+    monkeypatch: pytest.MonkeyPatch,
+    database: InMemoryArrowDatabase | None = None,
+    *,
+    pod_config: PodConfig | None = None,
 ) -> PipelineJob:
     """A source read one row per record batch, a select and ``x_twice``."""
     monkeypatch.setattr(fake, "scan_batch_rows", 1)
@@ -1522,7 +1532,9 @@ def _function_job(
         selected = SpiralDBTableSource(
             "p", "wide", tag_only_columns=True, batch_rows=1
         ).select_data_columns(["x"], label="sx")
-        x_twice.pod(selected, label="fn")
+        FunctionPod(x_twice.pod.data_function, pod_config=pod_config)(
+            selected, label="fn"
+        )
     return job
 
 
@@ -1552,32 +1564,63 @@ def test_a_failing_scan_leaves_the_rows_before_it_computed(
     monkeypatch: pytest.MonkeyPatch,
     policy: Literal["continue", "fail_fast"],
 ) -> None:
-    """D2, partial results: the scan fails on its third record batch once the function
-    node has computed both rows before it; those two rows were computed, and the run
-    raises the scan's own error."""
+    """Fail the scan after both earlier rows reach the recorder in reverse order."""
     X_CALLS.clear()
     X_CALLED.clear()
     expected = sorted(
         row["x"]
         for row in sorted(_rows().to_pylist(), key=lambda r: (r["unit"], r["t"]))[:2]
     )
+    second_sent = asyncio.Event()
+    both_recorded = threading.Event()
+    recorded: list[float] = []
+    send = _ChannelWriter.send
+    add_record = FunctionJobNode._add_pipeline_record  # pyright: ignore[reportPrivateUsage]
 
-    def fail_after_two() -> None:
-        """Before the scan reads its third batch, wait until the function node has
-        been called twice, then fail the scan."""
-        while len(X_CALLS) < 2:
-            assert X_CALLED.wait(timeout=60)
-            X_CALLED.clear()
+    async def reverse_results(writer: Any, item: Any) -> None:
+        """Hold the first result until the second result is queued."""
+        if isinstance(item, tuple) and len(item) == 2:
+            tag, data = item
+            if "x2" in data and tag.get_meta_value(_TAG_NODE_INPUT_REF, None):
+                if data.as_dict()["x2"] == 2 * expected[0]:
+                    await asyncio.wait_for(second_sent.wait(), timeout=60)
+                await send(writer, item)
+                second_sent.set()
+                return
+        await send(writer, item)
+
+    def record(
+        node: FunctionJobNode, tag: Any, data: Any, *args: Any, **kwargs: Any
+    ) -> None:
+        """Signal the scan thread once both pipeline records have been submitted."""
+        add_record(node, tag, data, *args, **kwargs)
+        if node.label == "fn":
+            recorded.append(data.as_dict()["x"])
+            if len(recorded) == 2:
+                both_recorded.set()
+
+    def fail_after_recording() -> None:
+        """Fail the scan's third batch after both earlier submissions."""
+        assert both_recorded.wait(timeout=60)
         raise RuntimeError("the scan failed on its third batch")
 
-    _gate_scan(monkeypatch, 3, fail_after_two)
+    monkeypatch.setattr(_ChannelWriter, "send", reverse_results)
+    monkeypatch.setattr(FunctionJobNode, "_add_pipeline_record", record)
+    _gate_scan(monkeypatch, 3, fail_after_recording)
+    # Exercise a single-CPU default. The first send needs the second row in flight.
+    monkeypatch.setattr(
+        os,
+        "process_cpu_count" if hasattr(os, "process_cpu_count") else "cpu_count",
+        lambda: 1,
+    )
     database = InMemoryArrowDatabase()
-    job = _function_job(monkeypatch, database)
+    job = _function_job(monkeypatch, database, pod_config=PodConfig(max_concurrency=2))
     with pytest.raises(Exception, match="third batch"):
         asyncio.run(
             job.run_async(orchestrator=AsyncPipelineOrchestrator(error_policy=policy))
         )
     assert sorted(X_CALLS) == expected
+    assert recorded == expected[::-1]
     # The two computed rows are stored, as on main: two results and two pipeline
     # records of the function node, nothing else.
     stored: dict[str, pa.Table] = {}
