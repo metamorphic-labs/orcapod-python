@@ -8,6 +8,12 @@ code. See site/README.md.
 
 Core type definitions used throughout Orcapod.
 
+SpiralDB entry references are provisional as a whole in 0.4.0, so `orcapod.SpiralDBEntry`
+and its fields, `read()`, `scan()`, `prefetch`, the trusted-service rule for automatic
+sign-in, `SpiralDBUntrustedServiceError`, `SpiralDBEntryMissingError`,
+the entry cache and its limits, and the `orcapod.spiraldb.entry` value hash and stored
+identity may change in a later release.
+
 ::: orcapod.types.Schema
 
 ::: orcapod.types.ColumnConfig

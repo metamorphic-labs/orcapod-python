@@ -721,12 +721,12 @@ read, sorted, not the first `n` of the table in tag order. The header line says 
 shown, for example `SpiralDBTableSource[sensor_reading] — 10 rows read, sorted by tags, of
 about 25,000` (the table's row count, from its keys; above 100,000 rows, or `max_rows` when
 that is smaller, it says `of more than 100,000`), `all 4 rows, sorted
-by tags` when the source reads no more than that, or `10 of 120 matching rows read, sorted
-by tags (where sensor_id=106)` with `where=`. A restricted preview counts matching keys
-within the bound when key ranges cover every condition. If a separate count would need
-a residual filter, the preview shows an unknown total. The unsorted `head()`
-says `first 10 rows of about 25,000`. Tag columns come first, and the line above the table
-names them. To see more rows, use `as_df()` with a `limit=` or `where=` source.
+by tags` when the unrestricted source reads no more than that, or `10 matching rows read,
+sorted by tags (where sensor_id=106); total not counted` with `where=`. A restricted
+preview uses one scan to get the rows and leaves the matching total unknown. The unsorted
+unrestricted `head()` says `first 10 rows of about 25,000`. Tag columns come first, and
+the line above the table names them. To see more rows, use `as_df()` with a `limit=` or
+`where=` source.
 
 **Restrictions are not part of identity.** `where`, `limit` and `asof` choose rows of the
 same table, so two sources on one table have the same `source_id` and `content_hash`
@@ -1125,6 +1125,12 @@ schema that release read it with, so schemas, hashes and source ids stay the sam
 
 #### Columns stored in a Vortex encoding
 
+SpiralDB entry references are provisional as a whole in 0.4.0, so `orcapod.SpiralDBEntry`
+and its fields, `read()`, `scan()`, `prefetch`, the trusted-service rule for automatic
+sign-in, `SpiralDBUntrustedServiceError`, `SpiralDBEntryMissingError`,
+the entry cache and its limits, and the `orcapod.spiraldb.entry` value hash and stored
+identity may change in a later release.
+
 SpiralDB can store a column in an encoding of its own, such as `vortex.turboquant`, a lossy
 quantized form of a float vector. SpiralDB reports such a column with its encoding's Arrow
 extension name and parameters on a field. `spiraldb_entries.encoded_columns` finds
@@ -1330,8 +1336,7 @@ as any logical type there; and inside an Arrow struct or map column, raised when
 is built (`InputValidationError`). A class is stored and hashed as its fields are stored,
 so a reference inside one would be hashed by its fields, not by its entry's content.
 
-References are [provisional](arrays.md#provisional-value-hashes): their value hash and stored
-identity may change in a later release, and using them issues `ProvisionalHashWarning`. Any
+Using a reference issues [`ProvisionalHashWarning`](arrays.md#provisional-value-hashes). Any
 other stored extension type that is not a Vortex encoding is still refused when the source
 is built (`InputValidationError`).
 
