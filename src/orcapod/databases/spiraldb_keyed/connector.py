@@ -56,6 +56,7 @@ from orcapod.databases.spiraldb_keyed.writable_registry import (
 )
 from orcapod.databases.write_lock import NoWriteLock, WriteLock
 from orcapod.errors import (
+    InputValidationError,
     NullInNonNullableColumnError,
     SpiralDBUntrustedServiceError,
     SpiralDBWriteNotSupportedError,
@@ -720,22 +721,44 @@ def open_table_version(client: Any, table_id: str, version: int) -> Any:  # pyri
     return table  # pyright: ignore[reportAny]
 
 
-def _full_key_range(key: Sequence[pa.Array[Any]]) -> Any:  # pyright: ignore[reportExplicitAny]  # an SDK object, untyped
+def _physical_key_literal(array: pa.Array[Any]) -> sp.Expression:
+    """Build an SDK key literal with the exact Arrow value and storage type."""
+    arrow_type = array.type
+    if pa.types.is_large_string(arrow_type):
+        arrow_type = pa.string()
+    elif pa.types.is_large_binary(arrow_type):
+        arrow_type = pa.binary()
+    elif pa.types.is_timestamp(arrow_type):
+        # The timestamp must retain the exact count in its unit.
+        array = array.cast(pa.int64())
+    return sp.literal(array[0].as_py(), arrow_type)
+
+
+def _full_key_range(key: Sequence[pa.Array[Any]]) -> sp.KeyRange:
     """Return the key range of the one full key ``key``: both bounds that key, inclusive."""
-    literals: list[Any] = []
-    for array in key:
-        arrow_type = array.type
-        if pa.types.is_large_string(arrow_type):
-            literals.append(sp.literal(array[0].as_py(), pa.string()))
-        elif pa.types.is_large_binary(arrow_type):
-            literals.append(sp.literal(array[0].as_py(), pa.binary()))
-        elif pa.types.is_timestamp(arrow_type):
-            # As a count of the unit: the SDK takes no datetime between two of them.
-            literals.append(sp.literal(array.cast(pa.int64())[0].as_py(), arrow_type))
-        else:
-            literals.append(sp.literal(array[0].as_py(), arrow_type))
-    bound = sp.KeyBound(tuple(literals), True)
-    return sp.KeyRange(bound, bound)  # pyright: ignore[reportAny]
+    bound = sp.KeyBound(tuple(_physical_key_literal(array) for array in key), True)
+    return sp.KeyRange(bound, bound)
+
+
+def _date64_key_ranges(
+    keys: Sequence[Sequence[pa.Array[Any]]], date_index: int
+) -> list[sp.KeyRange]:
+    """Read disjoint days, bounded by equality on the keys before the first date64."""
+    ranges = []
+    seen: set[tuple[object, ...]] = set()
+    for key in keys:
+        midnight: int = key[date_index].cast(pa.int64())[0].as_py()
+        prefix = tuple(_physical_key_literal(array) for array in key[:date_index])
+        identity = (*prefix, midnight)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        start = sp.KeyBound((*prefix, sp.literal(midnight, pa.date64())), True)
+        end = sp.KeyBound(
+            (*prefix, sp.literal(midnight + 86_400_000, pa.date64())), False
+        )
+        ranges.append(sp.KeyRange(start, end))
+    return ranges
 
 
 def scan_one_key(table: Any, column: str, key: Sequence[pa.Array[Any]]) -> Any:  # pyright: ignore[reportExplicitAny]  # SDK objects, untyped
@@ -798,6 +821,28 @@ def _http_get_json(url: str, token: str | None) -> dict[str, Any]:
     request = urllib.request.Request(url, headers=headers)
     with opener.open(request, timeout=_LIST_TIMEOUT_S) as response:
         return json.load(response)
+
+
+def _http_drop_keyed_table(url: str, token: str) -> None:
+    """Drop a legacy keyed table by resource ID, without forwarding its bearer token."""
+    request = urllib.request.Request(
+        url,
+        headers={"Authorization": f"Bearer {token}", "User-Agent": "orcapod"},
+        method="DELETE",
+    )
+    opener = urllib.request.build_opener(_NoRedirect)
+    with opener.open(request, timeout=_LIST_TIMEOUT_S):
+        pass
+
+
+def note_source_create_recovery(exc: Exception, address: str, table_id: str) -> None:
+    """Identify the created table and explain how to recover an interrupted create."""
+    exc.add_note(
+        f"SpiralDB created {address} with table ID {table_id}. "
+        "An administrator must verify which writes committed and restore a "
+        "complete schema registry, including the declaration if the first rows "
+        "were committed, before retrying."
+    )
 
 
 STORE_KEY_REFUSAL = (
@@ -1345,9 +1390,28 @@ class SpiralDBTable:
     def _source_rows_for_keys(
         self, keys: Sequence[Sequence[pa.Array[Any]]]
     ) -> pa.Table:
-        """Read complete rows for an insert's exact keys under the recorded schema."""
+        """Read complete rows for an insert's keys under the recorded schema."""
         reading = self._reading(self._table)
-        found = scan_keys(self._table, reading.schema.names, keys)
+        date_index = next(
+            (i for i, array in enumerate(keys[0]) if pa.types.is_date64(array.type)),
+            None,
+        )
+        if date_index is None:
+            found = scan_keys(self._table, reading.schema.names, keys)
+        else:
+            try:
+                ranges = _date64_key_ranges(keys, date_index)
+                with self._connector._service_call(
+                    "look up date64 key days in", self._table_name
+                ):  # pyright: ignore[reportPrivateUsage]  # owns the handle
+                    found = self._table.scan(
+                        reading.schema.names, key_ranges=ranges
+                    ).to_table()
+            except (TypeError, ValueError, sp.SpiralError) as exc:
+                raise InputValidationError(
+                    "cannot insert into a SpiralDB table with a date64 primary key "
+                    "because the store could not scan the whole calendar day"
+                ) from exc
         return pa.Table.from_batches(
             [reading.prepare(batch) for batch in found.to_batches()],
             schema=reading.schema,
@@ -1873,6 +1937,19 @@ class SpiralDBKeyedConnector:
                 f"the tables of dataset {self._dataset!r}"
             )
 
+    def _require_lookup_name(self, table_name: str) -> None:
+        """Validate the names accepted by the keyed table reader."""
+        self._require_user_table(table_name)
+        if (
+            not self._dataset
+            or not table_name
+            or "." in self._dataset
+            or "." in table_name
+        ):
+            raise SpiralDBTableNotFoundError(
+                f"Table not found: {self._project_id}.{self._dataset}.{table_name}"
+            )
+
     def _source_write_lock(self) -> Lock:
         """Serialize source writes in this dataset across client handles in the process."""
         self._require_open()
@@ -1885,7 +1962,7 @@ class SpiralDBKeyedConnector:
     ) -> str:
         """Create and seed a source table under the dataset's source write lock."""
         self._require_open()
-        self._require_user_table(table_name)
+        self._require_lookup_name(table_name)
         project, dataset = self._project_id, self._dataset
         registry = _open_keyed_table(
             self._client, project, dataset, SCHEMA_TABLE, self._health
@@ -1912,6 +1989,19 @@ class SpiralDBKeyedConnector:
                 written = table.append(rows)
                 physical: pa.Schema = written.schema()
             recorded = schema_table.schema_in_storage_order(rows.schema, physical)
+        except Exception as exc:
+            try:
+                self._rollback_source_create(table_name, table_id)
+            except Exception as rollback:
+                exc.add_note(f"Rollback failed: {rollback}")
+                note_source_create_recovery(exc, self._qualified(table_name), table_id)
+            else:
+                exc.add_note(
+                    f"Rolled back creation of {self._qualified(table_name)} "
+                    f"with table ID {table_id} before publishing its schema."
+                )
+            raise
+        try:
             record = schema_table.SchemaRow(
                 table_id,
                 table_name,
@@ -1939,14 +2029,20 @@ class SpiralDBKeyedConnector:
                     pa.Table.from_pylist(values, schema=schema_table.ROW_SCHEMA)
                 )
         except Exception as exc:
-            exc.add_note(
-                f"SpiralDB created {self._qualified(table_name)} with table ID {table_id}. "
-                "An administrator must verify which writes committed and restore a "
-                "complete schema registry, including the declaration if the first rows "
-                "were committed, before retrying."
-            )
+            note_source_create_recovery(exc, self._qualified(table_name), table_id)
             raise
         return table_id
+
+    def _rollback_source_create(self, table_name: str, table_id: str) -> None:
+        """Drop the verified table ID via the legacy API, before schema publication."""
+        current = _open_keyed_table(
+            self._client, self._project_id, self._dataset, table_name, self._health
+        )
+        if current is None or str(current.resource_id) != table_id:
+            raise RuntimeError("the table name no longer identifies the created table")
+        url = f"{self.service_address()}/v1/tables/{urllib.parse.quote(table_id, safe='')}"
+        with self._service_call("roll back creation of", table_name):
+            _http_drop_keyed_table(url, self._client._native.access_token())
 
     def get_table_names(self) -> list[str]:
         """Return all table names in this connector's dataset, sorted alphabetically.
@@ -1993,15 +2089,8 @@ class SpiralDBKeyedConnector:
         """
         self._require_open()
         self._refuse_if_writable()
-        self._require_user_table(table_name)
+        self._require_lookup_name(table_name)
         missing = f"Table not found: {self._project_id}.{self._dataset}.{table_name}"
-        if (
-            not self._dataset
-            or not table_name
-            or "." in self._dataset
-            or "." in table_name
-        ):
-            raise SpiralDBTableNotFoundError(missing)
         table = _open_keyed_table(
             self._client, self._project_id, self._dataset, table_name, self._health
         )

@@ -64,6 +64,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, cast
 import pyarrow as pa
 from typing_extensions import override
 
+from orcapod import contexts
 from orcapod.core.data_tags import TagOnlyColumns, source_data_tags
 from orcapod.core.sources.base import RootSource, saved_tag_only_columns
 from orcapod.core.sources.spiraldb_entries import (
@@ -101,17 +102,17 @@ from orcapod.databases.spiraldb_keyed.connector import (
     SpiralDBKeyedConnector,
     SpiralDBTable,
     SpiralDBTableNotFoundError,
+    note_source_create_recovery,
     require_same_process,
 )
 from orcapod.errors import InputValidationError, RowIdentifierError, SourceTooLargeError
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, ColumnRef, Condition
 from orcapod.types.condition import check_float_equalities, check_restriction, col
-from orcapod.utils import arrow_utils, schema_utils
+from orcapod.utils import arrow_utils
 from orcapod.utils.schema_utils import _normalize_column_list
 
 if TYPE_CHECKING:
-    from orcapod import contexts
     from orcapod.config import OrcapodConfig
     from orcapod.protocols.core_protocols import DataProtocol, TagProtocol
 
@@ -936,8 +937,9 @@ class SpiralDBTableSource(RootSource):
 
         The dataset must already exist. An existing table name is a store error.
         Keep one writer at a time in the dataset during creation, including tools
-        that write its schema registry. If seeding or schema publication fails, the
-        store error identifies the partially initialized table in an exception note.
+        that write its schema registry. A refused seed is rolled back before
+        schema publication. The error carries recovery instructions if the table
+        may remain after a failure.
 
         Args:
             project_id: SpiralDB project identifier.
@@ -952,7 +954,7 @@ class SpiralDBTableSource(RootSource):
         Returns:
             The ordinary source, pinned to the newly written table.
         """
-        location_source_name(
+        source_name = location_source_name(
             spiraldb_table_address(project_id, dataset, table_name, "table")
         )
         require_source_column_names(schema.names)
@@ -963,33 +965,51 @@ class SpiralDBTableSource(RootSource):
             raise InputValidationError(
                 "the table must have a data column beside the primary key"
             )
-        if found := schema_utils.dictionary_columns(schema):
-            raise schema_utils.dictionary_columns_error(found, key, key)
-        if found := schema_utils.schema_hash_rejected_columns(schema):
-            raise schema_utils.schema_hash_rejected_columns_error(found, key, key)
         rows = checked_rows(rows, schema, key)
         if not rows.num_rows:
             raise InputValidationError("create requires at least one initial row")
         normalized = arrow_utils.normalize_table_to_large_types(rows, keep_null=True)
+        builder = SourceStreamBuilder(contexts.resolve_context())
+        builder.build(
+            normalized.schema.empty_table(),
+            tag_columns=key,
+            source_name=source_name,
+            kind_part=cls.kind_part(),
+            data_tags=key,
+        )
         distinct = distinct_rows(normalized, key)
         seed = normalized.take(pa.array(list(distinct.values()), pa.int64()))
+        builder.build(
+            seed,
+            tag_columns=key,
+            source_name=source_name,
+            record_id_columns=key,
+            kind_part=cls.kind_part(),
+            data_tags=key,
+        )
         with SpiralDBKeyedConnector(
             project_id, dataset=dataset, overrides=overrides
         ) as connector:
             with connector._source_write_lock():  # pyright: ignore[reportPrivateUsage]  # source write interface
                 table_id = connector._create_source_table(table_name, key, seed)  # pyright: ignore[reportPrivateUsage]  # source write interface
-                source = cls(
-                    project_id,
-                    table_name,
-                    dataset=dataset,
-                    config=config,
-                    overrides=overrides,
-                )
-        if source.table_id != table_id:
-            source.close()
-            raise ValueError(
-                f"SpiralDB table {table_name!r} was replaced after creation"
-            )
+                try:
+                    source = cls(
+                        project_id,
+                        table_name,
+                        dataset=dataset,
+                        config=config,
+                        overrides=overrides,
+                    )
+                    if source.table_id != table_id:
+                        source.close()
+                        raise ValueError(
+                            f"SpiralDB table {table_name!r} was replaced after creation"
+                        )
+                except Exception as exc:
+                    note_source_create_recovery(
+                        exc, f"{project_id}/{dataset}/{table_name}", table_id
+                    )
+                    raise
         return source
 
     def insert(self, rows: pa.Table) -> int:

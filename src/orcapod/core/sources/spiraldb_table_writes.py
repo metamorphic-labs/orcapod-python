@@ -63,7 +63,7 @@ def checked_rows(rows: pa.Table, schema: pa.Schema, key: Sequence[str]) -> pa.Ta
                 raise InputValidationError(
                     f"column {field.name!r} uses an unsupported Arrow extension"
                 )
-        if found.type != expected.type:
+        if not _same_field_type(found.type, expected.type):
             raise InputValidationError(
                 f"column {found.name!r} has Arrow type {found.type}, expected {expected.type}"
             )
@@ -72,11 +72,47 @@ def checked_rows(rows: pa.Table, schema: pa.Schema, key: Sequence[str]) -> pa.Ta
                 f"column {found.name!r} has nullable={found.nullable}, "
                 f"expected nullable={expected.nullable}"
             )
-    ordered = rows.select(schema.names)
-    require_midnight_date64_keys(ordered, key)
-    ordered.validate(full=True)
+    require_midnight_date64_keys(rows, key)
+    rows.validate(full=True)
+    columns = [
+        column if column.type == field.type else column.cast(field.type)
+        for field, column in zip(schema, rows.select(schema.names).columns, strict=True)
+    ]
+    ordered = pa.Table.from_arrays(columns, schema=schema)
     check_no_nulls(ordered, schema_paths(schema))
-    return pa.Table.from_arrays(ordered.columns, schema=schema)
+    return ordered
+
+
+def _same_field_type(found: pa.DataType, expected: pa.DataType) -> bool:
+    """Match nested struct fields by name, preserving every declared type and flag."""
+    if isinstance(found, pa.StructType) and isinstance(expected, pa.StructType):
+        _require_unique_names([field.name for field in found])
+        _require_unique_names([field.name for field in expected])
+        if len(found) != len(expected):
+            return False
+        names = {field.name for field in found}
+        return all(
+            field.name in names and _same_nested_field(found.field(field.name), field)
+            for field in expected
+        )
+    list_types = (pa.ListType, pa.LargeListType, pa.FixedSizeListType)
+    if isinstance(found, list_types) and isinstance(expected, list_types):
+        return (
+            found.id == expected.id
+            and getattr(found, "list_size", None)
+            == getattr(expected, "list_size", None)
+            and found.value_field.nullable == expected.value_field.nullable
+            and _same_field_type(found.value_type, expected.value_type)
+        )
+    return found == expected
+
+
+def _same_nested_field(found: pa.Field[Any], expected: pa.Field[Any]) -> bool:
+    return (
+        found.name == expected.name
+        and found.nullable == expected.nullable
+        and _same_field_type(found.type, expected.type)
+    )
 
 
 def _same_row(left: pa.Table, i: int, right: pa.Table, j: int) -> bool:
@@ -110,11 +146,21 @@ def new_row_indices(
     rows: pa.Table, distinct: dict[str, int], held: pa.Table, key: Sequence[str]
 ) -> list[int]:
     """Refuse any changed key and return the positions of rows yet to be inserted."""
-    existing = row_identifiers(held, key)
+    # A date64 key is identified by its calendar day. Compare the remaining
+    # columns exactly, including any date64 values that are not keys.
+    date_keys = [
+        name for name in key if pa.types.is_date64(rows.schema.field(name).type)
+    ]
+    incoming_values = rows.drop_columns(date_keys)
+    held_values = held.drop_columns(date_keys)
+    existing = row_identifiers(held, key, require_unique=not date_keys)
+    held_keys = set()
     for i, token in enumerate(existing):
-        if not _same_row(rows, distinct[token], held, i):
+        if token not in distinct:
+            continue  # A day range may contain other composite keys.
+        if not _same_row(incoming_values, distinct[token], held_values, i):
             raise InputValidationError(f"key {token} already holds different content")
-    held_keys = set(existing)
+        held_keys.add(token)
     return [index for token, index in distinct.items() if token not in held_keys]
 
 

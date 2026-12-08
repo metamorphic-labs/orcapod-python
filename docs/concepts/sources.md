@@ -642,6 +642,8 @@ Python with the same explicit schema. Use Arrow's large string, binary, and list
 types in the schema so the batches match the types the source reads.
 Use string or integer keys for new tables and native Arrow types for their data
 columns. The keyed creation API accepts fewer key types than the reader.
+SpiralDB may record struct fields in its own order. Inserts match nested struct
+fields by name and put them in the recorded order.
 
 <!-- docs-test: skip -->
 ```python
@@ -661,7 +663,7 @@ methods = SpiralDBTableSource.create(
     "analysis_methods",
     dataset="my_dataset",
     schema=schema,
-    primary_key=("method_id",),
+    primary_key=("method_id", "minimum_count"),
     rows=pa.Table.from_pylist([
         {"method_id": "baseline", "minimum_count": 3, "weight": 1.0},
     ], schema=schema),
@@ -685,12 +687,17 @@ On later runs, open the table with the ordinary `SpiralDBTableSource` constructo
 `insert()` returns the number of new rows and skips rows the table already holds
 with identical contents. A different value for an existing key rejects the whole
 batch. Each batch must match the table's column names, Arrow types and nullability.
+For a historical table with a `date64` key, pass midnight values. Conflict
+checks match any stored key on the same calendar day.
 Serialize writers to the same table across processes and clients. During creation,
 serialize writes to the dataset's schema registry as well.
 
-If creation fails after the table was created, the error identifies its address
-and table ID. An administrator should verify whether the seed rows and schema
-record committed. If the schema registry is incomplete, restore it with a valid
+Create checks the declaration and seed with the source's schema and hashing rules
+before writing. If SpiralDB refuses the seed or stores a schema that differs from
+the declaration, Orcapod tries to drop the table it just created and raises the
+original error. If the table may remain after a failure, the error identifies its
+address and table ID. An administrator should verify whether the seed rows and
+schema record committed. If the schema registry is incomplete, restore it with a valid
 completion marker. If the seed rows committed without a schema record, add the
 declared Arrow schema for that table ID before opening the table again.
 

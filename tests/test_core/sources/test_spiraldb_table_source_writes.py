@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 
 from orcapod.errors import (
@@ -15,6 +17,7 @@ from orcapod.errors import (
     RowIdentifierError,
     TableSchemaError,
 )
+from orcapod.databases.spiraldb_keyed import connector as keyed
 from orcapod.logical_types.builtin_logical_types import LogicalPath
 from orcapod.sources import SpiralDBTableSource
 from tests.test_databases import fake_spiral_sdk as fake
@@ -100,13 +103,41 @@ def test_create_persists_ordered_keys_and_schema(spiral: None, key: tuple[str, .
             else ['{"setting":1,"family":"base"}', '{"setting":2,"family":"base"}']
         )
         assert record_ids.to_pylist() == expected
-        assert source.insert(_rows(_FIRST)) == 0
-        assert source.insert(_rows(_THIRD)) == 1
+        assert source.content_hash() == reopened.content_hash()
+        assert reopened.as_table(all_info=True).equals(found)
+        assert source.insert(_rows(_FIRST).select(_SCHEMA.names[::-1])) == 0
+        assert (
+            source.insert(_rows(_THIRD).select(["payload", "samples", *key, "weight"]))
+            == 1
+        )
         assert source.check_for_new_data()
-        assert source.as_table().num_rows == 3
+        assert reopened.check_for_new_data()
+        updated = source.as_table(all_info=True)
+        assert updated.num_rows == 3
+        assert reopened.as_table(all_info=True).equals(updated)
+        assert updated.filter(
+            pc.equal(updated["family"], pa.scalar("base", pa.large_string()))
+        ).equals(found, check_metadata=True)
 
 
-def test_source_keeps_old_rows_until_each_reader_refreshes(spiral: None):
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_source_keeps_old_rows_until_each_reader_refreshes(
+    spiral: None, asynchronous: bool
+):
+    async def read_async(source: SpiralDBTableSource) -> list[dict[str, object]]:
+        return [
+            {**tag.as_dict(all_info=True), **data.as_dict(all_info=True)}
+            async for tag, data in source.async_iter_data()
+        ]
+
+    def read(source: SpiralDBTableSource) -> list[dict[str, object]]:
+        if asynchronous:
+            return asyncio.run(read_async(source))
+        return [
+            {**tag.as_dict(all_info=True), **data.as_dict(all_info=True)}
+            for tag, data in source.iter_data()
+        ]
+
     with _create() as writer, _read() as reader:
         identity = writer.source_id, writer.content_hash()
         version = writer.pinned_version
@@ -114,14 +145,16 @@ def test_source_keeps_old_rows_until_each_reader_refreshes(spiral: None):
         assert writer.insert(_rows(_FIRST, _SECOND, _SECOND)) == 1
         assert writer.pinned_version == reader.pinned_version == version
         assert (writer.last_modified, reader.last_modified) == modified
-        assert writer.as_table().num_rows == reader.as_table().num_rows == 1
+        assert read(writer) == read(reader)
+        assert len(read(writer)) == 1
         for source, before in zip((writer, reader), modified, strict=True):
             assert source.check_for_new_data()
             assert source.pinned_version != version
             assert source.last_modified is not None and before is not None
             assert source.last_modified > before
-            assert source.as_table().num_rows == 2
+            assert len(read(source)) == 2
             assert (source.source_id, source.content_hash()) == identity
+        assert read(writer) == read(reader)
         modified = writer.last_modified, reader.last_modified
         assert writer.insert(_rows(_FIRST, _SECOND)) == 0
         assert writer.insert(_SCHEMA.empty_table()) == 0
@@ -229,6 +262,115 @@ def test_create_checks_initial_rows_before_any_store_write(
         match="primary key column 'payload'.*non-nullable|primary key column 'payload'.*unsupported",
     ):
         _create(key=("payload",))
+
+
+def test_create_rejects_unhashable_schema_before_create(spiral: None):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int32(), nullable=False),
+            pa.field("value", pa.map_(pa.string(), pa.int32())),
+        ]
+    )
+    rows = pa.Table.from_pylist([{"id": 1, "value": [("a", 2)]}], schema=schema)
+    with pytest.raises((ValueError, InputValidationError), match="(?i)map"):
+        _create(rows, schema=schema, key=("id",))
+    with pytest.raises(KeyError):
+        fake.ExternalProject(_PROJECT).table(f"default.{_NAME}")
+
+
+def test_create_annotates_failed_final_open(
+    spiral: None, monkeypatch: pytest.MonkeyPatch
+):
+    denied = fake.SpiralError("final open refused by store")
+
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        raise denied
+
+    monkeypatch.setattr(keyed.SpiralDBKeyedConnector, "lookup_table", refuse)
+    with pytest.raises(fake.SpiralError, match="final open refused") as caught:
+        _create()
+    assert caught.value is denied
+    table = fake.ExternalProject(_PROJECT).table(f"default.{_NAME}")
+    note = " ".join(denied.__notes__)
+    assert f"{_PROJECT}/default/{_NAME}" in note
+    assert table.table_id in note
+    assert "complete schema registry" in note
+
+
+@pytest.mark.parametrize(
+    ("name", "arrow_type", "value", "error", "message"),
+    [
+        ("bad.name", pa.int32(), 2, fake.SpiralError, "bad.name"),
+        (
+            "value",
+            pa.binary(2),
+            b"ok",
+            fake.SpiralError,
+            "FixedSizeBinary|fixed_size_binary",
+        ),
+        ("value", pa.decimal32(4, 0), 2, TableSchemaError, "decimal128"),
+        ("value\0suffix", pa.int32(), 2, TableSchemaError, "written columns differ"),
+    ],
+    ids=["dotted-name", "fixed-size-binary", "decimal-widening", "nul-name"],
+)
+def test_create_rolls_back_refused_seed_or_schema(
+    spiral: None,
+    name: str,
+    arrow_type: pa.DataType,
+    value: Any,
+    error: type[Exception],
+    message: str,
+):
+    schema = pa.schema(
+        [pa.field("id", pa.int32(), nullable=False), pa.field(name, arrow_type)]
+    )
+    rows = pa.Table.from_pylist([{"id": 1, name: value}], schema=schema)
+    with pytest.raises(error, match=message) as caught:
+        _create(rows, schema=schema, key=("id",))
+    assert "Rolled back creation" in " ".join(caught.value.__notes__)
+    with pytest.raises(KeyError):
+        fake.ExternalProject(_PROJECT).table(f"default.{_NAME}")
+    with _create() as replacement:
+        assert replacement.as_table().num_rows == 1
+
+
+@pytest.mark.parametrize(
+    "replaced", [False, True], ids=["drop-refused", "table-replaced"]
+)
+def test_create_reports_failed_rollback_without_dropping_a_replacement(
+    spiral: None, monkeypatch: pytest.MonkeyPatch, replaced: bool
+):
+    project = fake.ExternalProject(_PROJECT)
+    identifier = f"default.{_NAME}"
+    denied = fake.SpiralError("seed refused by store")
+    created_ids: list[str] = []
+
+    def refuse(table: fake.FakeKeyedTable, rows: pa.Table) -> fake.FakeKeyedTable:
+        created_ids.append(table.resource_id)
+        if replaced:
+            project.drop_table(identifier)
+            project.create_table(
+                identifier, key_schema=pa.schema([_SCHEMA.field(c) for c in _KEY])
+            )
+        raise denied
+
+    def refuse_drop(url: str, token: str) -> None:
+        if replaced:
+            pytest.fail("rollback attempted to drop a replaced table")
+        raise fake.SpiralError("drop refused by store")
+
+    monkeypatch.setattr(fake.FakeKeyedTable, "append", refuse)
+    monkeypatch.setattr(keyed, "_http_drop_keyed_table", refuse_drop)
+    with pytest.raises(fake.SpiralError, match="seed refused") as caught:
+        _create()
+    assert caught.value is denied
+    (created_id,) = created_ids
+    assert (project.table(identifier).table_id != created_id) == replaced
+    note = " ".join(denied.__notes__)
+    assert f"{_PROJECT}/default/{_NAME}" in note
+    assert created_id in note
+    assert "complete schema registry" in note
+    assert ("no longer identifies" if replaced else "drop refused by store") in note
 
 
 def test_create_is_exclusive_and_keeps_other_schema_records(spiral: None):
@@ -381,6 +523,140 @@ def test_insert_rejects_off_midnight_date64_key_by_column_name(spiral: None):
         ):
             source.insert(table(86_400_000, 86_400_001))
         assert not source.check_for_new_data()
+
+
+@pytest.mark.parametrize("millis", [1, -1], ids=["epoch-day", "day-before-epoch"])
+def test_insert_checks_historical_date64_keys_for_the_entire_day(
+    spiral: None, millis: int
+):
+    schema = pa.schema(
+        [pa.field("id", pa.date64(), nullable=False), pa.field("value", pa.int32())]
+    )
+
+    def table(key: int, value: int) -> pa.Table:
+        return pa.Table.from_arrays(
+            [
+                pa.array([key], pa.int64()).view(pa.date64()),
+                pa.array([value], pa.int32()),
+            ],
+            schema=schema,
+        )
+
+    existing = fake.ExternalProject(_PROJECT).create_table(
+        f"default.{_NAME}", key_schema=pa.schema([schema.field("id")])
+    )
+    existing.write(table(millis, 7))
+    existing.record(schema)
+    midnight, day = (0, "1970-01-01") if millis > 0 else (-86_400_000, "1969-12-31")
+    with _read() as source:
+        held = source.as_table(all_info=True)
+        record_id = next(
+            n for n in held.column_names if n.startswith("_tag_record_id::")
+        )
+        assert held[record_id].to_pylist() == [f'{{"id":"{day}"}}']
+        with pytest.raises(
+            InputValidationError, match="already holds different content"
+        ):
+            source.insert(table(midnight, 8))
+        assert source.insert(table(midnight, 7)) == 0
+        assert not source.check_for_new_data()
+        assert source.as_table(all_info=True).equals(held)
+
+
+@pytest.mark.parametrize(
+    "date_type", [pa.date32(), pa.date64()], ids=["date32", "date64"]
+)
+def test_insert_date_keys_with_composite_prefix_and_suffix(
+    spiral: None, date_type: pa.DataType
+):
+    schema = pa.schema(
+        [
+            pa.field("prefix", pa.int32(), nullable=False),
+            pa.field("day", date_type, nullable=False),
+            pa.field("suffix", pa.int32(), nullable=False),
+            pa.field("value", pa.int32()),
+        ]
+    )
+    primary_key = pa.schema([schema.field(c) for c in ("prefix", "day", "suffix")])
+    day = 1 if pa.types.is_date32(date_type) else 86_400_000
+
+    def table(*values: tuple[int, int, int, int]) -> pa.Table:
+        return pa.Table.from_pylist(
+            [dict(zip(schema.names, row, strict=True)) for row in values], schema=schema
+        )
+
+    existing = fake.ExternalProject(_PROJECT).create_table(
+        f"default.{_NAME}", key_schema=primary_key
+    )
+    existing.write(table((1, 0, 1, 10), (1, 0, 2, 20), (2, 0, 1, 30)))
+    existing.record(schema)
+    with _read() as source:
+        rows = table((1, 0, 1, 10), (1, 0, 3, 40), (1, day, 1, 50))
+        assert source.insert(rows) == 2
+        assert source.insert(rows) == 0
+        assert source.check_for_new_data()
+        assert source.as_table().num_rows == 5
+
+
+def test_insert_refuses_date64_when_the_store_cannot_scan_days(
+    spiral: None, monkeypatch: pytest.MonkeyPatch
+):
+    schema = pa.schema(
+        [pa.field("id", pa.date64(), nullable=False), pa.field("value", pa.int32())]
+    )
+    rows = pa.Table.from_pylist([{"id": 0, "value": 1}], schema=schema)
+    existing = fake.ExternalProject(_PROJECT).create_table(
+        f"default.{_NAME}", key_schema=pa.schema([schema.field("id")])
+    )
+    existing.write(rows)
+    existing.record(schema)
+
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        raise fake.SpiralError("unsupported scan")
+
+    with _read() as source:
+        monkeypatch.setattr(fake.FakeKeyedTable, "scan", refuse)
+        with pytest.raises(
+            InputValidationError, match="date64 primary key.*whole calendar day"
+        ):
+            source.insert(rows)
+        assert not source.check_for_new_data()
+
+
+def test_insert_aligns_nested_struct_fields_with_the_stored_layout(spiral: None):
+    struct = pa.struct([("z", pa.int32()), ("a", pa.int32())])
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int32(), nullable=False),
+            pa.field("value", struct),
+            pa.field(
+                "nested", pa.large_list(pa.struct([("z", struct), ("a", pa.int32())]))
+            ),
+        ]
+    )
+
+    def table(key: int, value: int) -> pa.Table:
+        item = {"z": value, "a": 2}
+        return pa.Table.from_pylist(
+            [{"id": key, "value": item, "nested": [{"z": item, "a": 3}, None]}],
+            schema=schema,
+        )
+
+    seed = table(1, 5)
+    with _create(seed, schema=schema, key=("id",)) as source:
+        stored = source.as_table()
+        assert stored.schema.field("value").type == pa.struct(
+            [("a", pa.int32()), ("z", pa.int32())]
+        )
+        assert source.insert(seed) == 0
+        assert not source.check_for_new_data()
+        assert source.insert(table(2, 6)) == 1
+        with pytest.raises(
+            InputValidationError, match="already holds different content"
+        ):
+            source.insert(table(1, 7))
+        assert source.check_for_new_data()
+        assert source.as_table().num_rows == 2
 
 
 def test_retry_rechecks_the_store_after_a_lost_commit_response(

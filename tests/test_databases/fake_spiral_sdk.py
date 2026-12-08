@@ -1283,6 +1283,15 @@ def fake_http_get_json(url: str, token: str | None) -> dict[str, Any]:
     return page
 
 
+def fake_http_drop_keyed_table(url: str, token: str) -> None:
+    """Drop a keyed table by resource ID using the legacy table endpoint."""
+    assert token == "fake-token"
+    path = urllib.parse.urlsplit(url).path
+    prefix, table_id = path.rsplit("/", 1)
+    assert prefix == "/v1/tables"
+    _store().drop(urllib.parse.unquote(table_id))
+
+
 fake_module = types.SimpleNamespace(
     Client=FakeClient,
     KeyBound=FakeKeyBound,
@@ -1420,6 +1429,10 @@ def install(root: Path | str):
             patch(
                 "orcapod.databases.spiraldb_keyed.connector._http_get_json",
                 fake_http_get_json,
+            ),
+            patch(
+                "orcapod.databases.spiraldb_keyed.connector._http_drop_keyed_table",
+                fake_http_drop_keyed_table,
             ),
         ):
             yield
