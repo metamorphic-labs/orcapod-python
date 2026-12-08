@@ -102,9 +102,14 @@ from orcapod import PipelineJob
 from orcapod.errors import ProvisionalHashWarning
 
 assert importlib.util.find_spec("structural_writer") is None
+path = Path(sys.argv[1])
 with warnings.catch_warnings():
     warnings.simplefilter("ignore", ProvisionalHashWarning)
-    view = PipelineJob.load(Path(sys.argv[1]) / "job.json", read_only=True)
+    view = PipelineJob.load(path, read_only=True)
+if len(sys.argv) == 3:
+    # The source-only view exposes stored results. Use the save-capable job from
+    # the same process, where the read-only load has registered the rebuilt types.
+    PipelineJob.load(path).save(sys.argv[2])
 """
 
 
@@ -112,7 +117,7 @@ with warnings.catch_warnings():
 def test_read_only_restores_structural_columns_from_saved_schema(
     tmp_path: Path, layout: str
 ) -> None:
-    """A fresh process reads structural columns and their nested fields across Explode."""
+    """A fresh process reads and re-saves structural columns across Explode."""
     writer = tmp_path / "structural_writer.py"
     writer.write_text(
         _WRITER + _SNAPSHOT + "\nprint(json.dumps(snapshot(job.nodes)))\n"
@@ -128,12 +133,14 @@ def test_read_only_restores_structural_columns_from_saved_schema(
     reader.write_text(
         _READER + _SNAPSHOT + "\nprint(json.dumps(snapshot(view.nodes)))\n"
     )
-    loaded = subprocess.run(
-        [sys.executable, str(reader), str(tmp_path)],
-        check=True,
-        stdout=subprocess.PIPE,
-        text=True,
-    )
-    assert json.loads(loaded.stdout.splitlines()[-1]) == json.loads(
-        saved.stdout.splitlines()[-1]
-    )
+    original = tmp_path / "job.json"
+    resaved = tmp_path / "resaved.json"
+    expected = json.loads(saved.stdout.splitlines()[-1])
+    for args in ([str(original), str(resaved)], [str(resaved)]):
+        loaded = subprocess.run(
+            [sys.executable, str(reader), *args],
+            check=True,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        assert json.loads(loaded.stdout.splitlines()[-1]) == expected

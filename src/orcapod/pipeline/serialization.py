@@ -1404,7 +1404,9 @@ def deserialize_schema(
     result: dict[str, Any] = {}
     for name, type_str in schema_dict.items():
         try:
-            arrow_type = parse_arrow_type_string(type_str, type_converter)
+            arrow_type = parse_arrow_type_string(
+                type_str, type_converter, rebuild_structural=True
+            )
             result[name] = _python_type_of_saved_column(
                 name,
                 arrow_type,
@@ -1465,7 +1467,8 @@ def _require_text_reads_back(
 
     The one check of the writer of saved Arrow types (``arrow_type_texts``; CodeRabbit
     on PR 454): the text is read (``parse_arrow_type_string``) and written again, and
-    must come back the same. Logical identifiers omit the physical storage type,
+    must come back the same. Structural identifiers must already be registered
+    in the writer's context. Logical identifiers omit the physical storage type,
     so compare the storage separately to catch a mismatch at any depth. Checked
     before anything is written: ``Pipeline.save`` and ``PipelineJob.save`` raise,
     and the caller names the node.
@@ -1581,7 +1584,9 @@ def arrow_schema_from_texts(
     fields = []
     for name, type_str in schema_dict.items():
         try:
-            arrow_type = parse_arrow_type_string(type_str, type_converter)
+            arrow_type = parse_arrow_type_string(
+                type_str, type_converter, rebuild_structural=True
+            )
         except LogicalTypeIdentifierError as exc:
             raise exc.for_column(name) from exc
         except SavedSchemaVersionError as exc:
@@ -1649,7 +1654,9 @@ def deserialize_output_schema(
         restored: dict[str, Any] = {}
         for name, type_str in columns.items():
             try:
-                arrow_type = parse_arrow_type_string(type_str, type_converter)
+                arrow_type = parse_arrow_type_string(
+                    type_str, type_converter, rebuild_structural=True
+                )
                 restored[name] = _python_type_of_saved_column(
                     name,
                     arrow_type,
@@ -1816,7 +1823,9 @@ def deserialize_arrow_schema(
     fields = []
     for name, type_str in columns.items():
         try:
-            arrow_type = parse_arrow_type_string(type_str, type_converter)
+            arrow_type = parse_arrow_type_string(
+                type_str, type_converter, rebuild_structural=True
+            )
         except LogicalTypeIdentifierError as exc:
             raise exc.for_column(name) from exc
         except SavedSchemaVersionError as exc:
@@ -1830,7 +1839,12 @@ def deserialize_arrow_schema(
     return pa.schema(fields)
 
 
-def parse_arrow_type_string(type_str: str, type_converter: Any | None = None) -> Any:
+def parse_arrow_type_string(
+    type_str: str,
+    type_converter: Any | None = None,
+    *,
+    rebuild_structural: bool = False,
+) -> Any:
     """Parse an Arrow type string into a ``pa.DataType``.
 
     Handles both primitive types (``"int64"``, ``"large_string"``) and
@@ -1843,6 +1857,8 @@ def parse_arrow_type_string(type_str: str, type_converter: Any | None = None) ->
         type_str: Arrow type string to parse.
         type_converter: The saved node's converter for resolving logical identifiers.
             If omitted, logical types use the default context's converter.
+        rebuild_structural: Restore unregistered structural classes from saved
+            identifiers when loading a schema.
 
     Returns:
         The corresponding ``pa.DataType``.
@@ -1861,7 +1877,10 @@ def parse_arrow_type_string(type_str: str, type_converter: Any | None = None) ->
         if match is None:
             raise ValueError(f"Malformed fixed-size list: {type_str!r}")
         return pa.list_(
-            _parse_arrow_field(match.group(1), type_converter), int(match.group(2))
+            _parse_arrow_field(
+                match.group(1), type_converter, rebuild_structural=rebuild_structural
+            ),
+            int(match.group(2)),
         )
 
     if type_str.startswith("extension<"):
@@ -1891,7 +1910,9 @@ def parse_arrow_type_string(type_str: str, type_converter: Any | None = None) ->
             from orcapod.contexts import resolve_context
 
             type_converter = resolve_context(None).type_converter
-        logical_type = _resolve_saved_logical_type(name, metadata, type_converter)
+        logical_type = _resolve_saved_logical_type(
+            name, metadata, type_converter, rebuild_structural=rebuild_structural
+        )
         if logical_type is None:
             raise ValueError(f"Unregistered extension type: {name!r}")
         require_readable(logical_type, metadata)
@@ -1915,7 +1936,9 @@ def parse_arrow_type_string(type_str: str, type_converter: Any | None = None) ->
 
     if outer in ("list", "large_list"):
         # "list<item: int64>" or "list<item: struct<...>>"
-        child_type = _parse_arrow_field(inner, type_converter)
+        child_type = _parse_arrow_field(
+            inner, type_converter, rebuild_structural=rebuild_structural
+        )
         return (
             pa.large_list(child_type) if outer == "large_list" else pa.list_(child_type)
         )
@@ -1927,7 +1950,10 @@ def parse_arrow_type_string(type_str: str, type_converter: Any | None = None) ->
             return pa.struct([])
         fields = _split_struct_fields(inner)
         pa_fields = [
-            _parse_arrow_field(field_str, type_converter) for field_str in fields
+            _parse_arrow_field(
+                field_str, type_converter, rebuild_structural=rebuild_structural
+            )
+            for field_str in fields
         ]
         return pa.struct(pa_fields)
 
@@ -1945,13 +1971,21 @@ def parse_arrow_type_string(type_str: str, type_converter: Any | None = None) ->
         key_text, item_text = (part.strip() for part in parts)
         named = [_names_a_field(text) for text in (key_text, item_text)]
         if named == [True, True]:
-            key = _parse_arrow_field(key_text, type_converter)
-            item = _parse_arrow_field(item_text, type_converter)
+            key = _parse_arrow_field(
+                key_text, type_converter, rebuild_structural=rebuild_structural
+            )
+            item = _parse_arrow_field(
+                item_text, type_converter, rebuild_structural=rebuild_structural
+            )
             return pa.map_(key, item, keys_sorted)  # pyright: ignore[reportCallIssue, reportArgumentType]  # pyarrow takes fields for both; the stubs only types
         if named != [False, False]:
             raise ValueError(f"Cannot parse map type: {type_str!r}")
-        key_type = parse_arrow_type_string(key_text, type_converter)
-        value_type = parse_arrow_type_string(item_text, type_converter)
+        key_type = parse_arrow_type_string(
+            key_text, type_converter, rebuild_structural=rebuild_structural
+        )
+        value_type = parse_arrow_type_string(
+            item_text, type_converter, rebuild_structural=rebuild_structural
+        )
         if keys_sorted:
             return pa.map_(key_type, value_type, True)
         return pa.map_(key_type, value_type, False)
@@ -1983,18 +2017,23 @@ def _require_balanced_delimiters(type_str: str) -> None:
 
 
 def _resolve_saved_logical_type(
-    name: str, metadata: bytes, type_converter: TypeConverterProtocol
+    name: str,
+    metadata: bytes,
+    type_converter: TypeConverterProtocol,
+    *,
+    rebuild_structural: bool,
 ) -> LogicalTypeProtocol | None:
     """Resolve the logical type named by a saved extension identifier.
 
-    Structural classes and native containers can be registered using only their
-    identifiers. Resolve a container's logical element recursively to obtain the
-    element's storage for the container factory.
+    Native containers can be registered using their identifiers. Resolve a
+    container's logical element recursively to obtain its storage for the
+    container factory. Loading can also register structural classes.
 
     Args:
         name: The extension name.
         metadata: The extension metadata.
         type_converter: The converter that resolves and registers logical types.
+        rebuild_structural: Whether this is a load that can register structural classes.
 
     Returns:
         The logical type, or ``None`` if it cannot be resolved from the identifier.
@@ -2044,11 +2083,15 @@ def _resolve_saved_logical_type(
             "To migrate, rebuild the job or schema from the original pipeline "
             "under the current version and save it again."
         )
-    if category == STRUCTURAL_CATEGORY:
+    if rebuild_structural and category == STRUCTURAL_CATEGORY:
         return StructuralLogicalTypeFactory().resolve_from_record(
             name, fields, type_converter
         )
-    if category in (DATACLASS_CATEGORY, PYDANTIC_CATEGORY) and isinstance(record, dict):
+    if (
+        rebuild_structural
+        and category in (DATACLASS_CATEGORY, PYDANTIC_CATEGORY)
+        and isinstance(record, dict)
+    ):
         class_name = record.get("name")
         if isinstance(class_name, str):
             raise ValueError(
@@ -2062,7 +2105,9 @@ def _resolve_saved_logical_type(
         if not (name.startswith(prefix) and name.endswith("]")):
             return None
         element_text = name[len(prefix) : -1]
-        element_storage = parse_arrow_type_string(element_text, type_converter)
+        element_storage = parse_arrow_type_string(
+            element_text, type_converter, rebuild_structural=rebuild_structural
+        )
     else:
         element_name = fields.get("element_ext_name")
         if not isinstance(element_name, str):
@@ -2074,7 +2119,10 @@ def _resolve_saved_logical_type(
             else b""
         )
         element = _resolve_saved_logical_type(
-            element_name, element_metadata, type_converter
+            element_name,
+            element_metadata,
+            type_converter,
+            rebuild_structural=rebuild_structural,
         )
         if element is None:
             return None
@@ -2085,7 +2133,9 @@ def _resolve_saved_logical_type(
     return type_converter.get_logical_type_by_arrow_extension_name(name)
 
 
-def _parse_arrow_field(text: str, type_converter: Any | None) -> Any:
+def _parse_arrow_field(
+    text: str, type_converter: Any | None, *, rebuild_structural: bool
+) -> Any:
     """Restore a nested field's type and nullability from schema text."""
     import pyarrow as pa
 
@@ -2108,7 +2158,9 @@ def _parse_arrow_field(text: str, type_converter: Any | None) -> Any:
         type_text = type_text[: -len(" not null")]
     return pa.field(
         name,
-        parse_arrow_type_string(type_text, type_converter),
+        parse_arrow_type_string(
+            type_text, type_converter, rebuild_structural=rebuild_structural
+        ),
         nullable=nullable,
     )
 

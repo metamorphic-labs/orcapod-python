@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from pathlib import Path
 
 import pyarrow as pa
 import pytest
@@ -57,6 +58,9 @@ def test_save_rejects_mismatched_structural_storage(tmp_path, placement: str) ->
     tags = pa.schema([pa.field("site", pa.int64()), pa.field("trial", pa.int64())])
     other = pa.field("count", pa.int64())
     context = create_registry().get_context()
+    converter = context.type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    converter.register_python_class(Pair)
     if placement == "top_level":
         column = pair
         # The explicit Arrow types of a slot with Python schemas reach the writer
@@ -82,7 +86,69 @@ def test_save_rejects_mismatched_structural_storage(tmp_path, placement: str) ->
         MapColumns({"site": "location", "count": "total"})(source)
 
     path = tmp_path / "pipeline.json"
-    with pytest.raises(ValueError, match=f"column {column.name!r}"):
+    with pytest.raises(ValueError, match=f"column {column.name!r}: its Arrow storage"):
+        pipeline.save(path)
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("difference", ["nested_logical_identifier", "list_item_name"])
+def test_save_rejects_unregistered_structural_storage(
+    tmp_path, difference: str
+) -> None:
+    """A source slot cannot save storage hidden by an unregistered identifier."""
+
+    @orcapod.dataclass
+    class Details:
+        values: list[int]
+        text: str
+
+    writer_converter = create_registry().get_context().type_converter
+    assert isinstance(writer_converter, UniversalTypeConverter)
+    writer_converter.register_python_class(Details)
+    extension = writer_converter.python_type_to_arrow_type(Details)
+    assert isinstance(extension, pa.ExtensionType) and isinstance(
+        extension.storage_type, pa.StructType
+    )
+    identifier = arrow_type_identifier(extension)
+    values = extension.storage_type.field("values")
+    text = extension.storage_type.field("text")
+    if difference == "nested_logical_identifier":
+        path_type = writer_converter.python_type_to_arrow_type(Path)
+        assert isinstance(path_type, pa.ExtensionType)
+        path_identifier = arrow_type_identifier(path_type)
+        text = text.with_metadata(
+            {
+                b"ARROW:extension:name": path_identifier.name.encode("utf-8"),
+                b"ARROW:extension:metadata": path_identifier.metadata,
+            }
+        )
+    else:
+        list_type = values.type
+        assert isinstance(list_type, pa.LargeListType)
+        values = values.with_type(
+            pa.large_list(list_type.value_field.with_name("element"))
+        )
+    details = pa.field(
+        "details",
+        pa.struct([values, text]),
+        metadata={
+            b"ARROW:extension:name": identifier.name.encode("utf-8"),
+            b"ARROW:extension:metadata": identifier.metadata,
+        },
+    )
+    source = SourceNode(
+        "source",
+        pa.schema([pa.field("site", pa.int64()), pa.field("trial", pa.int64())]),
+        pa.schema(
+            [pa.field("count", pa.int64()), pa.field("outer", pa.struct([details]))]
+        ),
+        data_context=create_registry().get_context(),
+    )
+    with Pipeline(name="structural_storage") as pipeline:
+        MapColumns({"site": "location", "count": "total"})(source)
+
+    path = tmp_path / "pipeline.json"
+    with pytest.raises(ValueError, match="column 'outer'.*Unregistered extension type"):
         pipeline.save(path)
     assert not path.exists()
 
