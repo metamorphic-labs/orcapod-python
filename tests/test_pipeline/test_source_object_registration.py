@@ -1488,7 +1488,7 @@ def test_capture_accepts_own_slots_and_another_jobs_stored_results(
             scale.pod(upstream.before, label="borrowed")
         scale.pod(stored_source, label="stored")
     assert "borrowed" not in receiver.nodes
-    receiver.bind(sources={stored_source.source_name: stored_source})
+    receiver.bind(sources={upstream.before.label: stored_source})
     receiver.run(orchestrator=orchestrator())
     assert sorted(receiver.stored.as_table()["scaled"].to_pylist()) == [30, 70]
 

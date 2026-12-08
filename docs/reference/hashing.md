@@ -217,7 +217,10 @@ apart, the kind being `source_type`; the id is rebuilt from them, never parsed o
 string. Loaded where the class declares another version, the source is rebuilt as the
 installed version, with that version's id (`SourceVersionWarning`); the saved id is never
 rewritten. A config saved before ITL-1425 (a `source_id`, no `source_name`) is refused. A
-job's input slot is named by its source's name, not its full id.
+job's input slot uses its source's name. A job-backed derived source without a supplied
+`source_id=` uses the origin node's label as the slot name. The name enters the slot
+and downstream node hashes through the name chain. Pipeline hashes, content hashes,
+and stored paths are independent of the slot name.
 | folded source id of `Batch` / `GroupBy` (a system-tag value, not a source) | | `batch_v1:<hex>` / `group_v1:<hex>` |
 
 An in-memory default hashes the table as given, rows in the order they came in: the user may
@@ -456,7 +459,7 @@ test session with `-p tests.test_hashing.hash_site_trace`.
 | `schema:` / `instance:` / `node:` path components | `core/nodes/function_node.py:FunctionNodeBase.node_identity_path`, `core/nodes/operator_node.py:OperatorNodeBase._identity_path_from_hashes`, `side_effects.py:SideEffectJobNode.attach_databases`, `core/sources/cached_source.py:CachedSource._unversioned_cache_path` |
 | listed function pipeline table's `schema:` and `instance:` components | `core/sources/discovery.py:_pipeline_path`, `core/sources/discovery.py:_pipeline_records_by_node`, `core/sources/discovery.py:_entry` |
 | `tag_copies_<hex>` path component for an explicit source cache (semantic hash of the sorted tag-copy pairs) | `core/sources/cached_source.py:CachedSource._cache_table_base_path` |
-| implicit source-node slot names for streams with no source name | `core/nodes/source_node.py:slot_name_for` |
+| implicit source-node slot names | `core/nodes/source_node.py:slot_name_for` |
 | source system-tag column name (schema digest) | `utils/schema_utils.py:compute_schema_hash` |
 | system-tag suffixes of `Join`, `MergeJoin`, `Batch`, `GroupBy`, `Explode` | `core/operators/join.py:Join._compute_system_tag_suffixes`, `core/operators/join.py:Join._predict_system_tag_schema`, `core/operators/join.py:Join.static_process`, `core/operators/merge_join.py:MergeJoin._system_tag_suffix`, `core/operators/batch.py:Batch.unary_output_schema`, `core/operators/batch.py:Batch.unary_static_process`, `core/operators/group_by.py:GroupBy.unary_output_schema`, `core/operators/group_by.py:GroupBy.unary_static_process`, `core/operators/explode.py:Explode._system_tag_suffix` |
 | a saved hash shown as a digest | `core/nodes/function_node.py:_bare_digest` |

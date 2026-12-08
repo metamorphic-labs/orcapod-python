@@ -86,7 +86,7 @@ node:
 
 | Kind of step | Name in `job.nodes` |
 |---|---|
-| Source | Its `source_id` |
+| Source | Its source name, or the origin node's label for a stored-result source without an explicit `source_id` |
 | Function pod | The `label=` passed when it was applied; otherwise the function's name |
 | Operator | The operator's class name (`Join`, `GroupBy`), numbered when there are several (`SelectDataColumns_1`) |
 
@@ -96,7 +96,8 @@ print(sorted(job.nodes))
 ```
 
 The order in which `job.nodes` lists its names is not meaningful and can differ between
-Python sessions; look nodes up by name.
+Python sessions. Use `job.<label>` for labels that are Python identifiers and do
+not conflict with a job attribute. Use `job.nodes[label]` for any label.
 
 A node is a stream: `output_schema()`, `keys()`, `iter_data()`, `as_table()` and
 `as_pandas_df()` work on it, and show the rows of the job's **current run** in this Python
@@ -465,8 +466,8 @@ print(job_a.nodes["bmi"].as_table().num_rows, job_b.nodes["bmi"].as_table().num_
 # 3 1
 ```
 
-`sources` maps a source slot's name (the `source_id` used when the blueprint was recorded)
-to the source to use. A source bound to a slot must have the slot's tag and data columns
+`sources` maps each recorded slot name to the source to use. A source bound to a slot
+must have the slot's tag and data columns
 with the same Arrow types (a column the slot declares nullable also accepts a non-null one);
 any other source raises `SourceSpecMismatchError`, and an unknown slot name raises
 `ValueError`. A slot made from a source keeps that source's Arrow types, so an `int32`
@@ -690,8 +691,8 @@ print(loaded.nodes["bmi"].get_all_records().num_rows)
 # 4
 ```
 
-A loaded job is for **reading stored results**. The file holds the names of your functions,
-not their code, so a loaded job cannot compute:
+Load a job to **read stored results**. The file holds the names of your functions,
+so a job that contains function nodes needs the original Python definitions to compute:
 
 - Its nodes have not run in this process, so they are empty. `get_all_records()` and
   `as_source()` read what the database holds for the node: here the three rows of cohort A
@@ -770,7 +771,9 @@ rows = published_job.nodes["bmi"].as_source().as_table().sort_by("subject_id")
 print(rows["subject_id"].to_pylist())
 # ['mouse_02', 'mouse_03', 'mouse_11']
 
-published_sources = reader.load(publication.name, read_only=True, database=database)
+published_sources = reader.load(
+    publication.name, ver=publication.version, read_only=True, database=database
+)
 rows = published_sources.nodes["bmi"].as_table().sort_by("subject_id")
 print(rows["subject_id"].to_pylist())
 # ['mouse_02', 'mouse_03', 'mouse_11']
@@ -832,6 +835,48 @@ provisional `SourceOnlyPipelineJob` with stored sources, saved labels, and
 the reasons other nodes are unavailable. To read function results from a saved
 separate result database, pass `result_database=` or load from a keyed SpiralDB
 repository whose database matches the saved result binding.
+
+### Publish an operator view that readers can extend
+
+Use a separate job to publish the operators readers can build on. In the view
+job, use `node.as_source()` on the producer's function nodes to read stored
+results. The view needs only those sources and reconstructable operators.
+
+```python
+view_job = PipelineJob("bmi_view", database=database)
+with view_job:
+    metrics = job.bmi.as_source().map_data(bmi="metric", label="metrics")
+    metrics.map_data(metric="reading", label="readings")
+view_job.run()
+view_publication = repository.publish(view_job)
+```
+
+Load the view with the default `read_only=False`. A job-backed source's saved
+binding records its identity but cannot reopen the origin job. Restore the
+binding by slot name from the same producer version. A source from the
+producer's stored-result view can supply that binding. Use the restored
+operator nodes inside `with loaded_view:` and then run or save the extended job.
+
+```python
+loaded_view = reader.load(view_publication.name, ver=view_publication.version, database=database)
+loaded_view.bind(sources={"bmi": published_sources.nodes["bmi"]})
+with loaded_view:
+    loaded_view.metrics.map_data(metric="bmi_metric", label="display")
+    loaded_view.readings.map_data(reading="bmi_reading", label="export")
+loaded_view.run()
+print(sorted(loaded_view.nodes))
+# ['bmi', 'display', 'export', 'metrics', 'readings']
+```
+
+A stored-result source takes its slot name from the origin node's label.
+Two sources that would take the same slot name raise
+`SourceSlotNameCollisionError`. Pass a distinct `source_id=` to one of the
+producer's `as_source()` calls and use that name when restoring the binding.
+Previously saved jobs keep their recorded slot names.
+
+Use the same loaded view to extend its operator steps. A separate
+`PipelineJob` can start from stored function results via `node.as_source()`.
+Operator outputs are outside this published-view workflow.
 
 ## How it connects to other concepts
 

@@ -849,6 +849,13 @@ class DerivedSource(RootSource):
         )
 
     @property
+    def default_slot_name(self) -> str | None:
+        """Name an implicit slot after its result node unless given a source ID."""
+        if self._explicit_source_id is None and self.live_source_inputs is None:
+            return self._origin.label
+        return None
+
+    @property
     def stored_result_origin(self) -> StreamProtocol | None:
         """Return the stored-result node whose live schema and keys this source uses."""
         if self._source_only or self.live_source_inputs is not None:
