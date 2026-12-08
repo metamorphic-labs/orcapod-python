@@ -3,16 +3,23 @@
 ## Proposed API
 
 ```python
-job = repo.load_template(("examples", "daily"), name=("reader", "daily"), database=db)
-pinned = repo.load_template("daily", ver=2, name="reader-daily", database=db)
-local = PipelineJob.load_template("saved-job.json", name="local-daily", database=db)
+publication = publisher_repo.publish(publisher_job, name=("examples", "daily"))
+
+job = reader_repo.load_template(
+    publication.name,
+    ver=publication.version,
+    name=("reader", "daily"),
+    database=reader_db,
+)
+job.run()
 ```
 
 `PipelineRepository.load_template(publication_name, ver=None, *, name, database)`
 selects the latest committed publication or a pinned version using the same
 lookup as `load`. `PipelineJob.load_template(path, *, name, database)` takes a
 saved job file. Both return a fresh `PipelineJob` through the same template
-loader. `name` and `database` are required keyword arguments. Omitting either
+loader. The example assumes the input can be rebuilt and the function code is
+installed. `name` and `database` are required keyword arguments. Omitting either
 raises `TypeError`. Empty names and `database=None` raise `ValueError`. `name`
 accepts a string or tuple of nonempty name components and must differ from the
 saved job name. The caller supplies a fresh destination scope under their
@@ -43,10 +50,10 @@ its inherited name. Use the existing `sources=` argument for explicit bindings.
   the saved cache path and even replay from a proxy. Preserve the slots and safe
   input recipes for a subsequent save. Drop storage-bearing recipes excluded by
   this rule so a later load cannot reopen them. Readers can bind a fresh source.
-- Share ITL-2073's `FunctionPod.from_config` restoration and identity check. On
-  missing code or an identity mismatch, preserve the node and saved descriptor
-  and warn with the label and reason. An unavailable operator or side-effect pod
-  also stays read-only. A run whose selected graph reaches a read-only node
+- Share ITL-2073's restoration and read-only fallback. Under the recommended
+  identity policy below, missing code or an identity mismatch preserves the node
+  and saved descriptor and warns with the label and reason. An unavailable
+  operator or side-effect pod also stays read-only. A run that reaches a read-only node
   raises before execution and identifies the blocking node. Independent runnable
   branches can run through their node entry points. The fresh job has no stored
   rows for read-only nodes. Extension, save, and publish preserve these nodes
@@ -80,9 +87,26 @@ its inherited name. Use the existing `sources=` argument for explicit bindings.
 
 ## Decisions for approval
 
-- Prefer `load_template` to a flag on `load`. The separate method keeps the
-  publication selector and destination `name` distinct and keeps required
-  destination arguments out of stored-result loading.
+- **API shape.** Recommend `repo.load_template(publication_name, name=..., database=...)`
+  for a single call with distinct names and required destination arguments.
+  `repo.load(publication_name, as_template=True, new_name=..., database=...)`
+  is discoverable from `load`, but changes the meaning of `database` with the
+  flag and needs a second name parameter. A two-step
+  `repo.get_template(publication_name).create_job(name=..., database=...)` makes
+  sense for a reusable template object and adds a step for the common workflow.
+- **Which installed implementation should run?** This remains open. Today
+  `FunctionPod.from_config` imports the callable and combines its installed body
+  with the saved version and output keys. It does not select the installed
+  wrapper's `module.f.pod`. After a change, the reconstruction can have a URI
+  that matches neither pod, or it can appear to match the saved URI while hiding
+  a changed installed declaration. For the first version, recommend ITL-2073's
+  rule: use the installed pod only when its URI equals the saved URI and
+  otherwise preserve it as read-only. The published definition then determines
+  which inputs, outputs, and downstream identities the template promises. URI
+  equality checks the declared identity and does not prove the body is unchanged.
+  The alternative is to adopt the installed pod with its own identity, revalidate
+  downstream schemas and recompute affected hashes. That would make sense as an
+  explicit upgrade when the reader wants to move the template to newer code.
 - Require a reader-owned, empty output scope. Reject overlaps detectable from
   saved output descriptors and backend view identity without opening the saved
   store. Document that the caller must avoid aliases or overlapping scopes the
