@@ -50,14 +50,22 @@ its inherited name. Use the existing `sources=` argument for explicit bindings.
   the saved cache path and even replay from a proxy. Preserve the slots and safe
   input recipes for a subsequent save. Drop storage-bearing recipes excluded by
   this rule so a later load cannot reopen them. Readers can bind a fresh source.
-- Share ITL-2073's restoration and read-only fallback. Under the recommended
-  identity policy below, missing code or an identity mismatch preserves the node
-  and saved descriptor and warns with the label and reason. An unavailable
-  operator or side-effect pod also stays read-only. A run that reaches a read-only node
-  raises before execution and identifies the blocking node. Independent runnable
-  branches can run through their node entry points. The fresh job has no stored
-  rows for read-only nodes. Extension, save, and publish preserve these nodes
-  and their edges.
+- Share ITL-2073's restoration using `FunctionPod.from_config`. If the function
+  cannot be imported, preserve its node and saved descriptor as read-only and
+  warn with the label and reason. The new store starts empty, so this fallback
+  has no stored function results to read. An unavailable operator or side-effect
+  pod also stays read-only. A run that reaches a read-only node raises before
+  execution and identifies the blocking node. Independent runnable branches can
+  run through their node entry points. Extension, save, and publish preserve
+  read-only nodes and their edges.
+
+### Installed function code
+
+`FunctionPod.from_config` imports the callable by its saved module path and
+name. It uses the saved version and output keys and executes the installed body.
+Loading adds no identity check. A function changed since saving can produce
+different results or become incompatible with the saved definition. Document
+this known limitation in the template workflow. ITL-2076 tracks the follow-up.
 
 ## Identity and storage
 
@@ -76,8 +84,7 @@ its inherited name. Use the existing `sources=` argument for explicit bindings.
   paths under `database.at(*name)` for node records, operator caches and logs, and
   `database.at(*name, "_result")` for function results. Relative suffixes can be
   equal, but the effective destination paths must be disjoint. Do not attach
-  publisher-owned pod or data-function caches. If a pod cannot be restored
-  without an external cache, retain it as read-only. No persisted operator
+  publisher-owned pod or data-function caches. No persisted operator
   output is loaded as input, and no cross-job capture is needed.
 - Use the normal format and graph validation. Invalid publication selectors,
   malformed definitions or source configs, and graph conflicts fail with the
@@ -94,27 +101,14 @@ its inherited name. Use the existing `sources=` argument for explicit bindings.
   flag and needs a second name parameter. A two-step
   `repo.get_template(publication_name).create_job(name=..., database=...)` makes
   sense for a reusable template object and adds a step for the common workflow.
-- **Which installed implementation should run?** This remains open. Today
-  `FunctionPod.from_config` imports the callable and combines its installed body
-  with the saved version and output keys. It does not select the installed
-  wrapper's `module.f.pod`. After a change, the reconstruction can have a URI
-  that matches neither pod, or it can appear to match the saved URI while hiding
-  a changed installed declaration. For the first version, recommend ITL-2073's
-  rule: use the installed pod only when its URI equals the saved URI and
-  otherwise preserve it as read-only. The published definition then determines
-  which inputs, outputs, and downstream identities the template promises. URI
-  equality checks the declared identity and does not prove the body is unchanged.
-  The alternative is to adopt the installed pod with its own identity, revalidate
-  downstream schemas and recompute affected hashes. That would make sense as an
-  explicit upgrade when the reader wants to move the template to newer code.
 - Require a reader-owned, empty output scope. Reject overlaps detectable from
   saved output descriptors and backend view identity without opening the saved
   store. Document that the caller must avoid aliases or overlapping scopes the
   backend cannot identify. Keep separate result databases out of this entry point.
-- Leave all saved cache-backed inputs unbound in the first version. Later support
-  could rebuild the origin with a reader-owned cache, if needed. Keep saved
-  side-effect nodes read-only unless their restoration and safe destination
-  binding are specified separately.
+- **Cache-backed inputs.** Recommend leaving saved cache-backed inputs unbound
+  in the first version. Later support could rebuild the origin with a reader-owned
+  cache. Keep saved side-effect nodes read-only unless their restoration and safe
+  destination binding are specified separately.
 
 ## Verification and docs
 
@@ -130,9 +124,11 @@ its inherited name. Use the existing `sources=` argument for explicit bindings.
   output database. Cover in-memory and moved sources, schema mismatch, a
   reloadable derived source, and a cache around a derived job-result source.
   Verify unbound reporting, rebinding and extension, and safe save/reload.
-- Cover import failure and identity drift. Check the warning and preserved DAG,
-  that attempts to run the blocked branch fail before writes, and that a restored
-  descriptor remains publishable. Keep normal and `read_only=True` loads covered.
+- Cover import failure. Check the warning and preserved DAG, that attempts to run
+  the blocked branch fail before writes, and that a restored descriptor remains
+  publishable. Check that an importable callable with a changed implementation
+  still loads from the saved config and runs the installed body. Keep normal and
+  `read_only=True` loads covered.
 - Add an executable example to the publishing section of `docs/concepts/pipeline-job.md`,
   update its saved-job and blueprint guidance, and add the implementation's
   changelog fragment. Explain that template loading imports publisher-specified
