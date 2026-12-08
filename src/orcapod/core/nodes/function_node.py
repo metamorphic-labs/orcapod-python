@@ -104,6 +104,7 @@ from orcapod.errors import (
     TypeIdentityError,
     OrcapodDatabaseWriteError,
     StoredTableSchemaError,
+    UnboundSourceError,
     UnstorableColumnError,
 )
 from orcapod.hashing.prefetch import prefetched_columns, prefetched_rows
@@ -898,12 +899,16 @@ class FunctionNodeBase(StreamBase):
     # ------------------------------------------------------------------
 
     def content_hash(self, hasher=None) -> ContentHash:
-        """Return the content hash, using stored value in read-only mode."""
-        if self._function_pod is None and self._stored_content_hash is not None:
-            from orcapod.types import ContentHash as CH
-
-            return CH.from_string(self._stored_content_hash)
-        return super().content_hash(hasher)
+        """Return the live identity, or the saved run's when it cannot be rebuilt."""
+        saved_hash = self._stored_content_hash
+        if self._function_pod is None and saved_hash is not None:
+            return ContentHash.from_string(saved_hash)
+        try:
+            return super().content_hash(hasher)
+        except UnboundSourceError:
+            if saved_hash is None:
+                raise
+            return ContentHash.from_string(saved_hash)
 
     def pipeline_hash(self, hasher=None) -> ContentHash:
         """Return the pipeline hash, using stored value in read-only mode."""
@@ -933,27 +938,7 @@ class FunctionNodeBase(StreamBase):
                 converter.arrow_schema_to_python_schema(data),
             )
         if self._function_pod is None:
-            from orcapod.logical_types.identifier import LogicalTypeIdentifierError
-            from orcapod.pipeline.serialization import (
-                SavedSchemaVersionError,
-                deserialize_output_schema,
-            )
-
-            try:
-                return deserialize_output_schema(
-                    self._stored_schema,
-                    self.data_context.type_converter,
-                )
-            except (LogicalTypeIdentifierError, SavedSchemaVersionError) as exc:
-                exc.args = (
-                    f"Cannot restore the output schema of loaded node {self.label!r}: {exc}",
-                )
-                raise
-            except ValueError as exc:
-                raise ValueError(
-                    f"Cannot restore the output schema of loaded node {self.label!r}: "
-                    f"{exc}"
-                ) from exc
+            return self._read_saved_output_schema()
         # Memoized (ITL-1111). The prediction depends on the data function's declared
         # output types and on the input stream's schema; the ``upstreams`` setter and a
         # job's ``bind`` clear it when the input changes. Never on rows.
@@ -967,6 +952,29 @@ class FunctionNodeBase(StreamBase):
                 ),
             ),
         )
+
+    def _read_saved_output_schema(self) -> tuple[Schema, Schema]:
+        """Resolve the schema recorded for this node's historical rows."""
+        from orcapod.logical_types.identifier import LogicalTypeIdentifierError
+        from orcapod.pipeline.serialization import (
+            SavedSchemaVersionError,
+            deserialize_output_schema,
+        )
+
+        try:
+            return deserialize_output_schema(
+                self._stored_schema,
+                self.data_context.type_converter,
+            )
+        except (LogicalTypeIdentifierError, SavedSchemaVersionError) as exc:
+            exc.args = (
+                f"Cannot restore the output schema of loaded node {self.label!r}: {exc}",
+            )
+            raise
+        except ValueError as exc:
+            raise ValueError(
+                f"Cannot restore the output schema of loaded node {self.label!r}: {exc}"
+            ) from exc
 
     def keys(
         self,
@@ -1993,7 +2001,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             )
         for pod in (self._cached_function_pod, self._ephemeral_cached_pod):
             if pod is not None and pod.record_path:
-                path = self._saved_view_result_path(pod.result_database, saved_hash)
+                path = (
+                    pod.record_path
+                    if saved_hash is None
+                    else self._saved_view_result_path(pod.result_database, saved_hash)
+                )
                 tables.append((pod.result_database, path))
         for database, record_path in tables:
             database.refresh_table(record_path)
@@ -2294,6 +2306,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             )
             node._descriptor = descriptor
             node._stored_content_hash = job_content_hash
+            node._stored_schema = descriptor.get("output_schema", {})
             node._expected_row_count = expected_row_count
             if node._pipeline_database is None:
                 node._load_status = LoadStatus.UNAVAILABLE
@@ -4809,6 +4822,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 database holds. The database is the source of truth.
         """
         self._require_readable_stub()
+        if self._saved_view_hash is not None:
+            _ = self._read_saved_output_schema()
         # A read of what is stored reads the store as it is now (ITL-1408).
         self._refresh_stored_tables(saved_run=True)
         fetched = self._fetch_joined_records(saved_run=True)
@@ -5394,7 +5409,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             ) from exc
         expected = self.declared_data_tags()
         if set(stored) != set(expected):
-            source = "pod" if self._function_pod is not None else "saved job"
+            source = "saved job" if self._descriptor else "pod"
             raise InputValidationError(
                 f"Function node {self.label!r}: the pipeline table {table_path} marks "
                 f"the data-tags {sorted(stored)}, but the node's {source} "
