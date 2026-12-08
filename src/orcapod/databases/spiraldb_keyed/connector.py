@@ -35,6 +35,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from typing_extensions import override
 
+from orcapod.databases.spiraldb_keyed import schema_table
 from orcapod.databases.spiraldb_keyed.nullability import (
     cast_changed_columns,
     check_no_nulls,
@@ -436,6 +437,7 @@ class _SharedClient:
 # lock a thread of the parent held stays locked.
 _clients: WeakValueDictionary[Any, _SharedClient] = WeakValueDictionary()
 _kept_rows: dict[tuple[str | None, str, str], KeptRows] = {}
+_source_write_locks: dict[tuple[str, str, str], Lock] = {}
 _registry_lock = Lock()  # held for the registries' own operations only
 
 
@@ -446,10 +448,11 @@ def _forget_in_child() -> None:
     trusted service addresses are kept (the child runs what its parent built), under a
     new lock (ITL-1789).
     """
-    global _clients, _kept_rows, _registry_lock
+    global _clients, _kept_rows, _registry_lock, _source_write_locks
     global _trusted_services_lock, _service_clients_lock
     _clients = WeakValueDictionary()
     _kept_rows = {}
+    _source_write_locks = {}
     _registry_lock = Lock()
     _trusted_services_lock = Lock()
     _service_clients_lock = Lock()
@@ -1339,6 +1342,22 @@ class SpiralDBTable:
         the version at the lookup), as SpiralDB resolves it."""
         return int(self._at(asof).version_id)  # pyright: ignore[reportAny]
 
+    def _source_rows_for_keys(
+        self, keys: Sequence[Sequence[pa.Array[Any]]]
+    ) -> pa.Table:
+        """Read complete rows for an insert's exact keys under the recorded schema."""
+        reading = self._reading(self._table)
+        found = scan_keys(self._table, reading.schema.names, keys)
+        return pa.Table.from_batches(
+            [reading.prepare(batch) for batch in found.to_batches()],
+            schema=reading.schema,
+        )
+
+    def _append_source_rows(self, rows: pa.Table) -> None:
+        """Commit rows after the source has ruled out existing keys."""
+        with self._connector._service_call("insert rows into", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
+            _ = self._table.append(rows)
+
     def _at(self, asof: int | None) -> Any:
         """Return the SDK's handle of this same table at version ``asof``."""
         self._connector._require_open()  # pyright: ignore[reportPrivateUsage]  # owns the handle
@@ -1853,6 +1872,81 @@ class SpiralDBKeyedConnector:
                 f"{SCHEMA_TABLE!r} is reserved: it is where Orcapod keeps the schemas of "
                 f"the tables of dataset {self._dataset!r}"
             )
+
+    def _source_write_lock(self) -> Lock:
+        """Serialize source writes in this dataset across client handles in the process."""
+        self._require_open()
+        scope = (self.service_address(), self._project_id, self._dataset)
+        with _registry_lock:
+            return _source_write_locks.setdefault(scope, Lock())
+
+    def _create_source_table(
+        self, table_name: str, key: Sequence[str], rows: pa.Table
+    ) -> str:
+        """Create and seed a source table under the dataset's source write lock."""
+        self._require_open()
+        self._require_user_table(table_name)
+        project, dataset = self._project_id, self._dataset
+        registry = _open_keyed_table(
+            self._client, project, dataset, SCHEMA_TABLE, self._health
+        )
+        records: dict[str, schema_table.SchemaRow] = {}
+        scope = schema_table.Scope(
+            project, dataset, hashlib.sha256(b"orcapod sources").hexdigest()
+        )
+        if registry is not None:
+            with self._service_call("read", SCHEMA_TABLE):
+                records, marker = schema_table.read_complete_snapshot(
+                    registry, project, dataset
+                )
+            scope = schema_table.Scope(project, dataset, str(marker["plan_digest"]))
+
+        key_schema = pa.schema([rows.schema.field(name) for name in key])
+        with self._service_call("create", table_name):
+            table = _create_keyed_table(
+                self._client, project, dataset, table_name, key_schema, exist_ok=False
+            )
+        table_id = str(table.resource_id)
+        try:
+            with self._service_call("write the first rows of", table_name):
+                written = table.append(rows)
+                physical: pa.Schema = written.schema()
+            recorded = schema_table.schema_in_storage_order(rows.schema, physical)
+            record = schema_table.SchemaRow(
+                table_id,
+                table_name,
+                tuple(key),
+                recorded.serialize().to_pybytes(),
+                schema_table.FROM_RECORD,
+                int(written.version_id),
+            )
+            records[table_id] = record
+            values = [
+                record.stored(),
+                schema_table.marker_values(scope, records.values()),
+            ]
+            with self._service_call("record the schema of", table_name):
+                if registry is None:
+                    registry = _create_keyed_table(
+                        self._client,
+                        project,
+                        dataset,
+                        SCHEMA_TABLE,
+                        schema_table.KEY_SCHEMA,
+                        exist_ok=False,
+                    )
+                _ = registry.append(
+                    pa.Table.from_pylist(values, schema=schema_table.ROW_SCHEMA)
+                )
+        except Exception as exc:
+            exc.add_note(
+                f"SpiralDB created {self._qualified(table_name)} with table ID {table_id}. "
+                "An administrator must verify which writes committed and restore a "
+                "complete schema registry, including the declaration if the first rows "
+                "were committed, before retrying."
+            )
+            raise
+        return table_id
 
     def get_table_names(self) -> list[str]:
         """Return all table names in this connector's dataset, sorted alphabetically.

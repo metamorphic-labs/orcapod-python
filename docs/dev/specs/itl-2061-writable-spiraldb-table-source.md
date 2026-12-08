@@ -2,10 +2,11 @@
 
 ## Proposed public API
 
-`SpiralDBTableSource.create(project_id, table_name, *, schema, primary_key,
-dataset="default", config=None, overrides=None)` creates an empty keyed table in an
-existing dataset and returns an ordinary `SpiralDBTableSource`. `schema` is a
-`pyarrow.Schema` and `primary_key` is a nonempty ordered sequence of column names.
+`SpiralDBTableSource.create(project_id, table_name, *, schema, primary_key, rows,
+dataset="default", config=None, overrides=None)` creates a keyed table with a nonempty
+initial Arrow table in an existing dataset and returns an ordinary
+`SpiralDBTableSource`. `schema` is a `pyarrow.Schema` and `primary_key` is a nonempty
+ordered sequence of column names.
 `source.insert(rows: pa.Table) -> int` returns the number of rows actually inserted.
 An empty valid batch or a batch entirely of identical retries returns `0`.
 
@@ -23,9 +24,12 @@ schema = pa.schema([
 methods = SpiralDBTableSource.create(
     project_id, "analysis_methods", dataset=dataset,
     schema=schema, primary_key=("method_id",),
+    rows=pa.Table.from_pylist(
+        [{"method_id": "baseline", "threshold": 3}], schema=schema,
+    ),
 )
 methods.insert(pa.Table.from_pylist(
-    [{"method_id": "baseline", "threshold": 3}], schema=schema,
+    [{"method_id": "strict", "threshold": 5}], schema=schema,
 ))
 
 @function_pod(output_keys="effective_threshold")
@@ -59,6 +63,7 @@ copies, provenance and system columns are added on read.
      private. Other source kinds can make their own API decisions when needed.
      Leave the pipeline store and its writable connector mode as they are. Share
      low-level SDK helpers where their existing contracts fit.
+   - **Decided** — Source methods as recommended.
 
 2. **What happens if the name already exists?**
    - **Exclusive create.** Use the SDK's `exist_ok=False`. Any existing table
@@ -74,6 +79,7 @@ copies, provenance and system columns are added on read.
      reserved-name, supported-type and key rules. Preserve the original store
      error on a refused operation and include the table and operation as context.
      Let the store decide permissions.
+   - **Decided** — Exclusive create as recommended.
 
 3. **How is a full schema published for an empty table?**
    - **Persist the declaration at creation.** The keyed SDK creates only the key
@@ -101,6 +107,20 @@ copies, provenance and system columns are added on read.
      the table address and ID if known, and require explicit recovery before
      retrying exclusive create. A failed create must never adopt or drop an
      existing table under the name.
+   - **Decided** — Require nonempty initial rows. Validate the full initial batch
+     before any write. Record the committed table's schema using the existing
+     schema-table format so its declared flags and metadata survive. Keep the
+     existing reader's version and schema rules. A historical `asof` before the
+     seed commit still fails the schema check. Persisting a declaration for an
+     empty table remains a possible later change.
+   - If a complete registry already exists, publish the new record and its updated
+     completion marker together. If the registry is missing, create it after the
+     seed append and commit its first record and marker together. The SDK creates
+     the registry separately from the commit, so reads can fail briefly during
+     bootstrap. A failed first registry commit reports the new table address and ID.
+     An administrator verifies which writes committed and restores the complete
+     registry and the seeded table's declaration before retrying. An existing
+     incomplete registry is refused during preflight.
 
 4. **How does insert distinguish retries from conflicts?**
    - **Point lookups followed by one append.** Open the latest snapshot by the
@@ -114,8 +134,8 @@ copies, provenance and system columns are added on read.
      differs, and send the remaining rows in one SDK append. Compare Arrow values
      without Python or Polars conversion that could lose precision. Exact typed
      content includes timestamp precision and floating-point bits, including NaN
-     payloads and signed zero. Use the stored primary key even when the reader has
-     custom `record_id_columns`.
+     payloads and signed zero. Use the stored primary key and refuse `date64`
+     key values with sub-day components, naming the column.
    - **Full table scan followed by append.** Easy to prototype, but every insert
      pays to read the whole table. A key-only scan plus a scan of matched values
      also grows with table size.
@@ -130,6 +150,7 @@ copies, provenance and system columns are added on read.
      writer between lookup and append can otherwise be overwritten by the SDK.
      After an ambiguous append failure, a retry reopens the latest snapshot and
      compares again. It may find rows already committed.
+   - **Decided** — Point lookups with the single-writer requirement as recommended.
 
 5. **Which source instances may insert?**
    - **Allow ordinary unrestricted sources.** Refuse a source with a nonempty
@@ -143,6 +164,9 @@ copies, provenance and system columns are added on read.
    - **Recommendation.** Allow ordinary unrestricted sources and explain how to
      open one in the rejection message. Use the table ID guard so a stale source
      cannot write to a replacement table under the same name.
+   - **Decided** — Allow ordinary unrestricted sources as recommended. Refuse
+     `record_id_columns` that differ from the stored primary key. Open a source
+     with the default primary-key identity to write.
 
 6. **When does a reader see new rows?**
    - **Refresh on the existing check.** A successful insert leaves the source's
@@ -159,6 +183,7 @@ copies, provenance and system columns are added on read.
    - **Recommendation.** Keep `check_for_new_data()` as the refresh path. An
      identical retry sends no append and creates no new version or modified-time
      change. A version advance outside the insert still follows the usual rules.
+   - **Decided** — Refresh through the existing check as recommended.
 
 7. **Accept Python mappings directly or require Arrow?**
    - **Arrow only.** Callers construct `pa.Table` from Python with the explicit
@@ -166,7 +191,7 @@ copies, provenance and system columns are added on read.
      names (including duplicates, missing and extra columns), exact Arrow field
      types and nullability against the recorded declaration before appending.
      Match columns by name and reorder to the declaration. Check actual nulls in
-     non-nullable fields, including nested fields where their parents are valid.
+     non-nullable fields, including nested fields, using the reader's rules.
      Report the offending column or field path. Require incoming types to match
      the declared large representation, with no cast or widening at insert.
    - **Arrow and mappings.** Convert each mapping using the table's declared Arrow
@@ -178,6 +203,8 @@ copies, provenance and system columns are added on read.
      widths, metadata and field nullability. Table metadata stays authoritative.
      The insert validates the Arrow table it receives. Explicit construction from
      Python is responsible for checking the original mapping keys if needed.
+   - **Decided** — Require Arrow tables and keep `rows` as the parameter name so
+     ITL-2062 can add support for sequences of Python mappings.
 
 8. **Where should the example live?**
    - **Sources concepts page.** Put the parameter-table example alongside the
@@ -190,12 +217,14 @@ copies, provenance and system columns are added on read.
      Show create once, insert Python values through a typed Arrow table, open the
      table for later runs and let the job refresh it. Put the single-writer
      requirement and conflict behavior beside the insert call.
+   - **Decided** — Add the example to the Sources concepts page as recommended.
 
 ## Phase 2 acceptance checks
 
 Use the existing fake SpiralDB integration setup for repeatable coverage and
-throwaway tables with cleanup for the opt-in live checks. Exercise an empty typed
-read and the first insert, composite keys in order, nullable and large variants,
+throwaway tables with cleanup for the opt-in live checks. Exercise refusal of
+empty initialization and typed reading after creation, composite keys in both orders,
+multiple data columns, nullable and large variants,
 stable source and record IDs, repeated batches with no version advance, and mixed
 new and conflicting rows with no writes. Check a same-content retry and changed
 content at Arrow precision. Cover wrong names, type widths and field nullability,
