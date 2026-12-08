@@ -31,6 +31,10 @@ from orcapod.utils.schema_utils import ReservedColumnNameError, require_names_no
 if TYPE_CHECKING:
     import pyarrow as pa
 
+    from orcapod.logical_types.protocols import (
+        LogicalTypeProtocol,
+        TypeConverterProtocol,
+    )
     from orcapod.pipeline.composite_observer import CompositeObserver
     from orcapod.pipeline.logging_observer import LoggingObserver
     from orcapod.pipeline.status_observer import StatusObserver
@@ -1647,7 +1651,7 @@ def deserialize_output_schema(
             except Exception as exc:
                 raise ValueError(
                     f"Column {name!r} has the saved type {type_str!r}, which cannot "
-                    "be restored to a Python type."
+                    f"be restored to a Python type. {exc}"
                 ) from exc
         return Schema(restored)
 
@@ -1872,12 +1876,7 @@ def parse_arrow_type_string(type_str: str, type_converter: Any | None = None) ->
             from orcapod.contexts import resolve_context
 
             type_converter = resolve_context(None).type_converter
-        logical_type = type_converter.get_logical_type_by_arrow_extension_name(name)
-        if logical_type is None:
-            # A native container (list[T], set[T]) is fully described by its
-            # identifier: rebuild it, as a read of stored data does (ITL-611).
-            _register_native_container(name, metadata, type_converter)
-            logical_type = type_converter.get_logical_type_by_arrow_extension_name(name)
+        logical_type = _resolve_saved_logical_type(name, metadata, type_converter)
         if logical_type is None:
             raise ValueError(f"Unregistered extension type: {name!r}")
         require_readable(logical_type, metadata)
@@ -1968,27 +1967,31 @@ def _require_balanced_delimiters(type_str: str) -> None:
     raise ValueError(f"Unbalanced '<' and '>' in the Arrow type text {type_str!r}")
 
 
-def _native_container_storage(
-    name: str, metadata: bytes, type_converter: Any
-) -> Any | None:
-    """Return the storage type a native container's identifier describes.
+def _resolve_saved_logical_type(
+    name: str, metadata: bytes, type_converter: TypeConverterProtocol
+) -> LogicalTypeProtocol | None:
+    """Resolve the logical type named by a saved extension identifier.
 
-    A native container's element is a plain Arrow type (a set of a primitive,
-    ``"element_kind": "arrow"``: the element type is the text inside the extension
-    name, ``set[<element>]``) or a logical type its metadata names
-    (``element_ext_name`` and ``element_ext_metadata``). The storage is a
-    ``large_list`` of the element's storage. A logical element must be registered
-    in this process, or be a native container itself.
+    Structural classes and native containers can be registered using only their
+    identifiers. Resolve a container's logical element recursively to obtain the
+    element's storage for the container factory.
 
     Args:
-        name: The container's extension name.
-        metadata: The container's extension metadata.
-        type_converter: The converter that resolves a logical element.
+        name: The extension name.
+        metadata: The extension metadata.
+        type_converter: The converter that resolves and registers logical types.
 
     Returns:
-        The storage type, or ``None`` if ``metadata`` is not a native container's or
-        names a logical element that is not registered.
+        The logical type, or ``None`` if it cannot be resolved from the identifier.
+
+    Raises:
+        SavedSchemaVersionError: If a user-class identifier predates value_hash.
+        ValueError: If an exact class is unregistered or the identifier is invalid.
     """
+    logical_type = type_converter.get_logical_type_by_arrow_extension_name(name)
+    if logical_type is not None:
+        return logical_type
+
     import pyarrow as pa
 
     from orcapod.logical_types.dataclass_logical_type_factory import DATACLASS_CATEGORY
@@ -2001,6 +2004,7 @@ def _native_container_storage(
     from orcapod.logical_types.pydantic_logical_type_factory import PYDANTIC_CATEGORY
     from orcapod.logical_types.structural_logical_type_factory import (
         STRUCTURAL_CATEGORY,
+        StructuralLogicalTypeFactory,
     )
 
     try:
@@ -2011,6 +2015,7 @@ def _native_container_storage(
         return None
     fields = cast("dict[str, object]", description)
     category = fields.get("category")
+    record = fields.get("identity")
     if (
         category in (DATACLASS_CATEGORY, PYDANTIC_CATEGORY, STRUCTURAL_CATEGORY)
         and "identity" in fields
@@ -2024,6 +2029,17 @@ def _native_container_storage(
             "To migrate, rebuild the job or schema from the original pipeline "
             "under the current version and save it again."
         )
+    if category == STRUCTURAL_CATEGORY:
+        return StructuralLogicalTypeFactory().resolve_from_record(
+            name, fields, type_converter
+        )
+    if category in (DATACLASS_CATEGORY, PYDANTIC_CATEGORY) and isinstance(record, dict):
+        class_name = record.get("name")
+        if isinstance(class_name, str):
+            raise ValueError(
+                f"The exact class {class_name!r} must be available from its defining "
+                "module and registered in the reading data context."
+            )
     if category not in (LIST_CATEGORY, SET_CATEGORY):
         return None
     if fields.get(ELEMENT_KIND_KEY) == ARROW_ELEMENT_KIND:
@@ -2031,45 +2047,27 @@ def _native_container_storage(
         if not (name.startswith(prefix) and name.endswith("]")):
             return None
         element_text = name[len(prefix) : -1]
-        return pa.large_list(parse_arrow_type_string(element_text, type_converter))
-    element_name = fields.get("element_ext_name")
-    if not isinstance(element_name, str):
-        return None
-    element_metadata_text = fields.get("element_ext_metadata")
-    element_metadata = (
-        element_metadata_text.encode("utf-8")
-        if isinstance(element_metadata_text, str)
-        else b""
-    )
-    element = type_converter.get_logical_type_by_arrow_extension_name(element_name)
-    if element is not None:
-        return pa.large_list(element.get_arrow_extension_type().storage_type)
-    element_storage = _native_container_storage(
-        element_name, element_metadata, type_converter
-    )
-    if element_storage is None:
-        return None
-    return pa.large_list(element_storage)
-
-
-def _register_native_container(name: str, metadata: bytes, type_converter: Any) -> None:
-    """Register the native container a saved identifier names, if it is one.
-
-    Saved schemas hold an extension type as its identifier only. A native container
-    (``list[T]`` or ``set[T]``) is fully described by it, so it is rebuilt through
-    the registered factory, as reading stored data rebuilds it; any other logical
-    type must already be registered in this process.
-
-    Args:
-        name: The extension name.
-        metadata: The extension metadata.
-        type_converter: The converter to register the container with.
-    """
-    storage = _native_container_storage(name, metadata, type_converter)
-    if storage is not None:
-        type_converter.register_logical_type_from_arrow_metadata(
-            name, metadata, storage
+        element_storage = parse_arrow_type_string(element_text, type_converter)
+    else:
+        element_name = fields.get("element_ext_name")
+        if not isinstance(element_name, str):
+            return None
+        element_metadata_text = fields.get("element_ext_metadata")
+        element_metadata = (
+            element_metadata_text.encode("utf-8")
+            if isinstance(element_metadata_text, str)
+            else b""
         )
+        element = _resolve_saved_logical_type(
+            element_name, element_metadata, type_converter
+        )
+        if element is None:
+            return None
+        element_storage = element.get_arrow_extension_type().storage_type
+    type_converter.register_logical_type_from_arrow_metadata(
+        name, metadata, pa.large_list(element_storage)
+    )
+    return type_converter.get_logical_type_by_arrow_extension_name(name)
 
 
 def _parse_arrow_field(text: str, type_converter: Any | None) -> Any:
