@@ -10,15 +10,81 @@ import pytest
 
 import orcapod
 from orcapod.config import DEFAULT_CONFIG, DisplayConfig, HashingConfig, OrcapodConfig
+from orcapod.contexts import create_registry
 from orcapod.core.nodes import SourceNode
 from orcapod.core.operators import Join, MapColumns
 from orcapod.core.sources import ArrowTableSource
 from orcapod.databases.in_memory_databases import InMemoryArrowDatabase
 from orcapod.errors import InputValidationError
+from orcapod.logical_types.identifier import arrow_type_identifier
 from orcapod.pipeline import Pipeline
 from orcapod.pipeline.job import PipelineJob
 from orcapod.pipeline.serialization import PIPELINE_FORMAT_VERSION
+from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.types import Schema
+
+
+@pytest.mark.parametrize("placement", ["struct", "top_level", "list"])
+def test_save_rejects_mismatched_structural_storage(tmp_path, placement: str) -> None:
+    """A valid structural identifier cannot replace a column's physical type."""
+
+    @orcapod.dataclass
+    class Pair:
+        value: int
+        offset: int
+
+    writer_converter = create_registry().get_context().type_converter
+    assert isinstance(writer_converter, UniversalTypeConverter)
+    writer_converter.register_python_class(Pair)
+    extension = writer_converter.python_type_to_arrow_type(Pair)
+    assert isinstance(extension, pa.ExtensionType) and isinstance(
+        extension.storage_type, pa.StructType
+    )
+    identifier = arrow_type_identifier(extension)
+    pair = pa.field(
+        "pair",
+        pa.struct(
+            [
+                extension.storage_type.field("value").with_type(pa.string()),
+                extension.storage_type.field("offset"),
+            ]
+        ),
+        metadata={
+            b"ARROW:extension:name": identifier.name.encode("utf-8"),
+            b"ARROW:extension:metadata": identifier.metadata,
+        },
+    )
+    tags = pa.schema([pa.field("site", pa.int64()), pa.field("trial", pa.int64())])
+    other = pa.field("count", pa.int64())
+    context = create_registry().get_context()
+    if placement == "top_level":
+        column = pair
+        # The explicit Arrow types of a slot with Python schemas reach the writer
+        # directly. An Arrow declaration checks top-level identifiers at construction.
+        source = SourceNode(
+            "source",
+            tag_schema=Schema({"site": int | None, "trial": int | None}),
+            data_schema=Schema({"pair": Pair | None, "count": int | None}),
+            arrow_schemas=(tags, pa.schema([pair, other])),
+            data_context=context,
+        )
+    else:
+        column = (
+            pa.field("outer", pa.struct([pair, pa.field("weight", pa.int64())]))
+            if placement == "struct"
+            else pa.field("pairs", pa.list_(pair))
+        )
+        source = SourceNode(
+            "source", tags, pa.schema([other, column]), data_context=context
+        )
+
+    with Pipeline(name="structural_storage") as pipeline:
+        MapColumns({"site": "location", "count": "total"})(source)
+
+    path = tmp_path / "pipeline.json"
+    with pytest.raises(ValueError, match=f"column {column.name!r}"):
+        pipeline.save(path)
+    assert not path.exists()
 
 
 @pytest.fixture
