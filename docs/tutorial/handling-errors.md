@@ -117,7 +117,7 @@ print(summary)
 #   rates: 64 rows: 60 computed, 1 from store, 3 failed
 #     first error: ValueError: implausible spike count: 1221
 #     Full traceback: job.last_run.print_traceback("rates")
-print(job.nodes["rates"].as_table().num_rows)
+print(job.rates.as_table().num_rows)
 # 61
 ```
 
@@ -233,7 +233,7 @@ def firing_rate(n_spikes: int, duration_s: float) -> float:
 calls.clear()
 job = build_job(database)
 job.run()
-print(job.nodes["rates"].as_table().num_rows, len(calls))
+print(job.rates.as_table().num_rows, len(calls))
 # 64 3
 ```
 
@@ -339,7 +339,7 @@ session contain?
         )
     job.run()
 
-    means = job.nodes["session_means"].as_pandas_df()
+    means = job.session_means.as_pandas_df()
     print(means.sort_values(["subject_id", "session"], ignore_index=True)[["subject_id", "session", "n_units"]])
     #   subject_id session  n_units
     # 0   mouse_01      s1        8

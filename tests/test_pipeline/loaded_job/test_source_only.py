@@ -84,6 +84,38 @@ def _table(source: DerivedSource) -> pa.Table:
     )
 
 
+def test_node_attribute_lookup_on_both_job_types(tmp_path: Path) -> None:
+    database = InMemoryArrowDatabase()
+    job = PipelineJob(name="summary", database=database)
+    with job:
+        for label in ("summary", "run", "extra-summary", "_private_summary"):
+            summarize.pod(_source(name=f"input-{label}"), label=label)
+    _ = job.run()
+    saved = tmp_path / "job.json"
+    job.save(saved)
+    view = PipelineJob.load(saved, database, read_only=True)
+
+    for job_view in (job, view):
+        assert job_view.summary is job_view.nodes["summary"]
+        assert callable(job_view.run)
+        assert job_view.run is not job_view.nodes["run"]
+        assert getattr(job_view, "extra-summary") is job_view.nodes["extra-summary"]
+        assert "_private_summary" in job_view.nodes
+        with pytest.raises(AttributeError) as private:
+            _ = job_view._private_summary
+        assert private.value.args == ("_private_summary",)
+        with pytest.raises(AttributeError) as unknown:
+            _ = job_view.unknown
+        assert str(unknown.value) == (
+            f"{type(job_view).__name__!r} has no attribute 'unknown'. "
+            f"Available node labels: {sorted(job_view.nodes)}"
+        )
+
+    assert "input-summary" in view.unavailable
+    with pytest.raises(AttributeError, match="has no attribute 'input-summary'"):
+        _ = getattr(view, "input-summary")
+
+
 @pytest.mark.parametrize("cache_mode", [CacheMode.LOG, CacheMode.REPLAY])
 def test_read_only_saved_nodes(
     store: tuple[str, ArrowDatabaseProtocol], tmp_path: Path, cache_mode: CacheMode

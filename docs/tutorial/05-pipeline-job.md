@@ -168,7 +168,7 @@ Read the node of a function pod or an operator like any other stream. The node o
 `as_table()`, `keys()` and `output_schema()`, but no `for` loop and no DataFrame methods:
 
 ```python
-means = job.nodes["session_means"]
+means = job.session_means
 print(means.output_schema())
 # (Schema({'subject_id': str, 'session': str}), Schema({'mean_rate_hz': float}))
 print(means.as_pandas_df().sort_values(["subject_id", "session"], ignore_index=True))
@@ -181,7 +181,7 @@ print(means.as_pandas_df().sort_values(["subject_id", "session"], ignore_index=T
 # 5   mouse_03      s2      5.059375
 # 6   mouse_04      s1      5.136458
 # 7   mouse_04      s2      5.129167
-print(job.nodes["rates"].as_table().num_rows)
+print(job.rates.as_table().num_rows)
 # 64
 ```
 
@@ -215,7 +215,7 @@ job.run()
 
 print(len(calls))
 # 71
-print(job.nodes["session_means"].as_table().num_rows)
+print(job.session_means.as_table().num_rows)
 # 8
 ```
 
@@ -248,7 +248,7 @@ job.run()
 
 print(len(calls))
 # 142
-means = job.nodes["session_means"].as_pandas_df()
+means = job.session_means.as_pandas_df()
 print(means.sort_values(["subject_id", "session"], ignore_index=True).head(2))
 #   subject_id session  mean_rate_hz
 # 0   mouse_01      s1      6.033333
@@ -277,7 +277,7 @@ Sort them whenever the order matters, as the samples here do.
 ## Key points
 
 - `PipelineJob(name=..., database=...)`, a `with` block to record, `job.run()` to execute.
-- Give pods a `label`; read results from `job.nodes[label]` after `run()`.
+- Give pods a `label` and read results by attribute after `run()`, for example `job.rates`.
 - Results are stored per function and per input values. A second run over the same
   database computes only what is missing.
 - `InMemoryArrowDatabase` for trying things out; `DeltaTableDatabase("directory")` to keep
@@ -315,7 +315,7 @@ with job:
     to_mm.pod(units.select_data_columns(["depth_um"]), label="depth_mm")
 job.run()
 
-print("rows:", job.nodes["depth_mm"].as_table().num_rows)
+print("rows:", job.depth_mm.as_table().num_rows)
 # rows: 64
 print("function calls in this run:", n_calls)
 # function calls in this run: 54
@@ -373,6 +373,6 @@ what it suggests.
 
     no_database.bind(database=InMemoryArrowDatabase())
     no_database.run()
-    print(no_database.nodes["rates"].as_table().num_rows)
+    print(no_database.rates.as_table().num_rows)
     # 64
     ```

@@ -123,7 +123,7 @@ or job: the capture that brings the second form raises `InconsistentSourceError`
 the same name or another, and also when the slot takes the source's own name
 (`SourceNode.from_stream(source)`). Likewise, two slots that would have one node hash are
 refused: an explicit slot `units` and another source object named `units`, or a source and
-the slot another pipeline's compile built over it (`other_pipeline.nodes["units"]`). The
+the slot another pipeline's compile built over it (`other_pipeline.units`). The
 capture that brings the second one raises `InconsistentSourceError`. For two sources, read
 the source through one of them, or give the second its own slot name
 (`SourceNode.from_stream(other, name="units_2")`). For another pipeline's compiled slot,
@@ -1407,7 +1407,7 @@ forms: its identity may change in a later release.
 **Reading a job's results.** A `DerivedSource` reads the stored results of a node of a
 [`PipelineJob`](function-pods.md#pipelinejob-database-backed-cached-execution) that has run
 and presents them as a new source. You get one by calling `as_source()` on the node, for
-example `job.nodes["bmi"].as_source()`. This is useful for chaining pipeline stages: run a
+example `job.bmi.as_source()`. This is useful for chaining pipeline stages: run a
 job, then use one of its outputs as the input of a new pipeline.
 
 The default source id includes the job's name and the node's content hash, for example
@@ -1583,7 +1583,7 @@ Things to know:
 - The copy equals the tag when the source is read. After that it is ordinary data: a function
   may replace it and `map_data` may rename it, while the tag stays as it was.
 - It works on any source (`DerivedSource(source, tags_as_data=...)`) and on a job node
-  (`job.nodes["bmi"].as_source(tags_as_data=...)`).
+  (`job.bmi.as_source(tags_as_data=...)`).
 - It is a **new source**, not a step in the origin's pipeline: `upstreams` is empty, and it
   has provenance columns of its own, like the result of handing the same rows to
   `ArrowTableSource`. Use it in place of the origin. Pass `source_id` when deriving from another source

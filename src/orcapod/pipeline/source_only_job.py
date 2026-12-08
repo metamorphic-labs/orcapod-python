@@ -19,6 +19,7 @@ from orcapod.core.sources.display_names import (
     stored_result_access,
 )
 from orcapod.core.sources.source_ids import derived_source_job_path
+from orcapod.pipeline.node_attributes import resolve_node_attribute
 from orcapod.utils.provisional import warn_provisional_use
 
 if TYPE_CHECKING:
@@ -67,6 +68,9 @@ class _StoredSources(Mapping[str, "DerivedSource"]):
 class SourceOnlyPipelineJob:
     """A provisional view of saved pipeline node results, opened by `PipelineJob.load`.
 
+    Access a stored source by its label, for example `view.summary`. Use
+    `view.nodes[label]` for labels that cannot be used as attributes.
+
     Attributes:
         name: The saved job name, as a tuple of components.
         labels: All saved node labels, in saved order.
@@ -84,6 +88,10 @@ class SourceOnlyPipelineJob:
     _dag: OrcaDAG[JobNode | SideEffectJobNode] = field(repr=False, compare=False)
     _schemas: Mapping[str, SavedSchemaDisplay] = field(repr=False, compare=False)
     _source_details: Mapping[str, str] = field(repr=False, compare=False)
+
+    def __getattr__(self, item: str) -> Any:
+        """Look up stored sources by node label as attribute access."""
+        return resolve_node_attribute(self, item, "nodes")
 
     @classmethod
     def _from_nodes(
