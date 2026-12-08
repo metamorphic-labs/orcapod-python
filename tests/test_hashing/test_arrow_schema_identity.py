@@ -384,7 +384,10 @@ class TestPollingSource:
         table = _table(pa.array([1, 2], pa.int32()))
         declared = Schema({"k": str, "g": int, "x": int | None, "w": float})
         source = PollingSource(
-            _Impl(table, declared), tag_columns=["k", "g"], record_id_columns="k"
+            _Impl(table, declared),
+            tag_columns=["k", "g"],
+            tag_only_columns=True,
+            record_id_columns="k",
         )
         before = source.pipeline_hash()
         with pytest.raises(
@@ -410,6 +413,7 @@ class TestPollingSource:
         source = PollingSource(
             _NeverFetched(table, declared),
             tag_columns=["k", "g"],
+            tag_only_columns=True,
             record_id_columns="k",
         )
         for columns in (None, {"system_tags": True}):
@@ -431,7 +435,10 @@ class TestPollingSource:
             else table.schema
         )
         source = PollingSource(
-            _Impl(extra, declared), tag_columns=["k", "g"], record_id_columns="k"
+            _Impl(extra, declared),
+            tag_columns=["k", "g"],
+            tag_only_columns=True,
+            record_id_columns="k",
         )
         before = source.pipeline_hash()
         with pytest.raises(
@@ -441,14 +448,20 @@ class TestPollingSource:
             source.as_table()
         assert source.pipeline_hash() == before
         matching = PollingSource(
-            _Impl(table, declared), tag_columns=["k", "g"], record_id_columns="k"
+            _Impl(table, declared),
+            tag_columns=["k", "g"],
+            tag_only_columns=True,
+            record_id_columns="k",
         )
         assert matching.as_table().num_rows == 2
 
     def test_an_arrow_declaration_is_the_identity_exactly(self) -> None:
         table = _table(pa.array([1, 2], pa.int32()))
         source = PollingSource(
-            _Impl(table, table.schema), tag_columns=["k", "g"], record_id_columns="k"
+            _Impl(table, table.schema),
+            tag_columns=["k", "g"],
+            tag_only_columns=True,
+            record_id_columns="k",
         )
         assert source.as_table().schema.field("x").type == pa.int32()
         assert source.pipeline_hash() == _source(table).pipeline_hash()

@@ -22,8 +22,9 @@ import polars as pl
 import pyarrow as pa
 from typing_extensions import override
 
+from orcapod.core.data_tags import TagOnlyColumns, data_tags_first, source_data_tags
 from orcapod.core.identity_chains import refuse_identity_io
-from orcapod.core.sources.base import RootSource
+from orcapod.core.sources.base import RootSource, saved_tag_only_columns
 from orcapod.core.sources.source_ids import hash_source_name
 from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
@@ -194,9 +195,8 @@ class PollingSource(RootSource, Generic[T]):
 
     Schema declaration:
         If ``impl.schema()`` returns a non-``None`` ``Schema``, it is treated
-        as the declared unified column schema and split by ``tag_columns`` into
-        ``_tag_schema`` (tag columns) and ``_data_schema`` (all remaining
-        columns). This enables ``output_schema()`` and ``keys()`` to answer
+        as the declared unified column schema. Data-tags appear in both the
+        tag and data schemas. This enables ``output_schema()`` and ``keys()`` to answer
         without triggering a fetch. If ``impl.schema()`` returns ``None``,
         schema is inferred from the first batch returned by ``fetch()``.
 
@@ -228,10 +228,13 @@ class PollingSource(RootSource, Generic[T]):
             (the record id), in key order. A key is polled once: a batch that
             repeats a key of its own or of an earlier batch is refused with
             ``RowIdentifierError`` and not committed.
+        tag_only_columns: Tags excluded from the data schema. Give a name,
+            several names, or ``True`` to keep all tags plain. By default every
+            tag is also available as a data column of the same name.
 
     Raises:
-        ValueError: If ``record_id_columns`` is not given, or ``impl.schema()`` returns a non-``None`` schema that
-            does not include all columns named in ``tag_columns``.
+        ValueError: If ``record_id_columns`` is missing, a declared schema is missing a
+            tag column, or ``tag_only_columns`` names a column outside ``tag_columns``.
 
     Example::
 
@@ -271,10 +274,8 @@ class PollingSource(RootSource, Generic[T]):
         )
 
     Note:
-        Sync mode calls ``asyncio.run()`` (or a ``ThreadPoolExecutor``
-        when called from within a running event loop). This can fail in
-        Jupyter notebooks without a nest-asyncio shim. Async mode has no
-        such restriction.
+        Sync reads from a running event loop, such as in a Jupyter notebook,
+        run the polling callbacks in a worker thread with its own event loop.
 
     Note:
         The accumulated in-memory cache grows unboundedly for true-delta
@@ -287,6 +288,7 @@ class PollingSource(RootSource, Generic[T]):
     """The version of this kind's implementation, in the kind part (ITL-1425)."""
     PROVISIONAL = True
     """Provisional in data context v1 (ITL-1314, ``PROVISIONAL_SOURCES``)."""
+    TAKES_TAG_ONLY_COLUMNS: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -298,6 +300,8 @@ class PollingSource(RootSource, Generic[T]):
         data_context: str | Any | None = None,
         config: Any | None = None,
         record_id_columns: str | Collection[str] | None = None,
+        *,
+        tag_only_columns: TagOnlyColumns = (),
     ) -> None:
         # Polled rows arrive in batches built one at a time, so a position names a row
         # only within its batch: a polled row is identified by its key (ITL-1158).
@@ -318,6 +322,10 @@ class PollingSource(RootSource, Generic[T]):
         self._record_id_columns: tuple[str, ...] = key_columns
         self._key_columns = key_columns
         self._tag_columns: tuple[str, ...] = tuple(_normalize_column_list(tag_columns))
+        self._data_tags = source_data_tags(self._tag_columns, tag_only_columns)
+        self._tag_only_columns = tuple(
+            name for name in self._tag_columns if name not in self._data_tags
+        )
         self._polling_config = polling_config
         self._cursor: Cursor[T] | None = None
         self._batches: list[ArrowTableStream] = []
@@ -376,10 +384,17 @@ class PollingSource(RootSource, Generic[T]):
                     f"in the schema declared by impl.schema()."
                 )
             self._tag_schema = Schema(
-                {k: v for k, v in unified_schema.items() if k in tag_cols_set}
+                {name: unified_schema[name] for name in self._tag_columns}
             )
-            self._data_schema = Schema(
-                {k: v for k, v in unified_schema.items() if k not in tag_cols_set}
+            self._data_schema = data_tags_first(
+                self._tag_schema,
+                Schema(
+                    {
+                        k: v
+                        for k, v in unified_schema.items()
+                        if k not in self._tag_only_columns
+                    }
+                ),
             )
             if self._declared_arrow is None:
                 require_python_schema_without_narrow_float_keys(
@@ -429,9 +444,10 @@ class PollingSource(RootSource, Generic[T]):
         if self._declared_arrow is None:
             return None
         tags = set(self._tag_columns)
+        tag_only = set(self._tag_only_columns)
         return (
             pa.schema([f for f in self._declared_arrow if f.name in tags]),
-            pa.schema([f for f in self._declared_arrow if f.name not in tags]),
+            pa.schema([f for f in self._declared_arrow if f.name not in tag_only]),
         )
 
     def _compute_arrow_schemas(self) -> "tuple[pa.Schema, pa.Schema]":
@@ -609,6 +625,7 @@ class PollingSource(RootSource, Generic[T]):
             built = SourceStreamBuilder(self.data_context).build(
                 declared.empty_table(),
                 tag_columns=self._tag_columns,
+                data_tags=self._data_tags,
                 source_name=self._source_name,
                 kind_part=self.kind_part(),
                 record_id_columns=self._record_id_columns,
@@ -623,7 +640,9 @@ class PollingSource(RootSource, Generic[T]):
             if table is None:
                 return None
             zero_rows = ArrowTableStream._from_derived_table(
-                table=validate_source_table(table), tag_columns=self._tag_columns
+                table=validate_source_table(table),
+                tag_columns=self._tag_columns,
+                data_tags=self._data_tags,
             )
             result = zero_rows if result is None else self._combine(result, zero_rows)
         return typed_zero_row_table(result)
@@ -755,6 +774,7 @@ class PollingSource(RootSource, Generic[T]):
             "impl_module": impl_type.__module__,
             "impl_class": impl_type.__qualname__,
             "tag_columns": list(self._tag_columns),
+            **self._tag_only_config(),
             "record_id_columns": list(self._record_id_columns),
             "polling_config": dataclasses.asdict(self._polling_config),
             **self._source_id_config(),
@@ -780,6 +800,7 @@ class PollingSource(RootSource, Generic[T]):
 
         Raises:
             KeyError: If ``config`` is missing a required key.
+            ValueError: If the config does not state ``tag_only_columns``.
             ImportError: If the impl module cannot be imported.
             AttributeError: If the impl class does not exist in the module.
             TypeError: If the impl class cannot be instantiated.
@@ -808,6 +829,7 @@ class PollingSource(RootSource, Generic[T]):
                 polling_config=polling_config,
                 source_id=name,
                 record_id_columns=config.get("record_id_columns"),
+                tag_only_columns=saved_tag_only_columns(config),
             ),
         )
 
@@ -1020,6 +1042,7 @@ class PollingSource(RootSource, Generic[T]):
         result = builder.build(
             arrow_table,
             tag_columns=self._tag_columns,
+            data_tags=self._data_tags,
             source_name=self._source_name,
             kind_part=self.kind_part(),
             record_id_columns=self._record_id_columns,
@@ -1157,7 +1180,9 @@ class PollingSource(RootSource, Generic[T]):
             promote_options="default",
         )
         return ArrowTableStream._from_derived_table(
-            table=validate_source_table(combined), tag_columns=self._tag_columns
+            table=validate_source_table(combined),
+            tag_columns=self._tag_columns,
+            data_tags=self._data_tags,
         )
 
     def _mark_new_rows(self, committed: ArrowTableStream | None) -> bool:

@@ -71,7 +71,11 @@ class StubImpl:
 
 def _polling(name: str = "stub", **kwargs: Any) -> PollingSource[Any]:
     return PollingSource(
-        StubImpl(name), tag_columns="id", record_id_columns="id", **kwargs
+        StubImpl(name),
+        tag_columns="id",
+        tag_only_columns=True,
+        record_id_columns="id",
+        **kwargs,
     )
 
 
@@ -158,6 +162,7 @@ def test_the_mark_enters_no_config_and_no_identity() -> None:
         "impl_module",
         "impl_class",
         "tag_columns",
+        "tag_only_columns",
         "record_id_columns",
         "polling_config",
         "source_name",

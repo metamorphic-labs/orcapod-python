@@ -156,11 +156,11 @@ class DynamicSourceProtocol(Protocol[T]):
             def schema(self) -> Schema | None:
                 return Schema({"id": int, "val": float, "label": str})
 
-        When ``schema()`` returns non-``None``, ``PollingSource`` uses it as
-        the declared column schema and splits it into tag columns (based on
-        ``tag_columns``) and data columns automatically — no schema-inference
-        fetch is needed. When ``schema()`` returns ``None``, schema is inferred
-        from the first batch returned by ``fetch()``.
+        When ``schema()`` returns a declaration, ``PollingSource`` can report its
+        tag and data schemas without fetching. Columns in ``tag_columns``
+        appear in both schemas unless kept plain by ``tag_only_columns``.
+        When ``schema()`` returns ``None``, the schema is inferred from the first
+        non-empty batch returned by ``fetch()``.
 
     Example::
 
