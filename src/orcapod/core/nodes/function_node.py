@@ -1423,6 +1423,8 @@ class FunctionNode(FunctionNodeBase):
         function_pod: FunctionPodProtocol | None,
         input_stream: StreamProtocol | None,
         databases: dict[str, Any],
+        *,
+        function_unavailable: bool = False,
     ) -> "FunctionNode":
         """Construct a FunctionNode from a serialized descriptor.
 
@@ -1440,6 +1442,7 @@ class FunctionNode(FunctionNodeBase):
                 read-only mode.
             databases: Mapping of database role names (``"pipeline"``,
                 ``"result"``) to database instances.
+            function_unavailable: A full load could not restore the function.
 
         Returns:
             A new ``FunctionNode`` instance.
@@ -1466,6 +1469,7 @@ class FunctionNode(FunctionNodeBase):
                 function_pod=function_pod,
                 input_stream=input_stream,
                 label=descriptor.get("label"),
+                config=OrcapodConfig.from_node_descriptor(descriptor),
                 table_scope=table_scope,
             )
             node._descriptor = descriptor
@@ -1531,8 +1535,9 @@ class FunctionNode(FunctionNodeBase):
         node._table_scope = table_scope
         node._node_identity_path_cache = None
 
-        # FunctionNode loaded read-only is always UNAVAILABLE (no DB)
-        node._load_status = LoadStatus.UNAVAILABLE
+        node._load_status = (
+            LoadStatus.READ_ONLY if function_unavailable else LoadStatus.UNAVAILABLE
+        )
 
         node._node_type = descriptor["node_type"]
         if node._node_type == "side_effect_function":
@@ -1909,8 +1914,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
     def _stored_data_context_key(self) -> str:
         """Key of the data context this node writes on its rows and reads back.
 
-        A node loaded from a saved job has no function pod; its context then comes
-        from the descriptor.
+        If the function pod is unavailable, the context comes from the descriptor.
         """
         context = (
             self._data_context if self._function_pod is None else self.data_context
@@ -1963,7 +1967,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             return invocation_write_database(self._pipeline_database)
         return contextlib.nullcontext()
 
-    def _refresh_stored_tables(self) -> None:
+    def _refresh_stored_tables(self, *, saved_run: bool = False) -> None:
         """Read this node's stored tables from the store's current version (ITL-1408).
 
         The one place a node looks at its stored tables again: its pipeline table and
@@ -1981,12 +1985,16 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         Other databases read the store on every read: their ``refresh_table`` does
         nothing.
         """
+        saved_hash = self._saved_view_hash if saved_run else None
         tables: list[tuple[ArrowDatabaseProtocol, tuple[str, ...]]] = []
         if self._pipeline_database is not None:
-            tables.append((self._pipeline_database, self._versioned_pipeline_path))
+            tables.append(
+                (self._pipeline_database, self._saved_view_pipeline_path(saved_hash))
+            )
         for pod in (self._cached_function_pod, self._ephemeral_cached_pod):
             if pod is not None and pod.record_path:
-                tables.append((pod.result_database, pod.record_path))
+                path = self._saved_view_result_path(pod.result_database, saved_hash)
+                tables.append((pod.result_database, path))
         for database, record_path in tables:
             database.refresh_table(record_path)
 
@@ -2164,6 +2172,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         result_database: ArrowDatabaseProtocol | None,
     ) -> None:
         """Install the validated pipeline and result databases."""
+        from orcapod.pipeline.serialization import LoadStatus
+
         # Another database has its own tables of other generations to account for.
         self._stale_tables_checked = False
         self._current_tables_checked = False
@@ -2186,6 +2196,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     result_pod(self._function_pod),
                     result_database=result_database,
                 )
+                self._load_status = LoadStatus.FULL
             else:
                 # Read-only stub path (loaded job without a live function pod).
                 # Use the record path stored from the descriptor so that
@@ -2202,8 +2213,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 )
                 # With a database attached, the stub can serve the results its saved
                 # run stored, though it still cannot compute.
-                from orcapod.pipeline.serialization import LoadStatus
-
                 self._load_status = LoadStatus.READ_ONLY
 
             self._pipeline_database = pipeline_database
@@ -2228,16 +2237,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         expected_row_count: int | None = None,
         *,
         stored_tables: StoredFunctionTables | None = None,
+        function_pod: FunctionPodProtocol | None = None,
     ) -> "FunctionJobNode":
-        """Create a read-only ``FunctionJobNode`` stub from a serialized descriptor.
-
-        Used by ``PipelineJob.load()`` to populate ``_persistent_node_map``
-        with database-backed stubs for function nodes.  The stubs support
-        ``get_all_records()`` and ``_load_cached_entries()`` on previously
-        computed results without needing a live ``function_pod``.
-
-        Computation-path methods (``execute()``, ``iter_data()``) will
-        fail for stub nodes because ``_function_pod`` is ``None``.
+        """Restore a function job node and its saved run's database metadata.
 
         Args:
             descriptor: Serialized node descriptor dict (as produced by
@@ -2260,10 +2262,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 Advisory: a read always returns what the database holds and only warns
                 (``OrcapodDatabaseContentWarning``) when the database holds another number.
             stored_tables: Paths and schemas recovered directly from a database.
+            function_pod: The restored function pod, if available.
 
         Returns:
-            A ``FunctionJobNode`` in read-only stub mode
-            (``load_status=UNAVAILABLE``).
+            A runnable node or a node that can only replay stored results.
         """
         from orcapod.pipeline.serialization import LoadStatus
 
@@ -2279,6 +2281,23 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 f"{raw_table_scope!r} for {descriptor.get('label', '<unlabeled>')}; "
                 "expected one of ('pipeline_hash', 'content_hash')"
             )
+
+        if function_pod is not None and input_stream is not None:
+            node = cls(
+                function_pod=function_pod,
+                input_stream=input_stream,
+                label=descriptor.get("label"),
+                config=OrcapodConfig.from_node_descriptor(descriptor),
+                table_scope=raw_table_scope,
+                pipeline_database=(databases or {}).get("pipeline"),
+                result_database=(databases or {}).get("result"),
+            )
+            node._descriptor = descriptor
+            node._stored_content_hash = job_content_hash
+            node._expected_row_count = expected_row_count
+            if node._pipeline_database is None:
+                node._load_status = LoadStatus.UNAVAILABLE
+            return node
 
         node: FunctionJobNode = cls.__new__(cls)
 
@@ -2507,25 +2526,76 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             return None
         return entry
 
-    def _execute_load_only(
+    @property
+    def unavailable_function(self) -> str:
+        """Name this node and the saved callable whose code is unavailable."""
+        from orcapod.pipeline.serialization import saved_function_name
+
+        return f"{self.label!r} (function {saved_function_name(self._descriptor)!r})"
+
+    def has_missing_stored_results(
+        self, rows: Iterable[tuple[TagProtocol, DataProtocol]]
+    ) -> bool:
+        """Check the inputs of a read-only node against its stored entries."""
+        self._refresh_stored_tables()
+        with self._input_entries(rows) as (inputs, _):
+            ids = [eid for _, _, eid in inputs if isinstance(eid, bytes)]
+            stored = self._load_cached_entries(ids) if ids else {}
+        return any(
+            isinstance(eid, SpiralDBEntryMissingError)
+            or eid not in stored
+            or isinstance(stored[eid][1], EmptyData)
+            for _, _, eid in inputs
+        )
+
+    def _has_missing_stored_inputs(
+        self,
+        inputs: Iterable[
+            tuple[TagProtocol, DataProtocol, bytes | SpiralDBEntryMissingError]
+        ],
+    ) -> bool:
+        return any(
+            isinstance(entry_id, SpiralDBEntryMissingError)
+            or self._stored_entry(entry_id) is None
+            for _, _, entry_id in inputs
+        )
+
+    def _lookup_stored_inputs(
+        self,
+        inputs: Iterable[
+            tuple[TagProtocol, DataProtocol, bytes | SpiralDBEntryMissingError]
+        ],
+    ) -> None:
+        """Load the stored entries of inputs with a valid instance ID."""
+        entries = [eid for _, _, eid in inputs if isinstance(eid, bytes)]
+        if entries and self._saved_view_hash is not None:
+            self._cached_output_datas.update(
+                self._load_cached_entries(entries, saved_run=True)
+            )
+        else:
+            _ = self.get_cached_results(instance_ids=entries)
+
+    def _execute_stored_results(
         self,
         input_stream: StreamProtocol,
         observer: ExecutionObserverProtocol | None,
+        *,
+        load_only: bool,
     ) -> list[tuple[TagProtocol, DataProtocol]]:
         """Fill the node with the stored results of ``input_stream``'s rows; compute nothing.
 
         The load-only form of ``execute`` (ITL-1095): each input's entry is looked up
         among the node's own stored entries (its pipeline records under its content
-        hash, the lookup a run makes before computing). An input with a stored result
-        is a loaded row (``on_data_start`` and ``on_data_end(cached=True)``); one
-        without is skipped and counted (``last_run_not_stored``), with no observer
-        call. No function is called and nothing is written.
+        hash, the lookup a run makes before computing). Reused rows report
+        ``on_data_end(cached=True)``. A full run requires a stored result for every
+        input, while a load-only run skips and counts misses (``last_run_not_stored``).
 
         Returns:
             The loaded (tag, output data) rows, excluding ``None`` outputs.
 
         Raises:
-            RuntimeError: If no database is attached (``UNAVAILABLE``).
+            RuntimeError: If no database is attached (``UNAVAILABLE``), or if a full
+                run has an input with no stored result.
             InputValidationError: If the input stream is of another data context.
         """
         from orcapod.pipeline.observer import NoOpObserver
@@ -2541,16 +2611,16 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         try:
             if self.load_status == LoadStatus.UNAVAILABLE:
                 raise self._no_database_error()
-            self._refresh_stored_tables()
+            self._refresh_stored_tables(saved_run=True)
             require_same_data_context(
                 input_stream.data_context_key, self._stored_data_context_key
             )
             tag_schema = input_stream.output_schema(columns={"system_tags": True})[0]
             ctx_obs.on_node_start(node_label, node_hash, tag_schema=tag_schema)
             with self._input_entries(input_stream.iter_data()) as (inputs, _):
-                _ = self.get_cached_results(
-                    instance_ids=[eid for _, _, eid in inputs if isinstance(eid, bytes)]
-                )
+                self._lookup_stored_inputs(inputs)
+            if not load_only and self._has_missing_stored_inputs(inputs):
+                raise self._cannot_compute_error()
             for tag, data, entry_id in inputs:
                 if isinstance(entry_id, SpiralDBEntryMissingError):
                     # No input hash, so nothing stored can be its result.
@@ -2564,7 +2634,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 loaded_ids.append(entry_id)
                 if entry[1] is not None:
                     output.append((entry[0], entry[1]))
-            self._set_run_rows(loaded_ids, load_only=True, not_stored=not_stored)
+            self._set_run_rows(loaded_ids, load_only=load_only, not_stored=not_stored)
             # Current before the observer hears the end, so a read there sees the rows.
             self._update_modified_time()
             ctx_obs.on_node_end(node_label, node_hash)
@@ -2574,13 +2644,15 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             raise
         return output
 
-    async def _async_execute_load_only(
+    async def _async_execute_stored_results(
         self,
         input_channel: ReadableChannel[tuple[TagProtocol, DataProtocol]],
         output: WritableChannel[tuple[TagProtocol, DataProtocol]],
         observer: ExecutionObserverProtocol | None,
+        *,
+        load_only: bool,
     ) -> None:
-        """The async form of ``_execute_load_only``: same rows, counts and observer calls.
+        """The async form of ``_execute_stored_results``.
 
         The node reads its whole input before it looks the entries up, then sends the
         loaded rows; it stamps itself before its output closes (ITL-1042), and closes
@@ -2592,7 +2664,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         try:
             if self.load_status == LoadStatus.UNAVAILABLE:
                 raise self._no_database_error()
-            self._refresh_stored_tables()
+            self._refresh_stored_tables(saved_run=True)
             require_same_data_context(
                 self._input_stream.data_context_key, self._stored_data_context_key
             )
@@ -2605,9 +2677,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             )[0]
             ctx_obs.on_node_start(node_label, node_hash, tag_schema=tag_schema)
             inputs = await self._input_entries_of_channel(input_channel)
-            _ = self.get_cached_results(
-                instance_ids=[eid for _, _, eid in inputs if isinstance(eid, bytes)]
-            )
+            self._lookup_stored_inputs(inputs)
+            if not load_only and self._has_missing_stored_inputs(inputs):
+                raise self._cannot_compute_error()
             loaded_ids: list[bytes] = []
             not_stored = 0
             for tag, data, entry_id in inputs:
@@ -2623,7 +2695,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 loaded_ids.append(entry_id)
                 if entry[1] is not None:
                     await output.send((entry[0], entry[1]))
-            self._set_run_rows(loaded_ids, load_only=True, not_stored=not_stored)
+            self._set_run_rows(loaded_ids, load_only=load_only, not_stored=not_stored)
             # Current before the observer hears the end, so a read there sees the rows.
             self._update_modified_time()
             ctx_obs.on_node_end(node_label, node_hash)
@@ -2692,16 +2764,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         )
 
     def _cannot_compute_error(self) -> RuntimeError:
-        """Return the error for asking a loaded node to compute.
+        """Return the error for a read-only node with an input to compute."""
+        from orcapod.pipeline.node_run import missing_function_results_error
 
-        A node loaded by ``PipelineJob.load`` has no function pod: it can serve
-        the results its saved run stored, never compute new ones.
-        """
-        return RuntimeError(
-            f"FunctionJobNode {self.label!r} was loaded by PipelineJob.load and has no "
-            "function pod, so it cannot compute; fill it from the database with "
-            "run(load_only=True), or read its stored results with as_source()."
-        )
+        return missing_function_results_error([self])
 
     def _stored_record_count(self) -> int:
         """Return how many pipeline records of this node the attached database holds.
@@ -2712,12 +2778,16 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         """
         if self._pipeline_database is None:
             return 0
-        if not self._pipeline_database.table_exists(self._versioned_pipeline_path):
+        saved_hash = self._saved_view_hash
+        path = self._saved_view_pipeline_path(saved_hash)
+        if not self._pipeline_database.table_exists(path):
             return 0
         own_records = self._pipeline_database.get_records_with_column_value(
-            self._versioned_pipeline_path,
+            path,
             {
-                constants.NODE_CONTENT_HASH_COL: self.content_hash().to_prefixed_digest(),
+                constants.NODE_CONTENT_HASH_COL: (
+                    saved_hash or self.content_hash()
+                ).to_prefixed_digest(),
                 constants.DATA_CONTEXT_COL: self._stored_data_context_key,
             },
         )
@@ -2751,13 +2821,53 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             raise self._no_database_error()
         self._check_expected_rows()
 
+    @property
+    def _saved_view_hash(self) -> ContentHash | None:
+        """The historical run to read before the restored function runs in this process."""
+        if (
+            self._function_pod is None
+            or self._stored_content_hash is None
+            or (self._run_entry_counts is not None and not self._run_load_only)
+        ):
+            return None
+        return ContentHash.from_string(self._stored_content_hash)
+
+    def _saved_view_pipeline_path(
+        self, saved_hash: ContentHash | None
+    ) -> tuple[str, ...]:
+        """Locate the pipeline records of the selected run."""
+        if saved_hash is None:
+            return self._versioned_pipeline_path
+        descriptor = self._descriptor
+        uri = tuple(descriptor["function_config"]["uri"])
+        path = uri + (f"schema:{_bare_digest(descriptor['pipeline_hash'])}",)
+        if self._table_scope == "content_hash":
+            path += (f"instance:{saved_hash.to_hex()}",)
+        return path + (PIPELINE_DB_SCHEMA_VERSION,)
+
+    def _saved_view_result_path(
+        self, result_db: ArrowDatabaseProtocol, saved_hash: ContentHash | None
+    ) -> tuple[str, ...]:
+        """Locate the function results of the selected run."""
+        if saved_hash is None:
+            assert self._cached_function_pod is not None
+            return self._cached_function_pod.record_path
+        path = (
+            self._descriptor.get("result_record_path") or self._descriptor["node_uri"]
+        )
+        return _ResultDatabaseReader(result_db, tuple(path)).record_path
+
     def _check_expected_rows(self) -> None:
         """Warn, once per database, if the database holds another number of rows than recorded.
 
         The database is the source of truth: the read goes on and returns what it holds
         (ITL-1043). Only a job file that records the node's count is checked.
         """
-        if self._expected_row_count is None or self._row_count_checked:
+        if (
+            self._expected_row_count is None
+            or self._row_count_checked
+            or (self._function_pod is not None and self._saved_view_hash is None)
+        ):
             return
         self._row_count_checked = True
         if self._pipeline_database is None:
@@ -2767,7 +2877,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             report_unexpected_row_count(
                 f"FunctionJobNode {self.label!r}",
                 describe_database_table(
-                    self._pipeline_database, self._versioned_pipeline_path
+                    self._pipeline_database,
+                    self._saved_view_pipeline_path(self._saved_view_hash),
                 ),
                 self._expected_row_count,
                 found,
@@ -3097,8 +3208,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             load_only: Fill the node with the results already stored for the
                 stream's rows and compute nothing (ITL-1095): no function call, no
                 write; inputs without a stored result are skipped and counted
-                (``last_run_not_stored``). A loaded node (no function pod) can run
-                this way.
+                (``last_run_not_stored``). A full run of a read-only node requires
+                every input to have a stored result.
 
         Returns:
             The node's output stream: its output rows (no row for a ``None`` output or
@@ -3107,8 +3218,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             orchestrator hands it to every successor (ITL-1347, stage 2).
 
         Raises:
-            RuntimeError: If the node was loaded by ``PipelineJob.load`` and so
-                has no function pod to compute with.
+            RuntimeError: If a read-only node has an input that needs computation
+                in a full run, or cannot read its database.
             InputValidationError: If the input stream is of another data context
                 than this node; raised before any row is processed, whatever the
                 error policy.
@@ -3121,12 +3232,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         except BaseException:
             self.clear_cache()
             raise
-        if load_only:
+        if load_only or self._function_pod is None:
             return self._output_stream(
-                self._execute_load_only(input_stream, observer), bindings
+                self._execute_stored_results(
+                    input_stream, observer, load_only=load_only
+                ),
+                bindings,
             )
-        if self._function_pod is None:
-            raise self._cannot_compute_error()
 
         try:
             self._begin_run()
@@ -4696,11 +4808,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 that records another number of pipeline records for its run than the
                 database holds. The database is the source of truth.
         """
-        if self._function_pod is None:
-            self._require_readable_stub()
+        self._require_readable_stub()
         # A read of what is stored reads the store as it is now (ITL-1408).
-        self._refresh_stored_tables()
-        fetched = self._fetch_joined_records()
+        self._refresh_stored_tables(saved_run=True)
+        fetched = self._fetch_joined_records(saved_run=True)
         if fetched is None:
             return None
 
@@ -4750,7 +4861,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         """Inspect the stored tags' field metadata without fetching function rows."""
         if self._pipeline_database is None:
             return None
-        return self._pipeline_database.get_table_schema(self._versioned_pipeline_path)
+        return self._pipeline_database.get_table_schema(
+            self._saved_view_pipeline_path(self._saved_view_hash)
+        )
 
     def _stored_source_unavailable_reason(self) -> str | None:
         """Return why the node cannot present a stored source, without reading rows."""
@@ -4794,6 +4907,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             raise RuntimeError("Cannot create a DerivedSource without a database")
 
         from orcapod.core.sources.derived_source import DerivedSource
+        from orcapod.core.sources.source_ids import derived_source_name
+
+        if source_id is None and (saved_hash := self._saved_view_hash) is not None:
+            source_id = derived_source_name(self.job_name, saved_hash)
 
         return DerivedSource(
             origin=self,
@@ -4837,16 +4954,18 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             return None, None
         # A read of what is stored: the store's current version (ITL-1408), of each
         # table this read fetches and of no other (entries only: no result table).
-        self._pipeline_database.refresh_table(self._versioned_pipeline_path)
+        saved_hash = self._saved_view_hash
+        path = self._saved_view_pipeline_path(saved_hash)
+        self._pipeline_database.refresh_table(path)
         context_key = self._stored_data_context_key
-        entries = self._pipeline_database.get_all_records(self._versioned_pipeline_path)
+        entries = self._pipeline_database.get_all_records(path)
         if entries is not None:
             self._check_pipeline_source_columns(
-                self._pipeline_database, self._versioned_pipeline_path, entries.schema
+                self._pipeline_database, path, entries.schema
             )
             entries = keep_rows_of_data_context(entries, context_key)
             if self._table_scope == "pipeline_hash":
-                own_hash = self.content_hash().to_prefixed_digest()
+                own_hash = (saved_hash or self.content_hash()).to_prefixed_digest()
                 mask = pa.array(
                     [
                         value == own_hash
@@ -4863,7 +4982,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         places: list[tuple[ArrowDatabaseProtocol, tuple[str, ...]]] = [
             (
                 self._cached_function_pod.result_database,
-                self._cached_function_pod.record_path,
+                self._saved_view_result_path(
+                    self._cached_function_pod.result_database, saved_hash
+                ),
             )
         ]
         if self._ephemeral_cached_pod is not None:
@@ -4900,6 +5021,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
     def _fetch_joined_records(
         self,
         instance_ids: list[bytes] | None = None,
+        *,
+        saved_run: bool = False,
     ) -> _JoinedRecords | None:
         """Join pipeline records to their results and collect missing-result placeholders.
 
@@ -4916,6 +5039,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         Args:
             instance_ids: If given, keep only joined rows whose
                 ``INSTANCE_ID_COL`` value is in this list.
+            saved_run: Read the saved run if the restored node has yet to compute.
 
         Returns:
             The joined table with its ``INSTANCE_ID_COL`` column and any
@@ -4926,10 +5050,12 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         if self._cached_function_pod is None or self._pipeline_database is None:
             return None
 
-        self._account_for_stale_tables()
+        saved_hash = self._saved_view_hash if saved_run else None
+        if saved_hash is None:
+            self._account_for_stale_tables()
         discovered = self._discovered_storage is not None
         database = self._pipeline_database
-        pipeline_path = self._versioned_pipeline_path
+        pipeline_path = self._saved_view_pipeline_path(saved_hash)
         taginfo = (
             database.get_committed_records(pipeline_path)
             if discovered
@@ -4940,7 +5066,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             return None
 
         self._check_pipeline_source_columns(
-            self._pipeline_database, self._versioned_pipeline_path, taginfo.schema
+            self._pipeline_database, pipeline_path, taginfo.schema
         )
 
         # Rows written under another data context are not this node's current
@@ -4952,14 +5078,14 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         if taginfo.num_rows < stored_rows and not self._skipped_rows_reported:
             self._skipped_rows_reported = True
             report_rows_of_other_data_contexts(
-                self._pipeline_database.base_path + self._versioned_pipeline_path,
+                self._pipeline_database.base_path + pipeline_path,
                 stored_rows - taginfo.num_rows,
             )
 
         taginfo_columns = tuple(taginfo.column_names)
         taginfo_schema = taginfo.schema
         own_hash = (
-            self.content_hash().to_prefixed_digest()
+            (saved_hash or self.content_hash()).to_prefixed_digest()
             if discovered or self._table_scope == "pipeline_hash"
             else None
         )
@@ -4998,7 +5124,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         # ------------------------------------------------------------------
         # Persistent join
         # ------------------------------------------------------------------
-        record_path = self._cached_function_pod.record_path
+        record_path = self._saved_view_result_path(
+            self._cached_function_pod.result_database, saved_hash
+        )
         has_output_keys = record_path[-3:-2] == (PYTHON_FUNCTION.type_id,)
         results_schema = None
         results: pa.Table | None = None
@@ -5254,8 +5382,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             InputValidationError: If the table's marker is invalid, or the table
                 and the node disagree on which tags are data-tags.
         """
-        table_path = self._require_pipeline_database().base_path + (
-            self._versioned_pipeline_path
+        table_path = (
+            self._require_pipeline_database().base_path
+            + self._saved_view_pipeline_path(self._saved_view_hash)
         )
         try:
             stored = stored_data_tags(taginfo_schema)
@@ -5357,6 +5486,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
     def _load_cached_entries(
         self,
         instance_ids: list[bytes] | None = None,
+        *,
+        saved_run: bool = False,
     ) -> "dict[bytes, tuple[TagProtocol, DataProtocol]]":
         """DB loader: fetch ``(tag, data)`` pairs from the pipeline and result databases.
 
@@ -5376,13 +5507,16 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         Args:
             instance_ids: If provided, load only these specific instance ids.
                 If ``None``, load all records for this node.
+            saved_run: Read the saved run if the restored node has yet to compute.
 
         Returns:
             dict mapping instance_id → ``(tag, data)``. Empty dict when either
             database is absent, either DB fetch returns ``None``, or no rows
             match after joining.
         """
-        fetched = self._fetch_joined_records(instance_ids=instance_ids)
+        fetched = self._fetch_joined_records(
+            instance_ids=instance_ids, saved_run=saved_run
+        )
         if fetched is None:
             return {}
         if fetched.table.num_rows == 0 and not fetched.empty_data_tokens:
@@ -5629,9 +5763,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             or ``loaded_only`` after a load-only run.
 
         Raises:
-            RuntimeError: If no database is attached (``UNAVAILABLE``); if the node cannot
-                compute (loaded without a function pod, or a placeholder pod) and
-                ``load_only`` is false; or if its input is unavailable
+            RuntimeError: If no database is attached (``UNAVAILABLE``); if the node is
+                read-only and a full run requires a missing result; or if its input is unavailable
                 (``CACHE_ONLY``): read its stored rows with ``as_source()``.
             InconsistentSourceError: If distinct source objects share a content
                 hash, or sources with one ID differ in schema or key columns.
@@ -5648,10 +5781,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 f"FunctionJobNode {self.label!r}: its input is unavailable, so it has "
                 "no inputs to run or look up; read its stored results with as_source()."
             )
-        if not load_only and (
-            self._function_pod is None or status == LoadStatus.READ_ONLY
-        ):
-            raise self._cannot_compute_error()
         run_job_node(
             self,
             load_only=load_only,
@@ -5816,14 +5945,15 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             Exception: Under ``"fail_fast"``, the exception of the first row whose
                 function raised, inside the ``ExceptionGroup`` of the node's task
                 group. *output* is closed first.
-            RuntimeError: If the node was loaded by ``PipelineJob.load``: without a
-                store it has nothing to serve, and it has no function pod to
-                compute with. *output* is closed first.
+            RuntimeError: If a read-only node has an input that needs computation
+                in a full run, or cannot read its database. *output* is closed first.
         """
         from orcapod.pipeline.serialization import LoadStatus
 
-        if load_only:
-            await self._async_execute_load_only(input_channel, output, observer)
+        if load_only or self._function_pod is None:
+            await self._async_execute_stored_results(
+                input_channel, output, observer, load_only=load_only
+            )
             return
         try:
             self._begin_run()
@@ -5841,10 +5971,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         if status == LoadStatus.UNAVAILABLE:
             await output.close()
             raise self._no_database_error()
-
-        if self._function_pod is None:
-            await output.close()
-            raise self._cannot_compute_error()
 
         from orcapod.pipeline.observer import NoOpObserver
 

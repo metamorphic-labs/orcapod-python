@@ -21,7 +21,11 @@ import pytest
 
 from orcapod import PipelineJob, function_pod
 from orcapod.databases import DeltaTableDatabase
-from orcapod.errors import ProvisionalHashWarning, UnboundSourceError
+from orcapod.errors import (
+    FunctionRestorationWarning,
+    ProvisionalHashWarning,
+    UnboundSourceError,
+)
 from orcapod.invocation import InvocationContext
 from orcapod.pipeline import Pipeline
 from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
@@ -146,6 +150,7 @@ def test_loading_side_effect_nodes_shares_the_pod_construction_warning(
     try:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", ProvisionalHashWarning)
+            warnings.simplefilter("ignore", FunctionRestorationWarning)
             for load, path in routes:
                 _ = load(path)
                 assert len(caught) == 1
@@ -206,9 +211,10 @@ def test_no_read_or_run_of_a_loaded_job_delivers(
         assert node.head(100).status is ViewStatus.NOT_COMPUTED
         with pytest.raises(RuntimeError, match="cannot deliver"):
             _ = node.run()
-    with pytest.raises(RuntimeError):
+    loaded.bind(sources={"s": _source()})
+    with pytest.raises(RuntimeError, match="cannot deliver"):
         _ = loaded.run()
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="cannot deliver"):
         _ = loaded.run(orchestrator=AsyncPipelineOrchestrator())
     assert sent == delivered_before
 

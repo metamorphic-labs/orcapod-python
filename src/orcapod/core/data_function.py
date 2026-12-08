@@ -1457,6 +1457,12 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
         )
         module = importlib.import_module(inner["module_path"])
         func = getattr(module, inner["callable_name"])
+        # The function_pod decorator's wrapper is synchronous even when its
+        # underlying callable is async. Recover the callable the original pod used.
+        from orcapod.core.function_pod import _FunctionPodBase  # pyright: ignore[reportPrivateUsage]  # paired with function_pod's decorator
+
+        if isinstance(getattr(func, "pod", None), _FunctionPodBase):
+            func = getattr(func, "__wrapped__", func)
         return cls(
             function=func,
             output_keys=keys,

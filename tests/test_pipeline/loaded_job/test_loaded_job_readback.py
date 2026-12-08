@@ -1007,10 +1007,11 @@ def test_binding_a_store_makes_a_storeless_loaded_node_readable(
     assert job.nodes["dbl"].as_source().as_table().num_rows == 2
 
 
-def test_loaded_job_still_cannot_run(saved: pathlib.Path) -> None:
-    """A loaded job is read-only: ``run()`` raises."""
-    with pytest.raises(RuntimeError, match="cannot execute a loaded job"):
-        _ = _load(saved).run()
+def test_loaded_job_replays_available_branches(saved: pathlib.Path) -> None:
+    """A full run can replay branches with no misses and skip unbound slots."""
+    summary = _load(saved).run()
+    assert summary.nodes["inc"].reused == 2
+    assert "dbl" not in summary.nodes
 
 
 def _loaded_operator_only_job(tmp_path: pathlib.Path) -> PipelineJob:
@@ -1041,79 +1042,82 @@ def _loaded_operator_only_job(tmp_path: pathlib.Path) -> PipelineJob:
     return job
 
 
-def test_loaded_operator_only_job_cannot_run(tmp_path: pathlib.Path) -> None:
-    """A loaded job whose operators were rebuilt and sources bound still never runs."""
-    job = _loaded_operator_only_job(tmp_path)
-    with pytest.raises(RuntimeError, match="cannot execute a loaded job"):
-        _ = job.run()
-
-
-@pytest.mark.parametrize("method", ["run", "execute", "async_execute"])
-def test_loaded_operator_rejects_direct_execution(
-    tmp_path: pathlib.Path, method: str
-) -> None:
-    """Every operator execution entry point respects the loaded-job read-only contract."""
+@pytest.mark.parametrize("method", ["run", "run_async"])
+def test_loaded_operator_only_job_runs(tmp_path: pathlib.Path, method: str) -> None:
+    """A loaded job runs over reconstructed operators and sources."""
     import asyncio
-    from orcapod.channels import Channel
+
+    job = _loaded_operator_only_job(tmp_path)
+    if method == "run_async":
+        _ = asyncio.run(job.run_async())
+    else:
+        _ = job.run()
+    assert job.nodes["joined"].as_table().num_rows == 2
+
+
+def test_loaded_operator_logs_under_the_new_run_key(tmp_path: pathlib.Path) -> None:
+    """Logging after a full load keeps the new results separate from the saved run."""
+    from orcapod.types import CacheMode
 
     job = _loaded_operator_only_job(tmp_path)
     node = job.nodes["joined"]
-    if method == "async_execute":
-        output: Channel[Any] = Channel()
+    assert job.database is not None
+    node.attach_databases(job.database.at(*job.name), cache_mode=CacheMode.LOG)
+    _ = job.run()
+    first_hash = node.content_hash()
+    assert node.get_all_records().num_rows == 2
+    _ = (tmp_path / "a.csv").write_text("id,a\n0,10\n")
+    _ = job.run()
+    assert node.content_hash() != first_hash
+    assert node.get_all_records()["a"].to_pylist() == [10]
 
-        async def run() -> list[Any]:
-            """Reject before consuming inputs and close the output on rejection."""
-            with pytest.raises(RuntimeError, match="loaded.*cannot compute"):
-                await node.async_execute([], output.writer)
-            return [item async for item in output.reader]
 
-        assert asyncio.run(asyncio.wait_for(run(), timeout=5)) == []
-    else:
-        args = (job.nodes["a"], job.nodes["b"]) if method == "execute" else ()
-        with pytest.raises(RuntimeError, match="loaded.*cannot compute"):
-            getattr(node, method)(*args)
+@pytest.mark.parametrize("method", ["run", "execute"])
+def test_loaded_operator_executes_directly(tmp_path: pathlib.Path, method: str) -> None:
+    """Restored operators run directly."""
+    job = _loaded_operator_only_job(tmp_path)
+    node = job.nodes["joined"]
+    args = (job.nodes["a"], job.nodes["b"]) if method == "execute" else ()
+    assert getattr(node, method)(*args).as_table().num_rows == 2
 
 
 def test_loaded_job_without_a_store_cannot_run(
     saved: pathlib.Path, tmp_path: pathlib.Path
 ) -> None:
-    """A loaded job without a database gets the read-only error, not 'requires a database'."""
+    """A loaded job needs a database to run."""
 
     def drop_store(data: dict[str, Any]) -> None:
         """Remove the saved store configuration."""
         data["bindings"]["database"] = None
 
     job = PipelineJob.load(_rewrite_job_file(saved, tmp_path, drop_store))
-    with pytest.raises(RuntimeError, match="cannot execute a loaded job"):
+    with pytest.raises(ValueError, match="requires a database"):
         _ = job.run()
 
 
-def test_loaded_function_node_cannot_execute(saved: pathlib.Path) -> None:
-    """``execute()`` on a loaded node raises: it has no function pod."""
+def test_loaded_function_node_executes_with_stored_results(saved: pathlib.Path) -> None:
+    """``execute()`` on a read-only node can replay all available results."""
     job = _load(saved)
-    with pytest.raises(RuntimeError) as excinfo:
-        _ = job.nodes["dbl"].execute(job.nodes["dsrc"])
-    assert str(excinfo.value) == (
-        "FunctionJobNode 'dbl' was loaded by PipelineJob.load and has no function "
-        "pod, so it cannot compute; fill it from the database with run(load_only=True), "
-        "or read its stored results with as_source()."
-    )
+    job.bind(sources={"dsrc": _dict_source()})
+    assert job.nodes["dbl"].execute(job.nodes["dsrc"]).as_table().num_rows == 2
 
 
-def test_loaded_function_node_cannot_async_execute(saved: pathlib.Path) -> None:
-    """``async_execute()`` on a loaded node raises and closes its output."""
+def test_loaded_function_node_async_execute_with_no_inputs(saved: pathlib.Path) -> None:
+    """A read-only node with an empty input closes its output without error."""
     import asyncio
 
     from orcapod.channels import Channel
 
-    node = _load(saved).nodes["dbl"]
+    job = _load(saved)
+    job.bind(sources={"dsrc": _dict_source()})
+    node = job.nodes["dbl"]
     inputs: Channel[Any] = Channel()
     output: Channel[Any] = Channel()
 
     async def run() -> list[Any]:
         """Run the node, then drain its output (which must be closed)."""
-        with pytest.raises(RuntimeError, match="has no function pod, so it cannot"):
-            await node.async_execute(inputs.reader, output.writer)
+        await inputs.writer.close()
+        await node.async_execute(inputs.reader, output.writer)
         return [item async for item in output.reader]
 
     assert asyncio.run(asyncio.wait_for(run(), timeout=10)) == []
@@ -1255,16 +1259,10 @@ def test_loaded_replay_operator_reads_an_absent_cache_table_as_no_rows(
         assert result.num_rows == 0
 
 
-def test_loaded_job_is_never_runnable(tmp_path: pathlib.Path) -> None:
-    """Bound file sources cannot make a loaded read-only job executable."""
+def test_loaded_job_is_runnable_with_bound_inputs(tmp_path: pathlib.Path) -> None:
+    """A restored operator over bound sources can run."""
     job = _loaded_operator_only_job(tmp_path)
-    assert not job.is_runnable("joined")
-
-
-def test_loaded_function_run_rejects_computation(saved: pathlib.Path) -> None:
-    """A loaded function's run entry point rejects before setting up a run."""
-    with pytest.raises(RuntimeError, match="loaded.*cannot compute"):
-        _load(saved).nodes["dbl"].run()
+    assert job.is_runnable("joined")
 
 
 @pytest.mark.parametrize(
