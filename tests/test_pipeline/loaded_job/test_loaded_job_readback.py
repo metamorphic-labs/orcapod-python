@@ -1057,6 +1057,7 @@ def test_loaded_operator_only_job_runs(tmp_path: pathlib.Path, method: str) -> N
 
 def test_loaded_operator_logs_under_the_new_run_key(tmp_path: pathlib.Path) -> None:
     """Logging after a full load keeps the new results separate from the saved run."""
+    from orcapod.sources import CSVSource
     from orcapod.types import CacheMode
 
     job = _loaded_operator_only_job(tmp_path)
@@ -1066,7 +1067,18 @@ def test_loaded_operator_logs_under_the_new_run_key(tmp_path: pathlib.Path) -> N
     _ = job.run()
     first_hash = node.content_hash()
     assert node.get_all_records().num_rows == 2
-    _ = (tmp_path / "a.csv").write_text("id,a\n0,10\n")
+    replacement = tmp_path / "replacement.csv"
+    _ = replacement.write_text("id,a\n0,10\n")
+    job.bind(
+        sources={
+            "a": CSVSource(
+                str(replacement),
+                tag_columns=["id"],
+                tag_only_columns=True,
+                source_id="replacement",
+            )
+        }
+    )
     _ = job.run()
     assert node.content_hash() != first_hash
     assert node.get_all_records()["a"].to_pylist() == [10]

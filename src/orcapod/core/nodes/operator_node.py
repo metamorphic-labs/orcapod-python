@@ -977,6 +977,12 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
     _expected_row_count: int | None = None
     _row_count_checked: bool = False
 
+    def _object_hash(self) -> ContentHash:
+        """Keep the graph key stable when a restored node stores another run."""
+        if self._operator is not None and (key := self._descriptor.get("content_hash")):
+            return ContentHash.from_string(key)
+        return super()._object_hash()
+
     @property
     def _stored_table_path(self) -> tuple[str, ...]:
         """Path of this node's stored table: the identity path plus the layout version.
@@ -1653,10 +1659,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         except Exception as exc:
             raise OrcapodDatabaseWriteError(path, node_label=self.label) from exc
 
-        if (
-            self._loaded
-            and node_content_hash.to_string() != self._saved_run_content_hash
-        ):
+        if self._loaded:
             self._saved_run_content_hash = node_content_hash.to_string()
             self._expected_row_count = None
         self._cached_output_table = output_table.drop(
