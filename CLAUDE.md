@@ -94,6 +94,10 @@ to refer to names (e.g. ``PollingSource``, ``iter_data``, ``CursorInvalidatedErr
 
 ## Documentation samples
 
+Never add a function pod only to save or present a result: that defies the operator / function
+pod split (developer, December 8, 2026). Publish results as they are, or cache and publish an
+operator's output when that is a deliberate choice.
+
 `docs/` outside `docs/dev/` holds library documentation only. `docs/dev/` (the design issues
 log, the design specification, specs, plans and their scripts) is developer material, kept out
 of the published site (`EXCLUDED` in `scripts/docs_site_content.py`) and out of the sample test.

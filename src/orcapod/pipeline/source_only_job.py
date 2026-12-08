@@ -93,6 +93,8 @@ class SourceOnlyPipelineJob:
         dag: OrcaDAG[JobNode | SideEffectJobNode],
         saved_schemas: Mapping[str, Mapping[str, Any]],
         source_details: Mapping[str, str],
+        *,
+        published_operator_nodes: tuple[str, ...] | None = None,
     ) -> SourceOnlyPipelineJob:
         """Build the view from descriptor-backed job nodes in saved order."""
         warn_provisional_use(
@@ -111,8 +113,19 @@ class SourceOnlyPipelineJob:
             derived_source_job_path(name)
         except ValueError as exc:
             path_error = str(exc)
+        published = (
+            None
+            if published_operator_nodes is None
+            else frozenset(published_operator_nodes)
+        )
         for label, node in nodes.items():
-            if isinstance(node, (FunctionJobNode, OperatorJobNode)):
+            if (
+                isinstance(node, OperatorJobNode)
+                and published is not None
+                and label not in published
+            ):
+                reason = "operator output was not published"
+            elif isinstance(node, (FunctionJobNode, OperatorJobNode)):
                 try:
                     reason = node._stored_source_unavailable_reason()  # pyright: ignore[reportPrivateUsage]  # stored source availability
                     reason = reason or path_error

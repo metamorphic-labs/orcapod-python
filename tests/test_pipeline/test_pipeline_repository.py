@@ -33,10 +33,13 @@ from orcapod.databases import (
     SQLiteConnector,
 )
 from orcapod.errors import SpiralDBWritePermissionError
+from orcapod.operators import Explode, MapColumns
+from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.pipeline.repository import PIPELINE_JSON_HASH_LABEL, _publication_hash
 from orcapod.pipeline.serialization import LoadStatus, reuse_repository_database
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.sources import DictSource
+from orcapod.types import CacheMode
 from tests.test_databases import fake_spiral_sdk
 
 
@@ -141,6 +144,7 @@ def test_publish_list_and_load_from_a_fresh_repository(
     assert newest.published_at.utcoffset() == timedelta(0)
     assert newest.job_hash.startswith(f"{PIPELINE_JSON_HASH_LABEL}:")
     assert newest.function_nodes == ("total",)
+    assert newest.operator_nodes == ()
     assert newest.author is None
     assert newest.description == "Revised measurements"
 
@@ -1148,22 +1152,22 @@ def test_retry_retirement_tolerates_map_changes_during_sweep(
     """Mutate retry state after the sweep starts comparing committed hashes."""
     repository = PipelineRepository(InMemoryArrowDatabase())
     name = ("daily",)
-    obsolete = (name, "refused")
-    unrelated = (("weekly",), "other")
+    obsolete = (name, ("refused", ()))
+    unrelated = (("weekly",), ("other", ()))
     repository._refused_versions[obsolete] = 1
 
-    def read_committed_hash(version: int) -> str:
+    def read_committed_content(version: int) -> tuple[str, tuple[str, ...]]:
         assert version == 1
         if remove_obsolete:
             del repository._refused_versions[obsolete]
         else:
             repository._refused_versions[unrelated] = 1
-        return "winner"
+        return "winner", ()
 
-    committed_hashes = MagicMock(spec=dict)
-    committed_hashes.__contains__.return_value = True
-    committed_hashes.__getitem__.side_effect = read_committed_hash
-    repository._retire_refused_retries(name, committed_hashes)
+    committed = MagicMock(spec=dict)
+    committed.__contains__.return_value = True
+    committed.__getitem__.side_effect = read_committed_content
+    repository._retire_refused_retries(name, committed)
 
     assert repository._refused_versions == ({} if remove_obsolete else {unrelated: 1})
 
@@ -1622,3 +1626,212 @@ for label, expected in {"total": [8, 6], "double": [16, 12]}.items():
         ],
         check=True,
     )
+
+
+@pytest.mark.parametrize(
+    ("orchestrator", "reverse"),
+    [(SyncPipelineOrchestrator, False), (AsyncPipelineOrchestrator, True)],
+    ids=["sync", "async-reordered"],
+)
+def test_read_published_operator_outputs_in_a_fresh_process(
+    tmp_path: Path,
+    orchestrator: type[SyncPipelineOrchestrator | AsyncPipelineOrchestrator],
+    reverse: bool,
+) -> None:
+    path = tmp_path / "database"
+    database = DeltaTableDatabase(path)
+    job = PipelineJob(name=("measurements", "series"), database=database)
+    tags = ["group", "trial"]
+    values = ["x", "y"]
+    mapping = {"group": "cohort", "trial": "replicate", "x": "left", "y": "right"}
+    rows = [
+        {"group": "a", "trial": 1, "x": [3, 2], "y": [5, 4]},
+        {"group": "b", "trial": 2, "x": [6], "y": [7]},
+    ]
+    if reverse:
+        rows = [dict(reversed(tuple(row.items()))) for row in rows]
+        tags.reverse()
+        values.reverse()
+        mapping = dict(reversed(tuple(mapping.items())))
+    source = DictSource(
+        data=rows,
+        tag_columns=tags,
+        tag_only_columns=True,
+        source_id="measurements",
+    )
+    with job:
+        exploded = Explode(*values, index_tag="element")(source, label="exploded")
+        _ = MapColumns(mapping)(exploded, label="renamed")
+        _ = MapColumns({"x": "a", "y": "b"})(exploded, label="uncached")
+        _ = add.pod(exploded, label="total")
+
+    pipeline_db = database.at(*job.name)
+    for label in ("exploded", "renamed"):
+        job.nodes[label].attach_databases(pipeline_db, cache_mode=CacheMode.LOG)
+    job.run(orchestrator=orchestrator())
+    replay = "exploded" if reverse else "renamed"
+    job.nodes[replay].attach_databases(pipeline_db, cache_mode=CacheMode.REPLAY)
+    job.run(orchestrator=orchestrator())
+
+    publication = PipelineRepository(database).publish(job, name="daily")
+    assert publication.function_nodes == ("total",)
+    assert publication.operator_nodes == ("exploded", "renamed")
+    for label in publication.operator_nodes:
+        node = job.nodes[label]
+        assert node.get_all_records().num_rows == 3
+        table = node.as_source().as_table(all_info=True)
+        assert table.num_rows == 3
+        with pa.ipc.new_file(tmp_path / f"{label}.arrow", table.schema) as writer:
+            writer.write_table(table)
+
+    _ = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """\
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import pyarrow as pa
+
+from orcapod import PipelineRepository
+from orcapod.databases import DeltaTableDatabase
+
+path = Path(sys.argv[1])
+database = DeltaTableDatabase(path / "database", create_base_path=False)
+repository = PipelineRepository(database)
+with (
+    patch.object(DeltaTableDatabase, "add_records", side_effect=AssertionError),
+    patch.object(DeltaTableDatabase, "flush", side_effect=AssertionError),
+    patch.object(DeltaTableDatabase, "flush_batch", side_effect=AssertionError),
+):
+    [publication] = repository.list_versions("daily")
+    assert publication.function_nodes == ("total",)
+    assert publication.operator_nodes == ("exploded", "renamed")
+    job = repository.load("daily", ver=publication.version, read_only=True)
+    assert set(job.nodes) == {"exploded", "renamed", "total"}
+    assert job.unavailable["uncached"] == "operator output was not published"
+    for label in publication.operator_nodes:
+        with pa.ipc.open_file(path / f"{label}.arrow") as reader:
+            expected = reader.read_all()
+        actual = job.nodes[label].as_table(all_info=True)
+        assert actual.equals(expected, check_metadata=True), (actual, expected)
+""",
+            str(tmp_path),
+        ],
+        check=True,
+    )
+
+
+def _job_with_cache_mode(
+    database: ArrowDatabaseProtocol, mode: CacheMode
+) -> PipelineJob:
+    """Build the same job and run identity with different publication eligibility."""
+    job = PipelineJob(name="daily", database=database)
+    with job:
+        source = DictSource(
+            data=[{"group": "a", "trial": 1, "x": 3, "y": 5}],
+            tag_columns=["group", "trial"],
+            tag_only_columns=True,
+            source_id="measurements",
+        )
+        _ = MapColumns({"x": "left", "y": "right"})(source, label="mapped")
+    job.nodes["mapped"].attach_databases(database.at(*job.name), cache_mode=mode)
+    return job
+
+
+def test_publication_versions_follow_operator_labels_with_the_same_job_hash() -> None:
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    off = _job_with_cache_mode(database, CacheMode.OFF)
+    log = _job_with_cache_mode(database, CacheMode.LOG)
+    replay = _job_with_cache_mode(database, CacheMode.REPLAY)
+
+    initial = repository.publish(off)
+    log.run()
+    enabled = repository.publish(log, author="publisher")
+    assert repository.publish(log, author="ignored") == enabled
+    assert repository.publish(replay, author="ignored") == enabled
+    disabled = repository.publish(off)
+    assert initial.job_hash == enabled.job_hash == disabled.job_hash
+    assert (
+        initial.operator_nodes,
+        enabled.operator_nodes,
+        disabled.operator_nodes,
+    ) == (
+        (),
+        ("mapped",),
+        (),
+    )
+    assert (initial.version, enabled.version, disabled.version) == (1, 2, 3)
+
+    reader = PipelineRepository(database.at())
+    assert reader.list_versions("daily") == [initial, enabled, disabled]
+    loaded = reader.load("daily", ver=2, read_only=True, database=database)
+    assert loaded.nodes["mapped"].as_table()["left"].to_pylist() == [3]
+    for version in (1, 3):
+        unpublished = reader.load(
+            "daily", ver=version, read_only=True, database=database
+        )
+        with pytest.raises(KeyError, match="operator output was not published"):
+            _ = unpublished.nodes["mapped"]
+
+
+@pytest.mark.parametrize("overlap_at_flush", [False, True], ids=["add", "flush"])
+@pytest.mark.parametrize("failed_readback", [False, True], ids=["read", "retry"])
+def test_operator_publication_race_distinguishes_labels_with_the_same_job_hash(
+    tmp_path: Path, overlap_at_flush: bool, failed_readback: bool
+) -> None:
+    path = str(tmp_path / "pipelines.sqlite")
+    results = InMemoryArrowDatabase()
+    off = _job_with_cache_mode(results, CacheMode.OFF)
+    log = _job_with_cache_mode(results, CacheMode.LOG)
+    with SQLiteConnector(path) as first, SQLiteConnector(path) as second:
+        winner = PipelineRepository(ConnectorArrowDatabase(first))
+        store = ConnectorArrowDatabase(second)
+        loser = PipelineRepository(store)
+        read_latest = loser._latest
+        flush = store.flush_batch
+
+        def read_before_winner_commits(
+            name: tuple[str, ...], *, for_publish: bool
+        ) -> PipelinePublication | None:
+            latest = read_latest(name, for_publish=for_publish)
+            _ = winner.publish(off, author="winner")
+            return latest
+
+        def flush_after_winner_commits(key: tuple[str, ...]) -> None:
+            _ = winner.publish(off, author="winner")
+            flush(key)
+
+        hook = (
+            patch.object(store, "flush_batch", side_effect=flush_after_winner_commits)
+            if overlap_at_flush
+            else patch.object(loser, "_latest", side_effect=read_before_winner_commits)
+        )
+        with hook, ExitStack() as patches:
+            if failed_readback:
+                _ = patches.enter_context(
+                    patch.object(
+                        store,
+                        "get_record_by_id",
+                        side_effect=OSError("readback failed"),
+                    )
+                )
+                error = OSError if overlap_at_flush else ValueError
+            else:
+                error = PipelinePublicationConflictError
+            with pytest.raises(error):
+                _ = loser.publish(log, author="first attempt")
+
+        [committed] = winner.list_versions("daily")
+        assert committed.operator_nodes == ()
+        latest = loser.publish(log, author="retry")
+        assert latest.version == 2
+        assert latest.job_hash == committed.job_hash
+        assert latest.operator_nodes == ("mapped",)
+        assert latest.author == (
+            "first attempt" if failed_readback and overlap_at_flush else "retry"
+        )
+        assert winner.list_versions("daily") == [committed, latest]

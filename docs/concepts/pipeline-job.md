@@ -776,11 +776,26 @@ print(rows["subject_id"].to_pylist())
 # ['mouse_02', 'mouse_03', 'mouse_11']
 ```
 
+Prefer publishing results as they are and letting readers reshape them, for
+example by calling `explode` on a published source. Cache and publish an operator
+output only when you deliberately want to expose that shape as a source.
+Use the operator node's `attach_databases` method with the job's pipeline
+database view (`database.at(*job.name)`) and `cache_mode=CacheMode.LOG` or
+`CacheMode.REPLAY`. Run the job to populate or use the cache, then publish it.
+Readers can use the operator label in the `nodes` mapping returned by
+`load(..., read_only=True)` when its cached rows are available through the
+job's database binding. This
+uses the same derived source ID and folded record IDs as the operator's
+`node.as_source()`. Operators with `CacheMode.OFF` are omitted from the
+published output labels.
+
 The repository name defaults to the job's pipeline name. Supply `name` to
 publish the same saved job under another name. The loaded job keeps its
 original pipeline name. Publish a changed job under the same repository name
-to create the next version. If the job matches the latest publication's
-whole-job hash, `publish` returns that publication with its original metadata.
+to create the next version. If both the whole-job hash and the published
+operator labels match the latest publication, `publish` returns it with its
+original metadata. Enabling or disabling publication of an operator output
+creates a version even if the saved job hash stays the same.
 Use `list_versions(name)` for the history and `load(name, ver=...)` for a
 specific version. Omitting `ver` loads the latest version.
 Publishing hashes the job's recorded bindings and node identities, including
@@ -791,26 +806,27 @@ leave the saved job's identities unchanged also keep the same version.
 `list_pipelines(prefix=("measurements",))` matches whole leading name components.
 A string such as `"bmi"` is equivalent to the one-component tuple `("bmi",)`.
 Listings include the version, UTC publication time, `pipeline_json_v1` job hash,
-function node labels, author, and optional description. Set `author` explicitly or let it
-default to the PostgreSQL session user or authenticated SpiralDB principal.
+function node labels (`function_nodes`), cached operator labels
+(`operator_nodes`), author, and optional description. Set `author` explicitly
+or let it default to the PostgreSQL session user or authenticated SpiralDB principal.
 When the backend cannot report an identity, the default is `None`.
 
 Publish to each repository name from one writer at a time. If two writers
 choose the same version, `publish` checks the committed row whether the
-duplicate is detected during the add or at commit. A matching job hash
-returns the stored publication with its original metadata, including when
-the saved run IDs differ. A different job hash raises
+duplicate is detected during the add or at commit. Matching job hashes and
+published operator labels return the stored publication with its original
+metadata, including when the saved run IDs differ. A difference raises
 `PipelinePublicationConflictError`. The losing writer can publish again
 against the current version.
 If a flush fails before committing, retry the same publication on the same
 repository instance to reuse its original saved text and publication metadata.
-If readback fails and a newer job has a different hash, the retry can
-still return the originally attempted version if its committed job hash
-matches. When the add is refused and readback fails, the repository keeps
-the attempted version for verification. If the retry finds no matching
-publication, it uses an earlier accepted candidate if one exists. Otherwise,
-it publishes using the new call's saved state, author, description, and
-timestamp.
+If readback fails, the retry can return the originally attempted version
+if its committed job hash and published operator labels match, even if a
+newer publication exists. When the add is refused and readback fails, the
+repository keeps the attempted version for verification. If the retry finds
+no matching publication, it uses an earlier accepted candidate if one exists.
+Otherwise, it publishes using the new call's saved state, author, description,
+and timestamp.
 
 List and load use read-only operations on committed entries in the repository's
 own storage. For SpiralDB, a viewer opens the repository with

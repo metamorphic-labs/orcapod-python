@@ -2443,6 +2443,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         result_database: ArrowDatabaseProtocol | None = None,
         read_only: Literal[False] = False,
         repository_database: ArrowDatabaseProtocol | None = None,
+        published_operator_nodes: tuple[str, ...] | None = None,
     ) -> PipelineJob: ...
 
     @classmethod
@@ -2455,6 +2456,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         result_database: ArrowDatabaseProtocol | None = None,
         read_only: bool,
         repository_database: ArrowDatabaseProtocol | None = None,
+        published_operator_nodes: tuple[str, ...] | None = None,
     ) -> PipelineJob | SourceOnlyPipelineJob: ...
 
     @classmethod
@@ -2466,6 +2468,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         result_database: ArrowDatabaseProtocol | None = None,
         read_only: bool = False,
         repository_database: ArrowDatabaseProtocol | None = None,
+        published_operator_nodes: tuple[str, ...] | None = None,
     ) -> PipelineJob | SourceOnlyPipelineJob:
         """Reconstruct a job or its stored source view from saved text."""
         import json as _json
@@ -2980,6 +2983,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     for label, descriptor in saved_descriptors.items()
                 },
                 saved_source_details,
+                published_operator_nodes=published_operator_nodes,
             )
 
         # Restore run metadata (run_block was already parsed earlier in this method)

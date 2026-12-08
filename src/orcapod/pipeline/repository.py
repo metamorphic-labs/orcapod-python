@@ -14,6 +14,7 @@ import pyarrow as pa
 
 from orcapod.contexts import get_default_context_key
 from orcapod.contexts.stored import keep_rows_of_data_context, with_data_context
+from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.databases._pending_commits import PendingCommit, observe_records
 from orcapod.errors import SpiralDBWritePermissionError
 from orcapod.hashing.labelled_hash import canonical_json
@@ -21,7 +22,7 @@ from orcapod.pipeline.job import PipelineJob
 from orcapod.pipeline.source_only_job import SourceOnlyPipelineJob
 from orcapod.protocols.database_protocols import PublisherIdentityProtocol
 from orcapod.system_constants import PIPELINE_REPOSITORY_SCHEMA_VERSION, constants
-from orcapod.types import ContentHash
+from orcapod.types import CacheMode, ContentHash
 
 if TYPE_CHECKING:
     from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
@@ -61,6 +62,9 @@ _PUBLICATION_SCHEMA = pa.schema(
 )
 
 PIPELINE_JSON_HASH_LABEL = "pipeline_json_v1"
+
+_PublicationContent = tuple[str, tuple[str, ...]]
+_RetryKey = tuple[tuple[str, ...], _PublicationContent]
 
 
 def _publication_hash(document: dict[str, Any]) -> ContentHash:
@@ -107,6 +111,7 @@ class PipelinePublication:
         function_nodes: Sorted labels of the saved function nodes.
         author: The supplied author or authenticated identity, if available.
         description: The optional description supplied at publication time.
+        operator_nodes: Sorted labels of the saved operators with caching enabled.
     """
 
     name: tuple[str, ...]
@@ -116,22 +121,36 @@ class PipelinePublication:
     function_nodes: tuple[str, ...]
     author: str | None
     description: str | None
+    operator_nodes: tuple[str, ...] = ()
+
+    @property
+    def _content(self) -> _PublicationContent:
+        """Identify equivalent publications without changing the saved job hash."""
+        return self.job_hash, self.operator_nodes
 
 
 class PipelinePublicationConflictError(RuntimeError):
-    """Another writer published a different job at the same name and version."""
+    """Another writer stored a different publication at the same name and version."""
 
 
 def _publication_from_row(row: dict[str, object]) -> PipelinePublication:
     """Decode a row written with the repository schema."""
+    labels = json.loads(cast(str, row[_FUNCTION_NODES]))
+    # Keep the original metadata column and accept earlier function-label arrays.
+    function_nodes, operator_nodes = (
+        (labels["function_nodes"], labels["operator_nodes"])
+        if isinstance(labels, dict)
+        else (labels, ())
+    )
     return PipelinePublication(
         name=tuple(json.loads(cast(str, row[_NAME]))),
         version=cast(int, row[_VERSION]),
         published_at=datetime.fromisoformat(cast(str, row[_PUBLISHED_AT])),
         job_hash=cast(str, row[_JOB_HASH]),
-        function_nodes=tuple(json.loads(cast(str, row[_FUNCTION_NODES]))),
+        function_nodes=tuple(function_nodes),
         author=cast(str | None, row[_AUTHOR]),
         description=cast(str | None, row[_DESCRIPTION]),
+        operator_nodes=tuple(operator_nodes),
     )
 
 
@@ -147,12 +166,10 @@ class PipelineRepository:
         """Open a repository relative to the supplied database view."""
         self._database: ArrowDatabaseProtocol = database
         self._context_key: str = get_default_context_key()
-        self._retries: dict[
-            tuple[tuple[str, ...], str], tuple[PipelinePublication, str]
-        ] = {}
+        self._retries: dict[_RetryKey, tuple[PipelinePublication, str]] = {}
         # A refused restage can need verification while the accepted candidate
         # remains eligible for another attempt.
-        self._refused_versions: dict[tuple[tuple[str, ...], str], int] = {}
+        self._refused_versions: dict[_RetryKey, int] = {}
 
     def _record_id(self, name: tuple[str, ...], version: int) -> bytes:
         """Encode a unique key across data contexts, names and versions."""
@@ -187,8 +204,11 @@ class PipelineRepository:
     ) -> PipelinePublication:
         """Publish a saved snapshot and return its publication.
 
-        Identical job content to the latest publication returns that publication
-        and preserves its version, timestamp, author and description.
+        Operators with `CacheMode.LOG` or `CacheMode.REPLAY` are listed by label
+        and available as stored sources when their cached rows are accessible.
+        Operators with `CacheMode.OFF` are omitted from the published outputs.
+        If the job hash and published operator labels match the latest publication,
+        this returns that publication with its original metadata.
 
         Args:
             job: The compiled job to publish.
@@ -199,7 +219,7 @@ class PipelineRepository:
 
         Raises:
             PipelinePublicationConflictError: If another writer stored a
-                different job at the chosen version.
+                different publication at the chosen version.
             SpiralDBWritePermissionError: If SpiralDB refuses the write with a
                 response that suggests missing write access.
             ValueError: If the name is empty, the database discards records,
@@ -211,9 +231,19 @@ class PipelineRepository:
         saved_text = job._saved_text()
         document = json.loads(saved_text)
         job_hash = _publication_hash(document).to_string()
+        descriptors = document["pipeline"]["nodes"].values()
+        operator_nodes = tuple(
+            sorted(
+                label
+                for label, node in job.nodes.items()
+                if isinstance(node, OperatorJobNode)
+                and node.cache_mode in (CacheMode.LOG, CacheMode.REPLAY)
+            )
+        )
+        content = (job_hash, operator_nodes)
         latest = self._latest(name, for_publish=True)
-        retry_key = (name, job_hash)
-        if latest is not None and latest.job_hash == job_hash:
+        retry_key = (name, content)
+        if latest is not None and latest._content == content:
             _ = self._retries.pop(retry_key, None)
             _ = self._refused_versions.pop(retry_key, None)
             return latest
@@ -226,13 +256,14 @@ class PipelineRepository:
                 continue
             rows = self._publication_rows(name, attempted_version)
             if rows is not None and rows.num_rows:
-                row = rows.to_pylist()[0]
-                committed_hash = cast(str, row[_JOB_HASH])
-                self._retire_refused_retries(name, {attempted_version: committed_hash})
-                if committed_hash == job_hash:
+                committed = _publication_from_row(rows.to_pylist()[0])
+                self._retire_refused_retries(
+                    name, {attempted_version: committed._content}
+                )
+                if committed._content == content:
                     _ = self._retries.pop(retry_key, None)
                     _ = self._refused_versions.pop(retry_key, None)
-                    return _publication_from_row(row)
+                    return committed
         _ = self._refused_versions.pop(retry_key, None)
         if retry is not None:
             original, original_text = retry
@@ -243,7 +274,7 @@ class PipelineRepository:
         function_nodes = tuple(
             sorted(
                 node["label"]
-                for node in document["pipeline"]["nodes"].values()
+                for node in descriptors
                 if node["node_type"] in ("function", "side_effect_function")
             )
         )
@@ -257,6 +288,7 @@ class PipelineRepository:
             function_nodes=function_nodes,
             author=author,
             description=description,
+            operator_nodes=operator_nodes,
         )
         return self._write_publication(publication, saved_text)
 
@@ -265,7 +297,15 @@ class PipelineRepository:
     ) -> PipelinePublication:
         """Stage one candidate and resolve its outcome from committed storage."""
         record_id = self._record_id(publication.name, publication.version)
-        retry_key = (publication.name, publication.job_hash)
+        retry_key = (publication.name, publication._content)
+        labels: tuple[str, ...] | dict[str, tuple[str, ...]] = (
+            publication.function_nodes
+        )
+        if publication.operator_nodes:
+            labels = {
+                "function_nodes": publication.function_nodes,
+                "operator_nodes": publication.operator_nodes,
+            }
         row = pa.Table.from_pylist(
             [
                 {
@@ -276,9 +316,7 @@ class PipelineRepository:
                         timespec="microseconds"
                     ),
                     _JOB_HASH: publication.job_hash,
-                    _FUNCTION_NODES: json.dumps(
-                        publication.function_nodes, separators=(",", ":")
-                    ),
+                    _FUNCTION_NODES: json.dumps(labels, separators=(",", ":")),
                     _AUTHOR: publication.author,
                     _DESCRIPTION: publication.description,
                     _SAVED_JOB: saved_text,
@@ -344,14 +382,15 @@ class PipelineRepository:
                 raise write_error from read_error
             raise
         row = rows.to_pylist()[0] if rows is not None and rows.num_rows else None
-        matches = row is not None and row[_JOB_HASH] == publication.job_hash
         location = f"Pipeline {publication.name!r} at version {publication.version}"
         if row is None:
             if write_error is not None:
                 raise write_error
             raise RuntimeError(f"{location} is missing after publication.")
+        committed = _publication_from_row(row)
+        matches = committed._content == publication._content
         self._retire_refused_retries(
-            publication.name, {publication.version: cast(str, row[_JOB_HASH])}
+            publication.name, {publication.version: committed._content}
         )
         if accepted or matches:
             _ = self._retries.pop(retry_key, None)
@@ -360,20 +399,18 @@ class PipelineRepository:
             raise PipelinePublicationConflictError(
                 f"{location} was written by another publisher. Publish again to retry."
             )
-        return _publication_from_row(row)
+        return committed
 
     def _retire_refused_retries(
-        self, name: tuple[str, ...], committed_hashes: Mapping[int, str]
+        self, name: tuple[str, ...], committed: Mapping[int, _PublicationContent]
     ) -> None:
-        """Discard verification entries disproved by committed version hashes."""
+        """Discard verification entries disproved by committed publications."""
         obsolete = [
-            (retry_name, retry_hash)
-            for (retry_name, retry_hash), version in list(
-                self._refused_versions.items()
-            )
+            (retry_name, content)
+            for (retry_name, content), version in list(self._refused_versions.items())
             if retry_name == name
-            and version in committed_hashes
-            and retry_hash != committed_hashes[version]
+            and version in committed
+            and content != committed[version]
         ]
         for key in obsolete:
             _ = self._refused_versions.pop(key, None)
@@ -413,7 +450,7 @@ class PipelineRepository:
         publications = self._publications(name)
         if for_publish and self._refused_versions:
             self._retire_refused_retries(
-                name, {row.version: row.job_hash for row in publications}
+                name, {row.version: row._content for row in publications}
             )
         return max(publications, key=lambda row: row.version, default=None)
 
@@ -468,7 +505,8 @@ class PipelineRepository:
         Args:
             name: Pipeline name as a string or tuple of name components.
             ver: Publication to load. Defaults to the latest version.
-            read_only: Open the provisional stored source view of the job.
+            read_only: Open the provisional stored source view of the job,
+                including published operator outputs.
                 Function results in a saved separate database require a live
                 handle, either an explicit ``result_database`` or a matching
                 keyed SpiralDB repository database.
@@ -497,7 +535,8 @@ class PipelineRepository:
         rows = self._publication_rows(name, ver)
         if rows is None or not rows.num_rows:
             raise KeyError(f"Pipeline {name!r} has no publication at version {ver}.")
-        saved_text = cast(str, rows[_SAVED_JOB][0].as_py())
+        row = rows.to_pylist()[0]
+        saved_text = cast(str, row[_SAVED_JOB])
         try:
             return PipelineJob._load_saved_job(
                 StringIO(saved_text),
@@ -505,6 +544,9 @@ class PipelineRepository:
                 result_database=result_database,
                 read_only=read_only,
                 repository_database=self._database,
+                published_operator_nodes=(
+                    _publication_from_row(row).operator_nodes if read_only else None
+                ),
             )
         except ValueError as exc:
             exc.add_note(f"Loading pipeline {name!r} at version {ver}.")
