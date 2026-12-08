@@ -2465,6 +2465,15 @@ def check_saved_source_config(config: dict[str, Any]) -> None:
         check(config)
 
 
+def _saved_source_class_for_tag_validation(kind: object) -> type | None:
+    """Look up a saved kind for tag validation, including manually rebound sources."""
+    from orcapod.core.sources.polling_source import PollingSource
+
+    if kind == PollingSource.SOURCE_KIND:
+        return PollingSource
+    return SOURCE_REGISTRY.get(kind) if isinstance(kind, str) else None
+
+
 def require_tag_only_columns(config: dict[str, Any]) -> None:
     """Refuse a saved source config that does not state its plain tags.
 
@@ -2486,7 +2495,7 @@ def require_tag_only_columns(config: dict[str, Any]) -> None:
         nested = config.get(key)
         if isinstance(nested, dict):
             require_tag_only_columns(cast("dict[str, Any]", nested))
-    cls = SOURCE_REGISTRY.get(config.get("source_type"))  # pyright: ignore[reportArgumentType]  # any saved value
+    cls = _saved_source_class_for_tag_validation(config.get("source_type"))
     if cls is None or not getattr(cls, "TAKES_TAG_ONLY_COLUMNS", False):
         return
     if "tag_only_columns" not in config:
@@ -2519,7 +2528,7 @@ def check_source_config_binding(
     from orcapod.core.data_tags import data_tag_names, source_data_tags
 
     _ensure_registries()
-    cls = SOURCE_REGISTRY.get(config.get("source_type"))  # pyright: ignore[reportArgumentType]  # any saved value
+    cls = _saved_source_class_for_tag_validation(config.get("source_type"))
     if cls is None or not getattr(cls, "TAKES_TAG_ONLY_COLUMNS", False):
         return
     tag_columns = config.get("tag_columns")

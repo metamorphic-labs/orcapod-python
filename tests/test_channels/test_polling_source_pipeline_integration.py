@@ -158,6 +158,8 @@ def test_saved_job_restores_polling_key_roles(
     assert set(data) == {"sid", "val", "offset"}
 
     # Loading a job leaves user-written polling implementations unbound.
+    with pytest.raises(UnboundSourceError):
+        next(iter(loaded.nodes["keyed"].iter_data()))
     rebuilt = PollingSource.from_config(config)
     assert rebuilt.keys() == (tag_columns, ("sid", "val", "offset"))
     loaded.bind(sources={"keyed": rebuilt})
@@ -171,6 +173,48 @@ def test_saved_job_restores_polling_key_roles(
         {"sid": 3, "event": 1, "score": 13},
         {"sid": 3, "event": 2, "score": 23},
     ]
+
+
+@pytest.mark.parametrize(
+    ("tag_only_columns", "message"),
+    [
+        (None, "has no tag_only_columns"),
+        (True, r"makes \[\] data-tags, but its slot's saved schema declares \['sid'\]"),
+        (["unknown"], r"tag_only_columns \['unknown'\] are not in tag_columns"),
+        (
+            ["sid"],
+            r"makes \['event'\] data-tags, but its slot's saved schema declares \['sid'\]",
+        ),
+    ],
+    ids=["missing", "all_plain", "unknown_name", "swapped_roles"],
+)
+def test_saved_polling_job_refuses_invalid_tag_roles(
+    tmp_path: Path, tag_only_columns: bool | list[str] | None, message: str
+) -> None:
+    src = PollingSource(
+        _KeyedBatchImpl(),
+        tag_columns=["sid", "event"],
+        record_id_columns=["sid", "event"],
+        tag_only_columns=["event"],
+        source_id="keyed",
+    )
+    job = PipelineJob(database=InMemoryArrowDatabase())
+    with job:
+        _ = _score.pod(src, label="scored")
+    path = tmp_path / "job.json"
+    job.save(path)
+
+    saved = json.loads(path.read_text())
+    config = saved["bindings"]["sources"]["keyed"]
+    if tag_only_columns is None:
+        del config["tag_only_columns"]
+    else:
+        config["tag_only_columns"] = tag_only_columns
+    path.write_text(json.dumps(saved))
+
+    with pytest.raises(ValueError, match=f"source 'keyed'.*{message}") as raised:
+        PipelineJob.load(path)
+    assert str(raised.value).startswith(f"{path}:")
 
 
 # ---------------------------------------------------------------------------

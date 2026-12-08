@@ -910,12 +910,21 @@ def _sqlite_source(role: str, order: int, layout: str, tmp: Path) -> Any:
     )
 
 
-def _polling_source(_role: str, order: int, layout: str, _tmp: Path) -> Any:
-    return PollingSource(
+def _polling_source(role: str, order: int, layout: str, _tmp: Path) -> Any:
+    stream = PollingSource(
         _OneBatch(table(MAIN, order, layout)),
         tag_columns=list(MAIN.tag_orders()[order]),
+        tag_only_columns=tag_only(MAIN, role),
         record_id_columns=list(MAIN.tags),
     )
+    tags, data = stream.keys()
+    expected = {
+        PLAIN: set(),
+        DATA_TAGS: set(MAIN.tags),
+        MIXED: set(MAIN.tags) - {MAIN.mixed_plain},
+    }[role]
+    assert set(tags).intersection(data) == expected
+    return stream
 
 
 def _cached_source(role: str, order: int, layout: str, _tmp: Path) -> Any:
@@ -987,8 +996,7 @@ STREAM_CASES: tuple[StreamCase, ...] = (
     StreamCase("csv_source", _csv_source),
     StreamCase("delta_table_source", _delta_source),
     StreamCase("sqlite_table_source", _sqlite_source),
-    # PollingSource takes no tag_only_columns: its tags are plain.
-    StreamCase("polling_source", _polling_source, roles=(PLAIN,)),
+    StreamCase("polling_source", _polling_source),
     StreamCase("cached_source", _cached_source),
     StreamCase("bound_source_proxy", _bound_source_proxy),
     StreamCase("derived_source_tags_as_data", _derived_source),

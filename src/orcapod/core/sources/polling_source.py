@@ -194,11 +194,12 @@ class PollingSource(RootSource, Generic[T]):
     resets error and overrun counters on every clean tick.
 
     Schema declaration:
-        If ``impl.schema()`` returns a non-``None`` ``Schema``, it is treated
-        as the declared unified column schema. Data-tags appear in both the
-        tag and data schemas. This enables ``output_schema()`` and ``keys()`` to answer
-        without triggering a fetch. If ``impl.schema()`` returns ``None``,
-        schema is inferred from the first batch returned by ``fetch()``.
+        ``impl.schema()`` can declare the unified column schema as a Python
+        ``Schema`` or a ``pa.Schema`` with exact Arrow types. Data-tags appear
+        in both the tag and data schemas. With a declaration, ``output_schema()``
+        and ``keys()`` can answer without fetching. If ``impl.schema()`` returns
+        ``None``, the schema is inferred from the first non-empty batch returned
+        by ``fetch()``.
 
     Iteration order guarantee:
         Both sync (``iter_data``) and async (``async_iter_data``) iteration
