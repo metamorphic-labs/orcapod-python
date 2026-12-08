@@ -108,9 +108,11 @@ class RunSummary:
             slots whose source has one.
         restricted_source_ids: The source id of every restricted source (a slot in
             ``conditions``, ``limits`` or both), by slot name.
-        ran_nothing: Whether the run ran no node: every node held a current run
-            (ITL-1095). Decided by the run's plan, which counts every kind of node, so a
-            run that ran only a side-effect or operator node is not "nothing to do".
+        unbound_sources: Names of source slots with no binding when the run was planned.
+        skipped_nodes: Labels of nodes skipped because they depend on unbound slots.
+        job_backed_sources: Unbound slots that read another job's stored results.
+        ran_nothing: Whether no node ran. The run's plan counts work on every kind
+            of node, including operators and side effects.
         lost_observer_events: The observer events the run could not record, by
             observer kind (``"status"``, ``"logging"``), each with its count and its
             first error's text (ITL-1556); empty when every event was recorded. A
@@ -128,6 +130,9 @@ class RunSummary:
         load_only: bool = False,
         target: str | None = None,
         unchecked_sources: Sequence[str] = (),
+        unbound_sources: Sequence[str] = (),
+        skipped_nodes: Sequence[str] = (),
+        job_backed_sources: Sequence[str] = (),
         ran_nothing: bool = False,
         restricted_sources: Mapping[str, RestrictedSource] | None = None,
         asynchronous: bool = False,
@@ -141,7 +146,10 @@ class RunSummary:
             load_only: Whether the run loaded stored results only.
             target: The label of the node whose ``run()`` this was, if any.
             unchecked_sources: The sources that could not be checked for new data.
-            ran_nothing: Whether the run ran no node (every node held a current run).
+            unbound_sources: Names of source slots with no binding.
+            skipped_nodes: Labels of nodes skipped because they depend on unbound slots.
+            job_backed_sources: Unbound slots that read another job's stored results.
+            ran_nothing: Whether no node ran.
             restricted_sources: Slot name to the source id, the condition (empty
                 for none) and the limit of each restricted source of the run
                 (``restrictions.restrictions_in_force``). Displayed by slot name
@@ -155,6 +163,9 @@ class RunSummary:
         self.load_only: bool = load_only
         self.target: str | None = target
         self.unchecked_sources: tuple[str, ...] = tuple(unchecked_sources)
+        self.unbound_sources: tuple[str, ...] = tuple(unbound_sources)
+        self.skipped_nodes: tuple[str, ...] = tuple(skipped_nodes)
+        self.job_backed_sources: tuple[str, ...] = tuple(job_backed_sources)
         self.ran_nothing: bool = ran_nothing
         self.lost_observer_events: Mapping[str, LostObserverEvents] = dict(
             sorted((lost_observer_events or {}).items())
@@ -237,6 +248,8 @@ class RunSummary:
         # only a side-effect or operator node did something (ITL-1121).
         if self.ran_nothing:
             run = "Load-only run" if self.load_only else "Run"
+            if self.unbound_sources:
+                return f"{run} of {subject}: no nodes ran."
             return f"{run} of {subject}: nothing to do; every node holds a current run."
         if self.load_only:
             skipped = sum(node.not_stored for node in self.nodes.values())
@@ -259,6 +272,24 @@ class RunSummary:
         return "sources not checked for new data (see the warning): " + ", ".join(
             self.unchecked_sources
         )
+
+    def unbound_sources_message(self) -> str:
+        """Describe the missing bindings and skipped nodes for the summary and log."""
+        if not self.unbound_sources:
+            return ""
+        slots = ", ".join(repr(slot) for slot in self.unbound_sources)
+        skipped = ", ".join(repr(label) for label in self.skipped_nodes)
+        skipped_message = f" Skipped nodes {skipped}." if skipped else ""
+        message = (
+            f"Source slots {slots} are unbound.{skipped_message} "
+            "Bind the missing sources with job.bind(sources={slot_name: source})."
+        )
+        if self.job_backed_sources:
+            job_backed = ", ".join(repr(slot) for slot in self.job_backed_sources)
+            message += (
+                f" For slots {job_backed}, use the upstream job's node.as_source()."
+            )
+        return message
 
     def _restrictions_line(self) -> str | None:
         """The line naming each restricted source and its restriction, if any."""
@@ -291,10 +322,12 @@ class RunSummary:
 
     def _source_lines_html(self) -> str:
         """The source and lost-event lines as HTML paragraphs, or ``""``."""
+        unbound = self.unbound_sources_message()
         restricted = self._restrictions_line()
         lost = self._lost_events_line()
         return (
-            self._unchecked_html()
+            (f"<p>{html.escape(unbound)}</p>" if unbound else "")
+            + self._unchecked_html()
             + ("" if restricted is None else f"<p>{html.escape(restricted)}</p>")
             + ("" if lost is None else f"<p>{html.escape(lost)}</p>")
         )
@@ -307,6 +340,8 @@ class RunSummary:
     def __repr__(self) -> str:
         """The summary as text: one line per node, and the first error of a failing one."""
         lines = [self._headline()]
+        if unbound := self.unbound_sources_message():
+            lines.append(f"  {unbound}")
         unchecked = self._unchecked_line()
         if unchecked is not None:
             lines.append(f"  {unchecked}")

@@ -165,6 +165,14 @@ _PENDING_BEFORE_RUN_NOTE = (
 )
 
 
+def _is_saved_job_backed_source(config: Mapping[str, Any]) -> bool:
+    """Recognize a derived source whose job node was omitted from its config."""
+    return (
+        config.get("source_type") == DerivedSource.SOURCE_KIND
+        and config.get("origin") is None
+    )
+
+
 @dataclass(frozen=True)
 class _PreparedRun:
     """What one run of a job needs, built by ``PipelineJob._prepare_run``.
@@ -179,6 +187,9 @@ class _PreparedRun:
         plan: What the run runs and holds (``plan_run``, ITL-1095).
         unchecked_sources: The sources the start-of-run check could not check
             (``check_sources``, ITL-1102).
+        unbound_sources: Names of the source slots without a binding.
+        skipped_nodes: Labels of nodes excluded because they depend on those slots.
+        job_backed_sources: Unbound slots that read another job's stored results.
     """
 
     exec_dag: OrcaDAG[Any]
@@ -188,6 +199,9 @@ class _PreparedRun:
     result_db: "ArrowDatabaseProtocol"
     plan: "RunPlan"
     unchecked_sources: tuple[str, ...]
+    unbound_sources: tuple[str, ...]
+    skipped_nodes: tuple[str, ...]
+    job_backed_sources: tuple[str, ...]
     writes: DatabaseWrites
 
 
@@ -1312,9 +1326,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         """Execute the resolvable subgraph of this job in place.
 
         Nodes whose upstream includes an unbound source (and all their
-        dependents) are excluded from execution. Partial execution is a
-        first-class outcome — ``unbound_sources`` reports which source
-        slots were excluded.
+        dependents) are excluded from execution. The run summary reports
+        the unbound source slots and the skipped nodes.
 
         After a successful run, ``job.nodes`` returns the execution-ready
         nodes with populated database caches.
@@ -1766,6 +1779,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             for key, node in self._persistent_node_map.items()
             if key not in excluded_hashes
         ]
+        unbound_sources = tuple(self.unbound_sources)
+        skipped_nodes = tuple(
+            sorted(
+                node.label
+                for key, node in self._persistent_node_map.items()
+                if key in excluded_hashes and not isinstance(node, SourceJobNode)
+            )
+        )
         _refuse_shadowed_steps(runnable_nodes)
 
         # --- Build execution OrcaDAG from existing node objects (no cloning) ---
@@ -1879,6 +1900,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             result_db=result_db,
             plan=plan,
             unchecked_sources=unchecked,
+            unbound_sources=unbound_sources,
+            skipped_nodes=skipped_nodes,
+            job_backed_sources=tuple(
+                name
+                for name in unbound_sources
+                if _is_saved_job_backed_source(self._unresolved_sources.get(name, {}))
+            ),
             writes=writes,
         )
 
@@ -2123,11 +2151,16 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             run_node_summaries(prepared.exec_dag, counter, held=plan.held_counts),
             load_only=load_only,
             unchecked_sources=unchecked_sources,
+            unbound_sources=prepared.unbound_sources,
+            skipped_nodes=prepared.skipped_nodes,
+            job_backed_sources=prepared.job_backed_sources,
             ran_nothing=not plan.to_run,
             restricted_sources=restrictions_in_force(prepared.exec_dag.nodes()),
             asynchronous=asynchronous,
             lost_observer_events=lost_observer_events,
         )
+        if message := self._last_run.unbound_sources_message():
+            logger.warning("%s", message)
         return self._last_run
 
     def __repr__(self) -> str:
@@ -2660,7 +2693,15 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     continue
 
             unresolved_sources[spec_name] = src_config
-            if isinstance(failure, NotImplementedError):
+            if isinstance(failure, NotImplementedError) and _is_saved_job_backed_source(
+                src_config
+            ):
+                logger.info(
+                    "Source %r reads another job's stored results. Bind it again "
+                    "using the upstream job's node.as_source().",
+                    spec_name,
+                )
+            elif isinstance(failure, NotImplementedError):
                 # In-memory source data is not saved with the job, by design.
                 logger.info(
                     "Source %r (%s) keeps its data in memory and is not saved with the "

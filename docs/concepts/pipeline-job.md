@@ -750,6 +750,11 @@ Delta matches these option names case-insensitively.
 name and load them later. The repository holds the same saved text as
 `PipelineJob.save`. For persisted node results, the loaded job uses its saved
 database bindings or the overrides you pass to `load`.
+The saved job keeps the configuration of each in-memory source without its data,
+so bind those sources again with `job.bind(sources=...)` before running the loaded job
+with `load_only=True`.
+For a source derived from another job's stored results, rebind it with the
+upstream job's `node.as_source()`.
 
 ```python
 from orcapod import PipelineRepository
