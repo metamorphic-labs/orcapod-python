@@ -81,7 +81,7 @@ from orcapod.core.sources.spiraldb_table_writes import (
     checked_rows,
     distinct_rows,
     key_arrays,
-    new_row_indices,
+    matching_row_keys,
     require_primary_key,
 )
 from orcapod.core.sources.stream_builder import (
@@ -1064,15 +1064,58 @@ class SpiralDBTableSource(RootSource):
             rows = checked_rows(rows, declared, self._primary_key)
             distinct = distinct_rows(rows, self._primary_key)
             keys = key_arrays(rows, self._primary_key, list(distinct.values()))
-            existing = [
-                table._source_rows_for_keys(
-                    keys[start : start + _INSERT_KEY_BATCH_SIZE]
-                )  # pyright: ignore[reportPrivateUsage]  # source write interface
-                for start in range(0, len(keys), _INSERT_KEY_BATCH_SIZE)
-            ]
-            held = pa.concat_tables(existing) if existing else schema.empty_table()
-            held = arrow_utils.normalize_table_to_large_types(held, keep_null=True)
-            new = new_row_indices(rows, distinct, held, self._primary_key)
+            date_index = next(
+                (
+                    i
+                    for i, name in enumerate(self._primary_key)
+                    if pa.types.is_date64(schema.field(name).type)
+                ),
+                None,
+            )
+            if keys and date_index is not None:
+                collisions: list[list[pa.Array[Any]]] = []
+                for batch in table._source_date64_keys(  # pyright: ignore[reportPrivateUsage]  # source write interface
+                    keys, date_index, _INSERT_KEY_BATCH_SIZE
+                ):
+                    stored_keys = pa.Table.from_batches([batch])
+                    indices = [
+                        i
+                        for i, token in enumerate(
+                            row_identifiers(
+                                stored_keys, self._primary_key, require_unique=False
+                            )
+                        )
+                        if token in distinct
+                    ]
+                    if indices:
+                        selected = stored_keys.take(pa.array(indices, pa.int64()))
+                        collisions.extend(
+                            key_arrays(selected, self._primary_key, range(len(indices)))
+                        )
+                keys = collisions
+            retries: set[str] = set()
+            for start in range(0, len(keys), _INSERT_KEY_BATCH_SIZE):
+                lookup_keys = keys[start : start + _INSERT_KEY_BATCH_SIZE]
+                held = table._source_rows_for_keys(  # pyright: ignore[reportPrivateUsage]  # source write interface
+                    lookup_keys
+                )
+                if date_index is not None and held.num_rows != len(lookup_keys):
+                    raise InputValidationError(
+                        "cannot insert into a SpiralDB table with a date64 primary key "
+                        "because the store did not return every matching row"
+                    )
+                retries.update(
+                    matching_row_keys(
+                        rows,
+                        distinct,
+                        arrow_utils.normalize_table_to_large_types(
+                            held, keep_null=True
+                        ),
+                        self._primary_key,
+                    )
+                )
+                del held
+            new = [index for token, index in distinct.items() if token not in retries]
             if new:
                 table._append_source_rows(rows.take(pa.array(new, pa.int64())))  # pyright: ignore[reportPrivateUsage]  # source write interface
             return len(new)

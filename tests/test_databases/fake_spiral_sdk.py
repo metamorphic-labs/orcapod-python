@@ -107,7 +107,7 @@ _metadata_lock = threading.Lock()
 _MAX_METADATA_ENTRY_BYTES = 8192
 
 _ROOT_ENV = "FAKE_SPIRAL_SDK_ROOT"
-_API_URL = "https://api.fake.invalid"
+_API_URL = "https://api.fake.invalid/"
 
 
 class SpiralError(Exception):
@@ -136,6 +136,7 @@ class ScanRecord:
     batches_read: int = 0
     closed: bool = False
     key_ranges: Sequence[FakeKeyRange] | None = None
+    rows_read: int = 0
 
     @property
     def kwargs(self) -> dict[str, Any]:
@@ -1004,6 +1005,7 @@ class FakeReader:
             raise SpiralError("the reader is closed")
         batch = next(self._batches)
         self._record.batches_read += 1
+        self._record.rows_read += batch.num_rows
         return batch
 
     def close(self) -> None:

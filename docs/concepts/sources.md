@@ -696,7 +696,10 @@ Create checks the declaration and seed with the source's schema and hashing rule
 before writing. If SpiralDB refuses the seed or stores a schema that differs from
 the declaration, Orcapod tries to drop the table it just created and raises the
 original error. If the table may remain after a failure, the error identifies its
-address and table ID. An administrator should verify whether the seed rows and
+address and includes the table ID when available. If the create response was lost,
+an administrator should check the address in SpiralDB and drop the table by its
+verified ID only after confirming the failed request created it. For a failure
+after the create response, an administrator should verify whether the seed rows and
 schema record committed. If the schema registry is incomplete, restore it with a valid
 completion marker. If the seed rows committed without a schema record, add the
 declared Arrow schema for that table ID before opening the table again.

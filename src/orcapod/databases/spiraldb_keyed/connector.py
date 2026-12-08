@@ -728,9 +728,9 @@ def _physical_key_literal(array: pa.Array[Any]) -> sp.Expression:
         arrow_type = pa.string()
     elif pa.types.is_large_binary(arrow_type):
         arrow_type = pa.binary()
-    elif pa.types.is_timestamp(arrow_type):
-        # The timestamp must retain the exact count in its unit.
-        array = array.cast(pa.int64())
+    elif pa.types.is_timestamp(arrow_type) or pa.types.is_date64(arrow_type):
+        # Retain the physical count, even for a date64 key stored off midnight.
+        array = array.view(pa.int64())
     return sp.literal(array[0].as_py(), arrow_type)
 
 
@@ -1390,32 +1390,41 @@ class SpiralDBTable:
     def _source_rows_for_keys(
         self, keys: Sequence[Sequence[pa.Array[Any]]]
     ) -> pa.Table:
-        """Read complete rows for an insert's keys under the recorded schema."""
+        """Read complete rows for exact physical keys under the recorded schema."""
         reading = self._reading(self._table)
-        date_index = next(
-            (i for i, array in enumerate(keys[0]) if pa.types.is_date64(array.type)),
-            None,
+        found = scan_keys(self._table, reading.schema.names, keys)
+        return pa.Table.from_batches(
+            [reading.prepare(batch) for batch in found.to_batches()],
+            schema=reading.schema,
         )
-        if date_index is None:
-            found = scan_keys(self._table, reading.schema.names, keys)
-        else:
+
+    def _source_date64_keys(
+        self, keys: Sequence[Sequence[pa.Array[Any]]], date_index: int, batch_size: int
+    ) -> Iterator[pa.RecordBatch]:
+        """Stream the stored key columns for the distinct incoming date64 days."""
+        reading = self._reading(self._table).projected(self.key_columns)
+        ranges = _date64_key_ranges(keys, date_index)
+        for start in range(0, len(ranges), batch_size):
             try:
-                ranges = _date64_key_ranges(keys, date_index)
                 with self._connector._service_call(
                     "look up date64 key days in", self._table_name
                 ):  # pyright: ignore[reportPrivateUsage]  # owns the handle
-                    found = self._table.scan(
-                        reading.schema.names, key_ranges=ranges
-                    ).to_table()
+                    reader = self._table.scan(
+                        reading.found.names,
+                        key_ranges=ranges[start : start + batch_size],
+                    ).to_reader()
+                    try:
+                        for batch in reader:
+                            yield reading.prepare(batch)
+                    finally:
+                        reader.close()
+            except (TableSchemaError, NullInNonNullableColumnError):
+                raise
             except (TypeError, ValueError, sp.SpiralError) as exc:
                 raise InputValidationError(
                     "cannot insert into a SpiralDB table with a date64 primary key "
                     "because the store could not scan the whole calendar day"
                 ) from exc
-        return pa.Table.from_batches(
-            [reading.prepare(batch) for batch in found.to_batches()],
-            schema=reading.schema,
-        )
 
     def _append_source_rows(self, rows: pa.Table) -> None:
         """Commit rows after the source has ruled out existing keys."""
@@ -1979,10 +1988,28 @@ class SpiralDBKeyedConnector:
             scope = schema_table.Scope(project, dataset, str(marker["plan_digest"]))
 
         key_schema = pa.schema([rows.schema.field(name) for name in key])
-        with self._service_call("create", table_name):
-            table = _create_keyed_table(
-                self._client, project, dataset, table_name, key_schema, exist_ok=False
-            )
+        try:
+            with self._service_call("create", table_name):
+                table = _create_keyed_table(
+                    self._client,
+                    project,
+                    dataset,
+                    table_name,
+                    key_schema,
+                    exist_ok=False,
+                )
+        except (OSError, sp.SpiralError) as exc:
+            # The pinned SDK reports explicit client refusals as HTTP status text.
+            status = re.search(r"\(status (4\d\d)\)$", str(exc).strip())
+            if status is None or status[1] == "408":
+                exc.add_note(
+                    f"SpiralDB may have created {self._qualified(table_name)}, but the "
+                    "table ID is unknown. Before retrying, ask an administrator to list "
+                    "the dataset's keyed tables in SpiralDB and check that address. If "
+                    "they verify that this request created the table, they can drop it "
+                    "by its verified table ID."
+                )
+            raise
         table_id = str(table.resource_id)
         try:
             with self._service_call("write the first rows of", table_name):
@@ -2040,7 +2067,7 @@ class SpiralDBKeyedConnector:
         )
         if current is None or str(current.resource_id) != table_id:
             raise RuntimeError("the table name no longer identifies the created table")
-        url = f"{self.service_address()}/v1/tables/{urllib.parse.quote(table_id, safe='')}"
+        url = f"{_service_address(self._client)}/v1/tables/{urllib.parse.quote(table_id, safe='')}"
         with self._service_call("roll back creation of", table_name):
             _http_drop_keyed_table(url, self._client._native.access_token())
 

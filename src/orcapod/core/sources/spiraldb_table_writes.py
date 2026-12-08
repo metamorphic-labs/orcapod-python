@@ -142,10 +142,10 @@ def distinct_rows(rows: pa.Table, key: Sequence[str]) -> dict[str, int]:
     return distinct
 
 
-def new_row_indices(
+def matching_row_keys(
     rows: pa.Table, distinct: dict[str, int], held: pa.Table, key: Sequence[str]
-) -> list[int]:
-    """Refuse any changed key and return the positions of rows yet to be inserted."""
+) -> set[str]:
+    """Refuse any changed key and return the identifiers of verified retries."""
     # A date64 key is identified by its calendar day. Compare the remaining
     # columns exactly, including any date64 values that are not keys.
     date_keys = [
@@ -156,12 +156,10 @@ def new_row_indices(
     existing = row_identifiers(held, key, require_unique=not date_keys)
     held_keys = set()
     for i, token in enumerate(existing):
-        if token not in distinct:
-            continue  # A day range may contain other composite keys.
         if not _same_row(incoming_values, distinct[token], held_values, i):
             raise InputValidationError(f"key {token} already holds different content")
         held_keys.add(token)
-    return [index for token, index in distinct.items() if token not in held_keys]
+    return held_keys
 
 
 def key_arrays(

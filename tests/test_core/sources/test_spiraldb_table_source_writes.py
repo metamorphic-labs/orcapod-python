@@ -334,6 +334,53 @@ def test_create_rolls_back_refused_seed_or_schema(
         assert replacement.as_table().num_rows == 1
 
 
+def test_create_rolls_back_with_trailing_slash_service_address(spiral: None):
+    schema = pa.schema(
+        [pa.field("id", pa.int32(), nullable=False), pa.field("bad.name", pa.int32())]
+    )
+    rows = pa.Table.from_pylist([{"id": 1, "bad.name": 2}], schema=schema)
+    with pytest.raises(fake.SpiralError, match="bad.name") as caught:
+        SpiralDBTableSource.create(
+            _PROJECT,
+            _NAME,
+            schema=schema,
+            primary_key=("id",),
+            rows=rows,
+            overrides={"server.url": "https://api.fake.invalid/"},
+        )
+    assert "Rolled back creation" in " ".join(caught.value.__notes__)
+    with pytest.raises(KeyError):
+        fake.ExternalProject(_PROJECT).table(f"default.{_NAME}")
+
+
+def test_create_reports_unknown_table_id_after_lost_response(
+    spiral: None, monkeypatch: pytest.MonkeyPatch
+):
+    lost = fake.SpiralError("connection reset before receiving the create response")
+
+    def lose_response(
+        project: fake.FakeProject,
+        dataset: str,
+        name: str,
+        key_schema: pa.Schema,
+        *,
+        exist_ok: bool = False,
+    ) -> fake.FakeKeyedTable:
+        project._create(dataset, name, key_schema, exist_ok=exist_ok)
+        raise lost
+
+    monkeypatch.setattr(fake.FakeProject, "create_keyed_table", lose_response)
+    with pytest.raises(fake.SpiralError, match="connection reset") as caught:
+        _create()
+    assert caught.value is lost
+    table = fake.ExternalProject(_PROJECT).table(f"default.{_NAME}")
+    note = " ".join(lost.__notes__)
+    assert f"{_PROJECT}/default/{_NAME}" in note
+    assert "table ID is unknown" in note
+    assert table.table_id not in note
+    assert "verify" in note and "drop" in note
+
+
 @pytest.mark.parametrize(
     "replaced", [False, True], ids=["drop-refused", "table-replaced"]
 )
@@ -377,8 +424,9 @@ def test_create_is_exclusive_and_keeps_other_schema_records(spiral: None):
     with _create() as source, _create(name="another_grid") as other:
         assert source.as_table().schema.field("weight").metadata == {b"unit": b"ratio"}
         assert other.as_table().schema.field("weight").metadata == {b"unit": b"ratio"}
-        with pytest.raises(fake.SpiralError, match="409"):
+        with pytest.raises(fake.SpiralError, match="409") as caught:
             _create()
+        assert "table ID is unknown" not in " ".join(caught.value.__notes__)
         assert not source.check_for_new_data()
         with _read() as reopened:
             assert reopened.as_table().schema.field("weight").nullable is False
@@ -596,6 +644,52 @@ def test_insert_date_keys_with_composite_prefix_and_suffix(
         assert source.insert(rows) == 0
         assert source.check_for_new_data()
         assert source.as_table().num_rows == 5
+
+
+@pytest.mark.parametrize("retry_rows", [1, 1025])
+def test_insert_date64_reads_payload_only_for_colliding_keys(
+    spiral: None, retry_rows: int
+):
+    schema = pa.schema(
+        [
+            pa.field("prefix", pa.int32(), nullable=False),
+            pa.field("day", pa.date64(), nullable=False),
+            pa.field("suffix", pa.int32(), nullable=False),
+            pa.field("payload", pa.large_binary()),
+        ]
+    )
+    key = schema.names[:3]
+    size = 4096
+    stored = pa.Table.from_arrays(
+        [
+            pa.array([1] * size, pa.int32()),
+            pa.array([1] * size, pa.int64()).view(pa.date64()),
+            pa.array(range(size), pa.int32()),
+            pa.array([b"payload"] * size, pa.large_binary()),
+        ],
+        schema=schema,
+    )
+    existing = fake.ExternalProject(_PROJECT).create_table(
+        f"default.{_NAME}", key_schema=pa.schema([schema.field(c) for c in key])
+    )
+    existing.write(stored)
+    existing.record(schema)
+    retry = stored.slice(0, retry_rows).set_column(
+        1, schema.field("day"), pa.array([0] * retry_rows, pa.date64())
+    )
+    with _read() as source:
+        start = len(fake.count_log)
+        assert source.insert(retry) == 0
+    scans = [
+        record
+        for record in fake.count_log[start:]
+        if record.identifier == f"default.{_NAME}"
+    ]
+    assert (
+        sum(record.rows_read for record in scans if record.columns == schema.names)
+        == retry_rows
+    )
+    assert [record.rows_read for record in scans if record.columns == key] == [size]
 
 
 def test_insert_refuses_date64_when_the_store_cannot_scan_days(
