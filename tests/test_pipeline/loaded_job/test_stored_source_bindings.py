@@ -1180,6 +1180,41 @@ def test_saved_binding_scope_preserves_alias_and_refuses_feedback(
         b.bind(sources={"second": restored})
 
 
+def test_a_relative_producer_root_refuses_feedback_from_another_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dependency on a producer whose Delta root is relative is recorded at its
+    absolute location, so a binding that closes the loop is refused from any
+    working directory; the saved locator keeps the root as given (CodeRabbit on
+    PR 733)."""
+    monkeypatch.chdir(tmp_path)
+    b = _feedback_job(Path("store"), "second")
+    a = _feedback_job(Path("first-store"), "first")
+    a.bind(sources={"first": b.result.as_source()})
+    a.run()
+    consumer = _feedback_job(Path("consumer-store"), "consumer")
+    consumer.bind(sources={"consumer": a.result.as_source()})
+    saved = tmp_path / "consumer.json"
+    consumer.save(saved)
+    locator = json.loads(saved.read_text())["bindings"]["sources"]["consumer"][
+        "stored_node"
+    ]
+    assert locator["database"]["root_uri"] == "first-store"
+    assert all(
+        Path(entry["scope"]).is_absolute() for entry in locator["binding_dependencies"]
+    )
+
+    restored = PipelineJob.load(saved).sources["consumer"]
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    b.bind(database=DeltaTableDatabase(tmp_path / "store"))
+    with pytest.raises(
+        SourceSpecMismatchError, match=r"cycle.*'second'.*'first'.*ITL-1559"
+    ):
+        b.bind(sources={"second": restored})
+
+
 def test_looping_saved_dependency_alias_allows_independent_binding(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1770,7 +1805,8 @@ def test_the_feedback_check_matches_a_location_on_any_endpoint() -> None:
     """The feedback check compares locations only: endpoint names alone cannot
     prove two stores apart (two names can serve one bucket), so a recorded scope
     at the receiving job's location is its ancestry whatever endpoint either
-    names, and the loop is refused (CodeRabbit on PR 735)."""
+    names, and the loop is refused (CodeRabbit on PR 735); ``s3a://`` and
+    ``s3://`` name one store, in either direction (CodeRabbit on PR 733)."""
     from unittest.mock import MagicMock
 
     from orcapod.core.sources.derived_source import DerivedSource
@@ -1796,6 +1832,10 @@ def test_the_feedback_check_matches_a_location_on_any_endpoint() -> None:
     assert matched(JobScope(location)) is not None
     assert matched(JobScope(location + "/", "https://store-a.invalid")) is not None
     assert matched(JobScope(location, "https://store-b.invalid")) is not None
+    assert matched(JobScope("s3a://bucket/root/job")) is not None
+    receiving = JobScope("s3a://bucket/root/job/", "https://store-a.invalid")
+    assert matched(JobScope(location)) is not None
+    receiving = JobScope(location, "https://store-a.invalid")
     assert matched(JobScope("s3://bucket/other/job", "https://store-a.invalid")) is None
 
 
@@ -1843,6 +1883,7 @@ def test_a_restored_node_is_owned_at_its_location_on_any_endpoint() -> None:
     assert owned(
         "https://store-b.invalid", JobScope(location, "https://store-a.invalid")
     )
+    assert owned("https://store-a.invalid", JobScope("s3a://bucket/root/job/"))
     assert not owned(
         "https://store-a.invalid",
         JobScope("s3://bucket/other/job", "https://store-a.invalid"),

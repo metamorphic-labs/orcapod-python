@@ -71,10 +71,16 @@ class JobScope:
     endpoint: str | None = None
 
     def resolved(self) -> JobScope:
-        """Compare separately opened views, resolving storage aliases in memory."""
+        """Compare separately opened views, resolving storage aliases in memory.
+
+        A URI drops its trailing ``/`` and reads ``s3a://`` as ``s3://``, as the
+        store does; a local path is resolved, links followed.
+        """
         location = self.location
         if "://" in location:
             location = location.rstrip("/")
+            if location.startswith("s3a://"):
+                location = "s3://" + location.removeprefix("s3a://")
         else:
             try:
                 location = str(Path(location).resolve())
@@ -90,7 +96,7 @@ class JobScope:
         names can serve one bucket, so endpoint names alone never prove two
         stores apart. Opening a store still requires its saved endpoint.
         """
-        return self.location == other.location
+        return self.resolved().location == other.resolved().location
 
     def shareable(self) -> bool:
         """Whether neither part carries a login, a query or a fragment."""
@@ -331,9 +337,15 @@ def _database_job_scope(
 
 
 def _local_job_scope(root: str, parts: tuple[str, ...]) -> str:
-    """Join path components to a local root as the reader does."""
+    """Join path components to a local root as the reader does.
+
+    A relative root is anchored first (``anchored_local_path``), so the scope
+    names one place from any working directory; an alias keeps its name.
+    """
+    from orcapod.core.sources.base import anchored_local_path
+
     return join(
-        root,
+        anchored_local_path(root),
         *(
             DeltaTableDatabase._sanitize_path_component(part)  # pyright: ignore[reportPrivateUsage]  # use the same path components as the reader
             for part in parts
