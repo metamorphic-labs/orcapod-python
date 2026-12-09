@@ -65,7 +65,7 @@ This is the pipeline of [Part 5](05-pipeline-job.md).
 Give `trace` the tags of the row and the column:
 
 ```python
-means = job.nodes["session_means"]
+means = job.session_means
 trace = means.trace({"subject_id": "mouse_03", "session": "s2"}, "mean_rate_hz")
 print(trace)
 # trace of mean_rate_hz at node session_means, for subject_id='mouse_03', session='s2': 1 row matches
@@ -210,7 +210,7 @@ of one firing rate covers the two sources, their column selections, the join and
 the unit that reused a stored result:
 
 ```python
-rate = job.nodes["rates"].trace(
+rate = job.rates.trace(
     {"subject_id": "mouse_02", "session": "s1", "probe": "imec1", "unit": 2}, "rate_hz"
 )
 print(job.diagram(highlight=rate.highlight()))
@@ -255,7 +255,7 @@ print(again.run())
 # Run of job 'workshop': all rows succeeded.
 #   rates: 64 rows: 0 computed, 64 from store, 0 failed
 #   session_means: 8 rows: 0 computed, 8 from store, 0 failed
-warm = again.nodes["session_means"].trace(
+warm = again.session_means.trace(
     {"subject_id": "mouse_03", "session": "s2"}, "mean_rate_hz"
 )
 print([run.computed_here for label, run in warm.function_runs() if label == "session_means"])
@@ -297,12 +297,12 @@ with imec0:
         label="imec0_rates",
     )
 imec0.run()
-print(imec0.nodes["imec0_rates"].why_missing("units", "row_4"))
+print(imec0.imec0_rates.why_missing("units", "row_4"))
 # why record row_4 of units is missing at node imec0_rates
 # units row_4 is removed by Filter[...]: probe='imec0'
 #   no successful entry of function node 'imec0_rates' is stored for it (the function raised on it, or never received it)
 #   present in: units
-print(imec0.nodes["imec0_rates"].why_missing("units", "row_48"))
+print(imec0.imec0_rates.why_missing("units", "row_48"))
 # why record row_48 of units is missing at node imec0_rates
 # units row_48 is removed by Join: rows without a match in 'sessions' are dropped
 #   no successful entry of function node 'imec0_rates' is stored for it (the function raised on it, or never received it)
@@ -342,7 +342,7 @@ session `s1` of `mouse_04` to match it with:
 
 ??? success "Solution"
     ```python
-    first = job.nodes["rates"].trace(
+    first = job.rates.trace(
         {"subject_id": "mouse_01", "session": "s1", "probe": "imec0", "unit": 0}, "rate_hz"
     )
     for cell in first.source_cells():
@@ -358,7 +358,7 @@ session `s1` of `mouse_04` to match it with:
 
 ??? success "Solution"
     ```python
-    print(imec0.nodes["imec0_rates"].why_missing("units", "row_56"))
+    print(imec0.imec0_rates.why_missing("units", "row_56"))
     # why record row_56 of units is missing at node imec0_rates
     # units row_56 is removed by Join: rows without a match in 'sessions' are dropped
     #   no successful entry of function node 'imec0_rates' is stored for it (the function raised on it, or never received it)

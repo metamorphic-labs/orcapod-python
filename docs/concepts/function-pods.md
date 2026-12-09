@@ -450,7 +450,7 @@ with job:
 
 job.run()
 
-print(job.nodes["bmi"].as_table().to_pandas())
+print(job.bmi.as_table().to_pandas())
 #   subject_id          bmi
 # 0   mouse_01  1756.944444
 # 1   mouse_02  2210.000000
@@ -460,10 +460,13 @@ print("function calls:", len(calls))
 
 Inside the `with` block nothing is computed; the job only records which pods are applied to
 which streams. `job.run()` executes the recorded graph and writes every result to the
-database. Each recorded step becomes a node, available afterwards as `job.nodes[label]`
+database. Each recorded step becomes a node, available afterwards by its label, such as `job.bmi`
 (pass `label=` when you apply the pod, otherwise the function's name is used; a source is
 listed under its `source_id`). A node is a
 stream, so `as_table()`, `iter_data()` and `output_schema()` all work on it.
+Existing job members take precedence, so use `job.nodes[label]` for exact lookup of colliding
+or non-identifier labels (for example, `job.nodes["run"]` retrieves the node labeled `run`
+because `job.run` is the method).
 
 A job node shows the current run. `node.as_source()` reads the most recent readable
 stored result for each input lineage. After `job.run()`, a function node returns exactly the rows
@@ -499,7 +502,7 @@ with job:
 
 job.run()
 
-print(job.nodes["bmi"].as_table().to_pandas())
+print(job.bmi.as_table().to_pandas())
 #   subject_id          bmi
 # 0   mouse_01  1756.944444
 # 1   mouse_02  2210.000000
@@ -572,7 +575,7 @@ with job:
 job.run(orchestrator=AsyncPipelineOrchestrator())
 
 # The async run stores rows as they finish: sort them to print in a fixed order.
-print(job.nodes["bmi"].as_table().sort_by("subject_id").to_pandas())
+print(job.bmi.as_table().sort_by("subject_id").to_pandas())
 #   subject_id          bmi
 # 0   mouse_01  1756.944444
 # 1   mouse_02  2210.000000
@@ -614,7 +617,7 @@ async def main():
 
 
 asyncio.run(main())
-print(job.nodes["bmi"].as_table().num_rows)
+print(job.bmi.as_table().num_rows)
 # 3
 ```
 
@@ -751,14 +754,14 @@ with load_job:
     source = DictSource(data=more_mice, tag_columns=["subject_id"], tag_only_columns=True, source_id="mice")
     compute_bmi.pod(source, label="bmi")
 
-print(load_job.nodes["bmi"].as_table().num_rows)  # not run in this process: empty
+print(load_job.bmi.as_table().num_rows)  # not run in this process: empty
 # 0
 calls.clear()
 summary = load_job.run(load_only=True)
 print(summary)
 # Load-only run of job 'bmi_demo': 1 row without a stored result skipped.
 #   bmi: 4 rows: 3 loaded, 1 not stored (skipped)
-print(load_job.nodes["bmi"].as_table().num_rows, "rows; function calls:", len(calls))
+print(load_job.bmi.as_table().num_rows, "rows; function calls:", len(calls))
 # 3 rows; function calls: 0
 ```
 
@@ -779,7 +782,7 @@ it.)
 
 ### Running again: what a run runs
 
-`job.run()`, `await job.run_async()` and `job.nodes[label].run()` decide what to run from
+`job.run()`, `await job.run_async()` and `job.bmi.run()` decide what to run from
 each node's state (developer, November 13 and 14, 2026). `node.run()` runs that node
 together with the job nodes it depends on and returns a view of its rows; `job.run()` does
 the same for every node of the job.
@@ -1091,7 +1094,7 @@ with notify_job:
     SideEffectPod(notify)(mice_source, label="notify")
 
 notify_job.run()
-node = notify_job.nodes["notify"]
+node = notify_job.notify
 print(node.as_table().num_rows, len(list(node.iter_data())), len(sent))
 # 3 3 3
 node.run()  # holds a current run: runs nothing and delivers nothing
@@ -1146,9 +1149,9 @@ job.run()
 job.save(workdir / "bmi_job.json")
 
 loaded = PipelineJob.load(workdir / "bmi_job.json")  # its nodes are empty until it runs
-print(loaded.nodes["bmi"].as_table().num_rows)  # not run in this process: empty
+print(loaded.bmi.as_table().num_rows)  # not run in this process: empty
 # 0
-print(loaded.nodes["bmi"].as_source().as_table().sort_by("subject_id").to_pandas())
+print(loaded.bmi.as_source().as_table().sort_by("subject_id").to_pandas())
 #   subject_id          bmi
 # 0   mouse_01  1756.944444
 # 1   mouse_02  2210.000000
@@ -1179,7 +1182,7 @@ the results stored for those inputs. Nodes below a source that is not available 
 ```python
 loaded.bind(sources={"mice": DictSource(data=mice, tag_columns=["subject_id"], tag_only_columns=True, source_id="mice")})
 summary = loaded.run(load_only=True)
-print(loaded.nodes["bmi"].as_table().num_rows, summary.nodes["bmi"].not_stored)
+print(loaded.bmi.as_table().num_rows, summary.nodes["bmi"].not_stored)
 # 3 0
 ```
 
@@ -1204,7 +1207,7 @@ from that database, and no rows under that key is an empty result, not an error.
 - Operators (a join, a filter) store outputs only when caching is enabled, under `odb_v3`.
   The saved file does not record an operator's cache mode (follow-up ITL-977), so attach a
   loaded operator node in `CacheMode.REPLAY` to read the rows its run stored:
-  `loaded.nodes["joined"].attach_databases(pipeline_database=store.at("<job name>"),
+  `loaded.joined.attach_databases(pipeline_database=store.at("<job name>"),
   cache_mode=CacheMode.REPLAY)`, then read its stored view, `as_source()`, which reads
   exactly as the same node built from your code would; when the database holds no rows under
   the node's key (no table, or none of its rows), the answer is an empty result, as for that
