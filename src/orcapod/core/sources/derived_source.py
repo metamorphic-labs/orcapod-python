@@ -58,7 +58,7 @@ from orcapod.logical_types.canonical_form import (
     EXTENSION_NAME_KEY,
 )
 from orcapod.system_constants import constants
-from orcapod.types import ColumnConfig, Schema
+from orcapod.types import ColumnConfig, ContentHash, Schema
 from orcapod.utils import arrow_utils, schema_utils
 from orcapod.utils.provisional import provisional_class_name
 
@@ -70,7 +70,6 @@ if TYPE_CHECKING:
     from orcapod.core.streams.arrow_table_stream import ArrowTableStream
     from orcapod.protocols.core_protocols import StreamProtocol
     from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
-    from orcapod.types import ContentHash
 
 
 DERIVED_ROW_FOLD_LABEL = "derived_row_v1"
@@ -865,10 +864,8 @@ class DerivedSource(RootSource):
 
     def _stored_origin_run_hash(self) -> "ContentHash | None":
         """Return the stored-view key when the origin tracks a restored run."""
-        return cast(
-            "ContentHash | None",
-            getattr(self._origin, "_stored_run_content_hash", None),
-        )
+        run_hash = getattr(self._origin, "_stored_run_content_hash", None)
+        return run_hash if isinstance(run_hash, ContentHash) else None
 
     def _refresh_origin_bindings(self) -> bool:
         """Drop cached rows when the origin's bindings or stored run change."""
