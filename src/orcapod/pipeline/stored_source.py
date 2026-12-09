@@ -25,6 +25,7 @@ from orcapod.pipeline.serialization import (
     resolve_database_from_config,
     serialize_arrow_schemas,
 )
+from orcapod.types import ContentHash
 
 if TYPE_CHECKING:
     from orcapod.core.nodes import JobNode
@@ -369,6 +370,11 @@ def _require_descriptor_fields(descriptor: object) -> None:
         for key in _REQUIRED_TEXT_FIELDS
     ):
         raise InvalidStoredNodeError("invalid stored node descriptor")
+    for key in ("content_hash", "pipeline_hash"):
+        try:
+            _ = ContentHash.from_string(fields[key])
+        except ValueError:
+            raise InvalidStoredNodeError("invalid stored node descriptor") from None
     if fields["table_scope"] not in ("pipeline_hash", "content_hash") or fields[
         "node_type"
     ] not in ("function", "side_effect_function", "operator"):

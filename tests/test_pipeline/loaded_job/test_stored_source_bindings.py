@@ -833,6 +833,38 @@ def test_read_only_view_result_cannot_feed_its_own_job(
     assert independent.sources["producer"] is view_source
 
 
+@pytest.mark.parametrize("kind", ["function", "operator"])
+def test_result_over_a_read_only_view_cannot_feed_the_views_producer(
+    tmp_path: Path, kind: str
+) -> None:
+    """A result computed over a view records the view's producer itself.
+
+    The producer has no stored-source inputs, so its saved graph records nothing;
+    the consumer's result must still name the producer, or binding it back into
+    the producer's own input closes an undetected loop.
+    """
+    producer = _feedback_job(tmp_path / "store", "producer", kind)
+    saved = tmp_path / "producer.json"
+    producer.save(saved)
+    view_source = PipelineJob.load(saved, read_only=True).nodes["result"]
+    assert isinstance(view_source, DerivedSource)
+    with PipelineJob(
+        name="consumer", database=DeltaTableDatabase(tmp_path / "consumer")
+    ) as consumer:
+        _ = increment.pod(view_source, label="again")
+    consumer.run()
+    restored = DerivedSource.from_config(
+        json.loads(json.dumps(consumer.again.as_source().to_config()))
+    )
+    assert ("result", None) in {
+        (entry["node"], entry["slot"]) for entry in _records(restored)
+    }
+    original = producer.sources["producer"]
+    with pytest.raises(SourceSpecMismatchError, match=r"'producer'.*ITL-1559"):
+        producer.bind(sources={"producer": restored})
+    assert producer.sources["producer"] is original
+
+
 def test_read_only_view_records_a_binding_inside_a_cache_wrapper(
     tmp_path: Path,
 ) -> None:
@@ -1171,6 +1203,8 @@ def test_looping_saved_dependency_alias_allows_independent_binding(
         "result_database",
         "nullable",
         "content_hash",
+        "malformed_content_hash",
+        "malformed_pipeline_hash",
         "table_scope",
         "node_type",
     ],
@@ -1191,6 +1225,10 @@ def test_load_refuses_invalid_retained_stored_locator(
     elif defect == "content_hash":
         # Storage is available: the locator is refused before it is opened.
         del locator["node"]["content_hash"]
+    elif defect.startswith("malformed_"):
+        # A hash that does not parse is refused before storage is opened, never
+        # kept as an unavailable slot and saved back.
+        locator["node"][defect.removeprefix("malformed_")] = "not-a-hash"
     elif defect in ("table_scope", "node_type"):
         # Storage is available: an unknown value is refused before it is opened.
         locator["node"][defect] = "unknown"

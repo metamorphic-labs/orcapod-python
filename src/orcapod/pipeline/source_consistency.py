@@ -113,6 +113,14 @@ def stored_binding_dependencies(
                 )
                 if producer is not None:
                     dependencies[producer] = None
+            elif (restored := current.restored_result_origin) is not None:
+                # A read-only view's result: record its producer itself, without
+                # walking the view's unbound inputs (ITL-2072).
+                scope = stored_node_job_scope(restored)
+                if scope is not None:
+                    dependencies[
+                        StoredBindingDependency(scope, restored.label, via)
+                    ] = None
             # Recorded even where the origin cannot be walked: a read-only view's
             # result source holds only its saved graph's record.
             for saved in current.stored_binding_dependencies:
