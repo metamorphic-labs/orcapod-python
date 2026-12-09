@@ -829,6 +829,17 @@ def output_source_info(
     return {column: f"{source}::{result_id}::{column}" for column in columns}
 
 
+def _unwrap_imported_function(func: Callable[..., Any]) -> Callable[..., Any]:
+    """Recover the row callable from either function-pod decorator form."""
+    from orcapod.core.function_pod import _FunctionPodBase  # pyright: ignore[reportPrivateUsage]  # paired with the pod decorators
+
+    if isinstance(func, _FunctionPodBase) or isinstance(
+        getattr(func, "pod", None), _FunctionPodBase
+    ):
+        return getattr(func, "__wrapped__", func)
+    return func
+
+
 class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
     @property
     def data_function_type_id(self) -> str:
@@ -1459,13 +1470,7 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
             (*keys, *inner.get("output_data_schema", {}))
         )
         module = importlib.import_module(inner["module_path"])
-        func = getattr(module, inner["callable_name"])
-        # The function_pod decorator's wrapper is synchronous even when its
-        # underlying callable is async. Recover the callable the original pod used.
-        from orcapod.core.function_pod import _FunctionPodBase  # pyright: ignore[reportPrivateUsage]  # paired with function_pod's decorator
-
-        if isinstance(getattr(func, "pod", None), _FunctionPodBase):
-            func = getattr(func, "__wrapped__", func)
+        func = _unwrap_imported_function(getattr(module, inner["callable_name"]))
         return cls(
             function=func,
             output_keys=keys,
