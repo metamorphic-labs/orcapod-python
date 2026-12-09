@@ -2,18 +2,22 @@
 
 This module provides utilities for preprocessing Arrow schemas before
 content-addressed hashing. Only ``ARROW:extension:*`` metadata keys are
-identity-bearing in Orcapod; all other keys (comments, vendor annotations,
-source-file provenance, etc.) are stripped so they cannot affect the hash.
+eligible to carry identity in Orcapod. All other keys (comments, vendor
+annotations, source-file provenance, etc.) are stripped so they cannot
+affect the hash.
 
 Contract
 --------
-Only ``ARROW:extension:*`` metadata keys are treated as identity-bearing.
+Metadata enters the hash only when the schema declares an extension through
+an extension name key or an Arrow extension type.
 If an extension type were to stamp extra metadata under a non-``ARROW:extension:*``
 key, that metadata would be silently stripped by ``clean_schema_for_hashing``.
 Orcapod does not currently rely on any such pattern.
 
 Public API
 ----------
+- ``extension_metadata_for_hashing(metadata)`` — filters to the reserved keys.
+- ``includes_metadata_in_hash(schema)`` — checks whether the schema opts in.
 - ``clean_schema_for_hashing(schema)`` — returns a cleaned copy of the schema.
 - ``has_extension_metadata(schema)`` — returns True if the (cleaned) schema has
   any ``ARROW:extension:name`` key on any field at any nesting depth, or in the
@@ -31,13 +35,6 @@ _EXTENSION_NAME_KEY: bytes = b"ARROW:extension:name"
 # ---------------------------------------------------------------------------
 # Private helpers
 # ---------------------------------------------------------------------------
-
-
-def _filter_metadata(metadata: dict[bytes, bytes] | None) -> dict[bytes, bytes]:
-    """Return only the entries whose key starts with ``b'ARROW:extension:'``."""
-    if not metadata:
-        return {}
-    return {k: v for k, v in metadata.items() if k.startswith(_EXTENSION_PREFIX)}
 
 
 def _clean_type(arrow_type: pa.DataType) -> pa.DataType:
@@ -95,7 +92,7 @@ def _clean_field(field: pa.Field) -> pa.Field:
         field.name,
         _clean_type(field.type),
         nullable=field.nullable,
-        metadata=_filter_metadata(field.metadata),
+        metadata=extension_metadata_for_hashing(field.metadata),
     )
 
 
@@ -138,6 +135,15 @@ def _has_extension_in_field(field: pa.Field) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def extension_metadata_for_hashing(
+    metadata: dict[bytes, bytes] | None,
+) -> dict[bytes | str, bytes | str]:
+    """Return only the entries whose key starts with ``b'ARROW:extension:'``."""
+    if not metadata:
+        return {}
+    return {k: v for k, v in metadata.items() if k.startswith(_EXTENSION_PREFIX)}
+
+
 def clean_schema_for_hashing(schema: pa.Schema) -> pa.Schema:
     """Return a copy of ``schema`` with all non-extension metadata stripped.
 
@@ -158,7 +164,7 @@ def clean_schema_for_hashing(schema: pa.Schema) -> pa.Schema:
     """
     return pa.schema(
         [_clean_field(schema.field(i)) for i in range(len(schema))],
-        metadata=_filter_metadata(schema.metadata),
+        metadata=extension_metadata_for_hashing(schema.metadata),
     )
 
 
@@ -225,3 +231,12 @@ def has_extension_metadata(schema: pa.Schema) -> bool:
     if schema.metadata and _EXTENSION_NAME_KEY in schema.metadata:
         return True
     return any(_has_extension_in_field(schema.field(i)) for i in range(len(schema)))
+
+
+def includes_metadata_in_hash(schema: pa.Schema) -> bool:
+    """Return whether the schema as prepared for hashing opts in to metadata.
+
+    For a declared schema, pass its storage form. For a table, pass the schema
+    of the table prepared for hashing.
+    """
+    return has_extension_metadata(schema) or has_extension_type(schema)
