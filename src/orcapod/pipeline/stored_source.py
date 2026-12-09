@@ -134,6 +134,13 @@ def _pipeline_path(node: StoredNode) -> tuple[str, ...]:
     return node._stored_table_path  # pyright: ignore[reportPrivateUsage]  # physical table
 
 
+def _stored_view_pipeline_hash(node: StoredNode) -> str:
+    """Return the pipeline hash used by the selected stored run."""
+    if isinstance(node, FunctionJobNode):
+        return node._stored_source_pipeline_hash()  # pyright: ignore[reportPrivateUsage]  # the saved run can precede a rebind
+    return node.pipeline_hash().to_string()
+
+
 @contextmanager
 def prospective_stored_source_database_views(
     job: PipelineJob,
@@ -194,6 +201,8 @@ def job_owns_stored_node(job: PipelineJob, restored: StoredNode) -> bool:
     if scope is None:
         return False
     scope = resolve_stored_job_scope(scope)
+    restored_run = restored.content_hash()
+    restored_pipeline = restored.pipeline_hash()
     pending = _prospective_database_views.get().get(id(job))
     for node, node_scope in _stored_job_nodes(job):
         if node_scope != scope or node.node_uri != restored.node_uri:
@@ -203,14 +212,19 @@ def job_owns_stored_node(job: PipelineJob, restored: StoredNode) -> bool:
         # hash. Preserve the construction-time check for the named computation.
         if pending is not None and pending.compiling and same_named_node:
             return True
-        if node.pipeline_hash() != restored.pipeline_hash():
+        if (
+            node._stored_run_content_hash == restored_run  # pyright: ignore[reportPrivateUsage]  # match the selected stored run
+            and _stored_view_pipeline_hash(node) == restored_pipeline.to_string()
+        ):
+            return True
+        if node.pipeline_hash() != restored_pipeline:
             continue
 
         # Hashing a bound node can validate the very source we are identifying.
         # Skip that nested comparison while retaining the rest of the graph checks.
         token = _active_ownership_checks.set(active | {check})
         try:
-            if node.content_hash() == restored.content_hash():
+            if node.content_hash() == restored_run:
                 return True
         except UnboundSourceError:
             # A blueprint can be checked before it has a bound content identity.
@@ -257,12 +271,13 @@ def stored_node_config(
     database = node._pipeline_database  # pyright: ignore[reportPrivateUsage]  # actual node table scope
     if not isinstance(database, DeltaTableDatabase):
         return None
+    run_hash = node._stored_run_content_hash  # pyright: ignore[reportPrivateUsage]  # selected by the stored view
     descriptor: dict[str, Any] = {
         "label": node.label,
         "node_type": node.node_type,
         "node_uri": list(node.node_uri),
-        "content_hash": node.content_hash().to_string(),
-        "pipeline_hash": node.pipeline_hash().to_string(),
+        "content_hash": (run_hash or node.content_hash()).to_string(),
+        "pipeline_hash": _stored_view_pipeline_hash(node),
         "data_context_key": node.data_context_key,
         "table_scope": node._table_scope,  # pyright: ignore[reportPrivateUsage]  # descriptor field
         "output_schema": serialize_arrow_schemas(
@@ -285,7 +300,11 @@ def stored_node_config(
             saved["result_database"] = result_config
         # Descriptors name the unversioned result path. The reader appends the layout
         # and the data-function record revision, just as it does for a saved job.
-        descriptor["result_record_path"] = list(result_reader.record_path[:-2])
+        result_path = node._saved_view_result_path(  # pyright: ignore[reportPrivateUsage]  # same path as the stored reader
+            result_reader.result_database,
+            node._saved_view_hash,  # pyright: ignore[reportPrivateUsage]  # selected by the stored view
+        )
+        descriptor["result_record_path"] = list(result_path[:-2])
         if (tables := node._discovered_storage) is not None:  # pyright: ignore[reportPrivateUsage]  # discovered paths need not follow the default scope
             descriptor["stored_tables"] = {
                 "pipeline_path": list(tables.pipeline_path),

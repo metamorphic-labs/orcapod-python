@@ -54,6 +54,7 @@ from orcapod.pipeline.node_run import (
     clear_run_rows,
     database_write_scope,
     plan_run,
+    record_committed_runs,
 )
 from orcapod.pipeline.observer_losses import RunLosses
 from orcapod.pipeline.restrictions import (
@@ -335,9 +336,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._run_id: str | None = None
         # The summary of the last run this object completed (ITL-997).
         self._last_run: RunSummary | None = None
-        # A loaded job reads the results of the run this record describes.
+        # Keep the loaded job's run status until a whole-job run completes.
         self._saved_run: dict[str, Any] | None = None
-        # True for a job built by load(): it reads stored results and never runs.
+        # True for a job rebuilt from saved descriptors rather than invocations.
         self._loaded: bool = False
 
         # Lazy cache for the corresponding Pipeline blueprint.
@@ -573,7 +574,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         ``job.last_run.print_traceback("<node label>")`` to see a failed row's full
         traceback. If execution fails before completion, this property keeps the
         previous summary. If a completion warning is promoted to an error, the
-        new summary is already available here. A loaded job has none.
+        new summary is already available here. A loaded job starts without a summary.
         """
         return self._last_run
 
@@ -1299,9 +1300,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         return self._database is not None and not self.unbound_sources
 
     def is_runnable(self, node_label: str) -> bool:
-        """Return whether a live job has all upstream inputs of *node_label* resolved.
-
-        A loaded job is read-only and always returns ``False``.
+        """Return whether *node_label* and its upstreams can compute with current bindings.
 
         Uses hash-based traversal of ``_hash_graph`` combined with
         ``_persistent_node_map`` to check whether every upstream source slot
@@ -1315,7 +1314,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         Returns:
             ``True`` if the node can be executed with current bindings.
         """
-        if self._loaded or not self._compiled:
+        if not self._compiled:
             return False
 
         target = self._nodes.get(node_label)
@@ -1341,9 +1340,23 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         import networkx as nx
 
+        from orcapod.pipeline.serialization import LoadStatus
+
         for h in nx.ancestors(self._hash_graph, target_hash) | {target_hash}:
             node = self._persistent_node_map.get(self._compiled_key(h))
+            if node is None:
+                return False
             if isinstance(node, SourceJobNode) and node.bound_source is None:
+                return False
+            if (
+                isinstance(node, (FunctionJobNode, OperatorJobNode, SideEffectJobNode))
+                and node.producer is None
+            ):
+                return False
+            if (
+                isinstance(node, (FunctionJobNode, OperatorJobNode))
+                and node.load_status == LoadStatus.UNAVAILABLE
+            ):
                 return False
         return True
 
@@ -1445,8 +1458,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 or the live inputs contain a cycle (ITL-1559).
             ValueError: If no database is set, or ``commit_every_rows`` is not a
                 positive integer smaller than the database's ``batch_size``.
-            RuntimeError: If no pipeline has been compiled, or the job was built
-                by ``PipelineJob.load`` (a loaded job is read-only).
+            RuntimeError: If no pipeline has been compiled or a read-only function
+                node has an input that requires computation.
             OrcapodDatabaseWriteError: If a node's results or records could not be written
                 to the database, whatever the orchestrator's ``error_policy``. The run
                 stops at the first failed write. Writes that succeeded before it
@@ -1653,7 +1666,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         Args:
             commit_every_rows: As for ``run``.
-            load_only: As for ``run``: a loaded job can run only this way.
+            load_only: As for ``run``, use stored results and skip inputs with no result.
             write_scopes: Where the run's SpiralDB write scopes are entered (ITL-1844),
                 just before its sources are checked; ``None`` takes none.
 
@@ -1680,18 +1693,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             raise RuntimeError(
                 "PipelineJob has no compiled pipeline. "
                 "Record invocations inside a 'with job:' block first."
-            )
-        # A loaded job never computes: function pods are not saved with it, and even
-        # an operator-only loaded job, whose operators are rebuilt, stays read-only.
-        # A load-only run fills it from the database (ITL-1095).
-        if self._loaded and not load_only:
-            raise RuntimeError(
-                "PipelineJob.run() cannot execute a loaded job: its function pods are "
-                "not saved with it, so it cannot compute. Fill its nodes from the "
-                "database with run(load_only=True) (bind in-memory sources first), or "
-                "read a node's stored results with node.as_source(). To run a new "
-                "computation, create a fresh PipelineJob from the original pipeline "
-                "definition."
             )
         # Live inputs can change in place after a binding has been checked.
         require_live_source_bindings(self._persistent_node_map.values())
@@ -1725,15 +1726,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 "job.bind(database=InMemoryArrowDatabase())."
             )
 
-        # Reject loaded read-only stubs: nodes created by load() have no live
-        # function pod / operator and cannot compute new outputs.  Replaying
-        # cached results would silently produce no output for cache misses; a
-        # clear error is better.  Use get_all_records() on the loaded job to
-        # inspect results.
+        # Replaying saved entries requires a database even in a load-only run.
         from orcapod.pipeline.serialization import LoadStatus
 
-        # A loaded function node has no function pod, whatever its load status
-        # (READ_ONLY once a database is attached, so it can read its stored results).
         unavailable_labels = [
             node.label
             for node in self._persistent_node_map.values()
@@ -1741,19 +1736,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 isinstance(node, (FunctionJobNode, OperatorJobNode))
                 and node.load_status == LoadStatus.UNAVAILABLE
             )
-            or (
-                not load_only
-                and isinstance(node, FunctionJobNode)
-                and node.producer is None
-            )
         ]
         if unavailable_labels:
             raise RuntimeError(
                 "PipelineJob.run() cannot execute a loaded job: the following "
-                f"nodes are read-only stubs: {unavailable_labels}. "
-                "PipelineJob.load() is for result inspection only. "
-                "To run a new computation, create a fresh PipelineJob from the "
-                "original pipeline definition."
+                f"nodes are unavailable: {unavailable_labels}."
             )
 
         # --- Build hash-keyed OrcaDAG for topological ordering + exclusion ---
@@ -2168,6 +2155,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # Mutate self in place.
         self._has_run = True
         self._last_run_finished = True
+        if not load_only and plan.to_run:
+            record_committed_runs(plan.to_run)
+            self._saved_run = None
         self._run_id = prepared.run_id
         self._last_run = RunSummary(
             "/".join(self._name),
@@ -2311,12 +2301,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
     def _run_record(self) -> dict[str, Any]:
         """Return the run metadata to write to a job file."""
-        # Binding and load-only replay do not write a new run's results. A loaded
-        # job reports the saved run's status and unbound slots, independent of
-        # which sources are available in this process.
-        if self._saved_run is not None:
-            return self._saved_run
-
         unbound_sources = self.unbound_sources
         if not self._has_run:
             status = "pending"
@@ -2325,37 +2309,44 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         else:
             status = "complete"
 
-        # Collect the live (data-inclusive) content hashes of function, operator and
-        # side-effect job nodes.
-        # The pipeline blueprint stores schema-only blueprint hashes; but the DB
-        # records are written with the live hash (which includes the upstream data
-        # content).  Saving these ensures that PipelineJob.load() can reconstruct
-        # stubs whose content_hash() matches the _node_content_hash column in the
-        # DB — required for _filter_by_content_hash() in get_all_records().
-        node_job_content_hashes: dict[str, str | None] = {}
+        # Preserve the loaded run's status and unbound slots until a whole-job
+        # run completes. Each restored node keeps its own latest stored key.
+        saved_run = self._saved_run or {}
+        node_job_content_hashes: dict[str, str | None] = dict(
+            saved_run.get("node_job_content_hashes", {})
+        )
         # Advisory only (ITL-1043): how many rows the database holds under each node's
         # run key, written only when certain (the last run finished and committed, or
         # a loaded node's own record). A loaded node compares it with its database and
         # warns on a difference; the database stays the source of truth.
         expected_rows: dict[str, int] = {}
         for node in (self._persistent_node_map or {}).values():
-            if isinstance(node, (FunctionJobNode, OperatorJobNode, SideEffectJobNode)):
+            if not isinstance(
+                node, (FunctionJobNode, OperatorJobNode, SideEffectJobNode)
+            ):
+                continue
+            if isinstance(node, (FunctionJobNode, OperatorJobNode)):
+                stored_hash = node._stored_run_content_hash
+                if stored_hash is not None:
+                    node_job_content_hashes[node.label] = stored_hash.to_string()
+            if node.label not in node_job_content_hashes:
                 try:
                     node_job_content_hashes[node.label] = (
                         node.content_hash().to_string()
                     )
                 except UnboundSourceError:
                     node_job_content_hashes[node.label] = None
-                    continue
-                if isinstance(node, (FunctionJobNode, OperatorJobNode)):
-                    count = node._expected_row_count_to_save(self._last_run_finished)
-                    if count is not None:
-                        expected_rows[node.label] = count
+            if node_job_content_hashes[node.label] is not None and isinstance(
+                node, (FunctionJobNode, OperatorJobNode)
+            ):
+                count = node._expected_row_count_to_save(self._last_run_finished)
+                if count is not None:
+                    expected_rows[node.label] = count
 
         return {
-            "run_id": self._run_id,
-            "status": status,
-            "unbound_sources": unbound_sources,
+            "run_id": saved_run.get("run_id", self._run_id),
+            "status": saved_run.get("status", status),
+            "unbound_sources": saved_run.get("unbound_sources", unbound_sources),
             "node_job_content_hashes": node_job_content_hashes,
             # A separate, optional section: deleting it changes nothing but the
             # check (ITL-1043).
@@ -2404,11 +2395,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         result_database: "ArrowDatabaseProtocol | None" = None,
         read_only: bool = False,
     ) -> "PipelineJob | SourceOnlyPipelineJob":
-        """Deserialize a ``PipelineJob`` from a JSON file to read its stored results.
+        """Restore a ``PipelineJob`` from a JSON file.
 
-        A loaded job is for reading the results its saved run stored; it cannot be
-        run again, because function pods are not saved with the job. Its nodes have
-        not run in this process, so they are empty (ITL-1095): read a node's stored
+        A full load imports the saved functions and rebuilds their pods. When a
+        function cannot be restored, its node warns and can only replay results.
+        The nodes have not run in this process, so they are empty (ITL-1095): read a node's stored
         results through its stored view, ``job.nodes[label].as_source()``, or with
         ``get_all_records()``. Operators store outputs only when caching is enabled;
         the stored view of a loaded operator whose run's rows cannot be named raises
@@ -2422,7 +2413,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         ``job.bind(sources=...)``. A source that
         cannot be rebuilt for another reason (a moved file) is logged as a
         warning. Neither affects reading the other nodes. A subsequent save
-        preserves the unresolved source configurations and the original run record.
+        preserves the unresolved source configurations and the run record.
         Saved local Delta database bindings require existing root directories.
         A missing root leaves the binding unresolved and logs a warning.
 
@@ -2443,7 +2434,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 (``<name>/_result``). If the named database cannot be rebuilt, a
                 warning is logged and the function results are unavailable.
             read_only: Open the provisional stored source view without restoring
-                original source bindings or operator implementations. A saved
+                original source bindings, function pods, or operator implementations. A saved
                 separate result database requires an explicit ``result_database``
                 to expose its function results. Opening the view and reading its
                 sources make no writes to database tables.
@@ -2625,7 +2616,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             tmp_path = tmp.name
             _json.dump(data["pipeline"], tmp)
         try:
-            pipeline = Pipeline._load(tmp_path, restore_operators=not read_only)  # pyright: ignore[reportPrivateUsage]  # shared blueprint loader
+            pipeline = Pipeline._load(tmp_path, restore_code=not read_only)  # pyright: ignore[reportPrivateUsage]  # shared blueprint loader
         except ValueError as exc:
             # The embedded pipeline was read from a temporary file: name the job file.
             message = str(exc)
@@ -2940,6 +2931,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     input_stream=input_stream,
                     job_content_hash=live_content_hash,
                     expected_row_count=expected_rows.get(bp_node.label),
+                    function_pod=bp_node.producer,
                 )
                 job._persistent_node_map[node_hash] = fjn
 

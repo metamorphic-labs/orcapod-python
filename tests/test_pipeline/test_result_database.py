@@ -20,7 +20,7 @@ import pytest
 from orcapod import PipelineJob, function_pod
 from orcapod.core.operators import SelectDataColumns
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
-from orcapod.errors import SideEffectLogDataContextError
+from orcapod.errors import SideEffectLogDataContextError, UnstorableColumnError
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.sources import ArrowTableSource
@@ -626,10 +626,8 @@ class TestUnavailableSavedResultDatabase:
     ) -> None:
         """CodeRabbit (PR 507): a bind is validated against what it binds.
 
-        The only job whose result database can be unavailable is a loaded one; its
-        function nodes carry no function and store nothing, so no candidate is
-        refused for them. Any candidate is bound, the unavailable binding is gone,
-        and reads go through the candidate.
+        A restored function validates the replacement as a writable result store.
+        A refusal leaves the unresolved binding available for a later retry.
         """
         from orcapod.databases import ConnectorArrowDatabase, SQLiteConnector
 
@@ -640,6 +638,13 @@ class TestUnavailableSavedResultDatabase:
             "fresh_in_memory": InMemoryArrowDatabase,
         }[candidate]()
         loaded = PipelineJob.load(path)
+        if candidate == "connector":
+            with pytest.raises(UnstorableColumnError, match="node 'out'.*SQLite"):
+                loaded.bind(result_database=replacement)
+            assert loaded.result_database is None
+            loaded.bind(result_database=results)
+            assert stored_rows(loaded, "out", "doubled") == [2.0, 4.0]
+            return
         loaded.bind(result_database=replacement)
         assert loaded.result_database is replacement
         records = loaded.nodes["out"].get_all_records()

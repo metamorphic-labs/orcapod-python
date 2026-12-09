@@ -131,6 +131,11 @@ def _node_detail(node: Any) -> str:
     if node.node_type == "source":
         bound = getattr(node, "bound_source", None)
         return type(bound).__name__ if bound is not None else ""
+    if node.node_type in {"function", "side_effect_function"} and getattr(
+        node, "_descriptor", None
+    ):
+        # A loaded job and its stored source view depict the same saved graph.
+        return ""
     producer = getattr(node, "producer", None)
     if producer is None:
         return ""

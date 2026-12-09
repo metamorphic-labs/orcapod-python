@@ -829,6 +829,17 @@ def output_source_info(
     return {column: f"{source}::{result_id}::{column}" for column in columns}
 
 
+def _unwrap_imported_function(func: Callable[..., Any]) -> Callable[..., Any]:
+    """Recover the row callable from either function-pod decorator form."""
+    from orcapod.core.function_pod import _FunctionPodBase  # pyright: ignore[reportPrivateUsage]  # paired with the pod decorators
+
+    if isinstance(func, _FunctionPodBase) or isinstance(
+        getattr(func, "pod", None), _FunctionPodBase
+    ):
+        return getattr(func, "__wrapped__", func)
+    return func
+
+
 class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
     @property
     def data_function_type_id(self) -> str:
@@ -935,6 +946,17 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
             input_typespec=input_schema,
             output_typespec=output_schema,
         )
+        self._input_schema_overrides = {
+            name: annotation
+            for name, annotation in self._input_schema.items()
+            if input_schema is not None and name in input_schema
+        }
+        self._output_schema_overrides = {
+            name: annotation
+            for name, annotation in self._output_schema.items()
+            if isinstance(output_schema, Sequence)
+            or (isinstance(output_schema, dict) and name in output_schema)
+        }
 
         declared_inputs = {
             name: annotation
@@ -1413,12 +1435,31 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
             containing enough information to reconstruct this instance via
             `from_config`.
         """
+        from orcapod.pipeline.serialization import serialize_function_annotation
+
+        overrides = {
+            role: {
+                name: serialize_function_annotation(annotation)
+                for name, annotation in schema.items()
+            }
+            for role, schema in (
+                ("input", self._input_schema_overrides),
+                ("output", self._output_schema_overrides),
+            )
+        }
+        callable_name = getattr(self._function, "__qualname__", None)
+        if inspect.ismethod(self._function) and not isinstance(
+            self._function.__self__, type
+        ):
+            # Importing an instance method by its qualified name loses the instance.
+            callable_name = None
         return {
             "data_function_type_id": self.data_function_type_id,
             "uri": list(self.uri),
             "config": {
-                "module_path": self._function.__module__,
-                "callable_name": self._function_name,
+                "module_path": self._function_module,
+                "callable_name": callable_name,
+                "function_name": self._function_name,
                 "version": self._version,
                 "input_data_schema": {
                     k: stabilize_type_names(str(v), v)
@@ -1428,25 +1469,33 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
                     k: stabilize_type_names(str(v), v)
                     for k, v in self.output_data_schema.items()
                 },
+                "schema_overrides": overrides,
                 "output_keys": list(self._output_keys) if self._output_keys else None,
             },
         }
 
     @classmethod
-    def from_config(cls, config: dict[str, Any]) -> "PythonDataFunction":
+    def from_config(
+        cls, config: dict[str, Any], *, data_context: DataContext | None = None
+    ) -> "PythonDataFunction":
         """Reconstruct a PythonDataFunction by importing the callable.
 
         Args:
             config: A dict as produced by `to_config`.
+            data_context: The saved node's data context, when restoring a node.
 
         Returns:
             A new ``PythonDataFunction`` wrapping the imported callable.
 
         Raises:
-            ImportError: If the module specified in *config* cannot be imported.
+            ImportError: If no usable callable reference was saved or the module
+                cannot be imported.
             AttributeError: If the callable name does not exist in the module.
         """
         import importlib
+        from operator import attrgetter
+
+        from orcapod.pipeline.serialization import restore_function_annotation
 
         inner = config.get("config", config)
         keys = inner.get("output_keys") or ()
@@ -1455,12 +1504,33 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
         schema_utils.require_names_not_system(
             (*keys, *inner.get("output_data_schema", {}))
         )
+        # Older configs wrote the logical name in callable_name. It cannot
+        # establish which Python function was originally used.
+        callable_name = inner.get("callable_name")
+        if (
+            not isinstance(inner.get("function_name"), str)
+            or not inner.get("module_path")
+            or not isinstance(callable_name, str)
+            or not all(part.isidentifier() for part in callable_name.split("."))
+        ):
+            raise ImportError("no importable Python callable reference was saved")
         module = importlib.import_module(inner["module_path"])
-        func = getattr(module, inner["callable_name"])
+        func = _unwrap_imported_function(attrgetter(callable_name)(module))
+        restored_schemas = {
+            role: {
+                name: restore_function_annotation(annotation)
+                for name, annotation in schema.items()
+            }
+            for role, schema in inner.get("schema_overrides", {}).items()
+        }
         return cls(
             function=func,
             output_keys=keys,
+            function_name=inner["function_name"],
             version=inner.get("version", "v0.0"),
+            input_schema=restored_schemas.get("input"),
+            output_schema=restored_schemas.get("output"),
+            data_context=data_context,
         )
 
 

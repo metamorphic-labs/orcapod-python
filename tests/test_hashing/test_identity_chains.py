@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, cast
 import pytest
 from typing_extensions import override
 
-from orcapod import Pipeline, PipelineJob, SourceNode, function_pod
+from orcapod import FunctionPod, Pipeline, PipelineJob, SourceNode, function_pod
 from orcapod.core.identity_chains import (
     CONTENT_HASH_LABEL,
     NAME_CHAIN_HASH_LABEL,
@@ -489,7 +489,7 @@ def test_loaded_blueprint_chains_use_saved_unary_structure(tmp_path: Path) -> No
     pipeline.save(path)
     loaded = Pipeline.load(path)
     function = loaded.nodes["first"]
-    assert function.producer is None
+    assert isinstance(function.producer, FunctionPod)
     assert function.node_hash() == expected
 
     operator = loaded.nodes["picked"]

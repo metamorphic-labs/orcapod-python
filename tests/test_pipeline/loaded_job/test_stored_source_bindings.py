@@ -420,13 +420,25 @@ def _feedback_job(root: Path, name: str, kind: str = "function") -> PipelineJob:
 
 
 @pytest.mark.parametrize("kind", ["function", "operator"])
+@pytest.mark.parametrize("rebound", [False, True], ids=["live", "rebound"])
 def test_reopened_stored_result_cannot_feed_its_own_job(
-    tmp_path: Path, kind: str
+    tmp_path: Path, kind: str, rebound: bool
 ) -> None:
     producer = _feedback_job(tmp_path / "store", "producer", kind)
-    original = producer.sources["producer"]
     saved = producer.result.as_source().to_config()
     restored = DerivedSource.from_config(saved)
+    if rebound:
+        path = tmp_path / "producer.json"
+        producer.save(path)
+        producer = PipelineJob.load(path)
+        replacement = DictSource(
+            [{"id": 1, "value": 8}],
+            tag_columns=["id"],
+            tag_only_columns=True,
+            source_id="replacement",
+        )
+        producer.bind(sources={"producer": replacement})
+    original = producer.sources["producer"]
     with pytest.raises(
         SourceSpecMismatchError, match=r"slot 'producer'.*node 'result'.*ITL-1559"
     ):
