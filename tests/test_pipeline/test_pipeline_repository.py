@@ -2420,6 +2420,40 @@ def test_template_from_a_repository_never_opens_a_saved_storage_credential(
         DeltaTableDatabase, "from_config", wraps=DeltaTableDatabase.from_config
     ) as opened:
         _ = destination.add_from_template(repository, entry.name)
+
+
+@pytest.mark.parametrize("read_only", [True, False])
+@pytest.mark.parametrize("binding", ["database", "result_database"])
+def test_reader_never_opens_a_saved_database_binding_with_a_credential(
+    tmp_path: Path, read_only: bool, binding: str
+) -> None:
+    """A saved job database or result database whose Delta storage options hold a
+    credential is never opened by a repository reader (CodeRabbit on PR 735)."""
+    path = tmp_path / "input.csv"
+    path.write_text("id,x,y\n1,3,5\n", encoding="utf-8")
+    repository = PipelineRepository(InMemoryArrowDatabase())
+    options = {"AWS_REGION": "us-east-1"}
+    job = PipelineJob(
+        "daily",
+        database=DeltaTableDatabase(tmp_path / "store", storage_options=options),
+        result_database=DeltaTableDatabase(
+            tmp_path / "results", storage_options=options
+        ),
+    )
+    source = CSVSource(path, tag_columns="id", tag_only_columns=True, source_id="input")
+    with job:
+        _ = add_nullable.pod(source, label="total")
+    document = json.loads(job._saved_text())
+    document["bindings"][binding]["storage_options"]["AWS_SECRET_ACCESS_KEY"] = (
+        SYNTHETIC_SECRET
+    )
+    with patch.object(PipelineJob, "_saved_text", return_value=json.dumps(document)):
+        entry = repository.publish(job)
+
+    with patch.object(
+        DeltaTableDatabase, "from_config", wraps=DeltaTableDatabase.from_config
+    ) as opened:
+        _ = repository.load(entry.name, read_only=read_only)
     assert all(
         SYNTHETIC_SECRET not in json.dumps(call.args) for call in opened.call_args_list
     )

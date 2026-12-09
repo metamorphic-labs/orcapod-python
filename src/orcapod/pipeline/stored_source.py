@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
+import os
 from os.path import join
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -446,7 +447,8 @@ def stored_node_config_for_resave(config: dict[str, Any]) -> dict[str, Any] | No
         }
     if (tables := descriptor.get("stored_tables")) is not None:
         node["stored_tables"] = {
-            key: list(tables[key]) for key in ("pipeline_path", "result_path")
+            key: _stored_table_path(tables[key])
+            for key in ("pipeline_path", "result_path")
         }
     saved["node"] = node
     saved["job_name"] = list(config["job_name"])
@@ -455,6 +457,19 @@ def stored_node_config_for_resave(config: dict[str, Any]) -> dict[str, Any] | No
             dependency.to_config() for dependency in _binding_dependencies(config)
         ]
     return saved
+
+
+def _stored_table_path(value: object) -> list[str]:
+    """A discovered table path: a nonempty list of nonempty strings."""
+    if (
+        not isinstance(value, list)
+        or not value
+        or not all(
+            isinstance(part, str) and part for part in cast("list[object]", value)
+        )
+    ):
+        raise InvalidStoredNodeError("invalid stored node table path")
+    return list(cast("list[str]", value))
 
 
 def check_saved_stored_node(config: object) -> None:
@@ -469,6 +484,22 @@ def check_saved_stored_node(config: object) -> None:
         raise InvalidStoredNodeError("invalid stored node descriptor") from None
 
 
+def _with_local_root(config: dict[str, Any]) -> dict[str, Any]:
+    """The config with a relative local root resolved as a source path is.
+
+    A relative root is read from the directory ``local_path_base`` gives (a
+    read-only view's load directory), else from the working directory. A URI or
+    an absolute path is kept as saved; the saved config itself is not changed.
+    """
+    from orcapod.core.sources.base import is_uri, resolved_local_path
+
+    key = "root_uri" if "root_uri" in config else "base_path"
+    root = config.get(key)
+    if not isinstance(root, str) or is_uri(root) or os.path.isabs(root):
+        return config
+    return {**config, key: resolved_local_path(root)}
+
+
 def _open_database(
     config: dict[str, Any], db_registry: dict[str, Any] | None
 ) -> DeltaTableDatabase:
@@ -479,7 +510,7 @@ def _open_database(
         )
     try:
         database = resolve_database_from_config(
-            config, db_registry=db_registry, create_base_path=False
+            _with_local_root(config), db_registry=db_registry, create_base_path=False
         )
         assert isinstance(database, DeltaTableDatabase)
         return database
