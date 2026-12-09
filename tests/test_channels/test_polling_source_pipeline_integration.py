@@ -16,6 +16,7 @@ from typing_extensions import override
 
 from orcapod import function_pod
 from orcapod.core.nodes.source_node import SourceJobNode
+from orcapod.core.sources.cached_source import CachedSource
 from orcapod.core.sources.polling_source import PollingSource
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.errors import UnboundSourceError
@@ -189,21 +190,9 @@ def test_saved_job_restores_polling_key_roles(
     ids=["missing", "all_plain", "unknown_name", "swapped_roles"],
 )
 def test_saved_polling_job_refuses_invalid_tag_roles(
-    tmp_path: Path, tag_only_columns: bool | list[str] | None, message: str
+    saved_polling_job: Path, tag_only_columns: bool | list[str] | None, message: str
 ) -> None:
-    src = PollingSource(
-        _KeyedBatchImpl(),
-        tag_columns=["sid", "event"],
-        record_id_columns=["sid", "event"],
-        tag_only_columns=["event"],
-        source_id="keyed",
-    )
-    job = PipelineJob(database=InMemoryArrowDatabase())
-    with job:
-        _ = _score.pod(src, label="scored")
-    path = tmp_path / "job.json"
-    job.save(path)
-
+    path = saved_polling_job
     saved = json.loads(path.read_text())
     config = saved["bindings"]["sources"]["keyed"]
     if tag_only_columns is None:
@@ -213,6 +202,93 @@ def test_saved_polling_job_refuses_invalid_tag_roles(
     path.write_text(json.dumps(saved))
 
     with pytest.raises(ValueError, match=f"source 'keyed'.*{message}") as raised:
+        PipelineJob.load(path)
+    assert str(raised.value).startswith(f"{path}:")
+
+
+def _save_polling_job(tmp_path: Path, *, cached: bool = False) -> Path:
+    """Save a job whose input has a data-tag, a plain tag, and data-only columns."""
+    src = PollingSource(
+        _KeyedBatchImpl(),
+        tag_columns=["sid", "event"],
+        record_id_columns=["sid", "event"],
+        tag_only_columns=["event"],
+        source_id="keyed",
+    )
+    source = (
+        CachedSource(src, cache_database=DeltaTableDatabase(tmp_path / "cache"))
+        if cached
+        else src
+    )
+    job = PipelineJob(database=InMemoryArrowDatabase())
+    with job:
+        _ = _score.pod(source, label="scored")
+    path = tmp_path / "job.json"
+    job.save(path)
+    return path
+
+
+@pytest.fixture
+def saved_polling_job(tmp_path: Path) -> Path:
+    return _save_polling_job(tmp_path)
+
+
+def test_saved_polling_job_refuses_plain_tag_data_column_swap(
+    saved_polling_job: Path,
+) -> None:
+    path = saved_polling_job
+    saved = json.loads(path.read_text())
+    config = saved["bindings"]["sources"]["keyed"]
+    config.update(tag_columns=["sid", "val"], tag_only_columns=["val"])
+    path.write_text(json.dumps(saved))
+
+    with pytest.raises(ValueError, match=r"source 'keyed'.*tag_columns") as raised:
+        PipelineJob.load(path)
+    message = str(raised.value)
+    assert message.startswith(f"{path}:")
+    assert "'event'" in message and "'val'" in message
+
+
+@pytest.mark.parametrize("field", ["tag_columns", "tag_only_columns"])
+def test_saved_polling_job_refuses_malformed_tag_declaration(
+    saved_polling_job: Path, field: str
+) -> None:
+    path = saved_polling_job
+    saved = json.loads(path.read_text())
+    config = saved["bindings"]["sources"]["keyed"]
+    if field == "tag_columns":
+        del config[field]
+        config["tag_only_columns"] = ["unknown"]
+    else:
+        config[field] = None
+    path.write_text(json.dumps(saved))
+
+    with pytest.raises(ValueError, match=rf"source 'keyed'.*\b{field}\b") as raised:
+        PipelineJob.load(path)
+    assert str(raised.value).startswith(f"{path}:")
+
+
+@pytest.mark.parametrize(
+    ("plain_tags", "message"),
+    [
+        (["unknown"], r"tag_only_columns \['unknown'\] are not in tag_columns"),
+        (
+            ["sid"],
+            r"makes \['event'\] data-tags, but its slot's saved schema declares \['sid'\]",
+        ),
+    ],
+    ids=["unknown_name", "swapped_roles"],
+)
+def test_saved_cached_polling_job_checks_inner_tag_roles(
+    tmp_path: Path, plain_tags: list[str], message: str
+) -> None:
+    path = _save_polling_job(tmp_path, cached=True)
+    saved = json.loads(path.read_text())
+    ((slot, config),) = saved["bindings"]["sources"].items()
+    config["inner_source"]["tag_only_columns"] = plain_tags
+    path.write_text(json.dumps(saved))
+
+    with pytest.raises(ValueError, match=f"source {slot!r}.*{message}") as raised:
         PipelineJob.load(path)
     assert str(raised.value).startswith(f"{path}:")
 
