@@ -23,6 +23,7 @@ from orcapod.pipeline.run_summary import RunSummary
 from orcapod.sources import ArrowTableSource, CSVSource, DerivedSource
 
 JOB_NAME = "published_readings"
+UPSTREAM_JOB_NAME = ("upstream", "readings")
 DERIVED_JOB_NAME = "projected_readings"
 
 
@@ -45,7 +46,7 @@ def _source(name: str, data_columns: tuple[str, str] = ("x", "y")) -> ArrowTable
 
 @pytest.fixture(scope="module")
 def published(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Create both saved jobs in a process separate from all readers."""
+    """Create the saved jobs in a process separate from all readers."""
     root = tmp_path_factory.mktemp("published_readings")
     _ = _run_subprocess("write", str(root))
     return root
@@ -74,20 +75,31 @@ def _write_jobs(root: Path) -> None:
     repository = PipelineRepository(db)
     _ = repository.publish(job)
 
-    stored = _stored_source(job)
-    downstream = PipelineJob(name=DERIVED_JOB_NAME, database=db)
-    with downstream:
-        _ = stored.select_data_columns(["total", "difference"], label="selected")
-    assert downstream.run().ok
-    assert _operator(downstream, "selected").as_table().num_rows == 2
-    downstream.save(root / f"{DERIVED_JOB_NAME}.json")
-    _ = repository.publish(downstream)
+    upstream = PipelineJob(name=UPSTREAM_JOB_NAME, database=db)
+    with upstream:
+        _ = calculate.pod(_source("readings"), label="calculated")
+    assert upstream.run().ok
+    upstream.save(root / "upstream.json")
+
+    for naming in ("plain", "default", "uri"):
+        stored = _stored_source(upstream, root, naming)
+        downstream = PipelineJob(name=f"{DERIVED_JOB_NAME}_{naming}", database=db)
+        with downstream:
+            _ = stored.select_data_columns(["total", "difference"], label="selected")
+        assert downstream.run().ok
+        assert _operator(downstream, "selected").as_table().num_rows == 2
+        downstream.save(root / f"{DERIVED_JOB_NAME}_{naming}.json")
+        _ = repository.publish(downstream)
 
 
-def _stored_source(job: PipelineJob) -> DerivedSource:
-    """Open the upstream function's stored result using a stable explicit name."""
+def _stored_source(job: PipelineJob, root: Path, naming: str) -> DerivedSource:
+    """Open a stored result with a plain name, an inherited name, or a URI."""
     node = job.nodes["calculated"]
     assert isinstance(node, FunctionJobNode)
+    if naming == "default":
+        return node.as_source()
+    if naming == "uri":
+        return node.as_source(source_id=(root / "stored_readings").as_uri())
     return node.as_source(source_id="stored_readings")
 
 
@@ -142,20 +154,29 @@ def test_load_only_reports_unbound_branches_and_runs_after_bind(
 
 
 @pytest.mark.parametrize("loader", ["repository", "file"])
+@pytest.mark.parametrize("naming", ["plain", "default", "uri"])
 def test_load_only_reports_job_backed_source_and_runs_after_bind(
-    published: Path, loader: str
+    published: Path, loader: str, naming: str
 ) -> None:
     """Report a missing stored-result binding and let a fresh reader restore it."""
-    warnings = _binding_warnings(
-        _run_subprocess("read-derived", str(published), loader)
-    )
+    stderr = _run_subprocess("read-derived", str(published), loader, naming)
+    label = "'stored_readings'" if naming == "plain" else "#1"
+    if naming == "default":
+        assert "/".join(UPSTREAM_JOB_NAME) not in stderr
+    elif naming == "uri":
+        assert (published / "stored_readings").as_uri() not in stderr
+    assert str(published) not in stderr
+    info = [
+        line
+        for line in stderr.splitlines()
+        if "reads another job's stored results" in line
+    ]
+    assert len(info) == 1
+    assert f"Source {label} reads" in info[0] and "node.as_source()" in info[0]
+    warnings = _binding_warnings(stderr)
     assert len(warnings) == 2
     for warning in warnings:
-        assert all(
-            word in warning
-            for word in ("stored_readings", "selected", "node.as_source()")
-        )
-        assert str(published) not in warning
+        assert all(word in warning for word in (label, "selected", "node.as_source()"))
 
 
 @pytest.mark.parametrize("load_only", [False, True])
@@ -185,8 +206,9 @@ def test_targeted_live_run_after_unbinding(
     assert joined.last_run.unbound_sources == joined.last_run.skipped_nodes == ()
 
 
+@pytest.mark.parametrize("loader", ["repository", "file"])
 def test_unbound_csv_run_hides_location(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, loader: str
 ) -> None:
     """Report an unnamed file source without printing its absolute path."""
     path = tmp_path / "readings.csv"
@@ -196,16 +218,25 @@ def test_unbound_csv_run_hides_location(
     def source() -> CSVSource:
         return CSVSource(path, tag_columns=["site", "day"], tag_only_columns=True)
 
-    db = InMemoryArrowDatabase()
+    db = DeltaTableDatabase(str(tmp_path / "store"))
     job = PipelineJob(name="file_readings", database=db)
     with job:
         _ = source().select_data_columns(["x", "y"], label="selected")
     assert job.run().ok
     saved = tmp_path / "job.json"
     job.save(saved)
+    repository = PipelineRepository(db)
+    _ = repository.publish(job)
     path.unlink()
-    loaded = PipelineJob.load(saved, database=db)
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        if loader == "repository":
+            loaded = repository.load("file_readings", database=db)
+        else:
+            loaded = PipelineJob.load(saved, database=db)
+    assert "Could not reconstruct source #1" in caplog.text
     assert str(path) not in caplog.text
+    assert loaded.unbound_sources == [str(path)]
     caplog.clear()
     summary = loaded.run(load_only=True)
     assert summary.unbound_sources == (str(path),)
@@ -219,6 +250,32 @@ def test_unbound_csv_run_hides_location(
     _ = path.write_text(contents)
     loaded.bind(sources={summary.unbound_sources[0]: source()})
     assert len(selected.run(load_only=True)) == 2
+
+
+@pytest.mark.parametrize("loader", ["repository", "file"])
+def test_unbound_in_memory_load_hides_location(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, loader: str
+) -> None:
+    """Log a safe label when an in-memory source has a URI as its name."""
+    uri = (tmp_path / "readings").as_uri()
+    db = DeltaTableDatabase(str(tmp_path / "store"))
+    job = PipelineJob(name="memory_readings", database=db)
+    with job:
+        _ = _source(uri).select_data_columns(["x", "y"], label="selected")
+    assert job.run().ok
+    saved = tmp_path / "job.json"
+    job.save(saved)
+    repository = PipelineRepository(db)
+    _ = repository.publish(job)
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        if loader == "repository":
+            loaded = repository.load("memory_readings", database=db)
+        else:
+            loaded = PipelineJob.load(saved, database=db)
+    assert uri not in caplog.text
+    assert "Source #1" in caplog.text and "job.unbound_sources" in caplog.text
+    assert loaded.unbound_sources == [uri]
 
 
 def _assert_target_skipped(
@@ -319,29 +376,35 @@ def _verify_loaded_run(root: Path, loader: str, orchestrator: str) -> None:
     assert projected.holds_current_run(load_only=True)
 
 
-def _verify_derived_run(root: Path, loader: str) -> None:
+def _verify_derived_run(root: Path, loader: str, naming: str) -> None:
     """Restore an external stored-result binding without running its upstream job."""
     db = DeltaTableDatabase(str(root / "store"))
+    name = f"{DERIVED_JOB_NAME}_{naming}"
     if loader == "repository":
-        job = PipelineRepository(db).load(DERIVED_JOB_NAME, database=db)
+        job = PipelineRepository(db).load(name, database=db)
     else:
-        job = PipelineJob.load(root / f"{DERIVED_JOB_NAME}.json", database=db)
+        job = PipelineJob.load(root / f"{name}.json", database=db)
+    upstream = PipelineJob.load(root / "upstream.json", database=db)
+    upstream.bind(sources={"readings": _source("readings")})
+    stored = _stored_source(upstream, root, naming)
+    assert job.unbound_sources == [stored.source_name]
     selected = _operator(job, "selected")
     assert selected.is_stale and selected.as_polars_df().height == 0
     skipped = job.run(load_only=True)
     assert skipped.ran_nothing
-    assert skipped.unbound_sources == ("stored_readings",)
+    assert (
+        skipped.unbound_sources == skipped.job_backed_sources == (stored.source_name,)
+    )
     assert skipped.skipped_nodes == ("selected",)
     assert "node.as_source()" in repr(skipped)
     _assert_target_skipped(
         selected,
-        {"stored_readings"},
+        {stored.source_name},
         ("selected",),
-        job_backed_sources=("stored_readings",),
+        job_backed_sources=(stored.source_name,),
     )
 
-    upstream = PipelineJob.load(root / f"{JOB_NAME}.json", database=db)
-    job.bind(sources={"stored_readings": _stored_source(upstream)})
+    job.bind(sources={skipped.unbound_sources[0]: stored})
     _ = selected.run(load_only=True)
     complete = selected.last_run
     assert not complete.ran_nothing
@@ -352,12 +415,13 @@ def _verify_derived_run(root: Path, loader: str) -> None:
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.WARNING)
+    logging.basicConfig()
+    logging.getLogger("orcapod.pipeline.job").setLevel(logging.INFO)
     purpose, root_arg, *options = sys.argv[1:]
     root = Path(root_arg)
     if purpose == "write":
         _write_jobs(root)
     elif purpose == "read-derived":
-        _verify_derived_run(root, options[0])
+        _verify_derived_run(root, options[0], options[1])
     else:
         _verify_loaded_run(root, options[0], options[1])

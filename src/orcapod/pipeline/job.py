@@ -2682,45 +2682,44 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     continue
 
             unresolved_sources[spec_name] = src_config
+            slot_label = source_slot_label(
+                spec_name,
+                position,
+                default_name=src_config.get("source_name_given") is False,
+            )
             if isinstance(failure, NotImplementedError) and _is_saved_job_backed_source(
                 src_config
             ):
                 logger.info(
-                    "Source %r reads another job's stored results. Bind it again "
+                    "Source %s reads another job's stored results. Bind it again "
                     "using the upstream job's node.as_source().",
-                    spec_name,
+                    slot_label,
                 )
-            elif isinstance(failure, NotImplementedError):
+                continue
+            if isinstance(failure, Warning):
+                raise failure
+            if slot_label.startswith("#"):
+                remedy = (
+                    "To read the source node itself, bind a source: "
+                    "job.bind(sources={slot_name: source}). "
+                    "Exact slot names are available in job.unbound_sources."
+                )
+            else:
+                remedy = (
+                    f"To read source node {slot_label} itself, bind a source: "
+                    f"job.bind(sources={{{slot_label}: <source>}})."
+                )
+            if isinstance(failure, NotImplementedError):
                 # In-memory source data is not saved with the job, by design.
                 logger.info(
-                    "Source %r (%s) keeps its data in memory and is not saved with the "
+                    "Source %s (%s) keeps its data in memory and is not saved with the "
                     "job; the loaded job has no data for it. Stored function-node "
-                    "results are still readable from the database. To read source node "
-                    "%r itself, bind a source: job.bind(sources={%r: <source>}).",
-                    spec_name,
+                    "results are still readable from the database. %s",
+                    slot_label,
                     saved_source_kind(src_config),
-                    spec_name,
-                    spec_name,
+                    remedy,
                 )
-            elif isinstance(failure, Warning):
-                raise failure
-            elif failure is not None:
-                slot_label = source_slot_label(
-                    spec_name,
-                    position,
-                    default_name=src_config.get("source_name_given") is False,
-                )
-                if slot_label.startswith("#"):
-                    remedy = (
-                        "To read the source node itself, bind a source: "
-                        "job.bind(sources={slot_name: source}). "
-                        "Exact slot names are available in job.unbound_sources."
-                    )
-                else:
-                    remedy = (
-                        f"To read source node {slot_label} itself, bind a source: "
-                        f"job.bind(sources={{{slot_label}: <source>}})."
-                    )
+            else:
                 logger.warning(
                     "Could not reconstruct source %s (%s) from its saved config: %s. "
                     "Stored function-node results are still readable from the database. "
