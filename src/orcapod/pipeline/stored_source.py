@@ -503,15 +503,31 @@ def check_saved_stored_node(config: object) -> None:
         raise InvalidStoredNodeError("invalid stored node descriptor") from None
 
 
+def _same_directory(first: str, second: str) -> bool:
+    """Whether two directory texts name one directory (by text if one is gone)."""
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return os.path.abspath(first) == os.path.abspath(second)
+
+
 def _with_local_root(config: dict[str, Any]) -> dict[str, Any]:
-    """The config with a relative local root resolved as a source path is.
+    """The config with a relative local root read from the load directory.
 
-    A relative root is read from the directory ``local_path_base`` gives (a
-    read-only view's load directory), else from the working directory. A URI or
-    an absolute path is kept as saved; the saved config itself is not changed.
+    Inside ``local_path_base`` (a read-only view's deferred reader) whose
+    directory is not the working directory, a relative root is resolved from that
+    directory. Otherwise, and for a URI or an absolute path, the config is kept
+    as saved, so the root text is saved again as given.
     """
-    from orcapod.core.sources.base import is_uri, resolved_local_path
+    from orcapod.core.sources.base import (
+        active_local_path_base,
+        is_uri,
+        resolved_local_path,
+    )
 
+    base = active_local_path_base()
+    if base is None or _same_directory(base, os.getcwd()):
+        return config
     key = "root_uri" if "root_uri" in config else "base_path"
     root = config.get(key)
     if not isinstance(root, str) or is_uri(root) or os.path.isabs(root):
