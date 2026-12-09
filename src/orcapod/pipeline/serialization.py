@@ -2589,8 +2589,17 @@ def check_saved_source_config(config: dict[str, Any]) -> None:
         check(config)
 
 
+def _saved_source_class_for_tag_validation(kind: object) -> type | None:
+    """Look up a saved kind for tag validation, including manually rebound sources."""
+    from orcapod.core.sources.polling_source import PollingSource
+
+    if kind == PollingSource.SOURCE_KIND:
+        return PollingSource
+    return SOURCE_REGISTRY.get(kind) if isinstance(kind, str) else None
+
+
 def require_tag_only_columns(config: dict[str, Any]) -> None:
-    """Refuse a saved source config that does not state its plain tags.
+    """Require saved sources to state their plain tags and polling sources all tags.
 
     Every source of a saved file that takes ``tag_only_columns`` writes it (ITL-1019,
     ITL-1159), nested sources (the inner source of a cached source, a derived source's
@@ -2600,9 +2609,11 @@ def require_tag_only_columns(config: dict[str, Any]) -> None:
         config: A saved source config.
 
     Raises:
-        ValueError: If the config, or a source config nested in it, takes the option
-            and lacks it.
+        ValueError: If a config lacks the required option or a polling source's
+            tag declarations are missing or malformed.
     """
+    from orcapod.core.sources.polling_source import PollingSource
+
     _ensure_registries()
     # Only the nested source fields hold source configs; any other mapping (a filter
     # such as ``where``) is the source's own data, whatever its keys.
@@ -2610,7 +2621,7 @@ def require_tag_only_columns(config: dict[str, Any]) -> None:
         nested = config.get(key)
         if isinstance(nested, dict):
             require_tag_only_columns(cast("dict[str, Any]", nested))
-    cls = SOURCE_REGISTRY.get(config.get("source_type"))  # pyright: ignore[reportArgumentType]  # any saved value
+    cls = _saved_source_class_for_tag_validation(config.get("source_type"))
     if cls is None or not getattr(cls, "TAKES_TAG_ONLY_COLUMNS", False):
         return
     if "tag_only_columns" not in config:
@@ -2618,19 +2629,38 @@ def require_tag_only_columns(config: dict[str, Any]) -> None:
             "a saved file states the plain tags of every source, but source config "
             f"{config.get('source_type')!r} has no tag_only_columns"
         )
+    if cls is PollingSource:
+        if "tag_columns" not in config:
+            raise ValueError("a saved polling source has no tag_columns")
+        tag_columns = config["tag_columns"]
+        if not isinstance(tag_columns, str) and not (
+            isinstance(tag_columns, list)
+            and all(isinstance(name, str) for name in tag_columns)
+        ):
+            raise ValueError(
+                "polling tag_columns must be a column name or list of names"
+            )
+        tag_only = config["tag_only_columns"]
+        if not isinstance(tag_only, (str, bool)) and not (
+            isinstance(tag_only, list)
+            and all(isinstance(name, str) for name in tag_only)
+        ):
+            raise ValueError(
+                "polling tag_only_columns must be a boolean, column name, or list of names"
+            )
 
 
 def check_source_config_binding(
     config: dict[str, Any], tag_names: Iterable[str], data_names: Iterable[str]
 ) -> None:
-    """Refuse a saved source config whose data-tags contradict its slot.
+    """Refuse a saved source config whose tag bindings contradict its slot.
 
     The source config (``tag_columns`` and ``tag_only_columns``) and the slot's saved
     schema (a name in both halves is a data-tag) each state the source's
     bindings, independently; a file in which they disagree is refused before the
-    source is rebuilt (ITL-1019). A config of a source that does not take the option,
-    or one whose ``tag_columns`` is absent or ``None`` (a database source that takes
-    its tags from the table's keys), is not checked here.
+    source is rebuilt (ITL-1019). Polling sources always state their user tags, so
+    those names must also match the slot, including when a cache wraps them. A
+    database source may leave ``tag_columns`` unset to infer tags from table keys.
 
     Args:
         config: A saved source config (``require_tag_only_columns`` checked).
@@ -2638,12 +2668,24 @@ def check_source_config_binding(
         data_names: The slot's saved data column names.
 
     Raises:
-        ValueError: If the config and the slot name different data-tags.
+        ValueError: If the config and the slot name different data-tags or a
+            polling config and its slot name different user tags.
     """
-    from orcapod.core.data_tags import data_tag_names, source_data_tags
+    from orcapod.core.data_tags import source_data_tags
+    from orcapod.core.sources.cached_source import CachedSource
+    from orcapod.core.sources.polling_source import PollingSource
 
     _ensure_registries()
-    cls = SOURCE_REGISTRY.get(config.get("source_type"))  # pyright: ignore[reportArgumentType]  # any saved value
+    if config.get("source_type") == CachedSource.SOURCE_KIND:
+        # A cache exposes its source's column roles. Other wrappers can change them.
+        while config.get("source_type") == CachedSource.SOURCE_KIND:
+            inner = config.get("inner_source")
+            if not isinstance(inner, dict):
+                return
+            config = cast("dict[str, Any]", inner)
+        if config.get("source_type") != PollingSource.SOURCE_KIND:
+            return
+    cls = _saved_source_class_for_tag_validation(config.get("source_type"))
     if cls is None or not getattr(cls, "TAKES_TAG_ONLY_COLUMNS", False):
         return
     tag_columns = config.get("tag_columns")
@@ -2654,8 +2696,14 @@ def check_source_config_binding(
     if isinstance(tag_columns, str):
         tag_columns = [tag_columns]
     configured = source_data_tags(tag_columns, config["tag_only_columns"])
-    declared = data_tag_names(tag_names, data_names)
-    if set(configured) != set(declared):
+    slot_tags = set(tag_names)
+    if cls is PollingSource and (configured_tags := set(tag_columns)) != slot_tags:
+        raise ValueError(
+            f"its polling tag_columns are {sorted(configured_tags)}, but its slot's "
+            f"saved schema declares tags {sorted(slot_tags)}"
+        )
+    declared = slot_tags.intersection(data_names)
+    if set(configured) != declared:
         raise ValueError(
             f"its config makes {sorted(configured)} data-tags, but its slot's saved "
             f"schema declares {sorted(declared)}"

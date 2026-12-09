@@ -808,7 +808,11 @@ def test_a_channel_closed_inside_the_read_is_a_read_error() -> None:
             batches=[_batch(1, 10), _batch(2, 20)], schema_override=declared
         )
         return PollingSource(
-            fake, tag_columns="id", record_id_columns="id", source_id="closing"
+            fake,
+            tag_columns="id",
+            tag_only_columns=True,
+            record_id_columns="id",
+            source_id="closing",
         )
 
     async def read() -> None:
@@ -921,7 +925,11 @@ def test_a_polling_source_is_read_once_through_a_channel() -> None:
     with no further fetch, also through ``collect``."""
     fake = FakeDynamicSource(batches=[_batch(i, 10 * i) for i in range(1, 6)])
     polling = PollingSource(
-        fake, tag_columns="id", record_id_columns="id", source_id="polled"
+        fake,
+        tag_columns="id",
+        tag_only_columns=True,
+        record_id_columns="id",
+        source_id="polled",
     )
 
     async def read() -> None:

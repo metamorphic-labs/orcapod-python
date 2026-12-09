@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import aclosing
 from datetime import datetime, timezone
+from threading import get_ident
 from typing import Any
 
 import pyarrow as pa
 import pytest
+from typing_extensions import override
 
 from orcapod.channels import Channel
 from orcapod.core.identity_chains import SOURCE_CHAIN_HASH_LABEL
@@ -415,6 +418,7 @@ class TestPollingSourceSyncMode:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(interval=1.0),
         )
@@ -430,6 +434,7 @@ class TestPollingSourceSyncMode:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(interval=1.0),
         )
@@ -452,6 +457,7 @@ class TestPollingSourceSyncMode:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(interval=1.0),
         )
@@ -476,6 +482,7 @@ class TestPollingSourceSyncMode:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(interval=1.0),
         )
@@ -492,6 +499,7 @@ class TestPollingSourceSyncMode:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(interval=1.0),
         )
@@ -515,6 +523,7 @@ class TestPollingSourceSyncMode:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(interval=1.0),
         )
@@ -531,6 +540,7 @@ class TestPollingSourceSyncMode:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(interval=1.0),
         )
@@ -548,6 +558,7 @@ class TestPollingSourceSyncMode:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(interval=1.0),
         )
@@ -561,6 +572,7 @@ class TestPollingSourceSyncMode:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(interval=1.0),
         )
@@ -575,6 +587,7 @@ class TestPollingSourceSyncMode:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(interval=1.0),
         )
@@ -591,12 +604,14 @@ class TestPollingSourceSyncMode:
         src1 = PollingSource(
             fake1,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(interval=1.0),
         )
         src2 = PollingSource(
             fake2,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(interval=1.0),
         )
@@ -608,6 +623,7 @@ class TestPollingSourceSyncMode:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(),
             source_id="my_source",
@@ -619,6 +635,7 @@ class TestPollingSourceSyncMode:
         assert cfg["impl_module"] == FakeDynamicSource.__module__
         assert cfg["impl_class"] == FakeDynamicSource.__qualname__
         assert cfg["tag_columns"] == ["id"]
+        assert cfg["tag_only_columns"] is True
         assert "polling_config" in cfg
         assert cfg["polling_config"]["interval"] == 1.0
 
@@ -627,6 +644,7 @@ class TestPollingSourceSyncMode:
         src = PollingSource(
             NoArgSource(),
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(interval=2.0),
             source_id="recon_source",
@@ -659,6 +677,7 @@ class TestPollingSourceAsyncMode:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             # Use a wider interval and generous overrun budget so stream-building
             # latency (Arrow schema inference, SourceStreamBuilder) never trips
@@ -682,6 +701,7 @@ class TestPollingSourceAsyncMode:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(interval=0.01, duration=0.05),
         )
@@ -700,6 +720,7 @@ class TestPollingSourceAsyncMode:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(interval=1.0),
         )
@@ -727,6 +748,7 @@ class TestPollingSourceAsyncMode:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             # Wide interval + generous overrun budget — same rationale as
             # test_async_streaming_emits_rows.
@@ -752,6 +774,7 @@ class TestPollingSourceAsyncMode:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(interval=0.01, duration=0.0),
         )
@@ -778,6 +801,7 @@ class TestPollingSourceAsyncMode:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(interval=0.01, duration=0.08),
         )
@@ -796,6 +820,7 @@ class TestPollingSourceAsyncMode:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(interval=0.01, duration=0.0),
         )
@@ -822,6 +847,7 @@ class TestPollingSourceAsyncMode:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             # Wide interval + generous overrun budget — same rationale as
             # test_async_streaming_emits_rows.
@@ -854,6 +880,7 @@ class TestPollingSourceAsyncMode:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(
                 interval=0.01, duration=0.01, max_missed_intervals=1000
@@ -902,6 +929,7 @@ class TestPollingSourceErrorHandling:
         src = PollingSource(
             TransientImpl(),
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(
                 interval=0.01,
@@ -928,6 +956,7 @@ class TestPollingSourceErrorHandling:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(
                 interval=0.01,
@@ -953,6 +982,7 @@ class TestPollingSourceErrorHandling:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(interval=0.01),
         )
@@ -975,6 +1005,7 @@ class TestPollingSourceErrorHandling:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(
                 interval=0.01,  # 10 ms tick — fetch will always overrun
@@ -1036,6 +1067,7 @@ class TestPollingSourceErrorHandling:
         src = PollingSource(
             DriftingImpl(),
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(
                 interval=0.05, duration=0.5, max_missed_intervals=50
@@ -1080,6 +1112,7 @@ class TestPollingSourceSchemaValidation:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(interval=1.0),
         )
@@ -1099,6 +1132,7 @@ class TestPollingSourceSchemaValidation:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(interval=1.0),
         )
@@ -1120,6 +1154,7 @@ class TestPollingSourceSchemaValidation:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(interval=1.0),
         )
@@ -1136,6 +1171,7 @@ class TestPollingSourceSchemaValidation:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(interval=1.0),
         )
@@ -1158,6 +1194,7 @@ class TestPollingSourceSchemaValidation:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(interval=1.0),
         )
@@ -1180,6 +1217,7 @@ class TestPollingSourceSchemaValidation:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(interval=1.0),
         )
@@ -1197,6 +1235,7 @@ class TestPollingSourceSchemaValidation:
             PollingSource(
                 fake,
                 tag_columns="id",
+                tag_only_columns=True,
                 record_id_columns="id",
                 polling_config=PollingConfig(interval=1.0),
             )
@@ -1241,6 +1280,7 @@ class TestPollingSourceSchemaValidation:
         src = PollingSource(
             TypeDriftImpl(),
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(
                 interval=0.05, duration=0.5, max_missed_intervals=50
@@ -1287,6 +1327,7 @@ class TestPollingSourceSchemaValidation:
         src = PollingSource(
             ColumnDriftImpl(),
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(
                 interval=0.05, duration=0.5, max_missed_intervals=50
@@ -1309,6 +1350,7 @@ class TestPollingSourceSchemaValidation:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(interval=1.0),
         )
@@ -1338,6 +1380,7 @@ class TestPollingSourceSchemaValidation:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(
                 interval=0.05, duration=0.5, max_missed_intervals=50
@@ -1377,6 +1420,37 @@ class TestPollingSourceSyncAccessDuringAsyncRun:
     """
 
     @pytest.mark.asyncio
+    async def test_sync_read_polls_and_fetches_on_a_worker_thread(self) -> None:
+        calls: list[tuple[str, int, asyncio.AbstractEventLoop]] = []
+
+        class ThreadRecordingSource(FakeDynamicSource):
+            @override
+            async def poll(self, cursor: Cursor[int] | None = None) -> bool:
+                calls.append(("poll", get_ident(), asyncio.get_running_loop()))
+                return await super().poll(cursor)
+
+            @override
+            async def fetch(
+                self, cursor: Cursor[int] | None = None
+            ) -> tuple[Cursor[int], Any]:
+                calls.append(("fetch", get_ident(), asyncio.get_running_loop()))
+                return await super().fetch(cursor)
+
+        src = PollingSource(
+            ThreadRecordingSource([_batch(1, 10), _batch(2, 20)]),
+            tag_columns="id",
+            record_id_columns="id",
+            tag_only_columns=True,
+        )
+
+        assert list(src.as_table().column("id")) == [pa.scalar(1)]
+        assert list(src.as_table().column("id")) == [pa.scalar(1), pa.scalar(2)]
+        assert [name for name, _, _ in calls] == ["fetch", "poll", "fetch"]
+        for _, thread, loop in calls:
+            assert thread != get_ident()
+            assert loop is not asyncio.get_running_loop()
+
+    @pytest.mark.asyncio
     async def test_iter_data_and_as_table_concurrent_with_async_run_lose_no_rows(self):
         """iter_data() and as_table() called concurrently with async_iter_data()
         must not cause any rows to be skipped by the async iterator."""
@@ -1387,6 +1461,7 @@ class TestPollingSourceSyncAccessDuringAsyncRun:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(
                 interval=0.02, duration=1.0, max_missed_intervals=100
@@ -1433,6 +1508,7 @@ class TestPollingSourceSyncAccessDuringAsyncRun:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(
                 interval=0.02, duration=1.0, max_missed_intervals=100
@@ -1554,6 +1630,7 @@ class TestPollingSourceZeroRowBatch:
         src = PollingSource(
             self._make_emit_once_then_empty_impl(),
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(
                 interval=0.05, duration=0.5, max_missed_intervals=50
@@ -1581,6 +1658,7 @@ class TestPollingSourceZeroRowBatch:
         src = PollingSource(
             self._make_emit_once_then_empty_impl(),
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(
                 interval=0.05, duration=0.5, max_missed_intervals=50
@@ -1645,6 +1723,7 @@ class TestPollingSourceZeroRowBatch:
         src = PollingSource(
             DeclaredNullableImpl(),
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(
                 interval=0.05, duration=0.5, max_missed_intervals=50
@@ -1682,6 +1761,7 @@ class TestPollingSourceZeroRowBatch:
         src = PollingSource(
             fake,
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(
                 interval=0.05, duration=0.5, max_missed_intervals=50
@@ -1758,6 +1838,7 @@ class TestPollingSourceZeroRowBatch:
         src = PollingSource(
             ZeroFirstImpl(),
             tag_columns="id",
+            tag_only_columns=True,
             record_id_columns="id",
             polling_config=PollingConfig(
                 interval=0.05, duration=0.5, max_missed_intervals=50
@@ -1785,7 +1866,10 @@ class TestPollingSourceTagOrder:
             }
         )
         return PollingSource(
-            FakeDynamicSource(batches=[batch]), tag_columns=tags, record_id_columns=keys
+            FakeDynamicSource(batches=[batch]),
+            tag_columns=tags,
+            tag_only_columns=True,
+            record_id_columns=keys,
         )
 
     def test_tag_column_order_changes_no_hash_or_row(self):
@@ -1825,6 +1909,99 @@ class TestPollingSourceTagOrder:
         )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("declaration", ["python", "arrow", "inferred"])
+async def test_polling_data_tag_roles_and_identity(
+    read_async: bool, declaration: str
+) -> None:
+    tag_names = ("sid", "event", "region", "session")
+    key_names = ("sid", "event")
+    data_names = ("val", "offset")
+    plain_names = ("event", "session")
+    snapshots = []
+    for order, layout in [
+        (tag_names, ("val", *tag_names, "offset")),
+        (tag_names[::-1], ("offset", *tag_names[::-1], "val")),
+    ]:
+        batches = [
+            pa.table(
+                dict(
+                    zip((*tag_names, *data_names), ([3], [event], [5], [6], [val], [2]))
+                )
+            ).select(layout)
+            for event, val in ((1, 10), (2, 20))
+        ]
+        schema = {
+            "python": Schema({name: int for name in layout}),
+            "arrow": pa.schema(
+                [pa.field(name, pa.int64(), nullable=False) for name in layout]
+            ),
+            "inferred": None,
+        }[declaration]
+        data_tags = tuple(name for name in order if name not in plain_names)
+        source = PollingSource(
+            FakeDynamicSource(batches, schema_override=schema),
+            tag_columns=order,
+            record_id_columns=key_names,
+            tag_only_columns=plain_names if order == tag_names else plain_names[::-1],
+            polling_config=PollingConfig(interval=0.001, max_missed_intervals=1000),
+        )
+        plain = PollingSource(
+            FakeDynamicSource(batches, schema_override=schema),
+            tag_columns=order,
+            record_id_columns=key_names,
+            tag_only_columns=True,
+        )
+        # The source address is independent of the roles, and its structure is provisional.
+        assert source.source_id == plain.source_id
+        assert source.identity_structure() == plain.identity_structure()
+        predicted_system_tags = None
+        if schema is not None:
+            assert source.head(0).data_tag_columns == data_tags
+            predicted_system_tags = source.keys(columns={"system_tags": True})[0][
+                len(order) :
+            ]
+
+        if read_async:
+            async with aclosing(source.async_iter_data()) as stream:
+                rows = [await asyncio.wait_for(anext(stream), 2) for _ in batches]
+        else:
+            _ = list(source.iter_data())
+            rows = list(source.iter_data())
+
+        assert source.keys() == (
+            order,
+            data_tags + tuple(c for c in layout if c in data_names),
+        )
+        assert source.head(2).data_tag_columns == data_tags
+        assert len(rows) == 2
+        for tag, data in rows:
+            assert tuple(tag.keys()) == order
+            assert tuple(data.keys()) == source.keys()[1]
+            for name in data_tags:
+                assert data[name] == tag[name]
+                assert data.source_info()[name] is not None
+            if predicted_system_tags is not None:
+                assert set(tag.system_tags()) == set(predicted_system_tags)
+        if schema is None:
+            _ = list(plain.iter_data())
+        assert source.content_hash() == plain.content_hash()
+        assert source.source_chain() == plain.source_chain()
+        assert source.pipeline_hash() != plain.pipeline_hash()
+        snapshots.append(
+            (
+                source.pipeline_hash(),
+                source.content_hash(),
+                [
+                    (tag.content_hash(), data.content_hash(), tag.system_tags())
+                    for tag, data in rows
+                ],
+            )
+        )
+    assert snapshots[0] == snapshots[1]
+
+
 def _source_leaf(identity: ContentHash) -> ContentHash:
     """Compute a leaf's chain from its legacy polling or derived identity."""
     return SemanticAwarePythonHasher(hasher_id=SOURCE_CHAIN_HASH_LABEL).hash_object(
@@ -1844,7 +2021,11 @@ def test_polling_chain_reads_do_not_call_user_code(
         batches=[_batch(1, 10)], schema_override=Schema({"id": int, "v": int})
     )
     source = PollingSource(
-        impl, tag_columns="id", source_id="declared", record_id_columns="id"
+        impl,
+        tag_columns="id",
+        source_id="declared",
+        tag_only_columns=True,
+        record_id_columns="id",
     )
     stream = CachedSource(source, InMemoryArrowDatabase()) if cached else source
 
@@ -1880,7 +2061,11 @@ def test_join_name_and_node_hashes_do_not_need_polling_digest(
         batches=[_batch(1, 10)], schema_override=Schema({"id": int, "v": int})
     )
     source = PollingSource(
-        impl, tag_columns="id", source_id="declared", record_id_columns="id"
+        impl,
+        tag_columns="id",
+        source_id="declared",
+        tag_only_columns=True,
+        record_id_columns="id",
     )
     left = DictSource(
         [{"id": 1, "v": 10}], tag_columns="id", tag_only_columns=True, source_id="left"
@@ -1927,7 +2112,11 @@ def test_cached_polling_chains_reuse_warm_delegate_hash(
         batches=[_batch(1, 10)], schema_override=Schema({"id": int, "v": int})
     )
     source = PollingSource(
-        impl, tag_columns="id", source_id="declared", record_id_columns="id"
+        impl,
+        tag_columns="id",
+        source_id="declared",
+        tag_only_columns=True,
+        record_id_columns="id",
     )
     database = InMemoryArrowDatabase()
     cached = CachedSource(source, database)
@@ -1973,7 +2162,11 @@ def test_derived_polling_chains_reuse_bound_source_digest(
         batches=[_batch(1, 10)], schema_override=Schema({"id": int, "v": int})
     )
     polling = PollingSource(
-        impl, tag_columns="id", source_id="declared", record_id_columns="id"
+        impl,
+        tag_columns="id",
+        source_id="declared",
+        tag_only_columns=True,
+        record_id_columns="id",
     )
     bound = CachedSource(polling, database) if cached else polling
     slot.bound_source = bound
@@ -2014,7 +2207,11 @@ def test_polling_leaf_chains_are_available_before_schema(
 ) -> None:
     """Neither leaf chain needs a schema or a polling attempt."""
     source = PollingSource(
-        NoArgSource(), tag_columns=["id"], source_id="pending", record_id_columns=["id"]
+        NoArgSource(),
+        tag_columns=["id"],
+        source_id="pending",
+        tag_only_columns=True,
+        record_id_columns=["id"],
     )
 
     def unexpected_poll() -> None:
@@ -2037,6 +2234,7 @@ def test_polling_leaf_chains_stay_stable_when_a_batch_supplies_schema() -> None:
     source = PollingSource(
         FakeDynamicSource(batches=[_batch(1, 10)]),
         tag_columns="id",
+        tag_only_columns=True,
         record_id_columns="id",
     )
     _ = source.content_hash()
@@ -2060,6 +2258,7 @@ def test_cached_polling_source_has_node_hash_without_fetch(
         FakeDynamicSource(batches=[_batch(1, 10)]),
         tag_columns="id",
         source_id="pending",
+        tag_only_columns=True,
         record_id_columns="id",
     )
     cached = CachedSource(source, InMemoryArrowDatabase())
@@ -2090,7 +2289,11 @@ def test_batch_name_and_node_identity_do_not_fetch_pending_schema(
 
     impl = FakeDynamicSource(batches=[_batch(1, 10)])
     source = PollingSource(
-        impl, tag_columns="id", source_id="pending", record_id_columns="id"
+        impl,
+        tag_columns="id",
+        source_id="pending",
+        tag_only_columns=True,
+        record_id_columns="id",
     )
     result = Batch(2)(source)
     assert isinstance(result, StreamProtocol)
@@ -2126,6 +2329,7 @@ def test_cold_polling_batch_can_compute_content_hash_and_capture(
             FakeDynamicSource(batches=[_batch(1, 10)]),
             tag_columns="id",
             source_id="pending",
+            tag_only_columns=True,
             record_id_columns="id",
         )
 
