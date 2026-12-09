@@ -77,6 +77,29 @@ times, stamps and ids (`diff` of the two raw outputs). In particular:
   arbor tables key on `__record_id` (non-null `binary`), and a source reading an arbor table
   forms its record ids itself from the key columns it is given (stage 1 below).
 
+### Scan filters (probe 10, `raw-2026-12-09b-sdk-0.16.80/`)
+
+What the read path pushes down to an arbor scan, measured on one table:
+
+- **Literal types must equal the stored type exactly** (nullability aside): an `int32` literal
+  against an `int64` column, a `float64` literal against a `float32` column, an `int64` literal
+  against a `float64` column, a naive or nanosecond timestamp against `timestamp[us, tz=UTC]`
+  are all refused (`Comparison requires equal dtypes`). `large_string` literals do not exist in
+  the SDK (`unsupported literal Arrow type`), nor does a null literal of a non-nullable type.
+  So the keyed path's literal rule (plain variants, a timestamp as a count of the stored unit,
+  `_literal`) applies unchanged, against the stored (plain) schema.
+- **Floats compare in a total order**: `f == 0.0` and `f == -0.0` match different rows, `f ==
+  NaN` matches the NaN, `f > 1.0` includes the NaN, and `f >= -0.0` includes `0.0`. These are the
+  rules the keyed path already assumes for SpiralDB (`0.0` not equal to `-0.0`, NaN equal to NaN),
+  and the reason the source refuses equality to `-0.0` or NaN and float ranges for now
+  (ITL-1477, ITL-1480).
+- Strings (non-ASCII included), integers, booleans, timestamps (as a count or a datetime of the
+  stored type) and dates filter as expected, with `and_`, `or_`, `lt`, `lte`, `gt`, `gte`.
+- A filter on a column outside the projection works; `limit` counts rows after the filter.
+- **Order**: a scan returns the stored order, which is append order (rows appended `7, 6`
+  came back `..., 7, 6`), in batches of `batch_rows`. Revision 2 §6 already treats a table as
+  a set of rows; this is why a limit on an arbor read is not proposed (plan, decision 5).
+
 ### Timings (absolute seconds, one client, 100k-row table, single samples)
 
 | Operation | 2026-12-03 | 2026-12-09 |
