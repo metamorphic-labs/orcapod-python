@@ -107,8 +107,6 @@ class SourceOnlyPipelineJob:
         source_details: Mapping[str, str],
         bound_sources: Mapping[str, StreamProtocol],
         source_failures: Mapping[str, str],
-        *,
-        include_operator_results: bool,
     ) -> SourceOnlyPipelineJob:
         """Build the view from descriptor-backed job nodes in saved order."""
         warn_provisional_use(
@@ -141,8 +139,6 @@ class SourceOnlyPipelineJob:
                     sources[key] = source
                     continue
                 reason = source_failures.get(node.name, "no source binding was saved")
-            elif isinstance(node, OperatorJobNode) and not include_operator_results:
-                reason = "publications do not include operator results"
             elif isinstance(node, (FunctionJobNode, OperatorJobNode)):
                 try:
                     reason = node._stored_source_unavailable_reason()  # pyright: ignore[reportPrivateUsage]  # stored source availability

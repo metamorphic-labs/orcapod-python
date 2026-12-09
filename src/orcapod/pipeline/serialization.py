@@ -560,6 +560,36 @@ def saved_source_kind(config: Any) -> str:
     return "unknown source kind"
 
 
+def source_rebuild_failure_reason(
+    config: dict[str, Any], failure: Exception | None
+) -> str:
+    """Explain a failed source rebuild without exposing paths or exception text."""
+    from orcapod.core.sources.derived_source import DerivedSource
+    from orcapod.errors import SpiralDBSignInError
+
+    if isinstance(failure, FileNotFoundError):
+        return "the source file is missing"
+    if isinstance(failure, SpiralDBSignInError):
+        return "the reader must sign in to SpiralDB"
+    if isinstance(failure, PermissionError):
+        return "the reader lacks access to the source"
+    if isinstance(failure, ReservedColumnNameError):
+        return "the source has a reserved column name"
+    while config.get("source_type") == DerivedSource.SOURCE_KIND:
+        origin = config.get("origin")
+        if origin is None and isinstance(failure, NotImplementedError):
+            return "a derived source over a job node cannot be rebuilt from its saved configuration"
+        if not isinstance(origin, dict):
+            break
+        config = origin
+    kind = saved_source_kind(config)
+    if kind in {"dict", "list", "arrow_table", "data_frame"}:
+        return "in-memory source rows are omitted from the saved job"
+    if isinstance(failure, ImportError) or kind == "unknown source kind":
+        return "the source implementation or a required dependency is unavailable"
+    return "the source could not be rebuilt from its saved configuration"
+
+
 _SAVED_SOURCE_DISPLAY_NAMES = {
     "cached": "CachedSource",
     "csv": "CSVSource",
@@ -2416,7 +2446,10 @@ def uncached_source_config(config: dict[str, Any]) -> dict[str, Any]:
     from orcapod.core.sources.cached_source import CachedSource
 
     if config.get("source_type") == CachedSource.SOURCE_KIND:
-        return uncached_source_config(config["inner_source"])
+        inner_source = config.get("inner_source")
+        if not isinstance(inner_source, dict):
+            raise ValueError("a saved cached source requires an inner_source object")
+        return uncached_source_config(inner_source)
     return {
         key: uncached_source_config(value)
         if key in NESTED_SOURCE_CONFIG_KEYS and isinstance(value, dict)

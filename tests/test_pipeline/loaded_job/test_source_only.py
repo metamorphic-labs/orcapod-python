@@ -25,7 +25,7 @@ from orcapod.databases import (
     SpiralDBKeyedConnector,
     SQLiteConnector,
 )
-from orcapod.errors import ProvisionalHashWarning
+from orcapod.errors import ProvisionalHashWarning, SpiralDBSignInError
 from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.sources import ArrowTableSource, CSVSource, DerivedSource
@@ -294,6 +294,7 @@ from orcapod import PipelineJob
 
 assert importlib.util.find_spec('example_pod') is None
 view = PipelineJob.load(sys.argv[1], read_only=True)
+assert 'the source file is missing' in view.unavailable.values()
 actual = view.nodes['summary'].as_table(all_info=True).sort_by(
     [('unit', 'ascending'), ('trial', 'ascending')]
 )
@@ -315,6 +316,7 @@ with pa.ipc.open_file(sys.argv[2]) as reader:
             ImportError,
             "the source implementation or a required dependency is unavailable",
         ),
+        (SpiralDBSignInError, "the reader must sign in to SpiralDB"),
         (PermissionError, "the reader lacks access to the source"),
         (OSError, "the source could not be rebuilt from its saved configuration"),
     ],

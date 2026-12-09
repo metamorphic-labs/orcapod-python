@@ -831,16 +831,17 @@ database bindings under the reader's authority. When reopening the job's
 the root directory must already exist. If the directory is missing, loading logs a
 warning and leaves that binding unresolved.
 
-A loaded job can run in `load_only=True` mode, and nodes with stored results
-expose them through their stored views without importing the original function
-modules.
+Stored function results are readable through their stored views without importing
+the original function modules.
 Use `published_job.sources[slot_name]` for the configured source. Pass
 `read_only=True` with either the latest or a pinned version to read sources and
-function results together in `published_sources.nodes`. Each source uses its saved
-settings and the reader's access. The publication stores the configuration and reads
-the source directly, bypassing source caches. A source that cannot be rebuilt, such
-as an in-memory source, has a reason in `published_sources.unavailable`. Operator
-outputs are outside the publication's results. To read function results from a saved
+function results together in `published_sources.nodes`. A publication holds each source's
+configuration exactly as its `to_config()` writes it, so source implementations must keep
+secrets and rows out of that configuration. The reader reopens the source under its own
+access and bypasses source caches. A source that cannot be rebuilt, such as an in-memory
+source, has a reason in `published_sources.unavailable`. Operators appear in the graph
+for lineage. Both repository load modes report their results as unavailable. To read
+function results from a saved
 separate result database, pass `result_database=` or load from a keyed SpiralDB
 repository whose database matches the saved result binding.
 

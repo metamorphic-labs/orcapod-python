@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import importlib
 import json
+import sqlite3
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -34,17 +35,23 @@ from orcapod.databases import (
     SQLiteConnector,
 )
 from orcapod.errors import SpiralDBWritePermissionError
+from orcapod.operators import SelectDataColumns
 from orcapod.pipeline.repository import PIPELINE_JSON_HASH_LABEL, _publication_hash
 from orcapod.pipeline.serialization import LoadStatus, reuse_repository_database
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
-from orcapod.sources import DictSource
-from orcapod.types import Schema
+from orcapod.sources import CSVSource, DictSource, SQLiteTableSource
+from orcapod.types import CacheMode, Schema
 from tests.test_databases import fake_spiral_sdk
 
 
 @function_pod(output_keys="total")
 def add(x: int, y: int) -> int:
     return x + y
+
+
+@function_pod(output_keys="total")
+def add_nullable(x: int | None, y: int | None) -> int:
+    return (x or 0) + (y or 0)
 
 
 def _run_job(
@@ -1705,6 +1712,7 @@ assert entry.function_nodes == ("scratch_total", "total")
 job = repository.load("daily")
 check_source(job.sources["measurements"])
 check_results(job.nodes["total"].as_source())
+assert repository.publish(job) == entry
 saved = PipelineJob.load("job.json", read_only=True)
 published = repository.load("daily", ver=entry.version, read_only=True)
 for view in (saved, published):
@@ -1719,4 +1727,176 @@ assert "operator results" in published.unavailable["projection"]
 """
     _ = subprocess.run(
         [sys.executable, "-c", reader], cwd=tmp_path, check=True, timeout=60
+    )
+
+
+def test_repository_load_keeps_operator_lineage_without_exposing_operator_rows() -> (
+    None
+):
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    job = PipelineJob("daily", database=database)
+    with job:
+        source = DictSource([{"x": 3, "y": 5}], source_id="input")
+        projection = SelectDataColumns(("x", "y"))(source, label="projection")
+        _ = add.pod(projection, label="total")
+    job.nodes["projection"].attach_databases(
+        database.at(*job.name), cache_mode=CacheMode.LOG
+    )
+    assert job.run().ok
+    assert job.nodes["projection"].as_source().as_table().num_rows == 1
+    _ = repository.publish(job)
+
+    reason = "publications do not include operator results"
+    loaded = repository.load(job.name, database=database)
+    operator = loaded.nodes["projection"]
+    assert operator in loaded.nodes["total"].upstreams
+    assert any(
+        line.startswith("  total (") and line.endswith(" <- projection")
+        for line in loaded.diagram().to_text().splitlines()
+    )
+    assert loaded.nodes["total"].as_source().as_table()["total"].to_pylist() == [8]
+    assert operator.get_all_records() is None
+    for read in (
+        operator.as_source,
+        operator.as_table,
+        lambda: operator.run(load_only=True),
+    ):
+        with pytest.raises(RuntimeError, match=reason):
+            _ = read()
+
+    view = repository.load(job.name, database=database, read_only=True)
+    assert "projection" in view.labels
+    assert view.unavailable["projection"] == reason
+    with pytest.raises(KeyError, match=reason):
+        _ = view.nodes["projection"]
+    assert view.nodes["total"].as_table()["total"].to_pylist() == [8]
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["plain", "cached"])
+def test_republishing_a_loaded_job_retains_its_saved_source_binding(
+    tmp_path: Path, cached: bool
+) -> None:
+    path = tmp_path / "input.csv"
+    path.write_text("id,x,y\n1,3,5\n", encoding="utf-8")
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    source = CSVSource(path, tag_columns="id", tag_only_columns=True, source_id="input")
+    job = PipelineJob("daily", database=database)
+    with job:
+        _ = add_nullable.pod(
+            source.cached(cache_database=database) if cached else source
+        )
+    entry = repository.publish(job)
+
+    path.write_text("id,x,y\n1,30,5\n", encoding="utf-8")
+    loaded = repository.load(entry.name, database=database)
+    assert loaded.sources["input"].as_table()["x"].to_pylist() == [30]
+    assert repository.publish(loaded) == entry
+    assert repository.list_versions(entry.name) == [entry]
+
+    original = json.loads(job._saved_text())["bindings"]["sources"]
+    assert json.loads(loaded._saved_text())["bindings"]["sources"] == original
+    replacement = CSVSource(
+        path, tag_columns="id", tag_only_columns=True, source_id="replacement"
+    )
+    loaded.bind(sources={"input": replacement})
+    assert repository.publish(loaded).version == 2
+
+
+def test_publication_isolates_a_source_with_new_reserved_columns(
+    tmp_path: Path,
+) -> None:
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    broken_path = tmp_path / "broken.csv"
+    healthy_path = tmp_path / "healthy.csv"
+    broken_path.write_text("id,x,y\n1,3,5\n", encoding="utf-8")
+    healthy_path.write_text("id,x,y\n1,4,5\n", encoding="utf-8")
+    job = PipelineJob("daily", database=database)
+    with job:
+        for name, path in (("broken", broken_path), ("healthy", healthy_path)):
+            source = CSVSource(path, tag_columns="id", source_id=name)
+            _ = add_nullable.pod(source, label=f"{name}_total")
+    assert job.run().ok
+    entry = repository.publish(job)
+    broken_path.write_text("id,x,y,_content_hash\n1,3,5,unexpected\n", encoding="utf-8")
+
+    loaded = repository.load(entry.name, database=database)
+    assert set(loaded.sources) == {"healthy"}
+    assert loaded.nodes["broken_total"].as_source().as_table()["total"].to_pylist() == [
+        8
+    ]
+    view = repository.load(entry.name, database=database, read_only=True)
+    assert view.unavailable["broken"] == "the source has a reserved column name"
+    assert view.nodes["healthy"].as_table()["x"].to_pylist() == [4]
+    assert view.nodes["broken_total"].as_table()["total"].to_pylist() == [8]
+    assert view.nodes["healthy_total"].as_table()["total"].to_pylist() == [9]
+
+    document = json.loads(job._saved_text())
+    del document["bindings"]["sources"]["healthy"]["tag_only_columns"]
+    with patch.object(job, "_saved_text", return_value=json.dumps(document)):
+        _ = repository.publish(job, name="malformed")
+    with pytest.raises(ValueError, match="source 'healthy'.*no tag_only_columns"):
+        _ = repository.load("malformed", database=database, read_only=True)
+
+
+def test_publication_refuses_a_saved_cache_without_a_wrapped_source() -> None:
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    job = _run_job("daily", database, 10, source_id="input", run=False)
+    document = json.loads(job._saved_text())
+    document["bindings"]["sources"]["input"] = {"source_type": "cached"}
+    with patch.object(job, "_saved_text", return_value=json.dumps(document)):
+        entry = repository.publish(job)
+
+    with pytest.raises(ValueError, match="source 'input'.*requires an inner_source"):
+        _ = repository.load(entry.name, database=database, read_only=True)
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_publication_missing_sqlite_source_leaves_no_file(
+    tmp_path: Path, read_only: bool
+) -> None:
+    path = tmp_path / "input.sqlite"
+    with closing(sqlite3.connect(path)) as connection:
+        _ = connection.execute(
+            "CREATE TABLE samples (id INTEGER PRIMARY KEY, x INTEGER, y INTEGER)"
+        )
+        _ = connection.execute("INSERT INTO samples VALUES (1, 3, 5)")
+        connection.commit()
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    source = SQLiteTableSource(path, "samples", source_id="input")
+    job = PipelineJob("daily", database=database)
+    with job:
+        _ = add_nullable.pod(source, label="total")
+    assert job.run().ok
+    entry = repository.publish(job)
+    path.unlink()
+
+    loaded = repository.load(entry.name, database=database, read_only=read_only)
+    assert not path.exists()
+    if isinstance(loaded, SourceOnlyPipelineJob):
+        assert loaded.unavailable["input"] == "the source file is missing"
+        result = loaded.nodes["total"]
+    else:
+        assert "input" not in loaded.sources
+        result = loaded.nodes["total"].as_source()
+    assert result.as_table()["total"].to_pylist() == [8]
+
+
+def test_publication_reports_unsupported_job_backed_derived_source() -> None:
+    database = InMemoryArrowDatabase()
+    upstream = _run_job("upstream", database, 10)
+    source = upstream.nodes["total"].as_source(source_id="upstream_results")
+    job = PipelineJob("downstream", database=database)
+    with job:
+        _ = SelectDataColumns(("total",))(source, label="projection")
+    repository = PipelineRepository(database)
+    entry = repository.publish(job)
+
+    view = repository.load(entry.name, database=database, read_only=True)
+    assert view.unavailable["upstream_results"] == (
+        "a derived source over a job node cannot be rebuilt from its saved configuration"
     )

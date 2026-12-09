@@ -968,6 +968,9 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
     # against the attached database (ITL-1043). Advisory: a mismatch only warns.
     _expected_row_count: int | None = None
     _row_count_checked: bool = False
+    _excluded_from_publication: bool = False
+
+    _PUBLICATION_UNAVAILABLE = "publications do not include operator results"
 
     @property
     def _stored_table_path(self) -> tuple[str, ...]:
@@ -1088,7 +1091,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             UnstorableColumnError: If the database cannot store a column, naming
                 this node.
         """
-        if cache_mode == CacheMode.OFF:
+        if self._excluded_from_publication or cache_mode == CacheMode.OFF:
             return
         require_database_keeps_marker(pipeline_database, stream_data_tags(self))
         require_storable_path(
@@ -1146,6 +1149,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         self, pipeline_database: ArrowDatabaseProtocol, cache_mode: CacheMode
     ) -> None:
         """Install a database and cache mode that have passed attachment checks."""
+        if self._excluded_from_publication:
+            return
         self._skipped_rows_reported = False
         self._stale_tables_checked = False
         self._row_count_checked = False
@@ -1173,6 +1178,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         expected_row_count: int | None = None,
         *,
         restore_cache_path: bool = False,
+        excluded_from_publication: bool = False,
     ) -> OperatorJobNode:
         """Construct an OperatorJobNode from a serialized descriptor.
 
@@ -1199,6 +1205,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 holds and only warns (``OrcapodDatabaseContentWarning``) when it differs.
             restore_cache_path: Derive the cache path from saved hashes for a source-only
                 load that skips reconstructing the operator.
+            excluded_from_publication: Keep graph metadata without opening an operator reader.
 
         Returns:
             A new ``OperatorJobNode`` instance.
@@ -1219,14 +1226,14 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             )
         table_scope: Literal["pipeline_hash", "content_hash"] = raw_table_scope
 
-        pipeline_db = databases.get("pipeline")
+        pipeline_db = None if excluded_from_publication else databases.get("pipeline")
         cache_mode_str = descriptor.get("cache_mode", "off")
         try:
             cache_mode = CacheMode(cache_mode_str)
         except ValueError:
             cache_mode = CacheMode.OFF
 
-        if operator is not None and input_streams:
+        if not excluded_from_publication and operator is not None and input_streams:
             # Full mode: construct normally.
             node = cls(
                 operator=operator,
@@ -1280,6 +1287,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         node._cached_output_stream = None
         node._cached_output_table = None
         node._loaded = True
+        node._excluded_from_publication = excluded_from_publication
 
         # DB persistence state
         node._pipeline_database = pipeline_db
@@ -1460,6 +1468,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
 
     def _cannot_compute_error(self) -> RuntimeError:
         """Describe why this loaded node cannot execute an operator."""
+        if self._excluded_from_publication:
+            return RuntimeError(f"Node {self.label!r}: {self._PUBLICATION_UNAVAILABLE}")
         return RuntimeError(
             f"OperatorJobNode {self.label!r} was loaded by PipelineJob.load and "
             "cannot compute; fill it from the database with run(load_only=True), read "
@@ -2132,7 +2142,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             require_live_source_bindings,
         )
 
-        if self._loaded and not load_only:
+        if self._excluded_from_publication or (self._loaded and not load_only):
             raise self._cannot_compute_error()
         require_live_source_bindings([self])
         require_consistent_sources([(f"node {self.label!r}", self)])
@@ -2319,6 +2329,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         built from the node's Python output schema: an ``int8`` column reads as
         ``int64`` and the system-tag columns are absent (ITL-1089, ITL-985).
         """
+        if self._excluded_from_publication:
+            raise self._cannot_compute_error()
         current = self._current_output()
         if current is not None:
             return current.as_table(columns=columns, all_info=all_info)
@@ -2348,6 +2360,10 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         """
         check_head_size(n)
         config = ColumnConfig.handle_config(columns, all_info=all_info)
+        if self._excluded_from_publication:
+            return self._head_without_rows(
+                config, ViewStatus.NOT_COMPUTED, note=self._PUBLICATION_UNAVAILABLE
+            )
         current = self._current_output()
         if current is None:
             note = (
@@ -2454,6 +2470,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
 
     def _stored_source_unavailable_reason(self) -> str | None:
         """Return why the node cannot present a stored source, without reading rows."""
+        if self._excluded_from_publication:
+            return self._PUBLICATION_UNAVAILABLE
         if self._pipeline_database is None:
             return "no pipeline database binding is available"
         if self._saved_run_content_hash is None:
@@ -2492,6 +2510,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             InputValidationError: If ``tags_as_data`` is not valid for this
                 node's columns.
         """
+        if self._excluded_from_publication:
+            raise self._cannot_compute_error()
         if self._pipeline_database is None:
             raise RuntimeError("Cannot create a DerivedSource without a database")
 
