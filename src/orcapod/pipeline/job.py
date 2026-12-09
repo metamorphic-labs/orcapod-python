@@ -2200,8 +2200,12 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             os.unlink(tmp_path)
 
         # A publication reader can bypass a source cache or open a later snapshot
-        # of the input. Until explicitly rebound, save the original binding.
-        sources_block = dict(self._publication_source_configs)
+        # of the input. Until explicitly rebound, save the original binding under
+        # its owner's save policy, as for any other retained binding.
+        sources_block = {
+            name: source_config_for_resave(config, block=f"bindings.sources[{name!r}]")
+            for name, config in self._publication_source_configs.items()
+        }
         for spec_name, source in sorted(self._sources.items()):
             if spec_name in sources_block:
                 continue

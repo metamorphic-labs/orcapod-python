@@ -679,7 +679,9 @@ a missing-secret cause, so pass a database configured with both credential optio
 `PipelineJob.load()`. For a connector database (SQLite, PostgreSQL, SpiralDB), always
 pass the database built over your connector. If a source cannot be rebuilt, bind it after loading with
 `job.bind(sources={...})`. Saving a loaded job writes the bound database's settings when
-available and otherwise keeps the recorded settings.
+available and otherwise keeps the recorded settings, with the same credentials
+omitted. A job loaded from a pipeline repository saves its recorded source settings
+the same way, whether or not they could be rebuilt.
 
 The file records each node's own Arrow types, so saving types
 every node from its inputs' types, as previewing an empty job does, and costs what that

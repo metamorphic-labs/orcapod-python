@@ -12,7 +12,7 @@ from contextlib import ExitStack, closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pyarrow as pa
@@ -1805,6 +1805,132 @@ def test_republishing_a_loaded_job_retains_its_saved_source_binding(
     )
     loaded.bind(sources={"input": replacement})
     assert repository.publish(loaded).version == 2
+
+
+SYNTHETIC_SECRET = "SYNTHETIC-SECRET-2077"
+_IDENTITY_FIELDS = ("full_source_id", "content_hash", "pipeline_hash", "source_name")
+
+
+def _publish_saved_document(
+    repository: PipelineRepository,
+    job: PipelineJob,
+    edit: Callable[[dict[str, object]], None],
+) -> PipelinePublication:
+    """Publish the job's document after an edit, as an earlier writer saved it."""
+    document = json.loads(job._saved_text())
+    edit(document["bindings"]["sources"])
+    with patch.object(PipelineJob, "_saved_text", return_value=json.dumps(document)):
+        return repository.publish(job)
+
+
+def _identity(config: dict[str, object]) -> dict[str, object]:
+    """Read the identity fields of a saved source, through a cache wrapper."""
+    inner = config.get("inner_source", config)
+    assert isinstance(inner, dict)
+    return {key: cast("dict[str, object]", inner).get(key) for key in _IDENTITY_FIELDS}
+
+
+@pytest.mark.parametrize("rebuilt", [False, True], ids=["unresolved", "rebuilt"])
+def test_republishing_a_loaded_job_applies_the_cache_storage_save_policy(
+    tmp_path: Path, rebuilt: bool
+) -> None:
+    """A credential in a retained cached-source descriptor is never saved again."""
+    path = tmp_path / "input.csv"
+    path.write_text("id,x,y\n1,3,5\n", encoding="utf-8")
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    cache = DeltaTableDatabase(
+        tmp_path / "cache", storage_options={"AWS_REGION": "us-east-1"}
+    )
+    source = CSVSource(path, tag_columns="id", tag_only_columns=True, source_id="input")
+    job = PipelineJob("daily", database=database)
+    with job:
+        _ = add_nullable.pod(source.cached(cache_database=cache))
+    clean = json.loads(job._saved_text())["bindings"]["sources"]
+
+    def add_credential(sources: dict[str, object]) -> None:
+        options = cast("dict[str, Any]", sources["input"])["cache_database"]
+        options["storage_options"]["AWS_SECRET_ACCESS_KEY"] = SYNTHETIC_SECRET
+
+    first = _publish_saved_document(repository, job, add_credential)
+    if not rebuilt:
+        path.unlink()
+    loaded = repository.load(first.name, database=database)
+    assert ("input" in loaded.sources) is rebuilt
+
+    saved = json.loads(loaded._saved_text())["bindings"]["sources"]
+    assert SYNTHETIC_SECRET not in json.dumps(saved)
+    assert saved == clean
+    assert _identity(saved["input"]) == _identity(clean["input"])
+
+    loaded.save(tmp_path / "job.json")
+    assert SYNTHETIC_SECRET not in (tmp_path / "job.json").read_text()
+
+    second = repository.publish(loaded)
+    assert second.version == 2
+    republished = repository.load(second.name, database=database)
+    assert SYNTHETIC_SECRET not in republished._saved_text()
+    # The redacted publication is stable: publishing it again keeps its version.
+    assert repository.publish(republished) == second
+    assert repository.list_versions(second.name) == [first, second]
+
+
+def test_republishing_a_loaded_job_applies_the_postgresql_dsn_save_policy(
+    tmp_path: Path,
+) -> None:
+    """A legacy PostgreSQL descriptor with a password is saved without it."""
+    from orcapod.databases import PostgreSQLConnector
+    from orcapod.sources import PostgreSQLTableSource
+
+    pytest.importorskip("psycopg")
+    clean_dsn = "postgresql://user@localhost:5432/mydb"
+    batches = pa.table({"id": [1], "x": [3], "y": [5]}).to_batches()
+    with (
+        patch("psycopg.connect"),
+        patch.object(PostgreSQLConnector, "get_table_names", return_value=["records"]),
+        patch.object(PostgreSQLConnector, "get_pk_columns", return_value=["id"]),
+        patch.object(PostgreSQLConnector, "get_column_info", return_value=[]),
+        patch.object(
+            PostgreSQLConnector, "iter_batches", side_effect=lambda _: iter(batches)
+        ),
+        patch.object(
+            PostgreSQLConnector,
+            "current_location",
+            return_value=("localhost", 5432, "mydb", "public"),
+        ),
+    ):
+        source = PostgreSQLTableSource(
+            clean_dsn, "records", tag_only_columns=True, source_id="input"
+        )
+        database = InMemoryArrowDatabase()
+        repository = PipelineRepository(database)
+        job = PipelineJob("daily", database=database)
+        with job:
+            _ = add_nullable.pod(source)
+        clean = json.loads(job._saved_text())["bindings"]["sources"]
+
+        def add_password(sources: dict[str, object]) -> None:
+            config = cast("dict[str, Any]", sources["input"])
+            config["dsn"] = f"postgresql://user:{SYNTHETIC_SECRET}@localhost:5432/mydb"
+
+        first = _publish_saved_document(repository, job, add_password)
+
+    # No server is reachable: the slot cannot be rebuilt and is retained as saved.
+    with patch("psycopg.connect", side_effect=OSError("no server")):
+        loaded = repository.load(first.name, database=database)
+    assert "input" not in loaded.sources
+
+    saved = json.loads(loaded._saved_text())["bindings"]["sources"]
+    assert SYNTHETIC_SECRET not in json.dumps(saved)
+    assert _identity(saved["input"]) == _identity(clean["input"])
+
+    second = repository.publish(loaded)
+    assert second.version == 2
+    assert (
+        SYNTHETIC_SECRET
+        not in repository.load(second.name, database=database)._saved_text()
+    )
+    assert repository.publish(loaded) == second
 
 
 def test_published_join_preserves_identity_of_downstream_job(tmp_path: Path) -> None:
