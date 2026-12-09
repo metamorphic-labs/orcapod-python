@@ -9,7 +9,7 @@ import sys
 import traceback
 from collections.abc import AsyncGenerator, Mapping
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -1595,7 +1595,7 @@ def _dependency(scope: str) -> dict[str, object]:
     return {"scope": scope, "node": "double", "via": [], "slot": None}
 
 
-def _locator_with(*scopes: str) -> dict[str, object]:
+def _locator_with(*scopes: str) -> dict[str, Any]:
     return {
         "database": {"type": "delta_table", "root_uri": "/data/root", "base_path": []},
         "job_name": ["job"],
@@ -1604,7 +1604,7 @@ def _locator_with(*scopes: str) -> dict[str, object]:
     }
 
 
-def _resave(locator: dict[str, object]) -> dict[str, object] | None:
+def _resave(locator: dict[str, Any]) -> dict[str, Any] | None:
     from orcapod.pipeline.stored_source import stored_node_config_for_resave
 
     with patch(
