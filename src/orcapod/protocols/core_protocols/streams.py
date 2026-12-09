@@ -381,7 +381,7 @@ class StreamWithOperationsProtocol(StreamProtocol, Protocol):
         ...
 
     def join(
-        self, other_stream: "StreamProtocol", label: str | None = None
+        self, other_stream: "StreamProtocol", *, label: str | None = None
     ) -> "StreamProtocol":
         """
         Join this stream with another stream.
@@ -413,7 +413,7 @@ class StreamWithOperationsProtocol(StreamProtocol, Protocol):
         ...
 
     def semi_join(
-        self, other_stream: "StreamProtocol", label: str | None = None
+        self, other_stream: "StreamProtocol", *, label: str | None = None
     ) -> "StreamProtocol":
         """
         Perform a semi-join with another stream.
@@ -511,6 +511,7 @@ class StreamWithOperationsProtocol(StreamProtocol, Protocol):
     def drop_nulls(
         self,
         columns: str | Collection[str] | None = None,
+        *,
         label: str | None = None,
     ) -> "StreamProtocol":
         """
@@ -549,6 +550,7 @@ class StreamWithOperationsProtocol(StreamProtocol, Protocol):
     def select_tag_columns(
         self,
         tag_columns: str | Collection[str],
+        *,
         strict: bool = True,
         label: str | None = None,
     ) -> "StreamProtocol":
@@ -561,6 +563,7 @@ class StreamWithOperationsProtocol(StreamProtocol, Protocol):
     def select_data_columns(
         self,
         data_columns: str | Collection[str],
+        *,
         strict: bool = True,
         label: str | None = None,
     ) -> "StreamProtocol":
@@ -573,6 +576,7 @@ class StreamWithOperationsProtocol(StreamProtocol, Protocol):
     def drop_tag_columns(
         self,
         tag_columns: str | Collection[str],
+        *,
         strict: bool = True,
         label: str | None = None,
     ) -> "StreamProtocol":
@@ -586,6 +590,7 @@ class StreamWithOperationsProtocol(StreamProtocol, Protocol):
     def drop_data_columns(
         self,
         data_columns: str | Collection[str],
+        *,
         strict: bool = True,
         label: str | None = None,
     ) -> "StreamProtocol":
@@ -634,6 +639,7 @@ class StreamWithOperationsProtocol(StreamProtocol, Protocol):
     def batch(
         self,
         batch_size: int = 0,
+        *,
         drop_partial_batch: bool = False,
         label: str | None = None,
     ) -> "StreamProtocol":

@@ -7,6 +7,9 @@ available on ArrowTableStream, ArrowTableSource, and all derived streams.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import cast
+
 import pyarrow as pa
 
 from orcapod.core.operators import MapTags
@@ -63,6 +66,13 @@ def _make_two_tag_stream() -> ArrowTableStream:
 
 
 class TestJoinConvenience:
+    def test_join_rejects_a_third_stream(self) -> None:
+        s1 = _make_stream("k", {"a": [1]}, ["x"])
+        s2 = _make_stream("k", {"b": [10]}, ["x"])
+        s3 = _make_stream("k", {"c": [100]}, ["x"])
+        with pytest.raises(TypeError, match="positional argument"):
+            s1.join(s2, s3)  # pyright: ignore[reportCallIssue]  # exercise runtime binding
+
     def test_join_returns_stream(self):
         s1 = _make_stream("k", {"a": [1, 2]}, ["x", "y"])
         s2 = _make_stream("k", {"b": [10, 20]}, ["x", "y"])
@@ -105,6 +115,13 @@ class TestJoinConvenience:
 
 
 class TestSemiJoinConvenience:
+    def test_semi_join_rejects_a_third_stream(self) -> None:
+        s1 = _make_stream("k", {"a": [1]}, ["x"])
+        s2 = _make_stream("k", {"b": [10]}, ["x"])
+        s3 = _make_stream("k", {"c": [100]}, ["x"])
+        with pytest.raises(TypeError, match="positional argument"):
+            s1.semi_join(s2, s3)  # pyright: ignore[reportCallIssue]  # exercise runtime binding
+
     def test_semi_join_filters_to_matching(self):
         s1 = _make_stream("k", {"a": [1, 2, 3]}, ["x", "y", "z"])
         s2 = _make_stream("k", {"b": [10, 20]}, ["x", "z"])
@@ -119,6 +136,70 @@ class TestSemiJoinConvenience:
         result = s1.semi_join(s2, label="my_semi")
         assert result.label == "my_semi"
         assert result.has_assigned_label
+
+
+@pytest.mark.parametrize(
+    ("method_name", "operands"),
+    [
+        ("batch", (2,)),
+        ("group_by", ("k",)),
+        ("drop_nulls", ("a",)),
+        ("select_tag_columns", ("k",)),
+        ("select_data_columns", ("a",)),
+        ("drop_tag_columns", ("k",)),
+        ("drop_data_columns", ("a",)),
+        ("pick", ("a", "key")),
+        ("index", ("a", 0)),
+    ],
+)
+def test_stream_operator_options_reject_extra_positional_arguments(
+    method_name: str, operands: tuple[str | int, ...]
+) -> None:
+    stream = _make_two_tag_stream()
+    method = cast("Callable[..., object]", getattr(stream, method_name))
+    with pytest.raises(TypeError, match="positional argument"):
+        method(*operands, "extra_column")
+
+
+def test_group_by_with_label() -> None:
+    stream = _make_two_tag_stream()
+    result = stream.group_by("k", member_order=["other"], label="grouped")
+    assert result.label == "grouped"
+    assert result.as_table()["a"].to_pylist() == [[1], [2]]
+
+
+def test_drop_nulls_with_label() -> None:
+    stream = _make_stream("k", {"a": [1, None]}, ["x", "y"])
+    result = stream.drop_nulls("a", label="non_null")
+    assert result.label == "non_null"
+    assert result.as_table()["a"].to_pylist() == [1]
+
+
+def test_select_and_drop_role_columns_with_keyword_options() -> None:
+    stream = _make_two_tag_stream()
+    data_stream = _make_stream("k", {"a": [1], "b": [2]}, ["x"])
+
+    selected_tags = stream.select_tag_columns(
+        ["k", "missing"], strict=False, label="selected_tags"
+    )
+    selected_data = data_stream.select_data_columns(
+        ["a", "missing"], strict=False, label="selected_data"
+    )
+    dropped_tags = stream.drop_tag_columns(
+        ["other", "missing"], strict=False, label="dropped_tags"
+    )
+    dropped_data = data_stream.drop_data_columns(
+        ["b", "missing"], strict=False, label="dropped_data"
+    )
+
+    assert selected_tags.label == "selected_tags"
+    assert selected_tags.keys()[0] == ("k",)
+    assert selected_data.label == "selected_data"
+    assert selected_data.keys()[1] == ("a",)
+    assert dropped_tags.label == "dropped_tags"
+    assert dropped_tags.keys()[0] == ("k",)
+    assert dropped_data.label == "dropped_data"
+    assert dropped_data.keys()[1] == ("a",)
 
 
 # ---------------------------------------------------------------------------
@@ -288,10 +369,11 @@ class TestBatchConvenience:
         assert table.num_rows == 2
 
     def test_batch_with_label(self):
-        s = _make_stream("k", {"a": [1, 2]}, ["x", "y"])
-        result = s.batch(batch_size=2, label="my_batch")
+        s = _make_stream("k", {"a": [1, 2, 3]}, ["x", "y", "z"])
+        result = s.batch(2, drop_partial_batch=True, label="my_batch")
         assert result.label == "my_batch"
         assert result.has_assigned_label
+        assert result.as_table().num_rows == 1
 
 
 # ---------------------------------------------------------------------------

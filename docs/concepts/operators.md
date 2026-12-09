@@ -1494,11 +1494,16 @@ method too; it is not recommended, because it can change the values it passes th
 warns at every call: see [PolarsFilter](#polarsfilter).
 
 ```python
-adults = subjects.join(measurements).filter(col("age") > 10)
+adults = subjects.join(measurements, label="with_measurements").filter(col("age") > 10)
 for tag, data in adults:
     print(tag.as_dict(), "->", data.as_dict())
 # {'subject_id': 'mouse_01'} -> {'weight': 25.3, 'age': 12}
 ```
+
+`join` takes one other stream. To join three streams, chain two calls, as in
+`first.join(second).join(third)`. Pass optional operator settings such as `label`
+and `strict` by keyword. For methods that take a collection of columns, pass the
+names together, as in `stream.select_data_columns(["age", "weight"], strict=True)`.
 
 !!! note
     The fluent `map_tags`, `map_data` and `map_columns` methods and the `MapTags`, `MapData`

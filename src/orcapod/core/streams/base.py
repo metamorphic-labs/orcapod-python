@@ -930,7 +930,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         return None
 
     def join(
-        self, other_stream: StreamProtocol, label: str | None = None
+        self, other_stream: StreamProtocol, *, label: str | None = None
     ) -> StreamBase:
         """
         Joins this stream with another stream, returning a new stream that contains
@@ -966,6 +966,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
     def semi_join(
         self,
         other_stream: StreamProtocol,
+        *,
         label: str | None = None,
     ) -> StreamBase:
         """
@@ -1120,12 +1121,13 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
     def batch(
         self,
         batch_size: int = 0,
+        *,
         drop_partial_batch: bool = False,
         label: str | None = None,
     ) -> StreamBase:
         """
-        Batch stream into fixed-size chunks, each of size batch_size.
-        If drop_last is True, any remaining elements that don't fit into a full batch will be dropped.
+        Batch the stream into fixed-size chunks of ``batch_size`` rows.
+        Drop any final incomplete batch when ``drop_partial_batch`` is true.
         """
         from orcapod.core.operators import Batch
 
@@ -1163,8 +1165,8 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
     def group_by(
         self,
         by: str | Collection[str],
-        label: str | None = None,
         *,
+        label: str | None = None,
         member_order: str | Sequence[str] | None = None,
     ) -> StreamBase:
         """Reduce rows sharing a key into one row per group.
@@ -1267,6 +1269,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
     def drop_nulls(
         self,
         columns: str | Collection[str] | None = None,
+        *,
         label: str | None = None,
     ) -> StreamBase:
         """Keep the rows where every named column is non-null; narrow those columns to ``T``.
@@ -1373,6 +1376,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
     def select_tag_columns(
         self,
         tag_columns: str | Collection[str],
+        *,
         strict: bool = True,
         label: str | None = None,
     ) -> StreamBase:
@@ -1387,6 +1391,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
     def select_data_columns(
         self,
         data_columns: str | Collection[str],
+        *,
         strict: bool = True,
         label: str | None = None,
     ) -> StreamBase:
@@ -1401,6 +1406,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
     def drop_tag_columns(
         self,
         tag_columns: str | Collection[str],
+        *,
         strict: bool = True,
         label: str | None = None,
     ) -> StreamBase:
@@ -1411,6 +1417,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
     def drop_data_columns(
         self,
         data_columns: str | Collection[str],
+        *,
         strict: bool = True,
         label: str | None = None,
     ) -> StreamBase:
@@ -1491,6 +1498,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         self,
         column: str,
         key: str,
+        *,
         out: str | None = None,
         fail_on_miss: bool = True,
         label: str | None = None,
@@ -1519,6 +1527,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         self,
         column: str,
         i: int,
+        *,
         out: str | None = None,
         fail_on_miss: bool = True,
         label: str | None = None,
