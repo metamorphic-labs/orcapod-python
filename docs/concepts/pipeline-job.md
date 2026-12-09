@@ -894,8 +894,10 @@ secrets and rows out of that configuration. The read-only view opens a source un
 reader's own access and bypasses source caches when you look up its slot. Listing the
 available readers or unavailable entries checks every slot. Reading stored function
 results opens no configured sources. A source that cannot be rebuilt, such as an
-in-memory source, has a reason in `published_sources.unavailable`. Operators appear in the graph
-for lineage. Both repository load modes report their results as unavailable.
+in-memory source, has a reason in `published_sources.unavailable`. Operators appear in
+the read-only view's graph for lineage, with their results reported as unavailable. A
+full repository load (`read_only=False`) restores operators and source caches as
+loading the saved job file does.
 To read function results from a saved separate result database, pass
 `result_database=` or load from a keyed SpiralDB
 repository whose database matches the saved result binding.
