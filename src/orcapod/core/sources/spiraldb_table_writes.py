@@ -24,6 +24,7 @@ def require_primary_key(schema: pa.Schema, key: Sequence[str]) -> None:
     if not key:
         raise InputValidationError("primary_key must contain at least one column")
     _require_unique_names(key)
+    _require_unique_names(schema.names)
     for name in key:
         if name not in schema.names:
             raise InputValidationError(f"primary key column {name!r} is missing")

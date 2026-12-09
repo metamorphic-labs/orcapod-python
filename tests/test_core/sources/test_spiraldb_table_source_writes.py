@@ -81,6 +81,20 @@ def _read(**kwargs: Any) -> SpiralDBTableSource:
     return SpiralDBTableSource(_PROJECT, _NAME, **kwargs)
 
 
+def test_create_rejects_duplicate_declared_key_fields(spiral: None):
+    field = _SCHEMA.field("family")
+    schema = _SCHEMA.append(field)
+    rows = _rows(_FIRST).append_column(field, pa.array(["base"], field.type))
+
+    with pytest.raises(
+        InputValidationError, match=r"duplicate column names: \['family'\]"
+    ):
+        _create(rows, schema=schema)
+
+    with pytest.raises(KeyError):
+        fake.ExternalProject(_PROJECT).table(f"default.{_NAME}")
+
+
 @pytest.mark.parametrize("key", [_KEY, _KEY[::-1]])
 def test_create_persists_ordered_keys_and_schema(spiral: None, key: tuple[str, ...]):
     with _create(_rows(_FIRST, _SECOND), key=key) as source, _read() as reopened:
@@ -381,15 +395,46 @@ def test_create_reports_unknown_table_id_after_lost_response(
     assert "verify" in note and "drop" in note
 
 
+def test_create_rolls_back_after_interrupted_seed_append(
+    spiral: None, monkeypatch: pytest.MonkeyPatch
+):
+    append = fake.FakeKeyedTable.append
+    interrupted = KeyboardInterrupt("seed append interrupted")
+    created_ids: list[str] = []
+
+    def commit_then_interrupt(
+        table: fake.FakeKeyedTable, rows: pa.Table
+    ) -> fake.FakeKeyedTable:
+        created_ids.append(append(table, rows).resource_id)
+        raise interrupted
+
+    monkeypatch.setattr(fake.FakeKeyedTable, "append", commit_then_interrupt)
+    with pytest.raises(KeyboardInterrupt, match="seed append interrupted") as caught:
+        _create()
+
+    assert caught.value is interrupted
+    (created_id,) = created_ids
+    note = " ".join(interrupted.__notes__)
+    assert "Rolled back creation" in note
+    assert f"{_PROJECT}/default/{_NAME}" in note
+    assert created_id in note
+    with pytest.raises(KeyError):
+        fake.ExternalProject(_PROJECT).table(f"default.{_NAME}")
+
+
+@pytest.mark.parametrize("seed_error", [fake.SpiralError, KeyboardInterrupt])
 @pytest.mark.parametrize(
     "replaced", [False, True], ids=["drop-refused", "table-replaced"]
 )
 def test_create_reports_failed_rollback_without_dropping_a_replacement(
-    spiral: None, monkeypatch: pytest.MonkeyPatch, replaced: bool
+    spiral: None,
+    monkeypatch: pytest.MonkeyPatch,
+    replaced: bool,
+    seed_error: type[BaseException],
 ):
     project = fake.ExternalProject(_PROJECT)
     identifier = f"default.{_NAME}"
-    denied = fake.SpiralError("seed refused by store")
+    denied = seed_error("seed failed")
     created_ids: list[str] = []
 
     def refuse(table: fake.FakeKeyedTable, rows: pa.Table) -> fake.FakeKeyedTable:
@@ -408,7 +453,7 @@ def test_create_reports_failed_rollback_without_dropping_a_replacement(
 
     monkeypatch.setattr(fake.FakeKeyedTable, "append", refuse)
     monkeypatch.setattr(keyed, "_http_drop_keyed_table", refuse_drop)
-    with pytest.raises(fake.SpiralError, match="seed refused") as caught:
+    with pytest.raises(seed_error, match="seed failed") as caught:
         _create()
     assert caught.value is denied
     (created_id,) = created_ids
@@ -457,6 +502,35 @@ def test_failed_registry_bootstrap_names_the_table_and_blocks_adoption(
         _create(name="later_grid")
     with pytest.raises(KeyError):
         project.table("default.later_grid")
+
+
+def test_create_preserves_table_after_interrupted_registry_publication(
+    spiral: None, monkeypatch: pytest.MonkeyPatch
+):
+    append = fake.FakeKeyedTable.append
+    interrupted = KeyboardInterrupt("schema publication interrupted")
+
+    def commit_then_interrupt(
+        table: fake.FakeKeyedTable, rows: pa.Table
+    ) -> fake.FakeKeyedTable:
+        written = append(table, rows)
+        if "rows_digest" in rows.column_names:
+            raise interrupted
+        return written
+
+    monkeypatch.setattr(fake.FakeKeyedTable, "append", commit_then_interrupt)
+    with pytest.raises(
+        KeyboardInterrupt, match="schema publication interrupted"
+    ) as caught:
+        _create()
+
+    assert caught.value is interrupted
+    with _read() as seeded:
+        note = " ".join(interrupted.__notes__)
+        assert f"{_PROJECT}/default/{_NAME}" in note
+        assert seeded.table_id in note
+        assert "verify which writes committed" in note
+        assert seeded.as_table().num_rows == 1
 
 
 def test_asof_before_the_seed_retains_the_existing_schema_check(spiral: None):

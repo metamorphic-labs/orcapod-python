@@ -687,8 +687,11 @@ On later runs, open the table with the ordinary `SpiralDBTableSource` constructo
 `insert()` returns the number of new rows and skips rows the table already holds
 with identical contents. A different value for an existing key rejects the whole
 batch. Each batch must match the table's column names, Arrow types and nullability.
-For a historical table with a `date64` key, pass midnight values. Conflict
-checks match any stored key on the same calendar day.
+For a table with a `date64` key, pass midnight values. The conflict check scans
+key columns for the same prefix and calendar day of the first `date64` key
+column. It reads payload columns only for matching full keys. For a composite
+key, the prefix comprises the columns before that date column. Even a single-row
+retry may scan many keys on a busy day for that prefix.
 Serialize writers to the same table across processes and clients. During creation,
 serialize writes to the dataset's schema registry as well.
 

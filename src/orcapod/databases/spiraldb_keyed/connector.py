@@ -835,7 +835,9 @@ def _http_drop_keyed_table(url: str, token: str) -> None:
         pass
 
 
-def note_source_create_recovery(exc: Exception, address: str, table_id: str) -> None:
+def note_source_create_recovery(
+    exc: BaseException, address: str, table_id: str
+) -> None:
     """Identify the created table and explain how to recover an interrupted create."""
     exc.add_note(
         f"SpiralDB created {address} with table ID {table_id}. "
@@ -2016,10 +2018,10 @@ class SpiralDBKeyedConnector:
                 written = table.append(rows)
                 physical: pa.Schema = written.schema()
             recorded = schema_table.schema_in_storage_order(rows.schema, physical)
-        except Exception as exc:
+        except BaseException as exc:
             try:
                 self._rollback_source_create(table_name, table_id)
-            except Exception as rollback:
+            except BaseException as rollback:
                 exc.add_note(f"Rollback failed: {rollback}")
                 note_source_create_recovery(exc, self._qualified(table_name), table_id)
             else:
@@ -2055,7 +2057,7 @@ class SpiralDBKeyedConnector:
                 _ = registry.append(
                     pa.Table.from_pylist(values, schema=schema_table.ROW_SCHEMA)
                 )
-        except Exception as exc:
+        except BaseException as exc:
             note_source_create_recovery(exc, self._qualified(table_name), table_id)
             raise
         return table_id

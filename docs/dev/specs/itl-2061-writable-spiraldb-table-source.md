@@ -129,9 +129,9 @@ copies, provenance and system columns are added on read.
      stored primary key, collapsing identical duplicates and refusing conflicting
      duplicates. Use the existing full-key `scan_keys` helper to fetch existing
      rows with all compared columns in one multi-range scan, or bounded batches of
-     ranges for larger inputs. The reads request only rows whose keys appear in
-     the batch. Skip identical rows, refuse the whole insert if any matched row
-     differs, and send the remaining rows in one SDK append. Compare Arrow values
+     ranges for larger inputs. These point reads request only rows whose keys
+     match incoming full keys. Skip identical rows, refuse the whole insert if
+     any matched row differs, and send the remaining rows in one SDK append. Compare Arrow values
      without Python or Polars conversion that could lose precision. Exact typed
      content includes timestamp precision and floating-point bits, including NaN
      payloads and signed zero. Use the stored primary key and refuse `date64`
@@ -151,6 +151,11 @@ copies, provenance and system columns are added on read.
      After an ambiguous append failure, a retry reopens the latest snapshot and
      compares again. It may find rows already committed.
    - **Decided** — Point lookups with the single-writer requirement as recommended.
+     The conflict check scans key columns for the same prefix and calendar day
+     of the first `date64` key column. It reads payload columns only for
+     matching full keys. For a composite key, the prefix comprises the columns
+     before that date column. Even a single-row retry may scan many keys on a
+     busy day for that prefix.
 
 5. **Which source instances may insert?**
    - **Allow ordinary unrestricted sources.** Refuse a source with a nonempty
