@@ -62,7 +62,7 @@ def _rows() -> pa.Table:
 
 @pytest.fixture
 def sdk_project() -> Any:  # pyright: ignore[reportExplicitAny]  # spiral-sdk's Project
-    import spiral
+    import spiral  # pyright: ignore[reportMissingImports]  # spiral is an optional extra
 
     return spiral.Client().project(_PROJECT)
 

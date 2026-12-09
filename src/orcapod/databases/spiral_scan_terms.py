@@ -33,7 +33,7 @@ from orcapod.types.condition import (
 if TYPE_CHECKING:
     from datetime import datetime
 
-    import spiral as sp
+    import spiral as sp  # pyright: ignore[reportMissingImports]  # spiral is an optional extra
 else:
     from orcapod.utils.lazy_module import LazyModule
 

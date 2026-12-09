@@ -1,7 +1,7 @@
 """Probe 1b: remaining name characters, root listing, the SDK path check's origin."""
 
 import pyarrow as pa
-from spiral.services.catalog.wire import (
+from spiral.services.catalog.wire import (  # pyright: ignore[reportMissingImports]  # a probe script; spiral is an optional extra
     CatalogListNamespaceRequest,
     CatalogNamespaceParent,
     CatalogEmpty,

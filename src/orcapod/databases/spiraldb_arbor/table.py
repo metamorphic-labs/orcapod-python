@@ -33,7 +33,7 @@ from orcapod.errors import SpiralDBArborSchemaError
 from orcapod.types import Condition
 
 if TYPE_CHECKING:
-    import spiral as sp
+    import spiral as sp  # pyright: ignore[reportMissingImports]  # spiral is an optional extra
 else:
     from orcapod.utils.lazy_module import LazyModule
 

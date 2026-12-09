@@ -3,7 +3,7 @@ report every arbor_study_* name left at the project root (dropping none it did n
 
 import json
 
-from spiral.services.catalog.wire import (
+from spiral.services.catalog.wire import (  # pyright: ignore[reportMissingImports]  # a probe script; spiral is an optional extra
     CatalogEmpty,
     CatalogListNamespaceRequest,
     CatalogNamespaceParent,

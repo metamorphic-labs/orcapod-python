@@ -10,7 +10,7 @@ from collections.abc import Callable
 from typing import Any
 
 import pyarrow as pa
-import spiral as sp
+import spiral as sp  # pyright: ignore[reportMissingImports]  # a probe script; spiral is an optional extra
 from common import client, create, project, stamp, try_  # pyright: ignore[reportImplicitRelativeImport]  # a sibling script
 
 c = client()

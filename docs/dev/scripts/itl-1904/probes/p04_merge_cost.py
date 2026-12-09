@@ -11,7 +11,7 @@ import resource
 import sys
 import time
 import pyarrow as pa
-import spiral
+import spiral  # pyright: ignore[reportMissingImports]  # a probe script; spiral is an optional extra
 from common import client, project, record_created, stamp  # pyright: ignore[reportImplicitRelativeImport]  # a sibling script
 
 c = client()

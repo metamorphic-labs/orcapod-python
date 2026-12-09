@@ -31,7 +31,7 @@ from orcapod.databases.spiraldb_keyed.connector import (
 from orcapod.errors import SpiralDBArborTableNotFoundError
 
 if TYPE_CHECKING:
-    import spiral as sp
+    import spiral as sp  # pyright: ignore[reportMissingImports]  # spiral is an optional extra
 else:
     from orcapod.utils.lazy_module import LazyModule
 

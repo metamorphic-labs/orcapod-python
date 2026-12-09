@@ -10,7 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-import spiral
+import spiral  # pyright: ignore[reportMissingImports]  # a probe script; spiral is an optional extra
 
 # The throwaway project every probe writes to; required, never a default.
 PROJECT = os.environ["ARBOR_PROBE_PROJECT"]

@@ -1,8 +1,8 @@
 """Probe 1: basic create/publish/read, path grammar and its limits, root listing."""
 
 import pyarrow as pa
-import spiral
-from spiral.services.catalog.wire import (
+import spiral  # pyright: ignore[reportMissingImports]  # a probe script; spiral is an optional extra
+from spiral.services.catalog.wire import (  # pyright: ignore[reportMissingImports]  # a probe script; spiral is an optional extra
     CatalogListNamespaceRequest,
     CatalogNamespaceParent,
     CatalogEmpty,
