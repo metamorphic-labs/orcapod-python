@@ -102,22 +102,24 @@ def stored_binding_dependencies(
         if key in seen:
             continue
         seen.add(key)
-        if (
-            isinstance(current, DerivedSource)
-            and (origin := current.stored_result_origin) is not None
-        ):
-            scope = stored_node_job_scope(origin)
-            producer = (
-                None
-                if scope is None
-                else StoredBindingDependency(scope, origin.label, via)
-            )
-            if producer is not None:
-                dependencies[producer] = None
+        if isinstance(current, DerivedSource):
+            origin = current.stored_result_origin
+            if origin is not None:
+                scope = stored_node_job_scope(origin)
+                producer = (
+                    None
+                    if scope is None
+                    else StoredBindingDependency(scope, origin.label, via)
+                )
+                if producer is not None:
+                    dependencies[producer] = None
+            # Recorded even where the origin cannot be walked: a read-only view's
+            # result source holds only its saved graph's record.
             for saved in current.stored_binding_dependencies:
                 dependencies[replace(saved, via=via + saved.via)] = None
-            pending.append((origin, via, producer))
-            continue
+            if origin is not None:
+                pending.append((origin, via, producer))
+                continue
         if isinstance(current, SourceJobNode):
             if producer is not None:
                 dependencies[replace(producer, via=via, slot=current.name)] = None
