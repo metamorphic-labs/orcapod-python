@@ -326,6 +326,31 @@ def test_pipeline_job_docs_explain_node_label_lookup() -> None:
     assert "`AttributeError` unless the label collides" in read_only
 
 
+@pytest.mark.parametrize(
+    ("page", "section_heading"),
+    [
+        (
+            "docs/concepts/function-pods.md",
+            "## `PipelineJob` -- database-backed, cached execution",
+        ),
+        ("docs/tutorial/05-pipeline-job.md", "## Key points"),
+    ],
+)
+def test_job_result_access_explains_exact_label_lookup(
+    page: str, section_heading: str
+) -> None:
+    """Keep the exact-label fallback next to the attribute access guidance."""
+    text = (REPO_ROOT / page).read_text(encoding="utf-8")
+    section = text.split(f"{section_heading}\n", 1)[1].split("\n## ", 1)[0]
+    section = " ".join(section.split())
+
+    assert "existing job members take precedence" in section.lower()
+    assert "`job.nodes[label]` for exact lookup" in section
+    assert "colliding or non-identifier labels" in section
+    assert '`job.nodes["run"]`' in section
+    assert "`job.run` is the method" in section
+
+
 @pytest.mark.parametrize("page", DOC_PAGES)
 def test_doc_page_samples_run(page: str, tmp_path: Path):
     """Every python sample on the page runs and prints what the page shows.

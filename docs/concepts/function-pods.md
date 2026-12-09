@@ -464,6 +464,9 @@ database. Each recorded step becomes a node, available afterwards by its label, 
 (pass `label=` when you apply the pod, otherwise the function's name is used; a source is
 listed under its `source_id`). A node is a
 stream, so `as_table()`, `iter_data()` and `output_schema()` all work on it.
+Existing job members take precedence, so use `job.nodes[label]` for exact lookup of colliding
+or non-identifier labels (for example, `job.nodes["run"]` retrieves the node labeled `run`
+because `job.run` is the method).
 
 A job node shows the current run. `node.as_source()` reads the most recent readable
 stored result for each input lineage. After `job.run()`, a function node returns exactly the rows

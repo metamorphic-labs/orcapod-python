@@ -278,6 +278,9 @@ Sort them whenever the order matters, as the samples here do.
 
 - `PipelineJob(name=..., database=...)`, a `with` block to record, `job.run()` to execute.
 - Give pods a `label` and read results by attribute after `run()`, for example `job.rates`.
+  Existing job members take precedence, so use `job.nodes[label]` for exact lookup of colliding
+  or non-identifier labels (for example, `job.nodes["run"]` retrieves the node labeled `run`
+  because `job.run` is the method).
 - Results are stored per function and per input values. A second run over the same
   database computes only what is missing.
 - `InMemoryArrowDatabase` for trying things out; `DeltaTableDatabase("directory")` to keep
