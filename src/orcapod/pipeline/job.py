@@ -57,7 +57,7 @@ from orcapod.pipeline.node_run import (
     clear_run_rows,
     database_write_scope,
     plan_run,
-    record_committed_runs,
+    prepare_committed_runs,
 )
 from orcapod.pipeline.observer_losses import RunLosses
 from orcapod.pipeline.pod_invocation import OperatorInvocation
@@ -2195,8 +2195,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
     ) -> RunSummary:
         """Commit the run's last writes, mark the job as run and keep its summary.
 
-        A failed commit clears the nodes the run ran (they hold no completed run);
-        the nodes it held keep the rows of their earlier run.
+        A failed commit or publication clears the nodes the run ran (they hold no
+        completed run). The nodes it held keep the rows of their earlier run.
 
         Args:
             prepared: The run, from ``_prepare_run``.
@@ -2215,6 +2215,38 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             OrcapodDatabaseReadError: As for ``run``.
             OrcapodDatabaseWriteError: As for ``run``.
         """
+        try:
+            committed_nodes = () if load_only else plan.to_run
+            # Load-only runs and runs that ran no node touch no database (ITL-1095).
+            if committed_nodes:
+                self._flush_run(prepared)
+            summary = RunSummary(
+                "/".join(self._name),
+                run_node_summaries(prepared.exec_dag, counter, held=plan.held_counts),
+                load_only=load_only,
+                unchecked_sources=unchecked_sources,
+                ran_nothing=not plan.to_run,
+                restricted_sources=restrictions_in_force(prepared.exec_dag.nodes()),
+                asynchronous=asynchronous,
+                lost_observer_events=lost_observer_events,
+            )
+            publication = prepare_committed_runs(committed_nodes)
+            publication.stage(
+                self,
+                _has_run=True,
+                _last_run_finished=True,
+                _saved_run=None if committed_nodes else self._saved_run,
+                _run_id=prepared.run_id,
+                _last_run=summary,
+            )
+            publication.publish()
+        except BaseException:
+            clear_run_rows(plan.to_run)
+            raise
+        return summary
+
+    def _flush_run(self, prepared: "_PreparedRun") -> None:
+        """Flush the run's writes and retain any unfinished attachment flushes."""
         pipeline_db = prepared.pipeline_db
         result_db = prepared.result_db
         # Flush databases. Every view of the database shares one set of pending
@@ -2227,29 +2259,25 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         database = pipeline_db
         additional: dict[int, ArrowDatabaseProtocol] = {}
         try:
-            if not load_only and plan.to_run:
-                # A load-only run writes nothing and commits nothing, and a run that
-                # ran no node touches no database (ITL-1095).
-                # Pending results gate the pipeline records that name them (ITL-1412),
-                # across databases too, so no order of these flushes publishes a record
-                # before its result.
-                additional = self._additional_flushes(prepared)
+            # Pending results gate the pipeline records that name them (ITL-1412),
+            # across databases too, so no order of these flushes publishes a record
+            # before its result.
+            additional = self._additional_flushes(prepared)
+            self._flush_owned(database, prepared.writes)
+            database = result_db
+            self._flush_owned(database, prepared.writes)
+            if self._result_database is not None:
+                # A separate result database (ITL-1408): records the result flush
+                # just released are still queued in the pipeline database.
+                database = pipeline_db
                 self._flush_owned(database, prepared.writes)
-                database = result_db
-                self._flush_owned(database, prepared.writes)
-                if self._result_database is not None:
-                    # A separate result database (ITL-1408): records the result flush
-                    # just released are still queued in the pipeline database.
-                    database = pipeline_db
-                    self._flush_owned(database, prepared.writes)
-                # Node writes can target their own database objects (ITL-1383).
-                for queue in tuple(additional):
-                    database = additional.pop(queue)
-                    self._flush_attachment(queue, database, prepared.writes)
+            # Node writes can target their own database objects (ITL-1383).
+            for queue in tuple(additional):
+                database = additional.pop(queue)
+                self._flush_attachment(queue, database, prepared.writes)
         except BaseException as exc:
             for queue, attachment in additional.items():
                 self._retain_attachment_flush(queue, attachment, prepared.writes)
-            clear_run_rows(plan.to_run)
             if not isinstance(exc, Exception):
                 # Propagate an interruption with the unfinished flushes retained.
                 raise
@@ -2262,25 +2290,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             )
             flush_error.add_note(pending_note)
             raise flush_error from exc
-
-        # Mutate self in place.
-        self._has_run = True
-        self._last_run_finished = True
-        if not load_only and plan.to_run:
-            record_committed_runs(plan.to_run)
-            self._saved_run = None
-        self._run_id = prepared.run_id
-        self._last_run = RunSummary(
-            "/".join(self._name),
-            run_node_summaries(prepared.exec_dag, counter, held=plan.held_counts),
-            load_only=load_only,
-            unchecked_sources=unchecked_sources,
-            ran_nothing=not plan.to_run,
-            restricted_sources=restrictions_in_force(prepared.exec_dag.nodes()),
-            asynchronous=asynchronous,
-            lost_observer_events=lost_observer_events,
-        )
-        return self._last_run
 
     def __repr__(self) -> str:
         n_sources = len(self._sources)
