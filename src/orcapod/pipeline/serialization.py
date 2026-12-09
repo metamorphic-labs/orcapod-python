@@ -1805,7 +1805,9 @@ def serialize_arrow_schema(
         "nullable": [field.name for field in schema if field.nullable],
     }
     try:
-        restored = deserialize_arrow_schema(entry, type_converter)
+        restored = _restore_arrow_schema(
+            entry, type_converter, rebuild_structural=False
+        )
     except ValueError as exc:
         raise ValueError(f"The schema cannot be saved: {exc}") from exc
     for field, restored_field in zip(schema, restored):
@@ -1897,6 +1899,13 @@ def deserialize_arrow_schema(
             ``nullable``, a list of distinct column names), or a saved type cannot
             be parsed. The message says what is wrong, naming the column.
     """
+    return _restore_arrow_schema(entry, type_converter, rebuild_structural=True)
+
+
+def _restore_arrow_schema(
+    entry: object, type_converter: Any | None, *, rebuild_structural: bool
+) -> pa.Schema:
+    """Read a standalone schema, with structural reconstruction enabled for loads."""
     import pyarrow as pa
 
     columns, nullable = _saved_arrow_schema_parts(entry)
@@ -1904,7 +1913,7 @@ def deserialize_arrow_schema(
     for name, type_str in columns.items():
         try:
             arrow_type = parse_arrow_type_string(
-                type_str, type_converter, rebuild_structural=True
+                type_str, type_converter, rebuild_structural=rebuild_structural
             )
         except LogicalTypeIdentifierError as exc:
             raise exc.for_column(name) from exc
@@ -2164,9 +2173,12 @@ def _resolve_saved_logical_type(
             "under the current version and save it again."
         )
     if rebuild_structural and category == STRUCTURAL_CATEGORY:
-        return StructuralLogicalTypeFactory().resolve_from_record(
+        candidate = StructuralLogicalTypeFactory().build_from_record(
             name, fields, type_converter
         )
+        require_readable(candidate, metadata)
+        type_converter.register_logical_type(candidate)
+        return candidate
     if (
         rebuild_structural
         and category in (DATACLASS_CATEGORY, PYDANTIC_CATEGORY)

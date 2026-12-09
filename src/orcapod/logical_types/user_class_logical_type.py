@@ -381,17 +381,17 @@ class UserClassLogicalTypeFactory:
                 Orcapod 0.3), the record is invalid, the class found is defined with
                 other fields, or its storage type differs from the stored one.
         """
-        lt = self.resolve_from_record(arrow_extension_name, metadata, converter)
+        lt = self.build_from_record(arrow_extension_name, metadata, converter)
         _check_storage(lt, storage_type, metadata["identity"])
         return lt
 
-    def resolve_from_record(
+    def build_from_record(
         self,
         arrow_extension_name: str,
         metadata: dict[str, Any],
         converter: TypeConverterProtocol,
     ) -> UserClassLogicalType:
-        """Resolve and register the class described by a stored logical identifier.
+        """Build the logical type described by a stored record without registering it.
 
         Args:
             arrow_extension_name: The stored identity string.
@@ -426,13 +426,7 @@ class UserClassLogicalTypeFactory:
             cls = class_for_record(record, converter)
         except (TypeError, ValueError) as exc:
             raise TypeIdentityError(str(exc)) from exc
-        _ = converter.register_python_class(cls)
-        lt = converter.get_logical_type_for_python_type(cls)
-        if not isinstance(lt, UserClassLogicalType):
-            raise TypeIdentityError(
-                f"{uci.class_path(cls)} is not registered as a user class."
-            )
-        return lt
+        return self.create_for_python_type(cls, converter)
 
 
 def _check_storage(

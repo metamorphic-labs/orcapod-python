@@ -22,12 +22,84 @@ from orcapod.logical_types.canonical_form import (
     EXTENSION_METADATA_KEY,
     storage_form_field,
 )
-from orcapod.logical_types.identifier import arrow_type_identifier
+from orcapod.logical_types.identifier import (
+    LogicalTypeIdentifierError,
+    arrow_type_identifier,
+)
 from orcapod.pipeline import Pipeline
 from orcapod.pipeline.job import PipelineJob
-from orcapod.pipeline.serialization import PIPELINE_FORMAT_VERSION
+from orcapod.pipeline.serialization import (
+    PIPELINE_FORMAT_VERSION,
+    deserialize_arrow_schema,
+    serialize_arrow_schema,
+)
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.types import Schema
+
+
+@pytest.fixture
+def structural_schema() -> tuple[pa.Schema, pa.ExtensionType, UniversalTypeConverter]:
+    """Return a live structural schema and the converter that knows its type."""
+
+    @orcapod.dataclass
+    class Payload:
+        count: int
+
+    converter = create_registry().get_context().type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    extension = converter.register_python_class(Payload)
+    assert isinstance(extension, pa.ExtensionType)
+    return pa.schema([("payload", extension)]), extension, converter
+
+
+def test_standalone_schema_save_does_not_register_structural_type(
+    structural_schema,
+) -> None:
+    """A live extension alone does not populate the save context."""
+    schema, extension, _ = structural_schema
+    converter = create_registry().get_context().type_converter
+    assert (
+        converter.get_logical_type_by_arrow_extension_name(extension.extension_name)
+        is None
+    )
+
+    with pytest.raises(
+        ValueError, match="The schema cannot be saved: Column 'payload'"
+    ):
+        serialize_arrow_schema(schema, converter)
+
+    assert (
+        converter.get_logical_type_by_arrow_extension_name(extension.extension_name)
+        is None
+    )
+
+
+def test_rejected_saved_structural_identifier_leaves_no_binding(
+    structural_schema,
+) -> None:
+    """The reader publishes a structural binding only for a readable identifier."""
+    schema, extension, writer_converter = structural_schema
+    identifier = arrow_type_identifier(extension)
+    valid = serialize_arrow_schema(schema, writer_converter)
+    incompatible = json.loads(identifier.metadata)
+    incompatible["value_hash"] = "semantic"
+    metadata = json.dumps(incompatible).encode()
+    invalid = {
+        **valid,
+        "columns": {"payload": f"extension<{identifier.name};{metadata.hex()}>"},
+    }
+    converter = create_registry().get_context().type_converter
+    assert converter.get_logical_type_by_arrow_extension_name(identifier.name) is None
+
+    with pytest.raises(LogicalTypeIdentifierError, match="Column 'payload'"):
+        deserialize_arrow_schema(invalid, converter)
+
+    assert converter.get_logical_type_by_arrow_extension_name(identifier.name) is None
+    restored = deserialize_arrow_schema(valid, converter)
+    assert restored.equals(schema, check_metadata=True)
+    assert (
+        converter.get_logical_type_by_arrow_extension_name(identifier.name) is not None
+    )
 
 
 @pytest.mark.parametrize("placement", ["struct", "top_level", "list"])
