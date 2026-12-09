@@ -436,6 +436,7 @@ def _polling_source(column: str) -> PollingSource[int]:
     return PollingSource(
         _CategoricalImpl(column),
         tag_columns=["b", "a"],
+        tag_only_columns=True,
         record_id_columns="b",
         polling_config=PollingConfig(duration=0.01),
     )

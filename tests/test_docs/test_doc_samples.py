@@ -313,6 +313,44 @@ def test_discovery_sample_uses_multiple_tags_and_outputs() -> None:
         assert len(values.elts) >= 2
 
 
+def test_pipeline_job_docs_explain_node_label_lookup() -> None:
+    page = (REPO_ROOT / "docs/concepts/pipeline-job.md").read_text(encoding="utf-8")
+    normalized_page = " ".join(page.split())
+    assert "Python normalizes identifiers to NFKC" in normalized_page
+    assert "`job.K` looks up `K`" in normalized_page
+    assert '`job.nodes["K"]` looks up the exact string' in normalized_page
+
+    read_only = normalized_page.split("## Inspecting a saved job as sources", 1)[1]
+    read_only = read_only.split("## The database", 1)[0]
+    assert "`view.nodes[label]` for exact-string lookup" in read_only
+    assert "`AttributeError` unless the label collides" in read_only
+
+
+@pytest.mark.parametrize(
+    ("page", "section_heading"),
+    [
+        (
+            "docs/concepts/function-pods.md",
+            "## `PipelineJob` -- database-backed, cached execution",
+        ),
+        ("docs/tutorial/05-pipeline-job.md", "## Key points"),
+    ],
+)
+def test_job_result_access_explains_exact_label_lookup(
+    page: str, section_heading: str
+) -> None:
+    """Keep the exact-label fallback next to the attribute access guidance."""
+    text = (REPO_ROOT / page).read_text(encoding="utf-8")
+    section = text.split(f"{section_heading}\n", 1)[1].split("\n## ", 1)[0]
+    section = " ".join(section.split())
+
+    assert "existing job members take precedence" in section.lower()
+    assert "`job.nodes[label]` for exact lookup" in section
+    assert "colliding or non-identifier labels" in section
+    assert '`job.nodes["run"]`' in section
+    assert "`job.run` is the method" in section
+
+
 @pytest.mark.parametrize("page", DOC_PAGES)
 def test_doc_page_samples_run(page: str, tmp_path: Path):
     """Every python sample on the page runs and prints what the page shows.
