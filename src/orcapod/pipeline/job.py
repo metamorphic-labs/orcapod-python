@@ -2582,11 +2582,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     for new, old in zip(upstreams, node.upstreams, strict=True)
                 ):
                     if isinstance(node, LoadedSideEffectJobNode):
-                        # JobNode's type alias predates side-effect job nodes.
-                        node = cast(
-                            "JobNode",
-                            LoadedSideEffectJobNode(node._descriptor, upstreams[0]),  # pyright: ignore[reportPrivateUsage]  # keep the saved side-effect descriptor
-                        )
+                        rewired = LoadedSideEffectJobNode(
+                            node._descriptor, upstreams[0]
+                        )  # pyright: ignore[reportPrivateUsage]  # keep the saved side-effect descriptor
+                        node = cast("JobNode", rewired)  # pyright: ignore[reportInvalidCast]  # JobNode predates side-effect job nodes
                     else:
                         node.upstreams = upstreams
                 identity = _template_step_identity(node)
