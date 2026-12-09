@@ -600,11 +600,13 @@ SAVED_CREDENTIAL_REASON = (
 def refuse_saved_credentials(config: Any) -> None:
     """Refuse a saved source config that carries a connection credential.
 
-    Every `dsn` entry at any depth (a source's own, a connector's, a nested
-    source's) is checked with ``dsn_may_hold_secret``, and every
-    `storage_options` mapping (a cached source's Delta cache database) for a
-    credential option the Delta save policy omits, before anything connects.
-    Credential-free storage options, such as a region, are kept.
+    At any depth, the `dsn` of a PostgreSQL connection config (a PostgreSQL
+    table source's own, or a PostgreSQL connector's) is checked with
+    ``dsn_may_hold_secret``, and the `storage_options` of a Delta database
+    config (a cached source's cache database) for a credential option the Delta
+    save policy omits, before anything connects. Only those configs are read:
+    a key of the same name elsewhere (a column named `dsn` in a saved schema) is
+    data. Credential-free storage options, such as a region, are kept.
 
     Args:
         config: A saved source config, or any value nested in one.
@@ -612,15 +614,24 @@ def refuse_saved_credentials(config: Any) -> None:
     Raises:
         SavedCredentialError: If a connection string holds, or may hold, a secret.
     """
+    from orcapod.core.sources.postgresql_table_source import PostgreSQLTableSource
     from orcapod.databases.delta_lake_databases import storage_options_hold_secret
     from orcapod.databases.postgresql_connector import dsn_may_hold_secret
 
     if isinstance(config, dict):
-        for key, value in cast("dict[str, Any]", config).items():
-            if key == "dsn" and isinstance(value, str) and dsn_may_hold_secret(value):
-                raise SavedCredentialError(SAVED_CREDENTIAL_REASON)
-            if key == "storage_options" and storage_options_hold_secret(value):
-                raise SavedCredentialError(SAVED_CREDENTIAL_REASON)
+        entries = cast("dict[str, Any]", config)
+        postgresql = (
+            entries.get("source_type") == PostgreSQLTableSource.SOURCE_KIND
+            or entries.get("connector_type") == "postgresql"
+        )
+        dsn = entries.get("dsn")
+        if postgresql and isinstance(dsn, str) and dsn_may_hold_secret(dsn):
+            raise SavedCredentialError(SAVED_CREDENTIAL_REASON)
+        if entries.get("type") == "delta_table" and storage_options_hold_secret(
+            entries.get("storage_options")
+        ):
+            raise SavedCredentialError(SAVED_CREDENTIAL_REASON)
+        for value in entries.values():
             refuse_saved_credentials(value)
     elif isinstance(config, list):
         for value in cast("list[Any]", config):
