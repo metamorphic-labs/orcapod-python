@@ -8,7 +8,7 @@ import subprocess
 import sys
 import traceback
 from pathlib import Path
-from collections.abc import Mapping
+from collections.abc import AsyncGenerator, Mapping
 from typing import cast
 from unittest.mock import patch
 
@@ -23,9 +23,11 @@ from orcapod import (
     discover_function_results,
     function_pod,
 )
+from orcapod.contexts.stored import reading_restored_source, restored_read_label
 from orcapod.core.nodes.function_node import FunctionJobNode
+from orcapod.core.nodes.source_node import SourceJobNode
 from orcapod.databases import DeltaTableDatabase
-from orcapod.errors import SourceSpecMismatchError
+from orcapod.errors import SourceCheckFailedWarning, SourceSpecMismatchError
 from orcapod.pipeline.stored_source import StoredSourceUnavailableError
 from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.sources import CSVSource, DerivedSource, DictSource
@@ -605,6 +607,57 @@ def test_bind_checks_restored_source_against_candidate_database(tmp_path: Path) 
     assert _values(producer.result, "value") == [4]
 
 
+@pytest.mark.parametrize("change_database", [False, True])
+def test_bind_checks_restored_source_against_candidate_slots(
+    tmp_path: Path, change_database: bool
+) -> None:
+    def source(value: int, name: str) -> DictSource:
+        return DictSource(
+            [{"id": 1, "value": value}],
+            tag_columns=["id"],
+            tag_only_columns=True,
+            source_id=name,
+        )
+
+    shared = DeltaTableDatabase(tmp_path / "shared")
+    original_database = (
+        DeltaTableDatabase(tmp_path / "original") if change_database else shared
+    )
+    x, y, spare = source(2, "x"), source(10, "y"), source(20, "spare")
+    with PipelineJob(name="producer", database=shared) as producer:
+        _ = increment.pod(SourceNode.from_stream(x, name="input"), label="result")
+    producer.bind(sources={"input": x})
+    produced = producer.nodes["result"]
+    assert isinstance(produced, FunctionJobNode)
+    produced.attach_databases(pipeline_database=shared.at("receiver"))
+    producer.run()
+    restored = DerivedSource.from_config(produced.as_source().to_config())
+
+    with PipelineJob(name="receiver", database=original_database) as receiver:
+        _ = increment.pod(SourceNode.from_stream(y, name="input"), label="result")
+        _ = add_two.pod(SourceNode.from_stream(spare, name="feed"), label="fed")
+    receiver.bind(sources={"input": y, "feed": spare})
+    receiver.run()
+    result = receiver.nodes["result"]
+    assert result.pipeline_hash() == produced.pipeline_hash()
+    original_hash = result.content_hash()
+    assert original_hash != produced.content_hash()
+
+    with pytest.raises(
+        SourceSpecMismatchError, match=r"slot 'feed'.*node 'result'.*ITL-1559"
+    ):
+        receiver.bind(database=shared, sources={"input": x, "feed": restored})
+    assert receiver.database is original_database
+    assert receiver.sources["input"] is y
+    assert receiver.sources["feed"] is spare
+    assert result.content_hash() == original_hash
+
+    receiver.bind(database=shared, sources={"feed": restored})
+    receiver.run()
+    assert _values(result, "value") == [11]
+    assert _values(receiver.nodes["fed"], "value") == [5]
+
+
 def test_source_only_result_refuses_job_backed_config(tmp_path: Path) -> None:
     a = _feedback_job(tmp_path / "store", "first")
     b = _feedback_job(tmp_path / "store", "second")
@@ -622,6 +675,77 @@ def test_source_only_result_refuses_job_backed_config(tmp_path: Path) -> None:
     restored = DerivedSource.from_config(control.result.as_source().to_config())
     with pytest.raises(SourceSpecMismatchError, match="ITL-1559"):
         b.bind(sources={"second": restored})
+
+
+def test_restored_missing_result_warning_formats_percent_in_slot(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    producer = _feedback_job(tmp_path / "producer", "producer")
+    restored = DerivedSource.from_config(producer.result.as_source().to_config())
+    with PipelineJob(name="receiver") as receiver:
+        _ = increment.pod(
+            SourceNode.from_stream(restored, name="input%d"), label="result"
+        )
+    receiver.bind(sources={"input%d": restored})
+    (result_log,) = (tmp_path / "producer").glob("**/_result/**/_delta_log")
+    _ = DeltaTable(str(result_log.parent)).delete()
+
+    _ = receiver.nodes["input%d"].as_table()
+    assert (
+        "source slot 'input%d': 1 inputs have persistent pipeline records"
+        in caplog.text
+    )
+
+
+@pytest.mark.parametrize("reverse_close", [False, True])
+@pytest.mark.asyncio
+async def test_interleaved_async_restored_slot_readers_do_not_leak_context(
+    tmp_path: Path, reverse_close: bool
+) -> None:
+    _ = _write_upstream(tmp_path, False)
+    _write_downstream(tmp_path, False)
+    loaded = _load_consumer(tmp_path, "file")
+    left_slot, right_slot = loaded.nodes["left_slot"], loaded.nodes["right_slot"]
+    assert isinstance(left_slot, SourceJobNode)
+    assert isinstance(right_slot, SourceJobNode)
+    first = left_slot.async_iter_data()
+    second = right_slot.async_iter_data()
+    assert isinstance(first, AsyncGenerator)
+    assert isinstance(second, AsyncGenerator)
+
+    observed = []
+    for reader in (first, second):
+        _ = await anext(reader)
+        with reading_restored_source("outside"):
+            observed.append(restored_read_label.get())
+    for reader in (second, first) if reverse_close else (first, second):
+        await reader.aclose()
+        with reading_restored_source("outside"):
+            observed.append(restored_read_label.get())
+    assert observed == ["node 'outside'"] * 4
+
+
+def test_restored_source_check_warning_names_slot_and_summary_keeps_source_id(
+    tmp_path: Path,
+) -> None:
+    _ = _write_upstream(tmp_path, False)
+    _write_downstream(tmp_path, False)
+    loaded = _load_consumer(tmp_path, "file")
+    restored = loaded.sources["left_slot"]
+    assert isinstance(restored, DerivedSource)
+    fresh = _build_downstream(tmp_path, loaded.sources, False)
+    fresh.run()
+
+    with (
+        patch.object(
+            restored,
+            "check_for_new_data",
+            side_effect=StoredSourceUnavailableError("Could not read stored results."),
+        ),
+        pytest.warns(SourceCheckFailedWarning, match=r"receiving slot 'left_slot'"),
+    ):
+        summary = fresh.run()
+    assert summary.unchecked_sources == (restored.source_id,)
 
 
 @pytest.mark.parametrize("route", ["file", "repository"])
@@ -701,13 +825,28 @@ def test_resaving_unavailable_locator_discards_legacy_fields(
     ] == {"type": "delta_table", "root_uri": str(tmp_path / "missing"), "base_path": []}
 
 
+def _symlink_directory(alias: Path, target: Path) -> None:
+    try:
+        alias.symlink_to(target, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"Directory symlinks unavailable: {exc}")
+
+
+def test_directory_alias_setup_skips_when_symlinks_are_denied(tmp_path: Path) -> None:
+    with (
+        patch.object(Path, "symlink_to", side_effect=OSError("permission denied")),
+        pytest.raises(pytest.skip.Exception, match="Directory symlinks unavailable"),
+    ):
+        _symlink_directory(tmp_path / "alias", tmp_path)
+
+
 def test_saved_binding_scope_preserves_alias_and_refuses_feedback(
     tmp_path: Path,
 ) -> None:
     target = tmp_path / "physical"
     target.mkdir()
     alias = tmp_path / "alias"
-    alias.symlink_to(target, target_is_directory=True)
+    _symlink_directory(alias, target)
     b = _feedback_job(alias, "second")
     a = _feedback_job(tmp_path / "first-store", "first")
     a.bind(sources={"first": b.result.as_source()})
@@ -735,14 +874,14 @@ def test_looping_saved_dependency_alias_allows_independent_binding(
     target = tmp_path / "physical"
     target.mkdir()
     alias = tmp_path / "dependency-alias"
-    alias.symlink_to(target, target_is_directory=True)
+    _symlink_directory(alias, target)
     dependency = _feedback_job(alias, "dependency")
     producer = _feedback_job(tmp_path / "producer", "producer")
     producer.bind(sources={"producer": dependency.result.as_source()})
     producer.run()
     config = producer.result.as_source().to_config()
     alias.unlink()
-    alias.symlink_to(alias, target_is_directory=True)
+    _symlink_directory(alias, alias)
     restored = DerivedSource.from_config(config)
     assert _values(restored, "value") == [4]
 

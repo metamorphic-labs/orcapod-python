@@ -875,10 +875,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         nodes = self._persistent_node_map.values()
         # Walk the proposed bindings in input order so a refused batch names the
         # same receiving slot as a single bind, then check the rest of the graph.
-        require_live_source_bindings(
-            chain((slot for slot, _ in rebinding), nodes),
-            rebinding=rebinding,
-        )
+        binding_roots = tuple(chain((slot for slot, _ in rebinding), nodes))
+        require_live_source_bindings(binding_roots, rebinding=rebinding)
         require_consistent_sources(
             ((f"node {node.label!r}", node) for node in nodes), rebinding
         )
@@ -890,6 +888,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             )
             for slot, source in rebinding
         ]
+        if prepared:
+            # The first walk protects existing outputs and checks graph ancestry.
+            # Recheck ownership with the content identities this bind will install.
+            with prospective_source_bindings(prepared):
+                require_live_source_bindings(binding_roots, rebinding=rebinding)
         refuse_restriction_conflicts(nodes, rebinding=rebinding)
         return prepared
 

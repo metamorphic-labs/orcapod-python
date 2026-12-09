@@ -5144,9 +5144,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             if missing_instances.height > 0:
                 label = restored_read_label.get()
                 logger.warning(
-                    f"{label}: {_NO_STORED_RESULT_MESSAGE}"
-                    if label is not None
-                    else _NO_STORED_RESULT_MESSAGE,
+                    "%s" + _NO_STORED_RESULT_MESSAGE,
+                    f"{label}: " if label is not None else "",
                     missing_instances.get_column(INSTANCE_ID_COL).n_unique(),
                 )
 

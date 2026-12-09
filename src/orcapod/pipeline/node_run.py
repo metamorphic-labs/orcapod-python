@@ -530,8 +530,8 @@ def check_sources(streams: Iterable[Any]) -> tuple[str, ...]:
     source that found new data has moved its modified time, so the nodes below it are
     stale. A changed cached row refuses the run (ITL-1396). Other check failures
     issue one ``SourceCheckFailedWarning`` (developer, November 14, 2026) naming
-    the source and the error, at the user's line that started the run and at every run,
-    and the run proceeds with the data the source holds (a ``PollingSource`` that a run
+    the source, its slot when known, and the error at the user's line on every run.
+    The run proceeds with the data the source holds (a ``PollingSource`` that a run
     reads is polled again by that read, and a poll that fails then raises: ITL-1139).
 
     Args:
@@ -556,11 +556,12 @@ def check_sources(streams: Iterable[Any]) -> tuple[str, ...]:
         except Exception as exc:
             name = source_name(source)
             unchecked.append(name)
+            receiving = f" (receiving slot {slot!r})" if slot is not None else ""
             # Shown at the user's line that started the run, at every run, as
             # RowFailuresWarning is: the next run's failure is never hidden.
             caller = sys._getframe(outside_orcapod_stacklevel() - 1)  # pyright: ignore[reportPrivateUsage]  # as the warnings module does
             warn_at_frame(
-                f"Source {name!r} could not be checked for new data: "
+                f"Source {name!r} could not be checked for new data{receiving}: "
                 f"{type(exc).__name__}: {str(exc).rstrip('.')}. The run proceeds "
                 "with the data the source already holds.",
                 SourceCheckFailedWarning,

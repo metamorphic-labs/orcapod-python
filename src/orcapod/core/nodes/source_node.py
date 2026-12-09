@@ -2068,7 +2068,7 @@ def prospective_source_bindings(
         tuple[SourceJobNode, StreamProtocol | None, _DeclaredForm | None]
     ],
 ) -> Iterator[None]:
-    """Expose validated candidate bindings to storage checks in the current context."""
+    """Expose candidate bindings to schema and identity checks in the current context."""
     if not bindings:
         yield
         return
@@ -2905,11 +2905,14 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                 "Call job.bind(sources={'<name>': source}) before running."
             )
         form = self._declared_form
-        with self._stored_source_read():
-            async for tag, data in source.async_iter_data():
-                yield (
-                    (tag, data) if form is None else self._declared_row(tag, data, form)
-                )
+        rows = aiter(source.async_iter_data())
+        while True:
+            try:
+                with self._stored_source_read():
+                    tag, data = await anext(rows)
+            except StopAsyncIteration:
+                break
+            yield (tag, data) if form is None else self._declared_row(tag, data, form)
 
     def output_schema(
         self,
