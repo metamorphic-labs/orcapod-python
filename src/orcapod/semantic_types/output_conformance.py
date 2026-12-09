@@ -181,24 +181,32 @@ def _literal_members(declared: object) -> frozenset[tuple[type, object]] | None:
     return None
 
 
-def _screen_passes(elements: typing.Iterable[object], declared: object) -> bool:
+def _screen_passes(
+    container: object, elements: typing.Iterable[object], declared: object
+) -> bool:
     """Return whether the elements of a large container need no element walk.
 
+    Only an exact ``list``, ``set`` or ``dict`` is screened: a subclass can show other
+    elements through another view (a ``dict`` subclass's ``values()`` against its
+    ``items()``, which storage reads), so it is always walked. For an exact container,
     True when ``declared`` is not screened (its elements are left unchecked), when
     every element's type is exactly one the screen accepts, or, for a ``Literal``,
-    when every element is one of its members by type and value. ``elements`` is
-    iterated more than once, so it must be a collection or a view.
+    when every element is one of its members by type and value. Any exception raised
+    while screening (hashing an element or its class can raise anything: a list, a
+    writable memoryview, a class with an unhashable metaclass, a user's ``__hash__``)
+    gives False, so the element walk reports the element. ``elements`` is iterated
+    more than once, so it must be a collection or a view.
     """
-    members = _literal_members(declared)
-    if members is not None:
-        try:
+    if type(container) not in (list, set, dict):
+        return False
+    try:
+        members = _literal_members(declared)
+        if members is not None:
             return set(zip(map(type, elements), elements, strict=True)) <= members
-        except Exception:  # Hashing an element can raise anything
-            # (TypeError for a list, ValueError for a writable memoryview, whatever a
-            # user's __hash__ raises): the element walk then reports the element.
-            return False
-    accepted = _screened_types(declared)
-    return accepted is None or set(map(type, elements)) <= accepted
+        accepted = _screened_types(declared)
+        return accepted is None or set(map(type, elements)) <= accepted
+    except Exception:  # Any failure: the element walk reports the element.
+        return False
 
 
 class _Checker:
@@ -288,7 +296,7 @@ class _Checker:
             if not isinstance(value, list):
                 return self.near(NearMiss.ITERABLE_FOR_LIST, value, declared)
             if len(value) > ELEMENT_CHECK_LIMIT and _screen_passes(
-                value, args[0] if args else object
+                value, value, args[0] if args else object
             ):
                 return None
             for index, item in enumerate(value):
@@ -301,7 +309,9 @@ class _Checker:
                 return Nonconformance(
                     "", declared, value, "Return a set instead: set(value)"
                 )
-            if len(value) > ELEMENT_CHECK_LIMIT and _screen_passes(value, args[0]):
+            if len(value) > ELEMENT_CHECK_LIMIT and _screen_passes(
+                value, value, args[0]
+            ):
                 return None
             for item in value:
                 mismatch = self.check(item, args[0])
@@ -316,8 +326,8 @@ class _Checker:
             key_type, value_type = args if len(args) == 2 else (object, object)
             if (
                 len(value) > ELEMENT_CHECK_LIMIT
-                and _screen_passes(value.keys(), key_type)
-                and _screen_passes(value.values(), value_type)
+                and _screen_passes(value, value.keys(), key_type)
+                and _screen_passes(value, value.values(), value_type)
             ):
                 return None
             for key, item in value.items():

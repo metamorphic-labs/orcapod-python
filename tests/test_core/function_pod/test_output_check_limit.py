@@ -270,3 +270,39 @@ def test_large_outputs_are_checked_without_walking_their_elements(
     converter = get_default_context().type_converter
     assert check_conformance(value, list[Trace], converter) is None  # pyright: ignore[reportArgumentType]
     assert calls == 1
+
+
+class _ShowsOtherItems(dict[str, Any]):
+    """A dict whose keys and values differ from what its items give.
+
+    Storage reads ``items()``; the screen must not read a view that disagrees.
+    """
+
+    def items(self) -> Any:  # pyright: ignore[reportImplicitOverride]
+        return [(key, "out-of-domain") for key in self]
+
+
+def test_a_large_dict_subclass_is_walked_through_its_items() -> None:
+    """A dict subclass is not screened: its entries are walked through ``items()``,
+    as storage reads them, so a value outside the declared ``Literal`` is refused."""
+    value = _ShowsOtherItems({str(i): "yes" for i in range(ELEMENT_CHECK_LIMIT + 1)})
+    error = _refusal(dict[str, Literal["yes"]], value)
+    assert "[*] is str, expected" in str(error)
+
+
+class _UnhashableMeta(type):
+    """A metaclass whose classes cannot be hashed."""
+
+    __hash__ = None  # pyright: ignore[reportAssignmentType]
+
+
+class _UnhashableClass(metaclass=_UnhashableMeta):
+    """A class that cannot be put in a set."""
+
+
+def test_an_element_whose_class_cannot_be_hashed_is_refused_in_a_large_list() -> None:
+    """The type screen falls back to the element walk on any failure, so an element
+    whose class cannot be hashed gets an ``OutputTypeError``, not a raw ``TypeError``."""
+    short_error = _refusal(list[int], [1, _UnhashableClass()])
+    long_error = _refusal(list[int], [1, _UnhashableClass(), *_padding(1)])
+    assert str(long_error) == str(short_error)
