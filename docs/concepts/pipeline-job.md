@@ -720,11 +720,15 @@ pass the database built over your connector. If a source cannot be rebuilt, bind
 available and otherwise keeps the recorded settings, with the same credentials
 omitted. A job loaded from a pipeline repository saves its recorded source settings
 the same way, whether or not they could be rebuilt. A read-only view, and a job loaded from a
-pipeline repository, never connects with a credential saved in a source's
-configuration (an older file can hold a PostgreSQL connection string with a password, or
-a cached source's Delta storage options with a secret key):
-such a source is reported unavailable, and the reader supplies credentials from their
-own environment or provider.
+pipeline repository, never connect with a credential saved in the file where the loader
+checks for one: the connection string of a PostgreSQL source or connector (an older file
+can hold one with a password), and the storage options of a Delta database (a cached
+source's cache, or the job's own database and result database). A job loaded from a
+repository leaves such a source, or such a database, unbound. A read-only view never opens
+a source's cache: it reads the wrapped source directly, so a source whose only saved
+credential is in its cache's storage options stays available in the view; a source
+whose own connection string holds a password is reported unavailable. The reader
+supplies credentials from their own environment or provider.
 
 The file records each node's own Arrow types, so saving types
 every node from its inputs' types, as previewing an empty job does, and costs what that
