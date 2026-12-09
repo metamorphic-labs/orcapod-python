@@ -2428,3 +2428,46 @@ def test_reader_never_opens_a_saved_database_binding_with_a_credential(
     assert all(
         SYNTHETIC_SECRET not in json.dumps(call.args) for call in opened.call_args_list
     )
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["plain", "cached"])
+def test_read_only_publication_never_reads_operator_rows_through_a_slot(
+    tmp_path: Path, cached: bool
+) -> None:
+    """A slot bound to an operator's stored results is unavailable in a read-only
+    view of a publication, which never exposes operator rows (CodeRabbit on PR
+    735; decision ITL-2077-READER-ONLY-READ-ONLY)."""
+    from orcapod.pipeline.stored_source import PUBLISHED_OPERATOR_ROWS_REASON
+
+    upstream = PipelineJob("upstream", database=DeltaTableDatabase(tmp_path / "up"))
+    with upstream:
+        source = DictSource(
+            [{"id": 1, "x": 3, "y": 5}],
+            tag_columns=["id"],
+            tag_only_columns=True,
+            source_id="input",
+        )
+        _ = SelectDataColumns(("x", "y"))(source, label="projection")
+    upstream.nodes["projection"].attach_databases(
+        DeltaTableDatabase(tmp_path / "up").at(*upstream.name),
+        cache_mode=CacheMode.LOG,
+    )
+    assert upstream.run().ok
+    rows = upstream.nodes["projection"].as_source()
+    if cached:
+        rows = rows.cached(cache_database=DeltaTableDatabase(tmp_path / "cache"))
+
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    consumer = PipelineJob("consumer", database=database)
+    with consumer:
+        _ = add.pod(rows, label="total")
+    assert consumer.run().ok
+    slot = next(iter(consumer.sources))
+    entry = repository.publish(consumer)
+
+    view = repository.load(entry.name, database=database, read_only=True)
+    assert view.nodes["total"].as_table()["total"].to_pylist() == [8]
+    with pytest.raises(KeyError):
+        _ = view.nodes[slot]
+    assert view.unavailable[slot] == PUBLISHED_OPERATOR_ROWS_REASON

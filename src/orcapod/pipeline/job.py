@@ -2821,8 +2821,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             warn_saved_tags_as_data,
         )
         from orcapod.pipeline.stored_source import (
+            PUBLISHED_OPERATOR_ROWS_REASON,
             InvalidStoredNodeError,
             StoredSourceUnavailableError,
+            reads_stored_operator_rows,
             saved_source_dependencies,
         )
 
@@ -2991,6 +2993,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             spec_name: str, config: dict[str, object]
         ) -> cp.StreamProtocol | str:
             """Resolve a requested reader and check it against already opened slots."""
+            if published and reads_stored_operator_rows(config):
+                # A publication's view never exposes operator rows, also through a
+                # slot bound to an operator's stored results.
+                return PUBLISHED_OPERATOR_ROWS_REASON
             # A relative path means what it meant at load, whatever the working
             # directory is when the reader is requested.
             with local_path_base(load_directory):
