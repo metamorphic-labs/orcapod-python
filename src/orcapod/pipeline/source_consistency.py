@@ -65,13 +65,14 @@ def owned_node_dependency(
         and (restored := stream.restored_result_origin) is not None
     ):
         from orcapod.pipeline.stored_source import (
-            stored_job_scope,
+            resolve_stored_job_scope,
+            stored_job_scopes,
             stored_node_job_scope,
         )
 
         if (
-            scope := stored_job_scope(owner)
-        ) is not None and scope == stored_node_job_scope(restored):
+            scope := stored_node_job_scope(restored)
+        ) is not None and resolve_stored_job_scope(scope) in stored_job_scopes(owner):
             return restored
     return None
 
@@ -138,15 +139,20 @@ def _saved_dependency(
 ) -> StoredBindingDependency | None:
     """Check recorded producer dependencies against the receiving job's storage."""
     from orcapod.core.sources.derived_source import DerivedSource
-    from orcapod.pipeline.stored_source import stored_job_scope
+    from orcapod.pipeline.stored_source import (
+        resolve_stored_job_scope,
+        stored_job_scopes,
+    )
 
     if not isinstance(stream, DerivedSource) or not stream.stored_binding_dependencies:
         return None
-    scope = stored_job_scope(owner)
+    scopes = stored_job_scopes(owner)
+    if not scopes:
+        return None
     matching = [
         dependency
         for dependency in stream.stored_binding_dependencies
-        if dependency.scope == scope
+        if resolve_stored_job_scope(dependency.scope) in scopes
     ]
     for dependency in matching:
         if slot is not None and dependency.slot == slot.name:

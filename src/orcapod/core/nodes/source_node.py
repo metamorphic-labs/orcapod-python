@@ -2791,11 +2791,13 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
 
     @contextlib.contextmanager
     def _stored_source_read(self) -> Iterator[None]:
-        """Name this slot when a restored source cannot read stored results."""
+        """Name this slot in a restored source's read diagnostics."""
+        from orcapod.contexts.stored import reading_source_slot
         from orcapod.pipeline.stored_source import StoredSourceUnavailableError
 
         try:
-            yield
+            with reading_source_slot(self.name):
+                yield
         except StoredSourceUnavailableError as exc:
             exc.add_note(f"Reading stored results for source slot {self.name!r}.")
             raise

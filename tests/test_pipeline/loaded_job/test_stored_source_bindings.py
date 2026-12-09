@@ -13,6 +13,8 @@ from typing import cast
 from unittest.mock import patch
 
 import pytest
+import pyarrow as pa
+from deltalake import DeltaTable, write_deltalake
 
 from orcapod import (
     PipelineJob,
@@ -26,6 +28,7 @@ from orcapod.errors import SourceSpecMismatchError
 from orcapod.pipeline.stored_source import StoredSourceUnavailableError
 from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.sources import CSVSource, DerivedSource, DictSource
+from orcapod.system_constants import constants
 from orcapod.types import CacheMode
 
 
@@ -442,6 +445,164 @@ def test_reopened_stored_result_cannot_close_cross_job_feedback(tmp_path: Path) 
     ):
         b.bind(sources={"second": restored})
     assert b.sources["second"] is original
+
+
+def test_reopened_stored_result_uses_attached_node_database(tmp_path: Path) -> None:
+    producer = _feedback_job(tmp_path / "default", "producer", "operator")
+    alternate = DeltaTableDatabase(tmp_path / "alternate").at("attached", "producer")
+    producer.result.attach_databases(alternate, cache_mode=CacheMode.LOG)
+    producer.run()
+    original = producer.sources["producer"]
+    live = producer.result.as_source()
+    restored = DerivedSource.from_config(live.to_config())
+    for source in (live, restored):
+        with pytest.raises(SourceSpecMismatchError, match=r"slot 'producer'.*ITL-1559"):
+            producer.bind(sources={"producer": source})
+        assert producer.sources["producer"] is original
+
+
+def test_bind_checks_restored_source_against_candidate_database(tmp_path: Path) -> None:
+    producer = _feedback_job(tmp_path / "original", "producer")
+    original_source = producer.sources["producer"]
+    original_database = producer.database
+    restored = DerivedSource.from_config(producer.result.as_source().to_config())
+    alternate = DeltaTableDatabase(tmp_path / "alternate")
+    producer.bind(database=alternate)
+    with pytest.raises(SourceSpecMismatchError, match=r"slot 'producer'.*ITL-1559"):
+        producer.bind(database=original_database, sources={"producer": restored})
+    assert producer.database is alternate
+    assert producer.sources["producer"] is original_source
+
+    producer.bind(database=original_database)
+    producer.bind(database=alternate, sources={"producer": restored})
+    assert producer.database is alternate
+    assert producer.sources["producer"] is restored
+    producer.run()
+    assert _values(producer.result, "value") == [4]
+
+
+def test_source_only_result_refuses_job_backed_config(tmp_path: Path) -> None:
+    a = _feedback_job(tmp_path / "store", "first")
+    b = _feedback_job(tmp_path / "store", "second")
+    a.bind(sources={"first": b.result.as_source()})
+    a.run()
+    saved = tmp_path / "first.json"
+    a.save(saved)
+
+    source_only = PipelineJob.load(saved, read_only=True).nodes["result"]
+    assert _values(source_only, "value") == [4]
+    with pytest.raises(ValueError, match=r"load the job normally.*node\.as_source\(\)"):
+        source_only.to_config()
+
+    control = PipelineJob.load(saved)
+    restored = DerivedSource.from_config(control.result.as_source().to_config())
+    with pytest.raises(SourceSpecMismatchError, match="ITL-1559"):
+        b.bind(sources={"second": restored})
+
+
+@pytest.mark.parametrize("route", ["file", "repository"])
+@pytest.mark.parametrize("async_run", [False, True], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_restored_other_context_warning_names_slot(
+    tmp_path: Path, route: str, async_run: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    upstream = _write_upstream(tmp_path, False)
+    _write_downstream(tmp_path, False)
+    locator = upstream.double.as_source().to_config()["stored_node"]
+    database = locator["database"]
+    descriptor = locator["node"]
+    table_path = next(
+        path
+        for path in Path(database["root_uri"])
+        .joinpath(*database["base_path"])
+        .rglob("_delta_log")
+        if descriptor["node_uri"][-1] in path.parts and "_result" not in path.parts
+    ).parent
+    records = DeltaTable(str(table_path)).to_pyarrow_table().slice(0, 1)
+    index = records.schema.get_field_index(constants.DATA_CONTEXT_COL)
+    field = records.schema.field(index)
+    other = records.set_column(
+        index, field, pa.array(["synthetic:other"], type=field.type)
+    )
+    write_deltalake(str(table_path), other, mode="append")
+    obsolete_table = table_path.with_name("pdb_obsolete")
+    shutil.copytree(table_path, obsolete_table)
+    fresh = _build_downstream(tmp_path, _load_consumer(tmp_path, route).sources, False)
+    caplog.clear()
+
+    if async_run:
+        _ = await fresh.run_async()
+    else:
+        _ = fresh.run()
+    assert _values(fresh.left, "left_result") == [5, 9]
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if "written under another data context" in record.getMessage()
+        or "older table layout" in record.getMessage()
+    ]
+    assert len(warnings) == 2
+    for warning in warnings:
+        assert "source slot 'left_slot'" in warning
+        assert table_path.name not in warning
+        assert obsolete_table.name not in warning
+        assert "/".join(database["base_path"]) not in warning
+
+
+@pytest.mark.parametrize("role", ["database", "result_database"])
+def test_resaving_unavailable_locator_discards_legacy_fields(
+    tmp_path: Path, role: str
+) -> None:
+    _ = _write_upstream(tmp_path, True)
+    _write_downstream(tmp_path, True)
+    saved = tmp_path / "downstream.json"
+    config = json.loads(saved.read_text())
+    locator = config["bindings"]["sources"]["left_slot"]["stored_node"]
+    locator[role]["root_uri"] = str(tmp_path / "missing")
+    secret = "synthetic-legacy-password"
+    locator[role]["base_path"] = f"s3://user:{secret}@example.invalid/store"
+    locator["unknown"] = secret
+    locator["node"]["unknown"] = secret
+    locator["node"]["output_schema"]["unknown"] = secret
+    saved.write_text(json.dumps(config))
+
+    job = PipelineJob.load(saved)
+    assert "left_slot" in job.unbound_sources
+    resaved = tmp_path / "resaved.json"
+    job.save(resaved)
+    text = resaved.read_text()
+    assert secret not in text
+    assert json.loads(text)["bindings"]["sources"]["left_slot"]["stored_node"][
+        role
+    ] == {"type": "delta_table", "root_uri": str(tmp_path / "missing"), "base_path": []}
+
+
+def test_saved_binding_scope_preserves_alias_and_refuses_feedback(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "physical"
+    target.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(target, target_is_directory=True)
+    b = _feedback_job(alias, "second")
+    a = _feedback_job(tmp_path / "first-store", "first")
+    a.bind(sources={"first": b.result.as_source()})
+    a.run()
+
+    consumer = _feedback_job(tmp_path / "consumer-store", "consumer")
+    consumer.bind(sources={"consumer": a.result.as_source()})
+    saved = tmp_path / "consumer.json"
+    consumer.save(saved)
+    text = saved.read_text()
+    assert str(target.resolve()) not in text
+    assert str(alias / "second") in text
+
+    restored = PipelineJob.load(saved).sources["consumer"]
+    b.bind(database=DeltaTableDatabase(target))
+    with pytest.raises(
+        SourceSpecMismatchError, match=r"cycle.*'second'.*'first'.*ITL-1559"
+    ):
+        b.bind(sources={"second": restored})
 
 
 @pytest.mark.parametrize("route", ["file", "repository"])

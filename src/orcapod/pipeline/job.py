@@ -78,6 +78,7 @@ from orcapod.pipeline.source_consistency import (
     require_live_source_bindings,
 )
 from orcapod.pipeline.source_only_job import SourceOnlyPipelineJob
+from orcapod.pipeline.stored_source import prospective_stored_source_database_views
 from orcapod.protocols import core_protocols as cp
 from orcapod.side_effects import SideEffectJobNode, SideEffectNode
 from orcapod.types import NodeConfig
@@ -782,7 +783,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             for node in (self._persistent_node_map or {}).values()
             if isinstance(node, SourceJobNode) and node.name in to_bind
         ]
-        prepared = self._prepare_source_bindings(rebinding)
         new_database = database if database is not None else self._database
         new_result_database = (
             self._result_database
@@ -792,10 +792,22 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         database_views = None
         if database_changed and new_database is not None:
             database_views = self._database_views(new_database, new_result_database)
+            prospective_views = prospective_stored_source_database_views(
+                self,
+                database_views[0],
+                attach_functions=(
+                    result_database_given or self._unresolved_result_database is None
+                ),
+            )
+        else:
+            prospective_views = contextlib.nullcontext()
+        with prospective_views:
+            prepared = self._prepare_source_bindings(rebinding)
             # A replacement can change content-scoped paths and reveal Arrow types.
             # Check the candidate graph before committing any bindings.
-            with prospective_source_bindings(prepared):
-                self._require_storable_tables(*database_views)
+            if database_views is not None:
+                with prospective_source_bindings(prepared):
+                    self._require_storable_tables(*database_views)
 
         # Every source is validated before anything changes: a refused source leaves
         # the job as it was, its database included (ITL-1112).

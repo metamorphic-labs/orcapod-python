@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
+from os.path import join
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
@@ -22,8 +26,12 @@ from orcapod.pipeline.serialization import (
 
 if TYPE_CHECKING:
     from orcapod.pipeline.job import PipelineJob
+    from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 
 StoredNode = FunctionJobNode | OperatorJobNode
+_prospective_database_views: ContextVar[dict[int, ArrowDatabaseProtocol]] = ContextVar(
+    "_prospective_stored_source_database_views", default={}
+)
 
 
 @dataclass(frozen=True)
@@ -49,10 +57,9 @@ class StoredSourceUnavailableError(RuntimeError):
     """A saved node's storage is unavailable, with a reason safe to log."""
 
 
-def _location(database: DeltaTableDatabase, path: tuple[str, ...]) -> str:
-    """Identify a physical Delta location across separately opened database views."""
-    uri = database._get_table_uri(path)  # pyright: ignore[reportPrivateUsage]  # same location used by the reader
-    return uri.rstrip("/") if "://" in uri else str(Path(uri).resolve())
+def resolve_stored_job_scope(scope: str) -> str:
+    """Compare separately opened views, resolving storage aliases in memory."""
+    return scope.rstrip("/") if "://" in scope else str(Path(scope).resolve())
 
 
 def _safe_location(value: object) -> bool:
@@ -102,19 +109,45 @@ def _pipeline_path(node: StoredNode) -> tuple[str, ...]:
     return node._stored_table_path  # pyright: ignore[reportPrivateUsage]  # physical table
 
 
-def stored_job_scope(job: PipelineJob) -> str | None:
-    """Identify a job by its pipeline storage location, including its prefix."""
-    database = job.database
-    if isinstance(database, DeltaTableDatabase) and _safe_location(
-        database.storage_location
-    ):
-        return _location(database, job.name)
-    return None
+@contextmanager
+def prospective_stored_source_database_views(
+    job: PipelineJob,
+    database: ArrowDatabaseProtocol,
+    *,
+    attach_functions: bool,
+) -> Iterator[None]:
+    """Check stored binding ancestry against the views a bind would install."""
+    views = {
+        id(node): database
+        for node in job._persistent_node_map.values()  # pyright: ignore[reportPrivateUsage]  # nodes affected by database redistribution
+        if isinstance(node, OperatorJobNode)
+        or (attach_functions and isinstance(node, FunctionJobNode))
+    }
+    token = _prospective_database_views.set(_prospective_database_views.get() | views)
+    try:
+        yield
+    finally:
+        _prospective_database_views.reset(token)
 
 
-def stored_node_job_scope(node: StoredNode) -> str | None:
-    """Identify the job addressed by a stored-result reader or producer."""
-    database = node._pipeline_database  # pyright: ignore[reportPrivateUsage]  # actual node table scope
+def stored_job_scopes(job: PipelineJob) -> set[str]:
+    """Return the physical scopes of the receiving job's actual or prospective views."""
+    views = _prospective_database_views.get()
+    configured = {
+        scope
+        for node in job._persistent_node_map.values()  # pyright: ignore[reportPrivateUsage]  # job-owned nodes
+        if isinstance(node, (FunctionJobNode, OperatorJobNode))
+        and (scope := stored_node_job_scope(node, views.get(id(node)))) is not None
+    }
+    return {resolve_stored_job_scope(scope) for scope in configured}
+
+
+def stored_node_job_scope(
+    node: StoredNode, database: ArrowDatabaseProtocol | None = None
+) -> str | None:
+    """Return the configured job location addressed by a reader or producer."""
+    if database is None:
+        database = node._pipeline_database  # pyright: ignore[reportPrivateUsage]  # actual node table scope
     if not isinstance(database, DeltaTableDatabase) or not _safe_location(
         database.storage_location
     ):
@@ -124,7 +157,16 @@ def stored_node_job_scope(node: StoredNode) -> str | None:
         if isinstance(node, FunctionJobNode) and node._discovered_storage is not None  # pyright: ignore[reportPrivateUsage]  # discovered paths include the job namespace
         else ()
     )
-    return _location(database, scope)
+    root = database.storage_location
+    if "://" in root:
+        return database._get_table_uri(scope)  # pyright: ignore[reportPrivateUsage]  # use the same URI rules as the reader
+    return join(
+        root,
+        *(
+            database._sanitize_path_component(part)  # pyright: ignore[reportPrivateUsage]  # use the same path components as the reader
+            for part in database.base_path + scope
+        ),
+    )
 
 
 def stored_node_config(
@@ -184,26 +226,58 @@ def stored_node_config(
 
 def stored_node_config_for_resave(config: dict[str, Any]) -> dict[str, Any] | None:
     """Save only Delta locations so each reader uses its own connection options."""
-    saved = deepcopy(config)
+    saved: dict[str, Any] = {}
     for key in ("database", "result_database"):
-        if key not in saved:
+        if key not in config:
             continue
-        entry = saved[key]
+        entry = config[key]
         if not isinstance(entry, dict) or entry.get("type") != "delta_table":
             return None
         database = cast("dict[str, Any]", entry)
         # A URI with an embedded login or possible signed query cannot be shared.
-        root = database.get("root_uri", database.get("base_path"))
+        root = database.get("root_uri")
         if not _safe_location(root):
             return None
+        prefix = database.get("base_path")
         saved[key] = {
-            field: database[field]
-            for field in ("type", "root_uri", "base_path")
-            if field in database
+            "type": "delta_table",
+            "root_uri": root,
+            "base_path": list(prefix) if isinstance(prefix, list) else [],
         }
-    if "binding_dependencies" in saved:
+    descriptor = config["node"]
+    node = {
+        key: deepcopy(descriptor[key])
+        for key in (
+            "label",
+            "node_type",
+            "node_uri",
+            "content_hash",
+            "pipeline_hash",
+            "data_context_key",
+            "table_scope",
+            "cache_mode",
+            "result_record_path",
+            FALL_THROUGH_TAGS_KEY,
+        )
+        if key in descriptor
+    }
+    if (schema := descriptor.get("output_schema")) is not None:
+        node["output_schema"] = {
+            "tag": deepcopy(schema["tag"]),
+            "data": deepcopy(schema["data"]),
+            "nullable": {
+                role: list(schema["nullable"][role]) for role in ("tag", "data")
+            },
+        }
+    if (tables := descriptor.get("stored_tables")) is not None:
+        node["stored_tables"] = {
+            key: list(tables[key]) for key in ("pipeline_path", "result_path")
+        }
+    saved["node"] = node
+    saved["job_name"] = list(config["job_name"])
+    if "binding_dependencies" in config:
         saved["binding_dependencies"] = [
-            dependency.to_config() for dependency in _binding_dependencies(saved)
+            dependency.to_config() for dependency in _binding_dependencies(config)
         ]
     return saved
 

@@ -5,12 +5,14 @@ import html
 import json
 import re
 from collections.abc import Collection, Mapping, Sequence
+from contextlib import nullcontext
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import pyarrow as pa
 from typing_extensions import override
 
+from orcapod.contexts.stored import reading_restored_source
 from orcapod.core.data_tags import (
     TAG_KIND_METADATA_KEY,
     stored_data_tags,
@@ -663,7 +665,16 @@ class DerivedSource(RootSource):
 
         Returns:
             The config dict, with ``source_type`` ``"derived"``.
+
+        Raises:
+            ValueError: If a source-only job view cannot provide binding dependencies.
         """
+        if self._source_only and not isinstance(self._origin, RootSource):
+            raise ValueError(
+                "A job-backed source from PipelineJob.load(read_only=True) cannot "
+                "save its binding dependencies. To save it, load the job normally "
+                "and call node.as_source(), or use the live node.as_source()."
+            )
         config: dict[str, Any] = {
             "source_type": self.SOURCE_KIND,
             # A copy: a caller that edits the exported config never edits this source.
@@ -983,10 +994,16 @@ class DerivedSource(RootSource):
         if isinstance(origin, RootSource):
             return origin.as_table(columns={"system_tags": True})
         try:
-            if isinstance(origin, OperatorJobNode):
-                records = origin._stored_rows_for_source()  # pyright: ignore[reportPrivateUsage]  # internal stored read for derivation
-            else:
-                records = origin.get_all_records(all_info=True)
+            diagnostics = (
+                reading_restored_source(origin.label)
+                if self._detached_origin and not self._source_only
+                else nullcontext()
+            )
+            with diagnostics:
+                if isinstance(origin, OperatorJobNode):
+                    records = origin._stored_rows_for_source()  # pyright: ignore[reportPrivateUsage]  # internal stored read for derivation
+                else:
+                    records = origin.get_all_records(all_info=True)
         except Warning:
             raise
         except Exception as exc:

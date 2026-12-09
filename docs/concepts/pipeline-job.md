@@ -119,6 +119,7 @@ Saving a job with an `as_source()` input records the upstream node's storage
 location. `PipelineJob.load()` and `PipelineRepository.load()` reconnect the
 input when they can open the saved Delta tables with their own storage settings.
 If the storage is unavailable, loading warns and leaves the slot unbound.
+Warnings when reading a reconnected input identify the receiving slot.
 Connector-backed upstream storage requires a manual rebind (ITL-2079).
 
 As a stopgap pending ITL-1559, a job cannot absorb steps from another job by
@@ -186,7 +187,11 @@ saved schema and leaves row previews to an explicit `head()` call.
 `view.labels` lists every saved label. `view.nodes` holds the stored sources for
 function nodes with a saved run key and a result database and operators with an
 existing cache. The sources preserve the identity, Arrow schemas, provenance and
-row selection of `node.as_source()` and can feed another job.
+row selection of `node.as_source()` and can feed another job. To save a job that
+uses these results as an input, load the upstream job normally and bind its
+`node.as_source()`, or use `node.as_source()` from the live upstream job. The
+source-only view cannot serialize the binding dependencies needed to check for
+feedback between jobs.
 `view.unavailable` explains excluded labels, such as source slots, functions with
 no saved run key and uncached operators. Looking up an excluded label raises
 `KeyError` with that reason. A source whose database has no matching rows raises

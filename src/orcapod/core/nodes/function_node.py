@@ -116,6 +116,7 @@ from orcapod.contexts.stored import (
     find_stale_tables,
     report_rows_of_other_data_contexts,
     report_unexpected_row_count,
+    restored_read_label,
     require_storable,
     require_storable_path,
 )
@@ -5104,12 +5105,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 # input, not its output) and would silently cause cache misses.
                 raw_hash = row.get(constants.OUTPUT_DATA_HASH_COL)
                 if raw_hash is None:
+                    label = restored_read_label.get()
                     logger.warning(
-                        "Pipeline DB row missing %r column — EmptyData will have "
-                        "no cached hash; flow-through unavailable for this row. "
-                        "instance_id: %r",
+                        "%sPipeline DB row missing %r column — EmptyData will have "
+                        "no cached hash; flow-through unavailable for this row.%s",
+                        f"{label}: " if label is not None else "",
                         constants.OUTPUT_DATA_HASH_COL,
-                        instance,
+                        f" instance_id: {instance!r}" if label is None else "",
                     )
                     cached_hash = None
                 else:
@@ -5140,8 +5142,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     merged_df.select(INSTANCE_ID_COL), on=INSTANCE_ID_COL, how="anti"
                 )
             if missing_instances.height > 0:
+                label = restored_read_label.get()
                 logger.warning(
-                    _NO_STORED_RESULT_MESSAGE,
+                    f"{label}: {_NO_STORED_RESULT_MESSAGE}"
+                    if label is not None
+                    else _NO_STORED_RESULT_MESSAGE,
                     missing_instances.get_column(INSTANCE_ID_COL).n_unique(),
                 )
 
