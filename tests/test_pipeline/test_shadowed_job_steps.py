@@ -308,7 +308,7 @@ def test_pending_operator_steps_on_aliased_slots_can_be_saved_and_loaded(
 
 
 @pytest.mark.parametrize(("case", "reverse"), _REFUSALS)
-def test_load_keeps_existing_refusal_of_colliding_stubs(
+def test_loaded_job_refuses_steps_with_colliding_bindings(
     case: str, reverse: bool, tmp_path: Path
 ) -> None:
     pipeline = Pipeline("matrix")
@@ -321,5 +321,7 @@ def test_load_keeps_existing_refusal_of_colliding_stubs(
     job.bind(sources=bindings)
     path = tmp_path / "job.json"
     job.save(path)
-    with pytest.raises(NotImplementedError, match=r"StreamBase\.identity_structure"):
-        _ = PipelineJob.load(path)
+    loaded = PipelineJob.load(path)
+    loaded.bind(sources=bindings, database=DeltaTableDatabase(tmp_path / "db"))
+    with pytest.raises(ValueError, match=_refusal_message(case)):
+        _run(loaded, False)

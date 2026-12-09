@@ -240,6 +240,7 @@ def _source_result(case: str, kind: str, asynchronous: bool) -> dict[str, Any]:
                 "id",
                 source_id=kind,
                 data_context=context,
+                tag_only_columns=True,
                 record_id_columns="id",
                 polling_config=PollingConfig(interval=0.01, duration=0.5),
             )

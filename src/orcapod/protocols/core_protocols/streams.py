@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     import polars as pl
     import pyarrow as pa
 
-    from orcapod.protocols.core_protocols.pod import PodProtocol
+    from orcapod.protocols.core_protocols.pod import StreamProducerProtocol
 
 
 class StreamViewProtocol(Protocol):
@@ -109,7 +109,7 @@ class StreamProtocol(
     # TODO: add substream system
 
     @property
-    def producer(self) -> "PodProtocol | None":
+    def producer(self) -> "StreamProducerProtocol | None":
         """
         The pod that produced this stream, if any.
 
@@ -118,8 +118,7 @@ class StreamProtocol(
         have no source pod.
 
         Returns:
-            PodProtocol: The source pod that created this stream
-            None: This is a root stream with no source pod
+            The producer that created this stream, or ``None`` if there is no pod.
         """
         ...
 

@@ -408,8 +408,7 @@ def test_loaded_csv_of_another_type_is_left_unbound(
     assert job.unbound_sources == ["csv"]
     with pytest.raises(UnboundSourceError):
         _ = _csv_slot(job).as_table()
-    with pytest.raises(RuntimeError, match="cannot execute a loaded job"):
-        _ = job.run()
+    assert job.run().ran_nothing
     _ = (tmp_path / "fixed.csv").write_text("id,x\n0,7\n")
     job.bind(
         sources={
@@ -422,6 +421,8 @@ def test_loaded_csv_of_another_type_is_left_unbound(
         }
     )
     assert _csv_slot(job).as_table().column("x").to_pylist() == [7]
+    assert not job.run().ran_nothing
+    assert job.nodes["renamed"].as_table().column("y").to_pylist() == [7]
 
 
 def test_loaded_csv_now_narrower_is_bound_as_declared(tmp_path: pathlib.Path) -> None:

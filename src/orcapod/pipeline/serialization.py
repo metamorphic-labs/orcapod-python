@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
+import importlib
 import json as _json
 import logging
 import re
+import types
+import typing
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable
 from enum import Enum
 from functools import partial
+from operator import attrgetter
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
 from orcapod.logical_types.canonical_form import (
@@ -26,11 +31,14 @@ from orcapod.logical_types.identifier import (
 from orcapod.semantic_types._schema_conversion import arrow_schema_for_types
 from orcapod.types import Schema
 from orcapod.types.argument_groups import SymmetricGroup
+from orcapod.utils.canonical_type_names import canonical_module_name
 from orcapod.utils.schema_utils import ReservedColumnNameError, require_names_not_system
 
 if TYPE_CHECKING:
     import pyarrow as pa
 
+    from orcapod.contexts import DataContext
+    from orcapod.protocols.core_protocols import FunctionPodProtocol
     from orcapod.pipeline.composite_observer import CompositeObserver
     from orcapod.pipeline.logging_observer import LoggingObserver
     from orcapod.pipeline.status_observer import StatusObserver
@@ -842,10 +850,98 @@ def resolve_operator_from_config(config: dict[str, Any]) -> Any:
     return cls.from_config(config)
 
 
+def saved_function_name(descriptor: dict[str, Any]) -> str:
+    """Return the qualified callable name recorded for a function node."""
+    config = descriptor.get("function_config", {}).get("data_function", {})
+    details = config.get("config", config)
+    if "function_name" in details and (module := details.get("module_path")):
+        if callable_name := details.get("callable_name"):
+            return f"{module}.{callable_name}"
+    uri = descriptor.get("node_uri") or ("<unknown>",)
+    return uri[0]
+
+
+def resolve_saved_function_pod(descriptor: dict[str, Any]) -> FunctionPodProtocol:
+    """Rebuild the function pod using its saved configuration and imported callable."""
+    from orcapod.contexts import resolve_saved_context
+    from orcapod.core.function_pod import FallThroughPod, FunctionPod
+
+    if not (config := descriptor.get("function_config")):
+        raise ValueError("no function configuration was saved")
+    data_context = resolve_saved_context(descriptor.get("data_context_key"))
+    if FALL_THROUGH_TAGS_KEY in config:
+        return FallThroughPod.from_config(config, data_context=data_context)
+    return FunctionPod.from_config(config, data_context=data_context)
+
+
+def serialize_function_annotation(annotation: object) -> dict[str, Any]:
+    """Save a Python schema override without widening it to its Arrow storage type."""
+    if annotation is type(None):
+        return {"kind": "none_type"}
+    if annotation is Ellipsis:
+        return {"kind": "ellipsis"}
+    if isinstance(annotation, type):
+        return {
+            "kind": "type",
+            "module": canonical_module_name(annotation),
+            "qualname": annotation.__qualname__,
+        }
+
+    origin = typing.get_origin(annotation)
+    args = typing.get_args(annotation)
+    if origin is typing.Literal:
+        return {"kind": "literal", "values": repr(args)}
+    if origin is types.UnionType or origin is typing.Union:
+        return {
+            "kind": "union",
+            "args": [serialize_function_annotation(arg) for arg in args],
+        }
+    if isinstance(origin, type):
+        return {
+            "kind": "generic",
+            "origin": serialize_function_annotation(origin),
+            "alias": getattr(annotation, "_name", None),
+            "args": [serialize_function_annotation(arg) for arg in args],
+        }
+    return {"kind": "unavailable", "annotation": str(annotation)}
+
+
+def restore_function_annotation(config: dict[str, Any]) -> Any:
+    """Restore a declared type from its saved Python schema override."""
+    kind = config["kind"]
+    if kind == "none_type":
+        return type(None)
+    if kind == "ellipsis":
+        return Ellipsis
+    if kind == "type":
+        resolved = attrgetter(config["qualname"])(
+            importlib.import_module(config["module"])
+        )
+        if isinstance(resolved, type):
+            return resolved
+        raise TypeError(f"The saved schema type {config['qualname']!r} is not a type.")
+    if kind == "literal":
+        return typing.Literal[ast.literal_eval(config["values"])]
+    if kind == "union":
+        return typing.Union[
+            tuple(restore_function_annotation(arg) for arg in config["args"])
+        ]
+    if kind == "generic":
+        origin = restore_function_annotation(config["origin"])
+        args = tuple(restore_function_annotation(arg) for arg in config["args"])
+        if name := config.get("alias"):
+            alias = getattr(typing, name)
+            if typing.get_origin(alias) is origin:
+                return alias[args]
+        return types.GenericAlias(origin, args)
+    raise ValueError(f"Cannot restore saved schema type {config.get('annotation')!r}.")
+
+
 def resolve_data_function_from_config(
     config: dict[str, Any],
     *,
     fallback_to_proxy: bool = False,
+    data_context: DataContext | None = None,
 ) -> Any:
     """Reconstruct a data function from a config dict.
 
@@ -855,6 +951,7 @@ def resolve_data_function_from_config(
         fallback_to_proxy: If ``True`` and reconstruction fails (unknown type,
             ``ImportError``, ``AttributeError``, etc.), return a
             ``DataFunctionProxy`` instead of raising.
+        data_context: The saved context for a Python data function.
 
     Returns:
         A new data function instance constructed from the config, or a
@@ -865,6 +962,8 @@ def resolve_data_function_from_config(
         ValueError: If the type ID is missing or unknown and
             *fallback_to_proxy* is ``False``.
     """
+    from orcapod.core.data_function import PythonDataFunction
+
     _ensure_registries()
     type_id = config.get("data_function_type_id")
     if type_id not in DATA_FUNCTION_REGISTRY:
@@ -878,6 +977,8 @@ def resolve_data_function_from_config(
         )
     cls = DATA_FUNCTION_REGISTRY[type_id]
     try:
+        if cls is PythonDataFunction:
+            return cls.from_config(config, data_context=data_context)
         return cls.from_config(config)
     except (ImportError, ModuleNotFoundError, AttributeError) as exc:
         if fallback_to_proxy:
@@ -2465,8 +2566,17 @@ def check_saved_source_config(config: dict[str, Any]) -> None:
         check(config)
 
 
+def _saved_source_class_for_tag_validation(kind: object) -> type | None:
+    """Look up a saved kind for tag validation, including manually rebound sources."""
+    from orcapod.core.sources.polling_source import PollingSource
+
+    if kind == PollingSource.SOURCE_KIND:
+        return PollingSource
+    return SOURCE_REGISTRY.get(kind) if isinstance(kind, str) else None
+
+
 def require_tag_only_columns(config: dict[str, Any]) -> None:
-    """Refuse a saved source config that does not state its plain tags.
+    """Require saved sources to state their plain tags and polling sources all tags.
 
     Every source of a saved file that takes ``tag_only_columns`` writes it (ITL-1019,
     ITL-1159), nested sources (the inner source of a cached source, a derived source's
@@ -2476,9 +2586,11 @@ def require_tag_only_columns(config: dict[str, Any]) -> None:
         config: A saved source config.
 
     Raises:
-        ValueError: If the config, or a source config nested in it, takes the option
-            and lacks it.
+        ValueError: If a config lacks the required option or a polling source's
+            tag declarations are missing or malformed.
     """
+    from orcapod.core.sources.polling_source import PollingSource
+
     _ensure_registries()
     # Only the nested source fields hold source configs; any other mapping (a filter
     # such as ``where``) is the source's own data, whatever its keys.
@@ -2486,7 +2598,7 @@ def require_tag_only_columns(config: dict[str, Any]) -> None:
         nested = config.get(key)
         if isinstance(nested, dict):
             require_tag_only_columns(cast("dict[str, Any]", nested))
-    cls = SOURCE_REGISTRY.get(config.get("source_type"))  # pyright: ignore[reportArgumentType]  # any saved value
+    cls = _saved_source_class_for_tag_validation(config.get("source_type"))
     if cls is None or not getattr(cls, "TAKES_TAG_ONLY_COLUMNS", False):
         return
     if "tag_only_columns" not in config:
@@ -2494,19 +2606,38 @@ def require_tag_only_columns(config: dict[str, Any]) -> None:
             "a saved file states the plain tags of every source, but source config "
             f"{config.get('source_type')!r} has no tag_only_columns"
         )
+    if cls is PollingSource:
+        if "tag_columns" not in config:
+            raise ValueError("a saved polling source has no tag_columns")
+        tag_columns = config["tag_columns"]
+        if not isinstance(tag_columns, str) and not (
+            isinstance(tag_columns, list)
+            and all(isinstance(name, str) for name in tag_columns)
+        ):
+            raise ValueError(
+                "polling tag_columns must be a column name or list of names"
+            )
+        tag_only = config["tag_only_columns"]
+        if not isinstance(tag_only, (str, bool)) and not (
+            isinstance(tag_only, list)
+            and all(isinstance(name, str) for name in tag_only)
+        ):
+            raise ValueError(
+                "polling tag_only_columns must be a boolean, column name, or list of names"
+            )
 
 
 def check_source_config_binding(
     config: dict[str, Any], tag_names: Iterable[str], data_names: Iterable[str]
 ) -> None:
-    """Refuse a saved source config whose data-tags contradict its slot.
+    """Refuse a saved source config whose tag bindings contradict its slot.
 
     The source config (``tag_columns`` and ``tag_only_columns``) and the slot's saved
     schema (a name in both halves is a data-tag) each state the source's
     bindings, independently; a file in which they disagree is refused before the
-    source is rebuilt (ITL-1019). A config of a source that does not take the option,
-    or one whose ``tag_columns`` is absent or ``None`` (a database source that takes
-    its tags from the table's keys), is not checked here.
+    source is rebuilt (ITL-1019). Polling sources always state their user tags, so
+    those names must also match the slot, including when a cache wraps them. A
+    database source may leave ``tag_columns`` unset to infer tags from table keys.
 
     Args:
         config: A saved source config (``require_tag_only_columns`` checked).
@@ -2514,12 +2645,24 @@ def check_source_config_binding(
         data_names: The slot's saved data column names.
 
     Raises:
-        ValueError: If the config and the slot name different data-tags.
+        ValueError: If the config and the slot name different data-tags or a
+            polling config and its slot name different user tags.
     """
-    from orcapod.core.data_tags import data_tag_names, source_data_tags
+    from orcapod.core.data_tags import source_data_tags
+    from orcapod.core.sources.cached_source import CachedSource
+    from orcapod.core.sources.polling_source import PollingSource
 
     _ensure_registries()
-    cls = SOURCE_REGISTRY.get(config.get("source_type"))  # pyright: ignore[reportArgumentType]  # any saved value
+    if config.get("source_type") == CachedSource.SOURCE_KIND:
+        # A cache exposes its source's column roles. Other wrappers can change them.
+        while config.get("source_type") == CachedSource.SOURCE_KIND:
+            inner = config.get("inner_source")
+            if not isinstance(inner, dict):
+                return
+            config = cast("dict[str, Any]", inner)
+        if config.get("source_type") != PollingSource.SOURCE_KIND:
+            return
+    cls = _saved_source_class_for_tag_validation(config.get("source_type"))
     if cls is None or not getattr(cls, "TAKES_TAG_ONLY_COLUMNS", False):
         return
     tag_columns = config.get("tag_columns")
@@ -2530,8 +2673,14 @@ def check_source_config_binding(
     if isinstance(tag_columns, str):
         tag_columns = [tag_columns]
     configured = source_data_tags(tag_columns, config["tag_only_columns"])
-    declared = data_tag_names(tag_names, data_names)
-    if set(configured) != set(declared):
+    slot_tags = set(tag_names)
+    if cls is PollingSource and (configured_tags := set(tag_columns)) != slot_tags:
+        raise ValueError(
+            f"its polling tag_columns are {sorted(configured_tags)}, but its slot's "
+            f"saved schema declares tags {sorted(slot_tags)}"
+        )
+    declared = slot_tags.intersection(data_names)
+    if set(configured) != declared:
         raise ValueError(
             f"its config makes {sorted(configured)} data-tags, but its slot's saved "
             f"schema declares {sorted(declared)}"

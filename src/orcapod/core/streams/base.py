@@ -51,10 +51,10 @@ from orcapod.core.streams.view import (
 from orcapod.protocols.core_protocols import (
     ArgumentGroup,
     DataProtocol,
-    PodProtocol,
     StreamProtocol,
     TagProtocol,
 )
+from orcapod.protocols.core_protocols.pod import StreamProducerProtocol
 from orcapod.protocols.core_protocols.streams import RecordBatchInput
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, ColumnRef, Condition, ContentHash, Schema
@@ -868,7 +868,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
 
     @property
     @abstractmethod
-    def producer(self) -> PodProtocol | None: ...
+    def producer(self) -> StreamProducerProtocol | None: ...
 
     @property
     @abstractmethod
@@ -880,7 +880,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
             raise NotImplementedError("StreamBase.identity_structure")
         return producer, producer.argument_symmetry(self.upstreams)
 
-    def _identity_producer(self) -> PodProtocol | None:
+    def _identity_producer(self) -> StreamProducerProtocol | None:
         """Return the producer when its identity is available."""
         require_current_outputs(self)
         producer = self.producer

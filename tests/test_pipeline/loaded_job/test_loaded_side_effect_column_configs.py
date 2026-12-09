@@ -120,6 +120,18 @@ def _run_load_only(job: PipelineJob, orchestrator: str) -> Any:
     return job.run(load_only=True)
 
 
+def test_restored_standalone_side_effect_and_its_dependents_are_not_runnable(
+    tmp_path: pathlib.Path,
+) -> None:
+    _, loaded = _run_save_load(_side_effect_job, tmp_path)
+
+    assert loaded.is_runnable("left")
+    for label in ("delivered", "joined", "summed"):
+        assert not loaded.is_runnable(label), label
+    _ = loaded.run(load_only=True)
+    assert loaded.nodes["delivered"].as_table().num_rows == ROWS
+
+
 @pytest.mark.parametrize("config", list(COLUMN_CONFIGS))
 def test_a_restored_side_effect_node_has_the_live_schema_under_every_column_config(
     tmp_path: pathlib.Path, config: str

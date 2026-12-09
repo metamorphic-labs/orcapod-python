@@ -1037,6 +1037,10 @@ class RestrictedAggregationWarning(UserWarning):
     """
 
 
+class FunctionRestorationWarning(UserWarning):
+    """A saved function node cannot restore its original function and is read-only."""
+
+
 class OrcapodDatabaseContentWarning(UserWarning):
     """A loaded node's database holds another number of rows than the saved run recorded.
 

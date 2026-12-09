@@ -150,17 +150,18 @@ class DynamicSourceProtocol(Protocol[T]):
         ``PollingSource`` will close its channel cleanly.
 
     ``schema()`` method:
-        ``schema()`` returns a ``Schema`` mapping column names to Python types,
-        or ``None`` if the schema is not known ahead of time::
+        ``schema()`` returns a Python ``Schema`` mapping column names to Python
+        types, a ``pa.Schema`` specifying exact Arrow types, or ``None`` if the
+        schema is not known ahead of time::
 
             def schema(self) -> Schema | None:
                 return Schema({"id": int, "val": float, "label": str})
 
-        When ``schema()`` returns non-``None``, ``PollingSource`` uses it as
-        the declared column schema and splits it into tag columns (based on
-        ``tag_columns``) and data columns automatically — no schema-inference
-        fetch is needed. When ``schema()`` returns ``None``, schema is inferred
-        from the first batch returned by ``fetch()``.
+        When ``schema()`` returns a declaration, ``PollingSource`` can report its
+        tag and data schemas without fetching. Columns in ``tag_columns``
+        appear in both schemas unless kept plain by ``tag_only_columns``.
+        When ``schema()`` returns ``None``, the schema is inferred from the first
+        non-empty batch returned by ``fetch()``.
 
     Example::
 
@@ -306,10 +307,10 @@ class DynamicSourceProtocol(Protocol[T]):
         and a ``pa.Schema`` means exactly its Arrow types. A fetched batch whose
         Arrow types differ is refused before it is committed.
 
-        When ``None``, schema is inferred from the first batch returned by
-        ``fetch()``.
+        When ``None``, the schema is inferred from the first non-empty batch
+        returned by ``fetch()``.
 
-        The returned ``Schema`` must include all columns that ``fetch()`` will
+        A declared schema must include all columns that ``fetch()`` will
         produce, including all columns named in ``tag_columns``. Returning a
         schema that omits a declared tag column raises ``ValueError`` at
         ``PollingSource`` construction time.
