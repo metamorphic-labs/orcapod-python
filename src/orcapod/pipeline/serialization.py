@@ -31,6 +31,7 @@ from orcapod.utils.schema_utils import ReservedColumnNameError, require_names_no
 if TYPE_CHECKING:
     import pyarrow as pa
 
+    from orcapod.contexts import DataContext
     from orcapod.protocols.core_protocols import FunctionPodProtocol
     from orcapod.pipeline.composite_observer import CompositeObserver
     from orcapod.pipeline.logging_observer import LoggingObserver
@@ -855,19 +856,22 @@ def saved_function_name(descriptor: dict[str, Any]) -> str:
 
 def resolve_saved_function_pod(descriptor: dict[str, Any]) -> FunctionPodProtocol:
     """Rebuild the function pod using its saved configuration and imported callable."""
+    from orcapod.contexts import resolve_saved_context
     from orcapod.core.function_pod import FallThroughPod, FunctionPod
 
     if not (config := descriptor.get("function_config")):
         raise ValueError("no function configuration was saved")
+    data_context = resolve_saved_context(descriptor.get("data_context_key"))
     if FALL_THROUGH_TAGS_KEY in config:
-        return FallThroughPod.from_config(config)
-    return FunctionPod.from_config(config)
+        return FallThroughPod.from_config(config, data_context=data_context)
+    return FunctionPod.from_config(config, data_context=data_context)
 
 
 def resolve_data_function_from_config(
     config: dict[str, Any],
     *,
     fallback_to_proxy: bool = False,
+    data_context: DataContext | None = None,
 ) -> Any:
     """Reconstruct a data function from a config dict.
 
@@ -877,6 +881,7 @@ def resolve_data_function_from_config(
         fallback_to_proxy: If ``True`` and reconstruction fails (unknown type,
             ``ImportError``, ``AttributeError``, etc.), return a
             ``DataFunctionProxy`` instead of raising.
+        data_context: The saved context for a Python data function.
 
     Returns:
         A new data function instance constructed from the config, or a
@@ -887,6 +892,8 @@ def resolve_data_function_from_config(
         ValueError: If the type ID is missing or unknown and
             *fallback_to_proxy* is ``False``.
     """
+    from orcapod.core.data_function import PythonDataFunction
+
     _ensure_registries()
     type_id = config.get("data_function_type_id")
     if type_id not in DATA_FUNCTION_REGISTRY:
@@ -900,6 +907,8 @@ def resolve_data_function_from_config(
         )
     cls = DATA_FUNCTION_REGISTRY[type_id]
     try:
+        if cls is PythonDataFunction:
+            return cls.from_config(config, data_context=data_context)
         return cls.from_config(config)
     except (ImportError, ModuleNotFoundError, AttributeError) as exc:
         if fallback_to_proxy:

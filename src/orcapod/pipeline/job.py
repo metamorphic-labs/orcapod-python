@@ -2281,10 +2281,22 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         return _json.dumps(output, indent=2)
 
+    def _record_direct_run(self, nodes: Sequence[JobNode]) -> None:
+        """Update restored run keys for nodes committed by a direct node run."""
+        if self._saved_run is None:
+            return
+        hashes = self._saved_run["node_job_content_hashes"]
+        expected_rows = self._saved_run.get("expected_rows", {})
+        for node in nodes:
+            if isinstance(node, (FunctionJobNode, OperatorJobNode)):
+                hashes[node.label] = node.content_hash().to_string()
+                # The saved advisory count describes the previous run.
+                expected_rows.pop(node.label, None)
+
     def _run_record(self) -> dict[str, Any]:
         """Return the run metadata to write to a job file."""
-        # Until a full run completes, preserve the saved run's status and unbound
-        # slots independently of which sources are available in this process.
+        # Until a whole-job run completes, preserve the saved run's status and
+        # unbound slots. Direct runs refresh only the nodes that ran.
         if self._saved_run is not None:
             return self._saved_run
 

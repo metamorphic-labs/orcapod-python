@@ -81,6 +81,7 @@ from orcapod.errors import (
     PipelineJobRequiredError,
     OrcapodDatabaseReadError,
     OrcapodDatabaseWriteError,
+    UnboundSourceError,
     UnstorableColumnError,
 )
 from orcapod.contexts.stored import (
@@ -978,9 +979,12 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
     _row_count_checked: bool = False
 
     def _object_hash(self) -> ContentHash:
-        """Keep the graph key stable when a restored node stores another run."""
-        if self._operator is not None and (key := self._descriptor.get("content_hash")):
-            return ContentHash.from_string(key)
+        """Key a runnable operator by its bindings independently of the stored run."""
+        if self._loaded and self._operator is not None:
+            try:
+                return self._current_content_hash()
+            except UnboundSourceError:
+                pass
         return super()._object_hash()
 
     @property
@@ -1664,12 +1668,16 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         except Exception as exc:
             raise OrcapodDatabaseWriteError(path, node_label=self.label) from exc
 
-        if self._loaded:
-            self._saved_run_content_hash = node_content_hash.to_string()
-            self._expected_row_count = None
+        self._record_stored_run_hash(node_content_hash)
         self._cached_output_table = output_table.drop(
             [self.HASH_COLUMN_NAME, constants.NODE_CONTENT_HASH_COL]
         )
+
+    def _record_stored_run_hash(self, content_hash: ContentHash) -> None:
+        """Select this LOG run for stored reads after its output has succeeded."""
+        if self._loaded:
+            self._saved_run_content_hash = content_hash.to_string()
+            self._expected_row_count = None
 
     def _account_for_stale_tables(self) -> None:
         """Report operator caches at other layouts once per attached database."""
@@ -2696,6 +2704,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 self._cached_output_stream = (
                     StaticOutputOperatorPod._zero_rows_in_row_order(empty_result)
                 )
+                if should_store and self._loaded:
+                    self._record_stored_run_hash(self._current_content_hash())
 
             self._update_modified_time()
 
@@ -2823,6 +2833,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 self._cached_output_stream = (
                     StaticOutputOperatorPod._zero_rows_in_row_order(empty_result)
                 )
+                if should_store and self._loaded:
+                    self._record_stored_run_hash(self._current_content_hash())
             self._update_modified_time()
             ctx_obs.on_node_end(node_label, node_hash)
         except BaseException as error:
