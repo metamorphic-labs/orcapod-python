@@ -715,9 +715,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                             if dependency is not None:
                                 raise binding_dependency_error(dependency, node.name)
 
-        self._compile_nodes(
-            check_compiled_nodes, initial_nodes=self._initial_nodes
-        )
+        self._compile_nodes(check_compiled_nodes, initial_nodes=self._initial_nodes)
         self._has_uncompiled_invocations = False
         self._restored_step_keys = {
             id(self._persistent_node_map[self._compiled_key(key)]): key
