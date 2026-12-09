@@ -14,7 +14,7 @@ from __future__ import annotations
 import datetime as dt
 import random
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pytest
@@ -120,6 +120,30 @@ SCREENED = [
         {1.5: "a", **{i: "a" for i in range(ELEMENT_CHECK_LIMIT)}},
         id="float-key-in-dict",
     ),
+    pytest.param(
+        list[Literal["yes", "no"]],
+        ["yes", "maybe"],
+        ["yes", "maybe", *_padding("no")],
+        id="value-outside-literal",
+    ),
+    pytest.param(
+        list[Literal[1, 2]],
+        [1, True],
+        [1, True, *_padding(2)],
+        id="bool-for-int-literal",
+    ),
+    pytest.param(
+        list[Literal["yes"] | None],
+        [None, "no"],
+        [None, "no", *_padding("yes")],
+        id="value-outside-optional-literal",
+    ),
+    pytest.param(
+        list[Literal["yes"]],
+        ["yes", ["yes"]],
+        ["yes", ["yes"], *_padding("yes")],
+        id="unhashable-for-literal",
+    ),
 ]
 
 
@@ -152,6 +176,11 @@ def test_a_wrong_scalar_deep_in_a_large_list_is_refused_with_its_path() -> None:
         pytest.param(list[int], [True, *range(50)], id="bool-for-int-walked"),
         pytest.param(list[float | None], [None, *_padding(0.5)], id="optional"),
         pytest.param(set[str], {str(i) for i in range(50)}, id="set-str"),
+        pytest.param(
+            list[Literal["yes", "no"] | None],
+            ["yes", None, *_padding("no")],
+            id="literal",
+        ),
         pytest.param(dict[str, float], {str(i): 0.5 for i in range(50)}, id="dict"),
         pytest.param(
             list[dt.date],

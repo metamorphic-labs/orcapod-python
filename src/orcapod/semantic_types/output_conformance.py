@@ -36,9 +36,10 @@ decision, ITL-2132). A container with more elements than this is checked as a
 container (a list is a list, a set a set, a dict a dict), and its elements are not
 walked one by one. Where the elements are declared a plain scalar type
 (``_screened_types``), their types are screened at C speed instead
-(``set(map(type, ...))``): when every element's type is exactly one the declared type
-accepts, nothing more is done; otherwise the elements are walked as for a short
-container, so a wrong element gets the same error and hint. Elements of any other
+(``set(map(type, ...))``), and where they are declared a ``Literal`` their types and
+values (``_literal_members``): when every element passes, nothing more is done;
+otherwise the elements are walked as for a short container, so a wrong element gets
+the same error and hint. Elements of any other
 declared type (a user class, a nested container) in a large container are left to
 storage, which may refuse them with a less specific error, or convert them silently
 (pyarrow stores ``1.5`` given for an ``int`` as ``1``).
@@ -160,12 +161,40 @@ def _screened_types(declared: object) -> frozenset[type] | None:
     return None
 
 
+def _literal_members(declared: object) -> frozenset[tuple[type, object]] | None:
+    """Return the ``(type, value)`` pairs a ``Literal`` (optionally ``| None``) names.
+
+    ``None`` when ``declared`` is not such a type. A literal member matches by exact
+    type and value (``_Checker.check``), which a pair compares: ``(bool, True)`` is not
+    ``(int, 1)``.
+    """
+    origin = typing.get_origin(declared)
+    if origin in (typing.Union, types.UnionType):
+        args = typing.get_args(declared)
+        non_none = [a for a in args if a is not type(None)]
+        if len(non_none) != 1 or len(non_none) == len(args):
+            return None
+        inner = _literal_members(non_none[0])
+        return None if inner is None else inner | {(type(None), None)}
+    if origin is typing.Literal:
+        return frozenset((type(member), member) for member in typing.get_args(declared))
+    return None
+
+
 def _screen_passes(elements: typing.Iterable[object], declared: object) -> bool:
     """Return whether the elements of a large container need no element walk.
 
-    True when ``declared`` is not screened (its elements are left unchecked) or when
-    every element's type is exactly one the screen accepts.
+    True when ``declared`` is not screened (its elements are left unchecked), when
+    every element's type is exactly one the screen accepts, or, for a ``Literal``,
+    when every element is one of its members by type and value. ``elements`` is
+    iterated more than once, so it must be a collection or a view.
     """
+    members = _literal_members(declared)
+    if members is not None:
+        try:
+            return set(zip(map(type, elements), elements, strict=True)) <= members
+        except TypeError:  # An unhashable element: the element walk reports it.
+            return False
     accepted = _screened_types(declared)
     return accepted is None or set(map(type, elements)) <= accepted
 
