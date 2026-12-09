@@ -291,6 +291,19 @@ def _saved_job_scope(database: dict[str, Any], scope: tuple[str, ...]) -> str | 
     return _local_job_scope(root, prefix + scope)
 
 
+def _located(database: DeltaTableDatabase) -> dict[str, Any]:
+    """The database's saved config with the S3 endpoint it reads, if any.
+
+    The endpoint is the store's identity, not a credential: a reader whose settings
+    select another endpoint is refused rather than reading the same bucket and path
+    on another store.
+    """
+    config = database.to_config()
+    if (endpoint := database.s3_endpoint) is not None:
+        config["endpoint"] = endpoint
+    return config
+
+
 def stored_node_config(
     node: StoredNode, dependencies: tuple[StoredBindingDependency, ...] | None
 ) -> dict[str, Any] | None:
@@ -315,7 +328,7 @@ def stored_node_config(
     }
     saved: dict[str, Any] = {
         "job_name": list(node.job_name or ()),
-        "database": database.to_config(),
+        "database": _located(database),
         "node": descriptor,
     }
     if isinstance(node, FunctionJobNode):
@@ -326,7 +339,7 @@ def stored_node_config(
             return None
         result_config = result_reader.result_database.to_config()
         if result_config != database.at("_result").to_config():
-            saved["result_database"] = result_config
+            saved["result_database"] = _located(result_reader.result_database)
         # Descriptors name the unversioned result path. The reader appends the layout
         # and the data-function record revision, just as it does for a saved job.
         result_path = node._saved_view_result_path(  # pyright: ignore[reportPrivateUsage]  # same path as the stored reader
@@ -419,6 +432,12 @@ def stored_node_config_for_resave(config: dict[str, Any]) -> dict[str, Any] | No
             "root_uri": root,
             "base_path": list(prefix) if isinstance(prefix, list) else [],
         }
+        endpoint = database.get("endpoint")
+        if endpoint is not None:
+            # An endpoint with an embedded login cannot be shared, as a root cannot.
+            if not _safe_location(endpoint) or "://" not in endpoint:
+                return None
+            saved[key]["endpoint"] = endpoint
     descriptor = config["node"]
     _require_descriptor_fields(descriptor)
     node = {
@@ -484,15 +503,31 @@ def check_saved_stored_node(config: object) -> None:
         raise InvalidStoredNodeError("invalid stored node descriptor") from None
 
 
+def _same_directory(first: str, second: str) -> bool:
+    """Whether two directory texts name one directory (by text if one is gone)."""
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return os.path.abspath(first) == os.path.abspath(second)
+
+
 def _with_local_root(config: dict[str, Any]) -> dict[str, Any]:
-    """The config with a relative local root resolved as a source path is.
+    """The config with a relative local root read from the load directory.
 
-    A relative root is read from the directory ``local_path_base`` gives (a
-    read-only view's load directory), else from the working directory. A URI or
-    an absolute path is kept as saved; the saved config itself is not changed.
+    Inside ``local_path_base`` (a read-only view's deferred reader) whose
+    directory is not the working directory, a relative root is resolved from that
+    directory. Otherwise, and for a URI or an absolute path, the config is kept
+    as saved, so the root text is saved again as given.
     """
-    from orcapod.core.sources.base import is_uri, resolved_local_path
+    from orcapod.core.sources.base import (
+        active_local_path_base,
+        is_uri,
+        resolved_local_path,
+    )
 
+    base = active_local_path_base()
+    if base is None or _same_directory(base, os.getcwd()):
+        return config
     key = "root_uri" if "root_uri" in config else "base_path"
     root = config.get(key)
     if not isinstance(root, str) or is_uri(root) or os.path.isabs(root):
@@ -513,13 +548,19 @@ def _open_database(
             _with_local_root(config), db_registry=db_registry, create_base_path=False
         )
         assert isinstance(database, DeltaTableDatabase)
-        return database
     except Warning:
         raise
     except Exception as exc:
         raise StoredSourceUnavailableError(
             f"could not open the upstream database ({type(exc).__name__})"
         ) from None
+    if database.s3_endpoint != config.get("endpoint"):
+        # The same bucket and path on another store: never read it as the saved one.
+        raise StoredSourceUnavailableError(
+            "the reader's settings select another S3 endpoint than the upstream "
+            "store's; rebind the slot manually"
+        )
+    return database
 
 
 def _require_stored_table(

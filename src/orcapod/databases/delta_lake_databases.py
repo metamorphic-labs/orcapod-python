@@ -2044,6 +2044,9 @@ _CREDENTIAL_STORAGE_OPTION_KEYS = frozenset(
 )
 
 
+_ENDPOINT_OPTION_KEYS = frozenset({"aws_endpoint_url", "aws_endpoint"})
+
+
 def storage_options_hold_secret(options: object) -> bool:
     """Whether saved storage options set an option the save policy omits.
 
@@ -5163,6 +5166,25 @@ class DeltaTableDatabase:
     def storage_location(self) -> str:
         """The URI of this database's storage root."""
         return self._root_uri
+
+    @property
+    def s3_endpoint(self) -> str | None:
+        """The S3 endpoint this database reads, or ``None`` for the default one.
+
+        Taken from the storage options (``AWS_ENDPOINT_URL`` or ``AWS_ENDPOINT``,
+        any case), else from the environment variables of the same names, as
+        deltalake takes it; a trailing ``/`` is dropped. ``None`` for a root that is
+        not an S3 URI.
+        """
+        if self._root_uri.split("://", 1)[0].lower() not in ("s3", "s3a"):
+            return None
+        for name, value in self._storage_options.items():
+            if name.lower() in _ENDPOINT_OPTION_KEYS and value:
+                return value.rstrip("/")
+        for name in ("AWS_ENDPOINT_URL", "AWS_ENDPOINT"):
+            if value := os.environ.get(name):
+                return value.rstrip("/")
+        return None
 
     @property
     def base_path(self) -> tuple[str, ...]:
