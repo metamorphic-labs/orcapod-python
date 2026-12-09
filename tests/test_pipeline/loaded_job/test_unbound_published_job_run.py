@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import subprocess
 import sys
@@ -328,6 +329,55 @@ def test_targeted_run_preserves_saved_source_slot_numbers(
     assert summary.unbound_sources == (uri,)
     (job_warning,) = _binding_warnings(caplog.text)
     assert "slots #2 are unbound" in job_warning
+
+
+@pytest.mark.parametrize("loader", ["repository", "file"])
+def test_slot_numbers_include_slots_without_saved_bindings(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    loader: str,
+) -> None:
+    """A binding-less slot sorts before the slot reported by the loader."""
+    monkeypatch.chdir(tmp_path)
+    path = Path("z")
+    _ = path.write_text("site,day,x,y\na,1,3,8\nb,2,4,9\n")
+    csv = CSVSource(path, tag_columns=["site", "day"], tag_only_columns=True)
+    db = InMemoryArrowDatabase()
+    job = PipelineJob(name="partially_bound", database=db)
+    with job:
+        _ = csv.select_data_columns(["x", "y"], label="from_csv")
+        _ = _source("a").select_data_columns(["x", "y"], label="from_memory")
+    slot = job.nodes["a"]
+    assert isinstance(slot, SourceJobNode)
+    slot.bound_source = None
+    assert job.run().unbound_sources == ("a",)
+    saved = tmp_path / "job.json"
+    job.save(saved)
+    assert set(json.loads(saved.read_text())["bindings"]["sources"]) == {"z"}
+    repository = PipelineRepository(db)
+    _ = repository.publish(job)
+    path.unlink()
+
+    caplog.clear()
+    if loader == "repository":
+        loaded = repository.load("partially_bound", database=db)
+    else:
+        loaded = PipelineJob.load(saved, database=db)
+    load_message = caplog.text
+
+    caplog.clear()
+    _assert_target_skipped(_operator(loaded, "from_csv"), {"z"}, ("from_csv",))
+    (target_warning,) = _binding_warnings(caplog.text)
+
+    caplog.clear()
+    summary = loaded.run(load_only=True)
+    assert set(summary.unbound_sources) == {"a", "z"}
+    (job_warning,) = _binding_warnings(caplog.text)
+
+    assert "Could not reconstruct source #2 " in load_message
+    assert "slots #2 are unbound" in target_warning
+    assert "#2" in job_warning and "#1" not in job_warning
 
 
 def _assert_target_skipped(

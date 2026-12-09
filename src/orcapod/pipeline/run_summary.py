@@ -40,10 +40,10 @@ _ASYNC_ATTRIBUTION_NOTE = (
 )
 
 
-def source_slot_label(name: str, position: int, *, default_name: bool) -> str:
+def source_slot_label(name: str, position: int | None, *, default_name: bool) -> str:
     """Give a slot a display label without exposing a source location."""
     if default_name or any(character in name for character in "/\\:"):
-        return f"#{position}"
+        return f"#{position}" if position is not None else "(hidden name)"
     return repr(name)
 
 

@@ -122,6 +122,11 @@ def _backend(database: WriteDatabase) -> WriteDatabase:
     return database
 
 
+def _source_slot_positions(names: Iterable[str]) -> dict[str, int]:
+    """Number every source slot in the job by name, starting at one."""
+    return {name: position for position, name in enumerate(sorted(set(names)), 1)}
+
+
 def _refuse_shadowed_steps(nodes: Iterable[JobNode]) -> None:
     """Refuse distinct steps that would share an object-keyed DAG vertex (ITL-1767)."""
     steps: dict[JobNode, JobNode] = {}
@@ -525,14 +530,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._compile_nodes(validate_nodes)
         self._has_uncompiled_invocations = False
 
-        slot_names = {
+        slot_positions = _source_slot_positions(
             node.name
             for node in self._persistent_node_map.values()
             if isinstance(node, SourceJobNode)
-        }
-        slot_positions = {
-            name: position for position, name in enumerate(sorted(slot_names), 1)
-        }
+        )
         for slot in previous_slots:
             slot._set_binding_owner(None)  # pyright: ignore[reportPrivateUsage]  # the replaced slot no longer belongs to this job
         previous_sources = self._sources
@@ -2624,13 +2626,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         saved_bindings: dict[str, dict[str, Any]] = data.get("bindings", {}).get(
             "sources", {}
         )
-        # A blueprint slot without a saved binding follows the saved positions.
-        slot_positions = {
-            name: position
-            for position, name in enumerate(
-                dict.fromkeys((*saved_bindings, *sorted(slots))), 1
-            )
-        }
+        slot_positions = _source_slot_positions(slots)
         for spec_name, src_config in saved_bindings.items():
             # Every source states its plain tags (ITL-1019): a refusal is the file's
             # error, not a source that could not be rebuilt.
@@ -2701,7 +2697,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             unresolved_sources[spec_name] = src_config
             slot_label = source_slot_label(
                 spec_name,
-                slot_positions[spec_name],
+                slot_positions.get(spec_name),
                 default_name=src_config.get("source_name_given") is False,
             )
             if isinstance(failure, NotImplementedError) and _is_saved_job_backed_source(
@@ -2715,7 +2711,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 continue
             if isinstance(failure, Warning):
                 raise failure
-            if slot_label.startswith("#"):
+            if spec_name not in slots:
+                remedy = "Check the source bindings in the saved job."
+            elif slot_label.startswith("#"):
                 remedy = (
                     "To read the source node itself, bind a source: "
                     "job.bind(sources={slot_name: source}). "
