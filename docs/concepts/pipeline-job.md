@@ -126,6 +126,15 @@ Three more things a job node offers:
   even before the node has run in this process.
 - **`upstreams`** and **`label`** let you walk the pipeline backwards.
 
+Saving a job with an `as_source()` input over Delta Lake storage records the
+upstream node's storage location. `PipelineJob.load()` and
+`PipelineRepository.load()` reconnect such an input when they can open the saved
+Delta tables with their own storage settings. If a saved location is
+unavailable, loading warns and leaves the slot unbound. Warnings when reading a
+reconnected input identify the receiving slot. An `as_source()` input over
+connector-backed storage saves no location: loading leaves its slot unbound, and
+you rebind it by hand (ITL-2079).
+
 As a stopgap pending ITL-1559, a job cannot absorb steps from another job by
 capturing compiled nodes or other streams that depend on the other job's
 bindable source slots (`SourceJobNode`). The same restriction applies to
@@ -201,7 +210,11 @@ The view exposes stored results for functions with a saved run key and a result
 database. A view opened from a job file can also expose operators with an existing
 cache. These stored sources preserve the identity, Arrow schemas, provenance and
 row selection of `node.as_source()` and can feed another job. A stored-result
-source whose database has no matching rows raises `RuntimeError` when read.
+source whose database has no matching rows raises `RuntimeError` when read. To save a job that
+uses these results as an input, load the upstream job normally and bind its
+`node.as_source()`, or use `node.as_source()` from the live upstream job. The
+source-only view cannot serialize the binding dependencies needed to check for
+feedback between jobs.
 
 `view.unavailable` explains why a source or result is unavailable. Looking up
 an unavailable entry in `view.nodes` raises `KeyError` with its reason. Attribute
@@ -303,8 +316,11 @@ the path it was created with, whatever job reads it, so two jobs given one `Cach
 Every run reads a function node's stored tables (its result table and its pipeline
 records) as they are when the node starts: results that another job, or another handle on
 the same database (a second `DeltaTableDatabase` over the same directory, another
-process), committed before then are reused, not computed again. A read of what is stored
-(`as_source()`, `get_all_records()`) likewise reads the tables as they are at that read.
+process), committed before then are reused, not computed again. `get_all_records()` and
+the first read through `as_source()` likewise read the tables as they are at that read.
+After `as_table()` or row iteration caches the results, reads reuse those rows until
+`check_for_new_data()` refreshes them. A downstream job checks its sources at the start
+of each run.
 For a `DeltaTableDatabase` each costs one read of each of the node's tables' logs: once
 per node and run, or per read call, never per row. Each node looks at its own tables, so
 two nodes of one job that share a result table each read its log once in a run.
@@ -539,6 +555,11 @@ job_c.run()
 print(job_c.bmi.as_table().num_rows)
 # 1
 ```
+
+When you run a specific node with `job.nodes[label].run()`, an unbound source can block the
+target while other upstream branches still run. In a full run, successful upstream writes
+are committed before the unavailable view is returned. The view does not undo those writes
+or other effects that already happened.
 
 Every job also carries its blueprint as `job.pipeline`.
 
@@ -776,6 +797,11 @@ Delta matches these option names case-insensitively.
 name and load them later. The repository holds the same saved text as
 `PipelineJob.save`. For persisted node results, the loaded job uses its saved
 database bindings or the overrides you pass to `load`.
+The saved job keeps the configuration of each in-memory source without its data,
+so bind those sources again with `job.bind(sources=...)` before running the loaded job
+with `load_only=True`.
+For a source derived from another job's stored results, rebind it with the
+upstream job's `node.as_source()`.
 
 ```python
 from orcapod import PipelineRepository

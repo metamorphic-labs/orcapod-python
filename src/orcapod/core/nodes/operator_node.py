@@ -135,6 +135,7 @@ def _stored_only_fields() -> "tuple[pa.Field[Any], pa.Field[Any]]":
 
 
 if TYPE_CHECKING:
+    from orcapod.pipeline.node_run import RunPublication
     from orcapod.protocols.core_protocols.pod import ArgumentGroup
     from orcapod.protocols.core_protocols.streams import (
         RecordBatchInput,
@@ -1715,16 +1716,17 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             [self.HASH_COLUMN_NAME, constants.NODE_CONTENT_HASH_COL]
         )
 
-    def _record_committed_run(self) -> None:
-        """Select the completed full run for subsequent stored reads."""
+    def _stage_committed_run(self, publication: RunPublication) -> None:
+        """Prepare to select the completed full run for stored reads."""
         if self._loaded and self._operator is not None:
             with self._identity_lock:
                 previous_hash = self._stored_run_content_hash
                 run_hash = self.content_hash()
-                self._committed_run_content_hash = run_hash
-                self._expected_row_count = None
+                publication.stage(
+                    self, _committed_run_content_hash=run_hash, _expected_row_count=None
+                )
                 if run_hash != previous_hash:
-                    self._invalidate_identity_chains()
+                    publication.invalidations.append(self._invalidate_identity_chains)
 
     def _account_for_stale_tables(self) -> None:
         """Report operator caches at other layouts once per attached database."""
@@ -2107,6 +2109,9 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         ``last_run`` reports the counts), and the run's writes are committed. A node
         built over streams outside a job runs its operator on them directly.
 
+        If an unbound source blocks this node, runnable upstream branches can still
+        run and commit writes in a full run. The unavailable view does not undo them.
+
         Without a database:
             Always compute via the operator's ``process()`` method.
 
@@ -2122,7 +2127,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
 
         Returns:
             A ``StreamView`` of every row ``as_table()`` then returns, naming its rows
-            as ``head()`` then names them.
+            as ``head()`` then names them. If an unbound source blocks this node,
+            the view is unavailable and ``last_run`` reports the missing bindings.
 
         Raises:
             RuntimeError: If the node's operator could not be restored.
@@ -2166,6 +2172,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         from orcapod.pipeline.node_run import (
             check_sources,
             depends_on_job_nodes,
+            prepare_committed_runs,
             refuse_unloadable_inputs,
             run_with_dependencies,
         )
@@ -2182,6 +2189,12 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             self._last_run = summary
             if not summary.ok:
                 warn_row_failures(summary, caller)
+            if self.label in summary.skipped_nodes:
+                return self._head_without_rows(
+                    ColumnConfig(),
+                    ViewStatus.UNAVAILABLE,
+                    note=summary.unbound_sources_message(),
+                )
             return self._run_view(computed=False)
         if load_only:
             refuse_unloadable_inputs(self)
@@ -2212,7 +2225,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                     self._update_modified_time()
                     computed = True
                 if not load_only and self._cache_mode != CacheMode.LOG:
-                    self._record_committed_run()
+                    prepare_committed_runs([self]).publish()
                 if computed:
                     # Building the view is part of the run: a failure there clears the
                     # node (ITL-1121).
@@ -2386,6 +2399,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         """Read the node's stored rows with their recording times for derivation."""
         if self._pipeline_database is None:
             return None
+        if self._loaded:
+            self._pipeline_database.refresh_table(self._stored_view_table_path)
         records = self._read_run_records(include_recorded_at=True)
         if self._loaded:
             self._check_expected_rows(0 if records is None else records.num_rows)

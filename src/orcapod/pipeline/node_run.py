@@ -15,11 +15,12 @@ the commit ``job.run()`` makes.
 from __future__ import annotations
 
 import contextlib
+import logging
 from collections import deque
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from orcapod.core.database_writes import (
     DatabaseWrites,
@@ -38,15 +39,54 @@ from orcapod.pipeline.result import StreamsOnRead
 from orcapod.pipeline.run_summary import (
     RunCountingObserver,
     RunSummary,
+    UnboundSlot,
     run_node_summaries,
+    source_slot_label,
 )
 from orcapod.utils.database_errors import flush_best_effort
 
 if TYPE_CHECKING:
     from orcapod.core.nodes.function_node import FunctionJobNode
+    from orcapod.pipeline.dag import OrcaDAG
     from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 
 DEFAULT_COMMIT_EVERY_ROWS = 100
+logger = logging.getLogger(__name__)
+_Node = TypeVar("_Node", bound=Hashable)
+
+
+def excluded_by_unbound_sources(
+    graph: OrcaDAG[_Node], unbound: Iterable[_Node]
+) -> set[_Node]:
+    """Find the unbound source vertices and every vertex that depends on one."""
+    excluded = set(unbound)
+    for node in graph.topological_sort():
+        if any(parent in excluded for parent in graph.predecessors(node)):
+            excluded.add(node)
+    return excluded
+
+
+def unbound_slots(nodes: Iterable[Any]) -> tuple[UnboundSlot, ...]:
+    """Capture missing bindings in graph order, using the job's slot numbers."""
+    from orcapod.core.nodes.source_node import SourceJobNode
+
+    slots: dict[str, UnboundSlot] = {}
+    position = 0
+    for node in nodes:
+        if not isinstance(node, SourceJobNode):
+            continue
+        position += 1
+        if node.bound_source is None and node.name not in slots:
+            slots[node.name] = UnboundSlot(
+                node.name,
+                source_slot_label(
+                    node.name,
+                    node._slot_display_position or position,  # pyright: ignore[reportPrivateUsage]  # standalone slots have no job number
+                    default_name=node._default_source_name,  # pyright: ignore[reportPrivateUsage]  # reporting uses the slot's binding metadata
+                ),
+                node._job_backed_binding,  # pyright: ignore[reportPrivateUsage]  # reporting uses the slot's binding metadata
+            )
+    return tuple(slots.values())
 
 
 def _is_job_node(stream: Any) -> bool:
@@ -273,25 +313,31 @@ def run_sources(streams: Iterable[Any]) -> list[Any]:
     Returns:
         Every ``RootSource`` met, once each.
     """
+    return [source for source, _ in _run_sources_with_slots(streams)]
+
+
+def _run_sources_with_slots(streams: Iterable[Any]) -> list[tuple[Any, str | None]]:
+    """Remember the first receiving slot for each source's check diagnostics."""
     from orcapod.core.nodes.source_node import SourceJobNode
     from orcapod.core.sources.base import RootSource
 
-    found: list[Any] = []
+    found: list[tuple[Any, str | None]] = []
     visited: list[Any] = []
-    pending = list(streams)
+    pending: list[tuple[Any, str | None]] = [(stream, None) for stream in streams]
     while pending:
-        stream = pending.pop(0)
+        stream, slot = pending.pop(0)
         if any(stream is seen for seen in visited):
             continue
         visited.append(stream)
         if isinstance(stream, SourceJobNode):
             if stream.bound_source is not None:
-                pending.append(stream.bound_source)
+                pending.append((stream.bound_source, stream.name))
         elif isinstance(stream, RootSource):
-            if not any(stream is source for source in found):
-                found.append(stream)
+            found.append((stream, slot))
         else:
-            pending.extend(getattr(stream, "upstreams", ()))
+            pending.extend(
+                (upstream, slot) for upstream in getattr(stream, "upstreams", ())
+            )
     return found
 
 
@@ -525,8 +571,8 @@ def check_sources(streams: Iterable[Any]) -> tuple[str, ...]:
     source that found new data has moved its modified time, so the nodes below it are
     stale. A changed cached row refuses the run (ITL-1396). Other check failures
     issue one ``SourceCheckFailedWarning`` (developer, November 14, 2026) naming
-    the source and the error, at the user's line that started the run and at every run,
-    and the run proceeds with the data the source holds (a ``PollingSource`` that a run
+    the source, its slot when known, and the error at the user's line on every run.
+    The run proceeds with the data the source holds (a ``PollingSource`` that a run
     reads is polled again by that read, and a poll that fails then raises: ITL-1139).
 
     Args:
@@ -537,23 +583,26 @@ def check_sources(streams: Iterable[Any]) -> tuple[str, ...]:
     """
     import sys
 
+    from orcapod.contexts.stored import reading_source_slot
     from orcapod.errors import SourceCheckFailedWarning
     from orcapod.utils.warning_utils import outside_orcapod_stacklevel, warn_at_frame
 
     unchecked: list[str] = []
-    for source in run_sources(streams):
+    for source, slot in _run_sources_with_slots(streams):
         try:
-            source.check_for_new_data()
+            with reading_source_slot(slot):
+                source.check_for_new_data()
         except CachedSourceChangedRowError:
             raise
         except Exception as exc:
             name = source_name(source)
             unchecked.append(name)
+            receiving = f" (receiving slot {slot!r})" if slot is not None else ""
             # Shown at the user's line that started the run, at every run, as
             # RowFailuresWarning is: the next run's failure is never hidden.
             caller = sys._getframe(outside_orcapod_stacklevel() - 1)  # pyright: ignore[reportPrivateUsage]  # as the warnings module does
             warn_at_frame(
-                f"Source {name!r} could not be checked for new data: "
+                f"Source {name!r} could not be checked for new data{receiving}: "
                 f"{type(exc).__name__}: {str(exc).rstrip('.')}. The run proceeds "
                 "with the data the source already holds.",
                 SourceCheckFailedWarning,
@@ -750,17 +799,56 @@ def commit_run(databases: Sequence[ArrowDatabaseProtocol], ran: Sequence[Any]) -
             # An interruption during the commit leaves its outcome unknown too.
             clear_run_rows(ran)
             raise
-    record_committed_runs(ran)
+    try:
+        prepare_committed_runs(ran).publish()
+    except BaseException:
+        clear_run_rows(ran)
+        raise
 
 
-def record_committed_runs(nodes: Sequence[Any]) -> None:
-    """Advance the stored view only for nodes whose full run committed."""
+class RunPublication:
+    """Publish a committed run's selectors and metadata as one transition."""
+
+    def __init__(self) -> None:
+        self.invalidations: list[Callable[[], None]] = []
+        self._changes: list[
+            tuple[dict[str, object], dict[str, object], dict[str, object]]
+        ] = []
+
+    def stage(self, target: object, /, **updates: object) -> None:
+        """Remember a run state change and the values it replaces."""
+        state: dict[str, object] = vars(target)
+        previous = {key: state[key] for key in updates if key in state}
+        self._changes.append((state, updates, previous))
+
+    def publish(self) -> None:
+        """Invalidate dependent identities and install all values, or restore them."""
+        # Hash and path preparation can cache identities. Invalidate them only once
+        # preparation is complete, before changing any selector.
+        for invalidate in self.invalidations:
+            invalidate()
+        try:
+            for state, updates, _ in self._changes:
+                state.update(updates)
+        except BaseException:
+            # Only plain attribute dictionaries are changed during installation.
+            for state, updates, previous in self._changes:
+                state.update(previous)
+                for key in updates.keys() - previous.keys():
+                    _ = state.pop(key, None)
+            raise
+
+
+def prepare_committed_runs(nodes: Sequence[object]) -> RunPublication:
+    """Prepare stored selectors for the nodes whose full run committed."""
     from orcapod.core.nodes.function_node import FunctionJobNode
     from orcapod.core.nodes.operator_node import OperatorJobNode
 
+    publication = RunPublication()
     for node in nodes:
         if isinstance(node, (FunctionJobNode, OperatorJobNode)):
-            node._record_committed_run()  # pyright: ignore[reportPrivateUsage]  # shared commit bookkeeping
+            node._stage_committed_run(publication)  # pyright: ignore[reportPrivateUsage]  # shared commit bookkeeping
+    return publication
 
 
 def batches_node_commits(node: Any) -> bool:
@@ -901,6 +989,30 @@ def run_with_dependencies(
         active.remove(key)
 
     visit(target)
+    slots = unbound_slots(graph.nodes())
+    skipped_nodes: tuple[str, ...] = ()
+    if slots:
+        excluded = excluded_by_unbound_sources(
+            graph,
+            (
+                node
+                for node in graph.nodes()
+                if isinstance(node, SourceJobNode) and node.bound_source is None
+            ),
+        )
+        skipped_nodes = tuple(
+            sorted(
+                node.label for node in excluded if not isinstance(node, SourceJobNode)
+            )
+        )
+        runnable: OrcaDAG[Any] = OrcaDAG()
+        for node in graph.nodes():
+            if node not in excluded:
+                runnable.add_node(node)
+        for parent, child in graph.edges():
+            if parent not in excluded and child not in excluded:
+                runnable.add_edge(parent, child)
+        graph = runnable
     plan = plan_run(graph, load_only=load_only, outside=outside)
     databases = _databases(plan.to_run)
     counter = RunCountingObserver()
@@ -920,12 +1032,17 @@ def run_with_dependencies(
         raise
     if not load_only:
         commit_run(databases, plan.to_run)
-    return RunSummary(
+    summary = RunSummary(
         _job_name(target),
         run_node_summaries(graph, counter, held=plan.held_counts),
         load_only=load_only,
         target=target.label,
         unchecked_sources=unchecked_sources,
+        unbound_slots=slots,
+        skipped_nodes=skipped_nodes,
         ran_nothing=not plan.to_run,
         restricted_sources=restrictions_in_force(graph.nodes()),
     )
+    if message := summary.unbound_sources_message():
+        logger.warning("%s", message)
+    return summary

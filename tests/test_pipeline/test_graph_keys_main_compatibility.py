@@ -20,6 +20,8 @@ difference is named by its code and asserted on both sides:
 - DAG-DUP: adding to a compiled DAG a node whose node hash another of its nodes holds.
 - PROJECT-DUP: ``as_pipeline()`` of a job whose distinct nodes would share one key (after
   a compiled step's ``upstreams`` setter, which stays as main).
+- Unbound slots: a job run warns which slots are unbound and which nodes it skips
+  (ITL-2068).
 - ITL-2073: function configurations record a Python callable separately from the
   logical name and record explicit schema overrides.
 
@@ -918,6 +920,14 @@ def require_no_write_failure(outcome: dict[str, Any]) -> None:
     assert not [line for line in outcome["logged"] if "write" in line.lower()]
 
 
+def take_unbound_slot_warnings(outcome: dict[str, Any]) -> list[str]:
+    """Extract the unbound-slot warnings and retain all other logs for comparison."""
+    logs = cast(list[str], outcome["logged"])
+    prefix = "WARNING: Source slots "
+    outcome["logged"] = [line for line in logs if not line.startswith(prefix)]
+    return [line for line in logs if line.startswith(prefix)]
+
+
 def dispatch(args: list[str]) -> Any:
     """Run one case in this interpreter.
 
@@ -992,6 +1002,14 @@ def test_lifecycle_rows_stores_and_saved_bytes_match_main(
     assert no_failed_rows(branch["loaded_summary"])
     assert branch["recompiled"]["dag_is_orca_dag"] is True
     require_no_write_failure(branch)
+    assert take_unbound_slot_warnings(branch) == [
+        "WARNING: Source slots 'c' are unbound. Skipped nodes 'SelectDataColumns_2', "
+        "'triple_c'. Bind the missing sources with job.bind(sources={slot_name: source}).",
+        "WARNING: Source slots 'a', 'b', 'c' are unbound. Skipped nodes "
+        "'SelectDataColumns_1', 'SelectDataColumns_2', 'double_a', 'joined', 'pick_a', "
+        "'total', 'triple_c'. Bind the missing sources with "
+        "job.bind(sources={slot_name: source}).",
+    ]
     for key in ("saved", "blueprint_saved"):
         branch[key] = saved_bytes_for_main_comparison(branch[key])
     assert branch == probe(main_package, *args, cwd=tmp_path / "main")
@@ -1026,6 +1044,10 @@ def test_bind_rebind_unbind_and_itl_1469_refusals_match_main(
     assert branch["saved"][0] == "ok", branch["saved"]
     branch["saved"][1] = saved_bytes_for_main_comparison(branch["saved"][1])
     require_no_write_failure(branch)
+    assert take_unbound_slot_warnings(branch) == [
+        "WARNING: Source slots 'right' are unbound. Skipped nodes 'SelectDataColumns_2', "
+        "'right_doubled'. Bind the missing sources with job.bind(sources={slot_name: source})."
+    ]
     assert branch == probe(main_package, *args, cwd=tmp_path / "main")
 
 

@@ -2575,6 +2575,24 @@ class DeltaTableDatabase:
         except Exception as exc:
             raise self._read_failed(record_path) from exc
 
+    def has_readable_stored_table(self, record_path: tuple[str, ...]) -> bool:
+        """Check the current log and its active data files without reading rows."""
+        from deltalake.exceptions import TableNotFoundError
+        from deltalake.fs import DeltaStorageHandler
+        from pyarrow.fs import FileType
+
+        uri = self._get_table_uri(record_path)
+        options = self._storage_options or None
+        try:
+            table = deltalake.DeltaTable(uri, storage_options=options)
+        except TableNotFoundError:
+            return False
+        files = table.to_pyarrow_dataset().files
+        # The dataset caches file sizes from the log. Use an independent handler
+        # to check whether each file still exists in storage.
+        storage = DeltaStorageHandler(uri, options)
+        return all(info.type == FileType.File for info in storage.get_file_info(files))
+
     def _ensure_record_id_column(
         self, arrow_data: pa.Table, record_id: str | bytes
     ) -> pa.Table:
@@ -5133,21 +5151,9 @@ class DeltaTableDatabase:
         report_queue(self._pending_commits)
         return self._path_prefix
 
-    def at(self, *path_components: str) -> "DeltaTableDatabase":
-        """Return a new DeltaTableDatabase scoped to the given sub-path.
-
-        The returned instance uses the same underlying filesystem root but
-        all reads and writes are relative to the extended prefix.  The scoped
-        instance shares the root's ``_pending_batches`` and
-        ``_pending_record_ids`` dicts so that a ``flush()`` on the root is
-        visible to — and can flush — all scoped instances.
-
-        Raises:
-            TypeError: If any component is not a str.
-            ValueError: If any component is empty, is ``'.'`` or ``'..'``, or
-                contains filesystem-unsafe characters (``/``, ``\\``, ``*``,
-                ``?``, ``"``, ``<``, ``>``, ``|``, ``\\0``).
-        """
+    @staticmethod
+    def _validate_scope_components(path_components: tuple[object, ...]) -> None:
+        """Check the components accepted when scoping a Delta view."""
         _unsafe_chars = ["/", "\\", "*", "?", '"', "<", ">", "|", "\0"]
         for i, component in enumerate(path_components):
             if not isinstance(component, str):
@@ -5164,6 +5170,23 @@ class DeltaTableDatabase:
                 raise ValueError(
                     f"at() path component {repr(component)} contains invalid characters"
                 )
+
+    def at(self, *path_components: str) -> "DeltaTableDatabase":
+        """Return a new DeltaTableDatabase scoped to the given sub-path.
+
+        The returned instance uses the same underlying filesystem root but
+        all reads and writes are relative to the extended prefix.  The scoped
+        instance shares the root's ``_pending_batches`` and
+        ``_pending_record_ids`` dicts so that a ``flush()`` on the root is
+        visible to — and can flush — all scoped instances.
+
+        Raises:
+            TypeError: If any component is not a str.
+            ValueError: If any component is empty, is ``'.'`` or ``'..'``, or
+                contains filesystem-unsafe characters (``/``, ``\\``, ``*``,
+                ``?``, ``"``, ``<``, ``>``, ``|``, ``\\0``).
+        """
+        self._validate_scope_components(path_components)
         new_root = self._root if self._root is not None else self
         new_scoped_path = self._scoped_path + path_components
         # Propagate shared pending state to the scoped instance so that

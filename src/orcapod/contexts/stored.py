@@ -30,7 +30,9 @@ from __future__ import annotations
 
 import logging
 import warnings
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple, Protocol, cast
 
@@ -56,6 +58,36 @@ from orcapod.system_constants import (
 )
 
 logger = logging.getLogger(__name__)
+
+_source_slot_name: ContextVar[str | None] = ContextVar(
+    "stored_source_slot", default=None
+)
+restored_read_label: ContextVar[str | None] = ContextVar(
+    "restored_read_label", default=None
+)
+
+
+@contextmanager
+def reading_source_slot(name: str | None) -> Iterator[None]:
+    """Carry the receiving slot's name through reads and source checks."""
+    token = _source_slot_name.set(name)
+    try:
+        yield
+    finally:
+        _source_slot_name.reset(token)
+
+
+@contextmanager
+def reading_restored_source(node_label: str) -> Iterator[None]:
+    """Label the detached reader's diagnostics without disclosing its storage."""
+    slot = _source_slot_name.get()
+    label = f"source slot {slot!r}" if slot is not None else f"node {node_label!r}"
+    token = restored_read_label.set(label)
+    try:
+        yield
+    finally:
+        restored_read_label.reset(token)
+
 
 # The last path component of every table this version of Orcapod writes.
 CURRENT_LAYOUTS: frozenset[str] = frozenset(
@@ -159,13 +191,14 @@ def report_rows_of_other_data_contexts(
         record_path: Path of the stored table from the root of the database.
         skipped: Number of rows of the table left out of the read.
     """
+    location = restored_read_label.get() or f"stored table {'/'.join(record_path)!r}"
     logger.warning(
-        "Skipped %d %s of stored table %r: written under another data context than "
+        "Skipped %d %s of %s: written under another data context than "
         "the current one. They are not used and are left unchanged; they can be "
         "migrated later.",
         skipped,
         "row" if skipped == 1 else "rows",
-        "/".join(record_path),
+        location,
     )
 
 
@@ -238,13 +271,14 @@ def report_old_layout_rows(record_path: tuple[str, ...], rows: int) -> None:
         record_path: Path of the old-layout table from the root of the database.
         rows: Number of rows the table holds.
     """
+    location = restored_read_label.get() or f"stored table {'/'.join(record_path)!r}"
     logger.warning(
-        "Found %d %s in stored table %r written by an earlier version of Orcapod "
+        "Found %d %s in %s written by an earlier version of Orcapod "
         "(older table layout, data context %s). They are not used and are left "
         "unchanged; they can be migrated later.",
         rows,
         "row" if rows == 1 else "rows",
-        "/".join(record_path),
+        location,
         PRE_V1_DATA_CONTEXT_KEY,
     )
 
@@ -258,16 +292,19 @@ def report_tables_under_name(
         name_path: Path, from the root of the database, up to the function's name.
         record_paths: Paths of the tables found, from the root of the database.
     """
+    label = restored_read_label.get()
+    location = label or repr("/".join(name_path))
+    paths = "" if label is not None else f": {_spelled_out(record_paths)}"
     logger.warning(
-        "Found %d %s written by an earlier version of Orcapod under %r (older table "
-        "layout, data context %s): %s. They are not used and are left unchanged; "
+        "Found %d %s written by an earlier version of Orcapod under %s (older table "
+        "layout, data context %s)%s. They are not used and are left unchanged; "
         "they can be migrated later. Tables of another function or node with the "
         "same name are included.",
         len(record_paths),
         "table" if len(record_paths) == 1 else "tables",
-        "/".join(name_path),
+        location,
         PRE_V1_DATA_CONTEXT_KEY,
-        _spelled_out(record_paths),
+        paths,
     )
 
 
@@ -281,12 +318,15 @@ def report_unlisted_side_effect_tables(
             pod name: where the tables would have been looked for.
         reason: Why the database could not list its tables.
     """
+    label = restored_read_label.get()
+    detail = "" if label is not None else f" ({reason})"
+    location = label or " and ".join(repr("/".join(path)) for path in name_paths)
     logger.warning(
-        "The database cannot list its tables (%s), so the node that performs side "
+        "The database cannot list its tables%s, so the node that performs side "
         "effects could not check for completions logged before Orcapod v0.3 under "
         "%s. If the database holds such tables, every side effect is delivered again.",
-        reason,
-        " and ".join(repr("/".join(path)) for path in name_paths),
+        detail,
+        location,
     )
 
 
