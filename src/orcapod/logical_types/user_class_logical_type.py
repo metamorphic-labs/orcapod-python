@@ -381,6 +381,30 @@ class UserClassLogicalTypeFactory:
                 Orcapod 0.3), the record is invalid, the class found is defined with
                 other fields, or its storage type differs from the stored one.
         """
+        lt = self.resolve_from_record(arrow_extension_name, metadata, converter)
+        _check_storage(lt, storage_type, metadata["identity"])
+        return lt
+
+    def resolve_from_record(
+        self,
+        arrow_extension_name: str,
+        metadata: dict[str, Any],
+        converter: TypeConverterProtocol,
+    ) -> UserClassLogicalType:
+        """Resolve and register the class described by a stored logical identifier.
+
+        Args:
+            arrow_extension_name: The stored identity string.
+            metadata: The parsed extension metadata, with ``category`` and ``identity``.
+            converter: The active converter.
+
+        Returns:
+            The class's logical type.
+
+        Raises:
+            ImportError: If a required exact class cannot be found.
+            TypeIdentityError: If the stored record is invalid or disagrees with the class.
+        """
         record = metadata.get("identity")
         if not isinstance(record, dict):
             raise TypeIdentityError(
@@ -400,8 +424,6 @@ class UserClassLogicalTypeFactory:
             )
         try:
             cls = class_for_record(record, converter)
-        except ImportError:
-            raise
         except (TypeError, ValueError) as exc:
             raise TypeIdentityError(str(exc)) from exc
         _ = converter.register_python_class(cls)
@@ -410,7 +432,6 @@ class UserClassLogicalTypeFactory:
             raise TypeIdentityError(
                 f"{uci.class_path(cls)} is not registered as a user class."
             )
-        _check_storage(lt, storage_type, record)
         return lt
 
 

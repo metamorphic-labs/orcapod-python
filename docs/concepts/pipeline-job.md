@@ -676,6 +676,8 @@ Save a job backed by `DeltaTableDatabase("az://fixtures/data?sig=example")` to s
 `?sig=example` in the saved `root_uri`.
 
 `PipelineJob.load(path)` reads the job back, for example in a later Python session.
+Load only trusted job and blueprint files because loading can import Python modules named
+in the file, including when opening a job in read-only mode.
 Supply omitted credentials again through the backend's environment or its usual
 credential provider, such as a PostgreSQL password file. Supply a
 database explicitly with `PipelineJob.load(path, database=...)` or

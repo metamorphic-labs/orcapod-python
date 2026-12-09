@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.test_databases import fake_spiral_sdk
 from tests.test_docs._doc_samples import (
     Block,
     expected_patterns,
@@ -44,6 +45,33 @@ DOC_PAGES = sorted(
 # The tutorial pages start with ``from workshop_data import make_dataset``; the
 # generator lives next to them so that the built site serves it for download.
 TUTORIAL_DIR = REPO_ROOT / "docs" / "tutorial"
+
+
+def test_writable_spiral_source_example_uses_a_composite_primary_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Run the infrastructure-dependent example against the fake service."""
+    from orcapod.sources import SpiralDBTableSource
+
+    page = (REPO_ROOT / "docs" / "concepts" / "sources.md").read_text(encoding="utf-8")
+    (example,) = [
+        block
+        for block in extract_blocks(page)
+        if "SpiralDBTableSource.create(" in block.source
+    ]
+    monkeypatch.chdir(tmp_path)
+    namespace: dict[str, object] = {}
+    with fake_spiral_sdk.install(tmp_path / "spiral"):
+        try:
+            exec(compile(example.source, "docs/concepts/sources.md", "exec"), namespace)
+            source = namespace["methods"]
+            assert isinstance(source, SpiralDBTableSource)
+            assert len(source.keys()[0]) == 2
+            assert source.as_table().num_rows == 2
+        finally:
+            source = namespace.get("methods")
+            if isinstance(source, SpiralDBTableSource):
+                source.close()
 
 
 # ---------------------------------------------------------------------------
