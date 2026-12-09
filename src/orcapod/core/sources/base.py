@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import os
 import re
 import warnings
@@ -63,14 +65,40 @@ def is_uri(text: str) -> bool:
     return bool(_URI_START.match(text)) and not os.path.splitdrive(text)[0]
 
 
+_LOCAL_PATH_BASE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "orcapod_local_path_base", default=None
+)
+
+
+@contextlib.contextmanager
+def local_path_base(directory: str) -> Iterator[None]:
+    """Resolve relative local source paths from ``directory`` inside this block.
+
+    A job loader that opens a saved source later than the load (a read-only
+    view's deferred reader) builds it here with the load-time working directory,
+    so a relative path means what it meant when the job was loaded.
+
+    Args:
+        directory: An absolute directory, normally the working directory at load.
+    """
+    token = _LOCAL_PATH_BASE.set(directory)
+    try:
+        yield
+    finally:
+        _LOCAL_PATH_BASE.reset(token)
+
+
 def resolved_local_path(text: str) -> str:
     """Return the location a local source path names, resolved once.
 
     Symbolic links are followed before ``..`` is applied, as the operating system
     does when it opens the path, so the result names the file the text names now,
-    whatever the working directory is later.
+    whatever the working directory is later. A relative path is read from the
+    working directory, or from the directory ``local_path_base`` gives.
     """
-    return str(Path(text).resolve())
+    base = _LOCAL_PATH_BASE.get()
+    path = Path(text) if base is None else Path(base) / text
+    return str(path.resolve())
 
 
 def require_local_path(text: str) -> None:

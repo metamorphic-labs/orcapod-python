@@ -30,7 +30,7 @@ from orcapod.core.nodes.source_node import (
     prospective_source_bindings,
 )
 from orcapod.core.nodes.staleness import RunHoldingNode
-from orcapod.core.sources.base import RootSource
+from orcapod.core.sources.base import RootSource, local_path_base
 from orcapod.core.sources.derived_source import DerivedSource
 from orcapod.core.streams.base import StreamBase
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
@@ -3490,11 +3490,16 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 raise failure
             return None, failure
 
+        load_directory = os.getcwd()
+
         def open_read_only_source(
             spec_name: str, config: dict[str, object]
         ) -> cp.StreamProtocol | str:
             """Resolve a requested reader and check it against already opened slots."""
-            source, failure = rebuild_source(spec_name, config)
+            # A relative path means what it meant at load, whatever the working
+            # directory is when the reader is requested.
+            with local_path_base(load_directory):
+                source, failure = rebuild_source(spec_name, config)
             if source is None:
                 return source_rebuild_failure_reason(config, failure)
             try:
