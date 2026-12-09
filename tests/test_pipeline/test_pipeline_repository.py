@@ -22,6 +22,7 @@ from orcapod import (
     PipelinePublication,
     PipelinePublicationConflictError,
     PipelineRepository,
+    SourceNode,
     SourceOnlyPipelineJob,
     function_pod,
 )
@@ -37,6 +38,7 @@ from orcapod.pipeline.repository import PIPELINE_JSON_HASH_LABEL, _publication_h
 from orcapod.pipeline.serialization import LoadStatus, reuse_repository_database
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.sources import DictSource
+from orcapod.types import Schema
 from tests.test_databases import fake_spiral_sdk
 
 
@@ -141,6 +143,7 @@ def test_publish_list_and_load_from_a_fresh_repository(
     assert newest.published_at.utcoffset() == timedelta(0)
     assert newest.job_hash.startswith(f"{PIPELINE_JSON_HASH_LABEL}:")
     assert newest.function_nodes == ("total",)
+    assert newest.source_slots == ("measurements_30",)
     assert newest.author is None
     assert newest.description == "Revised measurements"
 
@@ -546,6 +549,25 @@ def test_publication_ignores_saved_unbound_source_list() -> None:
     assert repository.list_versions(job.name) == [original]
 
 
+def test_publication_lists_an_unbound_source_slot() -> None:
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    job = PipelineJob("daily", database=database)
+    with job:
+        slot = SourceNode(
+            name="measurements",
+            tag_schema=Schema({}),
+            data_schema=Schema({"x": int, "y": int}),
+        )
+        _ = add.pod(slot, label="total")
+
+    entry = repository.publish(job)
+    assert entry.source_slots == ("measurements",)
+    view = repository.load(entry.name, database=database, read_only=True)
+    assert "measurements" not in view.nodes
+    assert view.unavailable["measurements"] == "no source binding was saved"
+
+
 @pytest.mark.parametrize("binding", ["database", "result_database"])
 def test_publication_versions_track_database_locations(binding: str) -> None:
     repository = PipelineRepository(InMemoryArrowDatabase())
@@ -625,16 +647,17 @@ def _check_overlapping_publications(
     first_update = _run_job("daily", results, 30)
     second_update = first_update if same_job else _run_job("daily", results, 40)
     read_latest = second._latest
+    original_row = read_latest(original.name)
     flush_batch = second_database.flush_batch
     shared_queue = isinstance(second_database, InMemoryArrowDatabase)
     winner: PipelinePublication | None = None
 
     def read_before_first_write(
         name: tuple[str, ...], *, for_publish: bool
-    ) -> PipelinePublication | None:
+    ) -> dict[str, object] | None:
         nonlocal winner
         latest = read_latest(name, for_publish=for_publish)
-        assert latest == original
+        assert latest == original_row
         if not overlap_at_flush:
             winner = first.publish(first_update, author="first")
         return latest
@@ -642,7 +665,7 @@ def _check_overlapping_publications(
     def flush_after_first_write(path: tuple[str, ...]) -> None:
         nonlocal winner
         if overlap_at_flush:
-            with patch.object(first, "_latest", return_value=original):
+            with patch.object(first, "_latest", return_value=original_row):
                 if shared_queue:
                     with pytest.raises(
                         ValueError, match="already exist in the pending"
@@ -709,9 +732,9 @@ def test_overlapping_publications_ignore_run_identity(
 
         def read_before_first_write(
             name: tuple[str, ...], *, for_publish: bool
-        ) -> PipelinePublication | None:
+        ) -> dict[str, object] | None:
             latest = read_latest(name, for_publish=for_publish)
-            assert latest == original
+            assert latest is not None and latest["job_hash"] == original.job_hash
             committed.append(first.publish(completed, author="first"))
             return latest
 
@@ -972,9 +995,9 @@ def test_retry_recovers_winner_after_add_refusal_and_failed_readback(
 
         def read_before_winner_commits(
             name: tuple[str, ...], *, for_publish: bool
-        ) -> PipelinePublication | None:
+        ) -> dict[str, object] | None:
             latest = read_latest(name, for_publish=for_publish)
-            assert latest == initial
+            assert latest is not None and latest["job_hash"] == initial.job_hash
             saved.append(winner.publish(completed, author="winner"))
             return latest
 
@@ -1434,17 +1457,9 @@ def test_spiral_repository_reads_do_not_write(tmp_path: Path) -> None:
             with pytest.raises(KeyError, match="daily"):
                 empty.load(job.name, ver=1)
             fake_spiral_sdk.scan_log.clear()
-            fake_spiral_sdk.count_log.clear()
             assert repository.list_pipelines() == [publication]
             assert repository.list_versions(job.name) == [publication]
-            assert not fake_spiral_sdk.scan_log
-            assert len(fake_spiral_sdk.count_log) == 2
-            assert all(
-                scan.columns is not None
-                and len(scan.columns) == 9
-                and "saved_job" not in scan.columns
-                for scan in fake_spiral_sdk.count_log
-            )
+            assert fake_spiral_sdk.scan_log
             assert _totals(repository.load(job.name, database=results)) == [11, 12]
             for spy in spies:
                 spy.assert_not_called()
@@ -1621,4 +1636,87 @@ for label, expected in {"total": [8, 6], "double": [16, 12]}.items():
             module_path.stem,
         ],
         check=True,
+    )
+
+
+def test_publication_reads_configured_sources_in_a_fresh_process(
+    tmp_path: Path,
+) -> None:
+    csv_path = tmp_path / "input.csv"
+    csv_path.write_text("trial,x,y\n1,3,5\n2,2,4\n", encoding="utf-8")
+    writer = """\
+from orcapod import PipelineJob, PipelineRepository, SourceNode, function_pod
+from orcapod.databases import DeltaTableDatabase
+from orcapod.operators import SelectDataColumns
+from orcapod.sources import CSVSource, DictSource
+from orcapod.types import CacheMode, Schema
+
+@function_pod(output_keys="total")
+def add(x: int | None, y: int | None) -> int:
+    return (x or 0) + (y or 0)
+
+database = DeltaTableDatabase("data")
+source = CSVSource("input.csv", tag_columns="trial", tag_only_columns=True,
+                   record_id_columns="trial", source_id="original")
+job = PipelineJob("daily", database=database)
+with job:
+    slot = SourceNode(name="measurements", label="input display",
+                      tag_schema=Schema({"trial": int | None}),
+                      data_schema=Schema({"x": int | None, "y": int | None}))
+    SelectDataColumns(("x", "y"))(slot, label="projection")
+    add.pod(slot, label="total")
+    memory = DictSource([{"x": 1, "y": 2}], source_id="scratch")
+    add.pod(memory, label="scratch_total")
+job.bind(sources={"measurements": source.cached(cache_database=database)})
+job.nodes["projection"].attach_databases(
+    pipeline_database=database.at(*job.name), cache_mode=CacheMode.LOG
+)
+assert job.run().ok
+job.save("job.json")
+entry = PipelineRepository(database).publish(job)
+assert entry.source_slots == ("measurements", "scratch")
+assert entry.function_nodes == ("scratch_total", "total")
+"""
+    _ = subprocess.run(
+        [sys.executable, "-c", writer], cwd=tmp_path, check=True, timeout=60
+    )
+
+    csv_path.write_text("trial,x,y\n1,30,5\n2,20,4\n", encoding="utf-8")
+    reader = """\
+from orcapod import PipelineJob, PipelineRepository
+from orcapod.databases import DeltaTableDatabase
+from orcapod.sources import CSVSource
+
+def check_source(source):
+    assert isinstance(source, CSVSource)
+    assert source.as_table().sort_by("trial").to_pylist() == [
+        {"trial": 1, "x": 30, "y": 5}, {"trial": 2, "x": 20, "y": 4}
+    ]
+    assert source.to_config()["record_id_columns"] == ["trial"]
+
+def check_results(source):
+    assert source.as_table().sort_by("trial")["total"].to_pylist() == [8, 6]
+
+repository = PipelineRepository(DeltaTableDatabase("data", create_base_path=False))
+entry, = repository.list_pipelines()
+assert repository.list_versions("daily") == [entry]
+assert entry.source_slots == ("measurements", "scratch")
+assert entry.function_nodes == ("scratch_total", "total")
+job = repository.load("daily")
+check_source(job.sources["measurements"])
+check_results(job.nodes["total"].as_source())
+saved = PipelineJob.load("job.json", read_only=True)
+published = repository.load("daily", ver=entry.version, read_only=True)
+for view in (saved, published):
+    check_source(view.nodes["measurements"])
+    check_results(view.nodes["total"])
+    assert "scratch" not in view.nodes
+    assert "in-memory" in view.unavailable["scratch"]
+    assert "input display" in view.labels
+assert "projection" in saved.nodes
+assert "projection" not in published.nodes
+assert "operator results" in published.unavailable["projection"]
+"""
+    _ = subprocess.run(
+        [sys.executable, "-c", reader], cwd=tmp_path, check=True, timeout=60
     )

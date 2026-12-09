@@ -26,6 +26,7 @@ from orcapod.databases import (
     SQLiteConnector,
 )
 from orcapod.errors import ProvisionalHashWarning
+from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.sources import ArrowTableSource, CSVSource, DerivedSource
 from orcapod.types import CacheMode, Schema
@@ -78,7 +79,7 @@ def _source(*, name: str = "input") -> ArrowTableSource:
     )
 
 
-def _table(source: DerivedSource) -> pa.Table:
+def _table(source: StreamProtocol) -> pa.Table:
     return source.as_table(all_info=True).sort_by(
         [("unit", "ascending"), ("trial", "ascending")]
     )
@@ -125,23 +126,16 @@ def test_read_only_saved_nodes(
                         type(database), method, side_effect=AssertionError(method)
                     )
                 )
-            factories = [
-                load_only.enter_context(
-                    patch(f"orcapod.pipeline.serialization.{factory}")
-                )
-                for factory in (
-                    "resolve_source_from_config",
-                    "resolve_operator_from_config",
-                )
-            ]
+            operator_factory = load_only.enter_context(
+                patch("orcapod.pipeline.serialization.resolve_operator_from_config")
+            )
             view = PipelineJob.load(
                 saved,
                 override_database,
                 result_database=result_database,
                 read_only=True,
             )
-            for factory in factories:
-                factory.assert_not_called()
+            operator_factory.assert_not_called()
         tables = {label: _table(source) for label, source in view.nodes.items()}
 
     assert isinstance(view, SourceOnlyPipelineJob)
@@ -167,7 +161,14 @@ def test_read_only_saved_nodes(
         assert label not in view.nodes
         with pytest.raises(KeyError) as exc:
             _ = view.nodes[label]
-        assert exc.value.args == (f"Node {label!r} has no stored results: {reason}",)
+        if label == "input":
+            assert exc.value.args == (
+                f"Source slot {label!r} is unavailable: {reason}",
+            )
+        else:
+            assert exc.value.args == (
+                f"Node {label!r} has no stored results: {reason}",
+            )
     with pytest.raises(KeyError) as exc:
         _ = view.nodes["unknown"]
     assert exc.value.args == ("unknown",)
@@ -308,6 +309,74 @@ with pa.ipc.open_file(sys.argv[2]) as reader:
 
 
 @pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (
+            ImportError,
+            "the source implementation or a required dependency is unavailable",
+        ),
+        (PermissionError, "the reader lacks access to the source"),
+        (OSError, "the source could not be rebuilt from its saved configuration"),
+    ],
+)
+def test_read_only_source_failure_reports_a_safe_reason(
+    tmp_path: Path, error: type[Exception], reason: str
+) -> None:
+    csv = tmp_path / "input.csv"
+    csv.write_text("unit,trial,x,y\na,1,4,2\n", encoding="utf-8")
+    job = PipelineJob("summary")
+    with job:
+        source = CSVSource(
+            csv, tag_columns="unit", tag_only_columns=True, source_id="input"
+        )
+        source.select_data_columns(("x", "y"), label="values")
+    saved = tmp_path / "job.json"
+    job.save(saved)
+
+    with patch.object(CSVSource, "from_config", side_effect=error(str(csv))):
+        view = PipelineJob.load(saved, read_only=True)
+    assert "input" not in view.nodes
+    assert view.unavailable["input"] == reason
+    with pytest.raises(KeyError) as exc:
+        _ = view.nodes["input"]
+    assert exc.value.args == (f"Source slot 'input' is unavailable: {reason}",)
+    assert str(csv) not in repr(view.nodes)
+
+
+def test_read_only_uses_source_graph_label_when_slot_name_matches_a_result(
+    tmp_path: Path,
+) -> None:
+    csv = tmp_path / "input.csv"
+    csv.write_text("unit,trial,x,y\na,1,4,2\n", encoding="utf-8")
+    database = InMemoryArrowDatabase()
+    job = PipelineJob("summary", database=database)
+
+    @function_pod(output_keys="total")
+    def add(x: int | None, y: int | None) -> int:
+        return (x or 0) + (y or 0)
+
+    source = CSVSource(
+        csv, tag_columns="unit", tag_only_columns=True, source_id="original"
+    )
+    with job:
+        slot = SourceNode(
+            name="values",
+            label="input display",
+            tag_schema=Schema({"unit": str | None}),
+            data_schema=Schema({"trial": int | None, "x": int | None, "y": int | None}),
+        )
+        add.pod(slot, label="values")
+    job.bind(sources={"values": source})
+    assert job.run().ok
+    saved = tmp_path / "job.json"
+    job.save(saved)
+
+    view = PipelineJob.load(saved, database, read_only=True)
+    assert view.nodes["values"].as_table()["total"].to_pylist() == [6]
+    assert view.nodes["input display"].as_table()["x"].to_pylist() == [4]
+
+
+@pytest.mark.parametrize(
     "tag_order,order",
     [
         (("trial", "unit"), ("y", "trial", "x", "unit")),
@@ -361,6 +430,7 @@ async def test_stored_sources_preserve_arrow_schemas(
     view = PipelineJob.load(saved, db, read_only=True)
     for label in ("cached", "summary"):
         actual = view.nodes[label]
+        assert isinstance(actual, DerivedSource)
         expected = job.nodes[label].as_source()
         with patch.object(
             type(db), "get_all_records", side_effect=AssertionError("fetched rows")
@@ -415,6 +485,7 @@ def test_stored_operator_preserves_nested_field_metadata(
     path = tmp_path / "job.json"
     job.save(path)
     stored = PipelineJob.load(path, db, read_only=True).nodes["selection"]
+    assert isinstance(stored, DerivedSource)
     live = original.as_source()
     assert stored.content_hash() == live.content_hash()
     assert stored.pipeline_hash() == live.pipeline_hash()
@@ -474,6 +545,7 @@ async def test_stored_source_can_feed_another_job(
     saved = tmp_path / "job.json"
     writer.save(saved)
     source = PipelineJob.load(saved, db, read_only=True).nodes["stored"]
+    assert isinstance(source, DerivedSource)
     columns = ("x", "y") if stored == "operator" else ("total", "difference")
     control = PipelineJob("control", database=db)
     original_source = writer.nodes["stored"].as_source()
@@ -532,10 +604,9 @@ def test_view_sources_hide_live_origins(tmp_path: Path, stored: str) -> None:
     job.save(saved)
 
     assert node.as_source().stored_result_origin is node
-    assert (
-        PipelineJob.load(saved, db, read_only=True).nodes["stored"].stored_result_origin
-        is None
-    )
+    view_source = PipelineJob.load(saved, db, read_only=True).nodes["stored"]
+    assert isinstance(view_source, DerivedSource)
+    assert view_source.stored_result_origin is None
 
 
 @pytest.mark.parametrize("node_type", [FunctionJobNode, OperatorJobNode])

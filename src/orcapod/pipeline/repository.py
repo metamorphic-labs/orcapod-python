@@ -63,6 +63,17 @@ _PUBLICATION_SCHEMA = pa.schema(
 PIPELINE_JSON_HASH_LABEL = "pipeline_json_v1"
 
 
+def _source_slots(document: dict[str, Any]) -> tuple[str, ...]:
+    """Read the input names from the saved blueprint, including unbound slots."""
+    return tuple(
+        sorted(
+            node["source_config"]["name"]
+            for node in document["pipeline"]["nodes"].values()
+            if node["node_type"] == "source"
+        )
+    )
+
+
 def _publication_hash(document: dict[str, Any]) -> ContentHash:
     """Hash the saved document's graph, bindings and bound node identities."""
     snapshot = document.copy()
@@ -105,6 +116,7 @@ class PipelinePublication:
         published_at: The publication time in UTC.
         job_hash: The labelled whole-job hash.
         function_nodes: Sorted labels of the saved function nodes.
+        source_slots: Sorted names of the saved input source slots.
         author: The supplied author or authenticated identity, if available.
         description: The optional description supplied at publication time.
     """
@@ -114,6 +126,7 @@ class PipelinePublication:
     published_at: datetime
     job_hash: str
     function_nodes: tuple[str, ...]
+    source_slots: tuple[str, ...]
     author: str | None
     description: str | None
 
@@ -122,14 +135,19 @@ class PipelinePublicationConflictError(RuntimeError):
     """Another writer published a different job at the same name and version."""
 
 
-def _publication_from_row(row: dict[str, object]) -> PipelinePublication:
+def _publication_from_row(
+    row: dict[str, object], *, source_slots: tuple[str, ...] | None = None
+) -> PipelinePublication:
     """Decode a row written with the repository schema."""
+    if source_slots is None:
+        source_slots = _source_slots(json.loads(cast(str, row[_SAVED_JOB])))
     return PipelinePublication(
         name=tuple(json.loads(cast(str, row[_NAME]))),
         version=cast(int, row[_VERSION]),
         published_at=datetime.fromisoformat(cast(str, row[_PUBLISHED_AT])),
         job_hash=cast(str, row[_JOB_HASH]),
         function_nodes=tuple(json.loads(cast(str, row[_FUNCTION_NODES]))),
+        source_slots=source_slots,
         author=cast(str | None, row[_AUTHOR]),
         description=cast(str | None, row[_DESCRIPTION]),
     )
@@ -161,8 +179,11 @@ class PipelineRepository:
         ).encode("utf-8")
 
     def _publications(
-        self, name: tuple[str, ...] | None = None
-    ) -> list[PipelinePublication]:
+        self,
+        name: tuple[str, ...] | None = None,
+        *,
+        include_saved_job: bool = False,
+    ) -> list[dict[str, object]]:
         """Read publication metadata in the current data context."""
         filters = {constants.DATA_CONTEXT_COL: self._context_key}
         if name is not None:
@@ -171,12 +192,14 @@ class PipelineRepository:
         rows = self._database.get_records_with_column_value(
             _TABLE_PATH,
             filters,
-            columns=_METADATA_COLUMNS,
+            columns=(*_METADATA_COLUMNS, _SAVED_JOB)
+            if include_saved_job
+            else _METADATA_COLUMNS,
             committed_only=True,
         )
         if rows is None:
             return []
-        return [_publication_from_row(row) for row in rows.to_pylist()]
+        return rows.to_pylist()
 
     def publish(
         self,
@@ -213,11 +236,11 @@ class PipelineRepository:
         job_hash = _publication_hash(document).to_string()
         latest = self._latest(name, for_publish=True)
         retry_key = (name, job_hash)
-        if latest is not None and latest.job_hash == job_hash:
+        if latest is not None and latest[_JOB_HASH] == job_hash:
             _ = self._retries.pop(retry_key, None)
             _ = self._refused_versions.pop(retry_key, None)
-            return latest
-        version = 1 if latest is None else latest.version + 1
+            return _publication_from_row(latest, source_slots=_source_slots(document))
+        version = 1 if latest is None else cast(int, latest[_VERSION]) + 1
         retry = self._retries.get(retry_key)
         accepted_version = retry[0].version if retry is not None else None
         refused_version = self._refused_versions.get(retry_key)
@@ -255,6 +278,7 @@ class PipelineRepository:
             published_at=datetime.now(timezone.utc),
             job_hash=job_hash,
             function_nodes=function_nodes,
+            source_slots=_source_slots(document),
             author=author,
             description=description,
         )
@@ -391,31 +415,39 @@ class PipelineRepository:
     ) -> list[PipelinePublication]:
         """Return latest publications matching a name-component prefix, sorted by name."""
         leading = _name_tuple(prefix) if prefix != () else ()
-        latest: dict[tuple[str, ...], PipelinePublication] = {}
-        for publication in self._publications():
-            if publication.name[: len(leading)] != leading:
+        latest: dict[tuple[str, ...], dict[str, object]] = {}
+        for row in self._publications(include_saved_job=True):
+            name = tuple(json.loads(cast(str, row[_NAME])))
+            if name[: len(leading)] != leading:
                 continue
-            existing = latest.get(publication.name)
-            if existing is None or publication.version > existing.version:
-                latest[publication.name] = publication
-        return [latest[name] for name in sorted(latest)]
+            existing = latest.get(name)
+            if existing is None or cast(int, row[_VERSION]) > cast(
+                int, existing[_VERSION]
+            ):
+                latest[name] = row
+        return [_publication_from_row(latest[name]) for name in sorted(latest)]
 
     def list_versions(self, name: str | tuple[str, ...]) -> list[PipelinePublication]:
         """Return publications for the name, sorted by version, or an empty list."""
+        rows = self._publications(_name_tuple(name), include_saved_job=True)
         return sorted(
-            self._publications(_name_tuple(name)), key=lambda row: row.version
+            (_publication_from_row(row) for row in rows), key=lambda row: row.version
         )
 
     def _latest(
         self, name: tuple[str, ...], *, for_publish: bool = False
-    ) -> PipelinePublication | None:
+    ) -> dict[str, object] | None:
         """Read the highest version and reconcile verification entries on publish."""
         publications = self._publications(name)
         if for_publish and self._refused_versions:
             self._retire_refused_retries(
-                name, {row.version: row.job_hash for row in publications}
+                name,
+                {
+                    cast(int, row[_VERSION]): cast(str, row[_JOB_HASH])
+                    for row in publications
+                },
             )
-        return max(publications, key=lambda row: row.version, default=None)
+        return max(publications, key=lambda row: cast(int, row[_VERSION]), default=None)
 
     @overload
     def load(
@@ -468,7 +500,8 @@ class PipelineRepository:
         Args:
             name: Pipeline name as a string or tuple of name components.
             ver: Publication to load. Defaults to the latest version.
-            read_only: Open the provisional stored source view of the job.
+            read_only: Open the provisional view of configured sources and
+                stored function results.
                 Function results in a saved separate database require a live
                 handle, either an explicit ``result_database`` or a matching
                 keyed SpiralDB repository database.
@@ -488,7 +521,7 @@ class PipelineRepository:
             latest = self._latest(name)
             if latest is None:
                 raise KeyError(f"Pipeline {name!r} has no publications.")
-            ver = latest.version
+            ver = cast(int, latest[_VERSION])
         elif not isinstance(ver, int) or isinstance(ver, bool) or ver < 1:
             raise ValueError("A publication version must be a positive integer.")
         else:

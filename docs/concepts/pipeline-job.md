@@ -128,10 +128,10 @@ independent slot for each job.
 
 ## Inspecting a saved job as sources
 
-Pass `read_only=True` to `PipelineJob.load()` to inspect stored results without the
-original function code or source data. This provisional option warns when first used
-in a process. The view refuses `run()` and `run_async()`, including load-only runs.
-Opening the view and reading from it make no writes to any database table. If the
+Pass `read_only=True` to `PipelineJob.load()` to inspect configured sources and stored
+results. Stored results remain readable even when the original function code or source
+data is unavailable. This provisional option warns when first used in a process. The
+view refuses `run()` and `run_async()`, including load-only runs. If the
 job was saved with a separate result database, pass it as `result_database=` to
 read those function results. Without that argument the function results are
 unavailable.
@@ -145,11 +145,11 @@ with TemporaryDirectory() as directory:
     job.save(saved)
     view = PipelineJob.load(saved, database=database, read_only=True)
     print(view)
-    # Read-only job 'bmi' (provisional) — 1 stored-result source, 1 without a reader
-    #   See .nodes for stored sources, .unavailable for reasons and .diagram() for the graph.
+    # Read-only job 'bmi' (provisional) — 1 readable source, 1 without a reader
+    #   See .nodes for readers, .unavailable for reasons and .diagram() for the graph.
     print(view.nodes)
-    # Stored node sources
-    #   'mice' (source) — no reader (source slots do not store their original data)
+    # Job sources and stored results
+    #   'mice' (source) — no reader (in-memory source rows are omitted from the saved job)
     #   'bmi' (function pod) — reader configured (matching rows checked on read)
     print(view.nodes["bmi"])
     # Stored results from job 'bmi' · 'bmi' (function pod)
@@ -170,21 +170,26 @@ with TemporaryDirectory() as directory:
 ```
 
 In a notebook, put `view` or `view.diagram()` at the end of a cell to see the saved
-graph. Select a node to see its schema and whether a stored-result reader is
-configured. Drawing the diagram uses saved source and schema metadata. Readers
+graph. Select a node to see its schema and whether a reader is configured.
+Drawing the diagram uses saved source and schema metadata. Stored-result readers
 check for matching rows when used.
 Display a stored source such as `view.nodes["bmi"]` to see its columns and the same
 stored-row preview as `head()`. For columns with logical types, the notebook shows the
 saved schema and leaves row previews to an explicit `head()` call.
 
-`view.labels` lists every saved label. `view.nodes` holds the stored sources for
-function nodes with a saved run key and a result database and operators with an
-existing cache. The sources preserve the identity, Arrow schemas, provenance and
-row selection of `node.as_source()` and can feed another job.
-`view.unavailable` explains excluded labels, such as source slots, functions with
-no saved run key and uncached operators. Looking up an excluded label raises
-`KeyError` with that reason. A source whose database has no matching rows raises
-`RuntimeError` when read.
+`view.labels` lists the saved graph labels. `view.nodes[slot_name]` opens a source
+rebuilt from its saved configuration, using the reader's own access to the file or
+table. If the slot name is also another node's label, use the source's graph label.
+The view reads the configured source directly and bypasses source caches. In-memory
+source rows are omitted from saved jobs. Check `view.unavailable` for the reason a
+source could not be rebuilt.
+
+`view.nodes[label]` also exposes stored results for functions with a saved run key
+and a result database. A view opened from a job file can also expose operators with
+an existing cache. These stored sources preserve the identity, Arrow schemas,
+provenance and row selection of `node.as_source()` and can feed another job.
+Looking up an unavailable entry raises `KeyError` with its reason. A stored-result
+source whose database has no matching rows raises `RuntimeError` when read.
 Pass the original database instance for in-memory results and supply connector
 databases explicitly. A saved Delta database can be reopened from its configuration.
 
@@ -764,6 +769,8 @@ reader = PipelineRepository(repository_database)
 entries = reader.list_pipelines(prefix=("examples", "daily"))
 print([(entry.name, entry.version) for entry in entries])
 # [(('examples', 'daily'), 1)]
+print(entries[0].source_slots, entries[0].function_nodes)
+# ('mice',) ('bmi',)
 
 published_job = reader.load(publication.name, ver=publication.version, database=database)
 rows = published_job.nodes["bmi"].as_source().as_table().sort_by("subject_id")
@@ -790,9 +797,9 @@ leave the saved job's identities unchanged also keep the same version.
 
 `list_pipelines(prefix=("measurements",))` matches whole leading name components.
 A string such as `"bmi"` is equivalent to the one-component tuple `("bmi",)`.
-Listings include the version, UTC publication time, `pipeline_json_v1` job hash,
-function node labels, author, and optional description. Set `author` explicitly or let it
-default to the PostgreSQL session user or authenticated SpiralDB principal.
+Listings include the source slot names, function node labels, version, UTC publication
+time, `pipeline_json_v1` job hash, author, and optional description. Set `author`
+explicitly or let it default to the PostgreSQL session user or authenticated SpiralDB principal.
 When the backend cannot report an identity, the default is `None`.
 
 Publish to each repository name from one writer at a time. If two writers
@@ -827,9 +834,13 @@ warning and leaves that binding unresolved.
 A loaded job can run in `load_only=True` mode, and nodes with stored results
 expose them through their stored views without importing the original function
 modules.
-Pass `read_only=True` with either the latest or a pinned version to get a
-provisional `SourceOnlyPipelineJob` with stored sources, saved labels, and
-the reasons other nodes are unavailable. To read function results from a saved
+Use `published_job.sources[slot_name]` for the configured source. Pass
+`read_only=True` with either the latest or a pinned version to read sources and
+function results together in `published_sources.nodes`. Each source uses its saved
+settings and the reader's access. The publication stores the configuration and reads
+the source directly, bypassing source caches. A source that cannot be rebuilt, such
+as an in-memory source, has a reason in `published_sources.unavailable`. Operator
+outputs are outside the publication's results. To read function results from a saved
 separate result database, pass `result_database=` or load from a keyed SpiralDB
 repository whose database matches the saved result binding.
 

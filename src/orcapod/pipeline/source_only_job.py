@@ -1,4 +1,4 @@
-"""Read-only access to the stored node results of a saved pipeline job."""
+"""Read-only access to the sources and stored results of a saved pipeline job."""
 
 from __future__ import annotations
 
@@ -25,14 +25,15 @@ if TYPE_CHECKING:
     from orcapod.core.nodes import JobNode
     from orcapod.pipeline.dag import OrcaDAG
     from orcapod.pipeline.diagram import Direction, PipelineDiagram
+    from orcapod.protocols.core_protocols import StreamProtocol
     from orcapod.side_effects import SideEffectJobNode
     from orcapod.types.provenance import Highlight
 
 
-class _StoredSources(Mapping[str, "DerivedSource"]):
+class _StoredSources(Mapping[str, "StreamProtocol"]):
     def __init__(
         self,
-        sources: dict[str, DerivedSource],
+        sources: dict[str, StreamProtocol],
         unavailable: Mapping[str, str],
         kinds: dict[str, str],
     ) -> None:
@@ -40,8 +41,12 @@ class _StoredSources(Mapping[str, "DerivedSource"]):
         self._unavailable = unavailable
         self._kinds: dict[str, str] = kinds
 
-    def __getitem__(self, label: str) -> DerivedSource:
+    def __getitem__(self, label: str) -> StreamProtocol:
         if label in self._unavailable:
+            if self._kinds[label] == "source":
+                raise KeyError(
+                    f"Source slot {label!r} is unavailable: {self._unavailable[label]}"
+                )
             raise KeyError(
                 f"Node {label!r} has no stored results: {self._unavailable[label]}"
             )
@@ -55,35 +60,42 @@ class _StoredSources(Mapping[str, "DerivedSource"]):
 
     @override
     def __repr__(self) -> str:
-        lines = ["Stored node sources"]
+        lines = ["Job sources and stored results"]
         for label, kind in self._kinds.items():
             reason = self._unavailable.get(label)
-            state = stored_result_access(reason)
+            state = _reader_access(kind, reason)
             lines.append(f"  {label!r} ({node_kind_text(kind)}) — {state}")
         return "\n".join(lines)
 
 
+def _reader_access(kind: str, reason: str | None) -> str:
+    if kind == "source" and reason is None:
+        return "reader configured from the saved source"
+    return stored_result_access(reason)
+
+
 @dataclass(frozen=True)
 class SourceOnlyPipelineJob:
-    """A provisional view of saved pipeline node results, opened by `PipelineJob.load`.
+    """A provisional view of saved pipeline sources and results.
 
     Attributes:
         name: The saved job name, as a tuple of components.
         labels: All saved node labels, in saved order.
-        nodes: Read-only mapping of labels that can present stored results to their
-            derived sources. Lookup of an unavailable label raises `KeyError` with
-            the reason. Sources read rows on demand and raise `RuntimeError` if their
-            store has no matching results.
-        unavailable: Read-only mapping of excluded labels to their reasons.
+        nodes: Read-only mapping of source slot names to rebuilt sources and result
+            node labels to stored-result sources. If a slot name is also another
+            node's label, use the source's graph label. Lookup of an unavailable
+            entry raises `KeyError` with the reason.
+        unavailable: Read-only mapping of excluded entries to their reasons.
     """
 
     name: tuple[str, ...]
     labels: tuple[str, ...]
-    nodes: Mapping[str, DerivedSource]
+    nodes: Mapping[str, StreamProtocol]
     unavailable: Mapping[str, str]
     _dag: OrcaDAG[JobNode | SideEffectJobNode] = field(repr=False, compare=False)
     _schemas: Mapping[str, SavedSchemaDisplay] = field(repr=False, compare=False)
     _source_details: Mapping[str, str] = field(repr=False, compare=False)
+    _source_keys: Mapping[str, str] = field(repr=False, compare=False)
 
     @classmethod
     def _from_nodes(
@@ -93,6 +105,10 @@ class SourceOnlyPipelineJob:
         dag: OrcaDAG[JobNode | SideEffectJobNode],
         saved_schemas: Mapping[str, Mapping[str, Any]],
         source_details: Mapping[str, str],
+        bound_sources: Mapping[str, StreamProtocol],
+        source_failures: Mapping[str, str],
+        *,
+        include_operator_results: bool,
     ) -> SourceOnlyPipelineJob:
         """Build the view from descriptor-backed job nodes in saved order."""
         warn_provisional_use(
@@ -100,8 +116,10 @@ class SourceOnlyPipelineJob:
             "PipelineJob.load(read_only=True) is provisional and may change in a later release.",
             record_identity=False,
         )
-        sources: dict[str, DerivedSource] = {}
+        sources: dict[str, StreamProtocol] = {}
         unavailable: dict[str, str] = {}
+        kinds: dict[str, str] = {}
+        source_keys: dict[str, str] = {}
         schemas = {
             label: SavedSchemaDisplay.from_descriptor(schema)
             for label, schema in saved_schemas.items()
@@ -112,7 +130,20 @@ class SourceOnlyPipelineJob:
         except ValueError as exc:
             path_error = str(exc)
         for label, node in nodes.items():
-            if isinstance(node, (FunctionJobNode, OperatorJobNode)):
+            key = label
+            if isinstance(node, SourceJobNode):
+                key = label if node.name in nodes else node.name
+                source_keys[label] = key
+            kinds[key] = node.node_type
+
+            if isinstance(node, SourceJobNode):
+                if (source := bound_sources.get(node.name)) is not None:
+                    sources[key] = source
+                    continue
+                reason = source_failures.get(node.name, "no source binding was saved")
+            elif isinstance(node, OperatorJobNode) and not include_operator_results:
+                reason = "publications do not include operator results"
+            elif isinstance(node, (FunctionJobNode, OperatorJobNode)):
                 try:
                     reason = node._stored_source_unavailable_reason()  # pyright: ignore[reportPrivateUsage]  # stored source availability
                     reason = reason or path_error
@@ -127,14 +158,11 @@ class SourceOnlyPipelineJob:
                 except Exception as exc:
                     exc.add_note(f"Opening stored results of node {label!r}.")
                     raise
-            elif isinstance(node, SourceJobNode):
-                reason = "source slots do not store their original data"
             else:
                 reason = "this node type does not store output rows"
-            unavailable[label] = reason
+            unavailable[key] = reason
 
         reasons = MappingProxyType(unavailable)
-        kinds = {label: node.node_type for label, node in nodes.items()}
         return cls(
             name,
             tuple(nodes),
@@ -143,6 +171,7 @@ class SourceOnlyPipelineJob:
             dag,
             MappingProxyType(schemas),
             MappingProxyType(source_details),
+            MappingProxyType(source_keys),
         )
 
     @override
@@ -152,9 +181,15 @@ class SourceOnlyPipelineJob:
         readers = "source" if count == 1 else "sources"
         return (
             f"Read-only job {'.'.join(self.name)!r} (provisional) — "
-            f"{count} stored-result {readers}, {len(self.unavailable)} without a reader\n"
-            "  See .nodes for stored sources, .unavailable for reasons and .diagram() for the graph."
+            f"{count} readable {readers}, {len(self.unavailable)} without a reader\n"
+            "  See .nodes for readers, .unavailable for reasons and .diagram() for the graph."
         )
+
+    def _reader_fact(self, label: str) -> tuple[str, str]:
+        """Describe access for the node with this graph label."""
+        if (key := self._source_keys.get(label)) is not None:
+            return "source access", _reader_access("source", self.unavailable.get(key))
+        return "stored results", stored_result_access(self.unavailable.get(label))
 
     def diagram(
         self,

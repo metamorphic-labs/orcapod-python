@@ -73,7 +73,11 @@ def _without_run_facts(model: dict[str, Any]) -> dict[str, Any]:
     """Compare diagram content shared by both views of a job."""
     for node in model["nodes"]:
         node.pop("status")
-        node["facts"] = [fact for fact in node["facts"] if fact[0] != "stored results"]
+        node["facts"] = [
+            fact
+            for fact in node["facts"]
+            if fact[0] not in {"source access", "stored results"}
+        ]
     return model
 
 
@@ -162,7 +166,10 @@ def test_read_only_diagram_display_computes_nothing(
         assert node["status"] == ""
         assert node["tag_schema"]
         assert node["data_schema"]
-        availability = dict(node["facts"])["stored results"]
+        fact = (
+            "source access" if label in {"approvals", "measures"} else "stored results"
+        )
+        availability = dict(node["facts"])[fact]
         if label in view.nodes:
             assert availability == "reader configured (matching rows checked on read)"
         else:
@@ -174,8 +181,8 @@ def test_read_only_diagram_display_computes_nothing(
         str(view)
         == repr(view)
         == (
-            "Read-only job 'report' (provisional) — 3 stored-result sources, 4 without a reader\n"
-            "  See .nodes for stored sources, .unavailable for reasons and .diagram() for the graph."
+            "Read-only job 'report' (provisional) — 3 readable sources, 4 without a reader\n"
+            "  See .nodes for readers, .unavailable for reasons and .diagram() for the graph."
         )
     )
     kinds = {
@@ -187,7 +194,7 @@ def test_read_only_diagram_display_computes_nothing(
         "all_results": "function pod",
         "accepted_results": "function pod",
     }
-    lines = ["Stored node sources"]
+    lines = ["Job sources and stored results"]
     for label in view.labels:
         state = (
             "reader configured (matching rows checked on read)"
@@ -270,6 +277,7 @@ def test_stored_node_source_display_uses_head(
 
     for label, data_column in (("chosen", "x"), ("accepted_results", "total")):
         source = view.nodes[label]
+        assert isinstance(source, DerivedSource)
         document = source._repr_html_()
         assert document.startswith(f"<pre>{html.escape(repr(source))}</pre>")
         assert "1 stored row" in document

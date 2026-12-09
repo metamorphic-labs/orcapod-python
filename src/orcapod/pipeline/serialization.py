@@ -2411,6 +2411,20 @@ def saved_fall_through_tags(descriptor: dict[str, Any]) -> tuple[str, ...]:
 NESTED_SOURCE_CONFIG_KEYS = ("inner_source", "origin")
 
 
+def uncached_source_config(config: dict[str, Any]) -> dict[str, Any]:
+    """Keep the saved source settings while removing storage cache wrappers."""
+    from orcapod.core.sources.cached_source import CachedSource
+
+    if config.get("source_type") == CachedSource.SOURCE_KIND:
+        return uncached_source_config(config["inner_source"])
+    return {
+        key: uncached_source_config(value)
+        if key in NESTED_SOURCE_CONFIG_KEYS and isinstance(value, dict)
+        else value
+        for key, value in config.items()
+    }
+
+
 def warn_saved_tags_as_data(config: dict[str, Any]) -> None:
     """Warn from saved source configs, including any source that cannot be rebuilt."""
     from orcapod.core.sources.derived_source import DerivedSource
