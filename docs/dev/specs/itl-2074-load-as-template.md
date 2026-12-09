@@ -29,16 +29,18 @@ create a job from a standalone blueprint with explicit source bindings.
   the usual loading report. `job.unbound_sources` identifies affected slots.
 - Keep labels, slots and schemas, ordered inputs, function and operator
   configurations, and definition-level settings. Reuse a step when its node
-  hash and saved definition match. Refuse distinct definitions with one node
-  hash. A new step with an occupied label takes the first available numeric
+  hash and saved definition match, accounting for declared input symmetry.
+  Storage paths and run metadata do not enter that comparison. Refuse distinct
+  definitions with one node hash. A new step with an occupied label takes the first available numeric
   suffix starting at `_2`, accounting for the labels the incoming steps keep.
   The restored nodes can serve as inputs when adding steps in `with job:`.
   Save and publish use the destination job's name. Unchanged steps retain their
   node and pipeline hashes.
 - Reuse a same-named slot when the source content hash and saved configuration
   match. Under a different name, the imported slot remains separate and uses
-  the existing object for the same source hash and configuration. Report all
-  source slot conflicts before adding any nodes. Preserve the ITL-1559 rules
+  the existing object for the same source hash and configuration. Compare saved
+  assignments even when their inputs are unavailable and keep unresolved recipes
+  on save. Report all source slot conflicts before adding nodes. Preserve the ITL-1559 rules
   about mixing direct capture with named slots and extending a job after a slot
   was compiled unbound and then bound.
 - Start with fresh run state. The template job's saved database bindings and

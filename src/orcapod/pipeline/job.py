@@ -20,7 +20,7 @@ from orcapod.core.database_writes import (
     collect_database_writes,
     shared_database_queue,
 )
-from orcapod.core.identity_chains import graph_hash
+from orcapod.core.identity_chains import argument_occurrences, graph_hash
 from orcapod.core.nodes import JobNode
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
@@ -111,6 +111,8 @@ if TYPE_CHECKING:
     from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
 
 logger = logging.getLogger(__name__)
+
+_SAVED_OUTPUT_PATH_FIELDS = frozenset({"pipeline_path", "result_record_path"})
 
 
 def _backend(database: WriteDatabase) -> WriteDatabase:
@@ -2237,15 +2239,22 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 sources_block[spec_name] = {"source_type": "unknown"}
 
         if self._unresolved_sources:
-            # The serialized live bindings take precedence over retained configs
-            # with the same identity, even after compile() replaces the node map.
-            live_identities = {
-                identity
-                for config in sources_block.values()
-                for identity in saved_source_identifiers(config)
-            }
+            # Imported assignments belong to individual named slots. A live
+            # binding on another slot does not replace the imported recipe.
+            # Retain the saved-job replacement rule for jobs without a template.
+            live_identities = (
+                set()
+                if self._initial_nodes
+                else {
+                    identity
+                    for config in sources_block.values()
+                    for identity in saved_source_identifiers(config)
+                }
+            )
             for name, config in self._unresolved_sources.items():
-                if live_identities.isdisjoint(saved_source_identifiers(config)):
+                if name not in sources_block and live_identities.isdisjoint(
+                    saved_source_identifiers(config)
+                ):
                     sources_block[name] = source_config_for_resave(
                         config, block=f"bindings.sources[{name!r}]"
                     )
@@ -2500,13 +2509,23 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         }
         sources: dict[str, cp.StreamProtocol] = {}
         raw_sources: set[str] = set()
-        for key, slot in existing_slots.values():
-            if (source := slot.bound_source) is None:
+        existing_assignments: dict[str, tuple[str | None, dict[str, Any] | None]] = {}
+        configs_by_hash: dict[str, list[dict[str, Any] | None]] = {}
+        for name, (key, slot) in existing_slots.items():
+            assignment = _template_source_assignment(slot, self._unresolved_sources)
+            existing_assignments[name] = assignment
+            identity, config = assignment
+            if identity is None:
                 continue
-            identity = source.content_hash().to_string()
-            sources.setdefault(identity, source)
+            configs_by_hash.setdefault(identity, []).append(config)
+            if (source := slot.bound_source) is not None:
+                sources.setdefault(identity, source)
             recorded = self._source_streams.get(key)
-            if recorded is not None and not isinstance(recorded, SourceNodeBase):
+            if (
+                source is not None
+                and recorded is not None
+                and not isinstance(recorded, SourceNodeBase)
+            ):
                 raw_sources.add(identity)
 
         matches: dict[str, str] = {}
@@ -2514,26 +2533,27 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         for key, node in template._capture_keyed(template._persistent_node_map).items():
             if not isinstance(node, SourceJobNode):
                 continue
-            source = node.bound_source
-            identity = source.content_hash().to_string() if source is not None else None
-            if source is not None and identity is not None and identity in sources:
-                other = sources[identity]
-                if not _same_template_source_config(other, source):
+            assignment = _template_source_assignment(node, template._unresolved_sources)
+            identity, config = assignment
+            if identity is not None:
+                other_configs = configs_by_hash.setdefault(identity, [])
+                if any(other != config for other in other_configs) or (
+                    other_configs
+                    and config is None
+                    and node.bound_source is not sources.get(identity)
+                ):
                     conflicts.append(
                         f"slot {node.name!r} has the same source content hash as an "
                         "existing source with a different saved configuration"
                     )
                     continue
+                other_configs.append(config)
             if existing := existing_slots.get(node.name):
                 existing_key, slot = existing
-                bound = slot.bound_source
-                if bound is not None:
-                    same_source = identity == bound.content_hash().to_string()
-                else:
-                    same_source = identity is None and template._unresolved_sources.get(
-                        node.name
-                    ) == self._unresolved_sources.get(node.name)
-                if same_source and node.node_hash() == slot.node_hash():
+                if (
+                    assignment == existing_assignments[node.name]
+                    and node.node_hash() == slot.node_hash()
+                ):
                     matches[key] = existing_key
                 else:
                     conflicts.append(
@@ -2918,8 +2938,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             bindings = {"sources": bindings.get("sources", {})}
             pipeline_data["pipeline"]["name"] = list(template_destination)
             for descriptor in pipeline_data["nodes"].values():
-                descriptor.pop("pipeline_path", None)
-                descriptor.pop("result_record_path", None)
+                for field in _SAVED_OUTPUT_PATH_FIELDS:
+                    descriptor.pop(field, None)
 
         # Report unsupported keyed SpiralDB configurations before reporting missing
         # connectors, even if the caller supplies a connector for the affected slot.
@@ -3423,18 +3443,23 @@ def _template_step_identity(node: JobNode) -> tuple[str, str] | None:
     return None
 
 
-def _same_template_source_config(
-    first: cp.StreamProtocol, second: cp.StreamProtocol
-) -> bool:
-    """A shared hash may describe different physical sources or cache settings."""
-    if first is second:
-        return True
-    if not hasattr(first, "to_config") or not hasattr(second, "to_config"):
-        return False
-    return (
-        cast("cp.SourceProtocol", first).to_config()
-        == cast("cp.SourceProtocol", second).to_config()
-    )
+def _template_source_assignment(
+    slot: SourceJobNode, unresolved: Mapping[str, dict[str, Any]]
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Read a slot's binding identity even when its saved source is unavailable."""
+    from orcapod.pipeline.serialization import saved_source_identifiers
+
+    if (source := slot.bound_source) is not None:
+        config = (
+            cast("cp.SourceProtocol", source).to_config()
+            if hasattr(source, "to_config")
+            else None
+        )
+        return source.content_hash().to_string(), config
+    config = unresolved.get(slot.name)
+    if config is None:
+        return None, None
+    return dict(saved_source_identifiers(config)).get("content_hash"), config
 
 
 def _saved_template_definitions(blueprint: Pipeline) -> dict[str, dict[str, Any]]:
@@ -3457,24 +3482,46 @@ def _different_template_fields(
     """Compare saved settings independently of labels and serialized graph keys."""
     from orcapod.pipeline.serialization import OPERATOR_INPUTS_KEY
 
-    keys = (existing.keys() | incoming.keys()) - {
-        "label",
-        "content_hash",
-        OPERATOR_INPUTS_KEY,
-    }
+    keys = (
+        (existing.keys() | incoming.keys())
+        - _SAVED_OUTPUT_PATH_FIELDS
+        - {
+            "label",
+            "content_hash",
+            "bindings",
+            "run",
+            "run_id",
+            "status",
+            "unbound_sources",
+            "node_job_content_hashes",
+            "expected_rows",
+            OPERATOR_INPUTS_KEY,
+        }
+    )
     missing = object()
     differences = [
         key for key in keys if existing.get(key, missing) != incoming.get(key, missing)
     ]
     if OPERATOR_INPUTS_KEY in existing or OPERATOR_INPUTS_KEY in incoming:
-        existing_inputs = existing_node.upstreams
-        incoming_inputs = incoming_node.upstreams
-        if len(existing_inputs) != len(incoming_inputs) or any(
-            first is not second
-            for first, second in zip(existing_inputs, incoming_inputs)
-        ):
+        if not _same_template_inputs(existing_node, incoming_node):
             differences.append(OPERATOR_INPUTS_KEY)
     return sorted(differences)
+
+
+def _same_template_inputs(existing: JobNode, incoming: JobNode) -> bool:
+    """Compare resolved inputs using the same symmetry as structural identity."""
+    existing_inputs = existing.upstreams
+    incoming_inputs = incoming.upstreams
+    if tuple(map(id, existing_inputs)) == tuple(map(id, incoming_inputs)):
+        return True
+    if isinstance(existing, OperatorJobNode) and isinstance(incoming, OperatorJobNode):
+        if (existing_pod := existing.producer) is not None and (
+            incoming_pod := incoming.producer
+        ) is not None:
+            return argument_occurrences(
+                existing_pod, existing_inputs
+            ) == argument_occurrences(incoming_pod, incoming_inputs)
+    return False
 
 
 def _checked_compiled_dag(

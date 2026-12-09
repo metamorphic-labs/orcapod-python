@@ -13,7 +13,7 @@ from orcapod import Pipeline, PipelineJob, function_pod
 from orcapod.core.nodes import SourceNode
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.errors import InconsistentSourceError
-from orcapod.operators import SelectDataColumns
+from orcapod.operators import Join, MergeJoin, SelectDataColumns, SemiJoin
 from orcapod.sources import CSVSource
 from orcapod.types import Schema
 
@@ -339,6 +339,60 @@ def test_template_refuses_equal_source_hashes_with_different_configs(
     assert job.nodes["existing"].as_table()["y"].to_pylist() == [4 if reverse else 3]
 
 
+@pytest.mark.parametrize("missing", [(0,), (0, 1)], ids=["one-missing", "both-missing"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_template_compares_unresolved_source_assignments(
+    tmp_path: Path, missing: tuple[int, ...], reverse: bool
+) -> None:
+    files = (tmp_path / "first.csv", tmp_path / "second.csv")
+    sources = tuple(_csv(file, "shared", index + 2) for index, file in enumerate(files))
+    assert sources[0].content_hash() == sources[1].content_hash()
+    first = _named_template(tmp_path, sources[0], "first_slot")
+    first = first.rename(tmp_path / "first.json")
+    second = _named_template(tmp_path, sources[1], "second_slot")
+    for index in missing:
+        files[index].unlink()
+
+    target = PipelineJob("recipient", database=InMemoryArrowDatabase())
+    initial, conflicting = (second, first) if reverse else (first, second)
+    label = "first_slot" if reverse else "second_slot"
+    _ = target.add_from_template(initial)
+    saved = tmp_path / "saved.json"
+    target.save(saved)
+    before = saved.read_bytes()
+
+    with pytest.raises(
+        InconsistentSourceError, match=rf"slot '{label}'.*configuration"
+    ):
+        _ = target.add_from_template(conflicting)
+
+    target.save(saved)
+    assert saved.read_bytes() == before
+
+
+def test_template_resave_keeps_unresolved_slot_with_same_config_as_live_slot(
+    tmp_path: Path,
+) -> None:
+    file = tmp_path / "shared.csv"
+    source = _csv(file, "shared", 2)
+    first = _named_template(tmp_path, source, "first_slot")
+    first = first.rename(tmp_path / "first.json")
+    second = _named_template(tmp_path, source, "second_slot")
+    held = file.rename(tmp_path / "held.csv")
+    target = PipelineJob("recipient", database=InMemoryArrowDatabase())
+    _ = target.add_from_template(first)
+    assert target.unbound_sources == ["first_slot"]
+    _ = held.rename(file)
+    _ = target.add_from_template(second)
+    assert target.unbound_sources == ["first_slot"]
+    saved = tmp_path / "saved.json"
+    target.save(saved)
+
+    loaded = PipelineJob.load(saved)
+    assert set(loaded.sources) == {"first_slot", "second_slot"}
+    assert loaded.sources["first_slot"] is loaded.sources["second_slot"]
+
+
 @function_pod(output_keys="squared")
 def square(x: int) -> int:
     return x * x
@@ -424,6 +478,101 @@ def test_template_refuses_equal_step_hashes_with_different_saved_definitions(
         _ = job.add_from_template(second)
 
     assert job.nodes == before
+
+
+def test_loaded_read_only_context_step_reuses_definition_from_same_file(
+    tmp_path: Path,
+) -> None:
+    module = tmp_path / "context_transform.py"
+    _ = module.write_text(
+        "from orcapod import InvocationContext, function_pod\n"
+        "@function_pod(output_keys='y', ctx_arg='ctx')\n"
+        "def transform(x: int, ctx: InvocationContext) -> int:\n    return x + 1\n"
+    )
+    _process(
+        tmp_path,
+        """\
+import json
+from pathlib import Path
+
+from context_transform import transform
+from orcapod import PipelineJob
+from orcapod.databases import DeltaTableDatabase
+from orcapod.sources import CSVSource
+
+path = Path("source.csv").resolve()
+path.write_text("id,x\\n1,3\\n")
+source = CSVSource(path, source_id="rows", tag_columns=["id"], tag_only_columns=True)
+job = PipelineJob("publisher", database=DeltaTableDatabase("stored"))
+with job:
+    transform.pod(source, label="compute")
+job.run()
+job.save("saved.json")
+descriptors = json.loads(Path("saved.json").read_text())["pipeline"]["nodes"].values()
+assert any("result_record_path" in node for node in descriptors)
+""",
+    )
+    module.unlink()
+    _process(
+        tmp_path,
+        """\
+from pathlib import Path
+import warnings
+
+from orcapod import PipelineJob
+from orcapod.errors import FunctionRestorationWarning
+
+with warnings.catch_warnings(record=True) as captured:
+    warnings.simplefilter("always", FunctionRestorationWarning)
+    job = PipelineJob.load(Path("saved.json"))
+    existing = job.nodes["compute"]
+    assert job.add_from_template(Path("saved.json")) == {"compute": "compute", "rows": "rows"}
+assert sum(w.category is FunctionRestorationWarning for w in captured) == 2
+assert job.nodes["compute"] is existing
+assert existing.as_source().as_table()["y"].to_pylist() == [4]
+""",
+    )
+
+
+@pytest.mark.parametrize("operator_type", [Join, SemiJoin, MergeJoin])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_template_step_reuse_respects_join_argument_symmetry(
+    tmp_path: Path,
+    operator_type: type[Join] | type[SemiJoin] | type[MergeJoin],
+    reverse: bool,
+) -> None:
+    left_path = tmp_path / "left.csv"
+    _ = left_path.write_text("id,x\n1,2\n")
+    left = CSVSource(
+        left_path, source_id="left", tag_columns=["id"], tag_only_columns=True
+    )
+    right_path = tmp_path / "right.csv"
+    _ = right_path.write_text("id,y\n1,3\n")
+    right = CSVSource(
+        right_path, source_id="right", tag_columns=["id"], tag_only_columns=True
+    )
+    paths = (tmp_path / "ordered.json", tmp_path / "swapped.json")
+    for path, streams in zip(paths, ((left, right), (right, left)), strict=True):
+        template = PipelineJob("publisher")
+        with template:
+            _ = operator_type()(*streams, label="joined")
+        template.save(path)
+    first, second = paths[::-1] if reverse else paths
+    job = PipelineJob("recipient", database=InMemoryArrowDatabase())
+    _ = job.add_from_template(first)
+    retained = job.nodes["joined"]
+
+    labels = job.add_from_template(second)
+
+    assert job.nodes["joined"] is retained
+    if operator_type is Join:
+        assert labels["joined"] == "joined"
+        assert "joined_2" not in job.nodes
+        _ = job.run()
+        assert retained.as_table().to_pylist() == [{"id": 1, "x": 2, "y": 3}]
+    else:
+        assert labels["joined"] == "joined_2"
+        assert job.nodes["joined_2"].node_hash() != retained.node_hash()
 
 
 def test_template_adds_beside_pending_steps(tmp_path: Path) -> None:
