@@ -2750,7 +2750,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 raise TypeError("A repository template requires a publication name.")
             name, version, saved_text = repo._saved_publication(template_name, ver)  # pyright: ignore[reportPrivateUsage]  # shared publication lookup
             try:
-                return self._add_saved_template(StringIO(saved_text), self._database)
+                # A publication's sources connect with the reader's own
+                # credentials, as a repository load's do.
+                return self._add_saved_template(
+                    StringIO(saved_text), self._database, reader_credentials=True
+                )
             except ValueError as exc:
                 exc.add_note(
                     f"Loading pipeline job template {name!r} at version {version}."
@@ -2758,10 +2762,18 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 raise
 
     def _add_saved_template(
-        self, stream: TextIO, database: ArrowDatabaseProtocol
+        self,
+        stream: TextIO,
+        database: ArrowDatabaseProtocol,
+        *,
+        reader_credentials: bool = False,
     ) -> dict[str, str]:
         """Stage restoration, collisions and database checks before changing this job."""
-        restored = self._load_saved_job(stream, template_destination=self.name)
+        restored = self._load_saved_job(
+            stream,
+            template_destination=self.name,
+            reader_credentials=reader_credentials,
+        )
         staged = copy(self)
         staged._hash_graph = self._hash_graph.copy()
         staged._graph_key_of = self._graph_key_of.copy()
@@ -3252,6 +3264,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         read_only: Literal[False] = False,
         repository_database: ArrowDatabaseProtocol | None = None,
         template_destination: tuple[str, ...] | None = None,
+        reader_credentials: bool = False,
     ) -> PipelineJob: ...
 
     @classmethod
@@ -3276,8 +3289,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         read_only: bool = False,
         repository_database: ArrowDatabaseProtocol | None = None,
         template_destination: tuple[str, ...] | None = None,
+        reader_credentials: bool = False,
     ) -> PipelineJob | SourceOnlyPipelineJob:
-        """Reconstruct a job or its stored source view from saved text."""
+        """Reconstruct a job or its stored source view from saved text.
+
+        ``reader_credentials`` applies the repository credential policy to a load
+        that is not otherwise a repository load: a template read from a
+        repository connects with the reader's own credentials only.
+        """
         import json as _json
         import os
         import tempfile
@@ -3318,7 +3337,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # and runs the job as a file load does (ITL-2069). Every repository load
         # and every read-only view connects with the reader's own credentials.
         reader_view = read_only
-        reader_credentials_only = read_only or published
+        reader_credentials_only = read_only or published or reader_credentials
 
         try:
             require_current_format(
