@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import logging
 import warnings
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -37,6 +38,21 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Pipeline
 # ---------------------------------------------------------------------------
+
+
+def saved_slot_name(descriptor: Mapping[str, Any]) -> str:
+    """The slot name a saved source node descriptor gives, as a load reads it.
+
+    The source config's ``name``, else its ``node_name``, else the node's label,
+    else ``"unknown"``.
+    """
+    source_config = descriptor.get("source_config") or {}
+    return (
+        source_config.get("name")
+        or source_config.get("node_name")
+        or descriptor.get("label")
+        or "unknown"
+    )
 
 
 class Pipeline(AbstractPipelineBase[GraphNode]):
@@ -450,11 +466,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
             if node_type == "source":
                 source_type = source_config.get("source_type")
                 if source_type == "node":
-                    node_name = source_config.get("name") or source_config.get(
-                        "node_name"
-                    )
-                    if not node_name:
-                        node_name = descriptor.get("label") or "unknown"
+                    node_name = saved_slot_name(descriptor)
                     # Which columns may be null: recorded (``require_nullability_records``).
                     saved_nullable: dict[str, list[str]]
                     if "tag_schema" in source_config and "data_schema" in source_config:

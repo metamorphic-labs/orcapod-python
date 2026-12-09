@@ -561,6 +561,40 @@ def test_publication_ignores_saved_unbound_source_list() -> None:
     assert repository.list_versions(job.name) == [original]
 
 
+@pytest.mark.parametrize("field", ["node_name", "label"])
+def test_publication_listing_reads_a_slot_name_as_the_loader_does(field: str) -> None:
+    """A saved source node that names its slot by ``node_name`` (or only by its
+    label) is listed under the name a load gives it, never refused with a
+    ``KeyError`` (CodeRabbit on PR 733)."""
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    job = PipelineJob("daily", database=database)
+    with job:
+        slot = SourceNode(
+            name="measurements",
+            tag_schema=Schema({}),
+            data_schema=Schema({"x": int, "y": int}),
+        )
+        _ = add.pod(slot, label="total")
+    document = json.loads(job._saved_text())
+    for node in document["pipeline"]["nodes"].values():
+        if node["node_type"] == "source":
+            name = node["source_config"].pop("name")
+            if field == "node_name":
+                node["source_config"]["node_name"] = name
+            else:
+                node["label"] = name
+    with patch.object(job, "_saved_text", return_value=json.dumps(document)):
+        entry = repository.publish(job)
+
+    assert entry.source_slots == ("measurements",)
+    assert [listed.source_slots for listed in repository.list_pipelines()] == [
+        ("measurements",)
+    ]
+    view = repository.load(entry.name, database=database, read_only=True)
+    assert view.unavailable["measurements"] == "no source binding was saved"
+
+
 def test_publication_lists_an_unbound_source_slot() -> None:
     database = InMemoryArrowDatabase()
     repository = PipelineRepository(database)
@@ -2347,8 +2381,27 @@ def test_full_load_keeps_a_cache_with_credential_free_storage_options(
             "source_type": "csv",
             "tag_schema": {"storage_options": {"AWS_SECRET_ACCESS_KEY": "x"}},
         },
+        {
+            "source_type": "derived",
+            "tags_as_data": {"connector_type": "postgresql", "dsn": "dsn_copy"},
+        },
+        {
+            "source_type": "derived",
+            "tags_as_data": {"source_type": "postgresql_table", "dsn": "dsn_copy"},
+        },
+        {
+            "source_type": "spiraldb_table",
+            "where": {"connector_type": "postgresql", "dsn": "password=x"},
+        },
     ],
-    ids=["dsn-column", "dsn-column-like-a-password", "storage-options-key"],
+    ids=[
+        "dsn-column",
+        "dsn-column-like-a-password",
+        "storage-options-key",
+        "tag-copy-connector-names",
+        "tag-copy-source-names",
+        "where-on-connector-columns",
+    ],
 )
 def test_saved_credential_check_reads_only_connection_configs(
     config: dict[str, object],
@@ -2356,8 +2409,12 @@ def test_saved_credential_check_reads_only_connection_configs(
     """A key named like a credential field outside a PostgreSQL or Delta config (a
     saved schema's column) is data, never a refused credential (CodeRabbit on PR
     733)."""
+    from orcapod.databases.postgresql_connector import dsn_may_hold_secret
     from orcapod.pipeline.serialization import refuse_saved_credentials
 
+    # Each would be refused if it were read as a connection config.
+    pytest.importorskip("psycopg")
+    assert dsn_may_hold_secret("dsn_copy")
     refuse_saved_credentials(config)
     refuse_saved_credentials({"source_type": "cached", "inner_source": config})
 

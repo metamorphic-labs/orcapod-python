@@ -2044,7 +2044,12 @@ _CREDENTIAL_STORAGE_OPTION_KEYS = frozenset(
 )
 
 
-_ENDPOINT_OPTION_KEYS = frozenset({"aws_endpoint_url", "aws_endpoint"})
+# The storage options that name the S3 endpoint, as deltalake reads them: the
+# S3-specific key first, then the generic ones (any case).
+_S3_ENDPOINT_OPTION_KEYS = frozenset({"aws_endpoint_url_s3"})
+_ENDPOINT_OPTION_KEYS = frozenset(
+    {"aws_endpoint_url", "aws_endpoint", "endpoint_url", "endpoint"}
+)
 
 
 def storage_options_hold_secret(options: object) -> bool:
@@ -5171,19 +5176,25 @@ class DeltaTableDatabase:
     def s3_endpoint(self) -> str | None:
         """The S3 endpoint this database reads, or ``None`` for the default one.
 
-        Taken from the storage options (``AWS_ENDPOINT_URL`` or ``AWS_ENDPOINT``,
-        any case), else from the environment variables of the same names, as
-        deltalake takes it; a trailing ``/`` is dropped. ``None`` for a root that is
-        not an S3 URI.
+        Taken in the order deltalake takes it: the storage option
+        ``AWS_ENDPOINT_URL_S3``, the environment variable of that name, the storage
+        options ``AWS_ENDPOINT_URL``, ``AWS_ENDPOINT``, ``ENDPOINT_URL`` or
+        ``ENDPOINT`` (options in any case), then the environment variables
+        ``AWS_ENDPOINT_URL`` and ``AWS_ENDPOINT``; a trailing ``/`` is dropped.
+        ``None`` for a root that is not an S3 URI.
         """
         if self._root_uri.split("://", 1)[0].lower() not in ("s3", "s3a"):
             return None
-        for name, value in self._storage_options.items():
-            if name.lower() in _ENDPOINT_OPTION_KEYS and value:
-                return value.rstrip("/")
-        for name in ("AWS_ENDPOINT_URL", "AWS_ENDPOINT"):
-            if value := os.environ.get(name):
-                return value.rstrip("/")
+        for keys, variables in (
+            (_S3_ENDPOINT_OPTION_KEYS, ("AWS_ENDPOINT_URL_S3",)),
+            (_ENDPOINT_OPTION_KEYS, ("AWS_ENDPOINT_URL", "AWS_ENDPOINT")),
+        ):
+            for name, value in self._storage_options.items():
+                if name.lower() in keys and value:
+                    return value.rstrip("/")
+            for name in variables:
+                if value := os.environ.get(name):
+                    return value.rstrip("/")
         return None
 
     @property
