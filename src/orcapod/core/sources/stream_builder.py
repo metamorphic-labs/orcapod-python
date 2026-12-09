@@ -382,7 +382,9 @@ def key_column_type_allowed(arrow_type: pa.DataType) -> bool:
     )
 
 
-def row_identifiers(table: pa.Table, record_id_columns: Sequence[str]) -> list[str]:
+def row_identifiers(
+    table: pa.Table, record_id_columns: Sequence[str], *, require_unique: bool = True
+) -> list[str]:
     """Return each row's identifier: its key, or its position when no key is named.
 
     A key identifier is written over whole columns with Arrow compute (ITL-1790),
@@ -395,6 +397,8 @@ def row_identifiers(table: pa.Table, record_id_columns: Sequence[str]) -> list[s
     Args:
         table: The source's rows.
         record_id_columns: The key columns, in key order; empty for position.
+        require_unique: Refuse repeated keys. A SpiralDB insert compares the contents
+            of repeated keys before deciding whether to refuse them.
 
     Returns:
         One identifier per row, in row order.
@@ -446,7 +450,7 @@ def row_identifiers(table: pa.Table, record_id_columns: Sequence[str]) -> list[s
         identifiers = _with_escaped_rows(
             identifiers, needs_escape, keys, record_id_columns
         )
-    if pc.count_distinct(identifiers).as_py() != table.num_rows:
+    if require_unique and pc.count_distinct(identifiers).as_py() != table.num_rows:
         # A repeated key: the per-row form finds the first one in row order and
         # words the error.
         return _row_identifiers_per_row(table, record_id_columns)
@@ -475,6 +479,20 @@ _DAYS_YEAR_10000 = 2_932_897
 """Days from the epoch to 10000-01-01, the first date past year 9999."""
 
 _MILLIS_PER_DAY = 86_400_000
+
+
+def require_midnight_date64_keys(table: pa.Table, key: Sequence[str]) -> None:
+    """Refuse a date64 key whose physical value differs from its calendar day."""
+    for name in key:
+        values = table.column(name)
+        if pa.types.is_date64(values.type) and any(
+            count is not None and count % _MILLIS_PER_DAY
+            for count in values.cast(pa.int64()).to_pylist()
+        ):
+            raise RowIdentifierError(
+                f"key column {name!r} has a date64 value with a sub-day component. "
+                "Date64 keys must be at midnight."
+            )
 
 
 def _require_iso_years(values: pa.Array[Any], start: int, stop: int) -> None:

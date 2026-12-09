@@ -36,6 +36,7 @@ import pyarrow as pa
 
 from orcapod.core.sources.stream_builder import (
     require_live_logical_types,
+    require_midnight_date64_keys,
     row_identifiers,
 )
 from orcapod.databases.spiraldb_keyed.connector import (
@@ -52,7 +53,6 @@ from orcapod.databases.spiraldb_keyed.schema_table import (
     vortex_encodings,
 )
 from orcapod.errors import (
-    RowIdentifierError,
     SpiralDBEntryMissingError,
     TableSchemaError,
 )
@@ -67,7 +67,6 @@ from orcapod.types import ContentHash
 _EXTENSION_NAME_KEY = b"ARROW:extension:name"
 
 _FRACTION_DIGITS = {"s": 0, "ms": 3, "us": 6, "ns": 9}
-_MILLISECONDS_PER_DAY = 86_400_000
 logger = logging.getLogger(__name__)
 
 
@@ -184,16 +183,7 @@ def reference_keys(
     primary_key: Sequence[str],
 ) -> pa.Array[Any]:
     """Encode the exact physical keys of a batch for its reference columns."""
-    for name in primary_key:
-        values = keys.column(name)
-        if pa.types.is_date64(values.type) and any(
-            count is not None and count % _MILLISECONDS_PER_DAY
-            for count in values.cast(pa.int64()).to_pylist()
-        ):
-            raise RowIdentifierError(
-                f"SpiralDB entry reference key column {name!r} has a date64 value "
-                "with a sub-day component; date64 keys must be at midnight"
-            )
+    require_midnight_date64_keys(keys, primary_key)
     return pa.array(row_identifiers(keys, primary_key), pa.large_string())
 
 

@@ -7,11 +7,44 @@ available on ArrowTableStream, ArrowTableSource, and all derived streams.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import cast
+
 import pyarrow as pa
 
-from orcapod.core.operators import MapTags
+from orcapod.core.operators import (
+    DropDataColumns,
+    DropNulls,
+    DropTagColumns,
+    Explode,
+    GroupBy,
+    Join,
+    MapTags,
+    SelectDataColumns,
+    SelectTagColumns,
+)
+from orcapod.core.operators.static_output_pod import StaticOutputOperatorPod
 from orcapod.core.sources import ArrowTableSource
 from orcapod.core.streams import ArrowTableStream
+from orcapod.core.streams.base import StreamBase
+from orcapod.protocols.core_protocols import StreamProtocol
+from tests.test_core.operators.several_items import (
+    DATA_FIRST_REVERSED,
+    MAIN,
+    P,
+    PLAIN,
+    PARALLEL_LISTS,
+    Q,
+    ROLES,
+    TAGS_FIRST,
+    Arrangement,
+    Spec,
+    async_rows,
+    fingerprint,
+    make_source,
+    presentation,
+    rows_fingerprint,
+)
 import pytest
 
 # PolarsFilter is built here on purpose; the warning of every construction is tested in
@@ -63,6 +96,15 @@ def _make_two_tag_stream() -> ArrowTableStream:
 
 
 class TestJoinConvenience:
+    def test_join_requires_another_stream(self) -> None:
+        with pytest.raises(TypeError, match="at least one other stream"):
+            make_source(MAIN).join()
+
+    @pytest.mark.parametrize("label", ["joined", None])
+    def test_join_rejects_positional_label(self, label: str | None) -> None:
+        with pytest.raises(TypeError, match="label by keyword"):
+            make_source(MAIN).join(make_source(P), label)  # pyright: ignore[reportArgumentType]  # Exercise runtime validation.
+
     def test_join_returns_stream(self):
         s1 = _make_stream("k", {"a": [1, 2]}, ["x", "y"])
         s2 = _make_stream("k", {"b": [10, 20]}, ["x", "y"])
@@ -99,12 +141,53 @@ class TestJoinConvenience:
         assert vals == [("a", 1), ("b", 2)]
 
 
+def _assert_sync_and_async_equivalent(
+    result: StreamBase, expected: StreamProtocol
+) -> None:
+    assert fingerprint(result) == fingerprint(expected)
+    assert presentation(result) == presentation(expected)
+    producer = result.producer
+    assert isinstance(producer, StaticOutputOperatorPod)
+    assert rows_fingerprint(
+        async_rows(producer, *result.upstreams)
+    ) == rows_fingerprint(list(expected.iter_data()))
+
+
+@pytest.mark.parametrize("layout", [TAGS_FIRST, DATA_FIRST_REVERSED])
+@pytest.mark.parametrize("role", ROLES)
+def test_fluent_join_builds_one_n_ary_node(layout: str, role: str) -> None:
+    def arranged(spec: Spec) -> ArrowTableSource:
+        order = spec.tags if layout == TAGS_FIRST else spec.tags[::-1]
+        return make_source(spec, Arrangement(order, layout, role))
+
+    stream, left, right = map(arranged, (MAIN, P, Q))
+    expected = Join()(stream, left, right)
+    assert list(expected.iter_data())
+    for others in ((left, right), (right, left)):
+        result = stream.join(*others)
+        assert isinstance(result.producer, Join)
+        assert len(result.upstreams) == 3
+        assert {id(upstream) for upstream in result.upstreams} == {
+            id(stream),
+            id(left),
+            id(right),
+        }
+        _assert_sync_and_async_equivalent(result, expected)
+
+
 # ---------------------------------------------------------------------------
 # Tests: semi_join
 # ---------------------------------------------------------------------------
 
 
 class TestSemiJoinConvenience:
+    def test_semi_join_rejects_a_third_stream(self) -> None:
+        s1 = _make_stream("k", {"a": [1]}, ["x"])
+        s2 = _make_stream("k", {"b": [10]}, ["x"])
+        s3 = _make_stream("k", {"c": [100]}, ["x"])
+        with pytest.raises(TypeError, match="positional argument"):
+            s1.semi_join(s2, s3)  # pyright: ignore[reportCallIssue]  # exercise runtime binding
+
     def test_semi_join_filters_to_matching(self):
         s1 = _make_stream("k", {"a": [1, 2, 3]}, ["x", "y", "z"])
         s2 = _make_stream("k", {"b": [10, 20]}, ["x", "z"])
@@ -119,6 +202,135 @@ class TestSemiJoinConvenience:
         result = s1.semi_join(s2, label="my_semi")
         assert result.label == "my_semi"
         assert result.has_assigned_label
+
+
+@pytest.mark.parametrize(
+    ("method_name", "operands"),
+    [
+        ("batch", (2,)),
+        ("pick", ("a", "key")),
+        ("index", ("a", 0)),
+    ],
+)
+def test_stream_operator_options_reject_extra_positional_arguments(
+    method_name: str, operands: tuple[str | int, ...]
+) -> None:
+    stream = _make_two_tag_stream()
+    method = cast("Callable[..., object]", getattr(stream, method_name))
+    with pytest.raises(TypeError, match="positional argument"):
+        method(*operands, "extra_column")
+
+
+@pytest.mark.parametrize("role", ROLES)
+@pytest.mark.parametrize("layout", [TAGS_FIRST, DATA_FIRST_REVERSED])
+@pytest.mark.parametrize(
+    "method_name",
+    [
+        "select_tag_columns",
+        "select_data_columns",
+        "drop_tag_columns",
+        "drop_data_columns",
+        "group_by",
+        "drop_nulls",
+        "explode",
+    ],
+)
+def test_fluent_column_names_match_operator_in_either_order(
+    method_name: str, layout: str, role: str
+) -> None:
+    spec = PARALLEL_LISTS if method_name == "explode" else MAIN
+    order = spec.tags if layout == TAGS_FIRST else spec.tags[::-1]
+    stream = make_source(spec, Arrangement(order, layout, role))
+    tag_names = ("t1", "t2")
+    data_names = ("d1", "d2") if role == PLAIN else ("d1", "d2", "t1")
+    cases: dict[str, tuple[tuple[str, ...], StaticOutputOperatorPod]] = {
+        "select_tag_columns": (tag_names, SelectTagColumns(tag_names)),
+        "select_data_columns": (data_names, SelectDataColumns(data_names)),
+        "drop_tag_columns": (tag_names, DropTagColumns(tag_names)),
+        "drop_data_columns": (data_names, DropDataColumns(data_names)),
+        "group_by": (tag_names, GroupBy(tag_names)),
+        "drop_nulls": (("d2", "t1", "t2"), DropNulls(["d2", "t1", "t2"])),
+        "explode": (("d1", "d2"), Explode("d1", "d2", index_tag="member")),
+    }
+    names, operator = cases[method_name]
+    method = cast("Callable[..., StreamBase]", getattr(stream, method_name))
+    options = {"index_tag": "member"} if method_name == "explode" else {}
+    expected = operator(stream)
+    for operands in (names, names[::-1], (list(reversed(names)),)):
+        _assert_sync_and_async_equivalent(method(*operands, **options), expected)
+
+
+@pytest.mark.parametrize(
+    "method_name",
+    [
+        "select_tag_columns",
+        "select_data_columns",
+        "drop_tag_columns",
+        "drop_data_columns",
+        "group_by",
+        "drop_nulls",
+        "explode",
+    ],
+)
+def test_fluent_column_names_refuse_mixed_collections_and_empty_collections(
+    method_name: str,
+) -> None:
+    stream = make_source(MAIN)
+    method = cast("Callable[..., StreamBase]", getattr(stream, method_name))
+    for operands in ((["t1"], "t2"), ("t1", ["t2"])):
+        with pytest.raises(TypeError, match="column names"):
+            method(*operands)
+    with pytest.raises(ValueError, match="empty collection"):
+        method([])
+    if method_name in {
+        "select_tag_columns",
+        "select_data_columns",
+        "drop_tag_columns",
+        "drop_data_columns",
+    }:
+        with pytest.raises(TypeError, match="column names must be strings"):
+            method("t1", False)
+
+
+def test_group_by_with_label() -> None:
+    stream = _make_two_tag_stream()
+    result = stream.group_by("k", member_order=["other"], label="grouped")
+    assert result.label == "grouped"
+    assert result.as_table()["a"].to_pylist() == [[1], [2]]
+
+
+def test_drop_nulls_with_label() -> None:
+    stream = _make_stream("k", {"a": [1, None]}, ["x", "y"])
+    result = stream.drop_nulls("a", label="non_null")
+    assert result.label == "non_null"
+    assert result.as_table()["a"].to_pylist() == [1]
+
+
+def test_select_and_drop_role_columns_with_keyword_options() -> None:
+    stream = _make_two_tag_stream()
+    data_stream = _make_stream("k", {"a": [1], "b": [2]}, ["x"])
+
+    selected_tags = stream.select_tag_columns(
+        ["k", "missing"], strict=False, label="selected_tags"
+    )
+    selected_data = data_stream.select_data_columns(
+        ["a", "missing"], strict=False, label="selected_data"
+    )
+    dropped_tags = stream.drop_tag_columns(
+        ["other", "missing"], strict=False, label="dropped_tags"
+    )
+    dropped_data = data_stream.drop_data_columns(
+        ["b", "missing"], strict=False, label="dropped_data"
+    )
+
+    assert selected_tags.label == "selected_tags"
+    assert selected_tags.keys()[0] == ("k",)
+    assert selected_data.label == "selected_data"
+    assert selected_data.keys()[1] == ("a",)
+    assert dropped_tags.label == "dropped_tags"
+    assert dropped_tags.keys()[0] == ("k",)
+    assert dropped_data.label == "dropped_data"
+    assert dropped_data.keys()[1] == ("a",)
 
 
 # ---------------------------------------------------------------------------
@@ -288,10 +500,11 @@ class TestBatchConvenience:
         assert table.num_rows == 2
 
     def test_batch_with_label(self):
-        s = _make_stream("k", {"a": [1, 2]}, ["x", "y"])
-        result = s.batch(batch_size=2, label="my_batch")
+        s = _make_stream("k", {"a": [1, 2, 3]}, ["x", "y", "z"])
+        result = s.batch(2, drop_partial_batch=True, label="my_batch")
         assert result.label == "my_batch"
         assert result.has_assigned_label
+        assert result.as_table().num_rows == 1
 
 
 # ---------------------------------------------------------------------------

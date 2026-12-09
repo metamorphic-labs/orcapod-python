@@ -482,8 +482,8 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                     saved_context = resolve_saved_context(
                         descriptor.get("data_context_key")
                     )
-                    # The slot's Arrow types, rebuilt from the saved text (ITL-640);
-                    # none while a column's class is not registered in this process.
+                    # Rebuild the slot's Arrow types from saved text (ITL-640).
+                    # They may be unavailable if a type or its dependency is missing.
                     try:
                         arrow_schemas = (
                             arrow_schema_from_texts(
@@ -495,7 +495,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                                 saved_nullable["data"],
                             ),
                         )
-                    except (ValueError, TypeError, KeyError):
+                    except (ValueError, TypeError, KeyError, ImportError):
                         arrow_schemas = None
                     node = SourceNodeClass(
                         name=node_name,
