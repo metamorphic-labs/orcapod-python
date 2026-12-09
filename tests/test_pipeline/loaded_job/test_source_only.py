@@ -774,3 +774,40 @@ def test_read_only_source_uses_latest_result_per_lineage(tmp_path: Path) -> None
         {"unit": "a", "trial": 2, "total": 10, "difference": 8},
         {"unit": "b", "trial": 1, "total": 8, "difference": 4},
     ]
+
+
+def test_read_only_source_resolves_a_relative_path_from_the_load_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A deferred reader opens a relative saved path from the directory the job
+    was loaded in, never from a later working directory (CodeRabbit on PR 733)."""
+    loaded_in = tmp_path / "loaded_in"
+    elsewhere = tmp_path / "elsewhere"
+    for directory, value in ((loaded_in, 4), (elsewhere, 99)):
+        directory.mkdir()
+        _ = (directory / "input.csv").write_text(
+            f"unit,trial,x,y\na,1,{value},2\n", encoding="utf-8"
+        )
+
+    @function_pod(output_keys="total")
+    def total(x: int | None, y: int | None) -> int:
+        return (x or 0) + (y or 0)
+
+    monkeypatch.chdir(loaded_in)
+    database = InMemoryArrowDatabase()
+    job = PipelineJob("summary", database=database)
+    with job:
+        source = CSVSource(
+            "input.csv",
+            tag_columns=("unit", "trial"),
+            tag_only_columns=True,
+            source_id="input",
+        )
+        _ = total.pod(source, label="summary")
+    assert job.run().ok
+    saved = tmp_path / "job.json"
+    job.save(saved)
+
+    view = PipelineJob.load(saved, database, read_only=True)
+    monkeypatch.chdir(elsewhere)
+    assert view.nodes["input"].as_table()["x"].to_pylist() == [4]
