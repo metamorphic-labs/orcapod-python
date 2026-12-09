@@ -233,8 +233,10 @@ def test_unavailable_derived_bindings_stay_unbound(
             if missing == "database"
             else "table is missing"
         )
-        for slot in job.unbound_sources:
-            assert f"Could not reconstruct source {slot!r} (derived)" in caplog.text
+        # Default-named slots are shown by position, with the exact names on the job.
+        for position in range(1, len(job.unbound_sources) + 1):
+            assert f"Could not reconstruct source #{position} (derived)" in caplog.text
+        assert "Exact slot names are available in job.unbound_sources" in caplog.text
         assert reason in caplog.text
     if missing == "database":
         assert not (tmp_path / "upstream").exists()
@@ -355,9 +357,11 @@ def test_missing_delta_data_files_leave_slots_unbound(
         job = _load_consumer(tmp_path, route)
     read.assert_not_called()
     assert sorted(job.unbound_sources) == ["left_slot", "right_slot"]
-    for slot in job.unbound_sources:
-        assert f"Could not reconstruct source {slot!r} (derived)" in caplog.text
-        assert f"job.bind(sources={{{slot!r}: <source>}})" in caplog.text
+    # Default-named slots are shown by position, with the exact names on the job.
+    for position in range(1, len(job.unbound_sources) + 1):
+        assert f"Could not reconstruct source #{position} (derived)" in caplog.text
+    assert "job.bind(sources={slot_name: source})" in caplog.text
+    assert "Exact slot names are available in job.unbound_sources" in caplog.text
     assert "references missing data files" in caplog.text
     assert str(tmp_path) not in caplog.text
 

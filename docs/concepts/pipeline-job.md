@@ -898,14 +898,18 @@ view_publication = repository.publish(view_job)
 ```
 
 Load the view with the default `read_only=False`. A job-backed source's saved
-binding records its identity and needs the reader to reopen the origin job.
-Restore both bindings by slot name from the same producer version. Use the restored
+binding records the producer's stored results. Loading reconnects it when the
+storage is a Delta Lake database the reader can open; here the database is in
+memory, so the slots stay unbound. Bind each slot by name to `node.as_source()`
+of the producer job that wrote the results, here the live `job`; a producer loaded
+normally can provide it too when its own inputs are bound. Use the restored
 operator nodes inside `with loaded_view:` and then run or save the extended job.
 
 ```python
-inputs = reader.load(producer.name, ver=producer.version, read_only=True, database=database)
 loaded_view = reader.load(view_publication.name, ver=view_publication.version, database=database)
-loaded_view.bind(sources={"bmi": inputs.nodes["bmi"], "mass": inputs.nodes["mass"]})
+print(sorted(loaded_view.unbound_sources))
+# ['bmi', 'mass']
+loaded_view.bind(sources={"bmi": job.bmi.as_source(), "mass": job.mass.as_source()})
 with loaded_view:
     loaded_view.metrics.map_data(metric="bmi_metric", label="display")
     loaded_view.readings.map_data(reading="bmi_reading", label="export")
@@ -914,6 +918,9 @@ loaded_view.run()
 print(sorted(loaded_view.nodes))
 # ['bmi', 'display', 'export', 'mass', 'mass_display', 'metrics', 'readings', 'weights']
 ```
+
+A stored source from a `read_only=True` view can feed a job, but such a job
+cannot be saved, because the view cannot record the binding's dependencies.
 
 A stored-result source takes its slot name from the origin node's label.
 Two sources that would take the same slot name raise
