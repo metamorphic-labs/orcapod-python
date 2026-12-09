@@ -258,7 +258,7 @@ pipeline_path = next(p for p in types_store.list_sources() if p[-1] == "pdb_v2")
 pipeline_rows = types_store.get_all_records(pipeline_path)
 print([name for name in pipeline_rows.column_names if name.startswith("__pipeline_")])
 # ['__pipeline_instance_id', '__pipeline_record_id', '__pipeline_run_id']
-joined = types_job.nodes["describe"].get_all_records(all_info=True)
+joined = types_job.describe.get_all_records(all_info=True)
 print([name for name in joined.column_names if name.startswith("__pipeline_")])
 # ['__pipeline_run_id']
 ```

@@ -26,6 +26,7 @@ from orcapod.pipeline.graph_keys import (
     shared_graph_keys,
     shared_node_hash_error,
 )
+from orcapod.pipeline.node_attributes import resolve_node_attribute
 from orcapod.pipeline.pod_invocation import (
     FunctionInvocation,
     OperatorInvocation,
@@ -893,16 +894,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
     def __getattr__(self, item: str) -> Any:
         """Look up compiled nodes by label as attribute access."""
-        if item.startswith("_"):
-            raise AttributeError(item)
-        # Use object.__getattribute__ to avoid recursion
-        nodes = object.__getattribute__(self, "_nodes")
-        if item in nodes:
-            return nodes[item]
-        raise AttributeError(
-            f"{type(self).__name__!r} has no attribute {item!r}. "
-            f"Available node labels: {sorted(nodes.keys())}"
-        )
+        return resolve_node_attribute(self, item, "_nodes")
 
     # ------------------------------------------------------------------
     # compile() — single-pass, class-property driven
