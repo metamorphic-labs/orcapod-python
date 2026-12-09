@@ -7,7 +7,7 @@ import json as _json
 import logging
 import re
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Mapping
 from enum import Enum
 from functools import partial
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
@@ -2413,14 +2413,35 @@ def saved_fall_through_tags(descriptor: dict[str, Any]) -> tuple[str, ...]:
 NESTED_SOURCE_CONFIG_KEYS = ("inner_source", "origin")
 
 
+def _matches_saved_source_kinds(
+    source: SourceProtocol, config: Mapping[str, object]
+) -> bool:
+    """Compare the source kinds at every level of the saved cache wrappers."""
+    from orcapod.core.sources.cached_source import CachedSource
+
+    source_type = config.get("source_type")
+    if not isinstance(source_type, str) or source_type != getattr(
+        source, "SOURCE_KIND", None
+    ):
+        return False
+    if not isinstance(source, CachedSource):
+        return source_type != CachedSource.SOURCE_KIND
+    inner = config.get("inner_source")
+    return isinstance(inner, dict) and _matches_saved_source_kinds(
+        source.cached_source, cast("Mapping[str, object]", inner)
+    )
+
+
 def matches_saved_source_binding(source: RootSource, config: dict[str, Any]) -> bool:
-    """Check the saved identity and row selection before restoring a binding."""
+    """Check the saved source kinds, identity, and row selection before restoration."""
+    if not isinstance(source, SourceProtocol) or not _matches_saved_source_kinds(
+        source, config
+    ):
+        return False
     identities = dict(saved_source_identifiers(config))
     if source.source_id != identities.get(
         "source_id"
     ) or source.content_hash().to_string() != identities.get("content_hash"):
-        return False
-    if not isinstance(source, SourceProtocol):
         return False
     try:
         live_config = source.to_config()

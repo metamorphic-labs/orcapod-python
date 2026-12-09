@@ -13,6 +13,7 @@ import pytest
 
 from orcapod import PipelineJob, PipelineRepository, function_pod
 from orcapod.core.nodes.source_node import SourceNode
+from orcapod.core.sources.base import RootSource
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.errors import (
     InconsistentSourceError,
@@ -182,10 +183,18 @@ def test_unavailable_source_restore_requires_source_protocol(
     assert set(restored.nodes) == {"input", "first", "next"}
 
 
+@pytest.mark.parametrize(
+    ("saved_depth", "replacement_depth"),
+    [(1, 0), (0, 1), (2, 1)],
+    ids=["bare-for-cached", "cached-for-bare", "missing-inner-cache"],
+)
 def test_unavailable_cached_source_can_restore_saved_binding(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    saved_depth: int,
+    replacement_depth: int,
 ) -> None:
-    """Only the cache with the saved source identity can restore recording."""
+    """Restoring recording requires the saved wrapper structure and identity."""
     cache_database = InMemoryArrowDatabase()
 
     def arrow_source(name: str) -> ArrowTableSource:
@@ -196,8 +205,17 @@ def test_unavailable_cached_source_can_restore_saved_binding(
             source_id=name,
         )
 
-    source = arrow_source("input").cached(cache_database)
-    different = arrow_source("alternate").cached(cache_database)
+    def wrap(source: RootSource, depth: int) -> RootSource:
+        for _ in range(depth):
+            source = source.cached(cache_database)
+        return source
+
+    bare = arrow_source("input")
+    source = wrap(bare, saved_depth)
+    replacement = wrap(bare, replacement_depth)
+    different = wrap(arrow_source("alternate"), saved_depth)
+    assert replacement.source_id == source.source_id
+    assert replacement.content_hash() == source.content_hash()
     database = DeltaTableDatabase(tmp_path / "results")
     with PipelineJob("view", database) as original:
         _ = source.map_data(x="reading", y="mass", label="first")
@@ -210,12 +228,13 @@ def test_unavailable_cached_source_can_restore_saved_binding(
     monkeypatch.setattr(InMemoryArrowDatabase, "from_config", unavailable_cache)
     restored = PipelineJob.load(path, database)
     assert set(restored.unbound_sources) == {"input"}
-    restored.bind(sources={"input": different})
-    with (
-        restored,
-        pytest.raises(InconsistentSourceError, match="not as captured.*input"),
-    ):
-        _ = restored.first.map_data(reading="value", mass="weight", label="next")
+    for rejected in (replacement, different):
+        restored.bind(sources={"input": rejected})
+        with (
+            restored,
+            pytest.raises(InconsistentSourceError, match="not as captured.*input"),
+        ):
+            _ = restored.first.map_data(reading="value", mass="weight", label="next")
 
     restored.bind(sources={"input": source})
     with restored:
