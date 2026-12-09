@@ -2098,6 +2098,9 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         ``last_run`` reports the counts), and the run's writes are committed. A node
         built over streams outside a job runs its operator on them directly.
 
+        If an unbound source blocks this node, runnable upstream branches can still
+        run and commit writes in a full run. The unavailable view does not undo them.
+
         Without a database:
             Always compute via the operator's ``process()`` method.
 
@@ -2173,14 +2176,14 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 self, load_only=load_only, unchecked_sources=unchecked
             )
             self._last_run = summary
+            if not summary.ok:
+                warn_row_failures(summary, caller)
             if self.label in summary.skipped_nodes:
                 return self._head_without_rows(
                     ColumnConfig(),
                     ViewStatus.UNAVAILABLE,
                     note=summary.unbound_sources_message(),
                 )
-            if not summary.ok:
-                warn_row_failures(summary, caller)
             return self._run_view(computed=False)
         if self._loaded:
             raise self._cannot_compute_error()

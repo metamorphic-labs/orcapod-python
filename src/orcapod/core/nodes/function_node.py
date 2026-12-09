@@ -691,14 +691,14 @@ def run_job_node(
     if summary is None:
         return None
     node._last_run = summary
+    if not summary.ok:
+        warn_row_failures(summary, caller)
     if node.label in summary.skipped_nodes:
         return node._head_without_rows(
             ColumnConfig(),
             ViewStatus.UNAVAILABLE,
             note=summary.unbound_sources_message(),
         )
-    if not summary.ok:
-        warn_row_failures(summary, caller)
     return None
 
 
@@ -5627,6 +5627,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         dependency order, as ``job.run()`` would run them; ``last_run`` reports the
         counts), and the run's writes are committed. A node built over streams outside a
         job reads its input as it is.
+
+        If an unbound source blocks this node, runnable upstream branches can still
+        run and commit writes in a full run. The unavailable view does not undo them.
 
         Args:
             load_only: Fill the node, and the nodes it runs first, with what is already

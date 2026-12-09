@@ -16,10 +16,10 @@ from orcapod import PipelineJob, PipelineRepository, function_pod
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.nodes.source_node import SourceJobNode
-from orcapod.core.operators import SelectDataColumns
+from orcapod.core.operators import Join, SelectDataColumns
 from orcapod.core.streams.view import ViewStatus
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
-from orcapod.errors import UnboundSourceError
+from orcapod.errors import RowFailuresWarning, UnboundSourceError
 from orcapod.pipeline.run_summary import RunSummary
 from orcapod.sources import ArrowTableSource, CSVSource, DerivedSource
 
@@ -205,6 +205,60 @@ def test_targeted_live_run_after_unbinding(
     job.bind(sources={"left": left, "right": right})
     assert len(joined.run(load_only=load_only)) == 2
     assert joined.last_run.unbound_sources == joined.last_run.skipped_nodes == ()
+
+
+@pytest.mark.parametrize("label", ["joined", "projected"])
+def test_blocked_target_warns_about_failed_upstream_rows_and_keeps_commits(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, label: str
+) -> None:
+    """A blocked target reports both problems and keeps the successful upstream rows."""
+
+    @function_pod(output_keys=("total", "difference"))
+    def calculate(x: int | None, y: int | None) -> tuple[int, int]:
+        """Produce two columns, failing on the second input row."""
+        assert x is not None and y is not None
+        if x == 4:
+            raise ValueError("cannot calculate this row")
+        return x + y, y - x
+
+    @function_pod(output_keys="combined")
+    def combine(total: int | None, u: int | None) -> int:
+        """Require values from both branches of the join."""
+        assert total is not None and u is not None
+        return total + u
+
+    store = str(tmp_path / "store")
+    job = PipelineJob(name="partial_readings", database=DeltaTableDatabase(store))
+    left = _source("left")
+    with job:
+        calculated = calculate.pod(left, label="calculated")
+        joined = Join()(calculated, _source("right", ("u", "v")), label="joined")
+        _ = combine.pod(joined, label="projected")
+    missing = job.nodes["right"]
+    assert isinstance(missing, SourceJobNode)
+    missing.bound_source = None
+    saved = tmp_path / "job.json"
+    job.save(saved)
+    target = job.nodes[label]
+    assert isinstance(target, (FunctionJobNode, OperatorJobNode))
+
+    with pytest.warns(RowFailuresWarning, match="calculated"):
+        view = target.run()
+
+    assert view.status == ViewStatus.UNAVAILABLE and len(view) == 0
+    summary: RunSummary = target.last_run
+    assert summary.unbound_sources == ("right",)
+    assert summary.nodes["calculated"].failed == 1
+    (warning,) = _binding_warnings(caplog.text)
+    assert "right" in warning and label in warning
+
+    reopened = PipelineJob.load(saved, database=DeltaTableDatabase(store))
+    reopened.bind(sources={"left": left})
+    upstream = reopened.nodes["calculated"]
+    assert isinstance(upstream, FunctionJobNode)
+    assert upstream.as_source().as_table().select(
+        ["total", "difference"]
+    ).to_pylist() == [{"total": 11, "difference": 5}]
 
 
 @pytest.mark.parametrize("loader", ["repository", "file"])

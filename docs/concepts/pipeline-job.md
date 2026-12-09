@@ -518,6 +518,11 @@ print(job_c.nodes["bmi"].as_table().num_rows)
 # 1
 ```
 
+When you run a specific node with `job.nodes[label].run()`, an unbound source can block the
+target while other upstream branches still run. In a full run, successful upstream writes
+are committed before the unavailable view is returned. The view does not undo those writes
+or other effects that already happened.
+
 Every job also carries its blueprint as `job.pipeline`.
 
 ## Job graph limitations
