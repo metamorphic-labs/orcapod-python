@@ -1,16 +1,20 @@
 """Live execution and stored readback of rebound jobs."""
 
+import json
 from pathlib import Path
 
 import pytest
 
 from orcapod import PipelineJob, function_pod
+from orcapod.core.database_writes import DatabaseWrites
+from orcapod.core.nodes import FunctionJobNode
 from orcapod.databases import DeltaTableDatabase
 from orcapod.errors import OrcapodDatabaseWriteError
 from orcapod.operators import SelectDataColumns
+from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.sources import CSVSource
-from orcapod.types import CacheMode
+from orcapod.types import CacheMode, ContentHash
 
 
 @function_pod(output_keys="result")
@@ -292,3 +296,76 @@ async def test_failed_operator_flush_preserves_last_stored_run(
     else:
         loaded.run()
     assert selected.as_source().as_table()["value"].to_pylist() == [5]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("failure", [KeyboardInterrupt, RuntimeError])
+async def test_failed_selector_advance_preserves_saved_run_and_retries(
+    tmp_path: Path,
+    asynchronous: bool,
+    failure: type[BaseException],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database = DeltaTableDatabase(tmp_path / "store")
+    path = tmp_path / "saved.json"
+    with PipelineJob("chain", database=database) as original:
+        selected = SelectDataColumns(["value", "step"])(
+            _source(tmp_path, "input", 1), label="selected"
+        )
+        increment.pod(selected, label="increment")
+    cache = database.at("chain")
+    original.nodes["selected"].attach_databases(cache, cache_mode=CacheMode.LOG)
+    original.run()
+    original.save(path)
+    saved_run = json.loads(path.read_text())["run"]
+
+    loaded = PipelineJob.load(path, database=database)
+    loaded.bind(sources={"input": _source(tmp_path, "replacement", 5)})
+    loaded.nodes["selected"].attach_databases(cache, cache_mode=CacheMode.LOG)
+
+    node = loaded.nodes["increment"]
+    assert isinstance(node, FunctionJobNode)
+    content_hash = node.content_hash
+    flush_owned = loaded._flush_owned  # pyright: ignore[reportPrivateUsage]  # inject after flush
+    flushed = False
+
+    def mark_flushed(database: ArrowDatabaseProtocol, writes: DatabaseWrites) -> None:
+        nonlocal flushed
+        flush_owned(database, writes)
+        flushed = node.holds_current_run()
+
+    def interrupt_selector() -> ContentHash:
+        if flushed:
+            raise failure("selector advance failed")
+        return content_hash()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(loaded, "_flush_owned", mark_flushed)
+        patch.setattr(node, "content_hash", interrupt_selector)
+        with pytest.raises(failure, match="selector advance failed"):
+            if asynchronous:
+                await loaded.run_async()
+            else:
+                loaded.run()
+
+    assert loaded.last_run is None
+    loaded.save(path)
+    assert json.loads(path.read_text())["run"] == saved_run
+    readback = PipelineJob.load(path, database=database, read_only=True)
+    assert readback.nodes["selected"].as_table()["value"].to_pylist() == [1]
+    assert readback.nodes["increment"].as_table()["result"].to_pylist() == [2]
+
+    summary = await loaded.run_async() if asynchronous else loaded.run()
+    assert not summary.ran_nothing
+    loaded.save(path)
+    retried_run = json.loads(path.read_text())["run"]
+    assert retried_run["run_id"] != saved_run["run_id"]
+    for label in ("selected", "increment"):
+        assert (
+            retried_run["node_job_content_hashes"][label]
+            != saved_run["node_job_content_hashes"][label]
+        )
+    readback = PipelineJob.load(path, database=database, read_only=True)
+    assert readback.nodes["selected"].as_table()["value"].to_pylist() == [5]
+    assert readback.nodes["increment"].as_table()["result"].to_pylist() == [6]

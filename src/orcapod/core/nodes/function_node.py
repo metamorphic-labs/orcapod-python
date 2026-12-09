@@ -28,7 +28,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from functools import partial
-from typing import Any, Literal, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
 import polars as pl
 import pyarrow as pa
@@ -158,6 +158,9 @@ from orcapod.types import (
 from orcapod.utils import arrow_utils, schema_utils
 
 from orcapod.semantic_types._schema_conversion import arrow_schema_for_types
+
+if TYPE_CHECKING:
+    from orcapod.pipeline.node_run import RunPublication
 
 logger = logging.getLogger(__name__)
 
@@ -1840,16 +1843,19 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             return ContentHash.from_string(self._stored_content_hash)
         return None
 
-    def _record_committed_run(self) -> None:
-        """Select the completed full run for subsequent stored reads."""
+    def _stage_committed_run(self, publication: RunPublication) -> None:
+        """Prepare to select the completed full run for stored reads."""
         if self._descriptor and self._function_pod is not None:
             with self._identity_lock:
                 previous_hash = self._stored_run_content_hash
                 run_hash = self.content_hash()
-                self._committed_run = (run_hash, self._versioned_pipeline_path)
-                self._expected_row_count = None
+                publication.stage(
+                    self,
+                    _committed_run=(run_hash, self._versioned_pipeline_path),
+                    _expected_row_count=None,
+                )
                 if run_hash != previous_hash:
-                    self._invalidate_identity_chains()
+                    publication.invalidations.append(self._invalidate_identity_chains)
 
     def __init__(
         self,
