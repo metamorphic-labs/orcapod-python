@@ -35,6 +35,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from typing_extensions import override
 
+from orcapod.databases.spiraldb_keyed import schema_table
 from orcapod.databases.spiraldb_keyed.nullability import (
     cast_changed_columns,
     check_no_nulls,
@@ -55,6 +56,7 @@ from orcapod.databases.spiraldb_keyed.writable_registry import (
 )
 from orcapod.databases.write_lock import NoWriteLock, WriteLock
 from orcapod.errors import (
+    InputValidationError,
     NullInNonNullableColumnError,
     SpiralDBUntrustedServiceError,
     SpiralDBWriteNotSupportedError,
@@ -160,8 +162,28 @@ class SpiralDBTableNotFoundError(ValueError):
     """An exact table lookup found no matching table."""
 
 
+def _add_note_best_effort(exc: BaseException, note: str) -> None:
+    """Record error details and preserve the first interrupt."""
+    try:
+        try:
+            BaseException.add_note(exc, note)
+        except Exception:
+            logger.warning("%s", note)
+    except Exception:
+        pass
+    except BaseException as interrupted:
+        if isinstance(exc, Exception):
+            _add_note_best_effort(interrupted, note)
+            raise
+
+
 @contextmanager
-def _service_call(doing: str, health: _Health | None = None) -> Iterator[None]:
+def _service_call(
+    doing: str,
+    health: _Health | None = None,
+    *,
+    error_types: tuple[type[Exception], ...] = (Exception,),
+) -> Iterator[None]:
     """Note on a failing SDK call what Orcapod was doing: SpiralDB's errors often hold a
     status only.
 
@@ -169,15 +191,16 @@ def _service_call(doing: str, health: _Health | None = None) -> Iterator[None]:
         doing: What the call does, and to what.
         health: That of the client the call is made through: a failing call keeps the
             client from new connectors (``_client_for``).
+        error_types: Exceptions to treat as failed service calls.
     """
     try:
         yield
-    except Exception as exc:
+    except error_types as exc:
         # The SDK's own error class is not named here: it may not be installed.
         if not isinstance(exc, (TableSchemaError, NullInNonNullableColumnError)):
-            exc.add_note(f"SpiralDB: could not {doing}")
             if health is not None:
                 health.failed = True
+            _add_note_best_effort(exc, f"SpiralDB: could not {doing}")
         raise
 
 
@@ -436,6 +459,7 @@ class _SharedClient:
 # lock a thread of the parent held stays locked.
 _clients: WeakValueDictionary[Any, _SharedClient] = WeakValueDictionary()
 _kept_rows: dict[tuple[str | None, str, str], KeptRows] = {}
+_source_write_locks: dict[tuple[str, str, str], Lock] = {}
 _registry_lock = Lock()  # held for the registries' own operations only
 
 
@@ -446,10 +470,11 @@ def _forget_in_child() -> None:
     trusted service addresses are kept (the child runs what its parent built), under a
     new lock (ITL-1789).
     """
-    global _clients, _kept_rows, _registry_lock
+    global _clients, _kept_rows, _registry_lock, _source_write_locks
     global _trusted_services_lock, _service_clients_lock
     _clients = WeakValueDictionary()
     _kept_rows = {}
+    _source_write_locks = {}
     _registry_lock = Lock()
     _trusted_services_lock = Lock()
     _service_clients_lock = Lock()
@@ -717,22 +742,44 @@ def open_table_version(client: Any, table_id: str, version: int) -> Any:  # pyri
     return table  # pyright: ignore[reportAny]
 
 
-def _full_key_range(key: Sequence[pa.Array[Any]]) -> Any:  # pyright: ignore[reportExplicitAny]  # an SDK object, untyped
+def _physical_key_literal(array: pa.Array[Any]) -> sp.Expression:
+    """Build an SDK key literal with the exact Arrow value and storage type."""
+    arrow_type = array.type
+    if pa.types.is_large_string(arrow_type):
+        arrow_type = pa.string()
+    elif pa.types.is_large_binary(arrow_type):
+        arrow_type = pa.binary()
+    elif pa.types.is_timestamp(arrow_type) or pa.types.is_date64(arrow_type):
+        # Retain the physical count, even for a date64 key stored off midnight.
+        array = array.view(pa.int64())
+    return sp.literal(array[0].as_py(), arrow_type)
+
+
+def _full_key_range(key: Sequence[pa.Array[Any]]) -> sp.KeyRange:
     """Return the key range of the one full key ``key``: both bounds that key, inclusive."""
-    literals: list[Any] = []
-    for array in key:
-        arrow_type = array.type
-        if pa.types.is_large_string(arrow_type):
-            literals.append(sp.literal(array[0].as_py(), pa.string()))
-        elif pa.types.is_large_binary(arrow_type):
-            literals.append(sp.literal(array[0].as_py(), pa.binary()))
-        elif pa.types.is_timestamp(arrow_type):
-            # As a count of the unit: the SDK takes no datetime between two of them.
-            literals.append(sp.literal(array.cast(pa.int64())[0].as_py(), arrow_type))
-        else:
-            literals.append(sp.literal(array[0].as_py(), arrow_type))
-    bound = sp.KeyBound(tuple(literals), True)
-    return sp.KeyRange(bound, bound)  # pyright: ignore[reportAny]
+    bound = sp.KeyBound(tuple(_physical_key_literal(array) for array in key), True)
+    return sp.KeyRange(bound, bound)
+
+
+def _date64_key_ranges(
+    keys: Sequence[Sequence[pa.Array[Any]]], date_index: int
+) -> list[sp.KeyRange]:
+    """Read disjoint days, bounded by equality on the keys before the first date64."""
+    ranges = []
+    seen: set[tuple[object, ...]] = set()
+    for key in keys:
+        midnight: int = key[date_index].cast(pa.int64())[0].as_py()
+        prefix = tuple(_physical_key_literal(array) for array in key[:date_index])
+        identity = (*prefix, midnight)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        start = sp.KeyBound((*prefix, sp.literal(midnight, pa.date64())), True)
+        end = sp.KeyBound(
+            (*prefix, sp.literal(midnight + 86_400_000, pa.date64())), False
+        )
+        ranges.append(sp.KeyRange(start, end))
+    return ranges
 
 
 def scan_one_key(table: Any, column: str, key: Sequence[pa.Array[Any]]) -> Any:  # pyright: ignore[reportExplicitAny]  # SDK objects, untyped
@@ -795,6 +842,31 @@ def _http_get_json(url: str, token: str | None) -> dict[str, Any]:
     request = urllib.request.Request(url, headers=headers)
     with opener.open(request, timeout=_LIST_TIMEOUT_S) as response:
         return json.load(response)
+
+
+def _http_drop_keyed_table(url: str, token: str) -> None:
+    """Drop a legacy keyed table by resource ID, without forwarding its bearer token."""
+    request = urllib.request.Request(
+        url,
+        headers={"Authorization": f"Bearer {token}", "User-Agent": "orcapod"},
+        method="DELETE",
+    )
+    opener = urllib.request.build_opener(_NoRedirect)
+    with opener.open(request, timeout=_LIST_TIMEOUT_S):
+        pass
+
+
+def note_source_create_recovery(
+    exc: BaseException, address: str, table_id: str
+) -> None:
+    """Identify the created table and explain how to recover an interrupted create."""
+    _add_note_best_effort(
+        exc,
+        f"SpiralDB created {address} with table ID {table_id}. "
+        "An administrator must verify which writes committed and restore a "
+        "complete schema registry, including the declaration if the first rows "
+        "were committed, before retrying.",
+    )
 
 
 STORE_KEY_REFUSAL = (
@@ -1339,6 +1411,50 @@ class SpiralDBTable:
         the version at the lookup), as SpiralDB resolves it."""
         return int(self._at(asof).version_id)  # pyright: ignore[reportAny]
 
+    def _source_rows_for_keys(
+        self, keys: Sequence[Sequence[pa.Array[Any]]]
+    ) -> pa.Table:
+        """Read complete rows for exact physical keys under the recorded schema."""
+        reading = self._reading(self._table)
+        found = scan_keys(self._table, reading.schema.names, keys)
+        return pa.Table.from_batches(
+            [reading.prepare(batch) for batch in found.to_batches()],
+            schema=reading.schema,
+        )
+
+    def _source_date64_keys(
+        self, keys: Sequence[Sequence[pa.Array[Any]]], date_index: int, batch_size: int
+    ) -> Iterator[pa.RecordBatch]:
+        """Stream the stored key columns for the distinct incoming date64 days."""
+        reading = self._reading(self._table).projected(self.key_columns)
+        ranges = _date64_key_ranges(keys, date_index)
+        for start in range(0, len(ranges), batch_size):
+            try:
+                with self._connector._service_call(
+                    "look up date64 key days in", self._table_name
+                ):  # pyright: ignore[reportPrivateUsage]  # owns the handle
+                    reader = self._table.scan(
+                        reading.found.names,
+                        key_ranges=ranges[start : start + batch_size],
+                    ).to_reader()
+                    try:
+                        for batch in reader:
+                            yield reading.prepare(batch)
+                    finally:
+                        reader.close()
+            except (TableSchemaError, NullInNonNullableColumnError):
+                raise
+            except (TypeError, ValueError, sp.SpiralError) as exc:
+                raise InputValidationError(
+                    "cannot insert into a SpiralDB table with a date64 primary key "
+                    "because the store could not scan the whole calendar day"
+                ) from exc
+
+    def _append_source_rows(self, rows: pa.Table) -> None:
+        """Commit rows after the source has ruled out existing keys."""
+        with self._connector._service_call("insert rows into", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
+            _ = self._table.append(rows)
+
     def _at(self, asof: int | None) -> Any:
         """Return the SDK's handle of this same table at version ``asof``."""
         self._connector._require_open()  # pyright: ignore[reportPrivateUsage]  # owns the handle
@@ -1854,6 +1970,165 @@ class SpiralDBKeyedConnector:
                 f"the tables of dataset {self._dataset!r}"
             )
 
+    def _require_lookup_name(self, table_name: str) -> None:
+        """Validate the names accepted by the keyed table reader."""
+        self._require_user_table(table_name)
+        if (
+            not self._dataset
+            or not table_name
+            or "." in self._dataset
+            or "." in table_name
+        ):
+            raise SpiralDBTableNotFoundError(
+                f"Table not found: {self._project_id}.{self._dataset}.{table_name}"
+            )
+
+    def _source_write_lock(self) -> Lock:
+        """Serialize source writes in this dataset across client handles in the process."""
+        self._require_open()
+        scope = (self.service_address(), self._project_id, self._dataset)
+        with _registry_lock:
+            return _source_write_locks.setdefault(scope, Lock())
+
+    def _create_source_table(
+        self, table_name: str, key: Sequence[str], rows: pa.Table
+    ) -> str:
+        """Create and seed a source table under the dataset's source write lock."""
+        self._require_open()
+        self._require_lookup_name(table_name)
+        project, dataset = self._project_id, self._dataset
+        registry = _open_keyed_table(
+            self._client, project, dataset, SCHEMA_TABLE, self._health
+        )
+        records: dict[str, schema_table.SchemaRow] = {}
+        scope = schema_table.Scope(
+            project, dataset, hashlib.sha256(b"orcapod sources").hexdigest()
+        )
+        if registry is not None:
+            with self._service_call("read", SCHEMA_TABLE):
+                records, marker = schema_table.read_complete_snapshot(
+                    registry, project, dataset
+                )
+            scope = schema_table.Scope(project, dataset, str(marker["plan_digest"]))
+
+        key_schema = pa.schema([rows.schema.field(name) for name in key])
+        service_errors = (OSError, sp.SpiralError)
+        try:
+            with _service_call(
+                f"create {self._qualified(table_name)}",
+                self._health,
+                error_types=service_errors,
+            ):
+                table = _create_keyed_table(
+                    self._client,
+                    project,
+                    dataset,
+                    table_name,
+                    key_schema,
+                    exist_ok=False,
+                )
+        except BaseException as exc:
+            recovery_note = (
+                f"SpiralDB may have created {self._qualified(table_name)}, but the "
+                "table ID is unknown. Before retrying, ask an administrator to list "
+                "the dataset's keyed tables in SpiralDB and check that address. If "
+                "they verify that this request created the table, they can drop it "
+                "by its verified table ID."
+            )
+            # The pinned SDK reports explicit client refusals as HTTP status text.
+            if isinstance(exc, service_errors):
+                try:
+                    status = re.search(r"\(status (4\d\d)\)$", str(exc).strip())
+                except Exception:
+                    # Formatting the error must not replace it.
+                    status = None
+                except BaseException as interrupted:
+                    _add_note_best_effort(interrupted, recovery_note)
+                    raise
+                if status is not None and status[1] != "408":
+                    raise
+            elif isinstance(exc, Exception):
+                raise
+            _add_note_best_effort(exc, recovery_note)
+            raise
+        table_id = str(table.resource_id)
+        address = self._qualified(table_name)
+        try:
+            with self._service_call("write the first rows of", table_name):
+                written = table.append(rows)
+                physical: pa.Schema = written.schema()
+            recorded = schema_table.schema_in_storage_order(rows.schema, physical)
+        except BaseException as exc:
+            try:
+                self._rollback_source_create(table_name, table_id)
+            except BaseException as rollback:
+                if isinstance(exc, Exception) and not isinstance(rollback, Exception):
+                    note_source_create_recovery(rollback, address, table_id)
+                    raise
+                note_source_create_recovery(exc, address, table_id)
+                try:
+                    note = "Rollback failed: <exception text unavailable>"
+                    try:
+                        note = f"Rollback failed: {rollback}"
+                    except Exception:
+                        pass
+                    except BaseException:
+                        if isinstance(exc, Exception):
+                            raise
+                    _add_note_best_effort(exc, note)
+                except BaseException as interrupted:
+                    note_source_create_recovery(interrupted, address, table_id)
+                    raise
+            else:
+                _add_note_best_effort(
+                    exc,
+                    f"Rolled back creation of {address} "
+                    f"with table ID {table_id} before publishing its schema.",
+                )
+            raise
+        try:
+            record = schema_table.SchemaRow(
+                table_id,
+                table_name,
+                tuple(key),
+                recorded.serialize().to_pybytes(),
+                schema_table.FROM_RECORD,
+                int(written.version_id),
+            )
+            records[table_id] = record
+            values = [
+                record.stored(),
+                schema_table.marker_values(scope, records.values()),
+            ]
+            with self._service_call("record the schema of", table_name):
+                if registry is None:
+                    registry = _create_keyed_table(
+                        self._client,
+                        project,
+                        dataset,
+                        SCHEMA_TABLE,
+                        schema_table.KEY_SCHEMA,
+                        exist_ok=False,
+                    )
+                _ = registry.append(
+                    pa.Table.from_pylist(values, schema=schema_table.ROW_SCHEMA)
+                )
+        except BaseException as exc:
+            note_source_create_recovery(exc, address, table_id)
+            raise
+        return table_id
+
+    def _rollback_source_create(self, table_name: str, table_id: str) -> None:
+        """Drop the verified table ID via the legacy API, before schema publication."""
+        current = _open_keyed_table(
+            self._client, self._project_id, self._dataset, table_name, self._health
+        )
+        if current is None or str(current.resource_id) != table_id:
+            raise RuntimeError("the table name no longer identifies the created table")
+        url = f"{_service_address(self._client)}/v1/tables/{urllib.parse.quote(table_id, safe='')}"
+        with self._service_call("roll back creation of", table_name):
+            _http_drop_keyed_table(url, self._client._native.access_token())
+
     def get_table_names(self) -> list[str]:
         """Return all table names in this connector's dataset, sorted alphabetically.
 
@@ -1899,15 +2174,8 @@ class SpiralDBKeyedConnector:
         """
         self._require_open()
         self._refuse_if_writable()
-        self._require_user_table(table_name)
+        self._require_lookup_name(table_name)
         missing = f"Table not found: {self._project_id}.{self._dataset}.{table_name}"
-        if (
-            not self._dataset
-            or not table_name
-            or "." in self._dataset
-            or "." in table_name
-        ):
-            raise SpiralDBTableNotFoundError(missing)
         table = _open_keyed_table(
             self._client, self._project_id, self._dataset, table_name, self._health
         )
