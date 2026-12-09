@@ -32,11 +32,9 @@ def parameter(n: int) -> torch.nn.Parameter:
     return torch.nn.Parameter(torch.ones(n))
 
 
-def _save(tmp_path: Path, function: Any) -> Path:
-    """Run and save a job whose pod returns a tensor, followed by a ``Join``."""
-    job = op.PipelineJob(
-        name="tensors", database=DeltaTableDatabase(tmp_path / "store")
-    )
+def _build(store: Path, function: Any) -> op.PipelineJob:
+    """Build a job whose pod returns a tensor, followed by a ``Join``."""
+    job = op.PipelineJob(name="tensors", database=DeltaTableDatabase(store))
     with job:
         source = DictSource(
             [{"id": 1, "n": 3}, {"id": 2, "n": 4}],
@@ -54,6 +52,12 @@ def _save(tmp_path: Path, function: Any) -> Path:
             source_id="other",
         )
         Join()(result, other, label="joined")
+    return job
+
+
+def _save(tmp_path: Path, function: Any) -> Path:
+    """Run and save the job ``_build`` makes."""
+    job = _build(tmp_path / "store", function)
     job.run()
     path = tmp_path / "job.json"
     job.save(path)
@@ -73,7 +77,13 @@ def _values(node: Any) -> dict[int, Any]:
 def test_a_loaded_job_reads_its_stored_tensors(
     tmp_path: Path, function: Any, declared: type
 ) -> None:
-    """The loaded job has the tensor schema and reads the stored tensors exactly."""
+    """The loaded job has the tensor schema and reads the stored tensors exactly.
+
+    The loaded job restores the function, so it reports the function's declared
+    output type (``nn.Parameter`` for ``parameter``), as a freshly built job does
+    (ITL-2090). Only that Python type follows the function: the Arrow type and
+    every hash are those of a fresh job.
+    """
     path = _save(tmp_path, function)
     descriptors = json.loads(path.read_text())["pipeline"]["nodes"].values()
     descriptor = next(d for d in descriptors if d["label"] == "value")
@@ -86,9 +96,21 @@ def test_a_loaded_job_reads_its_stored_tensors(
     )
 
     loaded = op.PipelineJob.load(path)
-    assert loaded.nodes["value"].output_schema()[1]["value"] is torch.Tensor
+    fresh = _build(tmp_path / "fresh_store", function)
+    for label in ("value", "joined"):
+        assert loaded.nodes[label].output_schema()[1]["value"] is declared
+        assert fresh.nodes[label].output_schema()[1]["value"] is declared
+        assert loaded.nodes[label].pipeline_hash() == fresh.nodes[label].pipeline_hash()
+        assert loaded.nodes[label].content_hash() == fresh.nodes[label].content_hash()
+        assert (
+            loaded.nodes[label]
+            .as_table(columns={"all_info": True})
+            .schema.equals(
+                fresh.nodes[label].as_table(columns={"all_info": True}).schema,
+                check_metadata=True,
+            )
+        )
     assert loaded.nodes["joined"].load_status == LoadStatus.FULL
-    assert loaded.nodes["joined"].output_schema()[1]["value"] is torch.Tensor
     # A loaded node is empty until it runs (ITL-1095): read the stored view.
     got = _values(loaded.nodes["value"].as_source())
     assert sorted(got) == [1, 2]
