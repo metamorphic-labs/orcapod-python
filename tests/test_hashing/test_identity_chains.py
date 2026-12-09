@@ -758,7 +758,7 @@ def test_loaded_commutative_stub_requires_unsaved_symmetry(
 def test_saved_job_changes_only_hash_fields(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The saved metadata matches main after accounting for graph and content hash values."""
+    """The saved metadata matches main apart from hash fields and source provenance."""
     monkeypatch.setattr("orcapod.__version__", "test-version")
     left = _source("left", False)
     right = _source("right", False, right=True)
@@ -777,8 +777,12 @@ def test_saved_job_changes_only_hash_fields(
     expected = Path(__file__).with_name("data") / "three_chain_step_1_saved_job.json"
     import json
 
-    def without_hashes(file: Path) -> object:
+    def without_hashes(file: Path, *, has_source_recording: bool = False) -> object:
         payload = json.loads(file.read_text())
+        if has_source_recording:
+            assert payload.pop("recording") == {
+                "direct_source_slots": ["left", "right"]
+            }
         pipeline = payload["pipeline"]
         labels = {key: node["label"] for key, node in pipeline["nodes"].items()}
         pipeline["nodes"] = {
@@ -797,7 +801,7 @@ def test_saved_job_changes_only_hash_fields(
         del payload["run"]["node_job_content_hashes"]
         return payload
 
-    assert without_hashes(path) == without_hashes(expected)
+    assert without_hashes(path, has_source_recording=True) == without_hashes(expected)
 
 
 @pytest.fixture

@@ -92,7 +92,8 @@ The source id, kind part included, is what the source's system tags and source-i
 hold (`arrow_table_v1:units::row_0::rate`), and it is part of the source's identity, so the
 same rows read by another kind, or by another version of one kind, are another source. The
 record id names a row within its source and never holds the source id. A job names an input
-slot by the source's name (`job.bind(sources={"units": ...})`).
+slot by the source's name (`job.bind(sources={"units": ...})`). For a stored-result source
+without an explicit `source_id=`, the job names the slot after the origin node's label.
 
 A source id names one dataset. You are responsible for keeping that association across jobs,
 sessions and stores, where Orcapod cannot check it. If you give two different datasets the
