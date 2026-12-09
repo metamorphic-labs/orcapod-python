@@ -1111,7 +1111,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                         function_pod=job_node._function_pod,
                         input_stream=upstream,
                         label=job_node._label,
-                        table_scope=job_node._table_scope,
+                        table_scope=cast(
+                            "Literal['pipeline_hash', 'content_hash']",
+                            job_node._table_scope,
+                        ),
                         tracker_manager=job_node.tracker_manager,
                     )
 
@@ -1132,7 +1135,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                         operator=job_node._operator,
                         input_streams=blueprint_upstreams,
                         label=job_node._label,
-                        table_scope=job_node._table_scope,
+                        table_scope=cast(
+                            "Literal['pipeline_hash', 'content_hash']",
+                            job_node._table_scope,
+                        ),
                         tracker_manager=job_node.tracker_manager,
                     )
 
@@ -2576,7 +2582,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     for new, old in zip(upstreams, node.upstreams, strict=True)
                 ):
                     if isinstance(node, LoadedSideEffectJobNode):
-                        node = LoadedSideEffectJobNode(node._descriptor, upstreams[0])  # pyright: ignore[reportPrivateUsage, reportAssignmentType]  # keep the saved side-effect descriptor
+                        # JobNode's type alias predates side-effect job nodes.
+                        node = cast(
+                            "JobNode",
+                            LoadedSideEffectJobNode(node._descriptor, upstreams[0]),  # pyright: ignore[reportPrivateUsage]  # keep the saved side-effect descriptor
+                        )
                     else:
                         node.upstreams = upstreams
                 identity = _template_step_identity(node)

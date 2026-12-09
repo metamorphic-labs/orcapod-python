@@ -13,6 +13,7 @@ from orcapod import Pipeline, PipelineJob, function_pod
 from orcapod.core.nodes import SourceNode
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.sources import CSVSource
+from orcapod.types import Schema
 
 
 def _process(root: Path, script: str, *args: str) -> None:
@@ -219,7 +220,9 @@ def test_add_template_beside_existing_steps(tmp_path: Path, asynchronous: bool) 
         _ = double.pod(SourceNode.from_stream(shared, name="existing"), label="compute")
         _ = double.pod(
             SourceNode(
-                name="unrelated", tag_schema={"id": int}, data_schema={"x": int}
+                name="unrelated",
+                tag_schema=Schema({"id": int}),
+                data_schema=Schema({"x": int}),
             ),
             label="compute_2",
         )
@@ -261,7 +264,11 @@ def test_template_checks_all_source_slot_collisions_before_adding(
     with Pipeline("publisher") as blueprint:
         for name in ("left", "right"):
             _ = increment.pod(
-                SourceNode(name=name, tag_schema={"id": int}, data_schema={"x": int}),
+                SourceNode(
+                    name=name,
+                    tag_schema=Schema({"id": int}),
+                    data_schema=Schema({"x": int}),
+                ),
                 label=f"new_{name}",
             )
     template = PipelineJob.from_pipeline(
