@@ -107,7 +107,7 @@ _metadata_lock = threading.Lock()
 _MAX_METADATA_ENTRY_BYTES = 8192
 
 _ROOT_ENV = "FAKE_SPIRAL_SDK_ROOT"
-_API_URL = "https://api.fake.invalid"
+_API_URL = "https://api.fake.invalid/"
 
 
 class SpiralError(Exception):
@@ -136,6 +136,7 @@ class ScanRecord:
     batches_read: int = 0
     closed: bool = False
     key_ranges: Sequence[FakeKeyRange] | None = None
+    rows_read: int = 0
 
     @property
     def kwargs(self) -> dict[str, Any]:
@@ -1004,6 +1005,7 @@ class FakeReader:
             raise SpiralError("the reader is closed")
         batch = next(self._batches)
         self._record.batches_read += 1
+        self._record.rows_read += batch.num_rows
         return batch
 
     def close(self) -> None:
@@ -1283,6 +1285,15 @@ def fake_http_get_json(url: str, token: str | None) -> dict[str, Any]:
     return page
 
 
+def fake_http_drop_keyed_table(url: str, token: str) -> None:
+    """Drop a keyed table by resource ID using the legacy table endpoint."""
+    assert token == "fake-token"
+    path = urllib.parse.urlsplit(url).path
+    prefix, table_id = path.rsplit("/", 1)
+    assert prefix == "/v1/tables"
+    _store().drop(urllib.parse.unquote(table_id))
+
+
 fake_module = types.SimpleNamespace(
     Client=FakeClient,
     KeyBound=FakeKeyBound,
@@ -1420,6 +1431,10 @@ def install(root: Path | str):
             patch(
                 "orcapod.databases.spiraldb_keyed.connector._http_get_json",
                 fake_http_get_json,
+            ),
+            patch(
+                "orcapod.databases.spiraldb_keyed.connector._http_drop_keyed_table",
+                fake_http_drop_keyed_table,
             ),
         ):
             yield

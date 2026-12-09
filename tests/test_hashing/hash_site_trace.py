@@ -258,6 +258,7 @@ def run_scenario() -> None:
 
     warnings.filterwarnings("ignore")
     import orcapod as op
+    import pyarrow as pa
     from orcapod.contexts import get_default_context
     from orcapod.hashing.file_hashers import FileHashKey
     from orcapod.hashing.hash_cachers import InMemoryHashCacher
@@ -266,8 +267,9 @@ def run_scenario() -> None:
 
     _ = cases.compute_all()
     from orcapod.operators import Join
-    from orcapod.sources import DictSource, PollingSource
+    from orcapod.sources import DictSource, PollingSource, SpiralDBTableSource
     from tests.test_channels.test_polling_source import NoArgSource
+    from tests.test_databases import fake_spiral_sdk
 
     left, right = (
         DictSource(
@@ -295,6 +297,18 @@ def run_scenario() -> None:
         cache = InMemoryHashCacher()
         cache.put(key, value)
         cache.put(key, value)
+        schema = pa.schema(
+            [pa.field("id", pa.int32(), nullable=False), pa.field("value", pa.int32())]
+        )
+        rows = pa.Table.from_pylist([{"id": 1, "value": 2}], schema=schema)
+        with fake_spiral_sdk.install(root / "spiral"):
+            SpiralDBTableSource.create(
+                "example-project",
+                "example",
+                schema=schema,
+                primary_key=("id",),
+                rows=rows,
+            ).close()
 
 
 def pytest_configure(config: pytest.Config) -> None:

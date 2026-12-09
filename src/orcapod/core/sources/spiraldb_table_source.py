@@ -1,4 +1,4 @@
-"""SpiralDBTableSource — a read-only RootSource that streams a SpiralDB table.
+"""SpiralDBTableSource — a RootSource that streams a keyed SpiralDB table.
 
 The source is built from the table's metadata alone (schema, key columns, SpiralDB's
 table id): no row is read until one is asked for. Rows then arrive in batches, so a
@@ -64,6 +64,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, cast
 import pyarrow as pa
 from typing_extensions import override
 
+from orcapod import contexts
 from orcapod.core.data_tags import TagOnlyColumns, source_data_tags
 from orcapod.core.sources.base import RootSource, saved_tag_only_columns
 from orcapod.core.sources.spiraldb_entries import (
@@ -76,6 +77,13 @@ from orcapod.core.sources.spiraldb_entries import (
 from orcapod.core.sources.derived_source import validate_tags_as_data
 from orcapod.core.sources.provisional import warn_provisional_tags_as_data
 from orcapod.core.sources.source_ids import joined_location, location_source_name
+from orcapod.core.sources.spiraldb_table_writes import (
+    checked_rows,
+    distinct_rows,
+    key_arrays,
+    matching_row_keys,
+    require_primary_key,
+)
 from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
     key_column_type_allowed,
@@ -94,6 +102,7 @@ from orcapod.databases.spiraldb_keyed.connector import (
     SpiralDBKeyedConnector,
     SpiralDBTable,
     SpiralDBTableNotFoundError,
+    note_source_create_recovery,
     require_same_process,
 )
 from orcapod.errors import InputValidationError, RowIdentifierError, SourceTooLargeError
@@ -104,7 +113,6 @@ from orcapod.utils import arrow_utils
 from orcapod.utils.schema_utils import _normalize_column_list
 
 if TYPE_CHECKING:
-    from orcapod import contexts
     from orcapod.config import OrcapodConfig
     from orcapod.protocols.core_protocols import DataProtocol, TagProtocol
 
@@ -112,6 +120,7 @@ DEFAULT_MAX_ROWS = 100_000
 DEFAULT_BATCH_ROWS = 8_192
 # The most rows a notebook display of the source reads.
 PREVIEW_ROWS = 10
+_INSERT_KEY_BATCH_SIZE = 512
 
 
 def _is_positive_int(value: object) -> bool:
@@ -251,7 +260,7 @@ def _where_condition(
 
 
 class SpiralDBTableSource(RootSource):
-    """A read-only Source over a table in a SpiralDB dataset, read in batches.
+    """A source over a table in a SpiralDB dataset, read in batches.
 
     Building the source reads the table's metadata only: that the table exists, its
     key columns, its schema (with the table's row in the dataset's schema table applied) and
@@ -910,6 +919,217 @@ class SpiralDBTableSource(RootSource):
             extra.append(("tags_as_data", tuple(sorted(self._tags_as_data.items()))))
         base = super().identity_structure()
         return (*base, *extra) if extra else base
+
+    @classmethod
+    def create(
+        cls,
+        project_id: str,
+        table_name: str,
+        *,
+        schema: pa.Schema | None = None,
+        primary_key: Sequence[str],
+        rows: pa.Table,
+        dataset: str = "default",
+        config: OrcapodConfig | None = None,
+        overrides: dict[str, str] | None = None,
+    ) -> SpiralDBTableSource:
+        """Create a keyed table with its first rows and open it as a source.
+
+        The dataset must already exist. An existing table name is a store error.
+        Keep one writer at a time in the dataset during creation, including tools
+        that write its schema registry. A refused seed is rolled back before
+        schema publication. The error carries recovery instructions if the table
+        may remain after a failure.
+
+        Args:
+            project_id: SpiralDB project identifier.
+            table_name: A new table name in the dataset.
+            schema: Arrow declaration for the table. Defaults to ``rows.schema``.
+                When given, the initial rows must match the declaration before
+                normalization to Arrow's large types.
+            primary_key: Ordered names of the non-nullable key columns.
+            rows: Nonempty Arrow table of initial rows.
+            dataset: Dataset within the project.
+            config: Orcapod configuration for the returned source.
+            overrides: SpiralDB SDK options, as for the source constructor.
+
+        Returns:
+            The ordinary source, pinned to the newly written table.
+
+        Raises:
+            TypeError: If ``rows`` is not a ``pyarrow.Table``. Omitting ``schema``
+                requires that the rows provide an Arrow table schema.
+            InputValidationError: If the declaration or initial rows fail validation.
+        """
+        if schema is None:
+            if not isinstance(rows, pa.Table):
+                raise TypeError("schema is required when rows is not a pyarrow.Table")
+            schema = rows.schema
+        source_name = location_source_name(
+            spiraldb_table_address(project_id, dataset, table_name, "table")
+        )
+        require_source_column_names(schema.names)
+        require_supported_nullable_types(schema)
+        key = normalize_record_id_columns(primary_key) or ()
+        require_primary_key(schema, key)
+        if len(key) == len(schema):
+            raise InputValidationError(
+                "the table must have a data column beside the primary key"
+            )
+        rows = checked_rows(rows, schema, key)
+        if not rows.num_rows:
+            raise InputValidationError("create requires at least one initial row")
+        normalized = arrow_utils.normalize_table_to_large_types(rows, keep_null=True)
+        builder = SourceStreamBuilder(contexts.resolve_context())
+        builder.build(
+            normalized.schema.empty_table(),
+            tag_columns=key,
+            source_name=source_name,
+            kind_part=cls.kind_part(),
+            data_tags=key,
+        )
+        distinct = distinct_rows(normalized, key)
+        seed = normalized.take(pa.array(list(distinct.values()), pa.int64()))
+        builder.build(
+            seed,
+            tag_columns=key,
+            source_name=source_name,
+            record_id_columns=key,
+            kind_part=cls.kind_part(),
+            data_tags=key,
+        )
+        with SpiralDBKeyedConnector(
+            project_id, dataset=dataset, overrides=overrides
+        ) as connector:
+            with connector._source_write_lock():  # pyright: ignore[reportPrivateUsage]  # source write interface
+                table_id = connector._create_source_table(table_name, key, seed)  # pyright: ignore[reportPrivateUsage]  # source write interface
+                try:
+                    source = cls(
+                        project_id,
+                        table_name,
+                        dataset=dataset,
+                        config=config,
+                        overrides=overrides,
+                    )
+                    if source.table_id != table_id:
+                        source.close()
+                        raise ValueError(
+                            f"SpiralDB table {table_name!r} was replaced after creation"
+                        )
+                except Exception as exc:
+                    note_source_create_recovery(
+                        exc, f"{project_id}/{dataset}/{table_name}", table_id
+                    )
+                    raise
+        return source
+
+    def insert(self, rows: pa.Table) -> int:
+        """Insert Arrow rows, skipping exact retries and refusing changed keys.
+
+        Pass the stored user columns with their exact Arrow types, including the
+        large string, binary and list variants. The whole batch is checked before
+        the append. Writers in separate processes or SDK clients must be serialized
+        by the caller. The read snapshot advances through ``check_for_new_data``.
+
+        Args:
+            rows: Rows built with the table's declared Arrow schema.
+
+        Returns:
+            The number of new rows written.
+        """
+        connector = self._connector()
+        if (
+            not self.condition.is_empty
+            or self.row_limit is not None
+            or self._given_asof is not None
+            or self._snapshot_of is not None
+        ):
+            raise InputValidationError(
+                "insert requires an unrestricted source without asof; open an ordinary SpiralDBTableSource"
+            )
+        if not self._primary_key:
+            raise InputValidationError(
+                "insert requires a SpiralDB table with a primary key"
+            )
+        if self._key_columns != self._primary_key:
+            raise InputValidationError(
+                "insert requires record IDs based on the primary key. Open an ordinary "
+                "SpiralDBTableSource without record_id_columns."
+            )
+        if self._encoded:
+            raise InputValidationError(
+                f"cannot write encoded columns {self._encoded} through the source"
+            )
+        with connector._source_write_lock():  # pyright: ignore[reportPrivateUsage]  # source write interface
+            table = self._lookup_table()
+            schema = table.arrow_schema()
+            if tuple(table.key_columns) != self._primary_key or not schema.equals(
+                self._found_schema, check_metadata=True
+            ):
+                raise InputValidationError(
+                    f"SpiralDB table {self._qualified!r} changed its schema or primary key; open the source again"
+                )
+            declared = arrow_utils.normalize_schema_to_large_types(
+                schema, keep_null=True
+            )
+            rows = checked_rows(rows, declared, self._primary_key)
+            distinct = distinct_rows(rows, self._primary_key)
+            keys = key_arrays(rows, self._primary_key, list(distinct.values()))
+            date_index = next(
+                (
+                    i
+                    for i, name in enumerate(self._primary_key)
+                    if pa.types.is_date64(schema.field(name).type)
+                ),
+                None,
+            )
+            if keys and date_index is not None:
+                collisions: list[list[pa.Array[Any]]] = []
+                for batch in table._source_date64_keys(  # pyright: ignore[reportPrivateUsage]  # source write interface
+                    keys, date_index, _INSERT_KEY_BATCH_SIZE
+                ):
+                    stored_keys = pa.Table.from_batches([batch])
+                    indices = [
+                        i
+                        for i, token in enumerate(
+                            row_identifiers(
+                                stored_keys, self._primary_key, require_unique=False
+                            )
+                        )
+                        if token in distinct
+                    ]
+                    if indices:
+                        selected = stored_keys.take(pa.array(indices, pa.int64()))
+                        collisions.extend(
+                            key_arrays(selected, self._primary_key, range(len(indices)))
+                        )
+                keys = collisions
+            retries: set[str] = set()
+            for start in range(0, len(keys), _INSERT_KEY_BATCH_SIZE):
+                lookup_keys = keys[start : start + _INSERT_KEY_BATCH_SIZE]
+                held = table._source_rows_for_keys(  # pyright: ignore[reportPrivateUsage]  # source write interface
+                    lookup_keys
+                )
+                if date_index is not None and held.num_rows != len(lookup_keys):
+                    raise InputValidationError(
+                        "cannot insert into a SpiralDB table with a date64 primary key "
+                        "because the store did not return every matching row"
+                    )
+                retries.update(
+                    matching_row_keys(
+                        rows,
+                        distinct,
+                        arrow_utils.normalize_table_to_large_types(
+                            held, keep_null=True
+                        ),
+                        self._primary_key,
+                    )
+                )
+                del held
+            new = [index for token, index in distinct.items() if token not in retries]
+            if new:
+                table._append_source_rows(rows.take(pa.array(new, pa.int64())))  # pyright: ignore[reportPrivateUsage]  # source write interface
+            return len(new)
 
     # -------------------------------------------------------------------------
     # Reading

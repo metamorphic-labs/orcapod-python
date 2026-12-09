@@ -2,8 +2,8 @@
 
 SpiralDB reports every top-level column and every struct field nullable, and
 spiral-sdk reads no key-value metadata of a table. The schemas of a
-dataset's tables are kept in one keyed table beside them, ``__orcapod_schemas__``, written
-by ``scripts/migrate_spiral_schemas.py``. It is the assumed behaviour: a table that
+dataset's tables are kept in one keyed table beside them, ``__orcapod_schemas__``. The
+migration script and writable table sources record schemas there. A table that
 disagrees with its row is refused, and nothing else is consulted.
 
 One row per table, keyed by SpiralDB's immutable id of the table; the name is checked. A
@@ -130,6 +130,44 @@ def describe_difference(table: pa.Schema, recorded: pa.Schema) -> str:
             f"the table has columns in order {table.names}, the row {recorded.names}"
         )
     return "; ".join(parts) or "no difference"
+
+
+def schema_in_storage_order(declared: pa.Schema, stored: pa.Schema) -> pa.Schema:
+    """Place the declaration's fields in the order the service reads them back."""
+    if set(stored.names) != set(declared.names):
+        raise TableSchemaError(
+            f"written columns differ from the declaration: {describe_difference(stored, declared)}"
+        )
+    ordered = pa.schema(
+        [_field_in_storage_order(declared.field(field.name), field) for field in stored]
+    ).with_metadata(declared.metadata)
+    if compared_columns(ordered) != compared_columns(stored):
+        raise TableSchemaError(
+            f"written columns differ from the declaration: {describe_difference(stored, ordered)}"
+        )
+    return ordered
+
+
+def _field_in_storage_order(
+    declared: pa.Field[Any], stored: pa.Field[Any]
+) -> pa.Field[Any]:
+    """Keep declared types, metadata and flags while matching stored struct order."""
+    wanted, found = declared.type, stored.type
+    if isinstance(wanted, pa.StructType) and isinstance(found, pa.StructType):
+        if {f.name for f in wanted} != {f.name for f in found}:
+            raise TableSchemaError(
+                f"written fields of column {declared.name!r} differ from the declaration"
+            )
+        return declared.with_type(
+            pa.struct([_field_in_storage_order(wanted.field(f.name), f) for f in found])
+        )
+    list_types = (pa.ListType, pa.LargeListType, pa.FixedSizeListType)
+    if isinstance(wanted, list_types) and isinstance(found, list_types):
+        item = _field_in_storage_order(wanted.value_field, found.value_field)
+        if isinstance(wanted, pa.FixedSizeListType):
+            return declared.with_type(pa.list_(item, wanted.list_size))
+        return declared.with_type(pa.large_list(item))
+    return declared
 
 
 def nullable_paths(schema: pa.Schema) -> list[ColumnPath]:
@@ -509,9 +547,18 @@ class SchemaTable:
         rows = self._kept.get(snapshot)
         if rows is None:
             with self._service_call("read the schema table"):
-                written = require_schema_table(table)
-                stored = table.scan().to_table().to_pylist() if written else []
-            rows, marker = read_rows(stored)
-            require_complete(self._project, self._dataset, rows, marker)
+                rows, _ = read_complete_snapshot(table, self._project, self._dataset)
             self._kept.keep(snapshot, rows)
         return rows
+
+
+def read_complete_snapshot(
+    table: Any, project: str, dataset: str
+) -> tuple[dict[str, SchemaRow], Mapping[str, Any]]:
+    """Read the rows and validated completion marker of one registry snapshot."""
+    written = require_schema_table(table)
+    stored = table.scan().to_table().to_pylist() if written else []
+    rows, marker = read_rows(stored)
+    require_complete(project, dataset, rows, marker)
+    assert marker is not None
+    return rows, marker
