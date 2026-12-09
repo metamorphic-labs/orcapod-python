@@ -15,11 +15,12 @@ the commit ``job.run()`` makes.
 from __future__ import annotations
 
 import contextlib
+import logging
 from collections import deque
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from orcapod.core.database_writes import (
     DatabaseWrites,
@@ -38,15 +39,54 @@ from orcapod.pipeline.result import StreamsOnRead
 from orcapod.pipeline.run_summary import (
     RunCountingObserver,
     RunSummary,
+    UnboundSlot,
     run_node_summaries,
+    source_slot_label,
 )
 from orcapod.utils.database_errors import flush_best_effort
 
 if TYPE_CHECKING:
     from orcapod.core.nodes.function_node import FunctionJobNode
+    from orcapod.pipeline.dag import OrcaDAG
     from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 
 DEFAULT_COMMIT_EVERY_ROWS = 100
+logger = logging.getLogger(__name__)
+_Node = TypeVar("_Node", bound=Hashable)
+
+
+def excluded_by_unbound_sources(
+    graph: OrcaDAG[_Node], unbound: Iterable[_Node]
+) -> set[_Node]:
+    """Find the unbound source vertices and every vertex that depends on one."""
+    excluded = set(unbound)
+    for node in graph.topological_sort():
+        if any(parent in excluded for parent in graph.predecessors(node)):
+            excluded.add(node)
+    return excluded
+
+
+def unbound_slots(nodes: Iterable[Any]) -> tuple[UnboundSlot, ...]:
+    """Capture missing bindings in graph order, using the job's slot numbers."""
+    from orcapod.core.nodes.source_node import SourceJobNode
+
+    slots: dict[str, UnboundSlot] = {}
+    position = 0
+    for node in nodes:
+        if not isinstance(node, SourceJobNode):
+            continue
+        position += 1
+        if node.bound_source is None and node.name not in slots:
+            slots[node.name] = UnboundSlot(
+                node.name,
+                source_slot_label(
+                    node.name,
+                    node._slot_display_position or position,  # pyright: ignore[reportPrivateUsage]  # standalone slots have no job number
+                    default_name=node._default_source_name,  # pyright: ignore[reportPrivateUsage]  # reporting uses the slot's binding metadata
+                ),
+                node._job_backed_binding,  # pyright: ignore[reportPrivateUsage]  # reporting uses the slot's binding metadata
+            )
+    return tuple(slots.values())
 
 
 def _is_job_node(stream: Any) -> bool:
@@ -759,17 +799,56 @@ def commit_run(databases: Sequence[ArrowDatabaseProtocol], ran: Sequence[Any]) -
             # An interruption during the commit leaves its outcome unknown too.
             clear_run_rows(ran)
             raise
-    record_committed_runs(ran)
+    try:
+        prepare_committed_runs(ran).publish()
+    except BaseException:
+        clear_run_rows(ran)
+        raise
 
 
-def record_committed_runs(nodes: Sequence[Any]) -> None:
-    """Advance the stored view only for nodes whose full run committed."""
+class RunPublication:
+    """Publish a committed run's selectors and metadata as one transition."""
+
+    def __init__(self) -> None:
+        self.invalidations: list[Callable[[], None]] = []
+        self._changes: list[
+            tuple[dict[str, object], dict[str, object], dict[str, object]]
+        ] = []
+
+    def stage(self, target: object, /, **updates: object) -> None:
+        """Remember a run state change and the values it replaces."""
+        state: dict[str, object] = vars(target)
+        previous = {key: state[key] for key in updates if key in state}
+        self._changes.append((state, updates, previous))
+
+    def publish(self) -> None:
+        """Invalidate dependent identities and install all values, or restore them."""
+        # Hash and path preparation can cache identities. Invalidate them only once
+        # preparation is complete, before changing any selector.
+        for invalidate in self.invalidations:
+            invalidate()
+        try:
+            for state, updates, _ in self._changes:
+                state.update(updates)
+        except BaseException:
+            # Only plain attribute dictionaries are changed during installation.
+            for state, updates, previous in self._changes:
+                state.update(previous)
+                for key in updates.keys() - previous.keys():
+                    _ = state.pop(key, None)
+            raise
+
+
+def prepare_committed_runs(nodes: Sequence[object]) -> RunPublication:
+    """Prepare stored selectors for the nodes whose full run committed."""
     from orcapod.core.nodes.function_node import FunctionJobNode
     from orcapod.core.nodes.operator_node import OperatorJobNode
 
+    publication = RunPublication()
     for node in nodes:
         if isinstance(node, (FunctionJobNode, OperatorJobNode)):
-            node._record_committed_run()  # pyright: ignore[reportPrivateUsage]  # shared commit bookkeeping
+            node._stage_committed_run(publication)  # pyright: ignore[reportPrivateUsage]  # shared commit bookkeeping
+    return publication
 
 
 def batches_node_commits(node: Any) -> bool:
@@ -910,6 +989,30 @@ def run_with_dependencies(
         active.remove(key)
 
     visit(target)
+    slots = unbound_slots(graph.nodes())
+    skipped_nodes: tuple[str, ...] = ()
+    if slots:
+        excluded = excluded_by_unbound_sources(
+            graph,
+            (
+                node
+                for node in graph.nodes()
+                if isinstance(node, SourceJobNode) and node.bound_source is None
+            ),
+        )
+        skipped_nodes = tuple(
+            sorted(
+                node.label for node in excluded if not isinstance(node, SourceJobNode)
+            )
+        )
+        runnable: OrcaDAG[Any] = OrcaDAG()
+        for node in graph.nodes():
+            if node not in excluded:
+                runnable.add_node(node)
+        for parent, child in graph.edges():
+            if parent not in excluded and child not in excluded:
+                runnable.add_edge(parent, child)
+        graph = runnable
     plan = plan_run(graph, load_only=load_only, outside=outside)
     databases = _databases(plan.to_run)
     counter = RunCountingObserver()
@@ -929,12 +1032,17 @@ def run_with_dependencies(
         raise
     if not load_only:
         commit_run(databases, plan.to_run)
-    return RunSummary(
+    summary = RunSummary(
         _job_name(target),
         run_node_summaries(graph, counter, held=plan.held_counts),
         load_only=load_only,
         target=target.label,
         unchecked_sources=unchecked_sources,
+        unbound_slots=slots,
+        skipped_nodes=skipped_nodes,
         ran_nothing=not plan.to_run,
         restricted_sources=restrictions_in_force(graph.nodes()),
     )
+    if message := summary.unbound_sources_message():
+        logger.warning("%s", message)
+    return summary
