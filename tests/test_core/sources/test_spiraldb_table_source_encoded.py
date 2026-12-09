@@ -2068,14 +2068,14 @@ def test_a_reference_client_is_made_for_the_address_the_trust_check_matched(
 
     _ = stored
     _ = _source()  # reaches the service: its address is trusted
-    real = spiraldb_connector._client_for  # pyright: ignore[reportPrivateUsage]
+    real = spiraldb_connector.client_for
     asked: list[str | None] = []
 
     def recording(overrides: Any) -> Any:
         asked.append(dict(overrides or {}).get("server.url"))
         return real(overrides)
 
-    monkeypatch.setattr(spiraldb_connector, "_client_for", recording)
+    monkeypatch.setattr(spiraldb_connector, "client_for", recording)
     if not sign_in_known:
         monkeypatch.setattr(spiraldb_connector, "_sign_in_key", lambda: None)
     spiraldb_connector._SERVICE_CLIENTS.clear()  # pyright: ignore[reportPrivateUsage]

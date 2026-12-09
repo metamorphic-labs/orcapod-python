@@ -178,9 +178,9 @@ def _add_note_best_effort(exc: BaseException, note: str) -> None:
 
 
 @contextmanager
-def _service_call(
+def service_call(
     doing: str,
-    health: _Health | None = None,
+    health: ClientHealth | None = None,
     *,
     error_types: tuple[type[Exception], ...] = (Exception,),
 ) -> Iterator[None]:
@@ -190,7 +190,7 @@ def _service_call(
     Args:
         doing: What the call does, and to what.
         health: That of the client the call is made through: a failing call keeps the
-            client from new connectors (``_client_for``).
+            client from new connectors (``client_for``).
         error_types: Exceptions to treat as failed service calls.
     """
     try:
@@ -247,7 +247,7 @@ def _open_keyed_table(
     project_id: str,
     dataset: str,
     name: str,
-    health: _Health | None = None,
+    health: ClientHealth | None = None,
 ) -> Any | None:
     """Return the latest snapshot of a keyed table, or ``None`` if there is none.
 
@@ -262,7 +262,7 @@ def _open_keyed_table(
         name: The plain table name.
         health: Optional connector client health to update on failure.
     """
-    with _service_call(f"open table {project_id}/{dataset}/{name}", health):
+    with service_call(f"open table {project_id}/{dataset}/{name}", health):
         try:
             _ignore_keyed_table_deprecation()
             return client.keyed_table(project_id, dataset, name)
@@ -427,13 +427,13 @@ def _client_class(overrides: Mapping[str, str] | None) -> tuple[str | None, Any]
     return api_url, client_class
 
 
-class _Health:
-    """Whether a call of one SDK client failed (``_SharedClient``)."""
+class ClientHealth:
+    """Whether a call of one SDK client failed (``SharedClient``)."""
 
     failed = False
 
 
-class _SharedClient:
+class SharedClient:
     """One spiral-sdk client, used by every connector of one service address and sign-in
     in a process (ITL-1457).
 
@@ -450,14 +450,14 @@ class _SharedClient:
 
     def __init__(self, sdk: Any) -> None:
         self.sdk = sdk
-        self.health = _Health()
+        self.health = ClientHealth()
         self.counts: dict[tuple[str, str], tuple[int, bool]] = {}
 
 
 # The clients of this process, and the rows of the schema tables it read. A forked child
 # starts with neither (``_forget_in_child``): a client of the parent hangs there, and a
 # lock a thread of the parent held stays locked.
-_clients: WeakValueDictionary[Any, _SharedClient] = WeakValueDictionary()
+_clients: WeakValueDictionary[Any, SharedClient] = WeakValueDictionary()
 _kept_rows: dict[tuple[str | None, str, str], KeptRows] = {}
 _source_write_locks: dict[tuple[str, str, str], Lock] = {}
 _registry_lock = Lock()  # held for the registries' own operations only
@@ -507,7 +507,7 @@ def _sign_in_key() -> Any | None:
     return digest, str(path), state
 
 
-def _client_for(overrides: Mapping[str, str] | None) -> _SharedClient:
+def client_for(overrides: Mapping[str, str] | None) -> SharedClient:
     """Return this process's client of one service address and sign-in, made on first
     use (ITL-1457).
 
@@ -525,7 +525,7 @@ def _client_for(overrides: Mapping[str, str] | None) -> _SharedClient:
         shared = None if sign_in is None else _clients.get(key)
     if shared is not None and not shared.health.failed:
         return shared
-    made = _SharedClient(client_class(api_url=api_url))
+    made = SharedClient(client_class(api_url=api_url))
     if sign_in is None or sign_in != _sign_in_key():
         return made  # the sign-in changed meanwhile: whose it is is not known
     with _registry_lock:
@@ -623,7 +623,7 @@ def client_for_service(service: str) -> Any:  # pyright: ignore[reportExplicitAn
     Only an address this process reached through a connector or source it built is
     signed in to (``require_trusted_service``); the check comes before any client or
     credential is taken. The client is the one the connectors of that address and
-    sign-in share (``_client_for``), held here, for that sign-in only, so that it
+    sign-in share (``client_for``), held here, for that sign-in only, so that it
     outlives them; one client per address is held, the latest sign-in's. Signed in as
     spiral-sdk signs in (``SPIRAL_*`` environment variables, or a saved ``spiral
     login``); it never asks a person to sign in.
@@ -642,7 +642,7 @@ def client_for_service(service: str) -> Any:  # pyright: ignore[reportExplicitAn
     if sign_in is None:
         # Whose sign-in it is cannot be told: nothing is held for a later call. The
         # client is made for the address the trust check matched, not the spelling.
-        return _client_for({"server.url": address}).sdk  # pyright: ignore[reportAny]
+        return client_for({"server.url": address}).sdk  # pyright: ignore[reportAny]
     with _service_clients_lock:
         held = _SERVICE_CLIENTS.get(address)
     if (
@@ -652,7 +652,7 @@ def client_for_service(service: str) -> Any:  # pyright: ignore[reportExplicitAn
         and not held[2].health.failed
     ):
         return held[2].sdk  # pyright: ignore[reportAny]
-    shared = _client_for({"server.url": address})
+    shared = client_for({"server.url": address})
     if _sign_in_key() != sign_in:
         # The sign-in changed meanwhile: whose client it is is not known.
         return shared.sdk  # pyright: ignore[reportAny]
@@ -670,7 +670,7 @@ def sign_in_scope() -> object | None:
     return _sign_in_key()  # pyright: ignore[reportAny]
 
 
-_SERVICE_CLIENTS: dict[str, tuple[Any, int, _SharedClient]] = {}  # pyright: ignore[reportExplicitAny]
+_SERVICE_CLIENTS: dict[str, tuple[Any, int, SharedClient]] = {}  # pyright: ignore[reportExplicitAny]
 """The clients ``client_for_service`` holds: one per trusted address (normalized), with
 the sign-in and the process that got it. A changed sign-in never reuses one; it replaces
 it."""
@@ -723,7 +723,7 @@ def open_table_version(client: Any, table_id: str, version: int) -> Any:  # pyri
         TableVersionNotFoundError: If the table does not exist, or holds no snapshot of
             exactly ``version``.
     """
-    with _service_call(f"open table {table_id} at version {version}"):
+    with service_call(f"open table {table_id} at version {version}"):
         try:
             _ignore_keyed_table_deprecation()
             table = client.keyed_table_by_id(table_id, asof=version)  # pyright: ignore[reportAny]
@@ -811,7 +811,7 @@ def scan_keys(
             rows apart.
         keys: The distinct keys, each as in ``scan_one_key``.
     """
-    with _service_call(f"read {len(keys)} keys of table {table.resource_id}"):  # pyright: ignore[reportAny]
+    with service_call(f"read {len(keys)} keys of table {table.resource_id}"):  # pyright: ignore[reportAny]
         scan = table.scan(  # pyright: ignore[reportAny]
             list(columns), key_ranges=[_full_key_range(key) for key in keys]
         )
@@ -1675,7 +1675,7 @@ class SpiralDBKeyedConnector:
         self._overrides = overrides
         self._closed = False
         # One client per service address and sign-in in the process (ITL-1457).
-        shared = _client_for(overrides)
+        shared = client_for(overrides)
         self._shared = shared
         self._client = client = shared.sdk
         # References read through this connector may sign in to its service.
@@ -1691,7 +1691,7 @@ class SpiralDBKeyedConnector:
             lambda: _open_keyed_table(
                 client, project_id, dataset, SCHEMA_TABLE, health
             ),
-            lambda doing: _service_call(f"{doing} of {project_id}/{dataset}", health),
+            lambda doing: service_call(f"{doing} of {project_id}/{dataset}", health),
             _kept_rows_for(_api_url(overrides), project_id, dataset),
         )
         # Kept after ``close`` releases the tables, so a closed writable connector never
@@ -1724,7 +1724,7 @@ class SpiralDBKeyedConnector:
                 client, project_id, dataset, name, key, exist_ok=False
             ),
             lambda: _list_dataset(client, project_id, dataset),
-            lambda doing: _service_call(f"{doing} of {project_id}/{dataset}", health),
+            lambda doing: service_call(f"{doing} of {project_id}/{dataset}", health),
             lambda invocation: one_call_scope(connector, invocation=invocation),
         )
 
@@ -1764,7 +1764,7 @@ class SpiralDBKeyedConnector:
         authorization = getattr(self._client, "authorization", None)
         if authorization is None:
             return None
-        with _service_call("read the authenticated caller", self._health):
+        with service_call("read the authenticated caller", self._health):
             principal = authorization.read_caller().principal
             kind = principal.type
             if kind not in (
@@ -1820,7 +1820,7 @@ class SpiralDBKeyedConnector:
 
     def _service_call(self, doing: str, table_name: str) -> Any:
         """Return a context that notes on a failing SDK call what it was doing."""
-        return _service_call(f"{doing} {self._qualified(table_name)}", self._health)
+        return service_call(f"{doing} {self._qualified(table_name)}", self._health)
 
     def _require_user_table(self, table_name: str) -> None:
         """Refuse names reserved for the dataset's internal tables."""
@@ -1874,7 +1874,7 @@ class SpiralDBKeyedConnector:
         key_schema = pa.schema([rows.schema.field(name) for name in key])
         service_errors = (OSError, sp.SpiralError)
         try:
-            with _service_call(
+            with service_call(
                 f"create {self._qualified(table_name)}",
                 self._health,
                 error_types=service_errors,

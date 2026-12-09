@@ -20,9 +20,9 @@ from orcapod import col
 from orcapod.databases.spiraldb_keyed.connector import (
     _key_range,
     _key_range_plan,
-    _scan_terms,
     sp,
 )
+from orcapod.databases.spiral_scan_terms import scan_terms
 from orcapod.errors import UnrecordedTableSchemaWarning
 from orcapod.sources import SpiralDBTableSource
 from orcapod.types import Condition
@@ -74,7 +74,7 @@ def _sdk_arguments(
 ) -> tuple[sp.KeyRange, sp.Expression]:
     """Use the scan's exact typed literals for the predicate and both key bounds."""
     schema = table.schema()
-    terms = _scan_terms(condition, schema)
+    terms = scan_terms(condition, schema)
     prefix_by_name = {}
     bounds = {}
     predicate = None
