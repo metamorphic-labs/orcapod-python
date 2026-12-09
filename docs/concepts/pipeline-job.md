@@ -125,12 +125,14 @@ Three more things a job node offers:
   even before the node has run in this process.
 - **`upstreams`** and **`label`** let you walk the pipeline backwards.
 
-Saving a job with an `as_source()` input records the upstream node's storage
-location. `PipelineJob.load()` and `PipelineRepository.load()` reconnect the
-input when they can open the saved Delta tables with their own storage settings.
-If the storage is unavailable, loading warns and leaves the slot unbound.
-Warnings when reading a reconnected input identify the receiving slot.
-Connector-backed upstream storage requires a manual rebind (ITL-2079).
+Saving a job with an `as_source()` input over Delta Lake storage records the
+upstream node's storage location. `PipelineJob.load()` and
+`PipelineRepository.load()` reconnect such an input when they can open the saved
+Delta tables with their own storage settings. If a saved location is
+unavailable, loading warns and leaves the slot unbound. Warnings when reading a
+reconnected input identify the receiving slot. An `as_source()` input over
+connector-backed storage saves no location: loading leaves its slot unbound, and
+you rebind it by hand (ITL-2079).
 
 As a stopgap pending ITL-1559, a job cannot absorb steps from another job by
 capturing compiled nodes or other streams that depend on the other job's

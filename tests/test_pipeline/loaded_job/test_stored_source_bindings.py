@@ -760,6 +760,30 @@ def test_restored_source_check_warning_names_slot_and_summary_keeps_source_id(
     assert summary.unchecked_sources == (restored.source_id,)
 
 
+@pytest.mark.parametrize("async_run", [False, True], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_moved_upstream_table_keeps_held_rows_and_warns(
+    tmp_path: Path, async_run: bool
+) -> None:
+    """A table that disappeared is not read as a table with no matching rows."""
+    _ = _write_upstream(tmp_path, False)
+    _write_downstream(tmp_path, False)
+    loaded = _load_consumer(tmp_path, "file")
+    restored = loaded.sources["left_slot"]
+    assert isinstance(restored, DerivedSource)
+    fresh = _build_downstream(tmp_path, loaded.sources, False)
+    _ = fresh.run()
+    assert _values(restored, "doubled") == [4, 8]
+
+    # Move the whole store, its Delta logs included: the tables are now absent.
+    shutil.move(tmp_path / "upstream", tmp_path / "moved")
+    with pytest.warns(SourceCheckFailedWarning, match=r"receiving slot 'left_slot'"):
+        summary = await fresh.run_async() if async_run else fresh.run()
+    assert restored.source_id in summary.unchecked_sources
+    assert _values(restored, "doubled") == [4, 8]
+    assert _values(fresh.left, "left_result") == [5, 9]
+
+
 @pytest.mark.parametrize("route", ["file", "repository"])
 @pytest.mark.parametrize("async_run", [False, True], ids=["sync", "async"])
 @pytest.mark.asyncio
@@ -904,7 +928,9 @@ def test_looping_saved_dependency_alias_allows_independent_binding(
     assert str(alias) not in caplog.text
 
 
-@pytest.mark.parametrize("defect", ["database", "result_database", "nullable"])
+@pytest.mark.parametrize(
+    "defect", ["database", "result_database", "nullable", "content_hash"]
+)
 def test_load_refuses_invalid_retained_stored_locator(
     tmp_path: Path, defect: str
 ) -> None:
@@ -918,6 +944,9 @@ def test_load_refuses_invalid_retained_stored_locator(
     if defect == "nullable":
         locator["database"]["root_uri"] = unavailable
         del locator["node"]["output_schema"]["nullable"]
+    elif defect == "content_hash":
+        # Storage is available: the locator is refused before it is opened.
+        del locator["node"]["content_hash"]
     else:
         locator[defect]["root_uri"] = unavailable
         locator[defect]["base_path"].append(f"s3://user:{secret}@example.invalid/store")

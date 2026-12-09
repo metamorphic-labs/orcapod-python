@@ -1025,6 +1025,16 @@ class DerivedSource(RootSource):
                     records = origin._stored_rows_for_source()  # pyright: ignore[reportPrivateUsage]  # internal stored read for derivation
                 else:
                     records = origin.get_all_records(all_info=True)
+                if (
+                    self._detached_origin
+                    and not self._source_only
+                    and (records is None or records.num_rows == 0)
+                ):
+                    # A table that disappeared also reads as no rows: tell it apart
+                    # from a readable table with no matching rows.
+                    from orcapod.pipeline.stored_source import require_stored_tables
+
+                    require_stored_tables(origin)
         except Warning:
             raise
         except Exception as exc:
@@ -1033,8 +1043,11 @@ class DerivedSource(RootSource):
             elif self._detached_origin:
                 from orcapod.pipeline.stored_source import StoredSourceUnavailableError
 
+                reason = (
+                    f" ({exc})" if isinstance(exc, StoredSourceUnavailableError) else ""
+                )
                 raise StoredSourceUnavailableError(
-                    f"Could not read stored results of node {origin.label!r}. "
+                    f"Could not read stored results of node {origin.label!r}{reason}. "
                     "Rebind the source slot to an available source."
                 ) from None
             raise

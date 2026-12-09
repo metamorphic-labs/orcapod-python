@@ -322,6 +322,36 @@ def stored_node_config(
     return stored_node_config_for_resave(saved)
 
 
+_REQUIRED_TEXT_FIELDS = (
+    "label",
+    "node_type",
+    "content_hash",
+    "pipeline_hash",
+    "data_context_key",
+    "table_scope",
+)
+
+
+def _require_descriptor_fields(descriptor: object) -> None:
+    """Refuse a locator missing a field the reader needs to open its tables."""
+    if not isinstance(descriptor, dict):
+        raise InvalidStoredNodeError("invalid stored node descriptor")
+    fields = cast("dict[str, Any]", descriptor)
+    if not all(
+        isinstance(fields.get(key), str) and fields[key]
+        for key in _REQUIRED_TEXT_FIELDS
+    ):
+        raise InvalidStoredNodeError("invalid stored node descriptor")
+    if not isinstance(fields.get("node_uri"), list) or not isinstance(
+        fields.get("output_schema"), dict
+    ):
+        raise InvalidStoredNodeError("invalid stored node descriptor")
+    if fields["node_type"] != "operator" and not isinstance(
+        fields.get("result_record_path"), list
+    ):
+        raise InvalidStoredNodeError("invalid stored node descriptor")
+
+
 def stored_node_config_for_resave(config: dict[str, Any]) -> dict[str, Any] | None:
     """Save only Delta locations so each reader uses its own connection options."""
     saved: dict[str, Any] = {}
@@ -352,6 +382,7 @@ def stored_node_config_for_resave(config: dict[str, Any]) -> dict[str, Any] | No
             "base_path": list(prefix) if isinstance(prefix, list) else [],
         }
     descriptor = config["node"]
+    _require_descriptor_fields(descriptor)
     node = {
         key: deepcopy(descriptor[key])
         for key in (
@@ -439,6 +470,25 @@ def _require_stored_table(
         raise StoredSourceUnavailableError(
             f"the upstream {kind} table is missing or references missing data files"
         )
+
+
+def require_stored_tables(node: StoredNode) -> None:
+    """Refuse a reopened node whose pipeline or result table is no longer readable.
+
+    Raises:
+        StoredSourceUnavailableError: If a table is missing or unreadable.
+    """
+    database = node._pipeline_database  # pyright: ignore[reportPrivateUsage]  # actual node table scope
+    if isinstance(database, DeltaTableDatabase):
+        _require_stored_table(database, _pipeline_path(node), "pipeline")
+    if isinstance(node, FunctionJobNode):
+        reader = node._cached_function_pod  # pyright: ignore[reportPrivateUsage]  # descriptor-backed result table
+        if reader is not None and isinstance(
+            reader.result_database, DeltaTableDatabase
+        ):
+            _require_stored_table(
+                reader.result_database, reader.record_path, "function result"
+            )
 
 
 def _discovered_tables(descriptor: dict[str, Any]) -> StoredFunctionTables | None:
