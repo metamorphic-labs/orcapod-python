@@ -44,6 +44,7 @@ from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.sources import CSVSource, DictSource, SQLiteTableSource
 from orcapod.types import CacheMode, Schema
+from orcapod.utils.schema_utils import ReservedColumnNameError
 from tests.test_databases import fake_spiral_sdk
 
 
@@ -1661,6 +1662,7 @@ from orcapod.databases import DeltaTableDatabase
 from orcapod.operators import SelectDataColumns
 from orcapod.sources import CSVSource, DictSource
 from orcapod.types import CacheMode, Schema
+from orcapod.utils.schema_utils import ReservedColumnNameError
 
 @function_pod(output_keys="total")
 def add(x: int | None, y: int | None) -> int:
@@ -1696,7 +1698,7 @@ assert entry.function_nodes == ("scratch_total", "total")
     reader = """\
 from orcapod import PipelineJob, PipelineRepository
 from orcapod.databases import DeltaTableDatabase
-from orcapod.sources import CSVSource
+from orcapod.sources import CachedSource, CSVSource
 
 def check_source(source):
     assert isinstance(source, CSVSource)
@@ -1714,7 +1716,10 @@ assert repository.list_versions("daily") == [entry]
 assert entry.source_slots == ("measurements", "scratch")
 assert entry.function_nodes == ("scratch_total", "total")
 job = repository.load("daily")
-check_source(job.sources["measurements"])
+# A full repository load keeps the saved cache wrapper, as a file load does.
+loaded_source = job.sources["measurements"]
+assert isinstance(loaded_source, CachedSource)
+check_source(loaded_source.cached_source)
 check_results(job.nodes["total"].as_source())
 assert repository.publish(job) == entry
 saved = PipelineJob.load("job.json", read_only=True)
@@ -1751,7 +1756,6 @@ def test_repository_load_keeps_operator_lineage_without_exposing_operator_rows()
     assert job.nodes["projection"].as_source().as_table().num_rows == 1
     _ = repository.publish(job)
 
-    reason = "publications do not include operator results"
     loaded = repository.load(job.name, database=database)
     operator = loaded.nodes["projection"]
     assert not loaded.is_runnable("projection")
@@ -1762,15 +1766,12 @@ def test_repository_load_keeps_operator_lineage_without_exposing_operator_rows()
         for line in loaded.diagram().to_text().splitlines()
     )
     assert loaded.nodes["total"].as_source().as_table()["total"].to_pylist() == [8]
-    assert operator.get_all_records() is None
-    for read in (
-        operator.as_source,
-        operator.as_table,
-        lambda: operator.run(load_only=True),
-    ):
-        with pytest.raises(RuntimeError, match=reason):
-            _ = read()
+    # A full repository load restores operator results as a file load does; only
+    # a read-only view of a publication leaves them out.
+    records = operator.get_all_records()
+    assert records is not None and records.num_rows == 1
 
+    reason = "publications do not include operator results"
     view = repository.load(job.name, database=database, read_only=True)
     assert "projection" in view.labels
     assert view.unavailable["projection"] == reason
@@ -1970,10 +1971,6 @@ def test_published_join_preserves_identity_of_downstream_job(tmp_path: Path) -> 
     loaded_output = downstream_output(loaded)
     assert loaded_output.node_hash() == live_output.node_hash()
     assert loaded_output.content_hash() == live_output.content_hash()
-    with pytest.raises(
-        RuntimeError, match="publications do not include operator results"
-    ):
-        _ = cast(OperatorJobNode, loaded.nodes["joined"]).as_source()
 
 
 def test_read_only_publication_opens_only_the_requested_source(tmp_path: Path) -> None:
@@ -2090,11 +2087,9 @@ def test_publication_isolates_a_source_with_new_reserved_columns(
     entry = repository.publish(job)
     broken_path.write_text("id,x,y,_content_hash\n1,3,5,unexpected\n", encoding="utf-8")
 
-    loaded = repository.load(entry.name, database=database)
-    assert set(loaded.sources) == {"healthy"}
-    assert loaded.nodes["broken_total"].as_source().as_table()["total"].to_pylist() == [
-        8
-    ]
+    # A full repository load refuses the reserved column, as a file load does.
+    with pytest.raises(ReservedColumnNameError):
+        _ = repository.load(entry.name, database=database)
     view = repository.load(entry.name, database=database, read_only=True)
     assert view.unavailable["broken"] == "the source has a reserved column name"
     assert view.nodes["healthy"].as_table()["x"].to_pylist() == [4]

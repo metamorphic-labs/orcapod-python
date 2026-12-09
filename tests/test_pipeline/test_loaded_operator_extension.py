@@ -336,17 +336,18 @@ def _extend(
     producer, view = load("producer"), load("view")
     labels = ("right", "left") if reverse else ("left", "right")
     assert tuple(node.label for node in view.combined.upstreams) == labels
-    slots = {
+    expected = {
         "measures": producer.measures.as_source(),
         "totals": producer.totals.as_source(),
     }
+    # Saved job-backed bindings over Delta storage reconnect on load (ITL-2072).
+    assert view.unbound_sources == []
+    slots = {name: view.sources[name] for name in expected}
     if reverse:
         slots = dict(reversed(tuple(slots.items())))
-    assert set(view.unbound_sources) == slots.keys()
-    assert not view.is_runnable("combined")
-    with view:
-        with pytest.raises(InconsistentSourceError, match="saved source bindings"):
-            _ = view.left.map_data(reading="missing", label="missing")
+    for name, source in slots.items():
+        assert source.content_hash() == expected[name].content_hash()
+    assert view.is_runnable("combined")
     wrong_source = producer.measures.as_source(source_id="alternate")
     view.bind(sources={"measures": wrong_source})
     with view:

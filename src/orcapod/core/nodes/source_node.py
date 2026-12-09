@@ -98,6 +98,7 @@ if TYPE_CHECKING:
     from orcapod.core.output_bindings import OutputBindings
     from orcapod.core.streams.arrow_table_stream import WholeRead
     from orcapod.pipeline.job import PipelineJob
+    from orcapod.pipeline.stored_source import StoredBindingDependency
     from orcapod.protocols.core_protocols import SourceProtocol, StreamProtocol
     from orcapod.protocols.core_protocols.streams import (
         RecordBatchInput,
@@ -2204,6 +2205,9 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         self._declared_form: _DeclaredForm | None = None
         self._binding_owner: weakref.ReferenceType[PipelineJob] | None = None
         self._slot_display_position: int | None = None
+        # A read-only view's unbound slot keeps what its saved job-backed binding
+        # records, so its stored results save the same dependencies (ITL-2072).
+        self._saved_binding_dependencies: tuple[StoredBindingDependency, ...] = ()
         if bound_source is not None:
             # Checks the source and, for a narrower one, records how its rows become
             # rows of the declared schema (ITL-1112), as the setter does, but does not

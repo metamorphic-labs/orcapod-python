@@ -210,11 +210,10 @@ The view exposes stored results for functions with a saved run key and a result
 database. A view opened from a job file can also expose operators with an existing
 cache. These stored sources preserve the identity, Arrow schemas, provenance and
 row selection of `node.as_source()` and can feed another job. A stored-result
-source whose database has no matching rows raises `RuntimeError` when read. To save a job that
-uses these results as an input, load the upstream job normally and bind its
-`node.as_source()`, or use `node.as_source()` from the live upstream job. The
-source-only view cannot serialize the binding dependencies needed to check for
-feedback between jobs.
+source whose database has no matching rows raises `RuntimeError` when read. A job
+that uses one saves and publishes as it would with `node.as_source()` of the
+normally loaded job; the saved binding records the upstream job's dependencies as
+its saved graph holds them, for the check against feedback between jobs.
 
 `view.unavailable` explains why a source or result is unavailable. Looking up
 an unavailable entry in `view.nodes` raises `KeyError` with its reason. Attribute
@@ -894,8 +893,10 @@ secrets and rows out of that configuration. The read-only view opens a source un
 reader's own access and bypasses source caches when you look up its slot. Listing the
 available readers or unavailable entries checks every slot. Reading stored function
 results opens no configured sources. A source that cannot be rebuilt, such as an
-in-memory source, has a reason in `published_sources.unavailable`. Operators appear in the graph
-for lineage. Both repository load modes report their results as unavailable.
+in-memory source, has a reason in `published_sources.unavailable`. Operators appear in
+the read-only view's graph for lineage, with their results reported as unavailable. A
+full repository load (`read_only=False`) restores operators and source caches as
+loading the saved job file does.
 To read function results from a saved separate result database, pass
 `result_database=` or load from a keyed SpiralDB
 repository whose database matches the saved result binding.

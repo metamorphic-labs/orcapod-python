@@ -122,6 +122,10 @@ def stored_binding_dependencies(
             if producer is not None:
                 dependencies[replace(producer, via=via, slot=current.name)] = None
             via += (current.name,)
+            if current.bound_source is None:
+                # A read-only view's slot: what its saved binding records (ITL-2072).
+                for saved in current._saved_binding_dependencies:  # pyright: ignore[reportPrivateUsage]  # set by the read-only loader
+                    dependencies[replace(saved, via=via + saved.via)] = None
         pending.extend(
             (upstream, via, producer) for upstream in reversed(streams_beneath(current))
         )

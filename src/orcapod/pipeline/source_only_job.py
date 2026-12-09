@@ -14,6 +14,7 @@ from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.nodes.source_node import SourceJobNode
 from orcapod.core.sources.derived_source import DerivedSource
+from orcapod.pipeline.source_consistency import stored_binding_dependencies
 from orcapod.core.sources.display_names import (
     SavedSchemaDisplay,
     node_kind_text,
@@ -231,6 +232,11 @@ class SourceOnlyPipelineJob:
                             config=node.orcapod_config,
                             _source_only=True,
                             _saved_display_schema=schemas[label],
+                            # As a reconnected binding would: the dependencies
+                            # the saved graph records, for the cycle check.
+                            # Without a record in the saved graph there are
+                            # none to give (ITL-2086).
+                            _stored_dependencies=stored_binding_dependencies(node),
                         )
                         continue
                 except Exception as exc:

@@ -3278,13 +3278,18 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         from orcapod.pipeline.stored_source import (
             InvalidStoredNodeError,
             StoredSourceUnavailableError,
+            saved_stored_node_dependencies,
         )
 
         path = getattr(stream, "name", "published job")
         data = _json.load(stream)
         as_template = template_destination is not None
         published = repository_database is not None
-        reader_view = read_only or published
+        # Only a read-only view is a reader view: a full repository load rebuilds
+        # and runs the job as a file load does (ITL-2069). Every repository load
+        # and every read-only view connects with the reader's own credentials.
+        reader_view = read_only
+        reader_credentials_only = read_only or published
 
         try:
             require_current_format(
@@ -3399,8 +3404,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 # Slots with equal saved configs share a rebuild. Storage credentials
                 # are outside source identity: two live objects that differ only in
                 # credentials already need distinct source IDs to be saved together.
-                if reader_view:
-                    # A reader view connects only with the reader's own credentials.
+                if reader_credentials_only:
+                    # Connect only with the reader's own credentials.
                     refuse_saved_credentials(config)
                 config_key = _json.dumps(config, sort_keys=True)
                 if config_key not in sources_by_config:
@@ -3757,6 +3762,18 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     ),
                 )
                 sjn._slot_display_position = slot_positions[bp_node.name]  # pyright: ignore[reportPrivateUsage]  # keep the loader's numbering
+                if read_only:
+                    # The view leaves slots unbound; keep what a saved job-backed
+                    # binding records for the dependency record of its results.
+                    stored_node = saved_source_configs.get(bp_node.name, {}).get(
+                        "stored_node"
+                    )
+                    if isinstance(stored_node, dict):
+                        sjn._saved_binding_dependencies = (  # pyright: ignore[reportPrivateUsage]  # loader-owned slot metadata
+                            saved_stored_node_dependencies(
+                                cast("dict[str, Any]", stored_node)
+                            )
+                        )
                 sjn._set_binding_owner(job)  # pyright: ignore[reportPrivateUsage]  # loading assigns the job's active slots
                 job._persistent_node_map[node_hash] = sjn
 
@@ -3804,7 +3821,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     expected_row_count=expected_rows.get(bp_node.label),
                     restore_cache_path=read_only and not published,
                     fresh_run=as_template,
-                    excluded_from_publication=published,
+                    excluded_from_publication=read_only and published,
                 )
                 job._persistent_node_map[node_hash] = ojn
 

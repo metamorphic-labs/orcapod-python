@@ -660,22 +660,15 @@ class DerivedSource(RootSource):
 
         Embed the origin's own config for a source, or the storage location for
         a job node. A default source ID is recomputed from the origin.
+        A read-only view's stored source saves as ``node.as_source()`` of the normally
+        loaded node does, with the dependencies recorded in the saved graph.
 
         Args:
             db_registry: Optional database registry, forwarded to the origin.
 
         Returns:
             The config dict, with ``source_type`` ``"derived"``.
-
-        Raises:
-            ValueError: If a source-only job view cannot provide binding dependencies.
         """
-        if self._source_only and not isinstance(self._origin, RootSource):
-            raise ValueError(
-                "A job-backed source from PipelineJob.load(read_only=True) cannot "
-                "save its binding dependencies. To save it, load the job normally "
-                "and call node.as_source(), or use the live node.as_source()."
-            )
         config: dict[str, Any] = {
             "source_type": self.SOURCE_KIND,
             # A copy: a caller that edits the exported config never edits this source.
