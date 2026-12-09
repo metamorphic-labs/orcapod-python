@@ -129,8 +129,10 @@ Three more things a job node offers:
 Saving a job with an `as_source()` input over Delta Lake storage records the
 upstream node's storage location. `PipelineJob.load()` and
 `PipelineRepository.load()` reconnect such an input when they can open the saved
-Delta tables with their own storage settings. If a saved location is
-unavailable, loading warns and leaves the slot unbound. Warnings when reading a
+Delta tables with their own storage settings. For an S3 location the saved
+location also names the store's endpoint (never its credentials): a reader whose
+settings select another endpoint is not connected to it. If a saved location is
+unavailable, or on another endpoint, loading warns and leaves the slot unbound. Warnings when reading a
 reconnected input identify the receiving slot. An `as_source()` input over
 connector-backed storage saves no location: loading leaves its slot unbound, and
 you rebind it by hand (ITL-2079).

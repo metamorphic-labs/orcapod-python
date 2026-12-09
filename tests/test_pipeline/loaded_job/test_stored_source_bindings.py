@@ -1349,6 +1349,75 @@ def test_read_only_view_opens_a_relative_stored_root_from_the_load_directory(
     assert _values(view.nodes["left_slot"], "doubled") == [4, 8]
 
 
+_S3_LOCATOR = {"type": "delta_table", "root_uri": "s3://bucket/root", "base_path": []}
+
+
+@pytest.mark.parametrize(
+    ("saved", "reader", "refused"),
+    [
+        ("http://store-a.invalid", "http://store-b.invalid", True),
+        ("http://store-a.invalid", None, True),
+        (None, "http://store-b.invalid", True),
+        ("http://store-a.invalid", "http://store-a.invalid/", False),
+        (None, None, False),
+    ],
+    ids=["other", "reader-default", "saved-default", "same", "both-default"],
+)
+def test_stored_result_is_opened_only_on_the_saved_s3_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    saved: str | None,
+    reader: str | None,
+    refused: bool,
+) -> None:
+    """A stored-result locator keeps its store's S3 endpoint, and a reader whose
+    settings select another endpoint is refused before any table is read: the same
+    bucket and path on another store is never read as the saved one (CodeRabbit on
+    PR 736). Nothing here connects."""
+    from orcapod.pipeline.stored_source import _open_database
+
+    for name in ("AWS_ENDPOINT_URL", "AWS_ENDPOINT"):
+        monkeypatch.delenv(name, raising=False)
+    if reader is not None:
+        monkeypatch.setenv("AWS_ENDPOINT_URL", reader)
+    locator = dict(_S3_LOCATOR)
+    if saved is not None:
+        locator["endpoint"] = saved
+    if refused:
+        with pytest.raises(StoredSourceUnavailableError, match="S3 endpoint"):
+            _ = _open_database(locator, None)
+    else:
+        assert _open_database(locator, None).s3_endpoint == saved
+
+
+def test_stored_locator_saves_the_s3_endpoint_but_no_credential(
+    tmp_path: Path,
+) -> None:
+    """The saved locator names the producer's endpoint (its store's identity) and
+    drops its credentials."""
+    from orcapod.pipeline.stored_source import _located, stored_node_config_for_resave
+
+    database = DeltaTableDatabase(
+        "s3://bucket/root",
+        storage_options={
+            "AWS_ENDPOINT_URL": "http://store-a.invalid/",
+            "AWS_SECRET_ACCESS_KEY": "synthetic-secret",
+        },
+        create_base_path=False,
+    )
+    config = _located(database)
+    assert config["endpoint"] == "http://store-a.invalid"
+
+    upstream = _write_upstream(tmp_path, False)
+    locator = upstream.double.as_source().to_config()["stored_node"]
+    locator["database"] = config
+    clean = stored_node_config_for_resave(locator)
+    assert clean is not None
+    assert clean["database"] == {**_S3_LOCATOR, "endpoint": "http://store-a.invalid"}
+    assert "synthetic-secret" not in json.dumps(clean)
+    locator["database"]["endpoint"] = "http://user:pw@store-a.invalid"
+    assert stored_node_config_for_resave(locator) is None
+
+
 if __name__ == "__main__":
     root = Path(sys.argv[1])
     reverse = bool(int(sys.argv[3]))

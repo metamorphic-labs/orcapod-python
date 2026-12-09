@@ -291,6 +291,19 @@ def _saved_job_scope(database: dict[str, Any], scope: tuple[str, ...]) -> str | 
     return _local_job_scope(root, prefix + scope)
 
 
+def _located(database: DeltaTableDatabase) -> dict[str, Any]:
+    """The database's saved config with the S3 endpoint it reads, if any.
+
+    The endpoint is the store's identity, not a credential: a reader whose settings
+    select another endpoint is refused rather than reading the same bucket and path
+    on another store.
+    """
+    config = database.to_config()
+    if (endpoint := database.s3_endpoint) is not None:
+        config["endpoint"] = endpoint
+    return config
+
+
 def stored_node_config(
     node: StoredNode, dependencies: tuple[StoredBindingDependency, ...] | None
 ) -> dict[str, Any] | None:
@@ -315,7 +328,7 @@ def stored_node_config(
     }
     saved: dict[str, Any] = {
         "job_name": list(node.job_name or ()),
-        "database": database.to_config(),
+        "database": _located(database),
         "node": descriptor,
     }
     if isinstance(node, FunctionJobNode):
@@ -326,7 +339,7 @@ def stored_node_config(
             return None
         result_config = result_reader.result_database.to_config()
         if result_config != database.at("_result").to_config():
-            saved["result_database"] = result_config
+            saved["result_database"] = _located(result_reader.result_database)
         # Descriptors name the unversioned result path. The reader appends the layout
         # and the data-function record revision, just as it does for a saved job.
         result_path = node._saved_view_result_path(  # pyright: ignore[reportPrivateUsage]  # same path as the stored reader
@@ -419,6 +432,12 @@ def stored_node_config_for_resave(config: dict[str, Any]) -> dict[str, Any] | No
             "root_uri": root,
             "base_path": list(prefix) if isinstance(prefix, list) else [],
         }
+        endpoint = database.get("endpoint")
+        if endpoint is not None:
+            # An endpoint with an embedded login cannot be shared, as a root cannot.
+            if not _safe_location(endpoint) or "://" not in endpoint:
+                return None
+            saved[key]["endpoint"] = endpoint
     descriptor = config["node"]
     _require_descriptor_fields(descriptor)
     node = {
@@ -513,13 +532,19 @@ def _open_database(
             _with_local_root(config), db_registry=db_registry, create_base_path=False
         )
         assert isinstance(database, DeltaTableDatabase)
-        return database
     except Warning:
         raise
     except Exception as exc:
         raise StoredSourceUnavailableError(
             f"could not open the upstream database ({type(exc).__name__})"
         ) from None
+    if database.s3_endpoint != config.get("endpoint"):
+        # The same bucket and path on another store: never read it as the saved one.
+        raise StoredSourceUnavailableError(
+            "the reader's settings select another S3 endpoint than the upstream "
+            "store's; rebind the slot manually"
+        )
+    return database
 
 
 def _require_stored_table(
