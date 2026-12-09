@@ -83,17 +83,14 @@ class JobScope:
         return JobScope(location, self.endpoint)
 
     def may_be(self, other: JobScope) -> bool:
-        """Whether a recorded scope can name the same store as ``other``.
+        """Whether this scope can name the same store as ``other``.
 
-        Conservative, for the feedback check: one location on two named endpoints
-        is two stores, but a scope that names no endpoint matches the location on
-        any endpoint, so a loop is never let through for want of one.
+        Conservative, for the feedback, ownership and ancestry checks: the
+        locations are compared and the endpoints are not, since two endpoint
+        names can serve one bucket, so endpoint names alone never prove two
+        stores apart. Opening a store still requires its saved endpoint.
         """
-        return self.location == other.location and (
-            self.endpoint is None
-            or other.endpoint is None
-            or self.endpoint == other.endpoint
-        )
+        return self.location == other.location
 
     def shareable(self) -> bool:
         """Whether neither part carries a login, a query or a fragment."""
@@ -269,7 +266,7 @@ def job_owns_stored_node(job: PipelineJob, restored: StoredNode) -> bool:
     restored_pipeline = restored.pipeline_hash()
     pending = _prospective_database_views.get().get(id(job))
     for node, node_scope in _stored_job_nodes(job):
-        if node_scope != scope or node.node_uri != restored.node_uri:
+        if not node_scope.may_be(scope) or node.node_uri != restored.node_uri:
             continue
         same_named_node = restored.job_name == job.name and node.label == restored.label
         # A slot captured directly over the restored source can change the pipeline
@@ -320,8 +317,9 @@ def _database_job_scope(
 ) -> JobScope:
     """Join a job namespace to the database location with the reader's path rules.
 
-    A cloud location names the S3 endpoint that serves it, when not the default
-    one: one bucket and path on two stores are two locations.
+    A cloud location keeps the S3 endpoint that serves it, when not the default
+    one, so the store is opened only there; the feedback checks compare the
+    location alone (``JobScope.may_be``).
     """
     root = database.storage_location
     if "://" in root:
