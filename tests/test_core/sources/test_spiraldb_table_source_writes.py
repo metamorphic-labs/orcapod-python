@@ -73,6 +73,12 @@ class _StoreErrorWithBrokenAddNote(fake.SpiralError):
         raise RuntimeError("cannot add note")
 
 
+class _StoreErrorWithBrokenStr(fake.SpiralError):
+    @override
+    def __str__(self) -> str:
+        raise RuntimeError("cannot format error")
+
+
 def _create(
     rows: pa.Table | None = None,
     *,
@@ -381,8 +387,14 @@ def test_create_rolls_back_with_trailing_slash_service_address(spiral: None):
 
 @pytest.mark.parametrize(
     "failure_type",
-    [fake.SpiralError, KeyboardInterrupt, _StoreErrorWithBrokenAddNote],
-    ids=["sdk-error", "interrupt", "broken-add-note"],
+    [
+        fake.SpiralError,
+        KeyboardInterrupt,
+        OSError,
+        _StoreErrorWithBrokenAddNote,
+        _StoreErrorWithBrokenStr,
+    ],
+    ids=["sdk-error", "interrupt", "os-error", "broken-add-note", "broken-str"],
 )
 def test_create_reports_unknown_table_id_after_lost_response(
     spiral: None, monkeypatch: pytest.MonkeyPatch, failure_type: type[BaseException]
@@ -401,7 +413,7 @@ def test_create_reports_unknown_table_id_after_lost_response(
         raise lost
 
     monkeypatch.setattr(fake.FakeProject, "create_keyed_table", lose_response)
-    with pytest.raises(failure_type, match="create response lost") as caught:
+    with pytest.raises(failure_type) as caught:
         _create()
     assert caught.value is lost
     table = fake.ExternalProject(_PROJECT).table(f"default.{_NAME}")
@@ -410,6 +422,20 @@ def test_create_reports_unknown_table_id_after_lost_response(
     assert "table ID is unknown" in note
     assert table.table_id not in note
     assert "verify" in note and "drop" in note
+
+
+@pytest.mark.usefixtures("spiral")
+def test_create_propagates_type_error_without_a_note(monkeypatch: pytest.MonkeyPatch):
+    error = TypeError("invalid create argument")
+
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise error
+
+    monkeypatch.setattr(fake.FakeProject, "create_keyed_table", refuse)
+    with pytest.raises(TypeError) as caught:
+        _ = _create()
+    assert caught.value is error
+    assert not getattr(error, "__notes__", ())
 
 
 @pytest.mark.parametrize("interrupt", [KeyboardInterrupt, _InterruptWithBrokenAddNote])

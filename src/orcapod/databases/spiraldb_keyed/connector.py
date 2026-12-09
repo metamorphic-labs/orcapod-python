@@ -178,7 +178,12 @@ def _add_note_best_effort(exc: BaseException, note: str) -> None:
 
 
 @contextmanager
-def _service_call(doing: str, health: _Health | None = None) -> Iterator[None]:
+def _service_call(
+    doing: str,
+    health: _Health | None = None,
+    *,
+    error_types: tuple[type[Exception], ...] = (Exception,),
+) -> Iterator[None]:
     """Note on a failing SDK call what Orcapod was doing: SpiralDB's errors often hold a
     status only.
 
@@ -186,10 +191,11 @@ def _service_call(doing: str, health: _Health | None = None) -> Iterator[None]:
         doing: What the call does, and to what.
         health: That of the client the call is made through: a failing call keeps the
             client from new connectors (``_client_for``).
+        error_types: Exceptions to treat as failed service calls.
     """
     try:
         yield
-    except Exception as exc:
+    except error_types as exc:
         # The SDK's own error class is not named here: it may not be installed.
         if not isinstance(exc, (TableSchemaError, NullInNonNullableColumnError)):
             if health is not None:
@@ -2006,8 +2012,13 @@ class SpiralDBKeyedConnector:
             scope = schema_table.Scope(project, dataset, str(marker["plan_digest"]))
 
         key_schema = pa.schema([rows.schema.field(name) for name in key])
+        service_errors = (OSError, sp.SpiralError)
         try:
-            with self._service_call("create", table_name):
+            with _service_call(
+                f"create {self._qualified(table_name)}",
+                self._health,
+                error_types=service_errors,
+            ):
                 table = _create_keyed_table(
                     self._client,
                     project,
@@ -2018,10 +2029,16 @@ class SpiralDBKeyedConnector:
                 )
         except BaseException as exc:
             # The pinned SDK reports explicit client refusals as HTTP status text.
-            if isinstance(exc, (OSError, sp.SpiralError)):
-                status = re.search(r"\(status (4\d\d)\)$", str(exc).strip())
+            if isinstance(exc, service_errors):
+                try:
+                    status = re.search(r"\(status (4\d\d)\)$", str(exc).strip())
+                except BaseException:
+                    # Formatting the error must not replace it.
+                    status = None
                 if status is not None and status[1] != "408":
                     raise
+            elif isinstance(exc, Exception):
+                raise
             _add_note_best_effort(
                 exc,
                 f"SpiralDB may have created {self._qualified(table_name)}, but the "
