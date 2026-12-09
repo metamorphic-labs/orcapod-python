@@ -909,6 +909,12 @@ def run_with_dependencies(
         raise
     if not load_only:
         commit_run(databases, plan.to_run)
+        from orcapod.pipeline.job import PipelineJob
+
+        owner_ref = target._pipeline_job
+        owner = owner_ref() if owner_ref is not None else None
+        if isinstance(owner, PipelineJob):
+            owner._record_direct_run(plan.to_run)  # pyright: ignore[reportPrivateUsage]  # the shared node runner commits before updating its job
     return RunSummary(
         _job_name(target),
         run_node_summaries(graph, counter, held=plan.held_counts),

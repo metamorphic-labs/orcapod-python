@@ -10,6 +10,7 @@ process; loading never touches the objects that built it.
 from __future__ import annotations
 
 import datetime
+import asyncio
 import json
 import logging
 import pathlib
@@ -26,7 +27,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from orcapod import PipelineJob, function_pod
-from orcapod.core.operators import Join
+from orcapod.core.operators import Filter, Join
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.errors import OrcapodDatabaseContentWarning
 from orcapod.pipeline.serialization import LoadStatus
@@ -1082,6 +1083,86 @@ def test_loaded_operator_logs_under_the_new_run_key(tmp_path: pathlib.Path) -> N
     _ = job.run()
     assert node.content_hash() != first_hash
     assert node.get_all_records()["a"].to_pylist() == [10]
+
+
+@pytest.mark.parametrize("route", ["row", "batch"])
+def test_loaded_operator_logs_an_empty_async_run_under_the_new_key(
+    tmp_path: pathlib.Path, route: str
+) -> None:
+    """An empty LOG run hides the previous run's records on both async routes."""
+    from orcapod.sources import CSVSource
+    from orcapod.types import CacheMode
+
+    def csv(name: str, source_id: str, rows: str) -> CSVSource:
+        path = tmp_path / name
+        _ = path.write_text(rows)
+        return CSVSource(
+            path, tag_columns=["id"], tag_only_columns=True, source_id=source_id
+        )
+
+    if route == "row":
+        job = _loaded_operator_only_job(tmp_path)
+        label = "joined"
+    else:
+
+        def record() -> None:
+            source = csv("a.csv", "a", "id,a\n0,1\n")
+            _ = Filter({"id": 0})(source, label="filtered")
+
+        job = PipelineJob.load(_save_small_job(tmp_path, record))
+        label = "filtered"
+    node = job.nodes[label]
+    assert job.database is not None
+    node.attach_databases(job.database.at(*job.name), cache_mode=CacheMode.LOG)
+    _ = job.run()
+    first_hash = node.content_hash()
+    assert node.get_all_records().num_rows > 0
+
+    replacement = csv("replacement.csv", "replacement", "id,a\n99,10\n")
+    job.bind(sources={"a": replacement})
+    graph_hash = hash(node)
+    _ = asyncio.run(job.run_async())
+    assert node.as_table().num_rows == 0
+    assert node.content_hash() != first_hash
+    assert node.get_all_records() is None
+    assert hash(node) == graph_hash
+    path = tmp_path / "empty.json"
+    job.save(path)
+    assert PipelineJob.load(path).nodes[label].get_all_records() is None
+
+
+@function_pod(output_keys="result")
+def _increment(value: int) -> int:
+    """Add one to a CSV value."""
+    return value + 1
+
+
+def test_saving_after_direct_function_run_updates_only_completed_nodes(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A stored view selects the new run and keeps untouched historical branches."""
+    from orcapod.sources import CSVSource
+
+    def source(name: str, value: int) -> CSVSource:
+        path = tmp_path / f"{name}.csv"
+        _ = path.write_text(f"id,value\n0,{value}\n")
+        return CSVSource(
+            path, source_id=name, tag_columns=["id"], tag_only_columns=True
+        )
+
+    def record() -> None:
+        _ = _increment.pod(source("a", 1), label="first")
+        _ = _increment.pod(source("b", 2), label="second")
+
+    job = PipelineJob.load(_save_small_job(tmp_path, record))
+    job.bind(sources={"a": source("new-a", 17), "b": source("new-b", 99)})
+    assert job.nodes["first"].run().as_table()["result"].to_pylist() == [18]
+
+    resaved = tmp_path / "resaved.json"
+    job.save(resaved)
+    stored = PipelineJob.load(resaved, read_only=True)
+    assert stored.nodes["first"].as_table()["result"].to_pylist() == [18]
+    assert stored.nodes["second"].as_table()["result"].to_pylist() == [3]
 
 
 @pytest.mark.parametrize("method", ["run", "execute"])

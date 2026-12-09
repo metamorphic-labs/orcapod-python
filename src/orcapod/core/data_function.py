@@ -1433,11 +1433,14 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
         }
 
     @classmethod
-    def from_config(cls, config: dict[str, Any]) -> "PythonDataFunction":
+    def from_config(
+        cls, config: dict[str, Any], *, data_context: DataContext | None = None
+    ) -> "PythonDataFunction":
         """Reconstruct a PythonDataFunction by importing the callable.
 
         Args:
             config: A dict as produced by `to_config`.
+            data_context: The saved node's data context, when restoring a node.
 
         Returns:
             A new ``PythonDataFunction`` wrapping the imported callable.
@@ -1467,6 +1470,7 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
             function=func,
             output_keys=keys,
             version=inner.get("version", "v0.0"),
+            data_context=data_context,
         )
 
 
