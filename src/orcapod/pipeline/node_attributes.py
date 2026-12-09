@@ -31,6 +31,6 @@ def resolve_node_attribute(
             if item in unavailable:
                 message += (
                     f" See .{unavailable_attribute}[{item!r}] for why this label "
-                    f"is unavailable ({unavailable[item]})."
+                    "is unavailable."
                 )
         raise AttributeError(message) from None

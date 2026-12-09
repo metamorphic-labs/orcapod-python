@@ -130,7 +130,7 @@ def test_node_attribute_lookup_on_both_job_types(tmp_path: Path) -> None:
     assert "has no attribute 'input-summary'" in message
     assert "Use .nodes for exact-string lookup." in message
     assert ".unavailable['input-summary']" in message
-    assert view.unavailable["input-summary"] in message
+    assert view.unavailable["input-summary"] not in message
 
     assert callable(view.diagram)
     with pytest.raises(KeyError, match=view.unavailable["diagram"]):
@@ -571,7 +571,8 @@ async def test_stored_source_can_feed_another_job(
 
 def test_invalid_derived_job_path_is_unavailable(tmp_path: Path) -> None:
     db = InMemoryArrowDatabase()
-    job = PipelineJob("example:report", database=db)
+    job_path = "example:report"
+    job = PipelineJob(job_path, database=db)
     with job:
         summarize.pod(_source(), label="summary")
     assert job.run().ok
@@ -582,7 +583,15 @@ def test_invalid_derived_job_path_is_unavailable(tmp_path: Path) -> None:
     view = PipelineJob.load(saved, db, read_only=True)
     assert set(view.labels) == {"input", "summary"}
     assert list(view.nodes) == []
-    assert "separator of the default derived source id" in view.unavailable["summary"]
+    reason = view.unavailable["summary"]
+    assert "separator of the default derived source id" in reason
+    assert job_path in reason
+    with pytest.raises(AttributeError) as unavailable:
+        _ = view.summary
+    message = str(unavailable.value)
+    assert "Use .nodes for exact-string lookup." in message
+    assert ".unavailable['summary']" in message
+    assert job_path not in message
 
 
 @pytest.mark.parametrize("stored", ["function", "operator"])
