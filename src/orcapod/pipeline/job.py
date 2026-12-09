@@ -3002,6 +3002,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             with local_path_base(load_directory):
                 source, failure = rebuild_source(spec_name, config)
             if source is None:
+                if isinstance(failure, StoredSourceUnavailableError):
+                    # A library-generated reason, safe to show: it says how to
+                    # recover (a stored result on another S3 endpoint: rebind).
+                    return str(failure)
                 return source_rebuild_failure_reason(config, failure)
             try:
                 require_consistent_sources(

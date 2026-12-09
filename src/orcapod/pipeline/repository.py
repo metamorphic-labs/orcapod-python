@@ -442,7 +442,13 @@ class PipelineRepository:
                 latest[name] = version
         publications: list[PipelinePublication] = []
         for name in sorted(latest):
-            rows = self._publication_rows(name, latest[name])
+            try:
+                rows = self._publication_rows(name, latest[name])
+            except Warning:
+                raise
+            except Exception as exc:
+                # A backend failure on this publication's payload: name it.
+                raise _unreadable_publication(name, latest[name]) from exc
             failure: Exception | None = None
             if rows is not None and rows.num_rows:
                 try:

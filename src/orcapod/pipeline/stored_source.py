@@ -59,10 +59,55 @@ _active_ownership_checks: ContextVar[frozenset[tuple[int, int]]] = ContextVar(
 
 
 @dataclass(frozen=True)
+class JobScope:
+    """Where a job's stored tables live: a location and the S3 endpoint serving it.
+
+    The two are separate fields, never joined into one text, so no location or
+    endpoint can be read as the other. ``endpoint`` is ``None`` for a local
+    location and for a cloud location on the default endpoint.
+    """
+
+    location: str
+    endpoint: str | None = None
+
+    def resolved(self) -> JobScope:
+        """Compare separately opened views, resolving storage aliases in memory."""
+        location = self.location
+        if "://" in location:
+            location = location.rstrip("/")
+        else:
+            try:
+                location = str(Path(location).resolve())
+            except (OSError, RuntimeError):
+                pass
+        return JobScope(location, self.endpoint)
+
+    def may_be(self, other: JobScope) -> bool:
+        """Whether a recorded scope can name the same store as ``other``.
+
+        Conservative, for the feedback check: one location on two named endpoints
+        is two stores, but a scope that names no endpoint matches the location on
+        any endpoint, so a loop is never let through for want of one.
+        """
+        return self.location == other.location and (
+            self.endpoint is None
+            or other.endpoint is None
+            or self.endpoint == other.endpoint
+        )
+
+    def shareable(self) -> bool:
+        """Whether neither part carries a login, a query or a fragment."""
+        return _safe_location(self.location) and (
+            self.endpoint is None
+            or (_safe_location(self.endpoint) and "://" in self.endpoint)
+        )
+
+
+@dataclass(frozen=True)
 class StoredBindingDependency:
     """A producer job reached through named slots, with an optional slot it reads."""
 
-    scope: str
+    scope: JobScope
     label: str
     via: tuple[str, ...]
     slot: str | None = None
@@ -70,7 +115,8 @@ class StoredBindingDependency:
     def to_config(self) -> dict[str, Any]:
         """Keep this recorded dependency independent of the producer's graph."""
         return {
-            "scope": self.scope,
+            "scope": self.scope.location,
+            "endpoint": self.scope.endpoint,
             "node": self.label,
             "via": list(self.via),
             "slot": self.slot,
@@ -83,16 +129,6 @@ class StoredSourceUnavailableError(RuntimeError):
 
 class InvalidStoredNodeError(ValueError):
     """A stored node locator is malformed, with a reason safe to report."""
-
-
-def resolve_stored_job_scope(scope: str) -> str:
-    """Compare separately opened views, resolving storage aliases in memory."""
-    if "://" in scope:
-        return scope.rstrip("/")
-    try:
-        return str(Path(scope).resolve())
-    except (OSError, RuntimeError):
-        return scope
 
 
 def _safe_location(value: object) -> bool:
@@ -119,8 +155,8 @@ def _binding_dependencies(
     """Read the saved records, refusing one that cannot be shared.
 
     A record is ancestry the feedback check needs, so it is never dropped: a
-    scope with a login, a query or an ambiguous endpoint is refused, and so is
-    the load or save that holds it. The error never repeats the scope.
+    location or endpoint with a login or a query is refused, and so is the load
+    or save that holds it. The error never repeats either.
 
     Raises:
         InvalidStoredNodeError: If a scope cannot be shared.
@@ -128,14 +164,21 @@ def _binding_dependencies(
     """
     dependencies: list[StoredBindingDependency] = []
     for entry in config.get("binding_dependencies", ()):
-        scope, node, via, slot = (
-            entry[key] for key in ("scope", "node", "via", "slot")
+        location, endpoint, node, via, slot = (
+            entry[key] for key in ("scope", "endpoint", "node", "via", "slot")
         )
-        if not _safe_scope(scope):
+        if (
+            not isinstance(location, str)
+            or not location
+            or (endpoint is not None and not isinstance(endpoint, str))
+        ):
+            raise ValueError("Invalid saved stored-result binding dependency")
+        scope = JobScope(location, endpoint)
+        if not scope.shareable():
             raise InvalidStoredNodeError(
-                "a stored-result dependency names a location with a login, a "
-                "query or an ambiguous S3 endpoint, which cannot be saved; give "
-                "the store's credentials through the environment instead"
+                "a stored-result dependency names a location or an S3 endpoint "
+                "with a login or a query, which cannot be saved; give the "
+                "store's credentials through the environment instead"
             )
         if (
             not isinstance(node, str)
@@ -187,12 +230,12 @@ def prospective_stored_source_database_views(
         _prospective_database_views.reset(token)
 
 
-def stored_job_scopes(job: PipelineJob) -> set[str]:
+def stored_job_scopes(job: PipelineJob) -> set[JobScope]:
     """Return the physical scopes of the receiving job's actual or prospective views."""
     return {scope for _, scope in _stored_job_nodes(job)}
 
 
-def _stored_job_nodes(job: PipelineJob) -> Iterator[tuple[StoredNode, str]]:
+def _stored_job_nodes(job: PipelineJob) -> Iterator[tuple[StoredNode, JobScope]]:
     """Pair receiving nodes with their actual or proposed pipeline locations."""
     pending = _prospective_database_views.get().get(id(job))
     prospective_ids: set[int] = set()
@@ -200,11 +243,11 @@ def _stored_job_nodes(job: PipelineJob) -> Iterator[tuple[StoredNode, str]]:
         prospective_ids = {id(node) for node in pending.nodes}
         for node in pending.nodes:
             if (scope := stored_node_job_scope(node, pending.database)) is not None:
-                yield node, resolve_stored_job_scope(scope)
+                yield node, scope.resolved()
         if pending.compiling:
             return
     yield from (
-        (node, resolve_stored_job_scope(scope))
+        (node, scope.resolved())
         for node in job._persistent_node_map.values()  # pyright: ignore[reportPrivateUsage]  # job-owned nodes
         if isinstance(node, (FunctionJobNode, OperatorJobNode))
         and id(node) not in prospective_ids
@@ -221,7 +264,7 @@ def job_owns_stored_node(job: PipelineJob, restored: StoredNode) -> bool:
     scope = stored_node_job_scope(restored)
     if scope is None:
         return False
-    scope = resolve_stored_job_scope(scope)
+    scope = scope.resolved()
     restored_run = restored.content_hash()
     restored_pipeline = restored.pipeline_hash()
     pending = _prospective_database_views.get().get(id(job))
@@ -258,7 +301,7 @@ def job_owns_stored_node(job: PipelineJob, restored: StoredNode) -> bool:
 
 def stored_node_job_scope(
     node: StoredNode, database: ArrowDatabaseProtocol | None = None
-) -> str | None:
+) -> JobScope | None:
     """Return the configured job location addressed by a reader or producer."""
     if database is None:
         database = node._pipeline_database  # pyright: ignore[reportPrivateUsage]  # actual node table scope
@@ -272,7 +315,9 @@ def stored_node_job_scope(
     return _database_job_scope(database, scope)
 
 
-def _database_job_scope(database: DeltaTableDatabase, scope: tuple[str, ...]) -> str:
+def _database_job_scope(
+    database: DeltaTableDatabase, scope: tuple[str, ...]
+) -> JobScope:
     """Join a job namespace to the database location with the reader's path rules.
 
     A cloud location names the S3 endpoint that serves it, when not the default
@@ -280,34 +325,11 @@ def _database_job_scope(database: DeltaTableDatabase, scope: tuple[str, ...]) ->
     """
     root = database.storage_location
     if "://" in root:
-        return _on_endpoint(
+        return JobScope(
             database._get_table_uri(scope),  # pyright: ignore[reportPrivateUsage]  # use the same URI rules as the reader
             database.s3_endpoint,
         )
-    return _local_job_scope(root, database.base_path + scope)
-
-
-_ENDPOINT_SEPARATOR = " at "
-
-
-def _on_endpoint(uri: str, endpoint: object) -> str:
-    """A cloud job location with the S3 endpoint that serves it, if one is named."""
-    return uri if endpoint is None else f"{uri}{_ENDPOINT_SEPARATOR}{endpoint}"
-
-
-def _safe_scope(scope: object) -> bool:
-    """Whether a saved job scope can be shared.
-
-    A scope without ``://`` is one local path, whatever text it holds. A cloud
-    scope names its S3 endpoint after the separator at most once, and neither
-    its location nor its endpoint carries a login or a query.
-    """
-    if not isinstance(scope, str) or not scope:
-        return False
-    if "://" not in scope:
-        return True
-    parts = scope.split(_ENDPOINT_SEPARATOR)
-    return len(parts) <= 2 and all(_safe_location(part) for part in parts)
+    return JobScope(_local_job_scope(root, database.base_path + scope))
 
 
 def _local_job_scope(root: str, parts: tuple[str, ...]) -> str:
@@ -321,7 +343,9 @@ def _local_job_scope(root: str, parts: tuple[str, ...]) -> str:
     )
 
 
-def _saved_job_scope(database: dict[str, Any], scope: tuple[str, ...]) -> str | None:
+def _saved_job_scope(
+    database: dict[str, Any], scope: tuple[str, ...]
+) -> JobScope | None:
     """Derive a job location from a saved Delta location without opening it.
 
     The same text ``_database_job_scope`` gives for the opened database: a cloud URI
@@ -332,12 +356,14 @@ def _saved_job_scope(database: dict[str, Any], scope: tuple[str, ...]) -> str | 
     root = database["root_uri"]
     prefix = tuple(database.get("base_path") or ())
     if is_cloud_uri(root):
-        return _on_endpoint(
-            root.rstrip("/") + "/" + "/".join(prefix + scope), database.get("endpoint")
+        endpoint = database.get("endpoint")
+        return JobScope(
+            root.rstrip("/") + "/" + "/".join(prefix + scope),
+            endpoint if isinstance(endpoint, str) else None,
         )
     if "://" in root:
         return None
-    return _local_job_scope(root, prefix + scope)
+    return JobScope(_local_job_scope(root, prefix + scope))
 
 
 def _located(database: DeltaTableDatabase) -> dict[str, Any]:
