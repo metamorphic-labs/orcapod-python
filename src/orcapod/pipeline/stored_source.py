@@ -17,6 +17,7 @@ from orcapod.core.nodes.function_node import FunctionJobNode, StoredFunctionTabl
 from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.streams.base import typed_arrow_schemas
 from orcapod.databases.delta_lake_databases import DeltaTableDatabase
+from orcapod.errors import UnboundSourceError
 from orcapod.pipeline.serialization import (
     FALL_THROUGH_TAGS_KEY,
     arrow_schema_from_texts,
@@ -43,6 +44,9 @@ class _PendingDatabaseView:
 
 _prospective_database_views: ContextVar[dict[int, _PendingDatabaseView]] = ContextVar(
     "_prospective_stored_source_database_views", default={}
+)
+_active_ownership_checks: ContextVar[frozenset[tuple[int, int]]] = ContextVar(
+    "_active_stored_source_ownership_checks", default=frozenset()
 )
 
 
@@ -182,6 +186,10 @@ def _stored_job_nodes(job: PipelineJob) -> Iterator[tuple[StoredNode, str]]:
 
 def job_owns_stored_node(job: PipelineJob, restored: StoredNode) -> bool:
     """Match a stored result against the job's computations in the same view."""
+    check = id(job), id(restored)
+    active = _active_ownership_checks.get()
+    if check in active:
+        return False
     scope = stored_node_job_scope(restored)
     if scope is None:
         return False
@@ -190,18 +198,26 @@ def job_owns_stored_node(job: PipelineJob, restored: StoredNode) -> bool:
     for node, node_scope in _stored_job_nodes(job):
         if node_scope != scope or node.node_uri != restored.node_uri:
             continue
-        if node.pipeline_hash() == restored.pipeline_hash():
+        same_named_node = restored.job_name == job.name and node.label == restored.label
+        # A slot captured directly over the restored source can change the pipeline
+        # hash. Preserve the construction-time check for the named computation.
+        if pending is not None and pending.compiling and same_named_node:
             return True
-        # Capturing a new slot directly over the restored source can change the
-        # slot name in the pipeline hash. The named computation still belongs to
-        # the same job being captured.
-        if (
-            pending is not None
-            and pending.compiling
-            and restored.job_name == job.name
-            and node.label == restored.label
-        ):
-            return True
+        if node.pipeline_hash() != restored.pipeline_hash():
+            continue
+
+        # Hashing a bound node can validate the very source we are identifying.
+        # Skip that nested comparison while retaining the rest of the graph checks.
+        token = _active_ownership_checks.set(active | {check})
+        try:
+            if node.content_hash() == restored.content_hash():
+                return True
+        except UnboundSourceError:
+            # A blueprint can be checked before it has a bound content identity.
+            if same_named_node:
+                return True
+        finally:
+            _active_ownership_checks.reset(token)
     return False
 
 

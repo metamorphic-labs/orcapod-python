@@ -23,6 +23,7 @@ from orcapod import (
     discover_function_results,
     function_pod,
 )
+from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.databases import DeltaTableDatabase
 from orcapod.errors import SourceSpecMismatchError
 from orcapod.pipeline.stored_source import StoredSourceUnavailableError
@@ -497,6 +498,75 @@ def test_reopened_stored_results_can_cross_a_shared_database_view(
         receiver.bind(sources={slot: source})
         receiver.run()
         assert _values(receiver.result, "value") == [5]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "shared_slot", [False, True], ids=["separate-slots", "shared-slot"]
+)
+def test_reopened_stored_results_can_cross_a_shared_pipeline_table(
+    tmp_path: Path, reverse: bool, shared_slot: bool
+) -> None:
+    view = DeltaTableDatabase(tmp_path / "shared").at("attached")
+    jobs: list[tuple[PipelineJob, FunctionJobNode]] = []
+    for name, source_name, value in (("first", "data_a", 2), ("second", "data_b", 10)):
+        source = DictSource(
+            [{"id": 1, "value": value}],
+            tag_columns=["id"],
+            tag_only_columns=True,
+            source_id=None if shared_slot else source_name,
+        )
+        with PipelineJob(
+            name=name, database=DeltaTableDatabase(tmp_path / name)
+        ) as job:
+            if shared_slot:
+                _ = increment.pod(
+                    SourceNode.from_stream(source, name="input"), label="result"
+                )
+            else:
+                _ = increment.pod(source, label="result")
+        if shared_slot:
+            job.bind(sources={"input": source})
+        result = job.nodes["result"]
+        assert isinstance(result, FunctionJobNode)
+        result.attach_databases(pipeline_database=view)
+        _ = job.run()
+        jobs.append((job, result))
+
+    (_, produced), (receiver, result) = reversed(jobs) if reverse else jobs
+    assert produced.pipeline_hash() == result.pipeline_hash()
+    identity_path = produced.node_identity_path
+    assert identity_path == result.node_identity_path
+    (table_path,) = view.list_table_paths(identity_path)
+    records = view.get_all_records(table_path)
+    assert records is not None
+    content_hashes = {
+        produced.content_hash().to_prefixed_digest(),
+        result.content_hash().to_prefixed_digest(),
+    }
+    assert len(content_hashes) == 2
+    stored_content_hashes = cast(
+        "list[bytes]", records.column(constants.NODE_CONTENT_HASH_COL).to_pylist()
+    )
+    assert set(stored_content_hashes) == content_hashes
+    live = produced.as_source()
+    restored = DerivedSource.from_config(live.to_config())
+    ((slot, original),) = receiver.sources.items()
+    expected = [12] if reverse else [4]
+
+    own_output = DerivedSource.from_config(result.as_source().to_config())
+    with pytest.raises(SourceSpecMismatchError, match=r"node 'result'.*ITL-1559"):
+        receiver.bind(sources={slot: own_output})
+    assert receiver.sources[slot] is original
+
+    receiver.bind(sources={slot: live})
+    _ = receiver.run()
+    assert _values(result, "value") == expected
+    receiver.bind(sources={slot: original})
+
+    receiver.bind(sources={slot: restored})
+    _ = receiver.run()
+    assert _values(result, "value") == expected
 
 
 @pytest.mark.parametrize("route", ["from_pipeline", "capture"])
