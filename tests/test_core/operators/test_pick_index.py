@@ -219,7 +219,9 @@ def test_pick_dict_missing_key_fail():
         InputValidationError, match="Pick: key 'x' not found in column 'data'"
     ):
         _ = list(stream.pick("data", "x").iter_data())
-    assert len(list(stream.pick("data", "x", fail_on_miss=False).iter_data())) == 1
+    picked = stream.pick("data", "x", out="value", fail_on_miss=False, label="picked")
+    assert picked.label == "picked"
+    assert picked.as_table()["value"].to_pylist() == [10]
 
 
 def test_pick_extension_type_not_implemented():
@@ -371,7 +373,9 @@ def test_index_oob_fail():
         InputValidationError, match="Index: index 2 out of bounds for column 'items'"
     ):
         _ = list(stream.index("items", 2).iter_data())
-    assert len(list(stream.index("items", 2, fail_on_miss=False).iter_data())) == 1
+    indexed = stream.index("items", 2, out="value", fail_on_miss=False, label="indexed")
+    assert indexed.label == "indexed"
+    assert indexed.as_table()["value"].to_pylist() == [30]
 
 
 # ── integration tests ──────────────────────────────────────────────────────────
