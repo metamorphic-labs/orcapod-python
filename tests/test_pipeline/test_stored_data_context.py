@@ -1230,6 +1230,43 @@ def other_context(
     return registry.get_context(OTHER)
 
 
+def test_loaded_function_restores_saved_data_context(
+    tmp_path: pathlib.Path, other_context: contexts.DataContext
+) -> None:
+    """A full load rebuilds both the function pod and its data function in context."""
+    source = DictSource(
+        ROWS,
+        tag_columns=["k"],
+        tag_only_columns=True,
+        source_id="src",
+        data_context=other_context,
+    )
+    pod = FunctionPod.from_fn(
+        _triple, output_keys="tripled", data_context=other_context
+    )
+    path = tmp_path / "job.json"
+    database = InMemoryArrowDatabase()
+    contexts.set_default_context_version(other_context.version)
+    try:
+        with PipelineJob("contexts", database=database) as job:
+            _ = pod(source, label="triple")
+        _ = job.run()
+        job.save(path)
+    finally:
+        contexts.set_default_context_version("v1")
+
+    assert contexts.get_default_context_key() == CURRENT
+    loaded = PipelineJob.load(path, database=database)
+    node = cast("FunctionJobNode", loaded.nodes["triple"])
+    assert node.producer.data_context_key == OTHER
+    function = node.producer.data_function
+    assert isinstance(function, PythonDataFunction)
+    assert function.data_context_key == OTHER
+    records = node.get_all_records()
+    assert records is not None
+    assert records.sort_by("tripled")["tripled"].to_pylist() == [3, 6]
+
+
 def _other_context_stream(column: str = "x") -> ArrowTableStream:
     """A stream of the data context ``OTHER``: its rows name it, and so does its table."""
     schema = pa.schema(

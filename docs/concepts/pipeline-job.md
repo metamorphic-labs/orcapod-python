@@ -698,24 +698,20 @@ print(loaded.nodes["bmi"].get_all_records().num_rows)
 # 4
 ```
 
-A loaded job is for **reading stored results**. The file holds the names of your functions,
-not their code, so a loaded job cannot compute:
+A full load imports the saved functions and rebuilds their pods. Load only jobs whose
+function modules and database bindings you trust.
 
 - Its nodes have not run in this process, so they are empty. `get_all_records()` and
   `as_source()` read what the database holds for the node: here the three rows of cohort A
   and the one of cohort B, because both cohorts were read through a source named `"mice"`.
-- `loaded.run()` raises `RuntimeError`. To compute, run the code that defines the pipeline.
+- `loaded.run()` reuses stored results and computes missing results where the function
+  is available. A function that cannot be restored issues `FunctionRestorationWarning`
+  and can replay its stored results.
 - `loaded.run(load_only=True)` fills the nodes with the stored results for the sources'
   current rows, computing nothing. An in-memory source such as `DictSource` is not saved
   with the job, so bind it first:
 
 ```python
-try:
-    loaded.run()
-except RuntimeError:
-    print("a loaded job cannot compute")
-# a loaded job cannot compute
-
 loaded.bind(sources={"mice": mice(cohort_a)})
 summary = loaded.run(load_only=True)
 print(loaded.nodes["bmi"].as_table().num_rows, summary.nodes["bmi"].not_stored)
@@ -834,20 +830,24 @@ database bindings under the reader's authority. When reopening the job's
 the root directory must already exist. If the directory is missing, loading logs a
 warning and leaves that binding unresolved.
 
-Stored function results are readable through their stored views without importing
-the original function modules.
-Use `published_job.sources[slot_name]` for the configured source. Pass
-`read_only=True` with either the latest or a pinned version to read sources and
-function results together in `published_sources.nodes`. A publication holds each source's
-configuration exactly as its `to_config()` writes it, so source implementations must keep
+By default, a repository load attempts to import saved function modules, just as
+`PipelineJob.load` does. Stored function results remain readable through their
+stored views when the original modules are missing. Use `load_only=True` when
+running the loaded job to replay stored results and skip misses. Use
+`published_job.sources[slot_name]` for the configured source.
+
+Pass `read_only=True` with either the latest or a pinned version to get a
+provisional `SourceOnlyPipelineJob` that reads sources and function results together
+in `published_sources.nodes` without importing function modules. A publication holds
+each source's configuration exactly as its `to_config()` writes it, so source implementations must keep
 secrets and rows out of that configuration. The read-only view opens a source under the
 reader's own access and bypasses source caches when you look up its slot. Listing the
 available readers or unavailable entries checks every slot. Reading stored function
 results opens no configured sources. A source that cannot be rebuilt, such as an
 in-memory source, has a reason in `published_sources.unavailable`. Operators appear in the graph
-for lineage. Both repository load modes report their results as unavailable. To read
-function results from a saved
-separate result database, pass `result_database=` or load from a keyed SpiralDB
+for lineage. Both repository load modes report their results as unavailable.
+To read function results from a saved separate result database, pass
+`result_database=` or load from a keyed SpiralDB
 repository whose database matches the saved result binding.
 
 ## How it connects to other concepts

@@ -23,7 +23,8 @@ from orcapod.core.streams.view import StreamView
 from orcapod.errors import InputValidationError
 from orcapod.hashing.orcapod_table import OrcapodTable
 from orcapod.hashing.prefetch import prefetched_rows
-from orcapod.protocols.core_protocols import PodProtocol, StreamProtocol, TagProtocol
+from orcapod.protocols.core_protocols import StreamProtocol, TagProtocol
+from orcapod.protocols.core_protocols.pod import StreamProducerProtocol
 from orcapod.protocols.hashing_protocols import (
     IdentityChains,
     IdentityWalkProtocol,
@@ -157,7 +158,7 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
         table: "pa.Table",
         tag_columns: Collection[str] = (),
         source_info: dict[str, SourceInfoValue] | None = None,
-        producer: PodProtocol | None = None,
+        producer: StreamProducerProtocol | None = None,
         upstreams: tuple[StreamProtocol, ...] = (),
         data_tags: Collection[str] = (),
         **kwargs: Any,
@@ -201,7 +202,7 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
         *,
         tag_columns: Collection[str] = (),
         data_tags: Collection[str] = (),
-        producer: PodProtocol | None = None,
+        producer: StreamProducerProtocol | None = None,
         upstreams: tuple[StreamProtocol, ...] = (),
         data_context: str | contexts.DataContext | None = None,
         label: str | None = None,
@@ -229,7 +230,7 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
         table: pa.Table,
         tag_columns: Collection[str],
         source_info: dict[str, SourceInfoValue] | None,
-        producer: PodProtocol | None,
+        producer: StreamProducerProtocol | None,
         upstreams: tuple[StreamProtocol, ...],
         data_tags: Collection[str],
         *,
@@ -519,7 +520,7 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
         return super().last_modified
 
     @property
-    def producer(self) -> PodProtocol | None:
+    def producer(self) -> StreamProducerProtocol | None:
         return self._producer
 
     @property

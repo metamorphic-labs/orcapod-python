@@ -1238,6 +1238,7 @@ class FunctionPod(_FunctionPodBase):
         config: dict[str, Any],
         *,
         fallback_to_proxy: bool = False,
+        data_context: contexts.DataContext | None = None,
     ) -> "FunctionPod":
         """Reconstruct a ``FunctionPod`` from a config dict.
 
@@ -1245,6 +1246,7 @@ class FunctionPod(_FunctionPodBase):
             config: A dict as produced by ``to_config``.
             fallback_to_proxy: If ``True`` and the data function cannot be
                 resolved, use a ``DataFunctionProxy`` instead of raising.
+            data_context: The saved node's data context, when restoring a node.
 
         Returns:
             A new ``FunctionPod`` instance.
@@ -1260,7 +1262,7 @@ class FunctionPod(_FunctionPodBase):
 
         pf_config = config["data_function"]
         data_function = resolve_data_function_from_config(
-            pf_config, fallback_to_proxy=fallback_to_proxy
+            pf_config, fallback_to_proxy=fallback_to_proxy, data_context=data_context
         )
 
         pod_config = None
@@ -1271,6 +1273,7 @@ class FunctionPod(_FunctionPodBase):
             data_function=data_function,
             pod_config=pod_config,
             ctx_arg_name=config.get("ctx_arg_name"),
+            data_context=data_context,
         )
 
 
@@ -2367,13 +2370,18 @@ class FallThroughPod(WrappedFunctionPod):
 
     @classmethod
     def from_config(
-        cls, config: dict[str, Any], *, fallback_to_proxy: bool = False
+        cls,
+        config: dict[str, Any],
+        *,
+        fallback_to_proxy: bool = False,
+        data_context: contexts.DataContext | None = None,
     ) -> "FallThroughPod":
         """Rebuild the pod from ``to_config``'s output.
 
         Args:
             config: A config written by ``to_config``.
             fallback_to_proxy: Passed to ``FunctionPod.from_config``.
+            data_context: The saved node's data context, when restoring a node.
 
         Returns:
             The fall-through pod over the rebuilt plain pod.
@@ -2390,7 +2398,9 @@ class FallThroughPod(WrappedFunctionPod):
             )
         plain = {k: v for k, v in config.items() if k != FALL_THROUGH_TAGS_KEY}
         return cls(
-            FunctionPod.from_config(plain, fallback_to_proxy=fallback_to_proxy),
+            FunctionPod.from_config(
+                plain, fallback_to_proxy=fallback_to_proxy, data_context=data_context
+            ),
             config[FALL_THROUGH_TAGS_KEY],
         )
 

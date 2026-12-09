@@ -1859,7 +1859,8 @@ data. The rules:
   (pipeline/node_run.py), and the run commits as job.run() does. A failed end-of-run
   commit clears only the nodes that ran; nodes it held keep their earlier run. A load-only run's rows have status
   loaded_only. Only job nodes' run() takes an argument (load_only).
-  A loaded job (PipelineJob.load) runs only with load_only=True.
+  A full PipelineJob.load restores available function pods. A read-only function
+  node replays stored results and refuses a full run when an input needs computation.
   job.run()/run_async() use the same state rule and plan (node_run.plan_run): a current node is
   held (not run; its rows feed its successors, both orchestrators take held rows), sources
   are read only for nodes that run, a failed end-of-run commit clears only the nodes that ran,

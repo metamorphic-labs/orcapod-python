@@ -187,10 +187,11 @@ def test_publish_list_and_load_from_a_fresh_repository(
     with pytest.raises(ValueError, match="positive integer"):
         reader.load(first.name, ver=0)
     loaded = reader.load(first.name, database=results)
-    with pytest.raises(RuntimeError, match="load_only=True"):
-        loaded.run()
+    assert not loaded.is_runnable("total")
+    assert loaded.run().ran_nothing
     loaded.bind(sources=update.sources)
-    loaded.run(load_only=True)
+    assert loaded.is_runnable("total")
+    assert loaded.run().nodes["total"].reused == 2
     assert loaded.nodes["total"].as_table().sort_by("trial")["total"].to_pylist() == [
         31,
         32,
@@ -1753,6 +1754,8 @@ def test_repository_load_keeps_operator_lineage_without_exposing_operator_rows()
     reason = "publications do not include operator results"
     loaded = repository.load(job.name, database=database)
     operator = loaded.nodes["projection"]
+    assert not loaded.is_runnable("projection")
+    assert not loaded.is_runnable("total")
     assert operator in loaded.nodes["total"].upstreams
     assert any(
         line.startswith("  total (") and line.endswith(" <- projection")
