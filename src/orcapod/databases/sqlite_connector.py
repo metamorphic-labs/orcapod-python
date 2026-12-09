@@ -20,6 +20,7 @@ import sqlite3
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, cast
 
 import pyarrow as pa
@@ -254,10 +255,19 @@ class SQLiteConnector:
             in-process in-memory database. Defaults to ":memory:".
     """
 
-    def __init__(self, db_path: str | os.PathLike = ":memory:") -> None:
+    def __init__(
+        self, db_path: str | os.PathLike[str] = ":memory:", *, _read_only: bool = False
+    ) -> None:
         self._db_path = db_path
+        target = str(db_path)
+        if _read_only:
+            path = Path(db_path).absolute()
+            # Classify a missing file before SQLite's generic open error. The URI
+            # mode also prevents creation if the file is removed before connect.
+            _ = path.stat()
+            target = f"{path.as_uri()}?mode=ro"
         self._conn: sqlite3.Connection | None = sqlite3.connect(
-            str(db_path), check_same_thread=False, isolation_level=None
+            target, uri=_read_only, check_same_thread=False, isolation_level=None
         )
         self._conn.row_factory = sqlite3.Row
         self._lock = threading.RLock()

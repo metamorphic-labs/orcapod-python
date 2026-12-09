@@ -11,7 +11,7 @@ import pyarrow as pa
 import pytest
 
 from orcapod import PipelineJob, PipelineRepository, function_pod
-from orcapod.core.sources import ArrowTableSource
+from orcapod.core.sources import ArrowTableSource, DerivedSource
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 
@@ -83,6 +83,7 @@ def test_read_only_function_node_retains_saved_tag_types(
         _ = repository.publish(job)
         view = repository.load(job.name, database=database, read_only=True)
     actual = view.nodes["transformed"]
+    assert isinstance(actual, DerivedSource)
 
     expected_table = expected.as_table(all_info=True).sort_by("unit")
     actual_table = actual.as_table(all_info=True).sort_by("unit")
@@ -140,4 +141,6 @@ def test_partial_function_schema_keeps_existing_fallback(
     loaded = PipelineJob.load(path, database=database)
     assert getattr(loaded.nodes["transformed"], "arrow_schemas", None) is None
     view = PipelineJob.load(path, database=database, read_only=True)
-    assert view.nodes["transformed"].arrow_schemas[0].field("unit").type == pa.int64()
+    source = view.nodes["transformed"]
+    assert isinstance(source, DerivedSource)
+    assert source.arrow_schemas[0].field("unit").type == pa.int64()

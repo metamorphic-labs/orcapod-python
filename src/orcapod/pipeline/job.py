@@ -10,6 +10,7 @@ import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import partial
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
@@ -28,7 +29,7 @@ from orcapod.core.nodes.source_node import (
     prospective_source_bindings,
 )
 from orcapod.core.nodes.staleness import RunHoldingNode
-from orcapod.core.sources.base import RootSource
+from orcapod.core.sources.base import RootSource, local_path_base
 from orcapod.core.sources.derived_source import DerivedSource
 from orcapod.core.streams.base import StreamBase
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
@@ -355,6 +356,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._sources: dict[str, cp.StreamProtocol] = {}
         # Saved configs for untouched slots whose sources could not be rebuilt on load.
         self._unresolved_sources: dict[str, dict[str, Any]] = {}
+        self._publication_source_configs: dict[str, dict[str, Any]] = {}
         self._rebound_source_keys: set[str] = set()
         self._sources_as_captured: dict[str, cp.StreamProtocol | None] = {}
         # A saved but unavailable source can establish its original binding once.
@@ -1165,6 +1167,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             slot._update_modified_time()  # pyright: ignore[reportPrivateUsage]  # the job owns the slot's binding
             self._rebound_source_keys.add(keys[id(slot)])
             self._unresolved_sources.pop(slot.name, None)
+            self._publication_source_configs.pop(slot.name, None)
             if source is None:
                 self._sources.pop(slot.name, None)
             else:
@@ -2538,8 +2541,16 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         finally:
             os.unlink(tmp_path)
 
-        sources_block: dict[str, dict[str, Any]] = {}
+        # A publication reader can bypass a source cache or open a later snapshot
+        # of the input. Until explicitly rebound, save the original binding under
+        # its owner's save policy, as for any other retained binding.
+        sources_block = {
+            name: source_config_for_resave(config, block=f"bindings.sources[{name!r}]")
+            for name, config in self._publication_source_configs.items()
+        }
         for spec_name, source in sorted(self._sources.items()):
+            if spec_name in sources_block:
+                continue
             if hasattr(source, "to_config"):
                 try:
                     # ``hasattr`` checked it: every source declares it.
@@ -2564,11 +2575,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 for identity in saved_source_identifiers(config)
             }
             for name, config in self._unresolved_sources.items():
+                if name in sources_block:
+                    continue
                 if live_identities.isdisjoint(saved_source_identifiers(config)):
                     sources_block[name] = source_config_for_resave(
                         config, block=f"bindings.sources[{name!r}]"
                     )
-            sources_block = dict(sorted(sources_block.items()))
+        sources_block = dict(sorted(sources_block.items()))
 
         # Keep unresolved bindings, applying the same storage policies at save time.
         database_block = None
@@ -2769,8 +2782,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 A file that names none keeps the results in the job's database
                 (``<name>/_result``). If the named database cannot be rebuilt, a
                 warning is logged and the function results are unavailable.
-            read_only: Open the provisional stored source view without restoring
-                original source bindings, function pods, or operator implementations. A saved
+            read_only: Open the provisional view of configured sources and stored
+                results without restoring function pods or operator implementations.
+                Configured sources open on slot access or when enumerating readers. A saved
                 separate result database requires an explicit ``result_database``
                 to expose its function results. Opening the view and reading its
                 sources make no writes to database tables.
@@ -2780,11 +2794,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             ``read_only=True``.
 
         Raises:
-            InconsistentSourceError: If distinct reconstructed source objects
-                share a content hash, or sources with one ID differ in schema
-                or key columns (ITL-1506).
-            SourceSpecMismatchError: If a reconstructed source depends on a bindable
-                source slot (ITL-1559).
+            InconsistentSourceError: In a regular load, if distinct reconstructed
+                source objects share a content hash, or sources with one ID differ in
+                schema or key columns (ITL-1506). A read-only view records the conflict
+                in its unavailable mapping.
+            SourceSpecMismatchError: In a regular load, if a reconstructed source
+                depends on a bindable source slot (ITL-1559). A read-only view reports
+                this error on slot access.
             ValueError: If the file's format version is not the one this Orcapod
                 writes (an earlier format is refused, never migrated), or if it was
                 saved before the database key was renamed (``bindings.store``
@@ -2863,19 +2879,31 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             resolve_source_from_config,
             saved_connector_kind,
             saved_database_kind,
+            saved_source_display_class,
             saved_source_kind,
+            refuse_saved_credentials,
+            source_rebuild_failure_reason,
             spiraldb_saved_config_refusal,
             spiraldb_writable_mismatch,
+            uncached_source_config,
             warn_saved_tags_as_data,
         )
         from orcapod.pipeline.stored_source import (
+            PUBLISHED_OPERATOR_ROWS_REASON,
             InvalidStoredNodeError,
             StoredSourceUnavailableError,
+            reads_stored_operator_rows,
             saved_source_dependencies,
         )
 
         path = getattr(stream, "name", "published job")
         data = _json.load(stream)
+        published = repository_database is not None
+        # Only a read-only view is a reader view: a full repository load rebuilds
+        # and runs the job as a file load does (ITL-2069). Every repository load
+        # and every read-only view connects with the reader's own credentials.
+        reader_view = read_only
+        reader_credentials_only = read_only or published
 
         try:
             require_current_format(
@@ -2971,68 +2999,47 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         }
         sources: dict[str, cp.StreamProtocol] = {}
         saved_source_details: dict[str, str] = {}
+        deferred_sources: dict[str, Callable[[], cp.StreamProtocol | str]] = {}
         unresolved_sources: dict[str, dict[str, Any]] = {}
         sources_by_config: dict[str, cp.StreamProtocol | None] = {}
-        saved_bindings: dict[str, dict[str, Any]] = data.get("bindings", {}).get(
-            "sources", {}
-        )
         slot_positions = _source_slot_positions(slots)
-        for spec_name, src_config in saved_bindings.items():
-            # Every source states its plain tags (ITL-1019): a refusal is the file's
-            # error, not a source that could not be rebuilt.
-            try:
-                require_tag_only_columns(src_config)
-                # A tags_as_data source saved without its required source id is an
-                # invalid file, refused here; the best-effort rebuild below would
-                # leave the slot unbound instead (ITL-1313).
-                DerivedSource.require_saved_source_id(src_config)
-                if spec_name in slots:
-                    slot = slots[spec_name]
-                    check_source_config_binding(
-                        src_config, slot.tag_schema.keys(), slot.data_schema.keys()
-                    )
-                # A malformed entry of a source's own (a CSVSource's saved schema,
-                # ITL-1315) is the file's error: refused here, where the best-effort
-                # rebuild below would leave the slot unbound.
-                check_saved_source_config(src_config)
-            except InvalidStoredNodeError as exc:
-                raise ValueError(f"source {spec_name!r}: {exc}") from None
-            except ValueError as exc:
-                raise ValueError(f"{path}: source {spec_name!r}: {exc}") from exc
-            if read_only:
-                from orcapod.pipeline.serialization import saved_source_display_class
 
-                if spec_name in slots:
-                    saved_source_details[slots[spec_name].label] = (
-                        saved_source_display_class(src_config)
-                    )
-                continue
+        def rebuild_source(
+            spec_name: str,
+            config: dict[str, object],
+            *,
+            saved_config_to_warn: dict[str, object] | None = None,
+        ) -> tuple[cp.StreamProtocol | None, Exception | None]:
+            """Rebuild a slot under the reader's access and validate its live schema."""
             failure: Exception | None = None
             source: cp.StreamProtocol | None = None
             try:
                 # Slots with equal saved configs share a rebuild. Storage credentials
                 # are outside source identity: two live objects that differ only in
                 # credentials already need distinct source IDs to be saved together.
-                config_key = _json.dumps(src_config, sort_keys=True)
+                if reader_credentials_only:
+                    # Connect only with the reader's own credentials.
+                    refuse_saved_credentials(config)
+                config_key = _json.dumps(config, sort_keys=True)
                 if config_key not in sources_by_config:
                     # Reconstruction can pass the config to a custom source factory.
                     # Keep the original intact in case it needs to be saved again.
                     sources_by_config[config_key] = resolve_source_from_config(
-                        deepcopy(src_config)
+                        deepcopy(config)
                     )
                 source = sources_by_config[config_key]
-            except (ReservedColumnNameError, Warning):
+            except Warning:
                 # A warning treated as an error propagates (ITL-1331).
                 raise
             except Exception as exc:
+                if isinstance(exc, ReservedColumnNameError) and not reader_view:
+                    raise
                 failure = exc
             # A failed rebuild can leave a source or a nested source unbound.
             # Check what the saved config uses regardless of what was rebuilt.
-            warn_saved_tags_as_data(src_config)
-            if failure is None:
-                if source is None:
-                    unresolved_sources[spec_name] = src_config
-                    continue
+            if saved_config_to_warn is not None:
+                warn_saved_tags_as_data(saved_config_to_warn)
+            if failure is None and source is not None:
                 if (dependency := independent_source_dependency(source)) is not None:
                     raise binding_dependency_error(dependency, spec_name)
                 try:
@@ -3043,10 +3050,85 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 except Exception as exc:
                     failure = exc
                 else:
-                    sources[spec_name] = source
-                    continue
+                    return source, None
+            if isinstance(failure, Warning):
+                raise failure
+            return None, failure
 
+        load_directory = os.getcwd()
+
+        def open_read_only_source(
+            spec_name: str, config: dict[str, object]
+        ) -> cp.StreamProtocol | str:
+            """Resolve a requested reader and check it against already opened slots."""
+            if published and reads_stored_operator_rows(config):
+                # A publication's view never exposes operator rows, also through a
+                # slot bound to an operator's stored results.
+                return PUBLISHED_OPERATOR_ROWS_REASON
+            # A relative path means what it meant at load, whatever the working
+            # directory is when the reader is requested.
+            with local_path_base(load_directory):
+                source, failure = rebuild_source(spec_name, config)
+            if source is None:
+                if isinstance(failure, StoredSourceUnavailableError):
+                    # A library-generated reason, safe to show: it says how to
+                    # recover (a stored result on another S3 endpoint: rebind).
+                    return str(failure)
+                return source_rebuild_failure_reason(config, failure)
+            try:
+                require_consistent_sources(
+                    (f"slot {name!r}", stream)
+                    for name, stream in chain(sources.items(), ((spec_name, source),))
+                )
+            except InconsistentSourceError:
+                return "the source conflicts with an already opened source"
+            sources[spec_name] = source
+            return source
+
+        saved_source_configs = cast(
+            "dict[str, dict[str, object]]",
+            data.get("bindings", {}).get("sources", {}),
+        )
+        for spec_name, src_config in saved_source_configs.items():
+            # Malformed saved metadata is a file error even for a deferred reader.
+            try:
+                require_tag_only_columns(src_config)
+                DerivedSource.require_saved_source_id(src_config)
+                if spec_name in slots:
+                    slot = slots[spec_name]
+                    check_source_config_binding(
+                        src_config, slot.tag_schema.keys(), slot.data_schema.keys()
+                    )
+                check_saved_source_config(src_config)
+                config = (
+                    uncached_source_config(src_config) if reader_view else src_config
+                )
+            except InvalidStoredNodeError as exc:
+                raise ValueError(f"source {spec_name!r}: {exc}") from None
+            except ValueError as exc:
+                raise ValueError(f"{path}: source {spec_name!r}: {exc}") from exc
+            if read_only:
+                if spec_name in slots:
+                    saved_source_details[slots[spec_name].label] = (
+                        saved_source_display_class(config)
+                    )
+                warn_saved_tags_as_data(src_config)
+                deferred_sources[spec_name] = partial(
+                    open_read_only_source, spec_name, config
+                )
+                continue
+
+            source, failure = rebuild_source(
+                spec_name, config, saved_config_to_warn=src_config
+            )
+            if source is not None:
+                sources[spec_name] = source
+                continue
             unresolved_sources[spec_name] = src_config
+            if reader_view:
+                reason = source_rebuild_failure_reason(config, failure)
+                logger.info("Source slot %r is unavailable: %s.", spec_name, reason)
+                continue
             slot_label = source_slot_label(
                 spec_name,
                 slot_positions.get(spec_name),
@@ -3061,8 +3143,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     slot_label,
                 )
                 continue
-            if isinstance(failure, Warning):
-                raise failure
             if spec_name not in slots:
                 remedy = "Check the source bindings in the saved job."
             elif slot_label.startswith("#"):
@@ -3086,7 +3166,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     saved_source_kind(src_config),
                     remedy,
                 )
-            else:
+            elif failure is not None:
                 logger.warning(
                     "Could not reconstruct source %s (%s) from its saved config: %s. "
                     "Stored function-node results are still readable from the database. "
@@ -3122,6 +3202,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             store_config = bindings.get("database")
             if store_config:
                 try:
+                    if reader_credentials_only:
+                        # A reader connects with their own credentials only.
+                        refuse_saved_credentials(store_config)
                     effective_database = resolve_database_from_config(
                         store_config, create_base_path=False
                     )
@@ -3165,6 +3248,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 )
             elif result_config:
                 try:
+                    if reader_credentials_only:
+                        refuse_saved_credentials(result_config)
                     effective_result_database = resolve_database_from_config(
                         result_config, create_base_path=False
                     )
@@ -3217,6 +3302,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         job._sources = dict(sources)
         job._unresolved_sources = unresolved_sources
+        if published and not read_only:
+            job._publication_source_configs = saved_source_configs
         recording = data.get("recording", {})
         job._saved_direct_source_slots = set(recording.get("direct_source_slots", ()))
         job._saved_operator_invocation_labels = recording.get(
@@ -3280,7 +3367,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 # Keeps the loaded slot's saved hashes and saved type texts (ITL-1138).
                 sjn = SourceJobNode._from_loaded_slot(  # pyright: ignore[reportPrivateUsage]  # the loader is the one caller
                     bp_node,
-                    bound_source=sources.get(bp_node.name),
+                    bound_source=None if read_only else sources.get(bp_node.name),
                     default_source_name=(
                         unresolved_sources.get(bp_node.name, {}).get(
                             "source_name_given"
@@ -3297,7 +3384,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     # binding records for the dependency record of its results.
                     # A cache wrapper keeps its stored-result source nested.
                     sjn._saved_binding_dependencies = saved_source_dependencies(  # pyright: ignore[reportPrivateUsage]  # loader-owned slot metadata
-                        saved_bindings.get(bp_node.name, {})
+                        cast(
+                            "dict[str, Any]", saved_source_configs.get(bp_node.name, {})
+                        )
                     )
                 sjn._set_binding_owner(job)  # pyright: ignore[reportPrivateUsage]  # loading assigns the job's active slots
                 job._persistent_node_map[node_hash] = sjn
@@ -3344,7 +3433,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     databases={},
                     job_content_hash=node_job_content_hashes.get(bp_node.label),
                     expected_row_count=expected_rows.get(bp_node.label),
-                    restore_cache_path=read_only,
+                    restore_cache_path=read_only and not published,
+                    excluded_from_publication=read_only and published,
                 )
                 job._persistent_node_map[node_hash] = ojn
 
@@ -3399,7 +3489,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         job._node_graph = job_dag
 
         if effective_database is not None:
-            if read_only:
+            if reader_view:
                 job._attach_database_views(
                     *job._database_views(effective_database, effective_result_database)
                 )
@@ -3421,6 +3511,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     for label, descriptor in saved_descriptors.items()
                 },
                 saved_source_details,
+                deferred_sources,
             )
 
         # Restore run metadata (run_block was already parsed earlier in this method)

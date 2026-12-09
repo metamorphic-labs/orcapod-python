@@ -2044,6 +2044,56 @@ _CREDENTIAL_STORAGE_OPTION_KEYS = frozenset(
 )
 
 
+# The storage options that name the S3 endpoint, as deltalake reads them: the
+# S3-specific key first, then the generic ones (any case).
+_S3_ENDPOINT_OPTION_KEYS = frozenset({"aws_endpoint_url_s3"})
+_ENDPOINT_OPTION_KEYS = frozenset(
+    {"aws_endpoint_url", "aws_endpoint", "endpoint_url", "endpoint"}
+)
+
+
+def _refuse_conflicting_endpoint_options(options: dict[str, str]) -> None:
+    """Refuse two spellings of one S3 endpoint setting that hold different values.
+
+    deltalake keeps one of them in no fixed order, so the store read could not be
+    told. Equal values (a trailing ``/`` aside) are one setting. The error names
+    the option keys only, never a value (an endpoint can hold a login).
+
+    Raises:
+        ValueError: If two keys of one setting hold different endpoints.
+    """
+    for keys in (_S3_ENDPOINT_OPTION_KEYS, _ENDPOINT_OPTION_KEYS):
+        named = {
+            name: value.rstrip("/")
+            for name, value in options.items()
+            if name.lower() in keys and value
+        }
+        if len(set(named.values())) > 1:
+            raise ValueError(
+                "The storage options name different S3 endpoints under "
+                f"{', '.join(sorted(named))}; give the endpoint once"
+            )
+
+
+def storage_options_hold_secret(options: object) -> bool:
+    """Whether saved storage options set an option the save policy omits.
+
+    The names are those ``DeltaTableDatabase.config_for_resave`` omits on save,
+    matched case-insensitively; an option set to ``None`` holds nothing.
+
+    Args:
+        options: A saved `storage_options` value.
+    """
+    if not isinstance(options, dict):
+        return False
+    return any(
+        isinstance(name, str)
+        and name.lower() in _CREDENTIAL_STORAGE_OPTION_KEYS
+        and value is not None
+        for name, value in cast("dict[object, object]", options).items()
+    )
+
+
 class DeltaTableDatabase:
     """
     A Delta table database with clear insert vs update semantics.
@@ -2085,6 +2135,8 @@ class DeltaTableDatabase:
             base_path, storage_options
         )
         self._is_cloud: bool = is_cloud_uri(self._root_uri)
+        if self._root_uri.split("://", 1)[0].lower() in ("s3", "s3a"):
+            _refuse_conflicting_endpoint_options(self._storage_options)
         self._path_prefix = _path_prefix
         self._root = _root
         self._scoped_path = _scoped_path
@@ -5144,6 +5196,31 @@ class DeltaTableDatabase:
     def storage_location(self) -> str:
         """The URI of this database's storage root."""
         return self._root_uri
+
+    @property
+    def s3_endpoint(self) -> str | None:
+        """The S3 endpoint this database reads, or ``None`` for the default one.
+
+        Taken in the order deltalake takes it: the storage option
+        ``AWS_ENDPOINT_URL_S3``, the environment variable of that name, the storage
+        options ``AWS_ENDPOINT_URL``, ``AWS_ENDPOINT``, ``ENDPOINT_URL`` or
+        ``ENDPOINT`` (options in any case), then the environment variables
+        ``AWS_ENDPOINT_URL`` and ``AWS_ENDPOINT``; a trailing ``/`` is dropped.
+        ``None`` for a root that is not an S3 URI.
+        """
+        if self._root_uri.split("://", 1)[0].lower() not in ("s3", "s3a"):
+            return None
+        for keys, variables in (
+            (_S3_ENDPOINT_OPTION_KEYS, ("AWS_ENDPOINT_URL_S3",)),
+            (_ENDPOINT_OPTION_KEYS, ("AWS_ENDPOINT_URL", "AWS_ENDPOINT")),
+        ):
+            for name, value in self._storage_options.items():
+                if name.lower() in keys and value:
+                    return value.rstrip("/")
+            for name in variables:
+                if value := os.environ.get(name):
+                    return value.rstrip("/")
+        return None
 
     @property
     def base_path(self) -> tuple[str, ...]:

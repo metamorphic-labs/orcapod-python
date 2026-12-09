@@ -2448,9 +2448,15 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
     def _declared_rows(
         self, rows: Iterator[tuple[TagProtocol, DataProtocol]], form: _DeclaredForm
     ) -> Iterator[tuple[TagProtocol, DataProtocol]]:
-        """Yield each row of a narrower source as a row of the declared schema."""
-        for tag, data in rows:
-            yield self._declared_row(tag, data, form)
+        """Yield each row of a narrower source as a row of the declared schema.
+
+        Closing this iterator closes *rows*, so the source's cleanup runs.
+        """
+        try:
+            for tag, data in rows:
+                yield self._declared_row(tag, data, form)
+        finally:
+            _close(rows)
 
     @staticmethod
     def _declared_row(
@@ -2835,15 +2841,20 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         A source may only create its generator when asked for rows (a function pod's
         stream over a restored source); its reads happen at each advance. The
         context is entered for each advance only, so it never leaks to the caller
-        between rows.
+        between rows. Closing this iterator closes *rows* (in the slot's context),
+        so a source that keeps its iterator still runs its cleanup.
         """
-        while True:
+        try:
+            while True:
+                with self._stored_source_read():
+                    try:
+                        row = next(rows)
+                    except StopIteration:
+                        return
+                yield row
+        finally:
             with self._stored_source_read():
-                try:
-                    row = next(rows)
-                except StopIteration:
-                    return
-            yield row
+                _close(rows)
 
     @contextlib.contextmanager
     def _stored_source_read(self) -> Iterator[None]:
@@ -3294,3 +3305,10 @@ async def _send_record_batches(
             _ = owner.submit(close)
         owner.shutdown(wait=False)
     return sent
+
+
+def _close(rows: Iterator[Any]) -> None:
+    """Close an iterator that can be closed (a generator); others hold nothing."""
+    close = getattr(rows, "close", None)
+    if callable(close):
+        _ = close()

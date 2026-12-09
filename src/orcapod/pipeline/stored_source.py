@@ -7,10 +7,12 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
+import os
 from os.path import join
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
+from weakref import finalize
 
 from orcapod.contexts import resolve_saved_context
 from orcapod.core.nodes.function_node import FunctionJobNode, StoredFunctionTables
@@ -47,16 +49,68 @@ class _PendingDatabaseView:
 _prospective_database_views: ContextVar[dict[int, _PendingDatabaseView]] = ContextVar(
     "_prospective_stored_source_database_views", default={}
 )
+# The locations a reopened stored node was saved with, as saved, by the node's id
+# (a node compares by content): a relative root is anchored for reading
+# (``_with_local_root``) but saved again as given. Dropped with the node.
+_saved_locations: dict[int, dict[str, dict[str, Any]]] = {}
 _active_ownership_checks: ContextVar[frozenset[tuple[int, int]]] = ContextVar(
     "_active_stored_source_ownership_checks", default=frozenset()
 )
 
 
 @dataclass(frozen=True)
+class JobScope:
+    """Where a job's stored tables live: a location and the S3 endpoint serving it.
+
+    The two are separate fields, never joined into one text, so no location or
+    endpoint can be read as the other. ``endpoint`` is ``None`` for a local
+    location and for a cloud location on the default endpoint.
+    """
+
+    location: str
+    endpoint: str | None = None
+
+    def resolved(self) -> JobScope:
+        """Compare separately opened views, resolving storage aliases in memory.
+
+        A URI drops its trailing ``/`` and reads ``s3a://`` as ``s3://``, as the
+        store does; a local path is resolved, links followed.
+        """
+        location = self.location
+        if "://" in location:
+            location = location.rstrip("/")
+            if location.startswith("s3a://"):
+                location = "s3://" + location.removeprefix("s3a://")
+        else:
+            try:
+                location = str(Path(location).resolve())
+            except (OSError, RuntimeError):
+                pass
+        return JobScope(location, self.endpoint)
+
+    def may_be(self, other: JobScope) -> bool:
+        """Whether this scope can name the same store as ``other``.
+
+        Conservative, for the feedback, ownership and ancestry checks: the
+        locations are compared and the endpoints are not, since two endpoint
+        names can serve one bucket, so endpoint names alone never prove two
+        stores apart. Opening a store still requires its saved endpoint.
+        """
+        return self.resolved().location == other.resolved().location
+
+    def shareable(self) -> bool:
+        """Whether neither part carries a login, a query or a fragment."""
+        return _safe_location(self.location) and (
+            self.endpoint is None
+            or (_safe_location(self.endpoint) and "://" in self.endpoint)
+        )
+
+
+@dataclass(frozen=True)
 class StoredBindingDependency:
     """A producer job reached through named slots, with an optional slot it reads."""
 
-    scope: str
+    scope: JobScope
     label: str
     via: tuple[str, ...]
     slot: str | None = None
@@ -64,7 +118,8 @@ class StoredBindingDependency:
     def to_config(self) -> dict[str, Any]:
         """Keep this recorded dependency independent of the producer's graph."""
         return {
-            "scope": self.scope,
+            "scope": self.scope.location,
+            "endpoint": self.scope.endpoint,
             "node": self.label,
             "via": list(self.via),
             "slot": self.slot,
@@ -77,16 +132,6 @@ class StoredSourceUnavailableError(RuntimeError):
 
 class InvalidStoredNodeError(ValueError):
     """A stored node locator is malformed, with a reason safe to report."""
-
-
-def resolve_stored_job_scope(scope: str) -> str:
-    """Compare separately opened views, resolving storage aliases in memory."""
-    if "://" in scope:
-        return scope.rstrip("/")
-    try:
-        return str(Path(scope).resolve())
-    except (OSError, RuntimeError):
-        return scope
 
 
 def _safe_location(value: object) -> bool:
@@ -110,14 +155,34 @@ def _safe_location(value: object) -> bool:
 def _binding_dependencies(
     config: dict[str, Any],
 ) -> tuple[StoredBindingDependency, ...]:
-    """Read safe records and discard fields outside the saved dependency format."""
+    """Read the saved records, refusing one that cannot be shared.
+
+    A record is ancestry the feedback check needs, so it is never dropped: a
+    location or endpoint with a login or a query is refused, and so is the load
+    or save that holds it. The error never repeats either.
+
+    Raises:
+        InvalidStoredNodeError: If a scope cannot be shared.
+        ValueError: If a record is outside the saved dependency format.
+    """
     dependencies: list[StoredBindingDependency] = []
     for entry in config.get("binding_dependencies", ()):
-        scope, node, via, slot = (
-            entry[key] for key in ("scope", "node", "via", "slot")
+        location, endpoint, node, via, slot = (
+            entry[key] for key in ("scope", "endpoint", "node", "via", "slot")
         )
-        if not _safe_location(scope):
-            continue
+        if (
+            not isinstance(location, str)
+            or not location
+            or (endpoint is not None and not isinstance(endpoint, str))
+        ):
+            raise ValueError("Invalid saved stored-result binding dependency")
+        scope = JobScope(location, endpoint)
+        if not scope.shareable():
+            raise InvalidStoredNodeError(
+                "a stored-result dependency names a location or an S3 endpoint "
+                "with a login or a query, which cannot be saved; give the "
+                "store's credentials through the environment instead"
+            )
         if (
             not isinstance(node, str)
             or not isinstance(via, list)
@@ -168,12 +233,12 @@ def prospective_stored_source_database_views(
         _prospective_database_views.reset(token)
 
 
-def stored_job_scopes(job: PipelineJob) -> set[str]:
+def stored_job_scopes(job: PipelineJob) -> set[JobScope]:
     """Return the physical scopes of the receiving job's actual or prospective views."""
     return {scope for _, scope in _stored_job_nodes(job)}
 
 
-def _stored_job_nodes(job: PipelineJob) -> Iterator[tuple[StoredNode, str]]:
+def _stored_job_nodes(job: PipelineJob) -> Iterator[tuple[StoredNode, JobScope]]:
     """Pair receiving nodes with their actual or proposed pipeline locations."""
     pending = _prospective_database_views.get().get(id(job))
     prospective_ids: set[int] = set()
@@ -181,11 +246,11 @@ def _stored_job_nodes(job: PipelineJob) -> Iterator[tuple[StoredNode, str]]:
         prospective_ids = {id(node) for node in pending.nodes}
         for node in pending.nodes:
             if (scope := stored_node_job_scope(node, pending.database)) is not None:
-                yield node, resolve_stored_job_scope(scope)
+                yield node, scope.resolved()
         if pending.compiling:
             return
     yield from (
-        (node, resolve_stored_job_scope(scope))
+        (node, scope.resolved())
         for node in job._persistent_node_map.values()  # pyright: ignore[reportPrivateUsage]  # job-owned nodes
         if isinstance(node, (FunctionJobNode, OperatorJobNode))
         and id(node) not in prospective_ids
@@ -202,12 +267,12 @@ def job_owns_stored_node(job: PipelineJob, restored: StoredNode) -> bool:
     scope = stored_node_job_scope(restored)
     if scope is None:
         return False
-    scope = resolve_stored_job_scope(scope)
+    scope = scope.resolved()
     restored_run = restored.content_hash()
     restored_pipeline = restored.pipeline_hash()
     pending = _prospective_database_views.get().get(id(job))
     for node, node_scope in _stored_job_nodes(job):
-        if node_scope != scope or node.node_uri != restored.node_uri:
+        if not node_scope.may_be(scope) or node.node_uri != restored.node_uri:
             continue
         same_named_node = restored.job_name == job.name and node.label == restored.label
         # A slot captured directly over the restored source can change the pipeline
@@ -239,13 +304,11 @@ def job_owns_stored_node(job: PipelineJob, restored: StoredNode) -> bool:
 
 def stored_node_job_scope(
     node: StoredNode, database: ArrowDatabaseProtocol | None = None
-) -> str | None:
+) -> JobScope | None:
     """Return the configured job location addressed by a reader or producer."""
     if database is None:
         database = node._pipeline_database  # pyright: ignore[reportPrivateUsage]  # actual node table scope
-    if not isinstance(database, DeltaTableDatabase) or not _safe_location(
-        database.storage_location
-    ):
+    if not isinstance(database, DeltaTableDatabase):
         return None
     scope = (
         node.job_name or ()
@@ -255,18 +318,34 @@ def stored_node_job_scope(
     return _database_job_scope(database, scope)
 
 
-def _database_job_scope(database: DeltaTableDatabase, scope: tuple[str, ...]) -> str:
-    """Join a job namespace to the database location with the reader's path rules."""
+def _database_job_scope(
+    database: DeltaTableDatabase, scope: tuple[str, ...]
+) -> JobScope:
+    """Join a job namespace to the database location with the reader's path rules.
+
+    A cloud location keeps the S3 endpoint that serves it, when not the default
+    one, so the store is opened only there; the feedback checks compare the
+    location alone (``JobScope.may_be``).
+    """
     root = database.storage_location
     if "://" in root:
-        return database._get_table_uri(scope)  # pyright: ignore[reportPrivateUsage]  # use the same URI rules as the reader
-    return _local_job_scope(root, database.base_path + scope)
+        return JobScope(
+            database._get_table_uri(scope),  # pyright: ignore[reportPrivateUsage]  # use the same URI rules as the reader
+            database.s3_endpoint,
+        )
+    return JobScope(_local_job_scope(root, database.base_path + scope))
 
 
 def _local_job_scope(root: str, parts: tuple[str, ...]) -> str:
-    """Join path components to a local root as the reader does."""
+    """Join path components to a local root as the reader does.
+
+    A relative root is anchored first (``anchored_local_path``), so the scope
+    names one place from any working directory; an alias keeps its name.
+    """
+    from orcapod.core.sources.base import anchored_local_path
+
     return join(
-        root,
+        anchored_local_path(root),
         *(
             DeltaTableDatabase._sanitize_path_component(part)  # pyright: ignore[reportPrivateUsage]  # use the same path components as the reader
             for part in parts
@@ -274,20 +353,40 @@ def _local_job_scope(root: str, parts: tuple[str, ...]) -> str:
     )
 
 
-def _saved_job_scope(database: dict[str, Any], scope: tuple[str, ...]) -> str | None:
+def _saved_job_scope(
+    database: dict[str, Any], scope: tuple[str, ...]
+) -> JobScope | None:
     """Derive a job location from a saved Delta location without opening it.
 
     The same text ``_database_job_scope`` gives for the opened database: a cloud URI
-    joined as the reader joins it, a local path with the reader's components. A
+    joined as the reader joins it, with the saved S3 endpoint, a local path with
+    the reader's components. A
     ``file://`` URI needs the opened reader's local root and gives ``None``.
     """
     root = database["root_uri"]
     prefix = tuple(database.get("base_path") or ())
     if is_cloud_uri(root):
-        return root.rstrip("/") + "/" + "/".join(prefix + scope)
+        endpoint = database.get("endpoint")
+        return JobScope(
+            root.rstrip("/") + "/" + "/".join(prefix + scope),
+            endpoint if isinstance(endpoint, str) else None,
+        )
     if "://" in root:
         return None
-    return _local_job_scope(root, prefix + scope)
+    return JobScope(_local_job_scope(root, prefix + scope))
+
+
+def _located(database: DeltaTableDatabase) -> dict[str, Any]:
+    """The database's saved config with the S3 endpoint it reads, if any.
+
+    The endpoint is the store's identity, not a credential: a reader whose settings
+    select another endpoint is refused rather than reading the same bucket and path
+    on another store.
+    """
+    config = database.to_config()
+    if (endpoint := database.s3_endpoint) is not None:
+        config["endpoint"] = endpoint
+    return config
 
 
 def stored_node_config(
@@ -314,7 +413,7 @@ def stored_node_config(
     }
     saved: dict[str, Any] = {
         "job_name": list(node.job_name or ()),
-        "database": database.to_config(),
+        "database": _located(database),
         "node": descriptor,
     }
     if isinstance(node, FunctionJobNode):
@@ -325,7 +424,7 @@ def stored_node_config(
             return None
         result_config = result_reader.result_database.to_config()
         if result_config != database.at("_result").to_config():
-            saved["result_database"] = result_config
+            saved["result_database"] = _located(result_reader.result_database)
         # Descriptors name the unversioned result path. The reader appends the layout
         # and the data-function record revision, just as it does for a saved job.
         result_path = node._saved_view_result_path(  # pyright: ignore[reportPrivateUsage]  # same path as the stored reader
@@ -341,6 +440,8 @@ def stored_node_config(
         descriptor[FALL_THROUGH_TAGS_KEY] = list(node.declared_data_tags())
     else:
         descriptor["cache_mode"] = node.cache_mode.value
+    # A reopened node saves the locations it was loaded from, as given.
+    saved.update(deepcopy(_saved_locations.get(id(node), {})))
     if dependencies is None:
         dependencies = stored_binding_dependencies(node)
     if dependencies:
@@ -418,6 +519,12 @@ def stored_node_config_for_resave(config: dict[str, Any]) -> dict[str, Any] | No
             "root_uri": root,
             "base_path": list(prefix) if isinstance(prefix, list) else [],
         }
+        endpoint = database.get("endpoint")
+        if endpoint is not None:
+            # An endpoint with an embedded login cannot be shared, as a root cannot.
+            if not _safe_location(endpoint) or "://" not in endpoint:
+                return None
+            saved[key]["endpoint"] = endpoint
     descriptor = config["node"]
     _require_descriptor_fields(descriptor)
     node = {
@@ -446,7 +553,8 @@ def stored_node_config_for_resave(config: dict[str, Any]) -> dict[str, Any] | No
         }
     if (tables := descriptor.get("stored_tables")) is not None:
         node["stored_tables"] = {
-            key: list(tables[key]) for key in ("pipeline_path", "result_path")
+            key: _stored_table_path(tables[key])
+            for key in ("pipeline_path", "result_path")
         }
     saved["node"] = node
     saved["job_name"] = list(config["job_name"])
@@ -455,6 +563,19 @@ def stored_node_config_for_resave(config: dict[str, Any]) -> dict[str, Any] | No
             dependency.to_config() for dependency in _binding_dependencies(config)
         ]
     return saved
+
+
+def _stored_table_path(value: object) -> list[str]:
+    """A discovered table path: a nonempty list of nonempty strings."""
+    if (
+        not isinstance(value, list)
+        or not value
+        or not all(
+            isinstance(part, str) and part for part in cast("list[object]", value)
+        )
+    ):
+        raise InvalidStoredNodeError("invalid stored node table path")
+    return list(cast("list[str]", value))
 
 
 def check_saved_stored_node(config: object) -> None:
@@ -469,6 +590,23 @@ def check_saved_stored_node(config: object) -> None:
         raise InvalidStoredNodeError("invalid stored node descriptor") from None
 
 
+def _with_local_root(config: dict[str, Any]) -> dict[str, Any]:
+    """The config with a relative local root anchored where it is read from.
+
+    A relative root is resolved once, from the directory ``local_path_base`` gives
+    (a read-only view's load directory), else from the working directory, so a
+    later change of directory never moves it. A URI or an absolute path is kept.
+    The saved text is kept apart (``_saved_locations``) and saved again as given.
+    """
+    from orcapod.core.sources.base import is_uri, resolved_local_path
+
+    key = "root_uri" if "root_uri" in config else "base_path"
+    root = config.get(key)
+    if not isinstance(root, str) or is_uri(root) or os.path.isabs(root):
+        return config
+    return {**config, key: resolved_local_path(root)}
+
+
 def _open_database(
     config: dict[str, Any], db_registry: dict[str, Any] | None
 ) -> DeltaTableDatabase:
@@ -479,16 +617,22 @@ def _open_database(
         )
     try:
         database = resolve_database_from_config(
-            config, db_registry=db_registry, create_base_path=False
+            _with_local_root(config), db_registry=db_registry, create_base_path=False
         )
         assert isinstance(database, DeltaTableDatabase)
-        return database
     except Warning:
         raise
     except Exception as exc:
         raise StoredSourceUnavailableError(
             f"could not open the upstream database ({type(exc).__name__})"
         ) from None
+    if database.s3_endpoint != config.get("endpoint"):
+        # The same bucket and path on another store: never read it as the saved one.
+        raise StoredSourceUnavailableError(
+            "the reader's settings select another S3 endpoint than the upstream "
+            "store's; rebind the slot manually"
+        )
+    return database
 
 
 def _require_stored_table(
@@ -570,8 +714,6 @@ def saved_stored_node_dependencies(
         # An offline producer: its location is read from the locator alone.
         scope = _saved_job_scope(clean["database"], job_scope)
     else:
-        if not _safe_location(database.storage_location):
-            return _binding_dependencies(clean)
         scope = _database_job_scope(database, job_scope)
     if scope is None:
         return _binding_dependencies(clean)
@@ -606,6 +748,36 @@ def saved_source_dependencies(
             if isinstance(nested := current.get(key), dict)
         )
     return tuple(dependencies)
+
+
+PUBLISHED_OPERATOR_ROWS_REASON = (
+    "the source reads a job's stored operator rows, which a read-only view of a "
+    "publication does not expose"
+)
+
+
+def reads_stored_operator_rows(config: dict[str, Any]) -> bool:
+    """Whether a saved source config, or a source nested in it, reads operator rows.
+
+    A stored-result locator whose node is an operator, at any depth of the
+    nested source configs (``serialization.NESTED_SOURCE_CONFIG_KEYS``).
+    """
+    from orcapod.pipeline.serialization import NESTED_SOURCE_CONFIG_KEYS
+
+    pending = [config]
+    while pending:
+        current = pending.pop()
+        stored = current.get("stored_node")
+        if isinstance(stored, dict):
+            node = cast("dict[str, Any]", stored).get("node")
+            if isinstance(node, dict) and node.get("node_type") == "operator":
+                return True
+        pending.extend(
+            cast("dict[str, Any]", nested)
+            for key in NESTED_SOURCE_CONFIG_KEYS
+            if isinstance(nested := current.get(key), dict)
+        )
+    return False
 
 
 def resolve_stored_node(
@@ -652,5 +824,11 @@ def resolve_stored_node(
     else:
         raise ValueError("Unknown stored source node type")
     node.job_name = name or None
+    _saved_locations[id(node)] = {
+        key: deepcopy(config[key])
+        for key in ("database", "result_database")
+        if key in config
+    }
+    _ = finalize(node, _saved_locations.pop, id(node), None)
     _require_stored_table(database, _pipeline_path(node), "pipeline")
     return node, _binding_dependencies(config)
