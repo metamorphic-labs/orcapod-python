@@ -30,6 +30,7 @@ from orcapod.invocation import InvocationContext
 from orcapod.pipeline import Pipeline
 from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
 from orcapod.pipeline.observer import NoOpObserver
+from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.side_effects import SideEffectPod, SideEffectPodConfig
 from orcapod.sources import DictSource
 from orcapod.streams import ViewStatus
@@ -47,6 +48,17 @@ def _source() -> DictSource:
         tag_only_columns=True,
         source_id="s",
     )
+
+
+def test_live_side_effect_output_is_a_stream() -> None:
+    """A side-effect output satisfies the stream contract and retains its pod."""
+
+    def deliver(_ctx: InvocationContext, _x: int) -> None:
+        """Accept a row without delivering it anywhere."""
+
+    pod = SideEffectPod(deliver, ctx_arg_name="_ctx")
+    stream: StreamProtocol = pod(_source())
+    assert stream.producer is pod
 
 
 def _saved_job(root: pathlib.Path) -> tuple[PipelineJob, list[int], pathlib.Path]:
