@@ -1659,6 +1659,57 @@ def test_a_saved_scope_naming_a_credential_bearing_endpoint_is_dropped(
     assert [dependency.scope for dependency in read] == [clean]
 
 
+_SECRET_URL = "https://user:synthetic-endpoint-secret@store.invalid"
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        f"s3://bucket/root/job at {_SECRET_URL} at https://store.invalid",
+        f"/data/root/job at {_SECRET_URL}",
+        f"/data/root/job at {_SECRET_URL} at https://store.invalid",
+        "/data/a at b at https://store.invalid",
+    ],
+    ids=["smuggled-in-location", "local-root", "local-smuggled", "two-separators"],
+)
+def test_an_ambiguous_or_credential_bearing_saved_scope_is_dropped(
+    scope: str,
+) -> None:
+    """A saved scope with the endpoint separator more than once, or with a login in
+    any part, is dropped on read, also on resave, so the login is never saved
+    again; ordinary scopes are kept (CodeRabbit on PR 735)."""
+    from orcapod.pipeline.stored_source import (
+        _binding_dependencies,
+        stored_node_config_for_resave,
+    )
+
+    def entry(scope: str) -> dict[str, object]:
+        return {"scope": scope, "node": "double", "via": [], "slot": None}
+
+    kept = [
+        "s3://bucket/root/job at https://store.invalid",
+        "s3://bucket/root/job",
+        "/data/root/job",
+        "/data/my at home/job",
+    ]
+    config = {"binding_dependencies": [entry(scope), *map(entry, kept)]}
+    read = _binding_dependencies(config)
+    assert [dependency.scope for dependency in read] == kept
+
+    locator = {
+        "database": {"type": "delta_table", "root_uri": "/data/root", "base_path": []},
+        "job_name": ["job"],
+        "node": {},
+        **config,
+    }
+    with patch(
+        "orcapod.pipeline.stored_source._require_descriptor_fields", lambda _: None
+    ):
+        resaved = stored_node_config_for_resave(locator)
+    assert resaved is not None
+    assert "synthetic-endpoint-secret" not in json.dumps(resaved)
+
+
 def test_stored_locator_saves_the_s3_endpoint_but_no_credential(
     tmp_path: Path,
 ) -> None:
