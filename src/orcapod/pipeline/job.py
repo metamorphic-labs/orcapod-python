@@ -2442,7 +2442,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             staged._compiled_pipeline = None
 
         labels, added = staged._merge_template_graph(restored)
-        if not added and self._compiled:
+        if not added and self._compiled and not self._has_uncompiled_invocations:
             return labels
 
         destination_views = self._database_views(database, self._result_database)
@@ -2459,6 +2459,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             nodes=(node for node in nodes if id(node) not in existing_ids),
         )
 
+        staged_ids = {id(node) for node in nodes}
+        previous_nodes = self._persistent_node_map
         self._hash_graph = staged._hash_graph
         self._nodes = staged._nodes
         self._persistent_node_map = staged._persistent_node_map
@@ -2485,6 +2487,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._saved_run = None
         self._last_run_finished = False
         self._has_uncompiled_invocations = False
+        for node in previous_nodes.values():
+            if isinstance(node, SourceJobNode) and id(node) not in staged_ids:
+                node._set_binding_owner(None)  # pyright: ignore[reportPrivateUsage]  # detach replaced slots
         self._set_restored_node_owners()
         self._compiled = True
         return labels

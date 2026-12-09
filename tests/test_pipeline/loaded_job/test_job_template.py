@@ -11,7 +11,7 @@ import pyarrow as pa
 import pytest
 
 from orcapod import Pipeline, PipelineJob, function_pod
-from orcapod.core.nodes import SourceNode
+from orcapod.core.nodes import SourceJobNode, SourceNode
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.errors import InconsistentSourceError
 from orcapod.operators import Join, MergeJoin, SelectDataColumns, SemiJoin
@@ -679,6 +679,56 @@ def test_template_adds_beside_pending_steps(tmp_path: Path) -> None:
     _ = job.run()
     assert job.nodes["compute"].as_table()["z"].to_pylist() == [16]
     assert job.nodes["compute_2"].as_table()["y"].to_pylist() == [4]
+
+
+def test_template_installs_matching_pending_step(tmp_path: Path) -> None:
+    source = _csv(tmp_path / "source.csv", "rows", 3)
+    template = PipelineJob("publisher")
+    with template:
+        _ = double.pod(source, label="first")
+        _ = increment.pod(source, label="pending")
+    path = tmp_path / "template.json"
+    template.save(path)
+
+    job = PipelineJob("recipient", database=InMemoryArrowDatabase(), auto_compile=False)
+    with job:
+        _ = double.pod(source, label="first")
+    job.compile()
+    with job:
+        _ = increment.pod(source, label="pending")
+    assert "pending" not in job.nodes
+
+    labels = job.add_from_template(path)
+
+    assert labels["pending"] == "pending"
+    assert job.nodes[labels["pending"]].label == "pending"
+
+
+def test_template_detaches_source_slot_replaced_by_pending_capture(
+    tmp_path: Path,
+) -> None:
+    existing = _csv(tmp_path / "existing.csv", "existing", 3)
+    incoming = _csv(tmp_path / "incoming.csv", "incoming", 8)
+    path = _named_template(tmp_path, incoming)
+    job = PipelineJob("recipient", database=InMemoryArrowDatabase(), auto_compile=False)
+    with job:
+        _ = double.pod(existing, label="first")
+    job.compile()
+    previous = job.nodes["existing"]
+    assert isinstance(previous, SourceJobNode)
+    with job:
+        _ = increment.pod(existing, label="pending")
+    _ = job.add_from_template(path)
+    current = job.nodes["existing"]
+    assert isinstance(current, SourceJobNode)
+    assert current is not previous
+
+    previous.bound_source = None
+
+    assert previous.bound_source is None
+    assert current.bound_source is job.sources["existing"] is existing
+    current.bound_source = None
+    assert "existing" not in job.sources
 
 
 def test_template_refuses_mixing_raw_source_capture_and_named_slot(
