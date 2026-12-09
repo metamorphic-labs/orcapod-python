@@ -665,7 +665,7 @@ def check_head_size(n: int) -> None:
 
 
 def _column_names(columns: tuple[str | Collection[str], ...]) -> tuple[str, ...]:
-    """Normalize the positional names of ``drop_columns`` and ``select_columns``.
+    """Normalize positional column names for fluent stream operators.
 
     The names are given as one or more strings, or as one collection of strings
     that is the only positional argument.
@@ -930,15 +930,31 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         return None
 
     def join(
-        self, other_stream: StreamProtocol, *, label: str | None = None
+        self, *other_streams: StreamProtocol, label: str | None = None
     ) -> StreamBase:
-        """
-        Joins this stream with another stream, returning a new stream that contains
-        the combined data from both streams.
+        """Join this stream and one or more others on their shared tags.
+
+        A call such as ``first.join(second, third)`` builds one ``Join`` node.
+
+        Args:
+            *other_streams: At least one other stream to join with this one.
+            label: Optional node label for the pipeline graph.
+
+        Returns:
+            The joined stream.
         """
         from orcapod.core.operators import Join
 
-        return Join()(self, other_stream, label=label)
+        if not other_streams:
+            raise TypeError("join() requires at least one other stream")
+        if any(
+            not callable(getattr(stream, "pipeline_hash", None))
+            for stream in other_streams
+        ):
+            raise TypeError(
+                "join() takes streams positionally. Pass a label by keyword."
+            )
+        return Join()(self, *other_streams, label=label)
 
     def rejoin(
         self, *other_streams: StreamProtocol, label: str | None = None
@@ -1137,7 +1153,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
 
     def explode(
         self,
-        *columns: str,
+        *columns: str | Collection[str],
         index_tag: str | None = None,
         tag_from: str | None = None,
         label: str | None = None,
@@ -1148,7 +1164,8 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         or specify ``index_tag`` or ``tag_from`` to tag the output rows.
 
         Args:
-            *columns: List columns to expand. ``tag_from`` also selects its column.
+            *columns: Names of list columns to expand, as positional strings or
+                one collection. ``tag_from`` also selects its column.
             index_tag: Name of a new tag for the zero-based element position.
             tag_from: Existing list column to expand and use as a tag instead.
             label: Optional node label for the pipeline graph.
@@ -1158,14 +1175,14 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         """
         from orcapod.core.operators import Explode
 
-        return Explode(*columns, index_tag=index_tag, tag_from=tag_from)(
+        names = _column_names(columns) if columns else ()
+        return Explode(*names, index_tag=index_tag, tag_from=tag_from)(
             self, label=label
         )
 
     def group_by(
         self,
-        by: str | Collection[str],
-        *,
+        *by: str | Collection[str],
         label: str | None = None,
         member_order: str | Sequence[str] | None = None,
     ) -> StreamBase:
@@ -1179,7 +1196,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         ``orcapod.core.operators.GroupBy``.
 
         Args:
-            by: Tag column names to group on, or one name as a string.
+            *by: Tag column names to group on, as positional strings or one collection.
             label: Optional node label for the pipeline graph.
             member_order: ``None`` or ``"name"`` (the non-key tags in name
                 order), or a list of non-key tag names to order the members by
@@ -1190,7 +1207,9 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         """
         from orcapod.core.operators import GroupBy
 
-        return GroupBy(by=by, member_order=member_order)(self, label=label)
+        return GroupBy(by=_column_names(by), member_order=member_order)(
+            self, label=label
+        )
 
     def polars_filter(
         self,
@@ -1268,8 +1287,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
 
     def drop_nulls(
         self,
-        columns: str | Collection[str] | None = None,
-        *,
+        *columns: str | Collection[str],
         label: str | None = None,
     ) -> StreamBase:
         """Keep the rows where every named column is non-null; narrow those columns to ``T``.
@@ -1281,9 +1299,8 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         dropped. See ``orcapod.core.operators.DropNulls``.
 
         Args:
-            columns: One column name, a collection of names, or ``None`` (the
-                default) for every tag and data column. An empty collection
-                raises ``ValueError``.
+            *columns: Names to check, as positional strings or one collection.
+                Omit the names to check every tag and data column.
             label: Optional node label for the pipeline graph.
 
         Returns:
@@ -1291,7 +1308,8 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         """
         from orcapod.core.operators import DropNulls
 
-        return DropNulls(columns)(self, label=label)
+        names = _column_names(columns) if columns else None
+        return DropNulls(names)(self, label=label)
 
     def tag_by(
         self,
@@ -1375,55 +1393,71 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
 
     def select_tag_columns(
         self,
-        tag_columns: str | Collection[str],
-        *,
+        *tag_columns: str | Collection[str],
         strict: bool = True,
         label: str | None = None,
     ) -> StreamBase:
-        """
-        Select the specified tag columns from the stream. A ValueError is raised
-        if one or more specified tag columns do not exist in the stream unless strict = False.
+        """Keep the named tag columns.
+
+        Pass the names as positional strings or one collection. With
+        ``strict=False``, unknown tag column names are ignored.
         """
         from orcapod.core.operators import SelectTagColumns
 
-        return SelectTagColumns(tag_columns, strict=strict)(self, label=label)
+        return SelectTagColumns(_column_names(tag_columns), strict=strict)(
+            self, label=label
+        )
 
     def select_data_columns(
         self,
-        data_columns: str | Collection[str],
-        *,
+        *data_columns: str | Collection[str],
         strict: bool = True,
         label: str | None = None,
     ) -> StreamBase:
-        """
-        Select the specified data columns from the stream. A ValueError is raised
-        if one or more specified data columns do not exist in the stream unless strict = False.
+        """Keep the named data columns.
+
+        Pass the names as positional strings or one collection. With
+        ``strict=False``, unknown data column names are ignored.
         """
         from orcapod.core.operators import SelectDataColumns
 
-        return SelectDataColumns(data_columns, strict=strict)(self, label=label)
+        return SelectDataColumns(_column_names(data_columns), strict=strict)(
+            self, label=label
+        )
 
     def drop_tag_columns(
         self,
-        tag_columns: str | Collection[str],
-        *,
+        *tag_columns: str | Collection[str],
         strict: bool = True,
         label: str | None = None,
     ) -> StreamBase:
+        """Drop the named tag columns.
+
+        Pass the names as positional strings or one collection. With
+        ``strict=False``, unknown tag column names are ignored.
+        """
         from orcapod.core.operators import DropTagColumns
 
-        return DropTagColumns(tag_columns, strict=strict)(self, label=label)
+        return DropTagColumns(_column_names(tag_columns), strict=strict)(
+            self, label=label
+        )
 
     def drop_data_columns(
         self,
-        data_columns: str | Collection[str],
-        *,
+        *data_columns: str | Collection[str],
         strict: bool = True,
         label: str | None = None,
     ) -> StreamBase:
+        """Drop the named data columns.
+
+        Pass the names as positional strings or one collection. With
+        ``strict=False``, unknown data column names are ignored.
+        """
         from orcapod.core.operators import DropDataColumns
 
-        return DropDataColumns(data_columns, strict=strict)(self, label=label)
+        return DropDataColumns(_column_names(data_columns), strict=strict)(
+            self, label=label
+        )
 
     def drop_columns(
         self,

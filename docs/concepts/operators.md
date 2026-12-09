@@ -580,20 +580,19 @@ key that is a list of any kind, a fixed-size list included, is refused as list-v
 naming the tags to keep. A list-valued non-key tag orders the members element by element,
 nulls last at every depth.
 
-Streams also expose this as a fluent method. A single column may be given as a string, as
-for every operator that takes column names (a string is one name, never its characters):
+The fluent method accepts separate key names or one collection of keys.
 
 ```python
-grouped = source.group_by(["subject_id"])
-same = source.group_by("subject_id")
-assert same.content_hash() == grouped.content_hash()
+grouped = units.group_by("subject_id", "probe", member_order=["unit"])
+same = units.group_by(["probe", "subject_id"], member_order=["unit"])
+assert same.pipeline_hash() == grouped.pipeline_hash()
 ```
 
 ### Explode
 
 `Explode` expands parallel lists into one row per element. This API is provisional and
-likely to change. Select list columns by passing their names as positional arguments or
-use `tag_from` alone. Expand a list-valued tag or choose a new index tag or a list column
+likely to change. The fluent method accepts list-column names as positional arguments
+or as one collection. You can also use `tag_from` alone. Expand a list-valued tag or choose a new index tag or a list column
 whose elements will be the tag. Columns outside the expansion repeat unchanged on every
 output row.
 
@@ -614,6 +613,9 @@ samples = ArrowTableSource(
 )
 
 by_index = samples.explode("readings", "weights", index_tag="member")
+assert by_index.pipeline_hash() == samples.explode(
+    ["readings", "weights"], index_tag="member"
+).pipeline_hash()
 by_sample = samples.explode("readings", "weights", tag_from="sample")
 rows = by_index.as_table().select(["cohort", "member"]).to_pylist()
 print(sorted((row["cohort"], row["member"]) for row in rows))
@@ -1164,7 +1166,7 @@ one whose key is `str`: a null key matches nothing, so the joined key comes out 
 as a pod parameter typed `str`. The stream method is `drop_nulls`:
 
 ```python
-by_method = recordings.drop_nulls(["session", "start_ms"])
+by_method = recordings.drop_nulls("session", "start_ms")
 by_operator = DropNulls(["start_ms", "session"])(recordings)
 print(by_method.pipeline_hash() == by_operator.pipeline_hash())
 # True
@@ -1500,10 +1502,38 @@ for tag, data in adults:
 # {'subject_id': 'mouse_01'} -> {'weight': 25.3, 'age': 12}
 ```
 
-`join` takes one other stream. To join three streams, chain two calls, as in
-`first.join(second).join(third)`. Pass optional operator settings such as `label`
-and `strict` by keyword. For methods that take a collection of columns, pass the
-names together, as in `stream.select_data_columns(["age", "weight"], strict=True)`.
+`join` takes one or more other streams and creates a single join node.
+`semi_join` takes exactly one other stream. Pass settings such as `label` and
+`strict` by keyword.
+
+```python
+heights = DictSource(
+    data=[
+        {"subject_id": "mouse_01", "height": 8.1},
+        {"subject_id": "mouse_02", "height": 7.5},
+    ],
+    tag_columns=["subject_id"],
+    tag_only_columns=True,
+)
+profiles = subjects.join(measurements, heights, label="profiles")
+assert profiles.as_table().num_rows == 2
+assert profiles.pipeline_hash() == Join()(subjects, measurements, heights).pipeline_hash()
+```
+
+Pass column names as separate strings or as one collection. A single collection
+must be nonempty and be the only positional argument.
+
+```python
+sizes = profiles.select_data_columns("height", "weight", strict=True)
+assert set(sizes.keys()[1]) == {"height", "weight"}
+ages = profiles.drop_data_columns("height", "weight")
+assert ages.keys()[1] == ("age",)
+
+selected_tags = units.select_tag_columns("subject_id", "probe")
+assert set(selected_tags.keys()[0]) == {"subject_id", "probe"}
+by_subject = units.drop_tag_columns("unit", "probe")
+assert by_subject.keys()[0] == ("subject_id",)
+```
 
 !!! note
     The fluent `map_tags`, `map_data` and `map_columns` methods and the `MapTags`, `MapData`
