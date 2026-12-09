@@ -14,6 +14,7 @@ Provisional, outside the 0.4.0 freeze. Writing (a writable database with a catal
 
 from __future__ import annotations
 
+import copy
 import os
 import re
 from collections.abc import Iterator, Mapping
@@ -115,6 +116,7 @@ class SpiralDBArborConnector:
 
     def service_address(self) -> str:
         """Return the address of the service this connector reads."""
+        self._require_open()
         return service_address(self._client)
 
     @contextmanager
@@ -124,7 +126,13 @@ class SpiralDBArborConnector:
         Args:
             doing: What the call does (``"read"``, ``"count the rows of"``).
             table_name: The table it does it to.
+
+        Raises:
+            RuntimeError: If the connector is closed, or this is another process than the
+                one that made it (an SDK client inherited by a fork hangs): checked before
+                every call, also one a table handle makes after its lookup.
         """
+        self._require_open()
         with service_call(f"{doing} {self.describe(table_name)}", self._health):
             yield
 
@@ -163,11 +171,13 @@ class SpiralDBArborConnector:
         return SpiralDBArborTable(self, table, table_name)
 
     def share_client(self) -> SpiralDBArborConnector:
-        """Return an independently closable connector of the same project and client."""
+        """Return an independently closable connector of the same project and client.
+
+        A copy of this connector: the same SDK client and health record, with no sign-in
+        or client lookup again (a changed environment cannot give it another client).
+        """
         self._require_open()
-        return SpiralDBArborConnector(
-            self._project_id, prefix=self._prefix, overrides=self._overrides
-        )
+        return copy.copy(self)
 
     def to_config(self) -> dict[str, Any]:  # pyright: ignore[reportExplicitAny]  # a JSON object
         """Return what rebuilds this connector: no credential, the service address only
@@ -207,9 +217,13 @@ class SpiralDBArborConnector:
         )
 
     def close(self) -> None:
-        """Release this connector's hold on the shared client; other connectors keep it."""
-        self._closed = True
-        self._shared = None
+        """Release this connector's SDK client; other connectors keep it. Idempotent."""
+        if not self._closed:
+            self._closed = True
+            # spiral-sdk's client has no close method. Drop the owning references: the
+            # client goes with the last connector that uses it.
+            del self._client
+            del self._shared
 
     def __enter__(self) -> SpiralDBArborConnector:
         return self

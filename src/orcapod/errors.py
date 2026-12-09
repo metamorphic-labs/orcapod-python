@@ -739,8 +739,12 @@ class TableSchemaError(ValueError):
         super().__init__(_in_table(f"table schema: {reason}", table))
 
 
-class SpiralDBArborTableNotFoundError(LookupError):
-    """No arbor table of that name is bound at the head of ``main`` (ITL-1904)."""
+class SpiralDBArborTableNotFoundError(ValueError):
+    """No arbor table of that name is bound at the head of ``main`` (ITL-1904).
+
+    A ``ValueError``, as the keyed backend's missing table is: a source holds the refusal
+    of a table that is gone, and every read refuses with it until a check finds it again.
+    """
 
 
 class SpiralDBArborSchemaError(ValueError):

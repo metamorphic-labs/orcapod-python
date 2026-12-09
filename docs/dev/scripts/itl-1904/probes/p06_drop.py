@@ -1,7 +1,16 @@
 """Probe 6: what drop does; whether old versions stay readable; re-create at a dropped name."""
 
 import pyarrow as pa
-from common import client, create, project, PROJECT, record_created, stamp, try_  # pyright: ignore[reportImplicitRelativeImport]  # a sibling script
+from common import (  # pyright: ignore[reportImplicitRelativeImport]  # a sibling script
+    client,
+    create,
+    project,
+    PROJECT,
+    record_created,
+    record_intended,
+    stamp,
+    try_,
+)
 
 c = client()
 p = project(c)
@@ -76,6 +85,11 @@ if not isinstance(r, Exception):
         "same as dropped?",
         r[0].resource_id == t1.resource_id,
     )
+else:
+    # The cases below need a table: give them their own fixture.
+    name = f"{base}_fixture"
+    create(c, name, d(7))
+    print("   re-creation failed: the cases below use", name)
 # Two changes of one table in one commit, and many tables in one commit
 head = p.branch("main")
 cm = head.commit("multi")
@@ -103,6 +117,7 @@ cm = head.commit("run")
 names = [f"{base}_run_{i}" for i in range(5)]
 for n in names:
     cm.create_table(n, p.write_table(d(1)))
+    record_intended(n)
 cm.update_table(head.table(name).append(d(11)))
 r = try_(
     "one commit creating 5 tables and appending to a 6th",
@@ -112,7 +127,8 @@ if not isinstance(r, Exception):
     for n in names:
         record_created(n)
 # commit log: what history keeps
-try_(
+record_intended(name + "_renamed", "rename of " + name)
+renamed = try_(
     "rename the table",
     lambda: (
         lambda head: (
@@ -123,7 +139,8 @@ try_(
         )(head.commit("rename"))
     )(p.branch("main")),
 )
-record_created(name + "_renamed", "rename of " + name)
+if not isinstance(renamed, Exception):
+    record_created(name + "_renamed", "rename of " + name)
 try_("old name after rename", lambda: p.branch("main").table(name).version_id)
 try_(
     "new name after rename",

@@ -1,5 +1,6 @@
-"""Drop, in one commit, every table this run's ledger names that still resolves at main; then
-report every arbor_study_* name left at the project root (dropping none it did not create)."""
+"""Drop, in one commit, every table this run's ledger recorded whose resource is still bound at
+its name at main; list a recorded name bound to another resource (or recorded without an id)
+for a manual check; then report every arbor_study_* name left at the project root."""
 
 import json
 
@@ -36,21 +37,33 @@ def root_names(head):
             return out
 
 
-ledger = (
-    {
-        json.loads(line)["path"]
-        for line in LEDGER.read_text().splitlines()
-        if line.strip()
-    }
+entries = (
+    [json.loads(line) for line in LEDGER.read_text().splitlines() if line.strip()]
     if LEDGER.exists()
-    else set()
+    else []
 )
+# Each name with the resource ids this run recorded for it (an intent has none).
+recorded: dict[str, set[str]] = {}
+for entry in entries:
+    ids = recorded.setdefault(entry["path"], set())
+    if entry.get("resource_id"):
+        ids.add(entry["resource_id"])
 head = p.branch("main")
-present = dict(root_names(head))
-ours = sorted(n for n in ledger if n in present)
-print(f"ledger names: {len(ledger)}; present at main ({head.commit_id}): {len(ours)}")
+present = {n: str(rid) for n, rid in root_names(head)}
+# Ours only when the resource bound at the name now is one this run recorded: a name
+# taken by another table since is never dropped.
+ours = sorted(n for n, ids in recorded.items() if present.get(n) in ids)
+unproven = sorted(n for n, ids in recorded.items() if n in present and n not in ours)
+print(f"ledger names: {len(recorded)}; ours at main ({head.commit_id}): {len(ours)}")
 for n in ours:
     print("  ", n, present[n])
+for n in unproven:
+    print(
+        "   NOT dropped (no recorded id matches; check by hand):",
+        n,
+        present[n],
+        sorted(recorded[n]),
+    )
 if ours:
     cm = head.commit("arbor probes: drop this run's tables")
     for n in ours:

@@ -7,7 +7,7 @@ import time
 import pyarrow as pa
 import spiral  # pyright: ignore[reportMissingImports]  # a probe script; spiral is an optional extra
 from spiral import add_bloom_filter  # pyright: ignore[reportMissingImports]  # a probe script; spiral is an optional extra
-from common import client, create, project, record_created, stamp, try_  # pyright: ignore[reportImplicitRelativeImport]  # a sibling script
+from common import client, create, project, record_created, record_intended, stamp, try_  # pyright: ignore[reportImplicitRelativeImport]  # a sibling script
 
 c = client()
 p = project(c)
@@ -174,6 +174,7 @@ if len(sys.argv) > 1:
     head = p.branch("main")
     cm = head.commit("bloom create")
     cm.create_table(name, first)
+    record_intended(name, "bloom")
     cm.publish()
     record_created(name, "bloom")
     print(f"  create with bloom filter: {time.perf_counter() - t0:.3f} s")

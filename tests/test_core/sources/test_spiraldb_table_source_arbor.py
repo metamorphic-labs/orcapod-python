@@ -278,6 +278,24 @@ class TestVersions:
             with pytest.raises(ValueError, match="dropped and created again"):
                 source.as_table()
 
+    # CodeRabbit on #741: a table dropped (not created again) is a held refusal, as for a
+    # keyed table; reads must not go on scanning the pinned version.
+    def test_a_dropped_table_is_refused_by_the_check_and_every_later_read(
+        self, store: fake.FakeArborStore
+    ) -> None:
+        with _source() as source:
+            store.drop(PROJECT, "sessions")
+            with pytest.raises(ValueError, match="'sessions'"):
+                source.check_for_new_data()
+            with pytest.raises(ValueError, match="'sessions'"):
+                source.as_table()
+            with pytest.raises(ValueError, match="'sessions'"):
+                source.head(2)
+            store.create(PROJECT, "sessions", _rows())
+            # Another table now: refused again, for that reason.
+            with pytest.raises(ValueError, match="dropped and created again"):
+                source.check_for_new_data()
+
     def test_changed_columns_are_refused_by_the_check(
         self, store: fake.FakeArborStore
     ) -> None:

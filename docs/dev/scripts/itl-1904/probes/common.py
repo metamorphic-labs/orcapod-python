@@ -34,9 +34,36 @@ def stamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
-def record_created(path: str, note: str = "") -> None:
+def _append_to_ledger(entry: dict[str, Any]) -> None:
+    # The folder may not exist in a fresh checkout: make it before the first entry, which
+    # comes before the first remote write (``record_intended``).
+    LEDGER.parent.mkdir(parents=True, exist_ok=True)
     with LEDGER.open("a") as f:
-        f.write(json.dumps({"path": path, "at": stamp(), "note": note}) + "\n")
+        f.write(json.dumps(entry) + "\n")
+
+
+def record_intended(path: str, note: str = "") -> None:
+    """Record, before publishing, a table this run is about to create (no resource id yet).
+
+    If the run stops between publishing and ``record_created``, cleanup sees the name and
+    lists it for manual review: it cannot prove the table is this run's without an id.
+    """
+    _append_to_ledger({"path": path, "at": stamp(), "note": note, "intended": True})
+
+
+def record_created(path: str, note: str = "") -> None:
+    """Record a table this run created, with its resource id as bound at main now.
+
+    Cleanup drops a table only when the resource bound at its name has an id recorded here,
+    so a name taken by another table since is never dropped.
+    """
+    try:
+        resource_id = str(project(client()).branch("main").table(path).resource_id)
+    except Exception:  # noqa: BLE001  # not bound (a failed publish): recorded without id
+        resource_id = None
+    _append_to_ledger(
+        {"path": path, "at": stamp(), "note": note, "resource_id": resource_id}
+    )
 
 
 def try_(label: str, fn: Callable[[], Any]) -> Any:
@@ -63,6 +90,7 @@ def create(c, path: str, data, note: str = ""):
     head = p.branch("main")
     cm = head.commit(f"arbor study: create {path}")
     cm.create_table(path, t)
+    record_intended(path, note)
     new_head = cm.publish()
     record_created(path, note)
     return new_head.table(path), new_head

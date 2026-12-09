@@ -1,5 +1,6 @@
 """Probe 7: a null in a non-null field; Arrow extension types; two separate writer processes."""
 
+import os
 import subprocess
 import sys
 import time
@@ -95,23 +96,41 @@ if not isinstance(r, Exception):
     print("   read schema:", r[0].to_arrow().schema)
 pa.unregister_extension_type("orcapod.study_ext")
 
+WRITER_WAIT_S = 300
+
+
+def run_writers(pairs: list[tuple[int, str]], go: str) -> None:
+    """Start one writer process per (value, table), release them together, and print what
+    each did; a writer still running after WRITER_WAIT_S is killed, and every child is
+    reaped and the marker removed whatever fails."""
+    procs = [
+        subprocess.Popen(
+            [sys.executable, __file__, "writer", nm, str(val), go],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        for val, nm in pairs
+    ]
+    try:
+        time.sleep(12)
+        open(go, "w").close()
+        for pr in procs:
+            print(pr.communicate(timeout=WRITER_WAIT_S)[0].strip())
+    finally:
+        for pr in procs:
+            if pr.poll() is None:
+                pr.kill()
+                print(f"writer {pr.pid} killed after {WRITER_WAIT_S} s")
+            pr.wait()
+        if os.path.exists(go):
+            os.remove(go)
+
+
 print("== two separate processes, same table, publish at once")
 name = f"{base}_procs"
 create(c, name, pa.table({"v": pa.array([0], pa.int32())}))
 go = str(LEDGER.parent / f".go_{S}")
-procs = [
-    subprocess.Popen(
-        [sys.executable, __file__, "writer", name, str(i), go],
-        stdout=subprocess.PIPE,
-        text=True,
-    )
-    for i in (1, 2)
-]
-time.sleep(12)
-open(go, "w").close()
-for pr in procs:
-    print(pr.communicate()[0].strip())
-__import__("os").remove(go)
+run_writers([(1, name), (2, name)], go)
 print(
     "rows:",
     sorted(
@@ -121,16 +140,4 @@ print(
 print("== two separate processes, different tables")
 n2 = f"{base}_procs2"
 create(c, n2, pa.table({"v": pa.array([0], pa.int32())}))
-procs = [
-    subprocess.Popen(
-        [sys.executable, __file__, "writer", nm, str(i), go],
-        stdout=subprocess.PIPE,
-        text=True,
-    )
-    for i, nm in ((3, name), (4, n2))
-]
-time.sleep(12)
-open(go, "w").close()
-for pr in procs:
-    print(pr.communicate()[0].strip())
-__import__("os").remove(go)
+run_writers([(3, name), (4, n2)], go)

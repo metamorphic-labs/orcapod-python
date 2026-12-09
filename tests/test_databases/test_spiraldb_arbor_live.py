@@ -204,3 +204,22 @@ def test_a_source_reads_restricts_and_follows_new_versions(
         assert source.as_table().num_rows == 4
         assert source.check_for_new_data() is True
         assert source.as_table().num_rows == 5
+
+
+# CodeRabbit on #741 (the probe compared types only): nanoseconds read back exactly.
+def test_nanosecond_timestamps_read_back_to_the_nanosecond(
+    create: Create, connector: SpiralDBArborConnector
+) -> None:
+    counts = [1_765_238_400_123_456_789, -1, 999]  # each with a sub-microsecond part
+    rows = pa.table(
+        {
+            "k": pa.array(["a", "b", "c"], pa.large_string()),
+            "t": pa.array(counts, pa.timestamp("ns")),
+            "z": pa.array(counts, pa.timestamp("ns", tz="UTC")),
+        }
+    )
+    name = create(rows)
+    read = _read(connector, name)
+    for column in ("t", "z"):
+        assert read.schema.field(column).type == rows.schema.field(column).type
+        assert read.column(column).cast(pa.int64()).to_pylist() == counts

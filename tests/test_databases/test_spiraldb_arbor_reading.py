@@ -332,6 +332,62 @@ class TestConnector:
         made.close()
         with pytest.raises(RuntimeError, match="closed"):
             made.lookup_table("t")
+        made.close()  # closing again is a no-op
+
+    # CodeRabbit on #741: a handle looked up before its connector closed (or before a
+    # fork) must not call the SDK through it.
+    def test_a_handle_of_a_closed_connector_reads_and_counts_nothing(
+        self, store: fake.FakeArborStore
+    ) -> None:
+        store.create(PROJECT, "t", _rows())
+        made = SpiralDBArborConnector(PROJECT)
+        table = made.lookup_table("t")
+        made.close()
+        with pytest.raises(RuntimeError, match="closed"):
+            list(table.scan_batches())
+        with pytest.raises(RuntimeError, match="closed"):
+            table.count_rows()
+        with pytest.raises(RuntimeError, match="closed"):
+            made.service_address()
+
+    def test_a_handle_in_another_process_reads_and_counts_nothing(
+        self, store: fake.FakeArborStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store.create(PROJECT, "t", _rows())
+        with SpiralDBArborConnector(PROJECT) as made:
+            table = made.lookup_table("t")
+            # As a forked child sees it: another pid than the connector was made in.
+            monkeypatch.setattr(made, "_pid", made._pid + 1)  # pyright: ignore[reportPrivateUsage]  # the fork check
+            with pytest.raises(RuntimeError, match="process"):
+                list(table.scan_batches())
+            with pytest.raises(RuntimeError, match="process"):
+                table.count_rows()
+
+    # CodeRabbit on #741: a shared connector keeps the original's client, and close()
+    # releases the client reference.
+    def test_share_client_keeps_the_client_without_signing_in_again(
+        self, store: fake.FakeArborStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store.create(PROJECT, "t", _rows())
+        made = SpiralDBArborConnector(PROJECT, prefix="job-1")
+        table = made.lookup_table("t")
+
+        def refuse(overrides: object) -> object:
+            raise AssertionError("share_client looked a client up again")
+
+        monkeypatch.setattr(
+            "orcapod.databases.spiraldb_arbor.connector.client_for", refuse
+        )
+        shared = made.share_client()
+        assert shared._client is made._client  # pyright: ignore[reportPrivateUsage]  # the shared client
+        assert shared.to_config() == made.to_config()
+        copy = table.with_connector(shared)
+        made.close()
+        assert not hasattr(made, "_client")
+        assert copy.count_rows() == 5  # the copy still reads through its own connector
+        shared.close()
+        with pytest.raises(RuntimeError, match="closed"):
+            list(copy.scan_batches())
 
 
 # ----------------------------------------------------------------------------- table
