@@ -35,6 +35,7 @@ import orcapod
 from orcapod import PipelineJob, function_pod
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.errors import (
+    InconsistentSourceError,
     RestrictedAggregationWarning,
     RowFailuresWarning,
     SourceCheckFailedWarning,
@@ -245,6 +246,57 @@ def _restricted_job() -> PipelineJob:
         _ = events.group_by(["subject_id"], label="by_subject")
         _ = trials.batch(2, label="pairs")
     return job
+
+
+@pytest.mark.parametrize("selection", ["where", "limit", "asof", "max_rows"])
+def test_unavailable_source_restore_requires_saved_row_selection(
+    spiral: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    selection: str,
+) -> None:
+    """Only the original selection can establish an unavailable slot's binding."""
+    selection_options: dict[str, Any] = {
+        "where": {"subject_id": "m1"},
+        "limit": 1,
+        "asof": 1,
+        "max_rows": 20,
+    }
+    options = {selection: selection_options[selection]}
+
+    def source(**kwargs: Any) -> SpiralDBTableSource:
+        return SpiralDBTableSource(
+            _PROJECT, "event", source_id="events", tag_only_columns=True, **kwargs
+        )
+
+    captured = source(**options)
+    replacement = source()
+    assert replacement.source_id == captured.source_id
+    assert replacement.content_hash() == captured.content_hash()
+    database = InMemoryArrowDatabase()
+    with PipelineJob("view", database) as original:
+        _ = captured.group_by(["subject_id"], label="by_subject")
+    path = tmp_path / "view.json"
+    original.save(path)
+    monkeypatch.setattr(
+        "orcapod.pipeline.serialization.resolve_source_from_config", lambda _: None
+    )
+    restored = PipelineJob.load(path, database)
+    assert set(restored.unbound_sources) == {"events"}
+
+    for job in (original, restored):
+        job.bind(sources={"events": replacement})
+        with (
+            job,
+            pytest.raises(InconsistentSourceError, match="not as captured.*events"),
+        ):
+            _ = job.by_subject.batch(2, label="extension")
+
+    restored.bind(sources={"events": source(**options)})
+    with restored:
+        _ = restored.by_subject.batch(2, label="extension")
+    _ = restored.run()
+    assert restored.extension.as_table().num_rows > 0
 
 
 def _unchecked_job() -> PipelineJob:

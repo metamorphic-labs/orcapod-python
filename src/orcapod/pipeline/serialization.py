@@ -11,7 +11,7 @@ import re
 import types
 import typing
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Mapping
 from enum import Enum
 from functools import partial
 from operator import attrgetter
@@ -35,6 +35,7 @@ from orcapod.logical_types.identifier import (
     arrow_type_identifier,
     require_readable,
 )
+from orcapod.protocols.core_protocols.sources import SourceProtocol
 from orcapod.semantic_types._schema_conversion import arrow_schema_for_types
 from orcapod.types import Schema
 from orcapod.types.argument_groups import SymmetricGroup
@@ -45,6 +46,7 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
     from orcapod.contexts import DataContext
+    from orcapod.core.sources.base import RootSource
     from orcapod.logical_types.protocols import (
         LogicalTypeProtocol,
         TypeConverterProtocol,
@@ -2751,6 +2753,57 @@ def uncached_source_config(config: dict[str, Any]) -> dict[str, Any]:
         else value
         for key, value in config.items()
     }
+
+
+def _matches_saved_source_kinds(
+    source: SourceProtocol, config: Mapping[str, object]
+) -> bool:
+    """Compare the source kinds at every level of the saved cache wrappers."""
+    from orcapod.core.sources.cached_source import CachedSource
+
+    source_type = config.get("source_type")
+    if not isinstance(source_type, str) or source_type != getattr(
+        source, "SOURCE_KIND", None
+    ):
+        return False
+    if not isinstance(source, CachedSource):
+        return source_type != CachedSource.SOURCE_KIND
+    inner = config.get("inner_source")
+    return isinstance(inner, dict) and _matches_saved_source_kinds(
+        source.cached_source, cast("Mapping[str, object]", inner)
+    )
+
+
+def matches_saved_source_binding(source: RootSource, config: dict[str, Any]) -> bool:
+    """Check the saved source kinds, identity, and row selection before restoration."""
+    if not isinstance(source, SourceProtocol) or not _matches_saved_source_kinds(
+        source, config
+    ):
+        return False
+    identities = dict(saved_source_identifiers(config))
+    if source.source_id != identities.get(
+        "source_id"
+    ) or source.content_hash().to_string() != identities.get("content_hash"):
+        return False
+    try:
+        live_config = source.to_config()
+    except (ValueError, NotImplementedError):
+        return False
+    return _saved_row_selection(config) == _saved_row_selection(live_config)
+
+
+def _saved_row_selection(config: dict[str, Any]) -> dict[str, Any]:
+    """Extract saved settings that affect the rows returned under one identity."""
+    selection = {
+        field: config[field]
+        for field in ("where", "limit", "asof", "max_rows")
+        if field in config
+    }
+    for key in NESTED_SOURCE_CONFIG_KEYS:
+        nested = config.get(key)
+        if isinstance(nested, dict) and (fields := _saved_row_selection(nested)):
+            selection[key] = fields
+    return selection
 
 
 def warn_saved_tags_as_data(config: dict[str, Any]) -> None:
