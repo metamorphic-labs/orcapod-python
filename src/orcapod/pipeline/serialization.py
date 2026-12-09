@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
+import importlib
 import json as _json
 import logging
 import re
+import types
+import typing
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable
 from enum import Enum
 from functools import partial
+from operator import attrgetter
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
 from orcapod.logical_types.canonical_form import (
@@ -26,11 +31,14 @@ from orcapod.logical_types.identifier import (
 from orcapod.semantic_types._schema_conversion import arrow_schema_for_types
 from orcapod.types import Schema
 from orcapod.types.argument_groups import SymmetricGroup
+from orcapod.utils.canonical_type_names import canonical_module_name
 from orcapod.utils.schema_utils import ReservedColumnNameError, require_names_not_system
 
 if TYPE_CHECKING:
     import pyarrow as pa
 
+    from orcapod.contexts import DataContext
+    from orcapod.protocols.core_protocols import FunctionPodProtocol
     from orcapod.pipeline.composite_observer import CompositeObserver
     from orcapod.pipeline.logging_observer import LoggingObserver
     from orcapod.pipeline.status_observer import StatusObserver
@@ -842,10 +850,98 @@ def resolve_operator_from_config(config: dict[str, Any]) -> Any:
     return cls.from_config(config)
 
 
+def saved_function_name(descriptor: dict[str, Any]) -> str:
+    """Return the qualified callable name recorded for a function node."""
+    config = descriptor.get("function_config", {}).get("data_function", {})
+    details = config.get("config", config)
+    if "function_name" in details and (module := details.get("module_path")):
+        if callable_name := details.get("callable_name"):
+            return f"{module}.{callable_name}"
+    uri = descriptor.get("node_uri") or ("<unknown>",)
+    return uri[0]
+
+
+def resolve_saved_function_pod(descriptor: dict[str, Any]) -> FunctionPodProtocol:
+    """Rebuild the function pod using its saved configuration and imported callable."""
+    from orcapod.contexts import resolve_saved_context
+    from orcapod.core.function_pod import FallThroughPod, FunctionPod
+
+    if not (config := descriptor.get("function_config")):
+        raise ValueError("no function configuration was saved")
+    data_context = resolve_saved_context(descriptor.get("data_context_key"))
+    if FALL_THROUGH_TAGS_KEY in config:
+        return FallThroughPod.from_config(config, data_context=data_context)
+    return FunctionPod.from_config(config, data_context=data_context)
+
+
+def serialize_function_annotation(annotation: object) -> dict[str, Any]:
+    """Save a Python schema override without widening it to its Arrow storage type."""
+    if annotation is type(None):
+        return {"kind": "none_type"}
+    if annotation is Ellipsis:
+        return {"kind": "ellipsis"}
+    if isinstance(annotation, type):
+        return {
+            "kind": "type",
+            "module": canonical_module_name(annotation),
+            "qualname": annotation.__qualname__,
+        }
+
+    origin = typing.get_origin(annotation)
+    args = typing.get_args(annotation)
+    if origin is typing.Literal:
+        return {"kind": "literal", "values": repr(args)}
+    if origin is types.UnionType or origin is typing.Union:
+        return {
+            "kind": "union",
+            "args": [serialize_function_annotation(arg) for arg in args],
+        }
+    if isinstance(origin, type):
+        return {
+            "kind": "generic",
+            "origin": serialize_function_annotation(origin),
+            "alias": getattr(annotation, "_name", None),
+            "args": [serialize_function_annotation(arg) for arg in args],
+        }
+    return {"kind": "unavailable", "annotation": str(annotation)}
+
+
+def restore_function_annotation(config: dict[str, Any]) -> Any:
+    """Restore a declared type from its saved Python schema override."""
+    kind = config["kind"]
+    if kind == "none_type":
+        return type(None)
+    if kind == "ellipsis":
+        return Ellipsis
+    if kind == "type":
+        resolved = attrgetter(config["qualname"])(
+            importlib.import_module(config["module"])
+        )
+        if isinstance(resolved, type):
+            return resolved
+        raise TypeError(f"The saved schema type {config['qualname']!r} is not a type.")
+    if kind == "literal":
+        return typing.Literal[ast.literal_eval(config["values"])]
+    if kind == "union":
+        return typing.Union[
+            tuple(restore_function_annotation(arg) for arg in config["args"])
+        ]
+    if kind == "generic":
+        origin = restore_function_annotation(config["origin"])
+        args = tuple(restore_function_annotation(arg) for arg in config["args"])
+        if name := config.get("alias"):
+            alias = getattr(typing, name)
+            if typing.get_origin(alias) is origin:
+                return alias[args]
+        return types.GenericAlias(origin, args)
+    raise ValueError(f"Cannot restore saved schema type {config.get('annotation')!r}.")
+
+
 def resolve_data_function_from_config(
     config: dict[str, Any],
     *,
     fallback_to_proxy: bool = False,
+    data_context: DataContext | None = None,
 ) -> Any:
     """Reconstruct a data function from a config dict.
 
@@ -855,6 +951,7 @@ def resolve_data_function_from_config(
         fallback_to_proxy: If ``True`` and reconstruction fails (unknown type,
             ``ImportError``, ``AttributeError``, etc.), return a
             ``DataFunctionProxy`` instead of raising.
+        data_context: The saved context for a Python data function.
 
     Returns:
         A new data function instance constructed from the config, or a
@@ -865,6 +962,8 @@ def resolve_data_function_from_config(
         ValueError: If the type ID is missing or unknown and
             *fallback_to_proxy* is ``False``.
     """
+    from orcapod.core.data_function import PythonDataFunction
+
     _ensure_registries()
     type_id = config.get("data_function_type_id")
     if type_id not in DATA_FUNCTION_REGISTRY:
@@ -878,6 +977,8 @@ def resolve_data_function_from_config(
         )
     cls = DATA_FUNCTION_REGISTRY[type_id]
     try:
+        if cls is PythonDataFunction:
+            return cls.from_config(config, data_context=data_context)
         return cls.from_config(config)
     except (ImportError, ModuleNotFoundError, AttributeError) as exc:
         if fallback_to_proxy:

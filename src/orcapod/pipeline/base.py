@@ -1260,7 +1260,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             )
 
         source_node_cls = self.source_node_class
-        fn_node_cls = self.function_node_class
+        fn_node_cls = cast("type[FunctionNodeBase]", self.function_node_class)
         source_streams: dict[str, Any] = {}
         # Map node_hash (from _persistent_node_map / _hash_graph) → invocation.
         # Using node_hash (not inv.content_hash()) so the topological sort keys
@@ -1274,13 +1274,14 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 ] = node
             elif isinstance(node, fn_node_cls):
                 if node._function_pod is None:
+                    from orcapod.pipeline.serialization import saved_function_name
+
+                    function_name = saved_function_name(node._descriptor)
                     raise RuntimeError(
-                        f"to_invocations() cannot serialise FunctionNode {node_hash!r}: "
-                        "node._function_pod is None. This node was loaded without a live "
-                        "function pod (read-only / stub mode). "
-                        "Use PipelineJob.load() to work with loaded pipelines, or "
-                        "ensure the function pod is available before calling "
-                        "to_invocations() / from_pipeline()."
+                        f"Cannot build invocations for node {node.label!r}: "
+                        f"function {function_name!r} could not be restored. "
+                        "Use PipelineJob.load() with the saved job file to reuse "
+                        "stored results for this function."
                     )
                 inv_by_node_hash[node_hash] = FunctionInvocation(
                     pod=node._function_pod,

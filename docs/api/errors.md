@@ -160,6 +160,8 @@ These exceptions and warnings report optional dependencies and features still in
 
 ::: orcapod.errors.MissingOptionalDependencyError
 
+::: orcapod.errors.FunctionRestorationWarning
+
 ::: orcapod.errors.ProvisionalHashWarning
 
 ::: orcapod.errors.InDevelopmentWarning

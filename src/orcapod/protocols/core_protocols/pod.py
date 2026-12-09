@@ -14,8 +14,7 @@ ArgumentGroup: TypeAlias = "SymmetricGroup[ArgumentGroup] | frozenset[ArgumentGr
 OrderedGroup: TypeAlias = tuple[ArgumentGroup, ...]  # Order-dependent
 
 
-@runtime_checkable
-class PodProtocol(TraceableProtocol, Protocol):
+class StreamProducerProtocol(TraceableProtocol, Protocol):
     """
     The fundamental unit of computation in Orcapod.
 
@@ -44,24 +43,6 @@ class PodProtocol(TraceableProtocol, Protocol):
 
         Returns:
             tuple[str, ...]: URI for this pod
-        """
-        ...
-
-    def validate_inputs(self, *streams: StreamProtocol) -> None:
-        """
-        Validate input streams, raising exceptions if invalid.
-
-        Should check:
-        - Number of input streams
-        - StreamProtocol types and schemas
-        - Kernel-specific requirements
-        - Business logic constraints
-
-        Args:
-            *streams: Input streams to validate
-
-        Raises:
-            PodInputValidationError: If inputs are invalid
         """
         ...
 
@@ -145,5 +126,27 @@ class PodProtocol(TraceableProtocol, Protocol):
 
         Returns:
             StreamProtocol: Result of the computation (may be static or live)
+        """
+        ...
+
+
+@runtime_checkable
+class PodProtocol(StreamProducerProtocol, Protocol):
+    """A stream producer that exposes input validation separately from execution."""
+
+    def validate_inputs(self, *streams: StreamProtocol) -> None:
+        """Validate input streams, raising exceptions if invalid.
+
+        Should check:
+        - Number of input streams
+        - StreamProtocol types and schemas
+        - Kernel-specific requirements
+        - Business logic constraints
+
+        Args:
+            *streams: Input streams to validate
+
+        Raises:
+            PodInputValidationError: If inputs are invalid
         """
         ...

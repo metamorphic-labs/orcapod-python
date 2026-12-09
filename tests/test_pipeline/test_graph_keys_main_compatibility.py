@@ -20,6 +20,8 @@ difference is named by its code and asserted on both sides:
 - DAG-DUP: adding to a compiled DAG a node whose node hash another of its nodes holds.
 - PROJECT-DUP: ``as_pipeline()`` of a job whose distinct nodes would share one key (after
   a compiled step's ``upstreams`` setter, which stays as main).
+- ITL-2073: function configurations record a Python callable separately from the
+  logical name and record explicit schema overrides.
 
 Everything else (labels, the compiled DAG, rows, stored tables, saved bytes, bind, rebind,
 unbind and the ITL-1469 refusals) must be identical. The main commit is required: without
@@ -959,6 +961,19 @@ def no_failed_rows(summary: dict[str, list[int | None]]) -> bool:
     return all(counts[2] == 0 for counts in summary.values())
 
 
+def saved_bytes_for_main_comparison(saved_text: str) -> str:
+    """Check the new function fields and compare all other saved bytes with main."""
+    saved_file = json.loads(saved_text)
+    assert json.dumps(saved_file, indent=2) == saved_text
+    blueprint = saved_file["pipeline"] if "nodes" not in saved_file else saved_file
+    for descriptor in blueprint["nodes"].values():
+        if function := descriptor.get("function_config"):
+            config = function["data_function"]["config"]
+            assert config.pop("function_name") == config["callable_name"]
+            assert config.pop("schema_overrides") == {"input": {}, "output": {}}
+    return json.dumps(saved_file, indent=2)
+
+
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("arrangement", ARRANGEMENTS)
 def test_lifecycle_rows_stores_and_saved_bytes_match_main(
@@ -977,6 +992,8 @@ def test_lifecycle_rows_stores_and_saved_bytes_match_main(
     assert no_failed_rows(branch["loaded_summary"])
     assert branch["recompiled"]["dag_is_orca_dag"] is True
     require_no_write_failure(branch)
+    for key in ("saved", "blueprint_saved"):
+        branch[key] = saved_bytes_for_main_comparison(branch[key])
     assert branch == probe(main_package, *args, cwd=tmp_path / "main")
 
 
@@ -1007,6 +1024,7 @@ def test_bind_rebind_unbind_and_itl_1469_refusals_match_main(
     assert branch["own_node"][0] == "SourceSpecMismatchError"
     # The saved bytes are compared, never two equal save errors.
     assert branch["saved"][0] == "ok", branch["saved"]
+    branch["saved"][1] = saved_bytes_for_main_comparison(branch["saved"][1])
     require_no_write_failure(branch)
     assert branch == probe(main_package, *args, cwd=tmp_path / "main")
 

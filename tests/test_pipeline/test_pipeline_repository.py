@@ -174,10 +174,9 @@ def test_publish_list_and_load_from_a_fresh_repository(
     with pytest.raises(ValueError, match="positive integer"):
         reader.load(first.name, ver=0)
     loaded = reader.load(first.name, database=results)
-    with pytest.raises(RuntimeError, match="load_only=True"):
-        loaded.run()
+    assert loaded.run().ran_nothing
     loaded.bind(sources=update.sources)
-    loaded.run(load_only=True)
+    assert loaded.run().nodes["total"].reused == 2
     assert loaded.nodes["total"].as_table().sort_by("trial")["total"].to_pylist() == [
         31,
         32,

@@ -81,6 +81,7 @@ from orcapod.errors import (
     PipelineJobRequiredError,
     OrcapodDatabaseReadError,
     OrcapodDatabaseWriteError,
+    UnboundSourceError,
     UnstorableColumnError,
 )
 from orcapod.contexts.stored import (
@@ -378,15 +379,19 @@ class OperatorNodeBase(StreamBase):
     # ------------------------------------------------------------------
 
     def content_hash(self, hasher=None) -> ContentHash:
-        """Return the content hash: the run's when a loaded job recorded it.
+        """Return the live identity, or the saved run's when it cannot be rebuilt."""
+        saved_hash = self._saved_run_content_hash
+        if self._operator is None and saved_hash is not None:
+            return ContentHash.from_string(saved_hash)
+        try:
+            return self._current_content_hash(hasher)
+        except UnboundSourceError:
+            if saved_hash is None:
+                raise
+            return ContentHash.from_string(saved_hash)
 
-        A node of a job loaded from a file that records its run's content hash returns
-        that: the rows the run stored carry it, and inputs rebuilt from the file (an
-        in-memory source is not saved) cannot reproduce it (ITL-1043). Nodes without
-        a recorded run hash compute their content hash from the current bindings.
-        """
-        if self._saved_run_content_hash is not None:
-            return ContentHash.from_string(self._saved_run_content_hash)
+    def _current_content_hash(self, hasher=None) -> ContentHash:
+        """Resolve the content identity of the current inputs."""
         return super().content_hash(hasher)
 
     def pipeline_hash(self, hasher=None) -> ContentHash:
@@ -617,11 +622,15 @@ class OperatorNodeBase(StreamBase):
             self._node_identity_path_cache = path
         return path
 
-    def _identity_path_from_hashes(self) -> tuple[str, ...]:
+    def _identity_path_from_hashes(
+        self, content_hash: ContentHash | None = None
+    ) -> tuple[str, ...]:
         """Build a table path from the URI, scope and live or saved hashes."""
         path = self.node_uri + (f"schema:{self.pipeline_hash().to_hex()}",)
         if self._table_scope == "content_hash":
-            return path + (f"instance:{self.content_hash().to_hex()}",)
+            return path + (
+                f"instance:{(content_hash or self.content_hash()).to_hex()}",
+            )
         return path
 
     @property
@@ -969,13 +978,38 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
     _expected_row_count: int | None = None
     _row_count_checked: bool = False
 
+    _committed_run_content_hash: ContentHash | None = None
+
+    def _object_hash(self) -> ContentHash:
+        """Key a runnable operator by its bindings independently of the stored run."""
+        if self._loaded and self._operator is not None:
+            try:
+                return self._current_content_hash()
+            except UnboundSourceError:
+                pass
+        return super()._object_hash()
+
+    @property
+    def _stored_run_content_hash(self) -> ContentHash | None:
+        """Resolve the stored view's key independently of the live inputs."""
+        if self._committed_run_content_hash is not None:
+            return self._committed_run_content_hash
+        if self._saved_run_content_hash is not None:
+            return ContentHash.from_string(self._saved_run_content_hash)
+        return None
+
     @property
     def _stored_table_path(self) -> tuple[str, ...]:
-        """Path of this node's stored table: the identity path plus the layout version.
-
-        Every read and write of the operator-cache table uses this path.
-        """
+        """Path of the current binding's operator-cache table."""
         return self.node_identity_path + (OPERATOR_DB_SCHEMA_VERSION,)
+
+    @property
+    def _stored_view_table_path(self) -> tuple[str, ...]:
+        """Path of the cache table selected by the stored view."""
+        run_hash = self._stored_run_content_hash
+        if self._operator is None or run_hash is None:
+            return self._stored_table_path
+        return self._identity_path_from_hashes(run_hash) + (OPERATOR_DB_SCHEMA_VERSION,)
 
     def __init__(
         self,
@@ -1419,7 +1453,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             return self._expected_row_count
         if not run_finished or self._pipeline_database is None:
             return None
-        records = self._read_stored_records()
+        records = self._read_run_records(stored_view=False)
         return 0 if records is None else records.num_rows
 
     def _check_expected_rows(self, found: int) -> None:
@@ -1437,7 +1471,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             report_unexpected_row_count(
                 f"OperatorJobNode {self.label!r}",
                 describe_database_table(
-                    self._pipeline_database, self._stored_table_path
+                    self._pipeline_database, self._stored_view_table_path
                 ),
                 self._expected_row_count,
                 found,
@@ -1467,8 +1501,10 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             "run the pipeline again."
         )
 
-    def _filter_by_content_hash(self, table: pa.Table) -> pa.Table:
-        """Filter *table* to rows whose ``NODE_CONTENT_HASH_COL`` matches this node.
+    def _filter_by_content_hash(
+        self, table: pa.Table, content_hash: ContentHash
+    ) -> pa.Table:
+        """Filter *table* to rows whose ``NODE_CONTENT_HASH_COL`` matches the run.
 
         Only applied when ``table_scope="pipeline_hash"`` because in that mode
         multiple runs share the same DB table and must be disambiguated at read
@@ -1492,7 +1528,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 "this column as large_string. Drop and recreate the affected pipeline "
                 "DB tables (see docs/dev/design_issues/ ON1)."
             )
-        own_hash = self.content_hash().to_prefixed_digest()
+        own_hash = content_hash.to_prefixed_digest()
         mask = pc.equal(table.column(col_name), own_hash)
         return table.filter(mask)
 
@@ -1621,7 +1657,9 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         # deduplicates exact re-runs of the same node within a single run.
         # The data context column is appended after the record hashes are computed:
         # it names the generation of hashing that produced them and is not hashed.
-        path = self._stored_table_path
+        path = self._identity_path_from_hashes(node_content_hash) + (
+            OPERATOR_DB_SCHEMA_VERSION,
+        )
         try:
             with track_database_write(pipeline_database, path):
                 pipeline_database.add_records(
@@ -1643,6 +1681,17 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             [self.HASH_COLUMN_NAME, constants.NODE_CONTENT_HASH_COL]
         )
 
+    def _record_committed_run(self) -> None:
+        """Select the completed full run for subsequent stored reads."""
+        if self._loaded and self._operator is not None:
+            with self._identity_lock:
+                previous_hash = self._stored_run_content_hash
+                run_hash = self.content_hash()
+                self._committed_run_content_hash = run_hash
+                self._expected_row_count = None
+                if run_hash != previous_hash:
+                    self._invalidate_identity_chains()
+
     def _account_for_stale_tables(self) -> None:
         """Report operator caches at other layouts once per attached database."""
         if self._stale_tables_checked or self._pipeline_database is None:
@@ -1656,26 +1705,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         )
         self._stale_tables_checked = True
 
-    def _read_stored_records(self) -> "pa.Table | None":
-        """Read this node's stored rows written under the current data context.
-
-        Every read of the whole stored table goes through here. Rows are narrowed to
-        the current data context (``__data_context``) and then to this node's content
-        hash (``_filter_by_content_hash``). Rows of another data context stay in the
-        table untouched, and a table at the older layout is not read (ITL-944).
-
-        Returns:
-            The stored rows, with ``HASH_COLUMN_NAME`` and ``NODE_CONTENT_HASH_COL``
-            still present and without the ``__data_context`` column, or ``None``
-            when the table does not exist.
-        """
-        records = self._read_current_context_records()
-        if records is None:
-            return None
-        return self._filter_by_content_hash(records)
-
     def _read_current_context_records(
-        self, *, include_recorded_at: bool = False
+        self, path: tuple[str, ...], *, include_recorded_at: bool = False
     ) -> "pa.Table | None":
         """Read every row of this node's stored table written under the current data context.
 
@@ -1702,7 +1733,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         assert self._pipeline_database is not None
         self._account_for_stale_tables()
         records = self._pipeline_database.get_all_records(
-            self._stored_table_path, record_id_column=self.HASH_COLUMN_NAME
+            path, record_id_column=self.HASH_COLUMN_NAME
         )
         if records is None:
             return None
@@ -1723,9 +1754,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 ),
             )
         except InputValidationError as exc:
-            location = "/".join(
-                self._pipeline_database.base_path + self._stored_table_path
-            )
+            location = "/".join(self._pipeline_database.base_path + path)
             raise InputValidationError(
                 f"{exc} Stored stream table: {location}"
             ) from exc
@@ -1735,7 +1764,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         if records.num_rows < stored_rows and not self._skipped_rows_reported:
             self._skipped_rows_reported = True
             report_rows_of_other_data_contexts(
-                self._pipeline_database.base_path + self._stored_table_path,
+                self._pipeline_database.base_path + path,
                 stored_rows - records.num_rows,
             )
         stored_only = (
@@ -1801,50 +1830,28 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         )
 
     def _read_run_records(
-        self, *, include_recorded_at: bool = False
+        self, *, stored_view: bool = True, include_recorded_at: bool = False
     ) -> "pa.Table | None":
-        """Read the stored rows of this node's run: its content hash, current context.
-
-        A loaded node names its run by the content hash its job file records (every
-        saved job records it, ``PipelineJob.load``; ITL-1043).
-
-        Returns:
-            The run's stored rows (``_read_stored_records``), or ``None`` when the table
-            does not exist.
-        """
+        """Read stored rows for the selected run, in this node's data context."""
+        path = self._stored_view_table_path if stored_view else self._stored_table_path
         stored = self._read_current_context_records(
-            include_recorded_at=include_recorded_at
+            path, include_recorded_at=include_recorded_at
         )
-        records = None if stored is None else self._filter_by_content_hash(stored)
-        return records
+        if stored is None or self._table_scope == "content_hash":
+            return stored
+        run_hash = self._stored_run_content_hash if stored_view else None
+        return self._filter_by_content_hash(stored, run_hash or self.content_hash())
 
-    def _load_cached_stream_from_db(self) -> "ArrowTableStream | None":
-        """Read from DB in CacheMode.REPLAY only, without modifying node state.
-
-        Returns an ``ArrowTableStream`` (possibly wrapping zero rows) when
-        ``CacheMode.REPLAY`` is active and a database is attached; ``None``
-        otherwise.
-
-        This method is intentionally **state-free**: it never assigns to
-        ``_cached_output_stream`` and never calls ``_update_modified_time()``.
-        Repeated calls re-query the DB each time — in-memory caching is the
-        responsibility of the computation paths (``run()``, ``execute()``).
-
-        Guards:
-            - Returns ``None`` if ``_pipeline_database is None``.
-            - Returns ``None`` if ``_cache_mode != CacheMode.REPLAY``
-              (LOG/OFF modes may have stale historical records in the DB).
-
-        The database is the source of truth: a loaded node reads under its run's
-        content hash, which its job file records, exactly as a node that runs does, so
-        an absent table or a table with no rows under that hash is an empty result.
-        """
+    def _load_cached_stream_from_db(
+        self, *, stored_view: bool
+    ) -> "ArrowTableStream | None":
+        """Read REPLAY rows without holding them as the output of a run."""
         if self._pipeline_database is None:
             return None
         if self._cache_mode != CacheMode.REPLAY:
             return None
-        records = self._read_run_records()
-        if self._loaded:
+        records = self._read_run_records(stored_view=stored_view)
+        if stored_view and self._loaded:
             self._check_expected_rows(0 if records is None else records.num_rows)
         if records is None:
             if self._operator is None and not self._loaded:
@@ -1867,18 +1874,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         return self._stream_over_stored(records_table)
 
     def get_cached_output(self) -> StreamProtocol | None:
-        """Return cached output stream in REPLAY mode, else None.
-
-        Returns:
-            The cached stream if REPLAY mode and DB records exist,
-            otherwise None.
-        """
-        if self._pipeline_database is None:
-            return None
-        if self._cache_mode != CacheMode.REPLAY:
-            return None
-        self._replay_from_cache()
-        return self._cached_output_stream
+        """Read the stored view in REPLAY mode, without holding a run's output."""
+        return self._load_cached_stream_from_db(stored_view=True)
 
     def execute(
         self,
@@ -1910,8 +1907,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         from orcapod.pipeline.observer import NoOpObserver
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
 
-        # A loaded node runs only in a load-only run, with its rebuilt operator.
-        if self._loaded and (not load_only or self._operator is None):
+        if self._operator is None:
             raise self._cannot_compute_error()
         try:
             bindings = capture_output_bindings(self, *input_streams)
@@ -1931,8 +1927,10 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
 
             self._run_load_only = load_only
             # Check REPLAY cache first
-            cached_output = self.get_cached_output()
+            cached_output = self._load_cached_stream_from_db(stored_view=False)
             if cached_output is not None:
+                self._cached_output_stream = cached_output
+                self._update_modified_time()
                 table = cached_output.as_table(columns=ZERO_ROW_INPUT_COLUMNS)
                 if table.num_rows:
                     output = StaticOutputOperatorPod._as_upstream_stream(
@@ -2058,34 +2056,11 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         self._update_modified_time()
 
     def _replay_from_cache(self) -> None:
-        """Load cached results from DB, skip computation.
-
-        If no cached records exist yet, produces an empty stream with
-        the correct schema (zero rows, correct columns). A loaded node reads through
-        ``_load_cached_stream_from_db``, which raises when its run's rows cannot be
-        read, so an unreadable cache is never kept as an empty stream.
-        """
-        if self._loaded:
-            stream = self._load_cached_stream_from_db()
-            if stream is None:
-                raise self._no_stored_results_error()
-            self._cached_output_stream = stream
-            self._update_modified_time()
-            return
-        records = self._read_stored_records()
-        if records is None:
-            records = self._make_empty_table()
-        else:
-            # Drop internal columns that must not surface to stream consumers.
-            cols_to_drop = [
-                c
-                for c in [constants.NODE_CONTENT_HASH_COL, self.HASH_COLUMN_NAME]
-                if c in records.column_names
-            ]
-            if cols_to_drop:
-                records = records.drop(cols_to_drop)
-
-        self._cached_output_stream = self._stream_over_stored(records)
+        """Hold the REPLAY rows for the current binding as this run's output."""
+        stream = self._load_cached_stream_from_db(stored_view=False)
+        if stream is None:
+            raise self._no_stored_results_error()
+        self._cached_output_stream = stream
         self._update_modified_time()
 
     def run(self, *, load_only: bool = False) -> StreamView:
@@ -2116,8 +2091,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             as ``head()`` then names them.
 
         Raises:
-            RuntimeError: If the node was loaded by ``PipelineJob.load`` and
-                ``load_only`` is false.
+            RuntimeError: If the node's operator could not be restored.
             ValueError: If this node or one it depends on caches (``LOG`` or
                 ``REPLAY``) over a restricted source (ITL-1218); nothing has run.
             InconsistentSourceError: If distinct source objects share a content
@@ -2132,7 +2106,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             require_live_source_bindings,
         )
 
-        if self._loaded and not load_only:
+        if self._operator is None:
             raise self._cannot_compute_error()
         require_live_source_bindings([self])
         require_consistent_sources([(f"node {self.label!r}", self)])
@@ -2175,8 +2149,6 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             if not summary.ok:
                 warn_row_failures(summary, caller)
             return self._run_view(computed=False)
-        if self._loaded:
-            raise self._cannot_compute_error()
         if load_only:
             refuse_unloadable_inputs(self)
         if self.is_stale or not self._holds_run(load_only=load_only):
@@ -2205,6 +2177,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                     self._run_load_only = load_only
                     self._update_modified_time()
                     computed = True
+                if not load_only and self._cache_mode != CacheMode.LOG:
+                    self._record_committed_run()
                 if computed:
                     # Building the view is part of the run: a failure there clears the
                     # node (ITL-1121).
@@ -2450,15 +2424,15 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         """Inspect stored field metadata without fetching the operator's rows."""
         if self._pipeline_database is None:
             return None
-        return self._pipeline_database.get_table_schema(self._stored_table_path)
+        return self._pipeline_database.get_table_schema(self._stored_view_table_path)
 
     def _stored_source_unavailable_reason(self) -> str | None:
         """Return why the node cannot present a stored source, without reading rows."""
         if self._pipeline_database is None:
             return "no pipeline database binding is available"
-        if self._saved_run_content_hash is None:
+        if self._stored_run_content_hash is None:
             return "no cache key was saved for the operator"
-        if not self._pipeline_database.table_exists(self._stored_table_path):
+        if not self._pipeline_database.table_exists(self._stored_view_table_path):
             return "no cache table exists for the saved operator"
         return None
 
@@ -2548,8 +2522,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         from orcapod.pipeline.observer import NoOpObserver
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
 
-        # A loaded node runs only in a load-only run, with its rebuilt operator.
-        if self._loaded and (not load_only or self._operator is None):
+        if self._operator is None:
             await output.close()
             raise self._cannot_compute_error()
         try:
@@ -2734,8 +2707,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
 
         try:
-            # A loaded node runs only in a load-only run, with its rebuilt operator.
-            if self._loaded and (not load_only or self._operator is None):
+            if self._operator is None:
                 raise self._cannot_compute_error()
             refuse_restricted_operator_cache(self, self._cache_mode)
         except BaseException as error:

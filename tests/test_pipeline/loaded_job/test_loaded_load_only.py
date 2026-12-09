@@ -1,10 +1,7 @@
 """A loaded job is empty until ``loaded.run(load_only=True)`` fills it (ITL-1095).
 
-Developer, November 13, 2026: "the initially loaded job is empty", and a load-only run
-fills the nodes from what is stored. A loaded job has no function pods, so it can never
-compute; with its sources available (rebuilt from files, or bound), a load-only run reads
-them, runs the rebuilt operators, and gives each function node the results its database
-holds for those inputs. ``loaded.run()`` without ``load_only`` still raises.
+A load-only run reads the available sources, runs the rebuilt operators, and gives each
+function node the results its database holds for those inputs.
 """
 
 from __future__ import annotations
@@ -140,13 +137,11 @@ def test_nodes_below_an_unbound_source_stay_empty(tmp_path: Path) -> None:
     assert "dbl" not in summary.nodes
 
 
-def test_a_loaded_job_still_cannot_compute(tmp_path: Path) -> None:
+def test_a_full_run_reuses_loaded_results(tmp_path: Path) -> None:
     db = InMemoryArrowDatabase()
     loaded = _bound(_save(tmp_path, db), db)
-    with pytest.raises(RuntimeError, match=r"run\(load_only=True\)"):
-        loaded.run()
-    with pytest.raises(RuntimeError, match=r"run\(load_only=True\)"):
-        loaded.nodes["dbl"].run()
+    assert loaded.run().nodes["inc"].reused == 2
+    assert loaded.nodes["joined"].as_table().num_rows == 2
 
 
 def test_a_loaded_node_runs_load_only_with_what_it_depends_on(tmp_path: Path) -> None:
