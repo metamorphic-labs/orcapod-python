@@ -13,7 +13,10 @@ from functools import partial
 from operator import attrgetter
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
-from orcapod.hashing.schema_cleaner import extension_metadata_for_hashing
+from orcapod.hashing.schema_cleaner import (
+    extension_metadata_for_hashing,
+    includes_metadata_in_hash,
+)
 from orcapod.logical_types.canonical_form import (
     EXTENSION_METADATA_KEY,
     EXTENSION_NAME_KEY,
@@ -1456,30 +1459,39 @@ def arrow_type_texts(
         ValueError: If schema-level extension metadata would be lost or a field's
             text would not read back as its type (``_require_text_reads_back``).
     """
-    if extension_metadata_for_hashing(schema.metadata):
+    schema = storage_form_schema(schema)
+    include_metadata = includes_metadata_in_hash(schema)
+    if include_metadata and extension_metadata_for_hashing(schema.metadata):
         raise ValueError(
             "schema metadata: its Arrow extension annotations would be lost on load; "
             "it is not saved"
         )
     texts: dict[str, str] = {}
-    for field in storage_form_schema(schema):
+    for field in schema:
         text = _serialize_field_type(field)
-        _require_text_reads_back(field, text, type_converter)
+        _require_text_reads_back(field, text, type_converter, include_metadata)
         texts[field.name] = text
     return texts
 
 
-def _same_saved_storage_field(left: "pa.Field[Any]", right: "pa.Field[Any]") -> bool:
+def _same_saved_storage_field(
+    left: "pa.Field[Any]", right: "pa.Field[Any]", include_metadata: bool
+) -> bool:
     """Compare normalized storage fields paired by their parent's layout."""
     return (
         left.nullable == right.nullable
-        and extension_metadata_for_hashing(left.metadata)
-        == extension_metadata_for_hashing(right.metadata)
-        and _same_saved_storage_type(left.type, right.type)
+        and (
+            not include_metadata
+            or extension_metadata_for_hashing(left.metadata)
+            == extension_metadata_for_hashing(right.metadata)
+        )
+        and _same_saved_storage_type(left.type, right.type, include_metadata)
     )
 
 
-def _same_saved_storage_type(left: "pa.DataType", right: "pa.DataType") -> bool:
+def _same_saved_storage_type(
+    left: "pa.DataType", right: "pa.DataType", include_metadata: bool
+) -> bool:
     """Compare normalized storage types, pairing struct children by name."""
     import pyarrow as pa
 
@@ -1489,7 +1501,7 @@ def _same_saved_storage_type(left: "pa.DataType", right: "pa.DataType") -> bool:
         # Struct order and list item names are ignored by the schema hash.
         by_name = attrgetter("name")
         return all(
-            a.name == b.name and _same_saved_storage_field(a, b)
+            a.name == b.name and _same_saved_storage_field(a, b, include_metadata)
             for a, b in zip(sorted(left, key=by_name), sorted(right, key=by_name))
         )
     if isinstance(left, pa.FixedSizeListType) and isinstance(
@@ -1500,24 +1512,31 @@ def _same_saved_storage_type(left: "pa.DataType", right: "pa.DataType") -> bool:
     elif isinstance(left, pa.MapType) and isinstance(right, pa.MapType):
         return (
             left.keys_sorted == right.keys_sorted
-            and _same_saved_storage_field(left.key_field, right.key_field)
-            and _same_saved_storage_field(left.item_field, right.item_field)
+            and _same_saved_storage_field(
+                left.key_field, right.key_field, include_metadata
+            )
+            and _same_saved_storage_field(
+                left.item_field, right.item_field, include_metadata
+            )
         )
     elif isinstance(left, pa.DictionaryType) and isinstance(right, pa.DictionaryType):
         # Arrow exposes the dictionary's value type separately from child fields.
         return left == right and _same_saved_storage_type(
-            left.value_type, right.value_type
+            left.value_type, right.value_type, include_metadata
         )
     elif not isinstance(left, (pa.ListType, pa.LargeListType)) and left != right:
         return False
     return all(
-        _same_saved_storage_field(left.field(i), right.field(i))
+        _same_saved_storage_field(left.field(i), right.field(i), include_metadata)
         for i in range(left.num_fields)
     )
 
 
 def _require_text_reads_back(
-    field: "pa.Field[Any]", text: str, type_converter: Any | None
+    field: "pa.Field[Any]",
+    text: str,
+    type_converter: Any | None,
+    include_metadata: bool,
 ) -> None:
     """Refuse a saved type text that does not read back as the type it was written for.
 
@@ -1534,6 +1553,7 @@ def _require_text_reads_back(
         text: Its saved type text.
         type_converter: The converter the text is read back with (``None``: the
             default data context's).
+        include_metadata: Whether the original schema includes metadata in its hash.
 
     Raises:
         ValueError: If the text cannot be read, or reads back as another type.
@@ -1561,7 +1581,9 @@ def _require_text_reads_back(
     original_type = normalize_to_large_types(field.type, keep_null=True)
     restored_type = normalize_to_large_types(restored.type, keep_null=True)
     if not _same_saved_storage_field(
-        field.with_type(original_type), restored.with_type(restored_type)
+        field.with_type(original_type),
+        restored.with_type(restored_type),
+        include_metadata,
     ):
         raise ValueError(
             f"column {field.name!r}: its Arrow storage type or extension annotations "

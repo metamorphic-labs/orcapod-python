@@ -253,32 +253,54 @@ def test_save_rejects_extension_metadata_without_name(tmp_path, nested: bool) ->
 
 
 @pytest.mark.parametrize("placement", ["column", "struct_child", "schema"])
-def test_save_rejects_extra_extension_metadata(tmp_path: Path, placement: str) -> None:
-    """A logical sibling makes the extra reserved metadata part of the schema hash."""
+@pytest.mark.parametrize("with_logical", [False, True], ids=["plain", "logical"])
+def test_save_extra_extension_metadata(
+    tmp_path: Path, placement: str, with_logical: bool
+) -> None:
+    """Saving may drop a reserved marker only when the schema hash ignores it."""
     context = create_registry().get_context()
-    path_type = context.type_converter.python_type_to_arrow_type(Path)
     marker: dict[bytes | str, bytes | str] = {b"ARROW:extension:review-marker": b"keep"}
+    siblings: list[pa.Field[pa.DataType]] = [pa.field("count", pa.int64())]
+    if with_logical:
+        path_type = context.type_converter.python_type_to_arrow_type(Path)
+        siblings.append(pa.field("path", path_type))
     raw = pa.field("raw", pa.large_string())
+    control = raw
     if placement == "column":
         raw = raw.with_metadata(marker)
     elif placement == "struct_child":
-        child = raw.with_name("text").with_metadata(marker)
-        raw = pa.field("raw", pa.struct([child]))
+        child = raw.with_name("text")
+        control = pa.field("raw", pa.struct([child]))
+        raw = pa.field("raw", pa.struct([child.with_metadata(marker)]))
     data = pa.schema(
-        [raw, pa.field("path", path_type), pa.field("count", pa.int64())],
-        metadata=marker if placement == "schema" else None,
+        [raw, *siblings], metadata=marker if placement == "schema" else None
     )
-    source = SourceNode(
-        "source", pa.schema([("site", pa.int64())]), data, data_context=context
-    )
-    with Pipeline(name="extension_metadata") as pipeline:
-        _ = MapColumns({"site": "location", "count": "total"})(source)
+    control_schema = pa.schema([control, *siblings])
+    hash_schema = context.arrow_hasher.hash_schema
+    assert (hash_schema(data) != hash_schema(control_schema)) == with_logical
+
+    def build_pipeline(schema: pa.Schema) -> Pipeline:
+        source = SourceNode(
+            "source", pa.schema([("site", pa.int64())]), schema, data_context=context
+        )
+        with Pipeline(name="extension_metadata") as pipeline:
+            _ = MapColumns({"site": "location", "count": "total"})(source)
+        return pipeline
 
     path = tmp_path / "pipeline.json"
-    location = "schema metadata" if placement == "schema" else "column 'raw'"
-    with pytest.raises(ValueError, match=rf"{location}:.*extension annotations"):
+    pipeline = build_pipeline(data)
+    if with_logical:
+        location = "schema metadata" if placement == "schema" else "column 'raw'"
+        with pytest.raises(ValueError, match=rf"{location}:.*extension annotations"):
+            pipeline.save(path)
+        assert not path.exists()
+    else:
+        control_path = tmp_path / "control.json"
+        build_pipeline(control_schema).save(control_path)
         pipeline.save(path)
-    assert not path.exists()
+        assert path.read_bytes() == control_path.read_bytes()
+        loaded_source = next(iter(Pipeline.load(path).source_pods.values()))
+        assert hash_schema(loaded_source.arrow_schemas[1]) == hash_schema(data)
 
 
 @orcapod.dataclass
