@@ -123,7 +123,7 @@ or job: the capture that brings the second form raises `InconsistentSourceError`
 the same name or another, and also when the slot takes the source's own name
 (`SourceNode.from_stream(source)`). Likewise, two slots that would have one node hash are
 refused: an explicit slot `units` and another source object named `units`, or a source and
-the slot another pipeline's compile built over it (`other_pipeline.nodes["units"]`). The
+the slot another pipeline's compile built over it (`other_pipeline.units`). The
 capture that brings the second one raises `InconsistentSourceError`. For two sources, read
 the source through one of them, or give the second its own slot name
 (`SourceNode.from_stream(other, name="units_2")`). For another pipeline's compiled slot,
@@ -231,12 +231,13 @@ Two construction rules apply to every source and are the most common first error
 
 **Data-tags and plain tags: `tag_only_columns`.** The sources built from a table
 (`ArrowTableSource`, `DictSource`, `DataFrameSource`, `CSVSource`, `DeltaTableSource` and the
-database sources) take the keyword-only option `tag_only_columns`. By default every declared
-tag is a data-tag: it is also the data column of the same name (see
+database sources), along with `PollingSource`, take the keyword-only option
+`tag_only_columns`. By default every declared tag is a data-tag and is also available as
+the data column of the same name (see
 [Data-tags](data-tags.md)). `tag_only_columns` names the tags kept plain, a tag
 only and never a data column, as every tag was in v0.3; `tag_only_columns=True` keeps all of
 them plain. A source with plain tags and one with data-tags over one table have the same source id and record
-ids, but different schemas and so different hashes.
+ids, but different schemas and pipeline hashes.
 
 ```python
 from orcapod.sources import DictSource
@@ -1407,7 +1408,7 @@ forms: its identity may change in a later release.
 **Reading a job's results.** A `DerivedSource` reads the stored results of a node of a
 [`PipelineJob`](function-pods.md#pipelinejob-database-backed-cached-execution) that has run
 and presents them as a new source. You get one by calling `as_source()` on the node, for
-example `job.nodes["bmi"].as_source()`. This is useful for chaining pipeline stages: run a
+example `job.bmi.as_source()`. This is useful for chaining pipeline stages: run a
 job, then use one of its outputs as the input of a new pipeline.
 
 The default source id includes the job's name and the node's content hash, for example
@@ -1583,7 +1584,7 @@ Things to know:
 - The copy equals the tag when the source is read. After that it is ordinary data: a function
   may replace it and `map_data` may rename it, while the tag stays as it was.
 - It works on any source (`DerivedSource(source, tags_as_data=...)`) and on a job node
-  (`job.nodes["bmi"].as_source(tags_as_data=...)`).
+  (`job.bmi.as_source(tags_as_data=...)`).
 - It is a **new source**, not a step in the origin's pipeline: `upstreams` is empty, and it
   has provenance columns of its own, like the result of handing the same rows to
   `ArrowTableSource`. Use it in place of the origin. Pass `source_id` when deriving from another source
@@ -1640,7 +1641,7 @@ print(sorted(PROVISIONAL_SOURCES))
 
 | Source | What is still open |
 |---|---|
-| `PollingSource` | its default source id hashes the implementation's own identity, and its content hash leaves out the declared schema (ITL-1316); it holds the source id (ITL-1425) |
+| `PollingSource` | Its default source id hashes the implementation's identity. Its provisional content hash holds the source id, implementation identity, sorted tag names and record ID columns. The tag and data schemas, including data-tags, enter the pipeline hash. |
 | `DerivedSource`, both forms | the plain form (`node.as_source()`) hashes its full source id, Arrow schema identity, empty key tuple and record-id policy (ITL-1564); the `tags_as_data` form changed just before this release (ITL-1317) |
 
 So everything built on a `DerivedSource`, whether it came from `node.as_source()` or from
@@ -1742,6 +1743,13 @@ key columns that are unique per row (ITL-1104). A `PollingSource` requires them:
 rows arrive in batches, so a key identifies a polled row, and a batch that repeats a key
 already polled is refused. Further revisions of what each kind checks are collected in
 ITL-1103.
+
+When the record ID columns are also in `tag_columns`, function pods can read them by
+default. For a source with `tag_columns=["site", "event", "region"]`, set
+`tag_only_columns=["site", "region"]` to keep those two tags plain and let pods read
+`event`. A job saves this setting with the source and preserves the tag roles in its
+loaded schema. To resume reading from that source, rebuild it with
+`PollingSource.from_config()` using its trusted config, then bind it to the loaded job.
 
 ## How sources add provenance columns
 

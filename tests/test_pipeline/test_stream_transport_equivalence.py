@@ -372,6 +372,7 @@ def _poller(fetched_order: tuple[str, ...]) -> Any:
     return PollingSource(
         _TableImpl(fetched, declared),
         tag_columns=["k", "j"],
+        tag_only_columns=True,
         record_id_columns=["k", "j"],
         source_id="poller",
     )
@@ -498,6 +499,7 @@ def test_describing_a_poller_that_has_not_polled_reads_nothing() -> None:
     poller = PollingSource(
         Counting(table, table.schema),
         tag_columns=["k"],
+        tag_only_columns=True,
         record_id_columns=["k"],
         source_id="unpolled",
     )
@@ -624,6 +626,7 @@ def test_describing_an_undeclared_poller_that_has_not_polled_reads_nothing() -> 
     poller = PollingSource(
         Undeclared(table, table.schema),
         tag_columns=["k"],
+        tag_only_columns=True,
         record_id_columns=["k"],
         source_id="undeclared",
     )
