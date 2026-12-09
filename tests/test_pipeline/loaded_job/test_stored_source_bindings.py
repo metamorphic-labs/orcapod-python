@@ -1296,6 +1296,59 @@ async def test_downstream_run_refreshes_live_and_reopened_sources(
         assert _values(fresh.right, "right_result") == [16, 22, 34]
 
 
+@pytest.mark.parametrize(
+    "path", ["text", "empty", "empty_part"], ids=["text", "empty", "empty-part"]
+)
+def test_load_refuses_a_malformed_discovered_table_path(
+    tmp_path: Path, path: str
+) -> None:
+    """A discovered locator's table path must be a nonempty list of nonempty
+    strings; anything else is refused before storage is opened (CodeRabbit on
+    PR 735)."""
+    _ = _write_upstream(tmp_path, False)
+    entries = discover_function_results(DeltaTableDatabase(tmp_path / "upstream"))
+    slots = {"double": "left_slot", "triple": "right_slot"}
+    sources = {slots[entry.function_name]: entry.as_source() for entry in entries}
+    _build_downstream(tmp_path, sources, False).save(tmp_path / "downstream.json")
+    saved = tmp_path / "downstream.json"
+    config = json.loads(saved.read_text())
+    tables = config["bindings"]["sources"]["left_slot"]["stored_node"]["node"][
+        "stored_tables"
+    ]
+    original = tables["pipeline_path"]
+    tables["pipeline_path"] = {
+        "text": "/".join(original),
+        "empty": [],
+        "empty_part": [*original[:-1], ""],
+    }[path]
+    saved.write_text(json.dumps(config))
+
+    with pytest.raises(ValueError, match=r"source 'left_slot'.*stored node"):
+        _ = PipelineJob.load(saved)
+
+
+def test_read_only_view_opens_a_relative_stored_root_from_the_load_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relative stored-result root is resolved from the directory the view was
+    loaded in, as a relative source path is (CodeRabbit on PR 735)."""
+    _ = _write_upstream(tmp_path, False)
+    _write_downstream(tmp_path, False)
+    saved = tmp_path / "downstream.json"
+    config = json.loads(saved.read_text())
+    database = config["bindings"]["sources"]["left_slot"]["stored_node"]["database"]
+    assert Path(database["root_uri"]) == tmp_path / "upstream"
+    database["root_uri"] = "upstream"
+    saved.write_text(json.dumps(config))
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+
+    monkeypatch.chdir(tmp_path)
+    view = PipelineJob.load(saved, read_only=True)
+    monkeypatch.chdir(elsewhere)
+    assert _values(view.nodes["left_slot"], "doubled") == [4, 8]
+
+
 if __name__ == "__main__":
     root = Path(sys.argv[1])
     reverse = bool(int(sys.argv[3]))
