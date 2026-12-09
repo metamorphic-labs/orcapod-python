@@ -347,6 +347,72 @@ assert ordinary == expected_field.metadata
         )
 
 
+@pytest.mark.parametrize("storage", ["ipc", "delta"])
+def test_cold_read_reuses_class_registered_during_import(
+    tmp_path: Path, storage: str
+) -> None:
+    """Import-time registration supplies the codec for a cold read."""
+    (tmp_path / "eager_point.py").write_text(
+        """\
+from dataclasses import dataclass
+
+from orcapod.contexts import get_default_context
+
+
+@dataclass
+class EagerPoint:
+    x: int
+
+
+get_default_context().type_converter.register_python_class(EagerPoint)
+"""
+    )
+    script = tmp_path / "round_trip.py"
+    script.write_text(
+        """\
+import sys
+from pathlib import Path
+
+import pyarrow as pa
+
+from orcapod.contexts import get_default_context
+from orcapod.databases import DeltaTableDatabase, ExtensionAwareDatabase
+
+
+mode, storage = sys.argv[1:]
+path = Path(__file__).with_name("points")
+converter = get_default_context().type_converter
+if mode == "write":
+    from eager_point import EagerPoint
+
+    table = converter.python_dicts_to_arrow_table(
+        [{"point": EagerPoint(42)}], python_schema={"point": EagerPoint}
+    )
+    if storage == "delta":
+        DeltaTableDatabase(path).add_record(("t",), b"one", table, flush=True)
+    else:
+        with pa.ipc.new_file(str(path), table.schema) as writer:
+            writer.write_table(table)
+else:
+    assert "eager_point" not in sys.modules
+    if storage == "delta":
+        db = ExtensionAwareDatabase(DeltaTableDatabase(path), converter)
+        table = db.get_all_records(("t",)).select(["point"])
+    else:
+        with pa.ipc.open_file(str(path)) as reader:
+            table = reader.read_all()
+        assert not isinstance(table.schema.field("point").type, pa.ExtensionType)
+        table = converter.load_logical_types(table)
+
+    from eager_point import EagerPoint
+
+    assert converter.arrow_table_to_python_dicts(table) == [{"point": EagerPoint(42)}]
+"""
+    )
+    subprocess.run([sys.executable, str(script), "write", storage], check=True)
+    subprocess.run([sys.executable, str(script), "read", storage], check=True)
+
+
 def test_delta_refuses_annotation_in_later_chunk(tmp_path: Path) -> None:
     """A child annotation in a later chunk can differ from the table schema."""
     extension = _Unit("itl1372.later", pa.large_string())

@@ -12,8 +12,7 @@ from orcapod.hashing.starfix_digest import (
 )
 from orcapod.hashing.schema_cleaner import (
     clean_schema_for_hashing,
-    has_extension_metadata,
-    has_extension_type,
+    includes_metadata_in_hash,
 )
 from orcapod.errors import MissingOptionalDependencyError, SpiralDBEntryMissingError
 from orcapod.logical_types.identifier import LogicalTypeIdentifierError
@@ -251,7 +250,7 @@ class StarfixArrowHasher:
         schema inside ``hash_table(table)``, and nothing may rely on it.
         """
         schema = storage_form_schema(schema)
-        include_meta = has_extension_metadata(schema) or has_extension_type(schema)
+        include_meta = includes_metadata_in_hash(schema)
         if include_meta:
             schema = clean_schema_for_hashing(schema)
         digest = digest_schema(schema, include_metadata=include_meta)
@@ -352,9 +351,7 @@ class StarfixArrowHasher:
             table = pa.Table.from_batches([table])
 
         processed_table = self._process_table_columns(table)
-        include_meta = has_extension_metadata(
-            processed_table.schema
-        ) or has_extension_type(processed_table.schema)
+        include_meta = includes_metadata_in_hash(processed_table.schema)
         if include_meta:
             clean_schema = clean_schema_for_hashing(processed_table.schema)
             clean_table = pa.Table.from_arrays(
