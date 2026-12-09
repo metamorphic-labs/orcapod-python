@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import subprocess
 import sys
 from pathlib import Path
 
+import pyarrow as pa
 import pytest
 
 from orcapod import PipelineJob, PipelineRepository, function_pod
@@ -18,7 +20,7 @@ from orcapod.errors import (
     SourceSpecMismatchError,
 )
 from orcapod.operators import MapData
-from orcapod.sources import CSVSource
+from orcapod.sources import ArrowTableSource, CSVSource
 
 
 @function_pod(output_keys=("value", "weight"))
@@ -31,6 +33,155 @@ def measures(x: int, y: int) -> tuple[int, int]:
 def totals(x: int, y: int) -> tuple[int, int]:
     """Produce two other measures."""
     return x + y, x * y
+
+
+@pytest.mark.parametrize("arity", ["unary", "binary"])
+@pytest.mark.parametrize("saved_label", ["step", None])
+def test_repeated_loaded_operator_coalesces(
+    tmp_path: Path, arity: str, saved_label: str | None
+) -> None:
+    """A repeated invocation on compiled inputs follows the live label rule."""
+    path = tmp_path / "input.csv"
+    path.write_text("id,group,x,y\n1,a,2,4\n2,b,3,6\n")
+    source = CSVSource(path, ["id", "group"], tag_only_columns=True)
+    database = InMemoryArrowDatabase()
+    with PipelineJob("view", database) as original:
+        _ = source.map_data(x="reading", y="mass", label="left")
+        if arity == "binary":
+            _ = source.map_data(x="count", y="price", label="right")
+
+    def add(job: PipelineJob, label: str | None) -> None:
+        with job:
+            if arity == "binary":
+                _ = job.left.join(job.right, label=label)
+            else:
+                _ = job.left.map_data(reading="value", mass="weight", label=label)
+
+    initial = set(original.nodes)
+    add(original, saved_label)
+    path = tmp_path / "view.json"
+    original.save(path)
+    restored = PipelineJob.load(path, database)
+    for job in (original, restored):
+        add(job, "z_repeat")
+        assert set(job.nodes) == initial | {saved_label or "z_repeat"}
+        add(job, "a_repeat")
+        assert set(job.nodes) == initial | {"a_repeat"}
+    assert _identities(original, ["a_repeat"]) == _identities(restored, ["a_repeat"])
+
+
+@pytest.mark.parametrize("source_type", ["arrow", "csv"])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_reuse_restored_direct_source(
+    tmp_path: Path, source_type: str, legacy: bool
+) -> None:
+    """The restored concrete input can start another branch of its own job."""
+    csv = tmp_path / "input.csv"
+    csv.write_text("id,group,x,y\n1,a,2,4\n2,b,3,6\n")
+    source = (
+        ArrowTableSource(
+            pa.table({"id": [1, 2], "group": ["a", "b"], "x": [2, 3], "y": [4, 6]}),
+            tag_columns=["id", "group"],
+            tag_only_columns=True,
+            source_id="input",
+        )
+        if source_type == "arrow"
+        else CSVSource(csv, ["id", "group"], tag_only_columns=True, source_id="input")
+    )
+    database = InMemoryArrowDatabase()
+    with PipelineJob("view", database) as original:
+        _ = source.map_data(x="reading", y="mass", label="first")
+    path = tmp_path / "view.json"
+    original.save(path)
+    if legacy:
+        saved = json.loads(path.read_text())
+        saved.pop("recording", None)
+        path.write_text(json.dumps(saved))
+    restored = PipelineJob.load(path, database)
+    if source_type == "arrow":
+        restored.bind(sources={"input": source})
+    if legacy:
+        restored.save(path)
+        assert "recording" not in json.loads(path.read_text())
+    for job in (original, restored):
+        with job:
+            _ = MapData({"x": "signal", "y": "load"})(
+                job.sources["input"], label="branch"
+            )
+        assert set(job.sources) == {"input"}
+    assert _identities(original, ["first", "branch"]) == _identities(
+        restored, ["first", "branch"]
+    )
+
+
+def test_restored_declared_slot_still_refuses_direct_capture(tmp_path: Path) -> None:
+    """A declaration with the source's default name still has declared provenance."""
+    path = tmp_path / "input.csv"
+    path.write_text("id,group,x,y\n1,a,2,4\n2,b,3,6\n")
+    source = CSVSource(path, ["id", "group"], tag_only_columns=True, source_id="input")
+    database = InMemoryArrowDatabase()
+    slot = SourceNode.from_stream(source)
+    with PipelineJob("view", database) as original:
+        _ = MapData({"x": "reading", "y": "mass"})(slot, label="first")
+    original.bind(sources={"input": source})
+    saved = tmp_path / "view.json"
+    original.save(saved)
+    restored = PipelineJob.load(saved, database)
+    with restored, pytest.raises(InconsistentSourceError, match="declared from"):
+        _ = MapData({"x": "value", "y": "weight"})(restored.sources["input"])
+
+
+def _identities(job: PipelineJob, labels: list[str]) -> dict[str, tuple[object, ...]]:
+    result = {}
+    for label in labels:
+        node = job.nodes[label]
+        result[label] = (
+            node.node_hash(),
+            node.pipeline_hash(),
+            node.content_hash(),
+            node.node_identity_path,
+        )
+    return result
+
+
+def _rename(pairs: list[tuple[str, str]], reverse: bool) -> dict[str, str]:
+    return dict(reversed(pairs) if reverse else pairs)
+
+
+def _record_view(view: PipelineJob, producer: PipelineJob, reverse: bool) -> None:
+    with view:
+        left = producer.measures.as_source().map_data(
+            _rename([("value", "reading"), ("weight", "mass")], reverse), label="left"
+        )
+        right = producer.totals.as_source().map_data(
+            _rename([("quantity", "count"), ("cost", "price")], reverse), label="right"
+        )
+        first, second = (right, left) if reverse else (left, right)
+        _ = first.join(second, label="combined")
+
+
+def _record_extension(view: PipelineJob, reverse: bool) -> None:
+    with view:
+        _ = view.left.map_data(
+            _rename([("reading", "signal"), ("mass", "load")], reverse), label="signals"
+        )
+        _ = view.nodes["right"].map_data(
+            _rename([("count", "units"), ("price", "amount")], reverse), label="orders"
+        )
+        _ = MapData(_rename([("value", "level"), ("weight", "capacity")], reverse))(
+            view.sources["measures"], label="direct"
+        )
+    with view:
+        _ = view.combined.map_data(
+            _rename([("reading", "result"), ("price", "cost")], reverse), label="report"
+        )
+
+
+def _run(job: PipelineJob, asynchronous: bool) -> None:
+    if asynchronous:
+        _ = asyncio.run(job.run_async())
+    else:
+        _ = job.run()
 
 
 def _publish(root: Path, reverse: bool) -> None:
@@ -52,13 +203,8 @@ def _publish(root: Path, reverse: bool) -> None:
     _ = repository.publish(producer)
     producer.save(root / "producer.json")
 
-    first = producer.measures.as_source()
-    second = producer.totals.as_source()
-    with PipelineJob("view", database) as view:
-        left = first.map_data(value="reading", weight="mass", label="left")
-        right = second.map_data(quantity="count", cost="price", label="right")
-        upstreams = (right, left) if reverse else (left, right)
-        _ = upstreams[0].join(upstreams[1], label="combined")
+    view = PipelineJob("view", database)
+    _record_view(view, producer, reverse)
     _ = view.run()
     _ = repository.publish(view)
     view.save(root / "view.json")
@@ -121,35 +267,22 @@ def _extend(
             _ = view.left.map_data(reading="rebound", label="rebound")
     view.bind(sources={"measures": slots["measures"]})
 
-    original = {}
-    for label in ("left", "right", "combined"):
-        node = view.nodes[label]
-        original[label] = (
-            node.node_hash(),
-            node.pipeline_hash(),
-            node.content_hash(),
-            node.node_identity_path,
-        )
-    with view:
-        _ = view.left.map_data(reading="signal", mass="load", label="signals")
-        _ = view.nodes["right"].map_data(count="units", price="amount", label="orders")
-    with view:
-        _ = view.combined.map_data(
-            {"reading": "result", "price": "cost"}, label="report"
-        )
+    baseline = PipelineJob("view", database)
+    _record_view(baseline, producer, reverse)
+    _record_extension(baseline, not reverse)
+    _record_extension(view, reverse)
     assert tuple(node.label for node in view.combined.upstreams) == labels
-    for label, identity in original.items():
-        node = view.nodes[label]
-        assert identity == (
-            node.node_hash(),
-            node.pipeline_hash(),
-            node.content_hash(),
-            node.node_identity_path,
+    steps = ["left", "right", "combined", "signals", "orders", "direct", "report"]
+    assert _identities(view, steps) == _identities(baseline, steps)
+    _run(view, asynchronous)
+    _run(baseline, asynchronous)
+    for label in steps:
+        assert (
+            view.nodes[label]
+            .as_table(all_info=True)
+            .sort_by("id")
+            .equals(baseline.nodes[label].as_table(all_info=True).sort_by("id"))
         )
-    if asynchronous:
-        _ = asyncio.run(view.run_async())
-    else:
-        _ = view.run()
     assert view.signals.as_table().sort_by("id")["signal"].to_pylist() == [4, 6]
     assert view.orders.as_table().sort_by("id")["amount"].to_pylist() == [8, 18]
     assert view.report.as_table().sort_by("id")["result"].to_pylist() == [4, 6]
@@ -172,6 +305,7 @@ def _reload(root: Path, through_repository: bool) -> None:
     _ = job.run(load_only=True)
     assert job.signals.as_table().sort_by("id")["load"].to_pylist() == [12, 18]
     assert job.orders.as_table().sort_by("id")["units"].to_pylist() == [6, 9]
+    assert job.direct.as_table().sort_by("id")["capacity"].to_pylist() == [12, 18]
     assert job.report.as_table().sort_by("id")["cost"].to_pylist() == [8, 18]
 
 
@@ -200,6 +334,68 @@ def test_extend_loaded_operator_graph_in_fresh_processes(
             cwd=Path(__file__).resolve().parents[2],
         )
         assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "plain_tags",
+    [True, ("id",), ("group",), ()],
+    ids=["plain", "group_data_tag", "id_data_tag", "both_data_tags"],
+)
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_extend_loaded_operator_matches_live_for_tag_arrangements(
+    tmp_path: Path,
+    plain_tags: bool | tuple[str, ...],
+    reverse: bool,
+    asynchronous: bool,
+) -> None:
+    """Changing mapping order preserves coalescing and new-node identities in each role."""
+    columns = {
+        "id": pa.array([1, 2]),
+        "group": pa.array(["a", "b"]),
+        "x": pa.array([None, 3]),
+        "y": pa.array([4, 6]),
+    }
+    tags = ["id", "group"]
+    if reverse:
+        columns = dict(reversed(tuple(columns.items())))
+        tags.reverse()
+    source = ArrowTableSource(
+        pa.Table.from_arrays(list(columns.values()), names=list(columns)),
+        tag_columns=tags,
+        tag_only_columns=plain_tags,
+        source_id="input",
+    )
+    database = InMemoryArrowDatabase()
+    first = [("x", "reading"), ("y", "mass")]
+    second = [("reading", "signal"), ("mass", "load")]
+    report = [("signal", "value"), ("load", "weight")]
+    if isinstance(plain_tags, tuple):
+        report.extend((tag, f"reported_{tag}") for tag in tags if tag not in plain_tags)
+    with PipelineJob("view", database) as original:
+        _ = source.map_data(_rename(first, reverse), label="first")
+    with original:
+        _ = original.first.map_data(_rename(second, reverse), label="second")
+    path = tmp_path / "view.json"
+    original.save(path)
+    restored = PipelineJob.load(path, database)
+    restored.bind(sources={"input": source})
+
+    for job in (original, restored):
+        with job:
+            _ = job.first.map_data(_rename(second, not reverse), label="z_repeat")
+            _ = job.second.map_data(
+                _rename(report, job is restored),
+                label="report",
+            )
+        assert set(job.nodes) == {"input", "first", "second", "report"}
+        _run(job, asynchronous)
+    labels = ["first", "second", "report"]
+    assert _identities(restored, labels) == _identities(original, labels)
+    for label in labels:
+        live = original.nodes[label].as_table(all_info=True).sort_by("id")
+        loaded = restored.nodes[label].as_table(all_info=True).sort_by("id")
+        assert loaded.equals(live)
 
 
 @pytest.mark.parametrize("read_only", [False, True])

@@ -843,29 +843,40 @@ job, use `node.as_source()` on the producer's function nodes to read stored
 results. The view needs only those sources and reconstructable operators.
 
 ```python
+@function_pod(output_keys="mass")
+def measure_mass(weight: float) -> float:
+    return weight
+
+with job:
+    measure_mass.pod(job.sources["mice"], label="mass")
+job.run()
+producer = repository.publish(job, name="view_inputs")
+
 view_job = PipelineJob("bmi_view", database=database)
 with view_job:
     metrics = job.bmi.as_source().map_data(bmi="metric", label="metrics")
     metrics.map_data(metric="reading", label="readings")
+    job.mass.as_source().map_data(mass="grams", label="weights")
 view_job.run()
 view_publication = repository.publish(view_job)
 ```
 
 Load the view with the default `read_only=False`. A job-backed source's saved
-binding records its identity but cannot reopen the origin job. Restore the
-binding by slot name from the same producer version. A source from the
-producer's stored-result view can supply that binding. Use the restored
+binding records its identity and needs the reader to reopen the origin job.
+Restore both bindings by slot name from the same producer version. Use the restored
 operator nodes inside `with loaded_view:` and then run or save the extended job.
 
 ```python
+inputs = reader.load(producer.name, ver=producer.version, read_only=True, database=database)
 loaded_view = reader.load(view_publication.name, ver=view_publication.version, database=database)
-loaded_view.bind(sources={"bmi": published_sources.nodes["bmi"]})
+loaded_view.bind(sources={"bmi": inputs.nodes["bmi"], "mass": inputs.nodes["mass"]})
 with loaded_view:
     loaded_view.metrics.map_data(metric="bmi_metric", label="display")
     loaded_view.readings.map_data(reading="bmi_reading", label="export")
+    loaded_view.weights.map_data(grams="weight_g", label="mass_display")
 loaded_view.run()
 print(sorted(loaded_view.nodes))
-# ['bmi', 'display', 'export', 'metrics', 'readings']
+# ['bmi', 'display', 'export', 'mass', 'mass_display', 'metrics', 'readings', 'weights']
 ```
 
 A stored-result source takes its slot name from the origin node's label.

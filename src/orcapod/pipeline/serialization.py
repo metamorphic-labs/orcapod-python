@@ -31,6 +31,7 @@ from orcapod.utils.schema_utils import ReservedColumnNameError, require_names_no
 if TYPE_CHECKING:
     import pyarrow as pa
 
+    from orcapod.core.sources.base import RootSource
     from orcapod.pipeline.composite_observer import CompositeObserver
     from orcapod.pipeline.logging_observer import LoggingObserver
     from orcapod.pipeline.status_observer import StatusObserver
@@ -2409,6 +2410,36 @@ def saved_fall_through_tags(descriptor: dict[str, Any]) -> tuple[str, ...]:
 # The fields of a source config that hold a nested source config: a cached source's
 # inner source and a derived source's origin.
 NESTED_SOURCE_CONFIG_KEYS = ("inner_source", "origin")
+
+
+def matches_saved_source_binding(source: RootSource, config: dict[str, Any]) -> bool:
+    """Check the saved identity and row selection before restoring a binding."""
+    if source.source_id != config.get(
+        "full_source_id"
+    ) or source.content_hash().to_string() != config.get("content_hash"):
+        return False
+    to_config = getattr(source, "to_config", None)
+    if to_config is None:
+        return False
+    try:
+        live_config = to_config()
+    except (ValueError, NotImplementedError):
+        return False
+    return _saved_row_selection(config) == _saved_row_selection(live_config)
+
+
+def _saved_row_selection(config: dict[str, Any]) -> dict[str, Any]:
+    """Extract saved settings that affect the rows returned under one identity."""
+    selection = {
+        field: config[field]
+        for field in ("where", "limit", "asof", "max_rows")
+        if field in config
+    }
+    for key in NESTED_SOURCE_CONFIG_KEYS:
+        nested = config.get(key)
+        if isinstance(nested, dict) and (fields := _saved_row_selection(nested)):
+            selection[key] = fields
+    return selection
 
 
 def warn_saved_tags_as_data(config: dict[str, Any]) -> None:
