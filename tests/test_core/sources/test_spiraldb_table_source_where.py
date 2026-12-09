@@ -3158,9 +3158,9 @@ def test_direct_scan_rejects_invalid_literals_before_routing(
     if route == "span":
         # The four values exceed the OR budget of two, leaving room for both bounds.
         cap = 2 * len(where.root.children) + 2
-        monkeypatch.setattr(connector_module, "_MAX_SCAN_COMPARISONS", cap)
+        monkeypatch.setattr(connector_module, "MAX_SCAN_COMPARISONS", cap)
     elif route == "local":
-        monkeypatch.setattr(connector_module, "_MAX_SCAN_COMPARISONS", 0)
+        monkeypatch.setattr(connector_module, "MAX_SCAN_COMPARISONS", 0)
 
     with SpiralDBKeyedConnector(_PROJECT, "default") as connector:
         table = connector.lookup_table("small_key")
