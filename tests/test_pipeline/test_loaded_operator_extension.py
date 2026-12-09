@@ -21,7 +21,7 @@ from orcapod.errors import (
     SourceSpecMismatchError,
 )
 from orcapod.operators import MapData
-from orcapod.sources import ArrowTableSource, CSVSource
+from orcapod.sources import ArrowTableSource, CSVSource, DerivedSource
 
 
 @function_pod(output_keys=("value", "weight"))
@@ -533,6 +533,7 @@ def test_stored_result_label_changes_only_the_consumer_node_hash(
     else:
         source = original
 
+    assert isinstance(source, DerivedSource)
     assert (
         source.source_name
         == f"producer:{producer.measurements.content_hash().to_string()}"

@@ -679,6 +679,7 @@ def test_source_only_result_refuses_job_backed_config(tmp_path: Path) -> None:
     a.save(saved)
 
     source_only = PipelineJob.load(saved, read_only=True).nodes["result"]
+    assert isinstance(source_only, DerivedSource)
     assert _values(source_only, "value") == [4]
     with pytest.raises(ValueError, match=r"load the job normally.*node\.as_source\(\)"):
         source_only.to_config()
