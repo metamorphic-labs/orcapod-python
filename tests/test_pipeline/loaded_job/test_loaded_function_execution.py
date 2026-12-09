@@ -82,12 +82,25 @@ else:
     assert notices == [], notices
 
 if loader == "pipeline":
+    from orcapod.sources import CSVSource
+
+    bindings = {
+        name + "_input": CSVSource(
+            Path(name + ".csv").resolve(), tag_columns=["id"], tag_only_columns=True,
+            source_id=name + "_input",
+        )
+        for name in ("available", "optional")
+    }
     if unavailable:
+        try:
+            PipelineJob.from_pipeline(loaded, database=db, sources=bindings)
+        except RuntimeError as exc:
+            assert "optional.other" in str(exc), exc
+            assert "PipelineJob.load" in str(exc), exc
+        else:
+            raise AssertionError("conversion should name the unavailable function")
         sys.exit(0)
-    loaded = PipelineJob.from_pipeline(loaded, database=db, sources={
-        label: PipelineJob.load("job.json", database=db).sources[label]
-        for label in ("available_input", "optional_input")
-    })
+    loaded = PipelineJob.from_pipeline(loaded, database=db, sources=bindings)
 
 def run(*, load_only=False):
     if run_method == "async":
@@ -164,6 +177,7 @@ assert sorted(loaded.nodes["optional"].as_table()["y"].to_pylist()) == [30]
         ("repository", "sync", "forward", "drift"),
         ("pipeline", "sync", "forward", ""),
         ("pipeline", "sync", "reverse", "missing"),
+        ("pipeline", "async", "forward", "missing"),
     ],
 )
 def test_saved_function_execution(

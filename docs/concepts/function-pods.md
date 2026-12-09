@@ -1163,6 +1163,11 @@ restored issues a `FunctionRestorationWarning` and loads read-only. A full run r
 that node has an input with no stored result. If the inputs only become known after other
 nodes run, upstream nodes may already have stored results when the error is raised.
 
+A blueprint loaded with `Pipeline.load()` can be converted with
+`PipelineJob.from_pipeline()` when its function pods are available. If conversion finds
+an unavailable function, it names the function in the error. Use `PipelineJob.load()`
+with the saved job file to keep that node read-only and reuse its stored results.
+
 `loaded.run(load_only=True)` fills its nodes from the database (see
 *Loading without computing* above): the sources are read (an in-memory source must be bound
 first, since its data is not saved), the rebuilt operators run, and each function node takes
@@ -1186,12 +1191,13 @@ it. The job file names each run's rows by the content hash the run stored them u
 loaded node's stored view reads exactly what the same node built from your code would read
 from that database, and no rows under that key is an empty result, not an error.
 
-- A function node's `as_source()` and `get_all_records()` return the rows stored under the
-  saved run's key, with the types they were stored with: those of every run of that node
-  over the same sources, not only the saved run's inputs. Rows come in the order the database
-  returns them; sort them if order matters. `as_source()` selects the most recent
-  readable version per lineage. The node itself (`as_table()`, `iter_data()`,
-  `head()`) is empty: it has not run in this process.
+- A function node's `as_source()` and `get_all_records()` read the saved run when the
+  job first loads. Each restored node that completes a full run then reads under
+  its latest committed key, including after `clear_cache()`. Saving after a direct
+  node run preserves the storage keys of untouched branches. Rows come in the
+  order the database returns them; sort them if order matters. `as_source()` selects
+  the most recent readable version per lineage. The node's in-memory views
+  (`as_table()`, `iter_data()`, `head()`) start empty.
 - Operators (a join, a filter) store outputs only when caching is enabled, under `odb_v3`.
   The saved file does not record an operator's cache mode (follow-up ITL-977), so attach a
   loaded operator node in `CacheMode.REPLAY` to read the rows its run stored:
@@ -1199,7 +1205,8 @@ from that database, and no rows under that key is an empty result, not an error.
   cache_mode=CacheMode.REPLAY)`, then read its stored view, `as_source()`, which reads
   exactly as the same node built from your code would; when the database holds no rows under
   the node's key (no table, or none of its rows), the answer is an empty result, as for that
-  node. A loaded operator node itself is empty, like every node that has not run.
+  node. During execution, REPLAY looks up the cache with the current inputs' content
+  hash, and LOG writes under that same key. A loaded operator's in-memory view starts empty.
 - A side-effect node is restored read-only, in its place in the graph, with its label,
   pipeline hash (which names its invocation log), output schema and the content hash the saved
   job's node had (a file saved before that hash was recorded gives the blueprint's), so the

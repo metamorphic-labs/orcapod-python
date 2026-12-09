@@ -1217,7 +1217,7 @@ class TestFromPipeline:
         with pytest.warns(FunctionRestorationWarning, match="local_add"):
             loaded_pipeline = Pipeline.load(str(path))
 
-        with pytest.raises(RuntimeError, match="function_pod is None"):
+        with pytest.raises(RuntimeError, match=r"local_add.*PipelineJob\.load"):
             PipelineJob.from_pipeline(loaded_pipeline, database=db)
 
     def test_from_pipeline_with_sources_binds_them(
