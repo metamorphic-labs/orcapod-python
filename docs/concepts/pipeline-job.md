@@ -889,6 +889,13 @@ Use the same loaded view to extend its operator steps. A separate
 `PipelineJob` can start from stored function results via `node.as_source()`.
 Operator outputs are outside this published-view workflow.
 
+An operator job saved with directly captured root sources lists their slot names
+in `recording.direct_source_slots`. This field lets a loaded job reuse those
+sources through `job.sources` when adding branches. A source captured directly
+and one bound to a same-name slot declaration can have identical saved schemas
+and bindings. Jobs with no directly captured root sources omit the field. For a
+job saved without this field, build new branches from its loaded nodes.
+
 ## How it connects to other concepts
 
 - A job records applications of [Function Pods](function-pods.md) and

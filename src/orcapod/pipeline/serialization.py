@@ -23,6 +23,7 @@ from orcapod.logical_types.identifier import (
     arrow_type_identifier,
     require_readable,
 )
+from orcapod.protocols.core_protocols.sources import SourceProtocol
 from orcapod.semantic_types._schema_conversion import arrow_schema_for_types
 from orcapod.types import Schema
 from orcapod.types.argument_groups import SymmetricGroup
@@ -2418,11 +2419,10 @@ def matches_saved_source_binding(source: RootSource, config: dict[str, Any]) -> 
         "full_source_id"
     ) or source.content_hash().to_string() != config.get("content_hash"):
         return False
-    to_config = getattr(source, "to_config", None)
-    if to_config is None:
+    if not isinstance(source, SourceProtocol):
         return False
     try:
-        live_config = to_config()
+        live_config = source.to_config()
     except (ValueError, NotImplementedError):
         return False
     return _saved_row_selection(config) == _saved_row_selection(live_config)

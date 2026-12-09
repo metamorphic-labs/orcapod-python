@@ -71,10 +71,7 @@ def test_repeated_loaded_operator_coalesces(
 
 
 @pytest.mark.parametrize("source_type", ["arrow", "csv"])
-@pytest.mark.parametrize("legacy", [False, True])
-def test_reuse_restored_direct_source(
-    tmp_path: Path, source_type: str, legacy: bool
-) -> None:
+def test_reuse_restored_direct_source(tmp_path: Path, source_type: str) -> None:
     """The restored concrete input can start another branch of its own job."""
     csv = tmp_path / "input.csv"
     csv.write_text("id,group,x,y\n1,a,2,4\n2,b,3,6\n")
@@ -93,16 +90,14 @@ def test_reuse_restored_direct_source(
         _ = source.map_data(x="reading", y="mass", label="first")
     path = tmp_path / "view.json"
     original.save(path)
-    if legacy:
-        saved = json.loads(path.read_text())
-        saved.pop("recording", None)
-        path.write_text(json.dumps(saved))
+    restored = PipelineJob.load(path, database)
+    restored.save(path)
+    assert json.loads(path.read_text())["recording"] == {
+        "direct_source_slots": ["input"]
+    }
     restored = PipelineJob.load(path, database)
     if source_type == "arrow":
         restored.bind(sources={"input": source})
-    if legacy:
-        restored.save(path)
-        assert "recording" not in json.loads(path.read_text())
     for job in (original, restored):
         with job:
             _ = MapData({"x": "signal", "y": "load"})(
@@ -120,15 +115,71 @@ def test_restored_declared_slot_still_refuses_direct_capture(tmp_path: Path) -> 
     path.write_text("id,group,x,y\n1,a,2,4\n2,b,3,6\n")
     source = CSVSource(path, ["id", "group"], tag_only_columns=True, source_id="input")
     database = InMemoryArrowDatabase()
+    rename = MapData({"x": "reading", "y": "mass"})
     slot = SourceNode.from_stream(source)
     with PipelineJob("view", database) as original:
-        _ = MapData({"x": "reading", "y": "mass"})(slot, label="first")
+        _ = rename(slot, label="first")
     original.bind(sources={"input": source})
     saved = tmp_path / "view.json"
     original.save(saved)
+    declared_payload = json.loads(saved.read_text())
+    assert "recording" not in declared_payload
+
+    with PipelineJob("view", database) as direct:
+        _ = rename(source, label="first")
+    direct_path = tmp_path / "direct.json"
+    direct.save(direct_path)
+    direct_payload = json.loads(direct_path.read_text())
+    assert direct_payload.pop("recording") == {"direct_source_slots": ["input"]}
+    assert direct_payload == declared_payload
+
     restored = PipelineJob.load(saved, database)
+    restored.save(saved)
+    assert "recording" not in json.loads(saved.read_text())
     with restored, pytest.raises(InconsistentSourceError, match="declared from"):
         _ = MapData({"x": "value", "y": "weight"})(restored.sources["input"])
+    with restored:
+        _ = restored.first.map_data(reading="value", mass="weight", label="next")
+    assert set(restored.nodes) == {"input", "first", "next"}
+
+
+def test_unavailable_source_restore_requires_source_protocol(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A partial source interface cannot establish a saved binding."""
+    csv = tmp_path / "input.csv"
+    csv.write_text("id,group,x,y\n1,a,2,4\n2,b,3,6\n")
+    source = CSVSource(csv, ["id", "group"], tag_only_columns=True, source_id="input")
+
+    class WriteOnlyCSVSource(CSVSource):
+        """A source that can export a config without supporting reconstruction."""
+
+    partial = WriteOnlyCSVSource(
+        csv, ["id", "group"], tag_only_columns=True, source_id="input"
+    )
+    monkeypatch.setattr(WriteOnlyCSVSource, "from_config", None)
+    assert partial.to_config() == source.to_config()
+    assert partial.content_hash() == source.content_hash()
+    database = InMemoryArrowDatabase()
+    with PipelineJob("view", database) as original:
+        _ = source.map_data(x="reading", y="mass", label="first")
+    path = tmp_path / "view.json"
+    original.save(path)
+    monkeypatch.setattr(
+        "orcapod.pipeline.serialization.resolve_source_from_config", lambda _: None
+    )
+    restored = PipelineJob.load(path, database)
+    restored.bind(sources={"input": partial})
+    with (
+        restored,
+        pytest.raises(InconsistentSourceError, match="not as captured.*input"),
+    ):
+        _ = restored.first.map_data(reading="value", mass="weight", label="next")
+
+    restored.bind(sources={"input": source})
+    with restored:
+        _ = restored.first.map_data(reading="value", mass="weight", label="next")
+    assert set(restored.nodes) == {"input", "first", "next"}
 
 
 def _identities(job: PipelineJob, labels: list[str]) -> dict[str, tuple[object, ...]]:

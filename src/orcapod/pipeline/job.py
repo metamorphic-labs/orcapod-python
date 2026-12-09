@@ -26,7 +26,6 @@ from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.nodes.source_node import (
     SourceJobNode,
     prospective_source_bindings,
-    slot_name_for,
 )
 from orcapod.core.nodes.staleness import RunHoldingNode
 from orcapod.core.sources.base import RootSource
@@ -334,7 +333,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._sources_as_captured: dict[str, cp.StreamProtocol | None] = {}
         # A saved but unavailable source can establish its original binding once.
         self._unrestored_sources: dict[str, dict[str, Any]] = {}
-        self._saved_direct_source_slots: set[str] | None = None
+        self._saved_direct_source_slots: set[str] = set()
         self._saved_operator_invocation_labels: dict[str, str | None] = {}
         # Record the capture keys of rebuilt operator nodes as they are recompiled.
         self._restored_step_keys: dict[int, str] = {}
@@ -510,11 +509,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         leaves = []
         for key, slot in slots.items():
             source = slot.bound_source
-            # Older jobs only recorded slot names, including implicit source names.
-            if isinstance(source, RootSource) and (
-                slot_name_for(source) == slot.name
-                if self._saved_direct_source_slots is None
-                else slot.name in self._saved_direct_source_slots
+            # A matching name and schema can also come from a declared slot.
+            if (
+                isinstance(source, RootSource)
+                and slot.name in self._saved_direct_source_slots
             ):
                 capture_key = graph_hash(source).to_string()
                 leaf_stream = source
@@ -2447,7 +2445,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     return {}
 
         recording: dict[str, Any] = {}
-        if direct_slots is not None:
+        if direct_slots:
             recording["direct_source_slots"] = sorted(direct_slots)
         if invocation_labels:
             recording["operator_invocation_labels"] = invocation_labels
@@ -3002,8 +3000,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         job._sources = dict(sources)
         job._unresolved_sources = unresolved_sources
         recording = data.get("recording", {})
-        if (direct_slots := recording.get("direct_source_slots")) is not None:
-            job._saved_direct_source_slots = set(direct_slots)
+        job._saved_direct_source_slots = set(recording.get("direct_source_slots", ()))
         job._saved_operator_invocation_labels = recording.get(
             "operator_invocation_labels", {}
         )
