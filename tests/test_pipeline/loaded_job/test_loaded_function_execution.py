@@ -209,6 +209,57 @@ def test_saved_function_execution(
     _process(tmp_path, _READ, loader, method, change)
 
 
+def test_loaded_job_computes_with_an_imported_function_pod(tmp_path: Path) -> None:
+    """A module-level function pod can compute a new row after a full load."""
+    _ = (tmp_path / "transform.py").write_text(
+        """\
+from orcapod.core.function_pod import side_effect_function_pod
+from orcapod.invocation import InvocationContext
+
+@side_effect_function_pod(output_keys="y")
+def double(x: int, ctx: InvocationContext) -> int:
+    return 2 * x
+"""
+    )
+    _process(
+        tmp_path,
+        """\
+from pathlib import Path
+
+from orcapod import PipelineJob
+from orcapod.databases import DeltaTableDatabase
+from orcapod.sources import CSVSource
+from transform import double
+
+path = Path("source.csv").resolve()
+path.write_text("id,x\\n1,10\\n")
+job = PipelineJob("saved", database=DeltaTableDatabase("store"))
+with job:
+    double(CSVSource(path, tag_columns=["id"], tag_only_columns=True), label="double")
+job.run()
+job.save("job.json")
+""",
+    )
+    _process(
+        tmp_path,
+        """\
+from pathlib import Path
+
+from orcapod import PipelineJob
+from orcapod.databases import DeltaTableDatabase
+from orcapod.pipeline.serialization import LoadStatus
+
+job = PipelineJob.load("job.json", database=DeltaTableDatabase("store"))
+node = job.nodes["double"]
+assert node.load_status is LoadStatus.FULL
+with Path("source.csv").open("a") as source:
+    source.write("2,20\\n")
+assert job.run().nodes["double"].reused == 1
+assert sorted(node.as_table()["y"].to_pylist()) == [20, 40]
+""",
+    )
+
+
 @pytest.mark.parametrize("method", ["sync", "async"])
 def test_missing_results_of_an_upstream_computation(
     tmp_path: Path, method: str
