@@ -2415,9 +2415,10 @@ NESTED_SOURCE_CONFIG_KEYS = ("inner_source", "origin")
 
 def matches_saved_source_binding(source: RootSource, config: dict[str, Any]) -> bool:
     """Check the saved identity and row selection before restoring a binding."""
-    if source.source_id != config.get(
-        "full_source_id"
-    ) or source.content_hash().to_string() != config.get("content_hash"):
+    identities = dict(saved_source_identifiers(config))
+    if source.source_id != identities.get(
+        "source_id"
+    ) or source.content_hash().to_string() != identities.get("content_hash"):
         return False
     if not isinstance(source, SourceProtocol):
         return False

@@ -182,6 +182,47 @@ def test_unavailable_source_restore_requires_source_protocol(
     assert set(restored.nodes) == {"input", "first", "next"}
 
 
+def test_unavailable_cached_source_can_restore_saved_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the cache with the saved source identity can restore recording."""
+    cache_database = InMemoryArrowDatabase()
+
+    def arrow_source(name: str) -> ArrowTableSource:
+        return ArrowTableSource(
+            pa.table({"id": [1, 2], "group": ["a", "b"], "x": [2, 3], "y": [4, 6]}),
+            tag_columns=["id", "group"],
+            tag_only_columns=True,
+            source_id=name,
+        )
+
+    source = arrow_source("input").cached(cache_database)
+    different = arrow_source("alternate").cached(cache_database)
+    database = DeltaTableDatabase(tmp_path / "results")
+    with PipelineJob("view", database) as original:
+        _ = source.map_data(x="reading", y="mass", label="first")
+    path = tmp_path / "view.json"
+    original.save(path)
+
+    def unavailable_cache(_: object) -> InMemoryArrowDatabase:
+        raise NotImplementedError("The cache database must be supplied live.")
+
+    monkeypatch.setattr(InMemoryArrowDatabase, "from_config", unavailable_cache)
+    restored = PipelineJob.load(path, database)
+    assert set(restored.unbound_sources) == {"input"}
+    restored.bind(sources={"input": different})
+    with (
+        restored,
+        pytest.raises(InconsistentSourceError, match="not as captured.*input"),
+    ):
+        _ = restored.first.map_data(reading="value", mass="weight", label="next")
+
+    restored.bind(sources={"input": source})
+    with restored:
+        _ = restored.first.map_data(reading="value", mass="weight", label="next")
+    assert set(restored.nodes) == {"input", "first", "next"}
+
+
 def _identities(job: PipelineJob, labels: list[str]) -> dict[str, tuple[object, ...]]:
     result = {}
     for label in labels:
