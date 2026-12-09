@@ -40,7 +40,9 @@ create a job from a standalone blueprint with explicit source bindings.
   match. Under a different name, the imported slot remains separate and uses
   the existing object for the same source hash and configuration. Compare saved
   assignments even when their inputs are unavailable and keep unresolved recipes
-  on save. Report all source slot conflicts before adding nodes. Preserve the ITL-1559 rules
+  on save. Report source slot conflicts and mismatched known key columns for a
+  shared source ID before adding nodes. Serialize only sources that need an
+  assignment comparison. Preserve the ITL-1559 rules
   about mixing direct capture with named slots and extending a job after a slot
   was compiled unbound and then bound.
 - Start with fresh run state. The template job's saved database bindings and

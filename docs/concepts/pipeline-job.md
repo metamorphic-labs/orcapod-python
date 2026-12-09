@@ -875,10 +875,11 @@ job, or publish it under its new name.
 A template slot reuses an existing slot with the same name, source content hash,
 and saved source configuration. Conflicting slots are reported together before the
 template is added, including conflicts between assignments whose sources are
-unavailable. Saving keeps each unbound slot's source configuration. Distinct named
-slots can share a source object with the same saved configuration. If you previously
-captured the source directly, declare it as
-a named slot in your job before adding a template that needs it under a different
+unavailable. Assignments with the same source ID must agree on known record key
+columns. When you save a job with a template, each unbound slot keeps its source
+configuration. Distinct named slots can share a source object with the same saved
+configuration. If you previously captured the source directly, declare it as a
+named slot in your job before adding a template that needs it under a different
 slot name. If you compile the job with an unbound slot and bind it later, additive
 capture from that job can be refused. Both limits also apply to template slots
 (ITL-1559).

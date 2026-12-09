@@ -1016,13 +1016,18 @@ def saved_source_id(config: dict[str, Any]) -> str:
     return "unknown"
 
 
-def saved_source_identifiers(config: dict[str, Any]) -> set[tuple[str, str]]:
-    """Read the source ID and content hash available without rebuilding a source."""
+def _saved_source_identity_config(config: dict[str, Any]) -> dict[str, Any]:
+    """Unwrap caches to the saved recipe that owns the source identity."""
     inner = config.get("inner_source")
     while config.get("source_type") == "cached" and isinstance(inner, dict):
         config = cast("dict[str, Any]", inner)
         inner = config.get("inner_source")
+    return config
 
+
+def saved_source_identifiers(config: dict[str, Any]) -> set[tuple[str, str]]:
+    """Read the source ID and content hash available without rebuilding a source."""
+    config = _saved_source_identity_config(config)
     identifiers: set[tuple[str, str]] = set()
     source_id = saved_source_id(config)
     if source_id != "unknown":
@@ -1031,6 +1036,24 @@ def saved_source_identifiers(config: dict[str, Any]) -> set[tuple[str, str]]:
     if isinstance(content_hash, str):
         identifiers.add(("content_hash", content_hash))
     return identifiers
+
+
+def saved_source_key_columns(config: dict[str, Any]) -> tuple[str, ...] | None:
+    """Return the keys known from a saved recipe, without opening its storage."""
+    from orcapod.core.sources.stream_builder import normalize_record_id_columns
+
+    config = _saved_source_identity_config(config)
+    if "record_id_columns" not in config:
+        return None
+    keys = normalize_record_id_columns(config["record_id_columns"])
+    if keys is None and config.get("source_type") in {
+        "arrow_table",
+        "csv",
+        "delta_table",
+        "derived",
+    }:
+        return ()
+    return keys
 
 
 def _source_proxy_from_config(

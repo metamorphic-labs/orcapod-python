@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from typing import cast
 
+import pyarrow as pa
 import pytest
 
 from orcapod import Pipeline, PipelineJob, function_pod
@@ -391,6 +392,98 @@ def test_template_resave_keeps_unresolved_slot_with_same_config_as_live_slot(
     loaded = PipelineJob.load(saved)
     assert set(loaded.sources) == {"first_slot", "second_slot"}
     assert loaded.sources["first_slot"] is loaded.sources["second_slot"]
+
+
+def _csv_with_schema_metadata(path: Path) -> CSVSource:
+    _ = path.write_text("id,x\n1,2\n")
+    return CSVSource(
+        path,
+        source_id="existing",
+        tag_columns=["id"],
+        tag_only_columns=True,
+        schema=pa.schema(
+            [pa.field(name, pa.int64(), nullable=False) for name in ("id", "x")],
+            metadata={b"note": b"fixture"},
+        ),
+    )
+
+
+def test_template_import_does_not_serialize_unrelated_live_source(
+    tmp_path: Path,
+) -> None:
+    existing = _csv_with_schema_metadata(tmp_path / "existing.csv")
+    job = PipelineJob("recipient", database=InMemoryArrowDatabase())
+    with job:
+        _ = double.pod(existing, label="retained")
+    _ = job.run()
+    retained = job.nodes["retained"]
+    incoming = _csv(tmp_path / "incoming.csv", "incoming", 8)
+    path = _named_template(tmp_path, incoming)
+
+    assert job.add_from_template(path) == {"imported": "imported", "compute": "compute"}
+    assert job.nodes["retained"] is retained
+    _ = job.run()
+    assert retained.as_table()["z"].to_pylist() == [4]
+    assert job.nodes["compute"].as_table()["y"].to_pylist() == [9]
+
+
+def test_template_refuses_comparison_with_unserializable_candidate(
+    tmp_path: Path,
+) -> None:
+    existing = _csv_with_schema_metadata(tmp_path / "existing.csv")
+    job = PipelineJob("recipient", database=InMemoryArrowDatabase())
+    with job:
+        _ = double.pod(existing, label="retained")
+    incoming = _csv(tmp_path / "incoming.csv", "incoming", 8)
+    path = _named_template(tmp_path, incoming, name="existing")
+    retained = job.nodes
+
+    with pytest.raises(
+        InconsistentSourceError, match=r"slot 'existing'.*metadata cannot be saved"
+    ):
+        _ = job.add_from_template(path)
+
+    assert job.nodes == retained
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_template_refuses_distinct_keys_for_same_source_id_when_a_file_is_missing(
+    tmp_path: Path,
+    reverse: bool,
+) -> None:
+    files = (tmp_path / "first.csv", tmp_path / "second.csv")
+    sources = []
+    for file, key in zip(files, ("id", "x"), strict=True):
+        _ = file.write_text("id,x\n1,2\n")
+        sources.append(
+            CSVSource(
+                file,
+                source_id="shared",
+                tag_columns=["id"],
+                tag_only_columns=True,
+                record_id_columns=key,
+            )
+        )
+    assert sources[0].content_hash() != sources[1].content_hash()
+    first = _named_template(tmp_path, sources[0], "first_slot")
+    first = first.rename(tmp_path / "first.json")
+    second = _named_template(tmp_path, sources[1], "second_slot")
+    files[0].unlink()
+    initial, conflicting = (second, first) if reverse else (first, second)
+    job = PipelineJob("recipient", database=InMemoryArrowDatabase())
+    _ = job.add_from_template(initial)
+    snapshot = tmp_path / "snapshot.json"
+    job.save(snapshot)
+    before = snapshot.read_bytes()
+
+    with pytest.raises(
+        InconsistentSourceError, match=r"shared.*different key columns"
+    ) as error:
+        _ = job.add_from_template(conflicting)
+
+    assert "first_slot" in str(error.value) and "second_slot" in str(error.value)
+    job.save(snapshot)
+    assert snapshot.read_bytes() == before
 
 
 @function_pod(output_keys="squared")

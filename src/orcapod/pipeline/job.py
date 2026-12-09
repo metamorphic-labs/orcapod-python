@@ -78,6 +78,7 @@ from orcapod.pipeline.source_consistency import (
     invocation_source_uses,
     require_consistent_sources,
     require_live_source_bindings,
+    require_matching_source_keys,
 )
 from orcapod.pipeline.source_only_job import SourceOnlyPipelineJob
 from orcapod.protocols import core_protocols as cp
@@ -2499,54 +2500,93 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             for key, node in nodes.items()
             if isinstance(node, SourceJobNode)
         }
+        existing_assignments = {
+            name: _TemplateSourceAssignment.from_slot(
+                slot, self._unresolved_sources.get(name)
+            )
+            for name, (_, slot) in existing_slots.items()
+        }
+        incoming = {
+            key: _TemplateSourceAssignment.from_slot(
+                slot, template._unresolved_sources.get(slot.name)
+            )
+            for key, slot in template._capture_keyed(
+                template._persistent_node_map
+            ).items()
+            if isinstance(slot, SourceJobNode)
+        }
+        by_hash: dict[str | None, list[_TemplateSourceAssignment]] = {}
+        by_source_id: dict[str | None, list[_TemplateSourceAssignment]] = {}
         sources: dict[str, cp.StreamProtocol] = {}
         raw_sources: set[str] = set()
-        existing_assignments: dict[str, tuple[str | None, dict[str, Any] | None]] = {}
-        configs_by_hash: dict[str, list[dict[str, Any] | None]] = {}
-        for name, (key, slot) in existing_slots.items():
-            assignment = _template_source_assignment(slot, self._unresolved_sources)
-            existing_assignments[name] = assignment
-            identity, config = assignment
-            if identity is None:
+
+        def index(assignment: _TemplateSourceAssignment) -> None:
+            if assignment.content_hash is not None:
+                by_hash.setdefault(assignment.content_hash, []).append(assignment)
+            if assignment.source_id is not None:
+                by_source_id.setdefault(assignment.source_id, []).append(assignment)
+
+        for name, assignment in existing_assignments.items():
+            index(assignment)
+            identity = assignment.content_hash
+            source = assignment.slot.bound_source
+            if identity is None or source is None:
                 continue
-            configs_by_hash.setdefault(identity, []).append(config)
-            if (source := slot.bound_source) is not None:
-                sources.setdefault(identity, source)
-            recorded = self._source_streams.get(key)
-            if (
-                source is not None
-                and recorded is not None
-                and not isinstance(recorded, SourceNodeBase)
-            ):
+            sources.setdefault(identity, source)
+            recorded = self._source_streams.get(existing_slots[name][0])
+            if recorded is not None and not isinstance(recorded, SourceNodeBase):
                 raw_sources.add(identity)
+
+        recipes: dict[int, dict[str, Any] | None] = {}
+
+        def recipe(assignment: _TemplateSourceAssignment) -> dict[str, Any] | None:
+            key = id(assignment.slot)
+            if key not in recipes:
+                recipes[key] = assignment.configuration()
+            return recipes[key]
 
         matches: dict[str, str] = {}
         conflicts: list[str] = []
-        for key, node in template._capture_keyed(template._persistent_node_map).items():
-            if not isinstance(node, SourceJobNode):
+        known_keys: dict[str, list[tuple[str, tuple[str, ...]]]] = {}
+        for assignment in chain(existing_assignments.values(), incoming.values()):
+            if assignment.source_id is not None and assignment.keys is not None:
+                known_keys.setdefault(assignment.source_id, []).append(
+                    (f"slot {assignment.slot.name!r}", assignment.keys)
+                )
+        for source_id, keys in known_keys.items():
+            try:
+                require_matching_source_keys(source_id, keys)
+            except InconsistentSourceError as exc:
+                conflicts.append(str(exc).rstrip("."))
+
+        for key, assignment in incoming.items():
+            node = assignment.slot
+            identity = assignment.content_hash
+            same_slot = existing_assignments.get(node.name)
+            same_hash = by_hash.get(identity, [])
+            related = [*same_hash, *by_source_id.get(assignment.source_id, [])]
+            if same_slot is not None:
+                related.append(same_slot)
+            try:
+                for candidate in related:
+                    recipe(candidate)
+                config = recipe(assignment) if related else None
+            except InconsistentSourceError as exc:
+                conflicts.append(str(exc).rstrip("."))
                 continue
-            assignment = _template_source_assignment(node, template._unresolved_sources)
-            identity, config = assignment
-            if identity is not None:
-                other_configs = configs_by_hash.setdefault(identity, [])
-                if any(other != config for other in other_configs) or (
-                    other_configs
-                    and config is None
-                    and node.bound_source is not sources.get(identity)
-                ):
-                    conflicts.append(
-                        f"slot {node.name!r} has the same source content hash as an "
-                        "existing source with a different saved configuration"
-                    )
-                    continue
-                other_configs.append(config)
-            if existing := existing_slots.get(node.name):
-                existing_key, slot = existing
+            if any(recipe(candidate) != config for candidate in same_hash):
+                conflicts.append(
+                    f"slot {node.name!r} has the same source content hash as an "
+                    "existing source with a different saved configuration"
+                )
+                continue
+            if same_slot is not None:
                 if (
-                    assignment == existing_assignments[node.name]
-                    and node.node_hash() == slot.node_hash()
+                    identity == same_slot.content_hash
+                    and config == recipe(same_slot)
+                    and node.node_hash() == same_slot.slot.node_hash()
                 ):
-                    matches[key] = existing_key
+                    matches[key] = existing_slots[node.name][0]
                 else:
                     conflicts.append(
                         f"slot {node.name!r} already has a different source or schema"
@@ -2562,6 +2602,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     f"slot {node.name!r} would share source {source_name!r} "
                     "with a direct capture (ITL-1559). Declare the existing source as a named slot in the job"
                 )
+            index(assignment)
         if conflicts:
             raise InconsistentSourceError(
                 "Cannot add pipeline job template. "
@@ -3435,23 +3476,63 @@ def _template_step_identity(node: JobNode) -> tuple[str, str] | None:
     return None
 
 
-def _template_source_assignment(
-    slot: SourceJobNode, unresolved: Mapping[str, dict[str, Any]]
-) -> tuple[str | None, dict[str, Any] | None]:
-    """Read a slot's binding identity even when its saved source is unavailable."""
-    from orcapod.pipeline.serialization import saved_source_identifiers
+@dataclass(frozen=True, slots=True)
+class _TemplateSourceAssignment:
+    """Index a slot by identity before asking its source to serialize."""
 
-    if (source := slot.bound_source) is not None:
-        config = (
-            cast("cp.SourceProtocol", source).to_config()
-            if hasattr(source, "to_config")
-            else None
+    slot: SourceJobNode
+    content_hash: str | None = None
+    source_id: str | None = None
+    keys: tuple[str, ...] | None = None
+    saved_config: dict[str, Any] | None = None
+
+    @classmethod
+    def from_slot(
+        cls, slot: SourceJobNode, saved: dict[str, Any] | None
+    ) -> _TemplateSourceAssignment:
+        """Read the live identity or use what the retained recipe records."""
+        from orcapod.pipeline.serialization import (
+            saved_source_identifiers,
+            saved_source_key_columns,
         )
-        return source.content_hash().to_string(), config
-    config = unresolved.get(slot.name)
-    if config is None:
-        return None, None
-    return dict(saved_source_identifiers(config)).get("content_hash"), config
+
+        if isinstance(source := slot.bound_source, RootSource):
+            return cls(
+                slot,
+                source.content_hash().to_string(),
+                source.source_id,
+                source._resolved_key_columns,
+            )  # pyright: ignore[reportPrivateUsage]  # same keys as source consistency
+        if source is not None:
+            return cls(slot, source.content_hash().to_string())
+        if saved is None:
+            return cls(slot)
+        identifiers = dict(saved_source_identifiers(saved))
+        return cls(
+            slot,
+            identifiers.get("content_hash"),
+            identifiers.get("source_id"),
+            saved_source_key_columns(saved),
+            saved,
+        )
+
+    def configuration(self) -> dict[str, Any] | None:
+        """Serialize a live source only when its assignment must be compared."""
+        source = self.slot.bound_source
+        if source is None:
+            return self.saved_config
+        try:
+            if not hasattr(source, "to_config"):
+                raise ValueError(
+                    "the live source does not expose a saved configuration"
+                )
+            return cast("cp.SourceProtocol", source).to_config()
+        except Warning:
+            raise
+        except Exception as exc:
+            raise InconsistentSourceError(
+                f"slot {self.slot.name!r} cannot compare its saved source configuration because {exc}"
+            ) from exc
 
 
 def _saved_template_definitions(blueprint: Pipeline) -> dict[str, dict[str, Any]]:
