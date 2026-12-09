@@ -333,6 +333,44 @@ def test_unbound_in_memory_load_hides_location(
     assert loaded.unbound_sources == [uri]
 
 
+@pytest.mark.parametrize("route", ["recompile", "blueprint"])
+def test_copied_unbound_slot_hides_default_filename(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    route: str,
+) -> None:
+    """Copying a slot keeps the automatic name hidden in run reports."""
+    monkeypatch.chdir(tmp_path)
+    filename = "readings.csv"
+    _ = Path(filename).write_text("x,y\n3,8\n4,9\n")
+    db = InMemoryArrowDatabase()
+    with PipelineJob(database=db) as job:
+        _ = CSVSource(filename).select_data_columns(["x"], label="selected")
+    slot = job.nodes[filename]
+    assert isinstance(slot, SourceJobNode)
+    slot.bound_source = None
+
+    with caplog.at_level(logging.WARNING):
+        before = job.run(load_only=True)
+        (warning,) = _binding_warnings(caplog.text)
+        assert "slots #1 are unbound" in warning
+        assert filename not in repr(before)
+        caplog.clear()
+
+        if route == "recompile":
+            job.compile()
+        else:
+            job = PipelineJob.from_pipeline(job.as_pipeline(), database=db)
+
+        assert job.nodes[filename] is not slot
+        summary = job.run(load_only=True)
+    assert summary.unbound_sources == (filename,)
+    (warning,) = _binding_warnings(caplog.text)
+    assert "slots #1 are unbound" in warning
+    assert filename not in warning and filename not in repr(summary)
+
+
 @pytest.mark.parametrize("loader", ["repository", "file"])
 def test_targeted_run_preserves_saved_source_slot_numbers(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, loader: str

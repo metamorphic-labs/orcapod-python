@@ -620,6 +620,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
                 tag_schema, converter, data_schema
             )
         self._name = name
+        self._default_source_name = False
         self._tag_schema = tag_schema
         self._data_schema = data_schema
         # The Arrow types of the slot's columns, which its identity is built from
@@ -686,12 +687,14 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         ``from_slot``, ``as_node``, ...), so no copy drops a piece: the given Arrow
         schemas, the saved Arrow type texts of an unresolved slot (ITL-640) and the
         saved pipeline hash, which does not depend on the slot's name, are always
-        kept. The label is kept when this slot has *other*'s name.
+        kept. The label and automatic-name flag are kept when this slot has
+        *other*'s name.
         """
         self._saved_pipeline_hash = other._saved_pipeline_hash
         self._given_arrow_schemas = other._given_arrow_schemas
         if self._name == other._name:
             self._label = other._label
+            self._default_source_name |= other._default_source_name
         self._saved_arrow_texts = other._saved_arrow_texts
 
     def _pending_columns(self) -> dict[str, str]:
@@ -2187,7 +2190,6 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         self._declared_form: _DeclaredForm | None = None
         self._binding_owner: weakref.ReferenceType[PipelineJob] | None = None
         self._slot_display_position: int | None = None
-        self._default_source_name = False
         self._job_backed_binding = False
         if bound_source is not None:
             # Checks the source and, for a narrower one, records how its rows become
