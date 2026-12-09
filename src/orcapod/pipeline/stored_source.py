@@ -347,6 +347,8 @@ def _require_descriptor_fields(descriptor: object) -> None:
         for key in _REQUIRED_TEXT_FIELDS
     ):
         raise InvalidStoredNodeError("invalid stored node descriptor")
+    if fields["table_scope"] not in ("pipeline_hash", "content_hash"):
+        raise InvalidStoredNodeError("invalid stored node descriptor")
     if not isinstance(fields.get("node_uri"), list) or not isinstance(
         fields.get("output_schema"), dict
     ):
@@ -529,7 +531,8 @@ def saved_stored_node_dependencies(
     try:
         database = _open_database(clean["database"], None)
     except StoredSourceUnavailableError:
-        return ()
+        # The producer's own scope needs its storage; what it records does not.
+        return _binding_dependencies(clean)
     descriptor = clean["node"]
     discovered = descriptor["node_type"] in (
         "function",
@@ -542,6 +545,35 @@ def saved_stored_node_dependencies(
     )
     producer = StoredBindingDependency(scope, descriptor["label"], ())
     return (producer, *_binding_dependencies(clean))
+
+
+def saved_source_dependencies(
+    config: dict[str, Any],
+) -> tuple[StoredBindingDependency, ...]:
+    """Return what every saved locator in a source config records.
+
+    A cache wrapper or a derived source keeps the stored-result source it reads
+    under a nested config (``serialization.NESTED_SOURCE_CONFIG_KEYS``); its locator
+    is read there too, from the config alone: no wrapper is rebuilt.
+    """
+    from orcapod.pipeline.serialization import NESTED_SOURCE_CONFIG_KEYS
+
+    dependencies: dict[StoredBindingDependency, None] = {}
+    pending = [config]
+    while pending:
+        current = pending.pop()
+        if isinstance(stored_node := current.get("stored_node"), dict):
+            dependencies.update(
+                dict.fromkeys(
+                    saved_stored_node_dependencies(cast("dict[str, Any]", stored_node))
+                )
+            )
+        pending.extend(
+            cast("dict[str, Any]", nested)
+            for key in reversed(NESTED_SOURCE_CONFIG_KEYS)
+            if isinstance(nested := current.get(key), dict)
+        )
+    return tuple(dependencies)
 
 
 def resolve_stored_node(

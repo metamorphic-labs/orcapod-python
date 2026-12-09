@@ -31,7 +31,7 @@ from orcapod.errors import SourceCheckFailedWarning, SourceSpecMismatchError
 from orcapod.pipeline.source_only_job import SourceOnlyPipelineJob
 from orcapod.pipeline.stored_source import StoredSourceUnavailableError
 from orcapod.protocols.core_protocols import StreamProtocol
-from orcapod.sources import CSVSource, DerivedSource, DictSource
+from orcapod.sources import CachedSource, CSVSource, DerivedSource, DictSource
 from orcapod.system_constants import constants
 from orcapod.types import CacheMode
 
@@ -778,6 +778,87 @@ def test_read_only_view_result_saves_without_a_missing_record(tmp_path: Path) ->
     assert _values(restored, "value") == [4]
 
 
+def _records(source: StreamProtocol) -> list[dict[str, object]]:
+    assert isinstance(source, DerivedSource)
+    return source.to_config()["stored_node"].get("binding_dependencies", [])
+
+
+@pytest.mark.parametrize("from_view", [False, True], ids=["loaded", "view"])
+def test_result_over_a_read_only_view_keeps_its_saved_record(
+    tmp_path: Path, from_view: bool
+) -> None:
+    """A job over a view's result records what the view's saved graph recorded."""
+    _, b, saved = _feedback_pair(tmp_path)
+    database = DeltaTableDatabase(tmp_path / "store")
+    if from_view:
+        upstream = PipelineJob.load(saved, read_only=True).nodes["result"]
+    else:
+        upstream = PipelineJob.load(saved).result.as_source()
+    with PipelineJob(name="consumer", database=database) as consumer:
+        _ = increment.pod(upstream, label="again")
+    consumer.run()
+    restored = DerivedSource.from_config(
+        json.loads(json.dumps(consumer.again.as_source().to_config()))
+    )
+    assert {entry["scope"] for entry in _records(restored)} >= {
+        entry["scope"] for entry in _records(upstream)
+    }
+    original = b.sources["second"]
+    with pytest.raises(SourceSpecMismatchError, match=r"'second'.*ITL-1559"):
+        b.bind(sources={"second": restored})
+    assert b.sources["second"] is original
+
+
+def test_read_only_view_records_a_binding_inside_a_cache_wrapper(
+    tmp_path: Path,
+) -> None:
+    """A saved binding nested in a cache wrapper keeps its record in the view."""
+    a = _feedback_job(tmp_path / "store", "first")
+    b = _feedback_job(tmp_path / "store", "second")
+    cached = CachedSource(
+        b.result.as_source(), cache_database=DeltaTableDatabase(tmp_path / "cache")
+    )
+    a.bind(sources={"first": cached})
+    a.run()
+    saved = tmp_path / "first.json"
+    a.save(saved)
+    assert (
+        "stored_node"
+        not in json.loads(saved.read_text())["bindings"]["sources"]["first"]
+    )
+
+    view_source = PipelineJob.load(saved, read_only=True).nodes["result"]
+    control = PipelineJob.load(saved).result.as_source()
+    assert _records(view_source)
+    assert _records(view_source) == _records(control)
+    with pytest.raises(SourceSpecMismatchError, match="ITL-1559"):
+        b.bind(sources={"second": view_source})
+
+
+def test_read_only_view_keeps_records_of_an_unavailable_producer(
+    tmp_path: Path,
+) -> None:
+    """An offline producer keeps what its locator records about its own inputs."""
+    c = _feedback_job(tmp_path / "third-store", "third")
+    b = _feedback_job(tmp_path / "second-store", "second")
+    b.bind(sources={"second": c.result.as_source()})
+    b.run()
+    a = _feedback_job(tmp_path / "first-store", "first")
+    a.bind(sources={"first": b.result.as_source()})
+    a.run()
+    saved = tmp_path / "first.json"
+    a.save(saved)
+    available = _records(PipelineJob.load(saved, read_only=True).nodes["result"])
+    third_scope = str(tmp_path / "third-store" / "third")
+    assert third_scope in {entry["scope"] for entry in available}
+
+    shutil.move(tmp_path / "second-store", tmp_path / "moved")
+    offline = PipelineJob.load(saved, read_only=True).nodes["result"]
+    scopes = {entry["scope"] for entry in _records(offline)}
+    assert third_scope in scopes
+    assert str(tmp_path / "second-store" / "second") not in scopes
+
+
 def test_restored_missing_result_warning_formats_percent_in_slot(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -981,9 +1062,27 @@ def test_saved_binding_scope_preserves_alias_and_refuses_feedback(
     consumer.bind(sources={"consumer": a.result.as_source()})
     saved = tmp_path / "consumer.json"
     consumer.save(saved)
-    text = saved.read_text()
-    assert str(target.resolve()) not in text
-    assert str(alias / "second") in text
+    config = json.loads(saved.read_text())
+    locator = config["bindings"]["sources"]["consumer"]["stored_node"]
+    scopes = {Path(entry["scope"]) for entry in locator["binding_dependencies"]}
+    assert alias / "second" in scopes
+
+    def texts(value: object) -> list[str]:
+        if isinstance(value, str):
+            return [value]
+        if isinstance(value, dict):
+            value = list(cast("dict[str, object]", value).values())
+        if isinstance(value, list):
+            return [
+                text for item in cast("list[object]", value) for text in texts(item)
+            ]
+        return []
+
+    physical = target.resolve()
+    assert not any(
+        Path(text) == physical or physical in Path(text).parents
+        for text in texts(config)
+    )
 
     restored = PipelineJob.load(saved).sources["consumer"]
     b.bind(database=DeltaTableDatabase(target))
@@ -1018,7 +1117,7 @@ def test_looping_saved_dependency_alias_allows_independent_binding(
 
 
 @pytest.mark.parametrize(
-    "defect", ["database", "result_database", "nullable", "content_hash"]
+    "defect", ["database", "result_database", "nullable", "content_hash", "table_scope"]
 )
 def test_load_refuses_invalid_retained_stored_locator(
     tmp_path: Path, defect: str
@@ -1036,6 +1135,9 @@ def test_load_refuses_invalid_retained_stored_locator(
     elif defect == "content_hash":
         # Storage is available: the locator is refused before it is opened.
         del locator["node"]["content_hash"]
+    elif defect == "table_scope":
+        # Storage is available: an unknown scope is refused before it is opened.
+        locator["node"]["table_scope"] = "unknown"
     else:
         locator[defect]["root_uri"] = unavailable
         locator[defect]["base_path"].append(f"s3://user:{secret}@example.invalid/store")
