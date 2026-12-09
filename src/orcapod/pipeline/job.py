@@ -2490,6 +2490,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             spiraldb_writable_mismatch,
             warn_saved_tags_as_data,
         )
+        from orcapod.pipeline.stored_source import StoredSourceUnavailableError
 
         path = getattr(stream, "name", "published job")
         data = _json.load(stream)
@@ -2682,8 +2683,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     "job.bind(sources={%r: <source>}).",
                     spec_name,
                     saved_source_kind(src_config),
-                    # Its type, never its text (ITL-1391).
-                    type(failure).__name__,
+                    # Only stored-source errors carry a library-generated reason.
+                    str(failure)
+                    if isinstance(failure, StoredSourceUnavailableError)
+                    else type(failure).__name__,
                     spec_name,
                     spec_name,
                 )

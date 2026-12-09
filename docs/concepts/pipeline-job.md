@@ -115,6 +115,11 @@ Three more things a job node offers:
   even before the node has run in this process.
 - **`upstreams`** and **`label`** let you walk the pipeline backwards.
 
+Saving a job with an `as_source()` input records the upstream node's storage
+location. `PipelineJob.load()` and `PipelineRepository.load()` reconnect the
+input when they can open the saved databases and tables. If the storage is
+unavailable, loading warns and leaves the slot unbound.
+
 As a stopgap pending ITL-1559, a job cannot absorb steps from another job by
 capturing compiled nodes or other streams that depend on the other job's
 bindable source slots (`SourceJobNode`). The same restriction applies to

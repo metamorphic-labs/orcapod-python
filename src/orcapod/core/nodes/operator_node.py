@@ -2372,6 +2372,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         """Read the node's stored rows with their recording times for derivation."""
         if self._pipeline_database is None:
             return None
+        if self._loaded:
+            self._pipeline_database.refresh_table(self._stored_table_path)
         records = self._read_run_records(include_recorded_at=True)
         if self._loaded:
             self._check_expected_rows(0 if records is None else records.num_rows)
