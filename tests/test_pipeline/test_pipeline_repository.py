@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import importlib
 import json
+import sqlite3
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pyarrow as pa
@@ -22,9 +23,12 @@ from orcapod import (
     PipelinePublication,
     PipelinePublicationConflictError,
     PipelineRepository,
+    SourceNode,
     SourceOnlyPipelineJob,
     function_pod,
 )
+from orcapod.core.nodes.function_node import FunctionJobNode
+from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.databases import (
     ConnectorArrowDatabase,
     DeltaTableDatabase,
@@ -33,16 +37,24 @@ from orcapod.databases import (
     SQLiteConnector,
 )
 from orcapod.errors import SpiralDBWritePermissionError
+from orcapod.operators import Join, SelectDataColumns
 from orcapod.pipeline.repository import PIPELINE_JSON_HASH_LABEL, _publication_hash
 from orcapod.pipeline.serialization import LoadStatus, reuse_repository_database
+from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
-from orcapod.sources import DictSource
+from orcapod.sources import CSVSource, DictSource, SQLiteTableSource
+from orcapod.types import CacheMode, Schema
 from tests.test_databases import fake_spiral_sdk
 
 
 @function_pod(output_keys="total")
 def add(x: int, y: int) -> int:
     return x + y
+
+
+@function_pod(output_keys="total")
+def add_nullable(x: int | None, y: int | None) -> int:
+    return (x or 0) + (y or 0)
 
 
 def _run_job(
@@ -141,6 +153,7 @@ def test_publish_list_and_load_from_a_fresh_repository(
     assert newest.published_at.utcoffset() == timedelta(0)
     assert newest.job_hash.startswith(f"{PIPELINE_JSON_HASH_LABEL}:")
     assert newest.function_nodes == ("total",)
+    assert newest.source_slots == ("measurements_30",)
     assert newest.author is None
     assert newest.description == "Revised measurements"
 
@@ -174,8 +187,10 @@ def test_publish_list_and_load_from_a_fresh_repository(
     with pytest.raises(ValueError, match="positive integer"):
         reader.load(first.name, ver=0)
     loaded = reader.load(first.name, database=results)
+    assert not loaded.is_runnable("total")
     assert loaded.run().ran_nothing
     loaded.bind(sources=update.sources)
+    assert loaded.is_runnable("total")
     assert loaded.run().nodes["total"].reused == 2
     assert loaded.nodes["total"].as_table().sort_by("trial")["total"].to_pylist() == [
         31,
@@ -545,6 +560,25 @@ def test_publication_ignores_saved_unbound_source_list() -> None:
     assert repository.list_versions(job.name) == [original]
 
 
+def test_publication_lists_an_unbound_source_slot() -> None:
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    job = PipelineJob("daily", database=database)
+    with job:
+        slot = SourceNode(
+            name="measurements",
+            tag_schema=Schema({}),
+            data_schema=Schema({"x": int, "y": int}),
+        )
+        _ = add.pod(slot, label="total")
+
+    entry = repository.publish(job)
+    assert entry.source_slots == ("measurements",)
+    view = repository.load(entry.name, database=database, read_only=True)
+    assert "measurements" not in view.nodes
+    assert view.unavailable["measurements"] == "no source binding was saved"
+
+
 @pytest.mark.parametrize("binding", ["database", "result_database"])
 def test_publication_versions_track_database_locations(binding: str) -> None:
     repository = PipelineRepository(InMemoryArrowDatabase())
@@ -624,16 +658,17 @@ def _check_overlapping_publications(
     first_update = _run_job("daily", results, 30)
     second_update = first_update if same_job else _run_job("daily", results, 40)
     read_latest = second._latest
+    original_row = read_latest(original.name)
     flush_batch = second_database.flush_batch
     shared_queue = isinstance(second_database, InMemoryArrowDatabase)
     winner: PipelinePublication | None = None
 
     def read_before_first_write(
         name: tuple[str, ...], *, for_publish: bool
-    ) -> PipelinePublication | None:
+    ) -> dict[str, object] | None:
         nonlocal winner
         latest = read_latest(name, for_publish=for_publish)
-        assert latest == original
+        assert latest == original_row
         if not overlap_at_flush:
             winner = first.publish(first_update, author="first")
         return latest
@@ -641,7 +676,7 @@ def _check_overlapping_publications(
     def flush_after_first_write(path: tuple[str, ...]) -> None:
         nonlocal winner
         if overlap_at_flush:
-            with patch.object(first, "_latest", return_value=original):
+            with patch.object(first, "_latest", return_value=original_row):
                 if shared_queue:
                     with pytest.raises(
                         ValueError, match="already exist in the pending"
@@ -708,9 +743,9 @@ def test_overlapping_publications_ignore_run_identity(
 
         def read_before_first_write(
             name: tuple[str, ...], *, for_publish: bool
-        ) -> PipelinePublication | None:
+        ) -> dict[str, object] | None:
             latest = read_latest(name, for_publish=for_publish)
-            assert latest == original
+            assert latest is not None and latest["job_hash"] == original.job_hash
             committed.append(first.publish(completed, author="first"))
             return latest
 
@@ -971,9 +1006,9 @@ def test_retry_recovers_winner_after_add_refusal_and_failed_readback(
 
         def read_before_winner_commits(
             name: tuple[str, ...], *, for_publish: bool
-        ) -> PipelinePublication | None:
+        ) -> dict[str, object] | None:
             latest = read_latest(name, for_publish=for_publish)
-            assert latest == initial
+            assert latest is not None and latest["job_hash"] == initial.job_hash
             saved.append(winner.publish(completed, author="winner"))
             return latest
 
@@ -1433,17 +1468,9 @@ def test_spiral_repository_reads_do_not_write(tmp_path: Path) -> None:
             with pytest.raises(KeyError, match="daily"):
                 empty.load(job.name, ver=1)
             fake_spiral_sdk.scan_log.clear()
-            fake_spiral_sdk.count_log.clear()
             assert repository.list_pipelines() == [publication]
             assert repository.list_versions(job.name) == [publication]
-            assert not fake_spiral_sdk.scan_log
-            assert len(fake_spiral_sdk.count_log) == 2
-            assert all(
-                scan.columns is not None
-                and len(scan.columns) == 9
-                and "saved_job" not in scan.columns
-                for scan in fake_spiral_sdk.count_log
-            )
+            assert fake_spiral_sdk.scan_log
             assert _totals(repository.load(job.name, database=results)) == [11, 12]
             for spy in spies:
                 spy.assert_not_called()
@@ -1621,3 +1648,594 @@ for label, expected in {"total": [8, 6], "double": [16, 12]}.items():
         ],
         check=True,
     )
+
+
+def test_publication_reads_configured_sources_in_a_fresh_process(
+    tmp_path: Path,
+) -> None:
+    csv_path = tmp_path / "input.csv"
+    csv_path.write_text("trial,x,y\n1,3,5\n2,2,4\n", encoding="utf-8")
+    writer = """\
+from orcapod import PipelineJob, PipelineRepository, SourceNode, function_pod
+from orcapod.databases import DeltaTableDatabase
+from orcapod.operators import SelectDataColumns
+from orcapod.sources import CSVSource, DictSource
+from orcapod.types import CacheMode, Schema
+
+@function_pod(output_keys="total")
+def add(x: int | None, y: int | None) -> int:
+    return (x or 0) + (y or 0)
+
+database = DeltaTableDatabase("data")
+source = CSVSource("input.csv", tag_columns="trial", tag_only_columns=True,
+                   record_id_columns="trial", source_id="original")
+job = PipelineJob("daily", database=database)
+with job:
+    slot = SourceNode(name="measurements", label="input display",
+                      tag_schema=Schema({"trial": int | None}),
+                      data_schema=Schema({"x": int | None, "y": int | None}))
+    SelectDataColumns(("x", "y"))(slot, label="projection")
+    add.pod(slot, label="total")
+    memory = DictSource([{"x": 1, "y": 2}], source_id="scratch")
+    add.pod(memory, label="scratch_total")
+job.bind(sources={"measurements": source.cached(cache_database=database)})
+job.nodes["projection"].attach_databases(
+    pipeline_database=database.at(*job.name), cache_mode=CacheMode.LOG
+)
+assert job.run().ok
+job.save("job.json")
+entry = PipelineRepository(database).publish(job)
+assert entry.source_slots == ("measurements", "scratch")
+assert entry.function_nodes == ("scratch_total", "total")
+"""
+    _ = subprocess.run(
+        [sys.executable, "-c", writer], cwd=tmp_path, check=True, timeout=60
+    )
+
+    csv_path.write_text("trial,x,y\n1,30,5\n2,20,4\n", encoding="utf-8")
+    reader = """\
+from orcapod import PipelineJob, PipelineRepository
+from orcapod.databases import DeltaTableDatabase
+from orcapod.sources import CSVSource
+
+def check_source(source):
+    assert isinstance(source, CSVSource)
+    assert source.as_table().sort_by("trial").to_pylist() == [
+        {"trial": 1, "x": 30, "y": 5}, {"trial": 2, "x": 20, "y": 4}
+    ]
+    assert source.to_config()["record_id_columns"] == ["trial"]
+
+def check_results(source):
+    assert source.as_table().sort_by("trial")["total"].to_pylist() == [8, 6]
+
+repository = PipelineRepository(DeltaTableDatabase("data", create_base_path=False))
+entry, = repository.list_pipelines()
+assert repository.list_versions("daily") == [entry]
+assert entry.source_slots == ("measurements", "scratch")
+assert entry.function_nodes == ("scratch_total", "total")
+job = repository.load("daily")
+check_source(job.sources["measurements"])
+check_results(job.nodes["total"].as_source())
+assert repository.publish(job) == entry
+saved = PipelineJob.load("job.json", read_only=True)
+published = repository.load("daily", ver=entry.version, read_only=True)
+for view in (saved, published):
+    check_source(view.nodes["measurements"])
+    check_results(view.nodes["total"])
+    assert "scratch" not in view.nodes
+    assert "in-memory" in view.unavailable["scratch"]
+    assert "input display" in view.labels
+assert "projection" in saved.nodes
+assert "projection" not in published.nodes
+assert "operator results" in published.unavailable["projection"]
+"""
+    _ = subprocess.run(
+        [sys.executable, "-c", reader], cwd=tmp_path, check=True, timeout=60
+    )
+
+
+def test_repository_load_keeps_operator_lineage_without_exposing_operator_rows() -> (
+    None
+):
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    job = PipelineJob("daily", database=database)
+    with job:
+        source = DictSource([{"x": 3, "y": 5}], source_id="input")
+        projection = SelectDataColumns(("x", "y"))(source, label="projection")
+        _ = add.pod(projection, label="total")
+    job.nodes["projection"].attach_databases(
+        database.at(*job.name), cache_mode=CacheMode.LOG
+    )
+    assert job.run().ok
+    assert job.nodes["projection"].as_source().as_table().num_rows == 1
+    _ = repository.publish(job)
+
+    reason = "publications do not include operator results"
+    loaded = repository.load(job.name, database=database)
+    operator = loaded.nodes["projection"]
+    assert not loaded.is_runnable("projection")
+    assert not loaded.is_runnable("total")
+    assert operator in loaded.nodes["total"].upstreams
+    assert any(
+        line.startswith("  total (") and line.endswith(" <- projection")
+        for line in loaded.diagram().to_text().splitlines()
+    )
+    assert loaded.nodes["total"].as_source().as_table()["total"].to_pylist() == [8]
+    assert operator.get_all_records() is None
+    for read in (
+        operator.as_source,
+        operator.as_table,
+        lambda: operator.run(load_only=True),
+    ):
+        with pytest.raises(RuntimeError, match=reason):
+            _ = read()
+
+    view = repository.load(job.name, database=database, read_only=True)
+    assert "projection" in view.labels
+    assert view.unavailable["projection"] == reason
+    with pytest.raises(KeyError, match=reason):
+        _ = view.nodes["projection"]
+    assert view.nodes["total"].as_table()["total"].to_pylist() == [8]
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["plain", "cached"])
+def test_republishing_a_loaded_job_retains_its_saved_source_binding(
+    tmp_path: Path, cached: bool
+) -> None:
+    path = tmp_path / "input.csv"
+    path.write_text("id,x,y\n1,3,5\n", encoding="utf-8")
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    source = CSVSource(path, tag_columns="id", tag_only_columns=True, source_id="input")
+    job = PipelineJob("daily", database=database)
+    with job:
+        _ = add_nullable.pod(
+            source.cached(cache_database=database) if cached else source
+        )
+    entry = repository.publish(job)
+
+    path.write_text("id,x,y\n1,30,5\n", encoding="utf-8")
+    loaded = repository.load(entry.name, database=database)
+    assert loaded.sources["input"].as_table()["x"].to_pylist() == [30]
+    assert repository.publish(loaded) == entry
+    assert repository.list_versions(entry.name) == [entry]
+
+    original = json.loads(job._saved_text())["bindings"]["sources"]
+    assert json.loads(loaded._saved_text())["bindings"]["sources"] == original
+    replacement = CSVSource(
+        path, tag_columns="id", tag_only_columns=True, source_id="replacement"
+    )
+    loaded.bind(sources={"input": replacement})
+    assert repository.publish(loaded).version == 2
+
+
+SYNTHETIC_SECRET = "SYNTHETIC-SECRET-2077"
+_IDENTITY_FIELDS = ("full_source_id", "content_hash", "pipeline_hash", "source_name")
+
+
+def _publish_saved_document(
+    repository: PipelineRepository,
+    job: PipelineJob,
+    edit: Callable[[dict[str, object]], None],
+) -> PipelinePublication:
+    """Publish the job's document after an edit, as an earlier writer saved it."""
+    document = json.loads(job._saved_text())
+    edit(document["bindings"]["sources"])
+    with patch.object(PipelineJob, "_saved_text", return_value=json.dumps(document)):
+        return repository.publish(job)
+
+
+def _identity(config: dict[str, object]) -> dict[str, object]:
+    """Read the identity fields of a saved source, through a cache wrapper."""
+    inner = config.get("inner_source", config)
+    assert isinstance(inner, dict)
+    return {key: cast("dict[str, object]", inner).get(key) for key in _IDENTITY_FIELDS}
+
+
+@pytest.mark.parametrize("rebuilt", [False, True], ids=["unresolved", "rebuilt"])
+def test_republishing_a_loaded_job_applies_the_cache_storage_save_policy(
+    tmp_path: Path, rebuilt: bool
+) -> None:
+    """A credential in a retained cached-source descriptor is never saved again."""
+    path = tmp_path / "input.csv"
+    path.write_text("id,x,y\n1,3,5\n", encoding="utf-8")
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    cache = DeltaTableDatabase(
+        tmp_path / "cache", storage_options={"AWS_REGION": "us-east-1"}
+    )
+    source = CSVSource(path, tag_columns="id", tag_only_columns=True, source_id="input")
+    job = PipelineJob("daily", database=database)
+    with job:
+        _ = add_nullable.pod(source.cached(cache_database=cache))
+    clean = json.loads(job._saved_text())["bindings"]["sources"]
+
+    def add_credential(sources: dict[str, object]) -> None:
+        options = cast("dict[str, Any]", sources["input"])["cache_database"]
+        options["storage_options"]["AWS_SECRET_ACCESS_KEY"] = SYNTHETIC_SECRET
+
+    first = _publish_saved_document(repository, job, add_credential)
+    if not rebuilt:
+        path.unlink()
+    loaded = repository.load(first.name, database=database)
+    assert ("input" in loaded.sources) is rebuilt
+
+    saved = json.loads(loaded._saved_text())["bindings"]["sources"]
+    assert SYNTHETIC_SECRET not in json.dumps(saved)
+    assert saved == clean
+    assert _identity(saved["input"]) == _identity(clean["input"])
+
+    loaded.save(tmp_path / "job.json")
+    assert SYNTHETIC_SECRET not in (tmp_path / "job.json").read_text()
+
+    second = repository.publish(loaded)
+    assert second.version == 2
+    republished = repository.load(second.name, database=database)
+    assert SYNTHETIC_SECRET not in republished._saved_text()
+    # The redacted publication is stable: publishing it again keeps its version.
+    assert repository.publish(republished) == second
+    assert repository.list_versions(second.name) == [first, second]
+
+
+def test_republishing_a_loaded_job_applies_the_postgresql_dsn_save_policy(
+    tmp_path: Path,
+) -> None:
+    """A legacy PostgreSQL descriptor with a password is saved without it."""
+    from orcapod.databases import PostgreSQLConnector
+    from orcapod.sources import PostgreSQLTableSource
+
+    pytest.importorskip("psycopg")
+    clean_dsn = "postgresql://user@localhost:5432/mydb"
+    batches = pa.table({"id": [1], "x": [3], "y": [5]}).to_batches()
+    with (
+        patch("psycopg.connect"),
+        patch.object(PostgreSQLConnector, "get_table_names", return_value=["records"]),
+        patch.object(PostgreSQLConnector, "get_pk_columns", return_value=["id"]),
+        patch.object(PostgreSQLConnector, "get_column_info", return_value=[]),
+        patch.object(
+            PostgreSQLConnector, "iter_batches", side_effect=lambda _: iter(batches)
+        ),
+        patch.object(
+            PostgreSQLConnector,
+            "current_location",
+            return_value=("localhost", 5432, "mydb", "public"),
+        ),
+    ):
+        source = PostgreSQLTableSource(
+            clean_dsn, "records", tag_only_columns=True, source_id="input"
+        )
+        database = InMemoryArrowDatabase()
+        repository = PipelineRepository(database)
+        job = PipelineJob("daily", database=database)
+        with job:
+            _ = add_nullable.pod(source)
+        clean = json.loads(job._saved_text())["bindings"]["sources"]
+
+        def add_password(sources: dict[str, object]) -> None:
+            config = cast("dict[str, Any]", sources["input"])
+            config["dsn"] = f"postgresql://user:{SYNTHETIC_SECRET}@localhost:5432/mydb"
+
+        first = _publish_saved_document(repository, job, add_password)
+
+    # No server is reachable: the slot cannot be rebuilt and is retained as saved.
+    with patch("psycopg.connect", side_effect=OSError("no server")):
+        loaded = repository.load(first.name, database=database)
+    assert "input" not in loaded.sources
+
+    saved = json.loads(loaded._saved_text())["bindings"]["sources"]
+    assert SYNTHETIC_SECRET not in json.dumps(saved)
+    assert _identity(saved["input"]) == _identity(clean["input"])
+
+    second = repository.publish(loaded)
+    assert second.version == 2
+    assert (
+        SYNTHETIC_SECRET
+        not in repository.load(second.name, database=database)._saved_text()
+    )
+    assert repository.publish(loaded) == second
+
+
+def test_published_join_preserves_identity_of_downstream_job(tmp_path: Path) -> None:
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    job = PipelineJob("daily", database=database)
+    with job:
+        sources: list[CSVSource] = []
+        for name, columns in (("left", "x,extra_left"), ("right", "y,extra_right")):
+            path = tmp_path / f"{name}.csv"
+            _ = path.write_text(f"group,trial,{columns}\na,1,3,5\n", encoding="utf-8")
+            sources.append(
+                CSVSource(
+                    path,
+                    tag_columns=("group", "trial"),
+                    tag_only_columns=True,
+                    source_id=name,
+                )
+            )
+        joined = Join()(*sources, label="joined")
+        _ = add_nullable.pod(joined, label="total")
+    assert job.run().ok
+    entry = repository.publish(job)
+    loaded = repository.load(entry.name, database=database)
+
+    def downstream_output(upstream: PipelineJob) -> OperatorJobNode:
+        total = cast(FunctionJobNode, upstream.nodes["total"])
+        job = PipelineJob("weekly")
+        with job:
+            _ = SelectDataColumns(("total",))(total.as_source(), label="projection")
+        return cast(OperatorJobNode, job.nodes["projection"])
+
+    live_output = downstream_output(job)
+    loaded_output = downstream_output(loaded)
+    assert loaded_output.node_hash() == live_output.node_hash()
+    assert loaded_output.content_hash() == live_output.content_hash()
+    with pytest.raises(
+        RuntimeError, match="publications do not include operator results"
+    ):
+        _ = cast(OperatorJobNode, loaded.nodes["joined"]).as_source()
+
+
+def test_read_only_publication_opens_only_the_requested_source(tmp_path: Path) -> None:
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    job = PipelineJob("daily", database=database)
+    with job:
+        for name, value in (("first", 3), ("second", 4)):
+            path = tmp_path / f"{name}.csv"
+            _ = path.write_text(f"id,x,y\n1,{value},5\n", encoding="utf-8")
+            source = CSVSource(
+                path, tag_columns="id", tag_only_columns=True, source_id=name
+            )
+            _ = add_nullable.pod(source, label=f"{name}_total")
+    assert job.run().ok
+    entry = repository.publish(job)
+    _ = (tmp_path / "first.csv").write_text("id,x,y\n1,3,5\n2,30,5\n", encoding="utf-8")
+    (tmp_path / "second.csv").unlink()
+
+    with patch.object(CSVSource, "from_config", wraps=CSVSource.from_config) as reopen:
+        view = repository.load(entry.name, database=database, read_only=True)
+        assert "configured sources open on access" in repr(view)
+        assert "reader configured from the saved source" in repr(view.nodes)
+        assert "first_total" in view.diagram().to_text()
+        assert view.first_total is view.nodes["first_total"]
+        assert view.first_total.as_table()["total"].to_pylist() == [8]
+        assert view.nodes["second_total"].as_table()["total"].to_pylist() == [9]
+        with pytest.raises(AttributeError, match="Use .nodes for exact-string lookup"):
+            _ = view.missing
+        reopen.assert_not_called()
+
+        first = view.first
+        assert first.as_table()["x"].to_pylist() == [3, 30]
+        assert view.nodes["first"] is first
+        assert reopen.call_count == 1
+        assert view.unavailable["second"] == "the source file is missing"
+        assert "second" not in view.nodes
+        assert list(view.nodes) == ["first", "first_total", "second_total"]
+        assert dict(view.unavailable) == {"second": "the source file is missing"}
+        assert reopen.call_count == 2
+
+
+@pytest.mark.parametrize("enumerate_unavailable", [False, True])
+def test_read_only_publication_records_a_conflicting_reopened_slot_once(
+    tmp_path: Path, enumerate_unavailable: bool
+) -> None:
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    job = PipelineJob("daily", database=database)
+    bindings: dict[str, StreamProtocol] = {}
+    with job:
+        for name, value in (("first", 3), ("second", 4), ("third", 5)):
+            path = tmp_path / f"{name}.csv"
+            _ = path.write_text(f"group,trial,x,y\na,1,{value},5\n", encoding="utf-8")
+            bindings[name] = CSVSource(
+                path,
+                tag_columns=("group", "trial"),
+                tag_only_columns=True,
+                source_id=name,
+            )
+            slot = SourceNode(
+                name=name,
+                tag_schema=Schema({"group": str | None, "trial": int | None}),
+                data_schema=Schema({"x": int | None, "y": int | None}),
+            )
+            _ = add_nullable.pod(slot, label=f"{name}_total")
+    job.bind(sources=bindings)
+    assert job.run().ok
+    document = json.loads(job._saved_text())
+    # The saved bindings rebuild distinct readers with the same source identity.
+    document["bindings"]["sources"]["second"]["source_name"] = "first"
+    with patch.object(job, "_saved_text", return_value=json.dumps(document)):
+        entry = repository.publish(job)
+
+    with patch.object(CSVSource, "from_config", wraps=CSVSource.from_config) as reopen:
+        view = repository.load(entry.name, database=database, read_only=True)
+        assert view.nodes["second_total"].as_table()["total"].to_pylist() == [9]
+        reopen.assert_not_called()
+        assert view.nodes["first"].as_table()["x"].to_pylist() == [3]
+
+        reason = "the source conflicts with an already opened source"
+        available = {"first", "third", "first_total", "second_total", "third_total"}
+        if enumerate_unavailable:
+            assert dict(view.unavailable) == {"second": reason}
+        else:
+            assert set(view.nodes) == available
+        assert set(view.nodes) == available
+        assert dict(view.unavailable) == {"second": reason}
+        for _ in range(2):
+            with pytest.raises(KeyError, match=reason):
+                _ = view.nodes["second"]
+        assert reopen.call_count == 3
+
+
+def test_publication_isolates_a_source_with_new_reserved_columns(
+    tmp_path: Path,
+) -> None:
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    broken_path = tmp_path / "broken.csv"
+    healthy_path = tmp_path / "healthy.csv"
+    broken_path.write_text("id,x,y\n1,3,5\n", encoding="utf-8")
+    healthy_path.write_text("id,x,y\n1,4,5\n", encoding="utf-8")
+    job = PipelineJob("daily", database=database)
+    with job:
+        for name, path in (("broken", broken_path), ("healthy", healthy_path)):
+            source = CSVSource(
+                path, tag_columns="id", tag_only_columns=True, source_id=name
+            )
+            tags, data = source.keys()
+            assert "id" in tags and "id" not in data
+            _ = add_nullable.pod(source, label=f"{name}_total")
+    assert job.run().ok
+    entry = repository.publish(job)
+    broken_path.write_text("id,x,y,_content_hash\n1,3,5,unexpected\n", encoding="utf-8")
+
+    loaded = repository.load(entry.name, database=database)
+    assert set(loaded.sources) == {"healthy"}
+    assert loaded.nodes["broken_total"].as_source().as_table()["total"].to_pylist() == [
+        8
+    ]
+    view = repository.load(entry.name, database=database, read_only=True)
+    assert view.unavailable["broken"] == "the source has a reserved column name"
+    assert view.nodes["healthy"].as_table()["x"].to_pylist() == [4]
+    assert view.nodes["broken_total"].as_table()["total"].to_pylist() == [8]
+    assert view.nodes["healthy_total"].as_table()["total"].to_pylist() == [9]
+
+    document = json.loads(job._saved_text())
+    del document["bindings"]["sources"]["healthy"]["tag_only_columns"]
+    with patch.object(job, "_saved_text", return_value=json.dumps(document)):
+        _ = repository.publish(job, name="malformed")
+    with pytest.raises(ValueError, match="source 'healthy'.*no tag_only_columns"):
+        _ = repository.load("malformed", database=database, read_only=True)
+
+
+def test_publication_refuses_a_saved_cache_without_a_wrapped_source() -> None:
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    job = _run_job("daily", database, 10, source_id="input", run=False)
+    document = json.loads(job._saved_text())
+    document["bindings"]["sources"]["input"] = {"source_type": "cached"}
+    with patch.object(job, "_saved_text", return_value=json.dumps(document)):
+        entry = repository.publish(job)
+
+    with pytest.raises(ValueError, match="source 'input'.*requires an inner_source"):
+        _ = repository.load(entry.name, database=database, read_only=True)
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_publication_missing_sqlite_source_leaves_no_file(
+    tmp_path: Path, read_only: bool
+) -> None:
+    path = tmp_path / "input.sqlite"
+    with closing(sqlite3.connect(path)) as connection:
+        _ = connection.execute(
+            "CREATE TABLE samples (id INTEGER PRIMARY KEY, x INTEGER, y INTEGER)"
+        )
+        _ = connection.execute("INSERT INTO samples VALUES (1, 3, 5)")
+        connection.commit()
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    source = SQLiteTableSource(
+        path, "samples", tag_only_columns=True, source_id="input"
+    )
+    tags, data = source.keys()
+    assert "id" in tags and "id" not in data
+    job = PipelineJob("daily", database=database)
+    with job:
+        _ = add_nullable.pod(source, label="total")
+    assert job.run().ok
+    entry = repository.publish(job)
+    path.unlink()
+
+    loaded = repository.load(entry.name, database=database, read_only=read_only)
+    assert not path.exists()
+    if isinstance(loaded, SourceOnlyPipelineJob):
+        assert loaded.unavailable["input"] == "the source file is missing"
+        result = loaded.nodes["total"]
+    else:
+        assert "input" not in loaded.sources
+        result = loaded.nodes["total"].as_source()
+    assert result.as_table()["total"].to_pylist() == [8]
+
+
+def test_publication_reports_unsupported_job_backed_derived_source() -> None:
+    database = InMemoryArrowDatabase()
+    upstream = _run_job("upstream", database, 10)
+    source = upstream.nodes["total"].as_source(source_id="upstream_results")
+    job = PipelineJob("downstream", database=database)
+    with job:
+        _ = SelectDataColumns(("total",))(source, label="projection")
+    repository = PipelineRepository(database)
+    entry = repository.publish(job)
+
+    view = repository.load(entry.name, database=database, read_only=True)
+    assert view.unavailable["upstream_results"] == (
+        "a derived source over a job node cannot be rebuilt from its saved configuration"
+    )
+
+
+@pytest.mark.parametrize(
+    "legacy_dsn",
+    [
+        f"postgresql://user:{SYNTHETIC_SECRET}@localhost:5432/mydb",
+        f"host=localhost dbname=mydb user=user sslpassword={SYNTHETIC_SECRET}",
+        # Cannot be parsed, so it cannot be shown to be free of a secret.
+        f"host=localhost password='{SYNTHETIC_SECRET}",
+    ],
+)
+@pytest.mark.parametrize("read_only", [True, False])
+def test_reader_view_never_connects_with_a_saved_credential(
+    legacy_dsn: str, read_only: bool
+) -> None:
+    """A legacy saved DSN with a secret is refused before anything connects."""
+    from orcapod.databases import PostgreSQLConnector
+    from orcapod.pipeline.serialization import SAVED_CREDENTIAL_REASON
+    from orcapod.sources import PostgreSQLTableSource
+
+    pytest.importorskip("psycopg")
+    batches = pa.table({"id": [1], "x": [3], "y": [5]}).to_batches()
+    with (
+        patch("psycopg.connect"),
+        patch.object(PostgreSQLConnector, "get_table_names", return_value=["records"]),
+        patch.object(PostgreSQLConnector, "get_pk_columns", return_value=["id"]),
+        patch.object(PostgreSQLConnector, "get_column_info", return_value=[]),
+        patch.object(
+            PostgreSQLConnector, "iter_batches", side_effect=lambda _: iter(batches)
+        ),
+        patch.object(
+            PostgreSQLConnector,
+            "current_location",
+            return_value=("localhost", 5432, "mydb", "public"),
+        ),
+    ):
+        source = PostgreSQLTableSource(
+            "postgresql://user@localhost:5432/mydb",
+            "records",
+            tag_only_columns=True,
+            source_id="input",
+        )
+        database = InMemoryArrowDatabase()
+        repository = PipelineRepository(database)
+        job = PipelineJob("daily", database=database)
+        with job:
+            _ = add_nullable.pod(source, label="total")
+
+        def add_password(sources: dict[str, object]) -> None:
+            cast("dict[str, Any]", sources["input"])["dsn"] = legacy_dsn
+
+        entry = _publish_saved_document(repository, job, add_password)
+
+    # Every connection attempt would succeed: only the refusal keeps it closed.
+    with (
+        patch("psycopg.connect") as connect,
+        patch.object(PostgreSQLConnector, "__init__", return_value=None) as opened,
+    ):
+        if read_only:
+            view = repository.load(entry.name, database=database, read_only=True)
+            assert view.unavailable["input"] == SAVED_CREDENTIAL_REASON
+            assert "input" not in view.nodes
+        else:
+            loaded = repository.load(entry.name, database=database)
+            assert "input" not in loaded.sources
+        connect.assert_not_called()
+        opened.assert_not_called()

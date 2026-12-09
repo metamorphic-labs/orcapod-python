@@ -581,6 +581,77 @@ def saved_source_kind(config: Any) -> str:
     return "unknown source kind"
 
 
+class SavedCredentialError(ValueError):
+    """A saved source configuration embeds a connection credential.
+
+    A reader view never connects with a credential the publisher saved; the reader
+    supplies credentials from their own environment or provider.
+    """
+
+
+SAVED_CREDENTIAL_REASON = (
+    "the saved source configuration embeds a connection credential, which a reader "
+    "view never uses; supply credentials from your own environment or provider "
+    "(for PostgreSQL, PGPASSWORD, a password file or a service file)"
+)
+
+
+def refuse_saved_credentials(config: Any) -> None:
+    """Refuse a saved source config whose connection string carries a secret.
+
+    Every `dsn` entry at any depth (a source's own, a connector's, a nested
+    source's) is checked with ``dsn_may_hold_secret``, before anything connects.
+
+    Args:
+        config: A saved source config, or any value nested in one.
+
+    Raises:
+        SavedCredentialError: If a connection string holds, or may hold, a secret.
+    """
+    from orcapod.databases.postgresql_connector import dsn_may_hold_secret
+
+    if isinstance(config, dict):
+        for key, value in cast("dict[str, Any]", config).items():
+            if key == "dsn" and isinstance(value, str) and dsn_may_hold_secret(value):
+                raise SavedCredentialError(SAVED_CREDENTIAL_REASON)
+            refuse_saved_credentials(value)
+    elif isinstance(config, list):
+        for value in cast("list[Any]", config):
+            refuse_saved_credentials(value)
+
+
+def source_rebuild_failure_reason(
+    config: dict[str, Any], failure: Exception | None
+) -> str:
+    """Explain a failed source rebuild without exposing paths or exception text."""
+    from orcapod.core.sources.derived_source import DerivedSource
+    from orcapod.errors import SpiralDBSignInError
+
+    if isinstance(failure, SavedCredentialError):
+        return SAVED_CREDENTIAL_REASON
+    if isinstance(failure, FileNotFoundError):
+        return "the source file is missing"
+    if isinstance(failure, SpiralDBSignInError):
+        return "the reader must sign in to SpiralDB"
+    if isinstance(failure, PermissionError):
+        return "the reader lacks access to the source"
+    if isinstance(failure, ReservedColumnNameError):
+        return "the source has a reserved column name"
+    while config.get("source_type") == DerivedSource.SOURCE_KIND:
+        origin = config.get("origin")
+        if origin is None and isinstance(failure, NotImplementedError):
+            return "a derived source over a job node cannot be rebuilt from its saved configuration"
+        if not isinstance(origin, dict):
+            break
+        config = origin
+    kind = saved_source_kind(config)
+    if kind in {"dict", "list", "arrow_table", "data_frame"}:
+        return "in-memory source rows are omitted from the saved job"
+    if isinstance(failure, ImportError) or kind == "unknown source kind":
+        return "the source implementation or a required dependency is unavailable"
+    return "the source could not be rebuilt from its saved configuration"
+
+
 _SAVED_SOURCE_DISPLAY_NAMES = {
     "cached": "CachedSource",
     "csv": "CSVSource",
@@ -602,7 +673,7 @@ def saved_source_display_class(config: dict[str, Any]) -> str:
         "data_frame",
     }:
         return ""
-    if kind == "derived":
+    if kind == "derived" and not isinstance(config.get("stored_node"), dict):
         origin = config.get("origin")
         if not isinstance(origin, dict) or not saved_source_display_class(origin):
             return ""
@@ -2688,6 +2759,23 @@ def saved_fall_through_tags(descriptor: dict[str, Any]) -> tuple[str, ...]:
 # The fields of a source config that hold a nested source config: a cached source's
 # inner source and a derived source's origin.
 NESTED_SOURCE_CONFIG_KEYS = ("inner_source", "origin")
+
+
+def uncached_source_config(config: dict[str, Any]) -> dict[str, Any]:
+    """Keep the saved source settings while removing storage cache wrappers."""
+    from orcapod.core.sources.cached_source import CachedSource
+
+    if config.get("source_type") == CachedSource.SOURCE_KIND:
+        inner_source = config.get("inner_source")
+        if not isinstance(inner_source, dict):
+            raise ValueError("a saved cached source requires an inner_source object")
+        return uncached_source_config(inner_source)
+    return {
+        key: uncached_source_config(value)
+        if key in NESTED_SOURCE_CONFIG_KEYS and isinstance(value, dict)
+        else value
+        for key, value in config.items()
+    }
 
 
 def _matches_saved_source_kinds(
