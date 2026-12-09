@@ -1950,11 +1950,17 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
 def slot_name_for(stream: StreamProtocol, content: ContentHash | None = None) -> str:
     """Return the current implicit slot name of a stream.
 
-    Root sources use their source name. Other streams use their label and graph
-    digest, as when captured on their own.
+    Job-backed derived sources can use their origin's label. Other root sources
+    use their source name. Remaining streams use their label and graph digest.
     """
     from orcapod.core.sources.base import RootSource
+    from orcapod.core.sources.derived_source import DerivedSource
 
+    if (
+        isinstance(stream, DerivedSource)
+        and (name := stream.default_slot_name) is not None
+    ):
+        return name
     if isinstance(stream, RootSource):
         return stream.source_name
     if content is None:
@@ -2017,13 +2023,10 @@ class SourceNode(SourceNodeBase):
         name is resolved in priority order:
 
         1. *name* parameter (explicit override — highest priority).
-        2. ``stream.source_name`` when *stream* is a ``RootSource``: its source id
-           without the kind part (ITL-1425), so a slot keeps its name whichever kind
-           or implementation version reads the data, stable across pipeline
-           serialisation / deserialisation.
-        3. ``"{stream.label}:{hash_prefix}"`` for any other concrete stream type,
-           combining the cosmetic label with a short content-hash suffix to ensure
-           uniqueness.
+        2. The originating node's label for a job-backed derived source without
+           an explicit source ID.
+        3. ``stream.source_name`` for other root sources.
+        4. The stream's label with a graph hash suffix for other streams.
 
         Args:
             stream: The upstream stream to wrap.
@@ -3020,9 +3023,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             name: Optional explicit slot name. In all three cases, when *name*
                 is provided it takes precedence over the stream's own name.
                 For concrete streams (Case 3), when *name* is ``None`` the slot
-                name is resolved as: ``stream.source_name`` (the source id
-                without its kind part) for ``RootSource`` instances, or ``"{stream.label}:{hash_prefix}"`` for any other
-                concrete stream type.
+                name comes from ``slot_name_for``.
 
         Returns:
             A ``SourceJobNode`` configured according to the case above.
@@ -3067,10 +3068,6 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                 # Schema and source-name inference can consult the live inputs.
                 if (dependency := independent_source_dependency(stream)) is not None:
                     raise binding_dependency_error(dependency, name)
-                # Slot name priority:
-                #   1. explicit *name* parameter
-                #   2. stream.source_name for RootSource (its id without the kind part)
-                #   3. label + short hash prefix for any other concrete stream type
                 tag_schema, data_schema = stream.output_schema()
                 slot_name = name if name is not None else slot_name_for(stream)
                 _require_stream_arrow_types(stream, slot_name)
