@@ -20,6 +20,7 @@ from orcapod.core.operators import Join, SelectDataColumns
 from orcapod.core.streams.view import ViewStatus
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.errors import RowFailuresWarning, UnboundSourceError
+from orcapod.pipeline.node_run import unbound_slots
 from orcapod.pipeline.run_summary import RunSummary
 from orcapod.sources import ArrowTableSource, CSVSource, DerivedSource
 
@@ -205,6 +206,67 @@ def test_targeted_live_run_after_unbinding(
     job.bind(sources={"left": left, "right": right})
     assert len(joined.run(load_only=load_only)) == 2
     assert joined.last_run.unbound_sources == joined.last_run.skipped_nodes == ()
+
+
+def test_unbound_stored_result_slot_stays_job_backed_through_compile() -> None:
+    """An unbound slot that read stored results keeps its remedy after a compile.
+
+    A compile rebuilds every slot as a copy; the copy of an unbound slot must keep
+    that its missing binding read another job's stored results, and the slot copy
+    for a blueprint keeps it too. Rebinding a plain source clears it.
+    """
+    db = InMemoryArrowDatabase()
+
+    @function_pod(output_keys=("total", "difference"))
+    def calculate(x: int | None, y: int | None) -> tuple[int, int]:
+        """Produce two stored data columns."""
+        assert x is not None and y is not None
+        return x + y, y - x
+
+    upstream = PipelineJob(name=UPSTREAM_JOB_NAME, database=db)
+    with upstream:
+        _ = calculate.pod(_source("readings"), label="calculated")
+    assert upstream.run().ok
+    node = upstream.nodes["calculated"]
+    assert isinstance(node, FunctionJobNode)
+    stored = node.as_source(source_id="stored_readings")
+    job = PipelineJob(name="downstream_readings", database=db)
+    with job:
+        _ = stored.select_data_columns(["total", "difference"], label="selected")
+    slot = job.nodes["stored_readings"]
+    assert isinstance(slot, SourceJobNode)
+    slot.bound_source = None
+    job.compile()
+
+    compiled = job.nodes["stored_readings"]
+    assert isinstance(compiled, SourceJobNode)
+    summary = job.run(load_only=True)
+    assert summary.job_backed_sources == ("stored_readings",)
+    assert "node.as_source()" in repr(summary)
+    blueprint = SourceJobNode.from_stream(compiled.as_node())
+    assert blueprint.bound_source is None
+    assert [slot.job_backed for slot in unbound_slots([blueprint])] == [True]
+
+    plain = ArrowTableSource(
+        pa.table(
+            {"site": ["a"], "day": [1], "total": [11], "difference": [5]},
+            schema=pa.schema(
+                [
+                    pa.field("site", pa.large_string()),
+                    pa.field("day", pa.int64()),
+                    pa.field("total", pa.int64(), nullable=False),
+                    pa.field("difference", pa.int64(), nullable=False),
+                ]
+            ),
+        ),
+        tag_columns=["site", "day"],
+        tag_only_columns=True,
+        source_id="stored_readings",
+    )
+    compiled.bound_source = plain
+    compiled.bound_source = None
+    job.compile()
+    assert job.run(load_only=True).job_backed_sources == ()
 
 
 @pytest.mark.parametrize("label", ["joined", "projected"])

@@ -621,6 +621,10 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
             )
         self._name = name
         self._default_source_name = False
+        # Whether the slot's binding, or its missing binding, reads another job's
+        # stored results: set from a concrete binding and kept while unbound, so a
+        # report can name the ``node.as_source()`` remedy.
+        self._job_backed_binding = False
         self._tag_schema = tag_schema
         self._data_schema = data_schema
         # The Arrow types of the slot's columns, which its identity is built from
@@ -688,14 +692,21 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         schemas, the saved Arrow type texts of an unresolved slot (ITL-640) and the
         saved pipeline hash, which does not depend on the slot's name, are always
         kept. The label and automatic-name flag are kept when this slot has
-        *other*'s name.
+        *other*'s name. Whether the missing binding read stored job results is kept
+        while this slot is unbound; a concrete binding decides it itself.
         """
         self._saved_pipeline_hash = other._saved_pipeline_hash
+        if not self._has_binding():
+            self._job_backed_binding = other._job_backed_binding
         self._given_arrow_schemas = other._given_arrow_schemas
         if self._name == other._name:
             self._label = other._label
             self._default_source_name |= other._default_source_name
         self._saved_arrow_texts = other._saved_arrow_texts
+
+    def _has_binding(self) -> bool:
+        """Whether a concrete source is bound to this slot (never, for a plain slot)."""
+        return False
 
     def _pending_columns(self) -> dict[str, str]:
         """The columns whose Python type is still their saved text, with their role.
@@ -2190,7 +2201,6 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         self._declared_form: _DeclaredForm | None = None
         self._binding_owner: weakref.ReferenceType[PipelineJob] | None = None
         self._slot_display_position: int | None = None
-        self._job_backed_binding = False
         if bound_source is not None:
             # Checks the source and, for a narrower one, records how its rows become
             # rows of the declared schema (ITL-1112), as the setter does, but does not
@@ -2247,6 +2257,10 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
     def bound_source(self) -> StreamProtocol | None:
         """The concrete stream currently bound to this slot, or ``None``."""
         return self._bound_source
+
+    def _has_binding(self) -> bool:
+        """Whether a concrete source is bound to this slot."""
+        return self._bound_source is not None
 
     @bound_source.setter
     def bound_source(self, value: StreamProtocol | None) -> None:
