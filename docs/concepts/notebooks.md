@@ -107,7 +107,7 @@ print(units.head(3))
 # │ mouse_01    ┆ s1       ┆ imec0  ┆ 1     ┆ V1     ┆ 2560     ┆ 326      │
 # │ mouse_01    ┆ s1       ┆ imec0  ┆ 2     ┆ V1     ┆ 600      ┆ 662      │
 # └─────────────┴──────────┴────────┴───────┴────────┴──────────┴──────────┘
-print(job.nodes["rates"].head())
+print(job.rates.head())
 # FunctionJobNode[rates] — not run; run() fills it; node.as_source() reads stored results
 # * = tag
 # shape: (0, 5)
@@ -195,7 +195,7 @@ other rows:
   `as_table()`. A data frame at the end of a cell is shown by its own library.
 
 ```python
-means = job.nodes["session_means"]
+means = job.session_means
 view = means.run()  # the node holds a current run: this computes nothing
 print(view.header())
 # FunctionJobNode[session_means] — all 8 rows
@@ -212,7 +212,7 @@ print(view.sort_by_tags().tail(3))
 # │ mouse_04    ┆ s1       ┆ 5.136458     │
 # │ mouse_04    ┆ s2       ┆ 5.129167     │
 # └─────────────┴──────────┴──────────────┘
-print(job.nodes["rates"].run().header())
+print(job.rates.run().header())
 # FunctionJobNode[rates] — all 64 rows
 ```
 

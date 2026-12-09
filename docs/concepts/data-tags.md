@@ -396,7 +396,7 @@ plain form's content hash is the node's, which carries the binding already, and 
 pipeline hash is its output schema, where a data-tag is in both halves.
 
 ```python
-derived = job.nodes["scale"].as_source()
+derived = job.scale.as_source()
 print(derived.keys())
 # (('unit', 'time'), ('unit', 'time', 'scaled'))
 print(derived.as_table().column_names)
@@ -415,13 +415,9 @@ the file is checked against the stored tables when a node reads them.
 ## Not supported yet
 
 `MapColumns` (`map_columns`) raises "not supported with data-tags yet" when a
-data-tag reaches it; rename with `map_tags` and `map_data`.
-`PollingSource` (provisional, see [Provisional sources](sources.md#provisional-sources)) keeps
-its tags plain. Each error names its issue and the way out: build the
-source with `tag_only_columns=True` to keep every tag plain, as in v0.3. A plain tag is not
-data, so a function that reads a tag's value (as `scale` above reads `time`) can no longer
-take it from that column: as in v0.3, the value must also be a data column of its own, for
-example a copy in the source's data under another name, or
+data-tag reaches it. Rename with `map_tags` and `map_data`, or pass
+`tag_only_columns=True` to the source to keep every tag plain. To give a function pod
+access to a plain tag's value, expose it as a data column under another name or use
 `DerivedSource(origin, tags_as_data={...})`.
 
 !!! warning "Provisional"

@@ -20,6 +20,7 @@ from orcapod.core.sources.display_names import (
     stored_result_access,
 )
 from orcapod.core.sources.source_ids import derived_source_job_path
+from orcapod.pipeline.node_attributes import resolve_node_attribute
 from orcapod.utils.provisional import warn_provisional_use
 
 if TYPE_CHECKING:
@@ -70,6 +71,11 @@ class _StoredSources(Mapping[str, "StreamProtocol"]):
     def has_pending_readers(self) -> bool:
         """Whether any configured source has yet to be opened."""
         return bool(self._loaders)
+
+    def opened_labels(self) -> tuple[str, ...]:
+        """List known readers without opening additional sources."""
+        with self._lock:
+            return tuple(self._sources)
 
     @override
     def __getitem__(self, label: str) -> StreamProtocol:
@@ -135,6 +141,9 @@ def _reader_access(kind: str, reason: str | None) -> str:
 class SourceOnlyPipelineJob:
     """A provisional view of saved pipeline sources and results.
 
+    Access a stored source by its label, for example `view.summary`. Use
+    `view.nodes[label]` to look up a label by its exact spelling.
+
     Attributes:
         name: The saved job name, as a tuple of components.
         labels: All saved node labels, in saved order.
@@ -154,6 +163,21 @@ class SourceOnlyPipelineJob:
     _schemas: Mapping[str, SavedSchemaDisplay] = field(repr=False, compare=False)
     _source_details: Mapping[str, str] = field(repr=False, compare=False)
     _source_keys: Mapping[str, str] = field(repr=False, compare=False)
+
+    def __getattr__(self, item: str) -> Any:
+        """Look up stored sources by node label as attribute access."""
+        return resolve_node_attribute(
+            self,
+            item,
+            "nodes",
+            unavailable_attribute="unavailable",
+            available_labels=self._opened_reader_labels,
+        )
+
+    def _opened_reader_labels(self) -> Iterable[str]:
+        """Provide missing-attribute diagnostics without resolving pending readers."""
+        nodes = self.nodes
+        return nodes.opened_labels() if isinstance(nodes, _StoredSources) else nodes
 
     @classmethod
     def _from_nodes(

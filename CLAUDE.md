@@ -739,8 +739,8 @@ against `static_process(...).output_schema(...)`; see "Important implementation 
 
 Tests and golden fixtures that build a source with tag columns pass `tag_only_columns=True`
 unless the test is about the default (developer, November 16, 2026, ITL-1159). This covers the
-sources that take the option (the table, file and database sources); `ListSource`,
-`DerivedSource`, `CachedSource` and `PollingSource` do not take it.
+sources that take the option (the table, file and database sources and `PollingSource`);
+`ListSource`, `DerivedSource` and `CachedSource` do not take it.
 
 Every argument or input that can take several items (column names, a mapping, keywords,
 input streams, sources to bind, output keys) is tested (developer, November 17, 2026,

@@ -1998,11 +1998,14 @@ def test_read_only_publication_opens_only_the_requested_source(tmp_path: Path) -
         assert "configured sources open on access" in repr(view)
         assert "reader configured from the saved source" in repr(view.nodes)
         assert "first_total" in view.diagram().to_text()
-        assert view.nodes["first_total"].as_table()["total"].to_pylist() == [8]
+        assert view.first_total is view.nodes["first_total"]
+        assert view.first_total.as_table()["total"].to_pylist() == [8]
         assert view.nodes["second_total"].as_table()["total"].to_pylist() == [9]
+        with pytest.raises(AttributeError, match="Use .nodes for exact-string lookup"):
+            _ = view.missing
         reopen.assert_not_called()
 
-        first = view.nodes["first"]
+        first = view.first
         assert first.as_table()["x"].to_pylist() == [3, 30]
         assert view.nodes["first"] is first
         assert reopen.call_count == 1

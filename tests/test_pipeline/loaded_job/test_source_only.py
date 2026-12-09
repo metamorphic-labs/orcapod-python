@@ -60,10 +60,10 @@ def store(
         yield kind, database
 
 
-def _source(*, name: str = "input") -> ArrowTableSource:
+def _source(*, name: str = "input", x: tuple[int, int] = (4, 6)) -> ArrowTableSource:
     return ArrowTableSource(
         pa.table(
-            {"unit": ["a", "b"], "trial": [2, 1], "x": [4, 6], "y": [1, 2]},
+            {"unit": ["a", "b"], "trial": [2, 1], "x": list(x), "y": [1, 2]},
             schema=pa.schema(
                 [
                     pa.field("unit", pa.large_string(), nullable=False),
@@ -84,6 +84,77 @@ def _table(source: StreamProtocol) -> pa.Table:
     return source.as_table(all_info=True).sort_by(
         [("unit", "ascending"), ("trial", "ascending")]
     )
+
+
+def test_node_attribute_lookup_on_both_job_types(tmp_path: Path) -> None:
+    database = InMemoryArrowDatabase()
+    job = PipelineJob(name="summary", database=database)
+    with job:
+        for label in ("summary", "run", "extra-summary", "_private_summary"):
+            summarize.pod(_source(name=f"input-{label}"), label=label)
+        _ = summarize.pod(_source(name="diagram", x=(9, 12)), label="second_summary")
+    _ = job.run()
+    saved = tmp_path / "job.json"
+    job.save(saved)
+    view = PipelineJob.load(saved, database, read_only=True)
+
+    for job_view in (job, view):
+        summary = job_view.summary
+        second_summary = job_view.second_summary
+        assert summary is job_view.nodes["summary"]
+        assert second_summary is job_view.nodes["second_summary"]
+        assert isinstance(summary, (FunctionJobNode, DerivedSource))
+        assert isinstance(second_summary, (FunctionJobNode, DerivedSource))
+        assert summary.as_table().sort_by("unit")["total"].to_pylist() == [5, 8]
+        assert second_summary.as_table().sort_by("unit")["total"].to_pylist() == [
+            10,
+            14,
+        ]
+        assert callable(job_view.run)
+        assert job_view.run is not job_view.nodes["run"]
+        assert getattr(job_view, "extra-summary") is job_view.nodes["extra-summary"]
+        assert "_private_summary" in job_view.nodes
+        with pytest.raises(AttributeError) as private:
+            _ = job_view._private_summary
+        assert private.value.args == ("_private_summary",)
+        with pytest.raises(AttributeError) as unknown:
+            _ = job_view.unknown
+        assert str(unknown.value) == (
+            f"{type(job_view).__name__!r} has no attribute 'unknown'. "
+            f"Available node labels: {sorted(job_view.nodes)}. "
+            "Use .nodes for exact-string lookup."
+        )
+
+    assert "input-summary" in view.unavailable
+    with pytest.raises(AttributeError) as unavailable:
+        _ = getattr(view, "input-summary")
+    message = str(unavailable.value)
+    assert "has no attribute 'input-summary'" in message
+    assert "Use .nodes for exact-string lookup." in message
+    assert ".unavailable['input-summary']" in message
+    assert view.unavailable["input-summary"] not in message
+
+    assert callable(view.diagram)
+    with pytest.raises(KeyError, match=view.unavailable["diagram"]):
+        _ = view.nodes["diagram"]
+
+
+def test_node_attribute_lookup_uses_python_normalized_identifier(
+    tmp_path: Path,
+) -> None:
+    database = InMemoryArrowDatabase()
+    job = PipelineJob(name="normalized_labels", database=database)
+    with job:
+        _ = summarize.pod(_source(name="ascii"), label="K")
+        _ = summarize.pod(_source(name="unicode", x=(9, 12)), label="K")
+    _ = job.run()
+    saved = tmp_path / "job.json"
+    job.save(saved)
+    view = PipelineJob.load(saved, database, read_only=True)
+
+    for job_view in (job, view):
+        assert job_view.K is job_view.nodes["K"]
+        assert job_view.nodes["K"] is not job_view.nodes["K"]
 
 
 @pytest.mark.parametrize("cache_mode", [CacheMode.LOG, CacheMode.REPLAY])
@@ -609,7 +680,8 @@ async def test_stored_source_can_feed_another_job(
 
 def test_invalid_derived_job_path_is_unavailable(tmp_path: Path) -> None:
     db = InMemoryArrowDatabase()
-    job = PipelineJob("example:report", database=db)
+    job_path = "example:report"
+    job = PipelineJob(job_path, database=db)
     with job:
         summarize.pod(_source(), label="summary")
     assert job.run().ok
@@ -620,7 +692,15 @@ def test_invalid_derived_job_path_is_unavailable(tmp_path: Path) -> None:
     view = PipelineJob.load(saved, db, read_only=True)
     assert set(view.labels) == {"input", "summary"}
     assert list(view.nodes) == []
-    assert "separator of the default derived source id" in view.unavailable["summary"]
+    reason = view.unavailable["summary"]
+    assert "separator of the default derived source id" in reason
+    assert job_path in reason
+    with pytest.raises(AttributeError) as unavailable:
+        _ = view.summary
+    message = str(unavailable.value)
+    assert "Use .nodes for exact-string lookup." in message
+    assert ".unavailable['summary']" in message
+    assert job_path not in message
 
 
 @pytest.mark.parametrize("stored", ["function", "operator"])

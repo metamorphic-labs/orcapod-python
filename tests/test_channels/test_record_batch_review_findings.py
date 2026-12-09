@@ -596,7 +596,11 @@ def test_a_channel_closed_raised_by_a_later_fetch_is_a_read_error(read: str) -> 
         schema_override=Schema({"id": int, "val": int}),
     )
     polling = PollingSource(
-        fake, tag_columns="id", record_id_columns="id", source_id="later"
+        fake,
+        tag_columns="id",
+        tag_only_columns=True,
+        record_id_columns="id",
+        source_id="later",
     )
 
     async def go() -> None:
