@@ -15,7 +15,7 @@ from orcapod.core.nodes import SourceJobNode, SourceNode
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.errors import InconsistentSourceError
 from orcapod.operators import Join, MergeJoin, SelectDataColumns, SemiJoin
-from orcapod.sources import CSVSource
+from orcapod.sources import CachedSource, CSVSource
 from orcapod.types import Schema
 
 
@@ -59,7 +59,7 @@ from pathlib import Path
 from orcapod import PipelineJob, PipelineRepository
 from orcapod.databases import DeltaTableDatabase
 from orcapod.operators import Explode, Join
-from orcapod.sources import CSVSource
+from orcapod.sources import CachedSource, CSVSource
 from template_pods import expand, scale, total
 
 for filename, rows in [("values", "id,x\\n1,2\\n"), ("offsets", "id,offset\\n1,5\\n")]:
@@ -591,7 +591,7 @@ from pathlib import Path
 from context_transform import transform
 from orcapod import PipelineJob
 from orcapod.databases import DeltaTableDatabase
-from orcapod.sources import CSVSource
+from orcapod.sources import CachedSource, CSVSource
 
 path = Path("source.csv").resolve()
 path.write_text("id,x\\n1,3\\n")
@@ -823,3 +823,84 @@ if not job.unbound_sources:
         )
     if unbound := json.loads((tmp_path / "unbound.json").read_text()):
         raise _StoredInputUnboundError(unbound)
+
+
+def test_template_refuses_bound_cache_whose_recipe_keys_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bound source that cannot resolve its keys live falls back to its recipe."""
+    cached_file = tmp_path / "cached.csv"
+    _ = cached_file.write_text("id,x\n1,2\n")
+    cached = CachedSource(
+        CSVSource(
+            cached_file,
+            source_id="shared",
+            tag_columns=["id"],
+            tag_only_columns=True,
+            record_id_columns="id",
+        ),
+        cache_database=DeltaTableDatabase(tmp_path / "cache"),
+    )
+    job = PipelineJob("recipient", database=InMemoryArrowDatabase())
+    with job:
+        _ = double.pod(cached)
+    retained = job.nodes
+    assert list(job.sources.values()) == [cached]
+    destination_file = tmp_path / "destination.csv"
+    _ = destination_file.write_text("id,x\n1,2\n")
+    template = _named_template(
+        tmp_path,
+        CSVSource(
+            destination_file,
+            source_id="shared",
+            tag_columns=["id"],
+            tag_only_columns=True,
+            record_id_columns="x",
+        ),
+        "csv_slot",
+    )
+    # A restored cache over an unbound proxy resolves no keys live.
+    monkeypatch.setattr(
+        CachedSource, "_resolved_key_columns", property(lambda self: None)
+    )
+
+    with pytest.raises(
+        InconsistentSourceError, match=r"shared.*different key columns"
+    ) as error:
+        _ = job.add_from_template(template)
+
+    assert "csv_slot" in str(error.value)
+    assert job.nodes == retained
+
+
+def test_template_adding_steps_to_completed_job_resets_completion(
+    tmp_path: Path,
+) -> None:
+    shared = _csv(tmp_path / "shared.csv", "shared", 3)
+    template_path = _named_template(tmp_path, shared)
+    other = _csv(tmp_path / "other.csv", "other", 8)
+    job = PipelineJob("recipient", database=InMemoryArrowDatabase())
+    with job:
+        _ = double.pod(other, label="existing")
+    _ = job.run()
+    completed = tmp_path / "completed.json"
+    job.save(completed)
+    before = json.loads(completed.read_text())["run"]
+    assert before["status"] == "complete" and before["run_id"] is not None
+
+    labels = job.add_from_template(template_path)
+    assert labels["compute"] == "compute"
+    expanded = tmp_path / "expanded.json"
+    job.save(expanded)
+    after = json.loads(expanded.read_text())["run"]
+
+    assert after["status"] == "pending" and after["run_id"] is None
+    assert (
+        after["node_job_content_hashes"]["existing"]
+        == before["node_job_content_hashes"]["existing"]
+    )
+    _ = job.run()
+    job.save(expanded)
+    rerun = json.loads(expanded.read_text())["run"]
+    assert rerun["status"] == "complete"
+    assert rerun["run_id"] not in (None, before["run_id"])

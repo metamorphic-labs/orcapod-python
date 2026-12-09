@@ -2493,6 +2493,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._compiled_pipeline = None
         self._saved_run = None
         self._last_run_finished = False
+        if previous_nodes.keys() != self._persistent_node_map.keys():
+            # The earlier run did not cover the added steps: the job is no longer
+            # complete under that run, while retained nodes keep their stored keys.
+            self._has_run = False
+            self._run_id = None
         self._has_uncompiled_invocations = False
         for node in previous_nodes.values():
             if isinstance(node, SourceJobNode) and id(node) not in staged_ids:
@@ -3488,6 +3493,16 @@ def _template_step_identity(node: JobNode) -> tuple[str, str] | None:
     return None
 
 
+def _live_source_recipe(source: object) -> dict[str, Any] | None:
+    """Return a live source's saved configuration, or ``None`` when it has none."""
+    try:
+        return cast("cp.SourceProtocol", source).to_config()
+    except Warning:
+        raise
+    except Exception:
+        return None
+
+
 @dataclass(frozen=True, slots=True)
 class _TemplateSourceAssignment:
     """Index a slot by identity before asking its source to serialize."""
@@ -3508,15 +3523,26 @@ class _TemplateSourceAssignment:
             saved_source_key_columns,
         )
 
-        if isinstance(source := slot.bound_source, RootSource):
-            return cls(
-                slot,
-                source.content_hash().to_string(),
-                source.source_id,
-                source._resolved_key_columns,
-            )  # pyright: ignore[reportPrivateUsage]  # same keys as source consistency
+        source = slot.bound_source
         if source is not None:
-            return cls(slot, source.content_hash().to_string())
+            # A live source's resolved keys are authoritative; a source that cannot
+            # resolve them (a restored cache over an unbound proxy) keeps its recipe's.
+            source_id = source.source_id if isinstance(source, RootSource) else None
+            keys = (
+                source._resolved_key_columns  # pyright: ignore[reportPrivateUsage]  # same keys as source consistency
+                if isinstance(source, RootSource)
+                else None
+            )
+            if keys is None or source_id is None:
+                recipe = saved if saved is not None else _live_source_recipe(source)
+                if recipe is not None:
+                    if source_id is None:
+                        source_id = dict(saved_source_identifiers(recipe)).get(
+                            "source_id"
+                        )
+                    if keys is None:
+                        keys = saved_source_key_columns(recipe)
+            return cls(slot, source.content_hash().to_string(), source_id, keys)
         if saved is None:
             return cls(slot)
         identifiers = dict(saved_source_identifiers(saved))
