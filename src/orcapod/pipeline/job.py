@@ -2401,7 +2401,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 (``<name>/_result``). If the named database cannot be rebuilt, a
                 warning is logged and the function results are unavailable.
             read_only: Open the provisional view of configured sources and stored
-                results without restoring operator implementations. A saved
+                results without restoring operator implementations. Configured
+                sources open on slot access or when enumerating readers. A saved
                 separate result database requires an explicit ``result_database``
                 to expose its function results. Opening the view and reading its
                 sources make no writes to database tables.
@@ -2411,11 +2412,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             ``read_only=True``.
 
         Raises:
-            InconsistentSourceError: If distinct reconstructed source objects
-                share a content hash, or sources with one ID differ in schema
-                or key columns (ITL-1506).
-            SourceSpecMismatchError: If a reconstructed source depends on a bindable
-                source slot (ITL-1559).
+            InconsistentSourceError: In a regular load, if distinct reconstructed
+                source objects share a content hash, or sources with one ID differ in
+                schema or key columns (ITL-1506). A read-only view records the conflict
+                in its unavailable mapping.
+            SourceSpecMismatchError: In a regular load, if a reconstructed source
+                depends on a bindable source slot (ITL-1559). A read-only view reports
+                this error on slot access.
             ValueError: If the file's format version is not the one this Orcapod
                 writes (an earlier format is refused, never migrated), or if it was
                 saved before the database key was renamed (``bindings.store``
@@ -2602,7 +2605,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         }
         sources: dict[str, cp.StreamProtocol] = {}
         saved_source_details: dict[str, str] = {}
-        source_failures: dict[str, str] = {}
         deferred_sources: dict[str, Callable[[], cp.StreamProtocol | str]] = {}
         unresolved_sources: dict[str, dict[str, Any]] = {}
         sources_by_config: dict[str, cp.StreamProtocol | None] = {}
@@ -2655,17 +2657,20 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 raise failure
             return None, failure
 
-        def open_publication_source(
+        def open_read_only_source(
             spec_name: str, config: dict[str, object]
         ) -> cp.StreamProtocol | str:
             """Resolve a requested reader and check it against already opened slots."""
             source, failure = rebuild_source(spec_name, config)
             if source is None:
                 return source_rebuild_failure_reason(config, failure)
-            require_consistent_sources(
-                (f"slot {name!r}", stream)
-                for name, stream in chain(sources.items(), ((spec_name, source),))
-            )
+            try:
+                require_consistent_sources(
+                    (f"slot {name!r}", stream)
+                    for name, stream in chain(sources.items(), ((spec_name, source),))
+                )
+            except InconsistentSourceError:
+                return "the source conflicts with an already opened source"
             sources[spec_name] = source
             return source
 
@@ -2689,14 +2694,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 )
             except ValueError as exc:
                 raise ValueError(f"{path}: source {spec_name!r}: {exc}") from exc
-            if read_only and spec_name in slots:
-                saved_source_details[slots[spec_name].label] = (
-                    saved_source_display_class(config)
-                )
-            if published and read_only:
+            if read_only:
+                if spec_name in slots:
+                    saved_source_details[slots[spec_name].label] = (
+                        saved_source_display_class(config)
+                    )
                 warn_saved_tags_as_data(src_config)
                 deferred_sources[spec_name] = partial(
-                    open_publication_source, spec_name, config
+                    open_read_only_source, spec_name, config
                 )
                 continue
 
@@ -2709,10 +2714,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             unresolved_sources[spec_name] = src_config
             if reader_view:
                 reason = source_rebuild_failure_reason(config, failure)
-                if read_only:
-                    source_failures[spec_name] = reason
-                else:
-                    logger.info("Source slot %r is unavailable: %s.", spec_name, reason)
+                logger.info("Source slot %r is unavailable: %s.", spec_name, reason)
                 continue
             if isinstance(failure, NotImplementedError):
                 # In-memory source data is not saved with the job, by design.
@@ -3036,8 +3038,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     for label, descriptor in saved_descriptors.items()
                 },
                 saved_source_details,
-                sources,
-                source_failures,
                 deferred_sources,
             )
 

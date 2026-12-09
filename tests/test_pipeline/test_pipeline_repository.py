@@ -40,6 +40,7 @@ from orcapod.errors import SpiralDBWritePermissionError
 from orcapod.operators import Join, SelectDataColumns
 from orcapod.pipeline.repository import PIPELINE_JSON_HASH_LABEL, _publication_hash
 from orcapod.pipeline.serialization import LoadStatus, reuse_repository_database
+from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.sources import CSVSource, DictSource, SQLiteTableSource
 from orcapod.types import CacheMode, Schema
@@ -1881,6 +1882,58 @@ def test_read_only_publication_opens_only_the_requested_source(tmp_path: Path) -
         assert list(view.nodes) == ["first", "first_total", "second_total"]
         assert dict(view.unavailable) == {"second": "the source file is missing"}
         assert reopen.call_count == 2
+
+
+@pytest.mark.parametrize("enumerate_unavailable", [False, True])
+def test_read_only_publication_records_a_conflicting_reopened_slot_once(
+    tmp_path: Path, enumerate_unavailable: bool
+) -> None:
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    job = PipelineJob("daily", database=database)
+    bindings: dict[str, StreamProtocol] = {}
+    with job:
+        for name, value in (("first", 3), ("second", 4), ("third", 5)):
+            path = tmp_path / f"{name}.csv"
+            _ = path.write_text(f"group,trial,x,y\na,1,{value},5\n", encoding="utf-8")
+            bindings[name] = CSVSource(
+                path,
+                tag_columns=("group", "trial"),
+                tag_only_columns=True,
+                source_id=name,
+            )
+            slot = SourceNode(
+                name=name,
+                tag_schema=Schema({"group": str | None, "trial": int | None}),
+                data_schema=Schema({"x": int | None, "y": int | None}),
+            )
+            _ = add_nullable.pod(slot, label=f"{name}_total")
+    job.bind(sources=bindings)
+    assert job.run().ok
+    document = json.loads(job._saved_text())
+    # The saved bindings rebuild distinct readers with the same source identity.
+    document["bindings"]["sources"]["second"]["source_name"] = "first"
+    with patch.object(job, "_saved_text", return_value=json.dumps(document)):
+        entry = repository.publish(job)
+
+    with patch.object(CSVSource, "from_config", wraps=CSVSource.from_config) as reopen:
+        view = repository.load(entry.name, database=database, read_only=True)
+        assert view.nodes["second_total"].as_table()["total"].to_pylist() == [9]
+        reopen.assert_not_called()
+        assert view.nodes["first"].as_table()["x"].to_pylist() == [3]
+
+        reason = "the source conflicts with an already opened source"
+        available = {"first", "third", "first_total", "second_total", "third_total"}
+        if enumerate_unavailable:
+            assert dict(view.unavailable) == {"second": reason}
+        else:
+            assert set(view.nodes) == available
+        assert set(view.nodes) == available
+        assert dict(view.unavailable) == {"second": reason}
+        for _ in range(2):
+            with pytest.raises(KeyError, match=reason):
+                _ = view.nodes["second"]
+        assert reopen.call_count == 3
 
 
 def test_publication_isolates_a_source_with_new_reserved_columns(

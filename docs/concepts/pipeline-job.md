@@ -145,11 +145,11 @@ with TemporaryDirectory() as directory:
     job.save(saved)
     view = PipelineJob.load(saved, database=database, read_only=True)
     print(view)
-    # Read-only job 'bmi' (provisional) — 1 readable source, 1 without a reader
+    # Read-only job 'bmi' (provisional) — configured sources open on access
     #   See .nodes for readers, .unavailable for reasons and .diagram() for the graph.
     print(view.nodes)
     # Job sources and stored results
-    #   'mice' (source) — no reader (in-memory source rows are omitted from the saved job)
+    #   'mice' (source) — reader configured from the saved source
     #   'bmi' (function pod) — reader configured (matching rows checked on read)
     print(view.nodes["bmi"])
     # Stored results from job 'bmi' · 'bmi' (function pod)
@@ -180,9 +180,10 @@ saved schema and leaves row previews to an explicit `head()` call.
 `view.labels` lists the saved graph labels. `view.nodes[slot_name]` opens a source
 rebuilt from its saved configuration, using the reader's own access to the file or
 table. If the slot name is also another node's label, use the source's graph label.
-The view reads the configured source directly and bypasses source caches. In-memory
-source rows are omitted from saved jobs. Check `view.unavailable` for the reason a
-source could not be rebuilt.
+The view reads the configured source directly and bypasses source caches. Reading stored
+results opens no configured sources. Enumerating the readers or unavailable entries
+checks every slot. In-memory source rows are omitted from saved jobs. Check
+`view.unavailable` for the reason a source could not be rebuilt.
 
 `view.nodes[label]` also exposes stored results for functions with a saved run key
 and a result database. A view opened from a job file can also expose operators with

@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pyarrow as pa
+import pyarrow.csv as pa_csv
 import pytest
 
 from orcapod import PipelineJob, SourceNode, SourceOnlyPipelineJob, function_pod
@@ -309,6 +310,40 @@ with pa.ipc.open_file(sys.argv[2]) as reader:
     )
 
 
+def test_read_only_saved_file_reads_results_without_reopening_grown_csv(
+    tmp_path: Path,
+) -> None:
+    csv = tmp_path / "input.csv"
+    _ = csv.write_text("unit,trial,x,y\na,1,4,2\n", encoding="utf-8")
+
+    @function_pod(output_keys="total")
+    def total(x: int | None, y: int | None) -> int:
+        return (x or 0) + (y or 0)
+
+    database = InMemoryArrowDatabase()
+    job = PipelineJob("summary", database=database)
+    with job:
+        source = CSVSource(
+            csv, tag_columns=("unit", "trial"), tag_only_columns=True, source_id="input"
+        )
+        _ = total.pod(source, label="summary")
+    assert job.run().ok
+    saved = tmp_path / "job.json"
+    job.save(saved)
+    _ = csv.write_text("unit,trial,x,y\na,1,4,2\nb,2,40,20\n", encoding="utf-8")
+
+    with patch.object(pa_csv, "read_csv", wraps=pa_csv.read_csv) as read_csv:
+        view = PipelineJob.load(saved, database, read_only=True)
+        assert "summary" in view.diagram().to_text()
+        assert view.nodes["summary"].as_table()["total"].to_pylist() == [6]
+        read_csv.assert_not_called()
+
+        source_reader = view.nodes["input"]
+        assert source_reader.as_table().sort_by("trial")["x"].to_pylist() == [4, 40]
+        assert view.nodes["input"] is source_reader
+        read_csv.assert_called_once()
+
+
 @pytest.mark.parametrize(
     ("error", "reason"),
     [
@@ -337,8 +372,8 @@ def test_read_only_source_failure_reports_a_safe_reason(
 
     with patch.object(CSVSource, "from_config", side_effect=error(str(csv))):
         view = PipelineJob.load(saved, read_only=True)
+        assert view.unavailable["input"] == reason
     assert "input" not in view.nodes
-    assert view.unavailable["input"] == reason
     with pytest.raises(KeyError) as exc:
         _ = view.nodes["input"]
     assert exc.value.args == (f"Source slot 'input' is unavailable: {reason}",)

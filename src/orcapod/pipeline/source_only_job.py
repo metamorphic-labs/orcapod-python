@@ -141,8 +141,8 @@ class SourceOnlyPipelineJob:
         nodes: Read-only mapping of source slot names to rebuilt sources and result
             node labels to stored-result sources. If a slot name is also another
             node's label, use the source's graph label. Lookup of an unavailable
-            entry raises `KeyError` with the reason. Publications open each source
-            on lookup or when enumerating available entries.
+            entry raises `KeyError` with the reason. Configured sources open on
+            lookup or when either mapping is enumerated.
         unavailable: Read-only mapping of excluded entries to their reasons.
     """
 
@@ -163,8 +163,6 @@ class SourceOnlyPipelineJob:
         dag: OrcaDAG[JobNode | SideEffectJobNode],
         saved_schemas: Mapping[str, Mapping[str, Any]],
         source_details: Mapping[str, str],
-        bound_sources: Mapping[str, StreamProtocol],
-        source_failures: Mapping[str, str],
         deferred_sources: Mapping[str, Callable[[], StreamProtocol | str]],
     ) -> SourceOnlyPipelineJob:
         """Build the view from descriptor-backed job nodes in saved order."""
@@ -195,13 +193,10 @@ class SourceOnlyPipelineJob:
             kinds[key] = node.node_type
 
             if isinstance(node, SourceJobNode):
-                if (source := bound_sources.get(node.name)) is not None:
-                    sources[key] = source
-                    continue
                 if (load := deferred_sources.get(node.name)) is not None:
                     loaders[key] = load
                     continue
-                reason = source_failures.get(node.name, "no source binding was saved")
+                reason = "no source binding was saved"
             elif isinstance(node, (FunctionJobNode, OperatorJobNode)):
                 try:
                     reason = node._stored_source_unavailable_reason()  # pyright: ignore[reportPrivateUsage]  # stored source availability

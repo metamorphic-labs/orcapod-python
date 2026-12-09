@@ -170,7 +170,9 @@ def test_read_only_diagram_display_computes_nothing(
             "source access" if label in {"approvals", "measures"} else "stored results"
         )
         availability = dict(node["facts"])[fact]
-        if label in view.nodes:
+        if fact == "source access":
+            assert availability == "reader configured from the saved source"
+        elif label in view.nodes:
             assert availability == "reader configured (matching rows checked on read)"
         else:
             assert availability == f"no reader ({view.unavailable[label]})"
