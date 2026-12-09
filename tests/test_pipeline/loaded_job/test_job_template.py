@@ -749,13 +749,10 @@ def test_template_refuses_mixing_raw_source_capture_and_named_slot(
     assert job.nodes["direct"].as_table()["z"].to_pylist() == [6]
 
 
-class _StoredInputUnboundError(AssertionError):
-    """The saved input lacks a live reader for the upstream node."""
-
-
-def test_template_reconnects_saved_job_result_source(
-    tmp_path: Path, request: pytest.FixtureRequest
-) -> None:
+def test_template_reconnects_saved_job_result_source(tmp_path: Path) -> None:
+    """A template's slot bound to another job's stored results is saved with its
+    stored-result locator and reconnects on import: the slot is bound and the
+    imported step computes (CodeRabbit on PR 733)."""
     _ = (tmp_path / "template_pods.py").write_text(_PODS)
     _process(
         tmp_path,
@@ -786,9 +783,9 @@ job = PipelineJob("new-consumer", database=DeltaTableDatabase("new-consumer"))
 job.add_from_template(repo, "consumer-template")
 job.save("new-consumer.json")
 Path("unbound.json").write_text(json.dumps(job.unbound_sources))
-if not job.unbound_sources:
-    job.run()
-    assert sorted(job.nodes["scale"].as_table()["scaled"].to_pylist()) == [70, 90]
+assert not job.unbound_sources, job.unbound_sources
+job.run()
+assert sorted(job.nodes["scale"].as_table()["scaled"].to_pylist()) == [70, 90]
 """,
     )
 
@@ -798,31 +795,8 @@ if not job.unbound_sources:
 
     sources = saved_sources("consumer.json")
     assert sources == saved_sources("new-consumer.json")
-    config = sources["published_results"]
-    legacy_fields = {
-        "source_type",
-        "tags_as_data",
-        "record_id_columns",
-        "source_name",
-        "source_name_given",
-        "source_version",
-        "full_source_id",
-        "content_hash",
-        "pipeline_hash",
-        "tag_schema",
-        "data_schema",
-        "nullable",
-    }
-    if config.keys() <= legacy_fields:
-        cast(pytest.Item, request.node).add_marker(
-            pytest.mark.xfail(
-                strict=True,
-                raises=_StoredInputUnboundError,
-                reason="ITL-2072 adds saved job-result source references",
-            )
-        )
-    if unbound := json.loads((tmp_path / "unbound.json").read_text()):
-        raise _StoredInputUnboundError(unbound)
+    assert "stored_node" in sources["published_results"]
+    assert json.loads((tmp_path / "unbound.json").read_text()) == []
 
 
 def test_template_refuses_bound_cache_whose_recipe_keys_conflict(

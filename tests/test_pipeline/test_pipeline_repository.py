@@ -2454,7 +2454,8 @@ def test_template_from_a_repository_never_opens_a_saved_storage_credential(
     tmp_path: Path,
 ) -> None:
     """A template read from a repository applies the repository credential policy:
-    a saved Delta cache credential is never used (CodeRabbit on PR 733)."""
+    a saved Delta cache credential is never used, and the step is still imported
+    beside the unbound slot (CodeRabbit on PR 733)."""
     path = tmp_path / "input.csv"
     path.write_text("id,x,y\n1,3,5\n", encoding="utf-8")
     database = InMemoryArrowDatabase()
@@ -2476,10 +2477,14 @@ def test_template_from_a_repository_never_opens_a_saved_storage_credential(
     with patch.object(
         DeltaTableDatabase, "from_config", wraps=DeltaTableDatabase.from_config
     ) as opened:
-        _ = destination.add_from_template(repository, entry.name)
+        labels = destination.add_from_template(repository, entry.name)
     assert all(
         SYNTHETIC_SECRET not in json.dumps(call.args) for call in opened.call_args_list
     )
+    # The step is imported; the slot whose cache holds a credential stays unbound.
+    assert labels == {"input": "input", "add_nullable": "add_nullable"}
+    assert destination.unbound_sources == ["input"]
+    assert sorted(destination.nodes) == ["add_nullable", "input"]
 
 
 @pytest.mark.parametrize("read_only", [True, False])
