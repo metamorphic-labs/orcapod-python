@@ -295,13 +295,16 @@ def _on_endpoint(uri: str, endpoint: object) -> str:
 
 
 def _safe_scope(scope: object) -> bool:
-    """Whether a saved job scope, and the S3 endpoint it names, can be shared."""
+    """Whether a saved job scope, and the S3 endpoint it names, can be shared.
+
+    A scope holds the endpoint separator at most once, and no part of it (the
+    location, the endpoint) carries a login or a query; a scope that holds the
+    separator more than once is ambiguous and refused.
+    """
     if not isinstance(scope, str):
         return False
-    location, separator, endpoint = scope.rpartition(_ENDPOINT_SEPARATOR)
-    if not separator or "://" not in location:
-        return _safe_location(scope)
-    return _safe_location(location) and _safe_location(endpoint) and "://" in endpoint
+    parts = scope.split(_ENDPOINT_SEPARATOR)
+    return len(parts) <= 2 and all(_safe_location(part) for part in parts)
 
 
 def _local_job_scope(root: str, parts: tuple[str, ...]) -> str:
