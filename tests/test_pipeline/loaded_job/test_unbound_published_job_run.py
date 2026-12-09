@@ -643,21 +643,21 @@ def _verify_derived_run(root: Path, loader: str, naming: str) -> None:
     upstream = PipelineJob.load(root / "upstream.json", database=db)
     upstream.bind(sources={"readings": _source("readings")})
     stored = _stored_source(upstream, root, naming)
-    assert job.unbound_sources == [stored.source_name]
+    # A default stored-result binding takes its origin node's label as its slot name.
+    slot = stored.default_slot_name or stored.source_name
+    assert job.unbound_sources == [slot]
     selected = _operator(job, "selected")
     assert selected.is_stale and selected.as_polars_df().height == 0
     skipped = job.run(load_only=True)
     assert skipped.ran_nothing
-    assert (
-        skipped.unbound_sources == skipped.job_backed_sources == (stored.source_name,)
-    )
+    assert skipped.unbound_sources == skipped.job_backed_sources == (slot,)
     assert skipped.skipped_nodes == ("selected",)
     assert "node.as_source()" in repr(skipped)
     _assert_target_skipped(
         selected,
-        {stored.source_name},
+        {slot},
         ("selected",),
-        job_backed_sources=(stored.source_name,),
+        job_backed_sources=(slot,),
     )
 
     job.bind(sources={skipped.unbound_sources[0]: stored})
