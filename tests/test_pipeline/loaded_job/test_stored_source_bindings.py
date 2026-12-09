@@ -6,14 +6,24 @@ import json
 import shutil
 import subprocess
 import sys
+import traceback
 from pathlib import Path
+from collections.abc import Mapping
 from typing import cast
 from unittest.mock import patch
 
 import pytest
 
-from orcapod import PipelineJob, PipelineRepository, SourceNode, function_pod
+from orcapod import (
+    PipelineJob,
+    PipelineRepository,
+    SourceNode,
+    discover_function_results,
+    function_pod,
+)
 from orcapod.databases import DeltaTableDatabase
+from orcapod.errors import SourceSpecMismatchError
+from orcapod.pipeline.stored_source import StoredSourceUnavailableError
 from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.sources import CSVSource, DerivedSource, DictSource
 from orcapod.types import CacheMode
@@ -43,14 +53,30 @@ def right(tripled: int) -> int:
     return tripled + 10
 
 
-def _write_upstream(root: Path, reverse: bool, *, add_row: bool = False) -> None:
+@function_pod(output_keys="value")
+def increment(value: int) -> int:
+    """Keep the output compatible with the input slot."""
+    return value + 1
+
+
+def _write_upstream(
+    root: Path,
+    reverse: bool,
+    *,
+    add_row: bool = False,
+    storage_options: dict[str, str] | None = None,
+) -> PipelineJob:
     path = root / "input.csv"
     path.write_text("id,value\n1,2\n2,4\n" + ("3,8\n" if add_row else ""))
     source = CSVSource(path, source_id="measurements", tag_columns=["id"])
     job = PipelineJob(
         name=("measurements", "upstream"),
-        database=DeltaTableDatabase(root / "upstream").at("experiments"),
-        result_database=DeltaTableDatabase(root / "results").at("shared")
+        database=DeltaTableDatabase(
+            root / "upstream", storage_options=storage_options
+        ).at("experiments"),
+        result_database=DeltaTableDatabase(
+            root / "results", storage_options=storage_options
+        ).at("shared")
         if reverse
         else None,
     )
@@ -59,10 +85,11 @@ def _write_upstream(root: Path, reverse: bool, *, add_row: bool = False) -> None
         _ = triple.pod(source, label="triple")
     job.run()
     job.save(root / "upstream.json")
+    return job
 
 
 def _build_downstream(
-    root: Path, sources: dict[str, StreamProtocol], reverse: bool
+    root: Path, sources: Mapping[str, StreamProtocol], reverse: bool
 ) -> PipelineJob:
     job = PipelineJob(name="downstream", database=DeltaTableDatabase(root / "local"))
     calls = [(left, "left_slot", "left"), (right, "right_slot", "right")]
@@ -72,7 +99,7 @@ def _build_downstream(
             _ = function.pod(
                 SourceNode(name=slot, tag_schema=tags, data_schema=data), label=label
             )
-    job.bind(sources=sources)
+    job.bind(sources=dict(sources))
     return job
 
 
@@ -257,6 +284,214 @@ def test_resaving_a_stored_source_omits_credential_bearing_uri(uri: str) -> None
     config = {"stored_node": {"database": {"type": "delta_table", "root_uri": uri}}}
     assert "stored_node" not in DerivedSource.config_for_resave(config)
     assert config["stored_node"]["database"]["root_uri"] == uri
+
+
+def test_stored_source_locators_omit_all_connection_options(tmp_path: Path) -> None:
+    secret = "synthetic-endpoint-password"
+    options = {"AWS_ENDPOINT_URL": f"https://user:{secret}@example.invalid"}
+    upstream = _write_upstream(tmp_path, True, storage_options=options)
+    sources = {
+        "left_slot": upstream.double.as_source(),
+        "right_slot": upstream.triple.as_source(),
+    }
+    job = _build_downstream(tmp_path, sources, True)
+    saved = tmp_path / "saved.json"
+    job.save(saved)
+    assert secret not in saved.read_text()
+    for source in PipelineJob.load(saved).sources.values():
+        assert isinstance(source, DerivedSource)
+        config = source.to_config()
+        locator = config["stored_node"]
+        for key in ("database", "result_database"):
+            assert "storage_options" not in locator[key]
+            locator[key]["storage_options"] = options
+        sanitized = DerivedSource.config_for_resave(config)["stored_node"]
+        assert all(
+            "storage_options" not in sanitized[key]
+            for key in ("database", "result_database")
+        )
+        assert secret not in json.dumps(sanitized)
+
+
+def _load_consumer(root: Path, route: str) -> PipelineJob:
+    if route == "file":
+        return PipelineJob.load(root / "downstream.json")
+    return PipelineRepository(DeltaTableDatabase(root / "repository")).load(
+        "downstream"
+    )
+
+
+@pytest.mark.parametrize("route", ["file", "repository"])
+@pytest.mark.parametrize(
+    "directory", ["upstream", "results"], ids=["pipeline", "result"]
+)
+def test_missing_delta_data_files_leave_slots_unbound(
+    tmp_path: Path, route: str, directory: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    _ = _write_upstream(tmp_path, True)
+    _write_downstream(tmp_path, True)
+    files = list((tmp_path / directory).rglob("*.parquet"))
+    assert files
+    for path in files:
+        if "_delta_log" not in path.parts:
+            path.unlink()
+
+    with patch(
+        "orcapod.core.nodes.function_node.FunctionJobNode.get_all_records",
+        side_effect=AssertionError("loading a source cannot read its rows"),
+    ) as read:
+        job = _load_consumer(tmp_path, route)
+    read.assert_not_called()
+    assert sorted(job.unbound_sources) == ["left_slot", "right_slot"]
+    for slot in job.unbound_sources:
+        assert f"Could not reconstruct source {slot!r} (derived)" in caplog.text
+        assert f"job.bind(sources={{{slot!r}: <source>}})" in caplog.text
+    assert "references missing data files" in caplog.text
+    assert str(tmp_path) not in caplog.text
+
+
+@pytest.mark.parametrize("route", ["file", "repository"])
+@pytest.mark.parametrize("async_run", [False, True], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_read_failure_after_restore_hides_the_storage_path(
+    tmp_path: Path, route: str, async_run: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    _ = _write_upstream(tmp_path, False)
+    _write_downstream(tmp_path, False)
+    loaded = _load_consumer(tmp_path, route)
+    assert not loaded.unbound_sources
+    fresh = _build_downstream(tmp_path, loaded.sources, False)
+
+    for path in (tmp_path / "upstream").rglob("*.parquet"):
+        if "_delta_log" not in path.parts:
+            path.unlink()
+
+    with pytest.raises(
+        StoredSourceUnavailableError, match="Rebind the source slot"
+    ) as direct:
+        _values(loaded.sources["left_slot"], "doubled")
+    assert str(tmp_path / "upstream") not in "".join(
+        traceback.format_exception(direct.value)
+    )
+    with pytest.raises(StoredSourceUnavailableError) as slot:
+        _values(loaded.nodes["left_slot"], "doubled")
+    assert "source slot 'left_slot'" in "".join(traceback.format_exception(slot.value))
+
+    with pytest.raises(StoredSourceUnavailableError) as run:
+        if async_run:
+            _ = await fresh.run_async()
+        else:
+            _ = fresh.run()
+    rendered = "".join(traceback.format_exception(run.value))
+    assert "source slot 'left_slot'" in rendered
+    assert str(tmp_path / "upstream") not in rendered
+    assert str(tmp_path / "upstream") not in caplog.text
+
+
+def _feedback_job(root: Path, name: str, kind: str = "function") -> PipelineJob:
+    source = DictSource(
+        [{"id": 1, "value": 2}],
+        tag_columns=["id"],
+        tag_only_columns=True,
+        source_id=name,
+    )
+    database = DeltaTableDatabase(root)
+    with PipelineJob(name=name, database=database) as job:
+        if kind == "function":
+            _ = increment.pod(source, label="result")
+        else:
+            _ = source.select_data_columns("value", label="result")
+    if kind == "operator":
+        job.result.attach_databases(database.at(name), cache_mode=CacheMode.LOG)
+    job.run()
+    return job
+
+
+@pytest.mark.parametrize("kind", ["function", "operator"])
+def test_reopened_stored_result_cannot_feed_its_own_job(
+    tmp_path: Path, kind: str
+) -> None:
+    producer = _feedback_job(tmp_path / "store", "producer", kind)
+    original = producer.sources["producer"]
+    saved = producer.result.as_source().to_config()
+    restored = DerivedSource.from_config(saved)
+    with pytest.raises(
+        SourceSpecMismatchError, match=r"slot 'producer'.*node 'result'.*ITL-1559"
+    ):
+        producer.bind(sources={"producer": restored})
+    assert producer.sources["producer"] is original
+
+    # The same job name in another database does not identify the producer.
+    independent = _feedback_job(tmp_path / "other", "producer", kind)
+    independent.bind(sources={"producer": restored})
+    assert independent.sources["producer"] is restored
+
+
+def test_reopened_stored_result_cannot_close_cross_job_feedback(tmp_path: Path) -> None:
+    a = _feedback_job(tmp_path, "first")
+    b = _feedback_job(tmp_path, "second")
+    a.bind(sources={"first": b.result.as_source()})
+    a.run()
+    config = json.loads(json.dumps(a.result.as_source().to_config()))
+    del a
+    restored = DerivedSource.from_config(config)
+    restored = DerivedSource.from_config(restored.to_config())
+    original = b.sources["second"]
+    with pytest.raises(
+        SourceSpecMismatchError, match=r"cycle.*'second'.*'first'.*ITL-1559"
+    ):
+        b.bind(sources={"second": restored})
+    assert b.sources["second"] is original
+
+
+@pytest.mark.parametrize("route", ["file", "repository"])
+def test_discovered_bindings_reopen_their_physical_tables(
+    tmp_path: Path, route: str
+) -> None:
+    _ = _write_upstream(tmp_path, False)
+    entries = discover_function_results(DeltaTableDatabase(tmp_path / "upstream"))
+    slots = {"double": "left_slot", "triple": "right_slot"}
+    sources = {slots[entry.function_name]: entry.as_source() for entry in entries}
+    job = _build_downstream(tmp_path, sources, False)
+    job.save(tmp_path / "downstream.json")
+    _ = PipelineRepository(DeltaTableDatabase(tmp_path / "repository")).publish(job)
+
+    loaded = _load_consumer(tmp_path, route)
+    assert not loaded.unbound_sources
+    assert _source_hashes(loaded) == _source_hashes(job)
+    assert _values(loaded.sources["left_slot"], "doubled") == [4, 8]
+    assert _values(loaded.sources["right_slot"], "tripled") == [6, 12]
+
+
+@pytest.mark.parametrize("route", ["file", "repository"])
+@pytest.mark.parametrize("async_run", [False, True], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_downstream_run_refreshes_live_and_reopened_sources(
+    tmp_path: Path, route: str, async_run: bool
+) -> None:
+    upstream = _write_upstream(tmp_path, False)
+    _write_downstream(tmp_path, False)
+    live = {
+        "left_slot": upstream.double.as_source(),
+        "right_slot": upstream.triple.as_source(),
+    }
+    restored = _load_consumer(tmp_path, route).sources
+    for sources in (live, restored):
+        assert _values(sources["left_slot"], "doubled") == [4, 8]
+        assert _values(sources["right_slot"], "tripled") == [6, 12]
+    (tmp_path / "input.csv").write_text("id,value\n1,2\n2,4\n3,8\n")
+    upstream.run()
+
+    for sources in (live, restored):
+        assert _values(sources["left_slot"], "doubled") == [4, 8]
+        assert _values(sources["right_slot"], "tripled") == [6, 12]
+        fresh = _build_downstream(tmp_path, sources, False)
+        if async_run:
+            _ = await fresh.run_async()
+        else:
+            _ = fresh.run()
+        assert _values(fresh.left, "left_result") == [5, 9, 17]
+        assert _values(fresh.right, "right_result") == [16, 22, 34]
 
 
 if __name__ == "__main__":

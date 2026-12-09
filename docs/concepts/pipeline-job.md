@@ -117,8 +117,9 @@ Three more things a job node offers:
 
 Saving a job with an `as_source()` input records the upstream node's storage
 location. `PipelineJob.load()` and `PipelineRepository.load()` reconnect the
-input when they can open the saved databases and tables. If the storage is
-unavailable, loading warns and leaves the slot unbound.
+input when they can open the saved Delta tables with their own storage settings.
+If the storage is unavailable, loading warns and leaves the slot unbound.
+Connector-backed upstream storage requires a manual rebind (ITL-2079).
 
 As a stopgap pending ITL-1559, a job cannot absorb steps from another job by
 capturing compiled nodes or other streams that depend on the other job's
@@ -286,8 +287,11 @@ the path it was created with, whatever job reads it, so two jobs given one `Cach
 Every run reads a function node's stored tables (its result table and its pipeline
 records) as they are when the node starts: results that another job, or another handle on
 the same database (a second `DeltaTableDatabase` over the same directory, another
-process), committed before then are reused, not computed again. A read of what is stored
-(`as_source()`, `get_all_records()`) likewise reads the tables as they are at that read.
+process), committed before then are reused, not computed again. `get_all_records()` and
+the first read through `as_source()` likewise read the tables as they are at that read.
+After `as_table()` or row iteration caches the results, reads reuse those rows until
+`check_for_new_data()` refreshes them. A downstream job checks its sources at the start
+of each run.
 For a `DeltaTableDatabase` each costs one read of each of the node's tables' logs: once
 per node and run, or per read call, never per row. Each node looks at its own tables, so
 two nodes of one job that share a result table each read its log once in a run.

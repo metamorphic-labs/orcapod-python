@@ -2558,7 +2558,8 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             # one whose rows report another data context than the node's: its rows,
             # as main iterated them (the edge table is built in the node's context).
             return None
-        table = source.as_table(columns=ZERO_ROW_INPUT_COLUMNS)
+        with self._stored_source_read():
+            table = source.as_table(columns=ZERO_ROW_INPUT_COLUMNS)
         if not system_tags_as_rows_give(table):
             # System tags the rows would type otherwise (a narrow integer, a
             # nullable field): the rows decide, as on main.
@@ -2782,9 +2783,22 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                 f"SourceJobNode '{self._name}' has no concrete source bound. "
                 "Call job.bind(sources={'<name>': source}) before running."
             )
+        with self._stored_source_read():
+            rows = source.iter_data()
         if self._declared_form is None:
-            return source.iter_data()
-        return self._declared_rows(source.iter_data(), self._declared_form)
+            return rows
+        return self._declared_rows(rows, self._declared_form)
+
+    @contextlib.contextmanager
+    def _stored_source_read(self) -> Iterator[None]:
+        """Name this slot when a restored source cannot read stored results."""
+        from orcapod.pipeline.stored_source import StoredSourceUnavailableError
+
+        try:
+            yield
+        except StoredSourceUnavailableError as exc:
+            exc.add_note(f"Reading stored results for source slot {self.name!r}.")
+            raise
 
     def _typed_zero_row_table(self) -> "pa.Table | None":
         """The bound source's zero-row table in the declared form; ``None`` if unknown.
@@ -2837,24 +2851,26 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                 note="no source bound",
             )
         if self._declared_form is None:
-            return head_of(source.head(n, columns=columns, all_info=all_info), self)
+            with self._stored_source_read():
+                return head_of(source.head(n, columns=columns, all_info=all_info), self)
         # The source's own head, read with every column group the declared stream
         # needs; the declared stream then selects the asked-for groups and computes
         # the content hashes of the declared rows. Nothing is computed.
         config = ColumnConfig.handle_config(columns, all_info=all_info)
-        view = head_of(
-            source.head(
-                n,
-                columns=ColumnConfig(
-                    meta=True,
-                    source=True,
-                    system_tags=True,
-                    context=True,
-                    sort_by_tags=config.sort_by_tags,
+        with self._stored_source_read():
+            view = head_of(
+                source.head(
+                    n,
+                    columns=ColumnConfig(
+                        meta=True,
+                        source=True,
+                        system_tags=True,
+                        context=True,
+                        sort_by_tags=config.sort_by_tags,
+                    ),
                 ),
-            ),
-            self,
-        )
+                self,
+            )
         table = self._declared_stream(source, self._declared_form, view.table).as_table(
             columns=config
         )
@@ -2887,8 +2903,11 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                 "Call job.bind(sources={'<name>': source}) before running."
             )
         form = self._declared_form
-        async for tag, data in source.async_iter_data():
-            yield (tag, data) if form is None else self._declared_row(tag, data, form)
+        with self._stored_source_read():
+            async for tag, data in source.async_iter_data():
+                yield (
+                    (tag, data) if form is None else self._declared_row(tag, data, form)
+                )
 
     def output_schema(
         self,
@@ -2944,17 +2963,18 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                 f"SourceJobNode '{self._name}' has no concrete source bound. "
                 "Call job.bind(sources={'<name>': source}) before calling as_table()."
             )
-        if self._declared_form is None:
-            return source.as_table(columns=columns, all_info=all_info)
-        table = source.as_table(
-            columns={
-                "meta": True,
-                "source": True,
-                "system_tags": True,
-                "context": True,
-                "sort_by_tags": False,
-            }
-        )
+        with self._stored_source_read():
+            if self._declared_form is None:
+                return source.as_table(columns=columns, all_info=all_info)
+            table = source.as_table(
+                columns={
+                    "meta": True,
+                    "source": True,
+                    "system_tags": True,
+                    "context": True,
+                    "sort_by_tags": False,
+                }
+            )
         return self._declared_stream(source, self._declared_form, table).as_table(
             columns=columns, all_info=all_info
         )

@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     from orcapod.core.nodes.function_node import FunctionJobNode
     from orcapod.core.nodes.operator_node import OperatorJobNode
     from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+    from orcapod.pipeline.stored_source import StoredBindingDependency
     from orcapod.protocols.core_protocols import StreamProtocol
     from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
     from orcapod.types import ContentHash
@@ -488,6 +489,9 @@ class DerivedSource(RootSource):
         route: TagsAsDataRoute = kwargs.pop("_tags_as_data_route", "DerivedSource")
         source_only = bool(kwargs.pop("_source_only", False))
         stored_origin = bool(kwargs.pop("_stored_origin", False))
+        self._stored_dependencies: tuple[StoredBindingDependency, ...] = kwargs.pop(
+            "_stored_dependencies", ()
+        )
         detached_origin = source_only or stored_origin
         self._saved_display_schema: SavedSchemaDisplay | None = kwargs.pop(
             "_saved_display_schema", None
@@ -687,7 +691,12 @@ class DerivedSource(RootSource):
         elif not isinstance(self._origin, RootSource):
             from orcapod.pipeline.stored_source import stored_node_config
 
-            if (stored := stored_node_config(self._origin)) is not None:
+            if (
+                stored := stored_node_config(
+                    self._origin,
+                    self._stored_dependencies if self._detached_origin else None,
+                )
+            ) is not None:
                 config["stored_node"] = stored
         config.update(self._identity_config())
         return config
@@ -753,12 +762,13 @@ class DerivedSource(RootSource):
         cls.check_saved_config(config)
 
         stored = config.get("stored_node")
+        dependencies: tuple[StoredBindingDependency, ...] = ()
         if (source_config := config.get("origin")) is not None:
             origin = resolve_source_from_config(source_config, db_registry=db_registry)
         elif stored is not None:
             from orcapod.pipeline.stored_source import resolve_stored_node
 
-            origin = resolve_stored_node(stored, db_registry=db_registry)
+            origin, dependencies = resolve_stored_node(stored, db_registry=db_registry)
         else:
             raise NotImplementedError(
                 "A DerivedSource over a job node cannot be reconstructed from "
@@ -771,6 +781,7 @@ class DerivedSource(RootSource):
             tags_as_data=config["tags_as_data"],
             record_id_columns=config.get("record_id_columns"),
             _stored_origin=from_node,
+            _stored_dependencies=dependencies,
             _tags_as_data_route="node.as_source()" if from_node else "DerivedSource",
         )
 
@@ -876,9 +887,25 @@ class DerivedSource(RootSource):
         )
 
     @property
-    def stored_result_origin(self) -> StreamProtocol | None:
-        """Return the stored-result node whose live schema and keys this source uses."""
-        if self._detached_origin or self.live_source_inputs is not None:
+    def stored_result_origin(self) -> FunctionJobNode | OperatorJobNode | None:
+        """Return the stored-result node for the slot dependency walk."""
+        if self._source_only or self.live_source_inputs is not None:
+            return None
+        return cast("FunctionJobNode | OperatorJobNode", self._origin)
+
+    @property
+    def stored_binding_dependencies(self) -> tuple[StoredBindingDependency, ...]:
+        """Return saved slot dependencies that the detached reader cannot walk."""
+        return self._stored_dependencies
+
+    @property
+    def restored_result_origin(self) -> FunctionJobNode | OperatorJobNode | None:
+        """Expose a reopened reader's physical storage to slot binding validation."""
+        if (
+            not self._detached_origin
+            or self._source_only
+            or isinstance(self._origin, RootSource)
+        ):
             return None
         return self._origin
 
@@ -960,9 +987,18 @@ class DerivedSource(RootSource):
                 records = origin._stored_rows_for_source()  # pyright: ignore[reportPrivateUsage]  # internal stored read for derivation
             else:
                 records = origin.get_all_records(all_info=True)
+        except Warning:
+            raise
         except Exception as exc:
             if self._source_only:
                 exc.add_note(f"Reading stored results of node {origin.label!r}.")
+            elif self._detached_origin:
+                from orcapod.pipeline.stored_source import StoredSourceUnavailableError
+
+                raise StoredSourceUnavailableError(
+                    f"Could not read stored results of node {origin.label!r}. "
+                    "Rebind the source slot to an available source."
+                ) from None
             raise
         if self._source_only and (records is None or records.num_rows == 0):
             raise RuntimeError(

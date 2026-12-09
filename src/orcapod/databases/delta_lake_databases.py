@@ -2575,6 +2575,24 @@ class DeltaTableDatabase:
         except Exception as exc:
             raise self._read_failed(record_path) from exc
 
+    def has_readable_stored_table(self, record_path: tuple[str, ...]) -> bool:
+        """Check the current log and its active data files without reading rows."""
+        from deltalake.exceptions import TableNotFoundError
+        from deltalake.fs import DeltaStorageHandler
+        from pyarrow.fs import FileType
+
+        uri = self._get_table_uri(record_path)
+        options = self._storage_options or None
+        try:
+            table = deltalake.DeltaTable(uri, storage_options=options)
+        except TableNotFoundError:
+            return False
+        files = table.to_pyarrow_dataset().files
+        # The dataset caches file sizes from the log. Use an independent handler
+        # to check whether each file still exists in storage.
+        storage = DeltaStorageHandler(uri, options)
+        return all(info.type == FileType.File for info in storage.get_file_info(files))
+
     def _ensure_record_id_column(
         self, arrow_data: pa.Table, record_id: str | bytes
     ) -> pa.Table:
