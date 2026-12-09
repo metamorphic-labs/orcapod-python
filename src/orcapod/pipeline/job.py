@@ -8,7 +8,7 @@ import logging
 import sys
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass
 from io import StringIO
 from itertools import chain
@@ -345,8 +345,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # Set to None after compile() to force recomputation on next access.
         # Pre-set by from_pipeline() via _set_compiled_pipeline().
         self._compiled_pipeline: Pipeline | None = None
-        self._template_pipeline: Pipeline | None = None
-        self._template_nodes: dict[str, JobNode] = {}
+        self._initial_nodes: dict[str, JobNode] = {}
 
     # ------------------------------------------------------------------
     # Context manager — respects auto_compile flag
@@ -372,7 +371,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
     def _input_graph_key(self, upstream: cp.StreamProtocol) -> str:
         """Reuse the recorded key of an active slot or imported step."""
-        for key, node in self._template_nodes.items():
+        for key, node in self._initial_nodes.items():
             if node is upstream:
                 return key
         if isinstance(upstream, SourceJobNode):
@@ -445,7 +444,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
     def _source_uses(self, extra: PodInvocation | None = None) -> Iterator[SourceUse]:
         """Validate actual graph leaves after a binding replaces a captured input."""
-        for node in self._template_nodes.values():
+        for node in self._initial_nodes.values():
             if isinstance(node, SourceJobNode):
                 yield f"node {node.label!r}", node
         if not self._rebound_source_keys:
@@ -516,7 +515,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             for node in self._persistent_node_map.values()
             if isinstance(node, SourceJobNode)
         ]
-        self._compile_nodes(validate_nodes, initial_nodes=self._template_nodes)
+        self._compile_nodes(validate_nodes, initial_nodes=self._initial_nodes)
         self._has_uncompiled_invocations = False
 
         for slot in previous_slots:
@@ -870,7 +869,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             slot._update_modified_time()  # pyright: ignore[reportPrivateUsage]  # the job owns the slot's binding
             key = keys[id(slot)]
             self._rebound_source_keys.add(key)
-            if source is not None and self._capture_key(key) in self._template_nodes:
+            if source is not None and self._capture_key(key) in self._initial_nodes:
                 self._sources_as_captured.setdefault(key, source)
             self._unresolved_sources.pop(slot.name, None)
             if source is None:
@@ -966,10 +965,15 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._attach_database_views(pipeline_db, result_db)
 
     def _attach_database_views(
-        self, pipeline_db: "ArrowDatabaseProtocol", result_db: "ArrowDatabaseProtocol"
+        self,
+        pipeline_db: "ArrowDatabaseProtocol",
+        result_db: "ArrowDatabaseProtocol",
+        *,
+        nodes: Iterable[JobNode] | None = None,
     ) -> None:
         """Install the validated views on the job's nodes."""
-        nodes = (self._persistent_node_map or {}).values()
+        if nodes is None:
+            nodes = self._persistent_node_map.values()
         for node in nodes:
             if isinstance(node, FunctionJobNode):
                 if self._unresolved_result_database is not None:
@@ -1088,45 +1092,56 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         node_map: dict[str, IdentityChainProtocol] = {}
 
         for node_hash, job_node in persistent.items():
-            if (
-                self._template_pipeline is not None
-                and self._capture_key(node_hash) in self._template_nodes
-            ):
-                node_map[node_hash] = self._template_pipeline._persistent_node_map[
-                    node_hash
-                ]
-
-            elif isinstance(job_node, SourceJobNode):
+            if isinstance(job_node, SourceJobNode):
                 node_map[node_hash] = job_node.as_node()
 
             elif isinstance(job_node, FunctionJobNode):
                 upstream_bp_hash = job_id_to_bp_hash[id(job_node._input_stream)]
-                node_map[node_hash] = FunctionNode(
-                    function_pod=job_node._function_pod,
-                    input_stream=node_map[upstream_bp_hash],
-                    label=job_node._label,
-                    table_scope=job_node._table_scope,
-                    tracker_manager=job_node.tracker_manager,
-                )
+                upstream = cast("cp.StreamProtocol", node_map[upstream_bp_hash])
+                if self._initial_nodes and job_node._descriptor:
+                    node_map[node_hash] = FunctionNode.from_descriptor(
+                        {**job_node._descriptor, "label": job_node.label},
+                        function_pod=job_node.producer,
+                        input_stream=upstream,
+                        databases={},
+                        function_unavailable=job_node.producer is None,
+                    )
+                else:
+                    node_map[node_hash] = FunctionNode(
+                        function_pod=job_node._function_pod,
+                        input_stream=upstream,
+                        label=job_node._label,
+                        table_scope=job_node._table_scope,
+                        tracker_manager=job_node.tracker_manager,
+                    )
 
             elif isinstance(job_node, OperatorJobNode):
                 blueprint_upstreams = tuple(
-                    node_map[job_id_to_bp_hash[id(s)]] for s in job_node._input_streams
+                    cast("cp.StreamProtocol", node_map[job_id_to_bp_hash[id(stream)]])
+                    for stream in job_node.upstreams
                 )
-                node_map[node_hash] = OperatorNode(
-                    operator=job_node._operator,
-                    input_streams=blueprint_upstreams,
-                    label=job_node._label,
-                    table_scope=job_node._table_scope,
-                    tracker_manager=job_node.tracker_manager,
-                )
+                if self._initial_nodes and job_node._descriptor:
+                    node_map[node_hash] = OperatorNode.from_descriptor(
+                        {**job_node._descriptor, "label": job_node.label},
+                        operator=job_node.producer,
+                        input_streams=blueprint_upstreams,
+                        databases={},
+                    )
+                else:
+                    node_map[node_hash] = OperatorNode(
+                        operator=job_node._operator,
+                        input_streams=blueprint_upstreams,
+                        label=job_node._label,
+                        table_scope=job_node._table_scope,
+                        tracker_manager=job_node.tracker_manager,
+                    )
 
             elif isinstance(job_node, LoadedSideEffectJobNode):
                 # No pod to wrap: the blueprint node is restored from the saved
                 # entry, with the saved blueprint identity (ITL-1094).
                 upstream_bp_hash = job_id_to_bp_hash[id(job_node._input_stream)]
                 node_map[node_hash] = LoadedSideEffectNode(
-                    job_node._descriptor,
+                    {**job_node._descriptor, "label": job_node.label},
                     cast("cp.StreamProtocol", node_map[upstream_bp_hash]),
                 )
 
@@ -2319,10 +2334,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         template_name: str | tuple[str, ...],
         *,
         ver: int | None = None,
-    ) -> None: ...
+    ) -> dict[str, str]: ...
 
     @overload
-    def add_from_template(self, path: str | Path, /) -> None: ...
+    def add_from_template(self, path: str | Path, /) -> dict[str, str]: ...
 
     def add_from_template(
         self,
@@ -2330,13 +2345,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         template_name: str | tuple[str, ...] | None = None,
         *,
         ver: int | None = None,
-    ) -> None:
+    ) -> dict[str, str]:
         """Add a pipeline job template to this job from a repository or saved job file.
 
         Restores the steps and source assignments using the regular saved-job
-        loader. The job starts with fresh run state and uses its own database
-        bindings for output. Choose destination storage that does not overlap
-        the template job's output storage.
+        loader. Imported steps use this job's databases for output. A step label
+        in use gets a numeric suffix, starting at ``_2``. A source slot with the
+        same name is reused only when its source matches. Choose destination
+        storage separate from the template job's output storage.
 
         Args:
             repo: Repository holding the publication, or the path to a saved job file.
@@ -2344,23 +2360,18 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 the destination job's name. Omit it when passing a saved job path.
             ver: Publication version. Defaults to the latest committed version.
 
+        Returns:
+            A mapping from every template node label to its label in this job.
+
         Raises:
             KeyError: If the requested publication or version does not exist.
             TypeError: If the arguments mix repository and saved-file selectors.
-            ValueError: If this job has existing steps or no database, or loading fails.
+            ValueError: If source slot names conflict, this job has no database,
+                or loading fails. A template slot cannot reuse a source this job
+                captured directly under a different slot name (ITL-1559).
         """
         from pathlib import Path
 
-        steps = set(self._nodes)
-        steps.update(
-            invocation.label or invocation.pod.label or type(invocation.pod).__name__
-            for invocation in self._invocation_lut.values()
-        )
-        if steps:
-            raise ValueError(
-                f"Cannot add a pipeline job template to a job with existing steps "
-                f"{sorted(steps)}. Use a fresh job."
-            )
         if self._database is None:
             raise ValueError(
                 "Adding a pipeline job template requires a job with a database."
@@ -2378,56 +2389,261 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     "Pass only the path when adding a saved job file as a template."
                 )
             with open(repo, encoding="utf-8") as stream:
-                self._add_saved_template(stream)
+                return self._add_saved_template(stream, self._database)
         else:
             if template_name is None:
                 raise TypeError("A repository template requires a publication name.")
             name, version, saved_text = repo._saved_publication(template_name, ver)  # pyright: ignore[reportPrivateUsage]  # shared publication lookup
             try:
-                self._add_saved_template(StringIO(saved_text))
+                return self._add_saved_template(StringIO(saved_text), self._database)
             except ValueError as exc:
                 exc.add_note(
                     f"Loading pipeline job template {name!r} at version {version}."
                 )
                 raise
 
-    def _add_saved_template(self, stream: TextIO) -> None:
-        """Stage restoration and database validation before installing the template."""
-        restored = self._load_saved_job(
-            stream,
-            database=self._database,
-            result_database=self._result_database,
-            template_destination=self.name,
+    def _add_saved_template(
+        self, stream: TextIO, database: ArrowDatabaseProtocol
+    ) -> dict[str, str]:
+        """Stage restoration, collisions and database checks before changing this job."""
+        restored = self._load_saved_job(stream, template_destination=self.name)
+        staged = copy(self)
+        staged._hash_graph = self._hash_graph.copy()
+        staged._graph_key_of = self._graph_key_of.copy()
+        staged._pinned_slot_names = self._pinned_slot_names.copy()
+        staged._nodes = self._nodes.copy()
+        staged._capture_leaves = self._capture_leaves.copy()
+        staged._unresolved_sources = self._unresolved_sources.copy()
+        if self._has_uncompiled_invocations:
+            staged._compile_nodes(
+                _refuse_shadowed_steps, initial_nodes=self._initial_nodes
+            )
+
+        labels, added = staged._merge_template_graph(restored)
+        if not added and self._compiled:
+            return labels
+
+        destination_views = self._database_views(database, self._result_database)
+        nodes = tuple(staged._persistent_node_map.values())
+        require_live_source_bindings(nodes)
+        require_consistent_sources((f"node {node.label!r}", node) for node in nodes)
+        refuse_restriction_conflicts(nodes)
+        refuse_restricted_operator_caches(nodes)
+        _refuse_shadowed_steps(nodes)
+        staged._require_storable_tables(*destination_views)
+        existing_ids = {id(node) for node in self._persistent_node_map.values()}
+        staged._attach_database_views(
+            *destination_views,
+            nodes=(node for node in nodes if id(node) not in existing_ids),
         )
-        template_nodes = restored._capture_keyed(restored._persistent_node_map)
-        capture_leaves = {
-            key: [self._describe_capture_leaf(node.as_node(), key)]
-            for key, node in template_nodes.items()
-            if isinstance(node, SourceJobNode)
-        }
-        self._template_pipeline = restored.compiled_pipeline
-        self._compiled_pipeline = self._template_pipeline
-        self._hash_graph = restored._hash_graph
-        self._nodes = restored._nodes
-        self._persistent_node_map = restored._persistent_node_map
-        self._node_graph = restored._node_graph
-        self._node_lut = restored._node_lut
-        self._upstreams = restored._upstreams
-        self._graph_edges = restored._graph_edges
-        self._graph_key_of = restored._graph_key_of
-        self._capture_key_of = restored._capture_key_of
-        self._template_nodes = template_nodes
-        self._capture_leaves = capture_leaves
-        self._sources = restored._sources
-        self._unresolved_sources = restored._unresolved_sources
-        self._sources_as_captured = {
-            key: node.bound_source
-            for key, node in self._persistent_node_map.items()
+
+        self._hash_graph = staged._hash_graph
+        self._nodes = staged._nodes
+        self._persistent_node_map = staged._persistent_node_map
+        self._node_graph = staged._node_graph
+        self._node_lut = staged._node_lut
+        self._upstreams = staged._upstreams
+        self._graph_edges = staged._graph_edges
+        self._graph_key_of = staged._graph_key_of
+        self._capture_key_of = staged._capture_key_of
+        self._pinned_slot_names = staged._pinned_slot_names
+        self._initial_nodes = self._capture_keyed(self._persistent_node_map)
+        self._capture_leaves = staged._capture_leaves
+        self._sources = {
+            node.name: node.bound_source
+            for node in nodes
             if isinstance(node, SourceJobNode) and node.bound_source is not None
         }
-        self._node_database_views = restored._node_database_views
+        self._unresolved_sources = staged._unresolved_sources
+        for key, node in self._persistent_node_map.items():
+            if isinstance(node, SourceJobNode) and node.bound_source is not None:
+                self._sources_as_captured.setdefault(key, node.bound_source)
+        self._node_database_views = destination_views
+        self._compiled_pipeline = None
+        self._saved_run = None
+        self._last_run_finished = False
+        self._has_uncompiled_invocations = False
         self._set_restored_node_owners()
         self._compiled = True
+        return labels
+
+    def _template_source_matches(
+        self, template: PipelineJob, nodes: Mapping[str, JobNode]
+    ) -> tuple[dict[str, str], dict[str, cp.StreamProtocol]]:
+        """Check all slot names and find the receiving job's live source objects."""
+        from orcapod.core.nodes.source_node import SourceNodeBase
+
+        existing_slots = {
+            node.name: (key, node)
+            for key, node in nodes.items()
+            if isinstance(node, SourceJobNode)
+        }
+        sources: dict[str, cp.StreamProtocol] = {}
+        raw_sources: set[str] = set()
+        for key, slot in existing_slots.values():
+            if (source := slot.bound_source) is None:
+                continue
+            identity = source.content_hash().to_string()
+            sources.setdefault(identity, source)
+            recorded = self._source_streams.get(key)
+            if recorded is not None and not isinstance(recorded, SourceNodeBase):
+                raw_sources.add(identity)
+
+        matches: dict[str, str] = {}
+        conflicts: list[str] = []
+        for key, node in template._capture_keyed(template._persistent_node_map).items():
+            if not isinstance(node, SourceJobNode):
+                continue
+            source = node.bound_source
+            identity = source.content_hash().to_string() if source is not None else None
+            if existing := existing_slots.get(node.name):
+                existing_key, slot = existing
+                bound = slot.bound_source
+                if bound is not None:
+                    same_source = identity == bound.content_hash().to_string()
+                else:
+                    same_source = identity is None and template._unresolved_sources.get(
+                        node.name
+                    ) == self._unresolved_sources.get(node.name)
+                if same_source and node.node_hash() == slot.node_hash():
+                    matches[key] = existing_key
+                else:
+                    conflicts.append(
+                        f"slot {node.name!r} already has a different source or schema"
+                    )
+            elif identity is not None and identity in raw_sources:
+                current = sources[identity]
+                source_name = (
+                    current.source_id
+                    if isinstance(current, RootSource)
+                    else current.label
+                )
+                conflicts.append(
+                    f"slot {node.name!r} would share source {source_name!r} "
+                    "with a direct capture (ITL-1559). Declare the existing source as a named slot in the job"
+                )
+        if conflicts:
+            raise InconsistentSourceError(
+                "Cannot add pipeline job template. "
+                + ". ".join(sorted(conflicts))
+                + "."
+            )
+        return matches, sources
+
+    def _merge_template_graph(
+        self, template: PipelineJob
+    ) -> tuple[dict[str, str], bool]:
+        """Combine the candidate graphs on a staged job, retaining existing nodes."""
+        from orcapod.core.nodes.source_node import SourceNode
+        from orcapod.pipeline.loaded_side_effects import LoadedSideEffectJobNode
+
+        nodes = self._capture_keyed(self._persistent_node_map)
+        matches, sources = self._template_source_matches(template, nodes)
+        incoming = template._capture_keyed(template._persistent_node_map)
+        input_keys = {id(node): key for key, node in incoming.items()}
+        labels: dict[str, str] = {}
+        occupied = set(self._nodes)
+        reserved = occupied | set(template._nodes)
+        step_keys = {
+            identity: key
+            for key, node in nodes.items()
+            if (identity := _template_step_identity(node)) is not None
+        }
+        graph_keys = {key: self._compiled_key(key) for key in nodes}
+        added = False
+
+        for key, node in incoming.items():
+            original_label = node.label
+            upstream_keys: tuple[str, ...] = ()
+            identity = None
+            if isinstance(node, SourceJobNode):
+                if key in matches:
+                    labels[original_label] = nodes[matches[key]].label
+                    continue
+                if (source := node.bound_source) is not None:
+                    bound = sources.setdefault(
+                        source.content_hash().to_string(), source
+                    )
+                    if bound is not source:
+                        node._bind(bound)  # pyright: ignore[reportPrivateUsage]  # install the shared input on the staged slot
+            else:
+                upstream_keys = tuple(
+                    matches[input_keys[id(stream)]] for stream in node.upstreams
+                )
+                upstreams = tuple(nodes[item] for item in upstream_keys)
+                if any(
+                    new is not old
+                    for new, old in zip(upstreams, node.upstreams, strict=True)
+                ):
+                    if isinstance(node, LoadedSideEffectJobNode):
+                        node = LoadedSideEffectJobNode(node._descriptor, upstreams[0])  # pyright: ignore[reportPrivateUsage, reportAssignmentType]  # keep the saved side-effect descriptor
+                    else:
+                        node.upstreams = upstreams
+                identity = _template_step_identity(node)
+                if identity is not None and identity in step_keys:
+                    target_key = step_keys[identity]
+                    matches[key] = target_key
+                    labels[original_label] = nodes[target_key].label
+                    continue
+
+            target_key = key
+            while target_key in self._hash_graph:
+                target_key = legacy_graph_key(target_key)
+            label = original_label
+            if label in occupied:
+                suffix = 2
+                while f"{label}_{suffix}" in reserved:
+                    suffix += 1
+                label = f"{label}_{suffix}"
+                node.label = label
+            reserved.add(label)
+            occupied.add(label)
+            labels[original_label] = label
+            matches[key] = target_key
+            nodes[target_key] = node
+            graph_keys[target_key] = legacy_graph_key(target_key)
+            self._hash_graph.add_node(target_key)
+            self._hash_graph.add_edges_from(
+                (upstream, target_key) for upstream in upstream_keys
+            )
+            if isinstance(node, SourceJobNode):
+                declaration = node.as_node()
+                if node.bound_source is not None:
+                    declaration = SourceNode.from_stream(
+                        node.bound_source, name=node.name
+                    )
+                self._capture_leaves[target_key] = [
+                    self._describe_capture_leaf(declaration, target_key)
+                ]
+                if node.name in template._unresolved_sources:
+                    self._unresolved_sources[node.name] = template._unresolved_sources[
+                        node.name
+                    ]
+            elif identity is not None:
+                step_keys[identity] = target_key
+            added = True
+
+        if not added:
+            return labels, False
+        self._persistent_node_map = self._ordered_node_map(nodes, self._hash_graph)
+        self._nodes = {node.label: node for node in self._persistent_node_map.values()}
+        self._upstreams = {
+            key: node for key, node in nodes.items() if isinstance(node, SourceJobNode)
+        }
+        self._node_lut = {
+            key: node for key, node in nodes.items() if key not in self._upstreams
+        }
+        self._graph_edges = sorted(self._hash_graph.edges())
+        self._node_graph = _checked_compiled_dag(
+            self._persistent_node_map,
+            (
+                (nodes[up], nodes[down])
+                for up, down in self._graph_edges
+                if up in nodes and down in nodes
+            ),
+        )
+        self._publish_graph_keys(graph_keys)
+        return labels, True
 
     def _set_restored_node_owners(self) -> None:
         """Attach restored nodes to the job that owns their bindings and run state."""
@@ -3131,6 +3347,18 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             job._run_id = run_id
 
         return job
+
+
+def _template_step_identity(node: JobNode) -> tuple[str, str] | None:
+    """Identify a step for reuse, including a saved descriptor without runnable code."""
+    if isinstance(node, SourceJobNode):
+        return None
+    if (identity := defined_node_hash(node)) is not None:
+        return "node", identity
+    descriptor = getattr(node, "_descriptor", {})
+    if isinstance(saved_identity := descriptor.get("content_hash"), str):
+        return "saved", saved_identity
+    return None
 
 
 def _checked_compiled_dag(

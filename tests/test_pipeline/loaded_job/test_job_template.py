@@ -1,5 +1,6 @@
 """Pipeline job templates carry definitions and inputs into a fresh run."""
 
+import asyncio
 import json
 import subprocess
 import sys
@@ -8,9 +9,10 @@ from typing import cast
 
 import pytest
 
-from orcapod import PipelineJob, function_pod
-from orcapod.databases import InMemoryArrowDatabase
-from orcapod.sources import DictSource
+from orcapod import Pipeline, PipelineJob, function_pod
+from orcapod.core.nodes import SourceNode
+from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
+from orcapod.sources import CSVSource
 
 
 def _process(root: Path, script: str, *args: str) -> None:
@@ -87,6 +89,7 @@ Path("calls").unlink()
 """
 
 _READ = """\
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -148,7 +151,7 @@ with (patch.object(DeltaTableDatabase, "__init__", checked_init),
     pending = json.loads(Path("pending.json").read_text())
     assert pending["run"]["status"] == "pending" and pending["run"]["run_id"] is None
     assert pending["bindings"]["result_database"] is None
-    summary = job.run()
+    summary = asyncio.run(job.run_async()) if mode == "pinned" else job.run()
     assert summary.nodes["expand"].computed == 1 and summary.nodes["total"].computed == 2
     assert sorted(job.nodes["total"].as_table()["total"].to_pylist()) == [7, 9]
     assert len(database.at("fresh-totals", "_result").list_table_paths()) == 2
@@ -156,7 +159,10 @@ with (patch.object(DeltaTableDatabase, "__init__", checked_init),
 
     with job:
         scale.pod(job.nodes["total"], label="scale")
-    job.run()
+    if mode == "pinned":
+        asyncio.run(job.run_async())
+    else:
+        job.run()
     assert sorted(job.nodes["scale"].as_table()["scaled"].to_pylist()) == [70, 90]
     for label, (node_hash, pipeline_hash) in json.loads(Path("hashes.json").read_text()).items():
         assert job.nodes[label].node_hash().to_string() == node_hash
@@ -185,18 +191,133 @@ def increment(x: int) -> int:
     return x + 1
 
 
-@pytest.mark.parametrize("auto_compile", [True, False])
-def test_template_refuses_existing_steps(auto_compile: bool) -> None:
-    job = PipelineJob(database=InMemoryArrowDatabase(), auto_compile=auto_compile)
-    source = DictSource(data=[{"x": 1}], tag_only_columns=True)
+@function_pod(output_keys="z")
+def double(x: int) -> int:
+    return x * 2
+
+
+def _csv(path: Path, name: str, value: int) -> CSVSource:
+    _ = path.write_text(f"id,x\n1,{value}\n")
+    return CSVSource(path, source_id=name, tag_columns=["id"], tag_only_columns=True)
+
+
+def _named_template(tmp_path: Path, source: CSVSource, name: str = "imported") -> Path:
+    with Pipeline("publisher") as blueprint:
+        _ = increment.pod(SourceNode.from_stream(source, name=name), label="compute")
+    publication = PipelineJob.from_pipeline(blueprint, sources={name: source})
+    path = tmp_path / "source-template.json"
+    publication.save(path)
+    return path
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_add_template_beside_existing_steps(tmp_path: Path, asynchronous: bool) -> None:
+    shared = _csv(tmp_path / "shared.csv", "shared", 3)
+    template_path = _named_template(tmp_path, shared)
+    db = DeltaTableDatabase(tmp_path / "destination")
+    with Pipeline("recipient") as blueprint:
+        _ = double.pod(SourceNode.from_stream(shared, name="existing"), label="compute")
+        _ = double.pod(
+            SourceNode(
+                name="unrelated", tag_schema={"id": int}, data_schema={"x": int}
+            ),
+            label="compute_2",
+        )
+    unrelated = _csv(tmp_path / "other.csv", "other", 8)
+    job = PipelineJob.from_pipeline(
+        blueprint, database=db, sources={"existing": shared, "unrelated": unrelated}
+    )
+    existing = job.nodes["compute"]
+
+    labels = job.add_from_template(template_path)
+    assert labels == {"imported": "imported", "compute": "compute_3"}
+    assert job.nodes["compute"] is existing
+    assert job.sources["existing"] is job.sources["imported"] is shared
+
+    def check_results(target: PipelineJob) -> None:
+        if asynchronous:
+            _ = asyncio.run(target.run_async())
+        else:
+            _ = target.run()
+        assert target.nodes["compute"].as_table()["z"].to_pylist() == [6]
+        assert target.nodes["compute_2"].as_table()["z"].to_pylist() == [16]
+        assert target.nodes["compute_3"].as_table()["y"].to_pylist() == [4]
+
+    check_results(job)
+    before = job.nodes
+    assert job.add_from_template(template_path) == labels
+    assert all(node is job.nodes[label] for label, node in before.items())
+    check_results(job)
+    saved = tmp_path / "combined.json"
+    job.save(saved)
+    reloaded = PipelineJob.load(saved)
+    assert reloaded.sources["existing"] is reloaded.sources["imported"]
+    check_results(reloaded)
+
+
+def test_template_checks_all_source_slot_collisions_before_adding(
+    tmp_path: Path,
+) -> None:
+    with Pipeline("publisher") as blueprint:
+        for name in ("left", "right"):
+            _ = increment.pod(
+                SourceNode(name=name, tag_schema={"id": int}, data_schema={"x": int}),
+                label=f"new_{name}",
+            )
+    template = PipelineJob.from_pipeline(
+        blueprint,
+        sources={
+            name: _csv(tmp_path / f"new-{name}.csv", f"new_{name}", 3)
+            for name in ("left", "right")
+        },
+    )
+    path = tmp_path / "collisions.json"
+    template.save(path)
+
+    job = PipelineJob(database=InMemoryArrowDatabase(), auto_compile=False)
     with job:
-        _ = increment.pod(source, label="existing")
+        for name in ("left", "right"):
+            _ = double.pod(
+                _csv(tmp_path / f"old-{name}.csv", name, 1), label=f"old_{name}"
+            )
 
-    with pytest.raises(ValueError, match="existing.*fresh job"):
-        job.add_from_template("unused.json")
+    with pytest.raises(ValueError, match="slot 'left' already.*slot 'right' already"):
+        job.add_from_template(path)
 
+    assert job.nodes == {}
     job.compile()
-    assert "existing" in job.nodes
+    assert set(job.nodes) == {"left", "right", "old_left", "old_right"}
+
+
+def test_template_adds_beside_pending_steps(tmp_path: Path) -> None:
+    incoming = _csv(tmp_path / "incoming.csv", "incoming", 3)
+    path = _named_template(tmp_path, incoming)
+    existing = _csv(tmp_path / "existing.csv", "existing", 8)
+    job = PipelineJob(database=InMemoryArrowDatabase(), auto_compile=False)
+    with job:
+        _ = double.pod(existing, label="compute")
+        assert job.add_from_template(path)["compute"] == "compute_2"
+    _ = job.run()
+    assert job.nodes["compute"].as_table()["z"].to_pylist() == [16]
+    assert job.nodes["compute_2"].as_table()["y"].to_pylist() == [4]
+
+
+def test_template_refuses_mixing_raw_source_capture_and_named_slot(
+    tmp_path: Path,
+) -> None:
+    source = _csv(tmp_path / "shared.csv", "shared", 3)
+    template_path = _named_template(tmp_path, source)
+    job = PipelineJob(database=InMemoryArrowDatabase())
+    with job:
+        _ = double.pod(source, label="direct")
+    before = job.nodes
+
+    with pytest.raises(ValueError, match="(?s)imported.*shared.*ITL-1559.*named slot"):
+        job.add_from_template(template_path)
+
+    assert job.nodes == before
+    _ = job.run()
+    assert job.nodes["direct"].as_table()["z"].to_pylist() == [6]
 
 
 class _StoredInputUnboundError(AssertionError):

@@ -831,34 +831,50 @@ repository whose database matches the saved result binding.
 ### Using a publication as a pipeline job template
 
 A pipeline job template carries the published job's steps and source assignments.
-Create a fresh `PipelineJob` with your own name and database, then add the template
-and run the job. Function pods compute into the new job's storage. View steps such
-as `Explode` and `Join` carry their definitions and run over the new job's inputs.
+Add it to a `PipelineJob` with your own name and database, then run the job.
+An imported function pod computes into your job's storage. View steps such as
+`Explode` and `Join` carry their definitions and run over the assigned inputs.
 
 ```python
+from orcapod.operators import Join
 from orcapod.sources import CSVSource
 
 with TemporaryDirectory() as directory:
     measurements = Path(directory) / "measurements.csv"
-    measurements.write_text("subject_id,weight,height\nmouse_01,25.0,0.10\n")
-    source = CSVSource(str(measurements), tag_columns=["subject_id"], tag_only_columns=True)
-    original = PipelineJob(name="reference-bmi", database=database)
+    measurements.write_text("subject_id,weight\nmouse_01,25.0\n")
+    cohorts = Path(directory) / "cohorts.csv"
+    cohorts.write_text("subject_id,cohort\nmouse_01,A\n")
+    measured = CSVSource(str(measurements), tag_columns=["subject_id"], tag_only_columns=True)
+    assigned = CSVSource(str(cohorts), tag_columns=["subject_id"], tag_only_columns=True)
+    original = PipelineJob(name="reference-measurements", database=database)
     with original:
-        compute_bmi.pod(source, label="bmi")
-    template = repository.publish(original, name=("examples", "bmi-template"))
+        Join()(measured, assigned, label="measurements")
+    template = repository.publish(original, name=("examples", "measurements-template"))
 
     job_from_template = PipelineJob(name="my-bmi-run", database=InMemoryArrowDatabase())
-    job_from_template.add_from_template(reader, template.name, ver=template.version)
+    with job_from_template:
+        compute_bmi.pod(mice(cohort_a), label="measurements")
+    labels = job_from_template.add_from_template(reader, template.name, ver=template.version)
     job_from_template.run()
-    print(job_from_template.nodes["bmi"].as_table()["subject_id"].to_pylist())
-    # ['mouse_01']
+    print(labels["measurements"])
+    # measurements_2
+    print(job_from_template.nodes[labels["measurements"]].as_table()["cohort"].to_pylist())
+    # ['A']
 ```
 
 Omit `ver` to use the latest publication. For a file written by `PipelineJob.save`,
-pass the path directly as `job_from_template.add_from_template(path)` on a fresh job.
+pass the path directly as `job_from_template.add_from_template(path)`.
 Choose output storage that is separate from the original job's database scopes.
-You can add more steps with `with job_from_template:`, save the job, or publish it
-under its new name.
+The method returns a mapping from every template node's label to its label in your
+job. Identical steps are reused. A new step whose label is already in use gets the
+first available numeric suffix beginning with `_2`. You can add more steps with
+`with job_from_template:`, save the job, or publish it under its new name.
+
+A template slot with the same name and source as an existing slot reuses that slot.
+Conflicting source slot names are reported together before the template is added.
+Distinct named slots can share a source object. If you previously captured the source
+directly, declare it as a named slot in your job before adding a template that needs
+it under a different slot name (ITL-1559).
 
 The loader imports the saved function modules and opens input sources under your
 authority. A function pod runs the installed implementation, which may have changed

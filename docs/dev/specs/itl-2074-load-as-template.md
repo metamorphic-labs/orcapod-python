@@ -4,7 +4,7 @@
 
 ```python
 job = PipelineJob(name="reader-daily", database=reader_db)
-job.add_from_template(repo, ("examples", "daily"), ver=1)
+labels = job.add_from_template(repo, ("examples", "daily"), ver=1)
 job.run()
 ```
 
@@ -12,8 +12,8 @@ job.run()
 receiving job. The publication selector names a saved job in the repository.
 Omitting `ver` selects the latest committed version. `add_from_template(path)`
 accepts a file written by `PipelineJob.save` and uses the same restoration path.
-The destination must have a database and be empty. An error identifies any
-existing compiled or recorded steps and directs the caller to use a fresh job.
+The destination must have a database and may already have steps. The returned
+dictionary maps every template node's label to its label in the destination job.
 
 A pipeline job template contains a pipeline and its source assignments. A
 standalone `Pipeline` declares source slots. Use `PipelineJob.from_pipeline` to
@@ -28,9 +28,17 @@ create a job from a standalone blueprint with explicit source bindings.
   that cannot yet be restored stays unbound with its saved configuration and
   the usual loading report. `job.unbound_sources` identifies affected slots.
 - Keep labels, slots and schemas, ordered inputs, function and operator
-  configurations, and definition-level settings. The restored nodes can serve as
-  inputs when adding steps in `with job:`. Save and publish use the destination
-  job's name. The unchanged steps retain their node and pipeline hashes.
+  configurations, and definition-level settings. A new step with an occupied
+  label takes the first available numeric suffix starting at `_2`. Identical
+  steps are reused. The restored nodes can serve as inputs when adding steps in
+  `with job:`. Save and publish use the destination job's name. Unchanged steps
+  retain their node and pipeline hashes.
+- Reuse a same-named slot when it holds the same source and declaration. Under
+  a different name, the imported slot remains separate and uses the existing
+  source object for that content hash. Report all source slot conflicts before
+  adding any nodes. Preserve the ITL-1559 rule against mixing direct capture of
+  a source with a declaration over it. Advise declaring the existing source as
+  a named slot in that case.
 - Start with fresh run state. The template job's saved database bindings and
   result records play no part in restoration. Functions compute into the
   destination job's result storage. Operators such as `Explode` and `Join`
@@ -47,4 +55,5 @@ two sources, two function nodes, and explode and join steps. Verify the new job
 computes the same results, keeps its structural hashes, and makes zero accesses
 to the publisher's pipeline and function-result stores. Extend it, save and
 reload it, and republish it under the new name. Cover latest, pinned and file
-selectors, existing steps, and the stored-result source input in ITL-2072.
+selectors, adding alongside existing steps, repeated addition, source slot
+conflicts, the ITL-1559 refusal, and the stored-result source input in ITL-2072.
