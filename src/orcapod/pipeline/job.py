@@ -3265,7 +3265,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 if read_only:
                     # The view leaves slots unbound; keep what a saved job-backed
                     # binding records for the dependency record of its results.
-                    stored_node = saved_bindings.get(bp_node.name, {}).get(
+                    stored_node = saved_source_configs.get(bp_node.name, {}).get(
                         "stored_node"
                     )
                     if isinstance(stored_node, dict):

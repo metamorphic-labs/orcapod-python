@@ -21,7 +21,7 @@ from orcapod.errors import (
     SourceSpecMismatchError,
 )
 from orcapod.operators import MapData
-from orcapod.sources import ArrowTableSource, CSVSource
+from orcapod.sources import ArrowTableSource, CSVSource, DerivedSource
 
 
 @function_pod(output_keys=("value", "weight"))

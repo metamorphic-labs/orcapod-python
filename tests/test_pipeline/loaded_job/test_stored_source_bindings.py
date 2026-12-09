@@ -713,6 +713,7 @@ def test_read_only_view_result_saves_as_its_loaded_node_source(
         return repository.load("first", database=database, read_only=read_only)
 
     view_source = load(True).nodes["result"]
+    assert isinstance(view_source, DerivedSource)
     loaded = load(False)
     assert isinstance(loaded, PipelineJob)
     node_source = loaded.result.as_source()
