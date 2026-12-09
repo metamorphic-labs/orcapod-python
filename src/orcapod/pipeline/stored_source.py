@@ -680,6 +680,36 @@ def saved_source_dependencies(
     return tuple(dependencies)
 
 
+PUBLISHED_OPERATOR_ROWS_REASON = (
+    "the source reads a job's stored operator rows, which a read-only view of a "
+    "publication does not expose"
+)
+
+
+def reads_stored_operator_rows(config: dict[str, Any]) -> bool:
+    """Whether a saved source config, or a source nested in it, reads operator rows.
+
+    A stored-result locator whose node is an operator, at any depth of the
+    nested source configs (``serialization.NESTED_SOURCE_CONFIG_KEYS``).
+    """
+    from orcapod.pipeline.serialization import NESTED_SOURCE_CONFIG_KEYS
+
+    pending = [config]
+    while pending:
+        current = pending.pop()
+        stored = current.get("stored_node")
+        if isinstance(stored, dict):
+            node = cast("dict[str, Any]", stored).get("node")
+            if isinstance(node, dict) and node.get("node_type") == "operator":
+                return True
+        pending.extend(
+            cast("dict[str, Any]", nested)
+            for key in NESTED_SOURCE_CONFIG_KEYS
+            if isinstance(nested := current.get(key), dict)
+        )
+    return False
+
+
 def resolve_stored_node(
     config: dict[str, Any], db_registry: dict[str, Any] | None = None
 ) -> tuple[StoredNode, tuple[StoredBindingDependency, ...]]:

@@ -210,7 +210,9 @@ slot. In-memory source rows are omitted from saved jobs.
 
 The view exposes stored results for functions with a saved run key and a result
 database. A view opened from a job file can also expose operators with an existing
-cache. These stored sources preserve the identity, Arrow schemas, provenance and
+cache. A view of a publication exposes no operator rows: neither its operators
+nor a source slot bound to an operator's stored results, which it reports
+unavailable. These stored sources preserve the identity, Arrow schemas, provenance and
 row selection of `node.as_source()` and can feed another job. A stored-result
 source whose database has no matching rows raises `RuntimeError` when read. A job
 that uses one saves and publishes as it would with `node.as_source()` of the
