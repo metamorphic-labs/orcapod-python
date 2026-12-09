@@ -10,6 +10,7 @@ import pytest
 from orcapod.core.nodes.source_node import SourceJobNode
 from orcapod.core.sources import ArrowTableSource
 from orcapod.protocols.core_protocols import DataProtocol, TagProtocol
+from orcapod.types import Schema
 
 
 def _source() -> ArrowTableSource:
@@ -51,18 +52,8 @@ def test_closing_a_slot_iterator_closes_the_source_iterator(
         # are given in the declared form.
         node = SourceJobNode(
             "slot",
-            tag_schema=pa.schema(
-                [
-                    pa.field("key", pa.large_string(), nullable=False),
-                    pa.field("group", pa.large_string(), nullable=False),
-                ]
-            ),
-            data_schema=pa.schema(
-                [
-                    pa.field("value", pa.int64(), nullable=True),
-                    pa.field("weight", pa.float64(), nullable=True),
-                ]
-            ),
+            tag_schema=tags,
+            data_schema=Schema({"value": int | None, "weight": float | None}),
             bound_source=source,
         )
     # The declared case reads through the declared-form conversion.
