@@ -131,7 +131,7 @@ with rule_job:
 rule_job.run()
 
 # A hash kept as a value carries its label.
-rule_node = rule_job.nodes["double"]
+rule_node = rule_job.double
 print(rule_node.pipeline_hash())
 # semantic_v1:c5017a4872a8f16b99ae544571d5f0459d59cb001451bde11021825f4c2c020f
 
