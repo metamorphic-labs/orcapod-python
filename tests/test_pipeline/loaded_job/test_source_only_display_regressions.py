@@ -17,7 +17,7 @@ from orcapod.pipeline import diagram as diagram_module
 from orcapod.pipeline.diagram import Direction
 from orcapod.pipeline.serialization import OPERATOR_REGISTRY, SOURCE_REGISTRY
 from orcapod.pipeline.source_only_job import SourceOnlyPipelineJob
-from orcapod.sources import CSVSource, DictSource
+from orcapod.sources import CSVSource, DerivedSource, DictSource
 from orcapod.types import CacheMode
 from orcapod.types.provenance import Highlight
 from tests.test_pipeline.loaded_job.test_source_only_diagram import (
@@ -73,12 +73,13 @@ def test_recoverable_csv_sources_match_loaded_job(
     job.save(path)
     normal = PipelineJob.load(path, db)
     assert not normal.unbound_sources
+    view = PipelineJob.load(path, db, read_only=True)
+    assert set(sources) <= set(view.nodes)
 
     def unexpected_source(*_args: object, **_kwargs: object) -> CSVSource:
         raise AssertionError("read-only display must not reconstruct a source")
 
     monkeypatch.setattr(CSVSource, "from_config", unexpected_source)
-    view = PipelineJob.load(path, db, read_only=True)
     highlight = Highlight(
         nodes=frozenset({"accepted", "accepted_columns", "accepted_results"}),
         edges=frozenset(
@@ -103,9 +104,11 @@ def test_availability_does_not_claim_rows_in_an_empty_store(
         path, db, result_database=InMemoryArrowDatabase(), read_only=True
     )
     label = "accepted_results"
-    assert view.nodes[label].stored_result_origin is None
+    source = view.nodes[label]
+    assert isinstance(source, DerivedSource)
+    assert source.stored_result_origin is None
     with pytest.raises(RuntimeError, match="no matching stored rows"):
-        _ = view.nodes[label].head()
+        _ = source.head()
     node = next(n for n in view.diagram().to_dict()["nodes"] if n["label"] == label)
     state = "reader configured (matching rows checked on read)"
     assert dict(node["facts"])["stored results"] == state
@@ -157,6 +160,7 @@ def test_schema_display_runs_no_user_type_hooks(
 ) -> None:
     view = logical_view
     source = view.nodes["summary"]
+    assert isinstance(source, DerivedSource)
     methods = {
         "diagram": lambda: view.diagram().to_html(),
         "bundle": view._repr_mimebundle_,
@@ -255,6 +259,7 @@ def test_registered_source_class_descriptor_does_not_run_during_display(
 
     monkeypatch.setitem(SOURCE_REGISTRY, "csv", ReviewCSV)
     view = PipelineJob.load(path, db, read_only=True)
+    touched.clear()
     bundle = view._repr_mimebundle_()
     assert touched == []
     assert "input (source · CSVSource)" in bundle["text/plain"]
@@ -365,6 +370,7 @@ def test_saved_source_display_never_visits_registered_source_classes(
 
     monkeypatch.setitem(SOURCE_REGISTRY, "csv", RegisteredCSV)
     source = PipelineJob.load(path, db, read_only=True).nodes["accepted_results"]
+    assert isinstance(source, DerivedSource)
 
     class UnrelatedABC(ABC):
         pass

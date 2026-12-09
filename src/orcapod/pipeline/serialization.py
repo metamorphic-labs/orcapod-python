@@ -581,6 +581,103 @@ def saved_source_kind(config: Any) -> str:
     return "unknown source kind"
 
 
+class SavedCredentialError(ValueError):
+    """A saved source configuration embeds a connection credential.
+
+    A reader view never connects with a credential the publisher saved; the reader
+    supplies credentials from their own environment or provider.
+    """
+
+
+SAVED_CREDENTIAL_REASON = (
+    "the saved source configuration embeds a connection credential, which a reader "
+    "view never uses; supply credentials from your own environment or provider "
+    "(for PostgreSQL, PGPASSWORD, a password file or a service file; for Delta "
+    "storage, your environment's storage credentials)"
+)
+
+
+# Saved source config keys whose mapping is keyed by column names: their entries
+# are names and values, never a connection config.
+_COLUMN_NAME_MAPPINGS = frozenset({"tags_as_data", "where"})
+
+
+def refuse_saved_credentials(config: Any) -> None:
+    """Refuse a saved source config that carries a connection credential.
+
+    At any depth, the `dsn` of a PostgreSQL connection config (a PostgreSQL
+    table source's own, or a PostgreSQL connector's) is checked with
+    ``dsn_may_hold_secret``, and the `storage_options` of a Delta database
+    config (a cached source's cache database) for a credential option the Delta
+    save policy omits, before anything connects. Only those configs are read:
+    a key of the same name elsewhere (a column named `dsn` in a saved schema) is
+    data, and so is every entry of a mapping keyed by column names (a derived
+    source's ``tags_as_data``, a restriction's ``where``). Credential-free storage
+    options, such as a region, are kept.
+
+    Args:
+        config: A saved source config, or any value nested in one.
+
+    Raises:
+        SavedCredentialError: If a connection string holds, or may hold, a secret.
+    """
+    from orcapod.core.sources.postgresql_table_source import PostgreSQLTableSource
+    from orcapod.databases.delta_lake_databases import storage_options_hold_secret
+    from orcapod.databases.postgresql_connector import dsn_may_hold_secret
+
+    if isinstance(config, dict):
+        entries = cast("dict[str, Any]", config)
+        postgresql = (
+            entries.get("source_type") == PostgreSQLTableSource.SOURCE_KIND
+            or entries.get("connector_type") == "postgresql"
+        )
+        dsn = entries.get("dsn")
+        if postgresql and isinstance(dsn, str) and dsn_may_hold_secret(dsn):
+            raise SavedCredentialError(SAVED_CREDENTIAL_REASON)
+        if entries.get("type") == "delta_table" and storage_options_hold_secret(
+            entries.get("storage_options")
+        ):
+            raise SavedCredentialError(SAVED_CREDENTIAL_REASON)
+        for key, value in entries.items():
+            if key not in _COLUMN_NAME_MAPPINGS:
+                refuse_saved_credentials(value)
+    elif isinstance(config, list):
+        for value in cast("list[Any]", config):
+            refuse_saved_credentials(value)
+
+
+def source_rebuild_failure_reason(
+    config: dict[str, Any], failure: Exception | None
+) -> str:
+    """Explain a failed source rebuild without exposing paths or exception text."""
+    from orcapod.core.sources.derived_source import DerivedSource
+    from orcapod.errors import SpiralDBSignInError
+
+    if isinstance(failure, SavedCredentialError):
+        return SAVED_CREDENTIAL_REASON
+    if isinstance(failure, FileNotFoundError):
+        return "the source file is missing"
+    if isinstance(failure, SpiralDBSignInError):
+        return "the reader must sign in to SpiralDB"
+    if isinstance(failure, PermissionError):
+        return "the reader lacks access to the source"
+    if isinstance(failure, ReservedColumnNameError):
+        return "the source has a reserved column name"
+    while config.get("source_type") == DerivedSource.SOURCE_KIND:
+        origin = config.get("origin")
+        if origin is None and isinstance(failure, NotImplementedError):
+            return "a derived source over a job node cannot be rebuilt from its saved configuration"
+        if not isinstance(origin, dict):
+            break
+        config = origin
+    kind = saved_source_kind(config)
+    if kind in {"dict", "list", "arrow_table", "data_frame"}:
+        return "in-memory source rows are omitted from the saved job"
+    if isinstance(failure, ImportError) or kind == "unknown source kind":
+        return "the source implementation or a required dependency is unavailable"
+    return "the source could not be rebuilt from its saved configuration"
+
+
 _SAVED_SOURCE_DISPLAY_NAMES = {
     "cached": "CachedSource",
     "csv": "CSVSource",
@@ -2665,6 +2762,23 @@ def saved_fall_through_tags(descriptor: dict[str, Any]) -> tuple[str, ...]:
 # The fields of a source config that hold a nested source config: a cached source's
 # inner source and a derived source's origin.
 NESTED_SOURCE_CONFIG_KEYS = ("inner_source", "origin")
+
+
+def uncached_source_config(config: dict[str, Any]) -> dict[str, Any]:
+    """Keep the saved source settings while removing storage cache wrappers."""
+    from orcapod.core.sources.cached_source import CachedSource
+
+    if config.get("source_type") == CachedSource.SOURCE_KIND:
+        inner_source = config.get("inner_source")
+        if not isinstance(inner_source, dict):
+            raise ValueError("a saved cached source requires an inner_source object")
+        return uncached_source_config(inner_source)
+    return {
+        key: uncached_source_config(value)
+        if key in NESTED_SOURCE_CONFIG_KEYS and isinstance(value, dict)
+        else value
+        for key, value in config.items()
+    }
 
 
 def _matches_saved_source_kinds(

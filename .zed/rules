@@ -593,9 +593,10 @@ Orcapod pins the hashes it stores or embeds in names in the golden folder of the
   outside the freeze under the existing provisional library value type rules.
 - `PipelineJob.load(read_only=True)` is provisional (ITL-1966). It uses
   `utils/provisional.warn_provisional_use` with `record_identity=False`; the load
-  interface introduces no hash recipe. The view lists every saved label, exposes
-  stored sources for available nodes, and refuses execution. It skips rebuilding
-  original sources and never uses stored source rows as current-run output.
+  interface introduces no hash recipe. The view lists every saved label, opens
+  sources by their saved slot names under the reader's access, and exposes saved
+  function results by node label. It bypasses source caches and refuses execution.
+  File-based views can also expose stored operator results.
 - Provisional sources are outside the freeze too (developer, November 21, 2026, ITL-1314:
   "make polling source provisional"; ITL-1331: "Let's also make DerivedSource as
   provisional?", both forms): `orcapod.sources.PROVISIONAL_SOURCES`

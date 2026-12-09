@@ -108,6 +108,7 @@ class SQLiteTableSource(DBTableSource):
 
     Raises:
         ValueError: If the table is not found or is empty.
+        FileNotFoundError: If the database file does not exist.
         sqlite3.OperationalError: If *db_path* cannot be opened.
     """
 
@@ -135,7 +136,7 @@ class SQLiteTableSource(DBTableSource):
         # now, symbolic links followed, whatever the working directory is then; an
         # in-memory database is kept as given.
         self._access_path = _access_path(self._db_path)
-        connector = SQLiteConnector(self._access_path)
+        connector = self._connect()
 
         try:
             # A missing table is reported as missing, not as a table without a key.
@@ -220,11 +221,17 @@ class SQLiteTableSource(DBTableSource):
 
         The connector the source was built with was closed once the table was read.
         """
-        connector = SQLiteConnector(self._access_path)
+        connector = self._connect()
         try:
             yield connector
         finally:
             connector.close()
+
+    def _connect(self) -> SQLiteConnector:
+        """Open the source file in SQLite's existing-only, read-only mode."""
+        return SQLiteConnector(
+            self._access_path, _read_only=self._access_path != ":memory:"
+        )
 
     def to_config(self, db_registry=None) -> dict[str, Any]:
         """Serialize source configuration to a JSON-compatible dict."""

@@ -46,7 +46,6 @@ from orcapod.core.sources.display_names import (
     node_display_names,
     node_kind_text,
     schema_pairs,
-    stored_result_access,
 )
 from orcapod.types.provenance import Highlight
 from orcapod.utils.in_development import warn_in_development
@@ -542,12 +541,7 @@ def _build_model(
         summary = summaries.get(label)
         facts = _run_facts(summary)
         if read_only is not None:
-            facts = (
-                (
-                    "stored results",
-                    stored_result_access(read_only.unavailable.get(label)),
-                ),
-            )
+            facts = (read_only._reader_fact(label),)  # pyright: ignore[reportPrivateUsage]  # saved diagram metadata
         source_text, source_id = source_names.get(label, ("", ""))
         if source_id:
             facts = (("source id", source_id), *facts)

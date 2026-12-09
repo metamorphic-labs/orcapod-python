@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pyarrow as pa
 import pyarrow.compute as pc
+from typing_extensions import override
 
 from orcapod import contexts
 from orcapod.core.base import isolating_identity_hashes
@@ -44,6 +45,7 @@ from orcapod.config import OrcapodConfig
 from orcapod.core.identity_chains import (
     pipeline_argument_group,
     require_builtin_operator_identity,
+    structural_argument_symmetry,
 )
 from orcapod.core.output_bindings import (
     capture_output_bindings,
@@ -134,6 +136,7 @@ def _stored_only_fields() -> "tuple[pa.Field[Any], pa.Field[Any]]":
 
 if TYPE_CHECKING:
     from orcapod.pipeline.node_run import RunPublication
+    from orcapod.protocols.core_protocols.pod import ArgumentGroup
     from orcapod.protocols.core_protocols.streams import (
         RecordBatchInput,
         RecordBatchOutput,
@@ -255,6 +258,7 @@ class OperatorNodeBase(StreamBase):
     # on a node rebuilt by ``OperatorJobNode.from_descriptor``. A class default, so
     # nodes built without ``__init__`` have it too.
     _saved_run_content_hash: str | None = None
+    _saved_identity_symmetry: ArgumentGroup | None = None
 
     def __init__(
         self,
@@ -347,9 +351,11 @@ class OperatorNodeBase(StreamBase):
         )
 
     def _identity_leaf(self, walk: IdentityWalkProtocol) -> None:
-        """Require the operator's grouping unless the saved unary form suffices."""
+        """Require live or saved grouping for a multi-input operator."""
         if self._operator is not None:
             require_builtin_operator_identity(self._operator)
+            return None
+        if self._saved_identity_symmetry is not None:
             return None
         from orcapod.core.operators import BUILTIN_OPERATOR_TYPES
 
@@ -374,6 +380,12 @@ class OperatorNodeBase(StreamBase):
             "Cannot compute operator identity chains because the saved form "
             "does not carry input symmetry yet and the operator is unavailable."
         )
+
+    @override
+    def _identity_symmetry(self, inputs: tuple[StreamProtocol, ...]) -> ArgumentGroup:
+        if self._saved_identity_symmetry is not None:
+            return self._saved_identity_symmetry
+        return super()._identity_symmetry(inputs)
 
     # ------------------------------------------------------------------
     # Read-only overrides (for deserialized nodes without live operator)
@@ -457,6 +469,7 @@ class OperatorNodeBase(StreamBase):
         refuse_restricted_operator_cache(self, self.cache_mode, streams=value)
         with self._identity_lock:
             self._input_streams = value
+            self._saved_identity_symmetry = None
             invalidate_output_lineage()
             self._invalidate_capture_keys()
             self._invalidate_identity_chains(names=True)
@@ -978,6 +991,9 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
     # against the attached database (ITL-1043). Advisory: a mismatch only warns.
     _expected_row_count: int | None = None
     _row_count_checked: bool = False
+    _excluded_from_publication: bool = False
+
+    _PUBLICATION_UNAVAILABLE = "publications do not include operator results"
 
     _committed_run_content_hash: ContentHash | None = None
 
@@ -1123,7 +1139,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             UnstorableColumnError: If the database cannot store a column, naming
                 this node.
         """
-        if cache_mode == CacheMode.OFF:
+        if self._excluded_from_publication or cache_mode == CacheMode.OFF:
             return
         require_database_keeps_marker(pipeline_database, stream_data_tags(self))
         require_storable_path(
@@ -1181,6 +1197,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         self, pipeline_database: ArrowDatabaseProtocol, cache_mode: CacheMode
     ) -> None:
         """Install a database and cache mode that have passed attachment checks."""
+        if self._excluded_from_publication:
+            return
         self._skipped_rows_reported = False
         self._stale_tables_checked = False
         self._row_count_checked = False
@@ -1208,6 +1226,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         expected_row_count: int | None = None,
         *,
         restore_cache_path: bool = False,
+        excluded_from_publication: bool = False,
     ) -> OperatorJobNode:
         """Construct an OperatorJobNode from a serialized descriptor.
 
@@ -1234,6 +1253,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 holds and only warns (``OrcapodDatabaseContentWarning``) when it differs.
             restore_cache_path: Derive the cache path from saved hashes for a source-only
                 load that skips reconstructing the operator.
+            excluded_from_publication: Keep graph metadata without opening an operator reader.
 
         Returns:
             A new ``OperatorJobNode`` instance.
@@ -1254,14 +1274,14 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             )
         table_scope: Literal["pipeline_hash", "content_hash"] = raw_table_scope
 
-        pipeline_db = databases.get("pipeline")
+        pipeline_db = None if excluded_from_publication else databases.get("pipeline")
         cache_mode_str = descriptor.get("cache_mode", "off")
         try:
             cache_mode = CacheMode(cache_mode_str)
         except ValueError:
             cache_mode = CacheMode.OFF
 
-        if operator is not None and input_streams:
+        if not excluded_from_publication and operator is not None and input_streams:
             # Full mode: construct normally.
             node = cls(
                 operator=operator,
@@ -1315,6 +1335,18 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         node._cached_output_stream = None
         node._cached_output_table = None
         node._loaded = True
+        node._excluded_from_publication = excluded_from_publication
+        if (
+            excluded_from_publication
+            and operator is not None
+            and len(input_streams) > 1
+        ):
+            from orcapod.core.operators import BUILTIN_OPERATOR_TYPES
+
+            if type(operator) in BUILTIN_OPERATOR_TYPES:
+                node._saved_identity_symmetry = structural_argument_symmetry(
+                    operator, node._input_streams
+                )
 
         # DB persistence state
         node._pipeline_database = pipeline_db
@@ -1495,6 +1527,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
 
     def _cannot_compute_error(self) -> RuntimeError:
         """Describe why this loaded node cannot execute an operator."""
+        if self._excluded_from_publication:
+            return RuntimeError(f"Node {self.label!r}: {self._PUBLICATION_UNAVAILABLE}")
         return RuntimeError(
             f"OperatorJobNode {self.label!r} was loaded by PipelineJob.load and "
             "cannot compute; fill it from the database with run(load_only=True), read "
@@ -2112,7 +2146,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             require_live_source_bindings,
         )
 
-        if self._operator is None:
+        if self._excluded_from_publication or self._operator is None:
             raise self._cannot_compute_error()
         require_live_source_bindings([self])
         require_consistent_sources([(f"node {self.label!r}", self)])
@@ -2306,6 +2340,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         built from the node's Python output schema: an ``int8`` column reads as
         ``int64`` and the system-tag columns are absent (ITL-1089, ITL-985).
         """
+        if self._excluded_from_publication:
+            raise self._cannot_compute_error()
         current = self._current_output()
         if current is not None:
             return current.as_table(columns=columns, all_info=all_info)
@@ -2335,6 +2371,10 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         """
         check_head_size(n)
         config = ColumnConfig.handle_config(columns, all_info=all_info)
+        if self._excluded_from_publication:
+            return self._head_without_rows(
+                config, ViewStatus.NOT_COMPUTED, note=self._PUBLICATION_UNAVAILABLE
+            )
         current = self._current_output()
         if current is None:
             note = (
@@ -2443,6 +2483,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
 
     def _stored_source_unavailable_reason(self) -> str | None:
         """Return why the node cannot present a stored source, without reading rows."""
+        if self._excluded_from_publication:
+            return self._PUBLICATION_UNAVAILABLE
         if self._pipeline_database is None:
             return "no pipeline database binding is available"
         if self._stored_run_content_hash is None:
@@ -2481,6 +2523,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             InputValidationError: If ``tags_as_data`` is not valid for this
                 node's columns.
         """
+        if self._excluded_from_publication:
+            raise self._cannot_compute_error()
         if self._pipeline_database is None:
             raise RuntimeError("Cannot create a DerivedSource without a database")
 
