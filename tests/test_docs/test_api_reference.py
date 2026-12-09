@@ -14,6 +14,8 @@ import pytest
 from griffe import Alias, Module, Object
 
 from orcapod.databases import SpiralDatabase
+from orcapod.protocols.core_protocols.sources import DynamicSourceProtocol
+from orcapod.sources import PollingSource
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PUBLIC_MODULES = (
@@ -164,3 +166,15 @@ def test_spiral_database_documents_connector_options() -> None:
     docstring = getdoc(SpiralDatabase)
     assert docstring is not None
     assert "    **connector_options:" in docstring
+
+
+@pytest.mark.parametrize(
+    "documented", [PollingSource, DynamicSourceProtocol, DynamicSourceProtocol.schema]
+)
+def test_polling_schema_docstrings_describe_declaration_and_inference(
+    documented: object,
+) -> None:
+    docstring = getdoc(documented)
+    assert docstring is not None
+    assert "``Schema``" in docstring and "``pa.Schema``" in docstring
+    assert "first non-empty batch" in " ".join(docstring.split())
