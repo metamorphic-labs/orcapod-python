@@ -1827,6 +1827,24 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
     # Rows of the last completed run whose function raised (error_policy "continue"):
     # such a run is never current, so the next run retries them (ITL-1095).
     _run_failed: int = 0
+    # A restored node's latest committed run, independent of held output and
+    # of later bindings. Its path can differ from the descriptor's path.
+    _committed_run: tuple[ContentHash, tuple[str, ...]] | None = None
+
+    @property
+    def _stored_run_content_hash(self) -> ContentHash | None:
+        """Resolve the stored view's key independently of the live inputs."""
+        if self._committed_run is not None:
+            return self._committed_run[0]
+        if self._stored_content_hash is not None:
+            return ContentHash.from_string(self._stored_content_hash)
+        return None
+
+    def _record_committed_run(self) -> None:
+        """Select the completed full run for subsequent stored reads."""
+        if self._descriptor and self._function_pod is not None:
+            self._committed_run = (self.content_hash(), self._versioned_pipeline_path)
+            self._expected_row_count = None
 
     def __init__(
         self,
@@ -2816,7 +2834,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         Args:
             run_finished: Whether the job's last run finished and committed.
         """
-        if self._function_pod is None:
+        if self._function_pod is None or (
+            self._descriptor and self._committed_run is None
+        ):
             return self._expected_row_count
         if not run_finished or self._pipeline_database is None:
             return None
@@ -2836,14 +2856,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
     @property
     def _saved_view_hash(self) -> ContentHash | None:
-        """The historical run to read before the restored function runs in this process."""
-        if (
-            self._function_pod is None
-            or self._stored_content_hash is None
-            or (self._run_entry_counts is not None and not self._run_load_only)
-        ):
-            return None
-        return ContentHash.from_string(self._stored_content_hash)
+        """The stored run selected independently of a restored function's inputs."""
+        return self._stored_run_content_hash if self._function_pod is not None else None
 
     def _saved_view_pipeline_path(
         self, saved_hash: ContentHash | None
@@ -2851,6 +2865,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         """Locate the pipeline records of the selected run."""
         if saved_hash is None:
             return self._versioned_pipeline_path
+        if self._committed_run is not None:
+            return self._committed_run[1]
         descriptor = self._descriptor
         uri = tuple(descriptor["function_config"]["uri"])
         path = uri + (f"schema:{_bare_digest(descriptor['pipeline_hash'])}",)
@@ -2862,7 +2878,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         self, result_db: ArrowDatabaseProtocol, saved_hash: ContentHash | None
     ) -> tuple[str, ...]:
         """Locate the function results of the selected run."""
-        if saved_hash is None:
+        if saved_hash is None or self._committed_run is not None:
             assert self._cached_function_pod is not None
             return self._cached_function_pod.record_path
         path = (
@@ -4822,7 +4838,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 database holds. The database is the source of truth.
         """
         self._require_readable_stub()
-        if self._saved_view_hash is not None:
+        if self._saved_view_hash is not None and self._committed_run is None:
             _ = self._read_saved_output_schema()
         # A read of what is stored reads the store as it is now (ITL-1408).
         self._refresh_stored_tables(saved_run=True)
@@ -4882,7 +4898,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
     def _stored_source_unavailable_reason(self) -> str | None:
         """Return why the node cannot present a stored source, without reading rows."""
-        if self._stored_content_hash is None:
+        if self._stored_run_content_hash is None:
             return "no run key was saved for the function"
         if self._pipeline_database is None:
             return "no pipeline and result database binding is available"
@@ -4922,10 +4938,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             raise RuntimeError("Cannot create a DerivedSource without a database")
 
         from orcapod.core.sources.derived_source import DerivedSource
-        from orcapod.core.sources.source_ids import derived_source_name
-
-        if source_id is None and (saved_hash := self._saved_view_hash) is not None:
-            source_id = derived_source_name(self.job_name, saved_hash)
 
         return DerivedSource(
             origin=self,

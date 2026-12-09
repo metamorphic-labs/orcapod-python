@@ -750,6 +750,17 @@ def commit_run(databases: Sequence[ArrowDatabaseProtocol], ran: Sequence[Any]) -
             # An interruption during the commit leaves its outcome unknown too.
             clear_run_rows(ran)
             raise
+    record_committed_runs(ran)
+
+
+def record_committed_runs(nodes: Sequence[Any]) -> None:
+    """Advance the stored view only for nodes whose full run committed."""
+    from orcapod.core.nodes.function_node import FunctionJobNode
+    from orcapod.core.nodes.operator_node import OperatorJobNode
+
+    for node in nodes:
+        if isinstance(node, (FunctionJobNode, OperatorJobNode)):
+            node._record_committed_run()  # pyright: ignore[reportPrivateUsage]  # shared commit bookkeeping
 
 
 def batches_node_commits(node: Any) -> bool:
@@ -909,12 +920,6 @@ def run_with_dependencies(
         raise
     if not load_only:
         commit_run(databases, plan.to_run)
-        from orcapod.pipeline.job import PipelineJob
-
-        owner_ref = target._pipeline_job
-        owner = owner_ref() if owner_ref is not None else None
-        if isinstance(owner, PipelineJob):
-            owner._record_direct_run(plan.to_run)  # pyright: ignore[reportPrivateUsage]  # the shared node runner commits before updating its job
     return RunSummary(
         _job_name(target),
         run_node_summaries(graph, counter, held=plan.held_counts),

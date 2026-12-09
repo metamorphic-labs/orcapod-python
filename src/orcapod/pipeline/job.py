@@ -55,6 +55,7 @@ from orcapod.pipeline.node_run import (
     clear_run_rows,
     database_write_scope,
     plan_run,
+    record_committed_runs,
 )
 from orcapod.pipeline.observer_losses import RunLosses
 from orcapod.pipeline.restrictions import (
@@ -338,9 +339,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._run_id: str | None = None
         # The summary of the last run this object completed (ITL-997).
         self._last_run: RunSummary | None = None
-        # A loaded job reads the results of the run this record describes.
+        # Keep the loaded job's run status until a whole-job run completes.
         self._saved_run: dict[str, Any] | None = None
-        # True for a job that restores saved run metadata for stored-result views.
+        # True for ordinary saved-job loads that preserve metadata for stored-result views.
         self._loaded: bool = False
 
         # Lazy cache for the corresponding Pipeline blueprint.
@@ -2141,6 +2142,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._has_run = True
         self._last_run_finished = True
         if not load_only and plan.to_run:
+            record_committed_runs(plan.to_run)
             self._saved_run = None
         self._run_id = prepared.run_id
         self._last_run = RunSummary(
@@ -2290,25 +2292,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         return _json.dumps(output, indent=2)
 
-    def _record_direct_run(self, nodes: Sequence[JobNode]) -> None:
-        """Update restored run keys for nodes committed by a direct node run."""
-        if self._saved_run is None:
-            return
-        hashes = self._saved_run["node_job_content_hashes"]
-        expected_rows = self._saved_run.get("expected_rows", {})
-        for node in nodes:
-            if isinstance(node, (FunctionJobNode, OperatorJobNode)):
-                hashes[node.label] = node.content_hash().to_string()
-                # The saved advisory count describes the previous run.
-                expected_rows.pop(node.label, None)
-
     def _run_record(self) -> dict[str, Any]:
         """Return the run metadata to write to a job file."""
-        # Until a whole-job run completes, preserve the saved run's status and
-        # unbound slots. Direct runs refresh only the nodes that ran.
-        if self._saved_run is not None:
-            return self._saved_run
-
         unbound_sources = self.unbound_sources
         if not self._has_run:
             status = "pending"
@@ -2317,37 +2302,44 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         else:
             status = "complete"
 
-        # Collect the live (data-inclusive) content hashes of function, operator and
-        # side-effect job nodes.
-        # The pipeline blueprint stores schema-only blueprint hashes; but the DB
-        # records are written with the live hash (which includes the upstream data
-        # content).  Saving these ensures that PipelineJob.load() can reconstruct
-        # stubs whose content_hash() matches the _node_content_hash column in the
-        # DB — required for _filter_by_content_hash() in get_all_records().
-        node_job_content_hashes: dict[str, str | None] = {}
+        # Preserve the loaded run's status and unbound slots until a whole-job
+        # run completes. Each restored node keeps its own latest stored key.
+        saved_run = self._saved_run or {}
+        node_job_content_hashes: dict[str, str | None] = dict(
+            saved_run.get("node_job_content_hashes", {})
+        )
         # Advisory only (ITL-1043): how many rows the database holds under each node's
         # run key, written only when certain (the last run finished and committed, or
         # a loaded node's own record). A loaded node compares it with its database and
         # warns on a difference; the database stays the source of truth.
         expected_rows: dict[str, int] = {}
         for node in (self._persistent_node_map or {}).values():
-            if isinstance(node, (FunctionJobNode, OperatorJobNode, SideEffectJobNode)):
+            if not isinstance(
+                node, (FunctionJobNode, OperatorJobNode, SideEffectJobNode)
+            ):
+                continue
+            if isinstance(node, (FunctionJobNode, OperatorJobNode)):
+                stored_hash = node._stored_run_content_hash
+                if stored_hash is not None:
+                    node_job_content_hashes[node.label] = stored_hash.to_string()
+            if node.label not in node_job_content_hashes:
                 try:
                     node_job_content_hashes[node.label] = (
                         node.content_hash().to_string()
                     )
                 except UnboundSourceError:
                     node_job_content_hashes[node.label] = None
-                    continue
-                if isinstance(node, (FunctionJobNode, OperatorJobNode)):
-                    count = node._expected_row_count_to_save(self._last_run_finished)
-                    if count is not None:
-                        expected_rows[node.label] = count
+            if node_job_content_hashes[node.label] is not None and isinstance(
+                node, (FunctionJobNode, OperatorJobNode)
+            ):
+                count = node._expected_row_count_to_save(self._last_run_finished)
+                if count is not None:
+                    expected_rows[node.label] = count
 
         return {
-            "run_id": self._run_id,
-            "status": status,
-            "unbound_sources": unbound_sources,
+            "run_id": saved_run.get("run_id", self._run_id),
+            "status": saved_run.get("status", status),
+            "unbound_sources": saved_run.get("unbound_sources", unbound_sources),
             "node_job_content_hashes": node_job_content_hashes,
             # A separate, optional section: deleting it changes nothing but the
             # check (ITL-1043).
