@@ -691,16 +691,23 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             for node in self._persistent_node_map.values()
             if isinstance(node, SourceJobNode)
         ]
+        database_views = None
+        if self._database is not None:
+            database_views = self._database_views(self._database, self._result_database)
 
         def check_compiled_nodes(nodes: Iterable[JobNode]) -> None:
-            """Check stored feedback with the pipeline view compilation will attach."""
+            """Check the new nodes before anything is published.
+
+            The database checks run on the new nodes first, so a refused database
+            leaves the job as it was, a loaded job's view included (ITL-2095); then
+            stored feedback is checked with the pipeline view compilation will attach.
+            """
             nodes = tuple(nodes)
             if validate_nodes is not None:
                 validate_nodes(nodes)
-            if self._database is not None:
-                pipeline_db, _ = self._database_views(
-                    self._database, self._result_database
-                )
+            if database_views is not None:
+                self._require_attachable_databases(nodes, *database_views)
+                pipeline_db, _ = database_views
                 with prospective_stored_source_database_views(
                     self,
                     pipeline_db,
@@ -748,9 +755,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # Invalidate the lazy compiled_pipeline cache.
         self._compiled_pipeline = None
 
-        # Wire databases if a database is already set.
-        if self._database is not None:
-            self._distribute_databases()
+        # Wire databases if a database is already set (checked above).
+        if database_views is not None:
+            self._attach_database_views(*database_views)
 
     # ------------------------------------------------------------------
     # compiled_pipeline — lazy cache
@@ -1161,6 +1168,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self,
         pipeline_db: "ArrowDatabaseProtocol",
         result_db: "ArrowDatabaseProtocol",
+        nodes: Iterable[JobNode] | None = None,
     ) -> None:
         """Refuse databases that cannot store a table of one of the job's nodes.
 
@@ -1170,12 +1178,15 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         Args:
             pipeline_db: The scoped database for pipeline records.
             result_db: The scoped database for function results.
+            nodes: The nodes to check; the job's compiled nodes when ``None``.
 
         Raises:
             UnstorableColumnError: For the first node whose table a database
                 cannot store, naming the node.
         """
-        for node in (self._persistent_node_map or {}).values():
+        if nodes is None:
+            nodes = (self._persistent_node_map or {}).values()
+        for node in nodes:
             if isinstance(node, FunctionJobNode):
                 # Checked against the candidate databases only, never the job's
                 # current binding state: a loaded job (the only one whose result
@@ -1201,15 +1212,34 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 "Call bind(database=...) or from_pipeline(..., database=...) first."
             )
 
-        # Every node is checked before any is attached, so a refused database
-        # leaves every node as it was (ITL-1162), and so is a caching operator over
-        # a restricted source (ITL-1218).
-        refuse_restricted_operator_caches((self._persistent_node_map or {}).values())
         pipeline_db, result_db = self._database_views(
             self._database, self._result_database
         )
-        self._require_storable_tables(pipeline_db, result_db)
+        self._require_attachable_databases(
+            (self._persistent_node_map or {}).values(), pipeline_db, result_db
+        )
         self._attach_database_views(pipeline_db, result_db)
+
+    def _require_attachable_databases(
+        self,
+        nodes: Iterable[JobNode],
+        pipeline_db: "ArrowDatabaseProtocol",
+        result_db: "ArrowDatabaseProtocol",
+    ) -> None:
+        """Refuse databases that cannot be attached to ``nodes``; change nothing.
+
+        Every node is checked before any is attached, so a refused database leaves
+        every node as it was (ITL-1162), and so is a caching operator over a
+        restricted source (ITL-1218).
+
+        Args:
+            nodes: The job nodes the databases would be attached to.
+            pipeline_db: The scoped database for pipeline records.
+            result_db: The scoped database for function results.
+        """
+        nodes = tuple(nodes)
+        refuse_restricted_operator_caches(nodes)
+        self._require_storable_tables(pipeline_db, result_db, nodes)
 
     def _attach_database_views(
         self,
