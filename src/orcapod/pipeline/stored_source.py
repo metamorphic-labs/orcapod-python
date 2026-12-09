@@ -250,6 +250,11 @@ def stored_node_job_scope(
         if isinstance(node, FunctionJobNode) and node._discovered_storage is not None  # pyright: ignore[reportPrivateUsage]  # discovered paths include the job namespace
         else ()
     )
+    return _database_job_scope(database, scope)
+
+
+def _database_job_scope(database: DeltaTableDatabase, scope: tuple[str, ...]) -> str:
+    """Join a job namespace to the database location with the reader's path rules."""
     root = database.storage_location
     if "://" in root:
         return database._get_table_uri(scope)  # pyright: ignore[reportPrivateUsage]  # use the same URI rules as the reader
@@ -507,6 +512,36 @@ def _discovered_tables(descriptor: dict[str, Any]) -> StoredFunctionTables | Non
             arrow_schema_from_texts(schema["data"], converter, nullable["data"]),
         ),
     )
+
+
+def saved_stored_node_dependencies(
+    config: dict[str, Any],
+) -> tuple[StoredBindingDependency, ...]:
+    """Return the dependencies a reconnected saved binding would report.
+
+    Read from the saved locator alone: the producer node and the dependencies
+    recorded with it, relative to the slot the binding fills. Nothing is read
+    from the producer's tables. A locator that cannot be read records nothing.
+    """
+    clean = stored_node_config_for_resave(config)
+    if clean is None:
+        return ()
+    try:
+        database = _open_database(clean["database"], None)
+    except StoredSourceUnavailableError:
+        return ()
+    descriptor = clean["node"]
+    discovered = descriptor["node_type"] in (
+        "function",
+        "side_effect_function",
+    ) and isinstance(descriptor.get("stored_tables"), dict)
+    if not _safe_location(database.storage_location):
+        return _binding_dependencies(clean)
+    scope = _database_job_scope(
+        database, tuple(clean["job_name"]) if discovered else ()
+    )
+    producer = StoredBindingDependency(scope, descriptor["label"], ())
+    return (producer, *_binding_dependencies(clean))
 
 
 def resolve_stored_node(

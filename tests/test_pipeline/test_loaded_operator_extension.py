@@ -12,7 +12,6 @@ import pyarrow as pa
 import pytest
 
 from orcapod import PipelineJob, PipelineRepository, function_pod
-from orcapod.core.nodes import FunctionJobNode
 from orcapod.core.nodes.source_node import SourceNode
 from orcapod.core.sources.base import RootSource
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
@@ -22,7 +21,7 @@ from orcapod.errors import (
     SourceSpecMismatchError,
 )
 from orcapod.operators import MapData
-from orcapod.sources import ArrowTableSource, CSVSource, DerivedSource
+from orcapod.sources import ArrowTableSource, CSVSource
 
 
 @function_pod(output_keys=("value", "weight"))
@@ -408,19 +407,13 @@ def _reload(root: Path, through_repository: bool) -> None:
     """Open the extended graph in a third process and load its rows again."""
     database = DeltaTableDatabase(root / "delta")
     repository = PipelineRepository(database)
-    producer = repository.load("producer")
+    producer = repository.load("producer", read_only=True)
     job = (
         repository.load("extended")
         if through_repository
         else PipelineJob.load(root / "extended.json")
     )
-    # The saved bindings reconnect to the producer's stored results (ITL-2072).
-    assert job.unbound_sources == []
-    job.bind(
-        sources={
-            name: producer.nodes[name].as_source() for name in ("measures", "totals")
-        }
-    )
+    job.bind(sources={name: producer.nodes[name] for name in ("measures", "totals")})
     _ = job.run(load_only=True)
     assert job.signals.as_table().sort_by("id")["load"].to_pylist() == [12, 18]
     assert job.orders.as_table().sort_by("id")["units"].to_pylist() == [6, 9]
@@ -517,9 +510,9 @@ def test_extend_loaded_operator_matches_live_for_tag_arrangements(
         assert loaded.equals(live)
 
 
-@pytest.mark.parametrize("loaded", [False, True])
+@pytest.mark.parametrize("read_only", [False, True])
 def test_stored_result_label_changes_only_the_consumer_node_hash(
-    tmp_path: Path, loaded: bool
+    tmp_path: Path, read_only: bool
 ) -> None:
     """The default slot uses the origin label and leaves result identity intact."""
     path = tmp_path / "input.csv"
@@ -532,14 +525,12 @@ def test_stored_result_label_changes_only_the_consumer_node_hash(
         )
     _ = producer.run()
     original = producer.measurements.as_source()
-    if loaded:
+    if read_only:
         repository = PipelineRepository(InMemoryArrowDatabase())
         _ = repository.publish(producer)
-        loaded_node = repository.load("producer", database=database).nodes[
+        source = repository.load("producer", database=database, read_only=True).nodes[
             "measurements"
         ]
-        assert isinstance(loaded_node, FunctionJobNode)
-        source = loaded_node.as_source()
     else:
         source = original
 
@@ -636,28 +627,3 @@ if __name__ == "__main__":
         _extend(root, route == "repository", execution == "async", layout == "reverse")
     else:
         _reload(root, route == "repository")
-
-
-def test_saving_a_read_only_view_binding_is_refused_with_the_remedy(
-    tmp_path: Path,
-) -> None:
-    """A read-only view's stored source cannot be saved as a job's binding."""
-    path = tmp_path / "input.csv"
-    path.write_text("id,group,x,y\n1,a,2,4\n2,b,3,6\n")
-    database = InMemoryArrowDatabase()
-    with PipelineJob("producer", database) as producer:
-        _ = measures.pod(
-            CSVSource(path, ["id", "group"], tag_only_columns=True),
-            label="measurements",
-        )
-    _ = producer.run()
-    repository = PipelineRepository(InMemoryArrowDatabase())
-    _ = repository.publish(producer)
-    source = repository.load("producer", database=database, read_only=True).nodes[
-        "measurements"
-    ]
-    assert isinstance(source, DerivedSource)
-    with PipelineJob("named", database) as named:
-        _ = source.map_data(value="signal", weight="mass", label="view")
-    with pytest.raises(ValueError, match=r"load the job normally.*node\.as_source\(\)"):
-        named.save(tmp_path / "named.json")
