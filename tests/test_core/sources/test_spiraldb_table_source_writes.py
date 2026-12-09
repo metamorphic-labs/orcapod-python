@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
+from typing_extensions import override
 
 from orcapod.errors import (
     InputValidationError,
@@ -540,6 +542,43 @@ def test_create_preserves_seed_interrupt_when_rollback_error_cannot_be_printed(
     assert "Rollback failed: <exception text unavailable>" in note
 
 
+@pytest.mark.parametrize("seed_type", [fake.SpiralError, KeyboardInterrupt])
+@pytest.mark.usefixtures("spiral")
+def test_create_preserves_first_interrupt_during_rollback_error_formatting(
+    monkeypatch: pytest.MonkeyPatch, seed_type: type[BaseException]
+):
+    seed_error = seed_type("seed append failed")
+    interrupted = KeyboardInterrupt("rollback error formatting interrupted")
+    drops: list[str] = []
+
+    class RollbackError(fake.SpiralError):
+        @override
+        def __str__(self) -> str:
+            raise interrupted
+
+    def refuse_seed(
+        _table: fake.FakeKeyedTable, _rows: pa.Table
+    ) -> fake.FakeKeyedTable:
+        raise seed_error
+
+    def refuse_drop(url: str, _token: str) -> None:
+        drops.append(url)
+        raise RollbackError()
+
+    monkeypatch.setattr(fake.FakeKeyedTable, "append", refuse_seed)
+    monkeypatch.setattr(keyed, "_http_drop_keyed_table", refuse_drop)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        _ = _create()
+
+    assert caught.value is (
+        interrupted if isinstance(seed_error, Exception) else seed_error
+    )
+    held = fake.ExternalProject(_PROJECT).table(f"default.{_NAME}")
+    (drop_url,) = drops
+    assert drop_url.endswith(f"/{held.table_id}")
+    assert held.table_id in " ".join(caught.value.__notes__)
+
+
 def test_create_is_exclusive_and_keeps_other_schema_records(spiral: None):
     with _create() as source, _create(name="another_grid") as other:
         assert source.as_table().schema.field("weight").metadata == {b"unit": b"ratio"}
@@ -621,6 +660,53 @@ def test_create_preserves_table_after_interrupted_registry_publication(
         assert seeded.table_id in note
         assert "verify which writes committed" in note
         assert seeded.as_table().num_rows == 1
+
+
+@pytest.mark.parametrize(
+    "interrupt_on",
+    ["SpiralDB: could not record", "SpiralDB created"],
+    ids=["service-note", "recovery-note"],
+)
+@pytest.mark.usefixtures("spiral")
+def test_create_propagates_interrupt_during_registry_failure_logging(
+    monkeypatch: pytest.MonkeyPatch, interrupt_on: str
+):
+    append = fake.FakeKeyedTable.append
+    denied = fake.SpiralError("registry append refused")
+    monkeypatch.setattr(denied, "__notes__", None, raising=False)
+    interrupted = KeyboardInterrupt("registry failure logging interrupted")
+    drops: list[str] = []
+
+    class InterruptingHandler(logging.Handler):
+        @override
+        def emit(self, record: logging.LogRecord) -> None:
+            if record.getMessage().startswith(interrupt_on):
+                raise interrupted
+
+    def write(table: fake.FakeKeyedTable, rows: pa.Table) -> fake.FakeKeyedTable:
+        if "rows_digest" in rows.column_names:
+            raise denied
+        return append(table, rows)
+
+    def record_drop(url: str, _token: str) -> None:
+        drops.append(url)
+
+    monkeypatch.setattr(fake.FakeKeyedTable, "append", write)
+    monkeypatch.setattr(keyed, "_http_drop_keyed_table", record_drop)
+    logger = logging.getLogger(keyed.__name__)
+    handler = InterruptingHandler()
+    logger.addHandler(handler)
+    try:
+        with pytest.raises(KeyboardInterrupt) as caught:
+            _ = _create()
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+
+    assert caught.value is interrupted
+    assert not drops
+    held = fake.ExternalProject(_PROJECT).table(f"default.{_NAME}")
+    assert held.table_id in " ".join(interrupted.__notes__)
 
 
 def test_asof_before_the_seed_retains_the_existing_schema_check(spiral: None):

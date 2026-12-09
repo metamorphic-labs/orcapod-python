@@ -163,14 +163,18 @@ class SpiralDBTableNotFoundError(ValueError):
 
 
 def _add_note_best_effort(exc: BaseException, note: str) -> None:
-    """Record error details without letting annotation or logging mask the error."""
+    """Record error details and preserve the first interrupt."""
     try:
-        BaseException.add_note(exc, note)
-    except BaseException:
         try:
+            BaseException.add_note(exc, note)
+        except Exception:
             logger.warning("%s", note)
-        except BaseException:
-            pass
+    except Exception:
+        pass
+    except BaseException as interrupted:
+        if isinstance(exc, Exception):
+            _add_note_best_effort(interrupted, note)
+            raise
 
 
 @contextmanager
@@ -188,9 +192,9 @@ def _service_call(doing: str, health: _Health | None = None) -> Iterator[None]:
     except Exception as exc:
         # The SDK's own error class is not named here: it may not be installed.
         if not isinstance(exc, (TableSchemaError, NullInNonNullableColumnError)):
-            _add_note_best_effort(exc, f"SpiralDB: could not {doing}")
             if health is not None:
                 health.failed = True
+            _add_note_best_effort(exc, f"SpiralDB: could not {doing}")
         raise
 
 
@@ -2040,10 +2044,18 @@ class SpiralDBKeyedConnector:
                     raise
                 note_source_create_recovery(exc, address, table_id)
                 try:
-                    note = f"Rollback failed: {rollback}"
-                except BaseException:
                     note = "Rollback failed: <exception text unavailable>"
-                _add_note_best_effort(exc, note)
+                    try:
+                        note = f"Rollback failed: {rollback}"
+                    except Exception:
+                        pass
+                    except BaseException:
+                        if isinstance(exc, Exception):
+                            raise
+                    _add_note_best_effort(exc, note)
+                except BaseException as interrupted:
+                    note_source_create_recovery(interrupted, address, table_id)
+                    raise
             else:
                 _add_note_best_effort(
                     exc,
