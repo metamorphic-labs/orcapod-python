@@ -904,3 +904,34 @@ def test_template_adding_steps_to_completed_job_resets_completion(
     rerun = json.loads(expanded.read_text())["run"]
     assert rerun["status"] == "complete"
     assert rerun["run_id"] not in (None, before["run_id"])
+
+
+@pytest.mark.parametrize("swap", [False, True], ids=["ab", "ba"])
+def test_capture_over_a_loaded_operator_after_a_template_import_is_refused(
+    tmp_path: Path, swap: bool
+) -> None:
+    """Pins today's behaviour (ITL-2104): after a template import into a loaded
+    job, a capture over a retained MergeJoin is refused, in either saved argument
+    order, never run with its inputs reordered (CodeRabbit on PR 733)."""
+    first = _csv(tmp_path / "a.csv", "a", 2)
+    second_path = tmp_path / "b.csv"
+    _ = second_path.write_text("id,x\n1,5\n")
+    second = CSVSource(
+        second_path, source_id="b", tag_columns=["id"], tag_only_columns=True
+    )
+    database = DeltaTableDatabase(tmp_path / "store")
+    saved = PipelineJob("recipient", database=database)
+    with saved:
+        _ = MergeJoin()(*((second, first) if swap else (first, second)), label="merged")
+    saved.save(tmp_path / "recipient.json")
+    template = PipelineJob("publisher")
+    with template:
+        _ = SelectDataColumns("x")(_csv(tmp_path / "t.csv", "t", 7), label="other")
+    template.save(tmp_path / "template.json")
+
+    job = PipelineJob.load(tmp_path / "recipient.json", database=database)
+    _ = job.add_from_template(tmp_path / "template.json")
+    with pytest.raises(InconsistentSourceError):
+        with job:
+            _ = SelectDataColumns("x")(job.nodes["merged"], label="picked")
+    assert "picked" not in job.nodes
