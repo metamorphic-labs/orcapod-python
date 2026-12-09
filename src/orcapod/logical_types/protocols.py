@@ -87,10 +87,6 @@ class TypeConverterProtocol(Protocol):
         """Register and apply extension types for *table* in one step."""
         ...
 
-    def register_logical_type(self, lt: LogicalTypeProtocol) -> None:
-        """Register a constructed logical type in the converter's registry."""
-        ...
-
     def register_logical_type_from_arrow_metadata(
         self,
         arrow_extension_name: str,

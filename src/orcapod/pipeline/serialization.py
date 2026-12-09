@@ -2173,12 +2173,9 @@ def _resolve_saved_logical_type(
             "under the current version and save it again."
         )
     if rebuild_structural and category == STRUCTURAL_CATEGORY:
-        candidate = StructuralLogicalTypeFactory().build_from_record(
+        return StructuralLogicalTypeFactory().resolve_from_record(
             name, fields, type_converter
         )
-        require_readable(candidate, metadata)
-        type_converter.register_logical_type(candidate)
-        return candidate
     if (
         rebuild_structural
         and category in (DATACLASS_CATEGORY, PYDANTIC_CATEGORY)

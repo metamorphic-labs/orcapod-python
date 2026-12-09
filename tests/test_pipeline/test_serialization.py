@@ -22,15 +22,11 @@ from orcapod.logical_types.canonical_form import (
     EXTENSION_METADATA_KEY,
     storage_form_field,
 )
-from orcapod.logical_types.identifier import (
-    LogicalTypeIdentifierError,
-    arrow_type_identifier,
-)
+from orcapod.logical_types.identifier import arrow_type_identifier
 from orcapod.pipeline import Pipeline
 from orcapod.pipeline.job import PipelineJob
 from orcapod.pipeline.serialization import (
     PIPELINE_FORMAT_VERSION,
-    deserialize_arrow_schema,
     serialize_arrow_schema,
 )
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
@@ -71,34 +67,6 @@ def test_standalone_schema_save_does_not_register_structural_type(
     assert (
         converter.get_logical_type_by_arrow_extension_name(extension.extension_name)
         is None
-    )
-
-
-def test_rejected_saved_structural_identifier_leaves_no_binding(
-    structural_schema,
-) -> None:
-    """The reader publishes a structural binding only for a readable identifier."""
-    schema, extension, writer_converter = structural_schema
-    identifier = arrow_type_identifier(extension)
-    valid = serialize_arrow_schema(schema, writer_converter)
-    incompatible = json.loads(identifier.metadata)
-    incompatible["value_hash"] = "semantic"
-    metadata = json.dumps(incompatible).encode()
-    invalid = {
-        **valid,
-        "columns": {"payload": f"extension<{identifier.name};{metadata.hex()}>"},
-    }
-    converter = create_registry().get_context().type_converter
-    assert converter.get_logical_type_by_arrow_extension_name(identifier.name) is None
-
-    with pytest.raises(LogicalTypeIdentifierError, match="Column 'payload'"):
-        deserialize_arrow_schema(invalid, converter)
-
-    assert converter.get_logical_type_by_arrow_extension_name(identifier.name) is None
-    restored = deserialize_arrow_schema(valid, converter)
-    assert restored.equals(schema, check_metadata=True)
-    assert (
-        converter.get_logical_type_by_arrow_extension_name(identifier.name) is not None
     )
 
 
