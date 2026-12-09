@@ -46,10 +46,15 @@ print(job.bmi.as_table().sort_by("subject_id").to_pylist())
 # [{'subject_id': 'mouse_01', 'bmi': 1756.9444444444446}, {'subject_id': 'mouse_02', 'bmi': 2209.9999999999995}]
 ```
 
-Use `job.bmi` to reach the node labeled `bmi`. Use `job.nodes[label]` for a label
-held in a variable, a label that cannot be written as a Python identifier, one
-that starts with `_`, or one that collides with an existing attribute such as
-`run`. Use `sorted(job.nodes)` to list the labels.
+Use `job.bmi` to reach the node labeled `bmi`. Use `job.nodes[label]` for exact-string
+lookup, including labels held in a variable, labels that cannot be written as
+Python identifiers, labels starting with `_`, and labels that collide with an
+existing attribute such as `run`. Use `sorted(job.nodes)` to list the labels.
+
+Python normalizes identifiers to NFKC when parsing dot expressions, so dot access
+can select a different saved label. For example, `job.K` looks up `K`, while
+`job.nodes["K"]` looks up the exact string `"K"`. The same rule applies to a
+read-only view and its `view.nodes[label]` mapping.
 
 The three stages:
 
@@ -182,15 +187,16 @@ Display a stored source such as `view.bmi` to see its columns and the same
 stored-row preview as `head()`. For columns with logical types, the notebook shows the
 saved schema and leaves row previews to an explicit `head()` call.
 
-`view.labels` lists every saved label. Use `view.bmi` or `view.nodes[label]` to
-access a stored source by label. `view.nodes` holds the stored sources for
+`view.labels` lists every saved label. Use `view.bmi` for dot access or
+`view.nodes[label]` for exact-string lookup. `view.nodes` holds the stored sources for
 function nodes with a saved run key and a result database and operators with an
 existing cache. The sources preserve the identity, Arrow schemas, provenance and
 row selection of `node.as_source()` and can feed another job.
 `view.unavailable` explains excluded labels, such as source slots, functions with
-no saved run key and uncached operators. Attribute lookup for an excluded label
-raises `AttributeError`. Looking it up in `view.nodes` raises `KeyError` with
-the reason. A source whose database has no matching rows raises
+no saved run key and uncached operators. Dot access to an excluded label raises
+`AttributeError` unless the label collides with an existing attribute such as
+`view.run`, which takes precedence. Looking up an excluded label in `view.nodes`
+raises `KeyError` with the reason. A source whose database has no matching rows raises
 `RuntimeError` when read.
 Pass the original database instance for in-memory results and supply connector
 databases explicitly. A saved Delta database can be reopened from its configuration.

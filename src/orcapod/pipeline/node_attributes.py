@@ -1,9 +1,16 @@
 """Resolve node labels as fallback attributes of a pipeline or job."""
 
-from typing import Any
+from collections.abc import Mapping
+from typing import Any, cast
 
 
-def resolve_node_attribute(owner: object, item: str, mapping_attribute: str) -> Any:
+def resolve_node_attribute(
+    owner: object,
+    item: str,
+    mapping_attribute: str,
+    *,
+    unavailable_attribute: str | None = None,
+) -> Any:
     """Look up a missing public attribute in the owner's node mapping."""
     if item.startswith("_"):
         raise AttributeError(item)
@@ -12,7 +19,18 @@ def resolve_node_attribute(owner: object, item: str, mapping_attribute: str) -> 
     try:
         return nodes[item]
     except KeyError:
-        raise AttributeError(
+        message = (
             f"{type(owner).__name__!r} has no attribute {item!r}. "
-            f"Available node labels: {sorted(nodes)}"
-        ) from None
+            f"Available node labels: {sorted(nodes)}. "
+            "Use .nodes for exact-string lookup."
+        )
+        if unavailable_attribute is not None:
+            unavailable = cast(
+                Mapping[str, str], object.__getattribute__(owner, unavailable_attribute)
+            )
+            if item in unavailable:
+                message += (
+                    f" See .{unavailable_attribute}[{item!r}] for why this label "
+                    f"is unavailable ({unavailable[item]})."
+                )
+        raise AttributeError(message) from None

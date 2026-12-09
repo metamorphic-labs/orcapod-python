@@ -41,10 +41,7 @@ print(job.sum.as_table().to_pandas())
 path = "./pipeline.json"
 job.save(path)
 
-# ... and load it back, for example in a later session, to read the stored
-# results. A loaded job is for reading: it cannot be run again, because function
-# pods are not saved with it. Its function nodes serve the rows the run stored.
-# In-memory sources such as DictSource are not saved either (loading logs this at
-# INFO level); that does not affect reading the other nodes.
-job2 = PipelineJob.load(path)
-print(job2.sum.as_table().sort_by("id").to_pandas())
+# ... and open the read-only view, for example in a later session. It reads the
+# stored rows without the original function code or in-memory sources.
+view = PipelineJob.load(path, read_only=True)
+print(view.sum.as_table().sort_by("id").to_pandas())

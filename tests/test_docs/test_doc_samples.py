@@ -313,6 +313,19 @@ def test_discovery_sample_uses_multiple_tags_and_outputs() -> None:
         assert len(values.elts) >= 2
 
 
+def test_pipeline_job_docs_explain_node_label_lookup() -> None:
+    page = (REPO_ROOT / "docs/concepts/pipeline-job.md").read_text(encoding="utf-8")
+    normalized_page = " ".join(page.split())
+    assert "Python normalizes identifiers to NFKC" in normalized_page
+    assert "`job.K` looks up `K`" in normalized_page
+    assert '`job.nodes["K"]` looks up the exact string' in normalized_page
+
+    read_only = normalized_page.split("## Inspecting a saved job as sources", 1)[1]
+    read_only = read_only.split("## The database", 1)[0]
+    assert "`view.nodes[label]` for exact-string lookup" in read_only
+    assert "`AttributeError` unless the label collides" in read_only
+
+
 @pytest.mark.parametrize("page", DOC_PAGES)
 def test_doc_page_samples_run(page: str, tmp_path: Path):
     """Every python sample on the page runs and prints what the page shows.

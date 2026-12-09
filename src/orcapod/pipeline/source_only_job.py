@@ -69,7 +69,7 @@ class SourceOnlyPipelineJob:
     """A provisional view of saved pipeline node results, opened by `PipelineJob.load`.
 
     Access a stored source by its label, for example `view.summary`. Use
-    `view.nodes[label]` for labels that cannot be used as attributes.
+    `view.nodes[label]` to look up a label by its exact spelling.
 
     Attributes:
         name: The saved job name, as a tuple of components.
@@ -91,7 +91,9 @@ class SourceOnlyPipelineJob:
 
     def __getattr__(self, item: str) -> Any:
         """Look up stored sources by node label as attribute access."""
-        return resolve_node_attribute(self, item, "nodes")
+        return resolve_node_attribute(
+            self, item, "nodes", unavailable_attribute="unavailable"
+        )
 
     @classmethod
     def _from_nodes(
