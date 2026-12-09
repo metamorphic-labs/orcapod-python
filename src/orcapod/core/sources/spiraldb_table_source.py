@@ -926,7 +926,7 @@ class SpiralDBTableSource(RootSource):
         project_id: str,
         table_name: str,
         *,
-        schema: pa.Schema,
+        schema: pa.Schema | None = None,
         primary_key: Sequence[str],
         rows: pa.Table,
         dataset: str = "default",
@@ -944,16 +944,27 @@ class SpiralDBTableSource(RootSource):
         Args:
             project_id: SpiralDB project identifier.
             table_name: A new table name in the dataset.
-            schema: The Arrow schema for the table and its initial rows.
+            schema: Arrow declaration for the table. Defaults to ``rows.schema``.
+                When given, the initial rows must match the declaration before
+                normalization to Arrow's large types.
             primary_key: Ordered names of the non-nullable key columns.
-            rows: Nonempty initial rows constructed with ``schema``.
+            rows: Nonempty Arrow table of initial rows.
             dataset: Dataset within the project.
             config: Orcapod configuration for the returned source.
             overrides: SpiralDB SDK options, as for the source constructor.
 
         Returns:
             The ordinary source, pinned to the newly written table.
+
+        Raises:
+            TypeError: If ``rows`` is not a ``pyarrow.Table``. Omitting ``schema``
+                requires that the rows provide an Arrow table schema.
+            InputValidationError: If the declaration or initial rows fail validation.
         """
+        if schema is None:
+            if not isinstance(rows, pa.Table):
+                raise TypeError("schema is required when rows is not a pyarrow.Table")
+            schema = rows.schema
         source_name = location_source_name(
             spiraldb_table_address(project_id, dataset, table_name, "table")
         )

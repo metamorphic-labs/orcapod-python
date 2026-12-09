@@ -77,15 +77,15 @@ def _create(
     rows: pa.Table | None = None,
     *,
     key: tuple[str, ...] = _KEY,
-    schema: pa.Schema = _SCHEMA,
+    schema: pa.Schema | None = _SCHEMA,
     name: str = _NAME,
 ) -> SpiralDBTableSource:
+    if rows is None:
+        rows = _rows(_FIRST)
+    if schema is None:
+        return SpiralDBTableSource.create(_PROJECT, name, primary_key=key, rows=rows)
     return SpiralDBTableSource.create(
-        _PROJECT,
-        name,
-        schema=schema,
-        primary_key=key,
-        rows=_rows(_FIRST) if rows is None else rows,
+        _PROJECT, name, schema=schema, primary_key=key, rows=rows
     )
 
 
@@ -108,8 +108,17 @@ def test_create_rejects_duplicate_declared_key_fields(spiral: None):
 
 
 @pytest.mark.parametrize("key", [_KEY, _KEY[::-1]])
-def test_create_persists_ordered_keys_and_schema(spiral: None, key: tuple[str, ...]):
-    with _create(_rows(_FIRST, _SECOND), key=key) as source, _read() as reopened:
+@pytest.mark.parametrize(
+    "explicit_schema", [True, False], ids=["explicit", "from-rows"]
+)
+def test_create_persists_ordered_keys_and_schema(
+    spiral: None, key: tuple[str, ...], explicit_schema: bool
+):
+    schema = _SCHEMA if explicit_schema else None
+    with (
+        _create(_rows(_FIRST, _SECOND), key=key, schema=schema) as source,
+        _read() as reopened,
+    ):
         assert (
             source.source_id
             == reopened.source_id
@@ -277,17 +286,36 @@ def test_create_checks_initial_rows_before_any_store_write(
     monkeypatch.setattr(fake.FakeProject, "create_keyed_table", refuse)
     with pytest.raises(InputValidationError, match="at least one initial row"):
         _create(_SCHEMA.empty_table())
-    with pytest.raises(InputValidationError, match="column 'weight'"):
-        _create(
-            _rows(_FIRST)
-            .drop_columns(["weight"])
-            .append_column("weight", pa.array([1], pa.int32()))
-        )
     with pytest.raises(
         InputValidationError,
         match="primary key column 'payload'.*non-nullable|primary key column 'payload'.*unsupported",
     ):
         _create(key=("payload",))
+
+
+def test_create_refuses_rows_with_an_arrow_type_different_from_explicit_schema(
+    spiral: None,
+):
+    rows = _rows(_FIRST).set_column(
+        _SCHEMA.get_field_index("weight"),
+        pa.field("weight", pa.int32(), nullable=False),
+        pa.array([1], pa.int32()),
+    )
+    with pytest.raises(
+        InputValidationError,
+        match="column 'weight' has Arrow type int32, expected double",
+    ):
+        _create(rows, schema=_SCHEMA)
+    with pytest.raises(KeyError):
+        fake.ExternalProject(_PROJECT).table(f"default.{_NAME}")
+
+
+def test_create_requires_schema_for_python_rows(spiral: None):
+    rows: Any = [{"family": "base", "setting": 2, "weight": 1.0}]
+    with pytest.raises(TypeError, match="schema is required"):
+        SpiralDBTableSource.create(_PROJECT, _NAME, primary_key=_KEY, rows=rows)
+    with pytest.raises(KeyError):
+        fake.ExternalProject(_PROJECT).table(f"default.{_NAME}")
 
 
 def test_create_rejects_unhashable_schema_before_create(spiral: None):
@@ -1084,7 +1112,12 @@ def test_retry_rechecks_the_store_after_a_lost_commit_response(
         assert source.as_table().num_rows == 2
 
 
-def test_create_normalizes_the_initial_arrow_layout(spiral: None):
+@pytest.mark.parametrize(
+    "explicit_schema", [True, False], ids=["explicit", "from-rows"]
+)
+def test_create_normalizes_the_initial_arrow_layout(
+    spiral: None, explicit_schema: bool
+):
     schema = pa.schema(
         [
             pa.field("id", pa.string(), nullable=False),
@@ -1095,7 +1128,9 @@ def test_create_normalizes_the_initial_arrow_layout(spiral: None):
     rows = pa.Table.from_pylist(
         [{"id": "one", "payload": b"a", "samples": [1]}], schema=schema
     )
-    with _create(rows, schema=schema, key=("id",)) as source:
+    with _create(
+        rows, schema=schema if explicit_schema else None, key=("id",)
+    ) as source:
         read = source.as_table()
         assert read.schema.types == [
             pa.large_string(),

@@ -2,10 +2,11 @@
 
 ## Proposed public API
 
-`SpiralDBTableSource.create(project_id, table_name, *, schema, primary_key, rows,
+`SpiralDBTableSource.create(project_id, table_name, *, schema=None, primary_key, rows,
 dataset="default", config=None, overrides=None)` creates a keyed table with a nonempty
 initial Arrow table in an existing dataset and returns an ordinary
-`SpiralDBTableSource`. `schema` is a `pyarrow.Schema` and `primary_key` is a nonempty
+`SpiralDBTableSource`. The declaration defaults to `rows.schema`. When an explicit
+`pyarrow.Schema` is given, the rows must conform to it. `primary_key` is a nonempty
 ordered sequence of column names.
 `source.insert(rows: pa.Table) -> int` returns the number of rows actually inserted.
 An empty valid batch or a batch entirely of identical retries returns `0`.

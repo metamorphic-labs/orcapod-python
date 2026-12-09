@@ -636,10 +636,11 @@ Things to know about Spiral tables:
 #### Writing a Spiral table
 
 Use `SpiralDBTableSource.create()` to define a parameter table once in an existing
-dataset. Give it an Arrow schema, the ordered names of non-nullable primary-key
-columns, and a nonempty Arrow table of initial rows. Construct each batch from
-Python with the same explicit schema. Use Arrow's large string, binary, and list
-types in the schema so the batches match the types the source reads.
+dataset. Give it the ordered names of non-nullable primary-key columns and a
+nonempty Arrow table of initial rows. Creation uses the initial table's schema by
+default. If you pass `schema=`, the rows must match that declaration. Construct
+each batch from Python with the same Arrow schema. Use Arrow's large string,
+binary, and list types so the batches match the types the source reads.
 Use string or integer keys for new tables and native Arrow types for their data
 columns. The keyed creation API accepts fewer key types than the reader.
 SpiralDB may record struct fields in its own order. Inserts match nested struct
@@ -662,7 +663,6 @@ methods = SpiralDBTableSource.create(
     "my-project-123456",
     "analysis_methods",
     dataset="my_dataset",
-    schema=schema,
     primary_key=("method_id", "minimum_count"),
     rows=pa.Table.from_pylist([
         {"method_id": "baseline", "minimum_count": 3, "weight": 1.0},
