@@ -14,19 +14,29 @@ import pytest
 from orcapod import PipelineJob, PipelineRepository, function_pod
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
+from orcapod.core.nodes.source_node import SourceJobNode
 from orcapod.core.operators import SelectDataColumns
-from orcapod.databases import DeltaTableDatabase
+from orcapod.core.streams.view import ViewStatus
+from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
+from orcapod.errors import UnboundSourceError
 from orcapod.pipeline.run_summary import RunSummary
-from orcapod.sources import ArrowTableSource, DerivedSource
+from orcapod.sources import ArrowTableSource, CSVSource, DerivedSource
 
 JOB_NAME = "published_readings"
 DERIVED_JOB_NAME = "projected_readings"
 
 
-def _source(name: str) -> ArrowTableSource:
+def _source(name: str, data_columns: tuple[str, str] = ("x", "y")) -> ArrowTableSource:
     """Build the in-memory input to bind explicitly after loading."""
     return ArrowTableSource(
-        pa.table({"site": ["a", "b"], "day": [1, 2], "x": [3, 4], "y": [8, 9]}),
+        pa.table(
+            {
+                "site": ["a", "b"],
+                "day": [1, 2],
+                data_columns[0]: [3, 4],
+                data_columns[1]: [8, 9],
+            }
+        ),
         tag_columns=["site", "day"],
         tag_only_columns=True,
         source_id=name,
@@ -106,7 +116,7 @@ def _binding_warnings(stderr: str) -> list[str]:
     return [
         line
         for line in stderr.splitlines()
-        if line.startswith("WARNING:orcapod.pipeline.job:") and "job.bind" in line
+        if " are unbound." in line and "job.bind" in line
     ]
 
 
@@ -119,12 +129,15 @@ def test_load_only_reports_unbound_branches_and_runs_after_bind(
     warnings = _binding_warnings(
         _run_subprocess("read", str(published), loader, orchestrator)
     )
-    assert len(warnings) == 2
+    assert len(warnings) == 5
     assert all(
         name in warnings[0] for name in ("readings", "other", "direct", "projected")
     )
     assert "other" in warnings[1] and "independent" in warnings[1]
     assert "'readings'" not in warnings[1]
+    assert all(
+        "'readings'" in warning and "'other'" not in warning for warning in warnings[2:]
+    )
     assert all("node.as_source()" not in warning for warning in warnings)
 
 
@@ -133,13 +146,97 @@ def test_load_only_reports_job_backed_source_and_runs_after_bind(
     published: Path, loader: str
 ) -> None:
     """Report a missing stored-result binding and let a fresh reader restore it."""
-    (warning,) = _binding_warnings(
+    warnings = _binding_warnings(
         _run_subprocess("read-derived", str(published), loader)
     )
-    assert all(
-        word in warning for word in ("stored_readings", "selected", "node.as_source()")
-    )
-    assert str(published) not in warning
+    assert len(warnings) == 2
+    for warning in warnings:
+        assert all(
+            word in warning
+            for word in ("stored_readings", "selected", "node.as_source()")
+        )
+        assert str(published) not in warning
+
+
+@pytest.mark.parametrize("load_only", [False, True])
+def test_targeted_live_run_after_unbinding(
+    load_only: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A targeted run reports all missing inputs even after a prior successful run."""
+    job = PipelineJob(name="live_readings", database=InMemoryArrowDatabase())
+    left = _source("left")
+    right = _source("right", ("u", "v"))
+    with job:
+        _ = left.join(right, label="joined")
+    joined = _operator(job, "joined")
+    assert len(joined.run()) == 2
+    for name in ("left", "right"):
+        slot = job.nodes[name]
+        assert isinstance(slot, SourceJobNode)
+        slot.bound_source = None
+        with pytest.raises(UnboundSourceError):
+            _ = slot.run(load_only=load_only)
+    caplog.clear()
+    _assert_target_skipped(joined, {"left", "right"}, ("joined",), load_only=load_only)
+    (warning,) = _binding_warnings(caplog.text)
+    assert all(name in warning for name in ("left", "right", "joined"))
+    job.bind(sources={"left": left, "right": right})
+    assert len(joined.run(load_only=load_only)) == 2
+    assert joined.last_run.unbound_sources == joined.last_run.skipped_nodes == ()
+
+
+def test_unbound_csv_run_hides_location(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Report an unnamed file source without printing its absolute path."""
+    path = tmp_path / "readings.csv"
+    contents = "site,day,x,y\na,1,3,8\nb,2,4,9\n"
+    _ = path.write_text(contents)
+
+    def source() -> CSVSource:
+        return CSVSource(path, tag_columns=["site", "day"], tag_only_columns=True)
+
+    db = InMemoryArrowDatabase()
+    job = PipelineJob(name="file_readings", database=db)
+    with job:
+        _ = source().select_data_columns(["x", "y"], label="selected")
+    assert job.run().ok
+    saved = tmp_path / "job.json"
+    job.save(saved)
+    path.unlink()
+    loaded = PipelineJob.load(saved, database=db)
+    assert str(path) not in caplog.text
+    caplog.clear()
+    summary = loaded.run(load_only=True)
+    assert summary.unbound_sources == (str(path),)
+    assert summary.skipped_nodes == ("selected",)
+    (warning,) = _binding_warnings(caplog.text)
+    assert str(path) not in warning and str(path) not in repr(summary)
+    assert "selected" in warning and "slots #1" in warning
+    selected = _operator(loaded, "selected")
+    _assert_target_skipped(selected, {str(path)}, ("selected",))
+    assert all(str(path) not in line for line in _binding_warnings(caplog.text))
+    _ = path.write_text(contents)
+    loaded.bind(sources={summary.unbound_sources[0]: source()})
+    assert len(selected.run(load_only=True)) == 2
+
+
+def _assert_target_skipped(
+    node: OperatorJobNode | FunctionJobNode,
+    slots: set[str],
+    skipped_nodes: tuple[str, ...],
+    *,
+    load_only: bool = True,
+    job_backed_sources: tuple[str, ...] = (),
+) -> None:
+    """A blocked target returns an empty view and records the missing bindings."""
+    view = node.run(load_only=load_only)
+    assert len(view) == 0 and view.status == ViewStatus.UNAVAILABLE
+    summary = node.last_run
+    assert summary.target == node.label and summary.ran_nothing
+    assert set(summary.unbound_sources) == slots
+    assert summary.skipped_nodes == skipped_nodes
+    assert summary.job_backed_sources == job_backed_sources
 
 
 def _verify_loaded_run(root: Path, loader: str, orchestrator: str) -> None:
@@ -206,6 +303,14 @@ def _verify_loaded_run(root: Path, loader: str, orchestrator: str) -> None:
     assert independent.as_polars_df().height == 2
 
     single = load()
+    for label, skipped_nodes in (
+        ("direct", ("direct",)),
+        ("calculated", ("calculated",)),
+        ("projected", ("calculated", "projected")),
+    ):
+        node = single.nodes[label]
+        assert isinstance(node, (FunctionJobNode, OperatorJobNode))
+        _assert_target_skipped(node, {"readings"}, skipped_nodes)
     single.bind(sources={"readings": _source("readings")})
     projected = _operator(single, "projected")
     assert projected.is_stale
@@ -228,10 +333,17 @@ def _verify_derived_run(root: Path, loader: str) -> None:
     assert skipped.unbound_sources == ("stored_readings",)
     assert skipped.skipped_nodes == ("selected",)
     assert "node.as_source()" in repr(skipped)
+    _assert_target_skipped(
+        selected,
+        {"stored_readings"},
+        ("selected",),
+        job_backed_sources=("stored_readings",),
+    )
 
     upstream = PipelineJob.load(root / f"{JOB_NAME}.json", database=db)
     job.bind(sources={"stored_readings": _stored_source(upstream)})
-    complete = job.run(load_only=True)
+    _ = selected.run(load_only=True)
+    complete = selected.last_run
     assert not complete.ran_nothing
     assert complete.unbound_sources == complete.skipped_nodes == ()
     assert selected.as_polars_df().select("site", "day", "total", "difference").sort(

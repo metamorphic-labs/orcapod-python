@@ -40,6 +40,22 @@ _ASYNC_ATTRIBUTION_NOTE = (
 )
 
 
+def source_slot_label(name: str, position: int, *, default_name: bool) -> str:
+    """Give a slot a display label without exposing a source location."""
+    if default_name or any(character in name for character in "/\\:"):
+        return f"#{position}"
+    return repr(name)
+
+
+@dataclass(frozen=True)
+class UnboundSlot:
+    """A missing binding's exact key, safe display label and rebinding remedy."""
+
+    name: str
+    label: str
+    job_backed: bool
+
+
 @dataclass(frozen=True)
 class NodeRunSummary:
     """What one function node did with its rows in a run.
@@ -130,9 +146,8 @@ class RunSummary:
         load_only: bool = False,
         target: str | None = None,
         unchecked_sources: Sequence[str] = (),
-        unbound_sources: Sequence[str] = (),
+        unbound_slots: Sequence[UnboundSlot] = (),
         skipped_nodes: Sequence[str] = (),
-        job_backed_sources: Sequence[str] = (),
         ran_nothing: bool = False,
         restricted_sources: Mapping[str, RestrictedSource] | None = None,
         asynchronous: bool = False,
@@ -146,9 +161,8 @@ class RunSummary:
             load_only: Whether the run loaded stored results only.
             target: The label of the node whose ``run()`` this was, if any.
             unchecked_sources: The sources that could not be checked for new data.
-            unbound_sources: Names of source slots with no binding.
+            unbound_slots: Missing source bindings and their safe display labels.
             skipped_nodes: Labels of nodes skipped because they depend on unbound slots.
-            job_backed_sources: Unbound slots that read another job's stored results.
             ran_nothing: Whether no node ran.
             restricted_sources: Slot name to the source id, the condition (empty
                 for none) and the limit of each restricted source of the run
@@ -163,9 +177,14 @@ class RunSummary:
         self.load_only: bool = load_only
         self.target: str | None = target
         self.unchecked_sources: tuple[str, ...] = tuple(unchecked_sources)
-        self.unbound_sources: tuple[str, ...] = tuple(unbound_sources)
+        self._unbound_slots = tuple(unbound_slots)
+        self.unbound_sources: tuple[str, ...] = tuple(
+            slot.name for slot in unbound_slots
+        )
         self.skipped_nodes: tuple[str, ...] = tuple(skipped_nodes)
-        self.job_backed_sources: tuple[str, ...] = tuple(job_backed_sources)
+        self.job_backed_sources: tuple[str, ...] = tuple(
+            slot.name for slot in unbound_slots if slot.job_backed
+        )
         self.ran_nothing: bool = ran_nothing
         self.lost_observer_events: Mapping[str, LostObserverEvents] = dict(
             sorted((lost_observer_events or {}).items())
@@ -277,7 +296,7 @@ class RunSummary:
         """Describe the missing bindings and skipped nodes for the summary and log."""
         if not self.unbound_sources:
             return ""
-        slots = ", ".join(repr(slot) for slot in self.unbound_sources)
+        slots = ", ".join(slot.label for slot in self._unbound_slots)
         skipped = ", ".join(repr(label) for label in self.skipped_nodes)
         skipped_message = f" Skipped nodes {skipped}." if skipped else ""
         message = (
@@ -285,10 +304,14 @@ class RunSummary:
             "Bind the missing sources with job.bind(sources={slot_name: source})."
         )
         if self.job_backed_sources:
-            job_backed = ", ".join(repr(slot) for slot in self.job_backed_sources)
+            job_backed = ", ".join(
+                slot.label for slot in self._unbound_slots if slot.job_backed
+            )
             message += (
                 f" For slots {job_backed}, use the upstream job's node.as_source()."
             )
+        if any(slot.label.startswith("#") for slot in self._unbound_slots):
+            message += " Exact slot names are available in last_run.unbound_sources."
         return message
 
     def _restrictions_line(self) -> str | None:

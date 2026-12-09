@@ -2186,6 +2186,8 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         self._binding_generation = 0
         self._declared_form: _DeclaredForm | None = None
         self._binding_owner: weakref.ReferenceType[PipelineJob] | None = None
+        self._default_source_name = False
+        self._job_backed_binding = False
         if bound_source is not None:
             # Checks the source and, for a narrower one, records how its rows become
             # rows of the declared schema (ITL-1112), as the setter does, but does not
@@ -2322,9 +2324,21 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         self, value: StreamProtocol | None, form: _DeclaredForm | None
     ) -> None:
         """Install a validated binding and invalidate its cached hashes."""
+        from orcapod.core.sources.derived_source import DerivedSource
+
         with self._identity_lock:
             self._invalidate_identity_chains()
             self._bound_source = value
+            if value is not None:
+                self._job_backed_binding = (
+                    isinstance(value, DerivedSource)
+                    and value.live_source_inputs is None
+                )
+                if isinstance(value, RootSource):
+                    self._default_source_name |= (
+                        not value._source_name_given  # pyright: ignore[reportPrivateUsage]  # report default slot names without disclosing locations
+                        and value._source_name == self.name  # pyright: ignore[reportPrivateUsage]  # inspect the assigned name without resolving identity
+                    )
             self._binding_generation += 1
             self._declared_form = form
             self._invalidate_content_hash_cache()
@@ -3054,7 +3068,12 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
 
     @classmethod
     def _from_loaded_slot(
-        cls, slot: SourceNode, bound_source: StreamProtocol | None
+        cls,
+        slot: SourceNode,
+        bound_source: StreamProtocol | None,
+        *,
+        default_source_name: bool = False,
+        job_backed_binding: bool = False,
     ) -> "SourceJobNode":
         """Build the job node of a slot rebuilt from a saved job (``PipelineJob.load``).
 
@@ -3065,6 +3084,8 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         Args:
             slot: The slot ``Pipeline.load`` rebuilt from the job file.
             bound_source: The source rebuilt from the saved config, if any.
+            default_source_name: Whether the missing binding had an automatic name.
+            job_backed_binding: Whether the missing binding read stored job results.
 
         Raises:
             SourceSpecMismatchError: If *bound_source* does not fit the slot.
@@ -3077,6 +3098,8 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             _inherited_types=True,
         )
         node._take_saved_state_of(slot)
+        node._default_source_name = default_source_name
+        node._job_backed_binding = job_backed_binding
         if bound_source is not None:
             node._bind(bound_source)
         return node

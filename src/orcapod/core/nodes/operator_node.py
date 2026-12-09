@@ -2113,7 +2113,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
 
         Returns:
             A ``StreamView`` of every row ``as_table()`` then returns, naming its rows
-            as ``head()`` then names them.
+            as ``head()`` then names them. If an unbound source blocks this node,
+            the view is unavailable and ``last_run`` reports the missing bindings.
 
         Raises:
             RuntimeError: If the node was loaded by ``PipelineJob.load`` and
@@ -2172,6 +2173,12 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 self, load_only=load_only, unchecked_sources=unchecked
             )
             self._last_run = summary
+            if self.label in summary.skipped_nodes:
+                return self._head_without_rows(
+                    ColumnConfig(),
+                    ViewStatus.UNAVAILABLE,
+                    note=summary.unbound_sources_message(),
+                )
             if not summary.ok:
                 warn_row_failures(summary, caller)
             return self._run_view(computed=False)

@@ -492,7 +492,12 @@ def test_run_behavior_matches_reviewed_main(tmp_path: Path, path: str) -> None:
         expected = main[case]
         if (summary := actual["summary"]) is not None:
             # All sources are bound in this probe, so the new skip fields are empty.
-            for field in ("unbound_sources", "skipped_nodes", "job_backed_sources"):
+            for field in (
+                "unbound_sources",
+                "skipped_nodes",
+                "job_backed_sources",
+                "_unbound_slots",
+            ):
                 assert summary.pop(field) == [], case
         assert expected["losses"] == {}
         warnings_before = expected["warnings"]
