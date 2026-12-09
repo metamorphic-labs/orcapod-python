@@ -66,7 +66,7 @@ def excluded_by_unbound_sources(
 
 
 def unbound_slots(nodes: Iterable[Any]) -> tuple[UnboundSlot, ...]:
-    """Capture the missing bindings in graph order, once per slot name."""
+    """Capture missing bindings in graph order, using the job's slot numbers."""
     from orcapod.core.nodes.source_node import SourceJobNode
 
     slots: dict[str, UnboundSlot] = {}
@@ -80,7 +80,7 @@ def unbound_slots(nodes: Iterable[Any]) -> tuple[UnboundSlot, ...]:
                 node.name,
                 source_slot_label(
                     node.name,
-                    position,
+                    node._slot_display_position or position,  # pyright: ignore[reportPrivateUsage]  # standalone slots have no job number
                     default_name=node._default_source_name,  # pyright: ignore[reportPrivateUsage]  # reporting uses the slot's binding metadata
                 ),
                 node._job_backed_binding,  # pyright: ignore[reportPrivateUsage]  # reporting uses the slot's binding metadata

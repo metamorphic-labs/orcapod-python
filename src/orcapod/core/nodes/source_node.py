@@ -2186,6 +2186,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         self._binding_generation = 0
         self._declared_form: _DeclaredForm | None = None
         self._binding_owner: weakref.ReferenceType[PipelineJob] | None = None
+        self._slot_display_position: int | None = None
         self._default_source_name = False
         self._job_backed_binding = False
         if bound_source is not None:

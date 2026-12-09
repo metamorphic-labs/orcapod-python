@@ -278,6 +278,58 @@ def test_unbound_in_memory_load_hides_location(
     assert loaded.unbound_sources == [uri]
 
 
+@pytest.mark.parametrize("loader", ["repository", "file"])
+def test_targeted_run_preserves_saved_source_slot_numbers(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, loader: str
+) -> None:
+    """A target on one branch uses the slot number assigned by the loader."""
+    path = tmp_path / "readings.csv"
+    contents = "site,day,x,y\na,1,3,8\nb,2,4,9\n"
+    _ = path.write_text(contents)
+    uri = (tmp_path / "readings").as_uri()
+    db = DeltaTableDatabase(str(tmp_path / "store"))
+    job = PipelineJob(name="numbered_sources", database=db)
+    with job:
+        _ = _source(uri).select_data_columns(["x", "y"], label="from_memory")
+        csv = CSVSource(path, tag_columns=["site", "day"], tag_only_columns=True)
+        _ = csv.select_data_columns(["x", "y"], label="from_csv")
+    assert job.run().ok
+    saved = tmp_path / "job.json"
+    job.save(saved)
+    repository = PipelineRepository(db)
+    _ = repository.publish(job)
+    path.unlink()
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        if loader == "repository":
+            loaded = repository.load("numbered_sources", database=db)
+        else:
+            loaded = PipelineJob.load(saved, database=db)
+    assert "Could not reconstruct source #1" in caplog.text
+    assert "Source #2" in caplog.text
+
+    caplog.clear()
+    target = _operator(loaded, "from_memory")
+    _assert_target_skipped(target, {uri}, ("from_memory",))
+    (target_warning,) = _binding_warnings(caplog.text)
+    assert "slots #2 are unbound" in target_warning
+
+    _ = path.write_text(contents)
+    loaded.bind(
+        sources={
+            str(path): CSVSource(
+                path, tag_columns=["site", "day"], tag_only_columns=True
+            )
+        }
+    )
+    caplog.clear()
+    summary = loaded.run(load_only=True)
+    assert summary.unbound_sources == (uri,)
+    (job_warning,) = _binding_warnings(caplog.text)
+    assert "slots #2 are unbound" in job_warning
+
+
 def _assert_target_skipped(
     node: OperatorJobNode | FunctionJobNode,
     slots: set[str],
