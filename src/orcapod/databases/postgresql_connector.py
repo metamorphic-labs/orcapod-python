@@ -420,6 +420,34 @@ def _dsn_for_save(dsn: str) -> str:
     )
 
 
+def dsn_may_hold_secret(dsn: str) -> bool:
+    """Say whether a connection string holds, or may hold, a secret parameter.
+
+    True when psycopg parses the full string and finds a top-level `password`,
+    `sslpassword` or `oauth_client_secret`, and also when the string cannot be
+    checked (it holds a NUL, which libpq stops at, or psycopg cannot parse it).
+    False when psycopg is unavailable: no connection can be opened then.
+
+    Args:
+        dsn: A libpq connection string or URI.
+
+    Returns:
+        Whether the string must not be used to connect on a reader's behalf.
+    """
+    if "\0" in dsn:
+        return True
+    try:
+        from psycopg import Error
+        from psycopg.conninfo import conninfo_to_dict
+    except ImportError:
+        return False
+    try:
+        options = conninfo_to_dict(dsn)
+    except (Error, UnicodeError):
+        return True
+    return not _DSN_SECRET_KEYS.isdisjoint(options)
+
+
 def _psycopg_server(dsn: str) -> tuple[str, str]:
     """Return the ``host`` and ``hostaddr`` psycopg reads for ``dsn``, now.
 

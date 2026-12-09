@@ -2172,3 +2172,70 @@ def test_publication_reports_unsupported_job_backed_derived_source() -> None:
     assert view.unavailable["upstream_results"] == (
         "a derived source over a job node cannot be rebuilt from its saved configuration"
     )
+
+
+@pytest.mark.parametrize(
+    "legacy_dsn",
+    [
+        f"postgresql://user:{SYNTHETIC_SECRET}@localhost:5432/mydb",
+        f"host=localhost dbname=mydb user=user sslpassword={SYNTHETIC_SECRET}",
+        # Cannot be parsed, so it cannot be shown to be free of a secret.
+        f"host=localhost password='{SYNTHETIC_SECRET}",
+    ],
+)
+@pytest.mark.parametrize("read_only", [True, False])
+def test_reader_view_never_connects_with_a_saved_credential(
+    legacy_dsn: str, read_only: bool
+) -> None:
+    """A legacy saved DSN with a secret is refused before anything connects."""
+    from orcapod.databases import PostgreSQLConnector
+    from orcapod.pipeline.serialization import SAVED_CREDENTIAL_REASON
+    from orcapod.sources import PostgreSQLTableSource
+
+    pytest.importorskip("psycopg")
+    batches = pa.table({"id": [1], "x": [3], "y": [5]}).to_batches()
+    with (
+        patch("psycopg.connect"),
+        patch.object(PostgreSQLConnector, "get_table_names", return_value=["records"]),
+        patch.object(PostgreSQLConnector, "get_pk_columns", return_value=["id"]),
+        patch.object(PostgreSQLConnector, "get_column_info", return_value=[]),
+        patch.object(
+            PostgreSQLConnector, "iter_batches", side_effect=lambda _: iter(batches)
+        ),
+        patch.object(
+            PostgreSQLConnector,
+            "current_location",
+            return_value=("localhost", 5432, "mydb", "public"),
+        ),
+    ):
+        source = PostgreSQLTableSource(
+            "postgresql://user@localhost:5432/mydb",
+            "records",
+            tag_only_columns=True,
+            source_id="input",
+        )
+        database = InMemoryArrowDatabase()
+        repository = PipelineRepository(database)
+        job = PipelineJob("daily", database=database)
+        with job:
+            _ = add_nullable.pod(source, label="total")
+
+        def add_password(sources: dict[str, object]) -> None:
+            cast("dict[str, Any]", sources["input"])["dsn"] = legacy_dsn
+
+        entry = _publish_saved_document(repository, job, add_password)
+
+    # Every connection attempt would succeed: only the refusal keeps it closed.
+    with (
+        patch("psycopg.connect") as connect,
+        patch.object(PostgreSQLConnector, "__init__", return_value=None) as opened,
+    ):
+        if read_only:
+            view = repository.load(entry.name, database=database, read_only=True)
+            assert view.unavailable["input"] == SAVED_CREDENTIAL_REASON
+            assert "input" not in view.nodes
+        else:
+            loaded = repository.load(entry.name, database=database)
+            assert "input" not in loaded.sources
+        connect.assert_not_called()
+        opened.assert_not_called()

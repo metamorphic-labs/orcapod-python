@@ -2494,6 +2494,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             saved_database_kind,
             saved_source_display_class,
             saved_source_kind,
+            refuse_saved_credentials,
             source_rebuild_failure_reason,
             spiraldb_saved_config_refusal,
             spiraldb_writable_mismatch,
@@ -2617,6 +2618,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 # Slots with equal saved configs share a rebuild. Storage credentials
                 # are outside source identity: two live objects that differ only in
                 # credentials already need distinct source IDs to be saved together.
+                if reader_view:
+                    # A reader view connects only with the reader's own credentials.
+                    refuse_saved_credentials(config)
                 config_key = _json.dumps(config, sort_keys=True)
                 if config_key not in sources_by_config:
                     # Reconstruction can pass the config to a custom source factory.

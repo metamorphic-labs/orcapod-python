@@ -696,7 +696,11 @@ pass the database built over your connector. If a source cannot be rebuilt, bind
 `job.bind(sources={...})`. Saving a loaded job writes the bound database's settings when
 available and otherwise keeps the recorded settings, with the same credentials
 omitted. A job loaded from a pipeline repository saves its recorded source settings
-the same way, whether or not they could be rebuilt.
+the same way, whether or not they could be rebuilt. A read-only view, and a job loaded from a
+pipeline repository, never connects with a credential saved in a source's
+configuration (an older file can hold a PostgreSQL connection string with a password):
+such a source is reported unavailable, and the reader supplies credentials from their
+own environment or provider.
 
 The file records each node's own Arrow types, so saving types
 every node from its inputs' types, as previewing an empty job does, and costs what that

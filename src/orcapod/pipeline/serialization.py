@@ -568,6 +568,45 @@ def saved_source_kind(config: Any) -> str:
     return "unknown source kind"
 
 
+class SavedCredentialError(ValueError):
+    """A saved source configuration embeds a connection credential.
+
+    A reader view never connects with a credential the publisher saved; the reader
+    supplies credentials from their own environment or provider.
+    """
+
+
+SAVED_CREDENTIAL_REASON = (
+    "the saved source configuration embeds a connection credential, which a reader "
+    "view never uses; supply credentials from your own environment or provider "
+    "(for PostgreSQL, PGPASSWORD, a password file or a service file)"
+)
+
+
+def refuse_saved_credentials(config: Any) -> None:
+    """Refuse a saved source config whose connection string carries a secret.
+
+    Every `dsn` entry at any depth (a source's own, a connector's, a nested
+    source's) is checked with ``dsn_may_hold_secret``, before anything connects.
+
+    Args:
+        config: A saved source config, or any value nested in one.
+
+    Raises:
+        SavedCredentialError: If a connection string holds, or may hold, a secret.
+    """
+    from orcapod.databases.postgresql_connector import dsn_may_hold_secret
+
+    if isinstance(config, dict):
+        for key, value in cast("dict[str, Any]", config).items():
+            if key == "dsn" and isinstance(value, str) and dsn_may_hold_secret(value):
+                raise SavedCredentialError(SAVED_CREDENTIAL_REASON)
+            refuse_saved_credentials(value)
+    elif isinstance(config, list):
+        for value in cast("list[Any]", config):
+            refuse_saved_credentials(value)
+
+
 def source_rebuild_failure_reason(
     config: dict[str, Any], failure: Exception | None
 ) -> str:
@@ -575,6 +614,8 @@ def source_rebuild_failure_reason(
     from orcapod.core.sources.derived_source import DerivedSource
     from orcapod.errors import SpiralDBSignInError
 
+    if isinstance(failure, SavedCredentialError):
+        return SAVED_CREDENTIAL_REASON
     if isinstance(failure, FileNotFoundError):
         return "the source file is missing"
     if isinstance(failure, SpiralDBSignInError):
