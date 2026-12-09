@@ -1421,6 +1421,51 @@ Using a reference issues [`ProvisionalHashWarning`](arrays.md#provisional-value-
 other stored extension type that is not a Vortex encoding is still refused when the source
 is built (`InputValidationError`).
 
+#### Arbor tables
+
+!!! warning "Provisional"
+    Reading arbor tables is provisional and outside the 0.4.0 freeze (ITL-1904): its
+    arguments, defaults and source ids may change in a later version.
+
+Arbor tables are spiral-sdk's table format. An arbor project holds one flat namespace of
+tables, with no datasets, and every table version is exact and immutable.
+`SpiralDBTableSource(..., backend="arbor")` reads one, at the head of branch `main`, through
+`SpiralDBArborConnector`. Writing arbor tables is not supported yet: `insert` and `create`
+write keyed tables only.
+
+<!-- docs-test: skip -->
+```python
+from orcapod.sources import SpiralDBTableSource
+
+trials = SpiralDBTableSource(
+    "my-project-123456",
+    "trials",
+    backend="arbor",
+    record_id_columns=["subject", "session"],
+)
+print(trials.output_schema())
+```
+
+An arbor source differs from a keyed one in these ways:
+
+- **`record_id_columns` is required.** An arbor table has no primary key, so you name the
+  columns that identify a row. They are also the default tag columns. Two rows with one key
+  value are refused when they are read (`RowIdentifierError`).
+- **Rows come in stored order**, the order they were appended in, not key order.
+- **One version per source.** The source reads the version that is at the head of `main`
+  when it is built. `check_for_new_data()`, which every run calls first, pins a newer
+  version, as for a keyed table (`pinned_version` is `None`: arbor versions are ids, not
+  times; `has_newer_version()` tells whether a newer one exists). A
+  table that was dropped and created again under the same name is refused.
+- **`dataset`, `limit` and `asof` are refused.** `where` applies, pushed down into the scan
+  where it can filter exactly. `head()` still reads only the first rows.
+- **Types.** Strings, binaries and lists are read as their large variants, and nullability is
+  kept at every depth. Arbor stores no field metadata, so no column is read as a logical
+  type.
+- **Source identity.** The default `source_id` is
+  `spiraldb_table_v1:<project id>/<table>@<Spiral table id>`. A saved job stores
+  `backend: "arbor"` in the source's config.
+
 ### `CachedSource`: a record id names one row
 
 A `CachedSource` (`source.cached(cache_database=...)`) keeps every row its wrapped source

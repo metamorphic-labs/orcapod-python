@@ -98,6 +98,8 @@ from orcapod.core.streams.arrow_table_stream import (
 )
 from orcapod.core.streams.base import check_head_size
 from orcapod.core.streams.view import StreamView, ViewStatus
+from orcapod.databases.spiraldb_arbor.connector import SpiralDBArborConnector
+from orcapod.databases.spiraldb_arbor.table import SpiralDBArborTable
 from orcapod.databases.spiraldb_keyed.connector import (
     SpiralDBKeyedConnector,
     SpiralDBTable,
@@ -105,7 +107,13 @@ from orcapod.databases.spiraldb_keyed.connector import (
     note_source_create_recovery,
     require_same_process,
 )
-from orcapod.errors import InputValidationError, RowIdentifierError, SourceTooLargeError
+from orcapod.errors import (
+    InputValidationError,
+    RowIdentifierError,
+    SourceTooLargeError,
+    SpiralDBArborTableNotFoundError,
+)
+from orcapod.protocols.spiraldb_tables import SpiralDBTableReaderProtocol
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, ColumnRef, Condition
 from orcapod.types.condition import check_float_equalities, check_restriction, col
@@ -222,6 +230,37 @@ def spiraldb_table_address(
     return address
 
 
+def spiraldb_arbor_table_address(
+    project_id: str, table_name: str, table_id: str
+) -> str:
+    """Return an arbor table's address: ``<project>/<table>[@<table id>]`` (ARBOR-Q2).
+
+    An arbor project holds one flat namespace of tables, with no datasets. The table id
+    (SpiralDB's resource id) follows when ``SPIRALDB_SOURCE_ID_HAS_TABLE_ID`` is set, as
+    for keyed tables.
+
+    Args:
+        project_id: The Spiral project.
+        table_name: The table's name at the project root.
+        table_id: SpiralDB's id of the table.
+
+    Returns:
+        The address, the location part of the default source id.
+
+    Raises:
+        ValueError: If a part contains its separator (``/`` in a name, ``@`` in the
+            address or the table id); give the source a ``source_id``.
+    """
+    address = joined_location("/", project_id, table_name)
+    if SPIRALDB_SOURCE_ID_HAS_TABLE_ID:
+        address = joined_location("@", address, table_id)
+    return address
+
+
+BACKENDS = ("keyed", "arbor")
+"""The SpiralDB table formats a ``SpiralDBTableSource`` reads (decision ARBOR-Q1)."""
+
+
 def _where_condition(
     *conditions: Mapping[str, object] | Condition | ColumnRef | None,
     **columns: object,
@@ -257,6 +296,43 @@ def _where_condition(
         for index, column in scalar_positions.items():
             ordered[index] = col(column) == equalities[column]
     return Condition.of(*ordered)
+
+
+def _check_arbor_arguments(
+    table_name: str,
+    *,
+    dataset: str | None,
+    limit: int | None,
+    asof: int | None,
+    record_id_columns: str | Collection[str] | None,
+) -> None:
+    """Refuse what a source over an arbor table does not take (decisions ARBOR-Q1 to Q5).
+
+    Raises:
+        ValueError: For a dataset, a limit, an ``asof``, or no ``record_id_columns``.
+    """
+    where = f"arbor table {table_name!r}"
+    if dataset is not None:
+        raise ValueError(
+            f"{where}: an arbor project has no datasets, so dataset is not taken; "
+            f"got {dataset!r}"
+        )
+    if asof is not None:
+        raise ValueError(
+            f"{where}: asof is not offered for arbor tables; the source reads the "
+            "version at the head of main when it is built"
+        )
+    if limit is not None:
+        raise ValueError(
+            f"{where}: limit is not offered for arbor tables, whose scans return "
+            "rows in stored order; read with where= or where(...) instead (head() "
+            "still reads the first rows)"
+        )
+    if record_id_columns is None:
+        raise ValueError(
+            f"{where}: an arbor table has no primary key, so name the columns that "
+            "identify its rows with record_id_columns=[...]"
+        )
 
 
 class SpiralDBTableSource(RootSource):
@@ -307,10 +383,23 @@ class SpiralDBTableSource(RootSource):
     order. By default these are the table's primary-key columns. The row has the same
     record ID whichever read returned it, and keeps it when other rows are added.
 
+    Arbor tables. With ``backend="arbor"`` the source reads an arbor table (spiral-sdk's
+    table format) through ``SpiralDBArborConnector``: a table at the root of the project,
+    which has no datasets, at the head of branch ``main``. Provisional, outside the 0.4.0
+    freeze (ITL-1904). An arbor table has no primary key, so ``record_id_columns`` is
+    required, and a key value repeated in two rows is refused when it is read. A scan
+    returns rows in stored order (the order they were appended in), not key order.
+    ``dataset``, ``limit`` and ``asof`` are refused: the source reads the version at the
+    head of ``main`` when it is built, and ``check_for_new_data`` pins a newer one, as
+    for a keyed table. ``where`` applies, pushed down where the scan can filter exactly.
+    The default source id is ``spiraldb_table_v1:<project_id>/<table_name>@<table id>``.
+    ``insert`` and ``create`` write keyed tables only.
+
     Args:
         project_id: SpiralDB project identifier (e.g. ``"my-project-123456"``).
         table_name: Name of the SpiralDB table to expose as a source.
-        dataset: Dataset within the project. Defaults to ``"default"``.
+        dataset: Dataset within the project of a keyed table; ``None`` (default) is
+            ``"default"``. Refused for an arbor table.
         tag_columns: Columns to use as tag columns. A bare string is accepted as a
             single column name. If ``None`` (default), the table's primary-key
             (key-schema) columns are used.
@@ -347,9 +436,12 @@ class SpiralDBTableSource(RootSource):
             with a data-tag at the source, or start with data and promote it
             to a data-tag if needed.
             :::
+        backend: ``"keyed"`` (default) for a keyed table, ``"arbor"`` for an arbor
+            table (see "Arbor tables" above). Keyword-only. Provisional for arbor.
 
     Raises:
-        ValueError: If the table is not found, has no key schema, a tag column or a
+        ValueError: If ``backend`` is neither, the arguments are refused for an arbor
+            table (see "Arbor tables" above), the table is not found, has no key schema, a tag column or a
             ``where`` column is not in the table, a ``where`` value is ``None``, or
             ``limit``, ``max_rows`` or ``batch_rows`` is not a positive integer.
         TypeError: If a ``where`` value has the wrong Python type, cannot be held
@@ -380,7 +472,7 @@ class SpiralDBTableSource(RootSource):
         self,
         project_id: str,
         table_name: str,
-        dataset: str = "default",
+        dataset: str | None = None,
         tag_columns: str | Collection[str] | None = None,
         where: "Mapping[str, object] | Condition | None" = None,
         limit: int | None = None,
@@ -396,7 +488,20 @@ class SpiralDBTableSource(RootSource):
         *,
         tag_only_columns: TagOnlyColumns = (),
         record_id_columns: str | Collection[str] | None = None,
+        backend: str = "keyed",
     ) -> None:
+        if backend not in BACKENDS:
+            raise ValueError(
+                f"backend must be one of {list(BACKENDS)}, got {backend!r}"
+            )
+        if backend == "arbor":
+            _check_arbor_arguments(
+                table_name,
+                dataset=dataset,
+                limit=limit,
+                asof=asof,
+                record_id_columns=record_id_columns,
+            )
         given_key = normalize_record_id_columns(record_id_columns)
         if given_key == ():
             raise ValueError(
@@ -409,7 +514,13 @@ class SpiralDBTableSource(RootSource):
                 raise ValueError(
                     f"{name} must be a positive integer or None, got {value!r}"
                 )
-        location = f"SpiralDB project {project_id!r}, dataset {dataset!r}"
+        if dataset is None and backend == "keyed":
+            dataset = "default"
+        location = (
+            f"SpiralDB project {project_id!r}"
+            if dataset is None
+            else f"SpiralDB project {project_id!r}, dataset {dataset!r}"
+        )
         # Check membership before merging. Scalar equalities need the table schema.
         try:
             check_float_equalities((where,), memberships_only=True)
@@ -428,10 +539,12 @@ class SpiralDBTableSource(RootSource):
             source_id=source_id, label=label, data_context=data_context, config=config
         )
         self._project_id = project_id
-        self._dataset = dataset
+        self._backend = backend
+        # ``None`` for an arbor table: an arbor project has no datasets.
+        self._dataset: str | None = dataset
         self._table_name = table_name
         self._overrides = None if overrides is None else dict(overrides)
-        self._connection: SpiralDBKeyedConnector | None = None
+        self._connection: SpiralDBKeyedConnector | SpiralDBArborConnector | None = None
         self._connection_lock = Lock()
         # Checks of one source run one at a time: the refusal is the latest's verdict.
         self._check_lock = Lock()
@@ -448,7 +561,10 @@ class SpiralDBTableSource(RootSource):
         try:
             try:
                 table = self._connector().lookup_table(table_name)
-            except SpiralDBTableNotFoundError as exc:
+            except (
+                SpiralDBTableNotFoundError,
+                SpiralDBArborTableNotFoundError,
+            ) as exc:
                 raise ValueError(
                     f"{location}: Table {table_name!r} not found in database."
                 ) from exc
@@ -467,7 +583,11 @@ class SpiralDBTableSource(RootSource):
             self._service: str = self._connector().service_address()
             # The version every read scans is prepared now (its schema and schema
             # record), also a given older one, so a read makes no metadata call.
-            schema = table.arrow_schema(asof=asof)
+            schema = (
+                table.arrow_schema()
+                if isinstance(table, SpiralDBArborTable)
+                else table.arrow_schema(asof=asof)
+            )
             require_source_column_names(schema.names)
             require_supported_nullable_types(schema)
             # Columns stored in a Vortex encoding are presented as references to
@@ -477,10 +597,17 @@ class SpiralDBTableSource(RootSource):
             self._primary_key: tuple[str, ...] = primary_key
             # One version for every read of this source object. A given version is
             # used as it is; a table that was never written has no version to pin.
-            self._asof = asof if asof is not None else (table.version() or None)
+            # An arbor handle is itself one version, read with no ``asof``.
+            self._asof: int | None = (
+                None
+                if isinstance(table, SpiralDBArborTable)
+                else asof
+                if asof is not None
+                else (table.version() or None)
+            )
             # Every read scans this handle at the pinned version: a snapshot, so it
             # serves exactly that version. A check that pins a newer one replaces it.
-            self._handle = table
+            self._handle: SpiralDBTable | SpiralDBArborTable = table
             # What the latest check refused the table for (replaced, other columns,
             # a schema record that cannot be read): every read refuses with it, before
             # scanning, until a check accepts the table again.
@@ -547,7 +674,9 @@ class SpiralDBTableSource(RootSource):
             self._record_id_columns = given_key
             if self._source_name is None:
                 self._source_name = location_source_name(
-                    spiraldb_table_address(
+                    spiraldb_arbor_table_address(project_id, table_name, self._table_id)
+                    if dataset is None
+                    else spiraldb_table_address(
                         project_id, dataset, table_name, self._table_id
                     )
                 )
@@ -834,8 +963,17 @@ class SpiralDBTableSource(RootSource):
             if connection is None:
                 raise RuntimeError("SpiralDBTableSource is closed")
             duplicate = copy.copy(self)
-            duplicate._connection = connection.share_client()
-            duplicate._handle = self._handle.with_connector(duplicate._connection)
+            handle = self._handle
+            if isinstance(connection, SpiralDBArborConnector):
+                assert isinstance(handle, SpiralDBArborTable)
+                shared_arbor = connection.share_client()
+                duplicate._connection = shared_arbor
+                duplicate._handle = handle.with_connector(shared_arbor)
+            else:
+                assert isinstance(handle, SpiralDBTable)
+                shared_keyed = connection.share_client()
+                duplicate._connection = shared_keyed
+                duplicate._handle = handle.with_connector(shared_keyed)
         duplicate._tags_as_data = dict(self._tags_as_data)
         duplicate._overrides = (
             None if self._overrides is None else dict(self._overrides)
@@ -1036,8 +1174,17 @@ class SpiralDBTableSource(RootSource):
 
         Returns:
             The number of new rows written.
+
+        Raises:
+            InputValidationError: If the source reads an arbor table: arbor sources
+                are read only for now (stage 2 of ITL-1904 writes them).
         """
         connector = self._connector()
+        if not isinstance(connector, SpiralDBKeyedConnector):
+            raise InputValidationError(
+                "insert writes keyed SpiralDB tables only: a source over an arbor "
+                "table reads it and cannot write it yet"
+            )
         if (
             not self.condition.is_empty
             or self.row_limit is not None
@@ -1062,6 +1209,7 @@ class SpiralDBTableSource(RootSource):
             )
         with connector._source_write_lock():  # pyright: ignore[reportPrivateUsage]  # source write interface
             table = self._lookup_table()
+            assert isinstance(table, SpiralDBTable)  # a keyed connector's table
             schema = table.arrow_schema()
             if tuple(table.key_columns) != self._primary_key or not schema.equals(
                 self._found_schema, check_metadata=True
@@ -1135,18 +1283,23 @@ class SpiralDBTableSource(RootSource):
     # Reading
     # -------------------------------------------------------------------------
 
-    def _connector(self) -> SpiralDBKeyedConnector:
-        """Return the connector owned by this source."""
+    def _connector(self) -> SpiralDBKeyedConnector | SpiralDBArborConnector:
+        """Return the connector owned by this source, of its backend."""
         require_same_process(self._pid)  # before a lock inherited by a fork
         with self._connection_lock:
             if self._closed:
                 raise RuntimeError("SpiralDBTableSource is closed")
             if self._connection is None:
-                self._connection = SpiralDBKeyedConnector(
-                    project_id=self._project_id,
-                    dataset=self._dataset,
-                    overrides=self._overrides,
-                )
+                if self._dataset is None:
+                    self._connection = SpiralDBArborConnector(
+                        self._project_id, overrides=self._overrides
+                    )
+                else:
+                    self._connection = SpiralDBKeyedConnector(
+                        project_id=self._project_id,
+                        dataset=self._dataset,
+                        overrides=self._overrides,
+                    )
             return self._connection
 
     def close(self) -> None:
@@ -1174,9 +1327,11 @@ class SpiralDBTableSource(RootSource):
     @property
     def _qualified(self) -> str:
         """The table as error messages name it."""
+        if self._dataset is None:
+            return f"{self._project_id}/{self._table_name}"
         return f"{self._project_id}/{self._dataset}.{self._table_name}"
 
-    def _pinned_table(self) -> SpiralDBTable:
+    def _pinned_table(self) -> SpiralDBTable | SpiralDBArborTable:
         """Return the table handle every read scans, kept from the build (ITL-1774).
 
         spiral-sdk's handle is an immutable snapshot, and a read scans the pinned
@@ -1198,7 +1353,7 @@ class SpiralDBTableSource(RootSource):
             raise refusal.with_traceback(None)
         return self._handle
 
-    def _lookup_table(self) -> SpiralDBTable:
+    def _lookup_table(self) -> SpiralDBTable | SpiralDBArborTable:
         """Look the table up by name (a round trip) and check that it is still this
         source's table: for a check, never for a read.
 
@@ -1226,7 +1381,7 @@ class SpiralDBTableSource(RootSource):
         cost grows with the table.
         """
         asof = self._asof
-        return self._pinned_table().row_count_estimate(asof=asof)
+        return self._pinned_table().count_rows(asof=asof)
 
     @property
     def pinned_version(self) -> int | None:
@@ -1234,8 +1389,9 @@ class SpiralDBTableSource(RootSource):
 
         The version the table had when the source was built, or the ``asof`` given;
         ``check_for_new_data`` (which every run calls first) moves it to a newer one.
-        ``None`` for a table that was never written. Compare it with the table's latest
-        version with ``has_newer_version``.
+        ``None`` for a table that was never written, and for an arbor table, whose
+        versions are ids, not times. Compare it with the table's latest version with
+        ``has_newer_version``.
         """
         return self._asof
 
@@ -1257,6 +1413,8 @@ class SpiralDBTableSource(RootSource):
                 (another table id), or is gone: build the source again to read it.
         """
         table = self._lookup_table()
+        if isinstance(table, SpiralDBArborTable):
+            return table.version != self._handle_version()
         latest = table.version() or None
         if latest is None:
             return False
@@ -1320,6 +1478,8 @@ class SpiralDBTableSource(RootSource):
         # One lookup per check (ITL-1350): a table dropped and created again since
         # is found by this lookup, and its schema and version come from it.
         table = self._lookup_table()
+        if isinstance(table, SpiralDBArborTable):
+            return self._check_arbor_table(table)
         # A given asof never moves: its own version's record is read again (a new
         # handle reads it afresh) and compared, as reads used to do before ITL-1774.
         given = self._given_asof
@@ -1328,7 +1488,11 @@ class SpiralDBTableSource(RootSource):
         # that exact version is taken over, so a moving source keeps one snapshot.
         # Its recorded schema is still read again, so a schema recorded again since
         # is refused here.
-        raw_schema = table.arrow_schema(asof=given, reuse_snapshot_of=self._handle)
+        pinned = self._handle
+        raw_schema = table.arrow_schema(
+            asof=given,
+            reuse_snapshot_of=pinned if isinstance(pinned, SpiralDBTable) else None,
+        )
         require_source_column_names(raw_schema.names)
         schema = arrow_utils.drop_system_columns(raw_schema.empty_table()).schema
         if not schema.equals(self._found_schema, check_metadata=True):
@@ -1344,6 +1508,40 @@ class SpiralDBTableSource(RootSource):
             return False
         # The handle and the version move together: a read scans this snapshot.
         self._handle, self._asof = table, version
+        self._update_modified_time()
+        return True
+
+    def _handle_version(self) -> str:
+        """Return the version id of the arbor table version every read scans."""
+        handle = self._handle
+        assert isinstance(handle, SpiralDBArborTable)  # an arbor source's handle
+        return handle.version
+
+    def _check_arbor_table(self, table: SpiralDBArborTable) -> bool:
+        """Pin the arbor table's newer version: ``_check_table`` for an arbor table.
+
+        An arbor version is an id, not a time: any other version than the pinned one
+        is the table's newer version (the head of ``main`` moves forward only).
+
+        Args:
+            table: The table as looked up now, already checked to be this source's.
+
+        Raises:
+            ValueError: If its columns changed.
+            InputValidationError: If the table now has a reserved column name.
+        """
+        raw_schema = table.arrow_schema()
+        require_source_column_names(raw_schema.names)
+        schema = arrow_utils.drop_system_columns(raw_schema.empty_table()).schema
+        if not schema.equals(self._found_schema, check_metadata=True):
+            raise ValueError(
+                f"SpiralDB table {self._qualified!r}: "
+                f"{_schema_difference(schema, self._found_schema)}. Build the "
+                "source again to read it as it is now."
+            )
+        if table.version == self._handle_version():
+            return False
+        self._handle = table
         self._update_modified_time()
         return True
 
@@ -1418,7 +1616,7 @@ class SpiralDBTableSource(RootSource):
 
     def _read_batches(
         self,
-        table: SpiralDBTable,
+        table: SpiralDBTableReaderProtocol,
         *,
         asof: int | None,
         limit: int | None,
@@ -1496,7 +1694,11 @@ class SpiralDBTableSource(RootSource):
                     self._scanned_schema.metadata,
                 ),
             )
-        version = table.version_at(asof) if references else None
+        version = (
+            table.version_at(asof)
+            if references and isinstance(table, SpiralDBTable)
+            else None
+        )
         read_columns = (
             expected_schema.names
             if table_columns is not None
@@ -1809,7 +2011,7 @@ class SpiralDBTableSource(RootSource):
         return _Head(rows, True, total, True, bound)
 
     def _bounded_count(
-        self, shown: int, table: SpiralDBTable, *, asof: int | None
+        self, shown: int, table: SpiralDBTableReaderProtocol, *, asof: int | None
     ) -> tuple[int, int | None]:
         """Return the unrestricted preview's count bound and any known total.
 
@@ -1930,10 +2132,16 @@ class SpiralDBTableSource(RootSource):
         The table is saved by its name and by SpiralDB's table id; ``from_config``
         checks that the name still leads to that table. A version pinned by the
         source itself is not saved: a loaded source reads the table's then-current
-        version. An ``asof`` the user gave is saved.
+        version. An ``asof`` the user gave is saved. A source over an arbor table
+        saves ``backend: "arbor"`` (decision ARBOR-Q6) and no dataset; a keyed source
+        saves no ``backend``.
         """
+        backend: dict[str, Any] = (
+            {} if self._backend == "keyed" else {"backend": "arbor"}
+        )
         return {
             "source_type": self.SOURCE_KIND,
+            **backend,
             "project_id": self._project_id,
             "dataset": self._dataset,
             "overrides": None if self._overrides is None else dict(self._overrides),
@@ -1976,7 +2184,7 @@ class SpiralDBTableSource(RootSource):
             lambda name: cls(
                 project_id=config["project_id"],
                 table_name=config["table_name"],
-                dataset=config.get("dataset", "default"),
+                dataset=config.get("dataset"),
                 tag_columns=config.get("tag_columns"),
                 tag_only_columns=saved_tag_only_columns(config),
                 where=Condition.from_config(config.get("where") or {}),
@@ -1990,6 +2198,7 @@ class SpiralDBTableSource(RootSource):
                 label=config.get("label"),
                 data_context=config.get("data_context"),
                 overrides=config.get("overrides"),
+                backend=config.get("backend", "keyed"),
             ),
         )
         saved_id = config.get("table_id")

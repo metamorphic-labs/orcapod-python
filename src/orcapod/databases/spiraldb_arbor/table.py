@@ -12,6 +12,7 @@ append order; nothing here sorts.
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Iterator, Sequence
 from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING, Any, Protocol
@@ -52,6 +53,15 @@ class ArborServiceCalls(Protocol):
     def service_call(self, doing: str, table_name: str) -> AbstractContextManager[None]:
         """Note on a failing SDK call what was being done, and to which table."""
         ...
+
+
+def _require_no_asof(asof: int | None) -> None:
+    """Refuse a version other than the handle's own (decision ARBOR-Q4)."""
+    if asof is not None:
+        raise ValueError(
+            "an arbor table handle reads the version it was looked up at; asof is not "
+            f"offered for arbor tables, got {asof!r}"
+        )
 
 
 class SpiralDBArborTable:
@@ -96,6 +106,22 @@ class SpiralDBArborTable:
         """The id of the exact version this handle reads."""
         return str(self._table.version_id)
 
+    @property
+    def key_columns(self) -> list[str]:
+        """An arbor table has no primary key: always empty."""
+        return []
+
+    def with_connector(self, connector: ArborServiceCalls) -> SpiralDBArborTable:
+        """Return this version read through ``connector``, which shares its SDK client.
+
+        Args:
+            connector: The connector the new handle reports its calls through.
+        """
+        duplicate = copy.copy(self)
+        duplicate._connector = connector
+        duplicate._counts = self._counts  # a version's counts never change
+        return duplicate
+
     def stored_schema(self) -> pa.Schema:
         """Return the version's columns as SpiralDB stores them, without metadata."""
         return self._stored
@@ -109,6 +135,7 @@ class SpiralDBArborTable:
         *,
         where: Condition | None = None,
         limit: int | None = None,
+        asof: int | None = None,
         columns: Sequence[str] | None = None,
     ) -> Iterator[pa.RecordBatch]:
         """Yield the version's rows that meet ``where``, presented, in stored order.
@@ -116,17 +143,19 @@ class SpiralDBArborTable:
         Args:
             where: Equalities, memberships and ranges of columns, all of which must hold.
             limit: Read at most this many matching rows, the first in stored order.
+            asof: Must be ``None``: the handle reads its own version only.
             columns: The columns to read, each batch holding them in the version's
                 order; ``None`` reads every column. The columns of ``where`` are scanned
                 too and removed after any comparison made here.
 
         Raises:
-            ValueError: If ``where`` holds anything else, or a range of a column whose
-                type takes none.
+            ValueError: If ``asof`` is given, ``where`` holds anything else, or a range
+                of a column whose type takes none.
             TypeError: If a literal does not fit its stored type exactly, or a membership
                 holds NaN or negative zero.
             SpiralDBArborSchemaError: If a batch's columns are not the version's.
         """
+        _require_no_asof(asof)
         stored = self._stored
         terms = scan_terms(where, stored)
         predicates: list[Any] = []  # pyright: ignore[reportExplicitAny]  # SDK expressions
@@ -220,17 +249,22 @@ class SpiralDBArborTable:
         finally:
             reader.close()
 
-    def count_rows(self, *, at_most: int | None = None) -> int:
+    def count_rows(self, *, asof: int | None = None, at_most: int | None = None) -> int:
         """Count the version's rows with a scan of its first column.
 
         A count is remembered by the handle: the version never changes.
 
         Args:
+            asof: Must be ``None``: the handle reads its own version only.
             at_most: Stop at this many rows; ``None`` counts them all.
 
         Returns:
             The number of rows, or ``at_most`` when there are at least that many.
+
+        Raises:
+            ValueError: If ``asof`` is given.
         """
+        _require_no_asof(asof)
         if (known := self._counts.get(None)) is not None:
             return known if at_most is None else min(known, at_most)
         if at_most is not None and (bounded := self._counts.get(at_most)) is not None:

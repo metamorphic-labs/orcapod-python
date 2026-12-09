@@ -3,7 +3,8 @@
 Both ``spiraldb_keyed.connector.SpiralDBTable`` (keyed tables) and
 ``spiraldb_arbor.table.SpiralDBArborTable`` (arbor tables) satisfy it. How a version is named
 and chosen differs between the two (a keyed version is a microsecond timestamp, an arbor
-version an id), so it is not part of this protocol.
+version an id): ``asof`` names a keyed version, and an arbor handle, which reads the version
+it was looked up at, takes ``None`` only.
 """
 
 from collections.abc import Iterator, Sequence
@@ -23,6 +24,11 @@ class SpiralDBTableReaderProtocol(Protocol):
         another."""
         ...
 
+    @property
+    def key_columns(self) -> list[str]:
+        """The primary-key columns in declaration order; empty when the table has none."""
+        ...
+
     def arrow_schema(self) -> pa.Schema:
         """The schema of the batches ``scan_batches`` yields."""
         ...
@@ -32,11 +38,12 @@ class SpiralDBTableReaderProtocol(Protocol):
         *,
         where: Condition | None = None,
         limit: int | None = None,
+        asof: int | None = None,
         columns: Sequence[str] | None = None,
     ) -> Iterator[pa.RecordBatch]:
         """Yield the rows that meet ``where``, at most ``limit`` of them, with ``columns``."""
         ...
 
-    def count_rows(self, *, at_most: int | None = None) -> int:
+    def count_rows(self, *, asof: int | None = None, at_most: int | None = None) -> int:
         """Count the rows, stopping at ``at_most``."""
         ...

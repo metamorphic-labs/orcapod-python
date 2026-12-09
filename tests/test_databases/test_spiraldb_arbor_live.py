@@ -166,3 +166,41 @@ def test_a_handle_keeps_its_version_and_a_new_lookup_sees_the_next(
 def test_a_missing_table_is_named(connector: SpiralDBArborConnector) -> None:
     with pytest.raises(SpiralDBArborTableNotFoundError):
         connector.lookup_table(f"orcapod_arbor_test_missing_{uuid.uuid4().hex}")
+
+
+def test_a_source_reads_restricts_and_follows_new_versions(
+    create: Create,
+    sdk_project: Any,  # pyright: ignore[reportExplicitAny]
+) -> None:
+    from orcapod.sources import SpiralDBTableSource
+
+    name = create(_rows())
+    with SpiralDBTableSource(
+        _PROJECT,
+        name,
+        backend="arbor",
+        record_id_columns=["unit", "trial"],
+        tag_only_columns=True,
+    ) as source:
+        assert source.source_id == (
+            f"spiraldb_table_v1:{_PROJECT}/{name}@{source.table_id}"
+        )
+        assert source.as_table().column("unit").to_pylist() == ["u2", "u1", "u2", "u1"]
+        restricted = source.where(unit="u1")
+        try:
+            assert restricted.as_table().column("trial").to_pylist() == [1, 2]
+        finally:
+            restricted.close()
+        assert source.check_for_new_data() is False
+        head = sdk_project.branch("main")
+        commit = head.commit("orcapod test: append")
+        more = (
+            _rows()
+            .slice(0, 1)
+            .set_column(1, pa.field("trial", pa.int64(), nullable=False), pa.array([9]))
+        )
+        commit.update_table(head.table(name).append(more))
+        commit.publish()
+        assert source.as_table().num_rows == 4
+        assert source.check_for_new_data() is True
+        assert source.as_table().num_rows == 5

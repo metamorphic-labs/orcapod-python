@@ -73,6 +73,10 @@ is a later developer decision.
 
 ## Decisions stage 1 needs (proposals; identity questions go to the developer)
 
+**Decided 2026-12-09:** every proposal below was approved as written (Q1, Q6 and Q7 by the
+coordinator; Q2 to Q5 and Q8 by the developer). Stage 1 reads plain arbor tables; catalog
+reading is stage 1b.
+
 1. **Argument shape.** Proposal: `SpiralDBTableSource(project_id, table_name, backend="arbor")`,
    default `"keyed"`; with `"arbor"`, `dataset` is refused (arbor has none). Alternative: a
    connector object argument. The kind stays `spiraldb_table` either way.

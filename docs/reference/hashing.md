@@ -207,7 +207,7 @@ IDs and adds a positional-policy marker to its content identity.
 | `SQLiteTableSource` | `sqlite_table_v1` | `sqlite_table_v1:<db path as passed>:main.<table>` (SQLite names a table `<schema>.<table>`; the main database's schema is `main`) |
 | `PostgreSQLTableSource` | `postgresql_table_v1` | `postgresql_table_v1:<host>:<port>/<database>.<schema>.<table>` (the server the connection reached, then the three-part name, from `current_database()` and `current_schema()`; see below) |
 | `DBTableSource` (any other connector) | `db_table_v1` | none: `source_id` is required. The connector protocol exposes no database address, and the table name alone does not say which database the table is in (developer decision, November 16, 2026) |
-| `SpiralDBTableSource` | `spiraldb_table_v1` | `spiraldb_table_v1:<project>.<dataset>.<table>@<table id>` (Spiral's own table identifier, then SpiralDB's table id; `SPIRALDB_SOURCE_ID_HAS_TABLE_ID`) |
+| `SpiralDBTableSource` | `spiraldb_table_v1` | `spiraldb_table_v1:<project>.<dataset>.<table>@<table id>` (Spiral's own table identifier, then SpiralDB's table id; `SPIRALDB_SOURCE_ID_HAS_TABLE_ID`); an arbor table (`backend="arbor"`, provisional): `spiraldb_table_v1:<project>/<table>@<table id>` |
 | `PollingSource` | `polling_source_v1` | `polling_source_v1:semantic_v1:<hex>` of `impl.identity()` (never its `repr`). Provisional (ITL-1314): not frozen with data context v1, and no golden value pins it |
 | `CachedSource` | none of its own | the wrapped source's id |
 | `SourceProxy` (a saved source that cannot be rebuilt) | none of its own | the saved id, rebuilt from the saved kind, version and name |

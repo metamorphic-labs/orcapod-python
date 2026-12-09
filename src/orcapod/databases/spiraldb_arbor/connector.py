@@ -162,6 +162,13 @@ class SpiralDBArborConnector:
                 ) from None
         return SpiralDBArborTable(self, table, table_name)
 
+    def share_client(self) -> SpiralDBArborConnector:
+        """Return an independently closable connector of the same project and client."""
+        self._require_open()
+        return SpiralDBArborConnector(
+            self._project_id, prefix=self._prefix, overrides=self._overrides
+        )
+
     def to_config(self) -> dict[str, Any]:  # pyright: ignore[reportExplicitAny]  # a JSON object
         """Return what rebuilds this connector: no credential, the service address only
         if one was given."""
