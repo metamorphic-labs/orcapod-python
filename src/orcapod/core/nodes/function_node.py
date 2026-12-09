@@ -1843,8 +1843,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
     def _record_committed_run(self) -> None:
         """Select the completed full run for subsequent stored reads."""
         if self._descriptor and self._function_pod is not None:
-            self._committed_run = (self.content_hash(), self._versioned_pipeline_path)
-            self._expected_row_count = None
+            with self._identity_lock:
+                previous_hash = self._stored_run_content_hash
+                run_hash = self.content_hash()
+                self._committed_run = (run_hash, self._versioned_pipeline_path)
+                self._expected_row_count = None
+                if run_hash != previous_hash:
+                    self._invalidate_identity_chains()
 
     def __init__(
         self,
@@ -2599,12 +2604,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
     ) -> None:
         """Load the stored entries of inputs with a valid instance ID."""
         entries = [eid for _, _, eid in inputs if isinstance(eid, bytes)]
-        if entries and self._saved_view_hash is not None:
-            self._cached_output_datas.update(
-                self._load_cached_entries(entries, saved_run=True)
-            )
-        else:
-            _ = self.get_cached_results(instance_ids=entries)
+        _ = self.get_cached_results(instance_ids=entries)
 
     def _execute_stored_results(
         self,
@@ -2642,7 +2642,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         try:
             if self.load_status == LoadStatus.UNAVAILABLE:
                 raise self._no_database_error()
-            self._refresh_stored_tables(saved_run=True)
+            self._refresh_stored_tables()
             require_same_data_context(
                 input_stream.data_context_key, self._stored_data_context_key
             )
@@ -2695,7 +2695,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         try:
             if self.load_status == LoadStatus.UNAVAILABLE:
                 raise self._no_database_error()
-            self._refresh_stored_tables(saved_run=True)
+            self._refresh_stored_tables()
             require_same_data_context(
                 self._input_stream.data_context_key, self._stored_data_context_key
             )
@@ -5513,8 +5513,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
     def _load_cached_entries(
         self,
         instance_ids: list[bytes] | None = None,
-        *,
-        saved_run: bool = False,
     ) -> "dict[bytes, tuple[TagProtocol, DataProtocol]]":
         """DB loader: fetch ``(tag, data)`` pairs from the pipeline and result databases.
 
@@ -5534,16 +5532,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         Args:
             instance_ids: If provided, load only these specific instance ids.
                 If ``None``, load all records for this node.
-            saved_run: Read the saved run if the restored node has yet to compute.
 
         Returns:
             dict mapping instance_id → ``(tag, data)``. Empty dict when either
             database is absent, either DB fetch returns ``None``, or no rows
             match after joining.
         """
-        fetched = self._fetch_joined_records(
-            instance_ids=instance_ids, saved_run=saved_run
-        )
+        fetched = self._fetch_joined_records(instance_ids=instance_ids)
         if fetched is None:
             return {}
         if fetched.table.num_rows == 0 and not fetched.empty_data_tokens:
