@@ -130,10 +130,9 @@ print(loaded.nodes["minutes"].as_table().num_rows)
 # 8
 ```
 
-A loaded job is for **looking at results**. It holds the names of your functions without their
-code, so it cannot compute anything: `loaded.run()` raises `RuntimeError`.
-`loaded.run(load_only=True)` fills its nodes with the results already in the database and
-computes nothing. To compute, run the script that defines the pipeline. More in
+A full load imports the saved functions and rebuilds their pods. `loaded.run()` computes
+missing results where the function is available. `loaded.run(load_only=True)` fills its nodes
+with the results already in the database and skips inputs with no stored result. More in
 [Pipelines and jobs](../concepts/pipeline-job.md).
 
 ## Further topics

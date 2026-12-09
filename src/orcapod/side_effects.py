@@ -150,7 +150,8 @@ class SideEffectPodStream(StreamBase):
         super().__init__(**kwargs)
 
     @property
-    def producer(self) -> SideEffectPod:  # type: ignore[override]
+    @override
+    def producer(self) -> SideEffectPod:
         return self._pod
 
     @property
@@ -974,7 +975,8 @@ class SideEffectNode(StreamBase):
     # ------------------------------------------------------------------
 
     @property
-    def producer(self) -> SideEffectPod | None:  # type: ignore[override]
+    @override
+    def producer(self) -> SideEffectPod | None:
         """The node's pod; ``None`` for a node loaded from a saved file (ITL-1094)."""
         return self._pod
 
