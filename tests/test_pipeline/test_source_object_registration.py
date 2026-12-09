@@ -311,7 +311,7 @@ def test_load_refuses_a_saved_custom_system_tag(tmp_path: Path) -> None:
 
 
 def test_itl_1554_loading_shared_slots_feeding_the_same_pod(tmp_path: Path) -> None:
-    """Record the existing read-only DAG failure for this shared-source topology."""
+    """Refuse to run a shared-source topology whose steps have the same identity."""
     db = InMemoryArrowDatabase()
     with PipelineJob(database=db) as job:
         for slot in ("a", "b"):
@@ -321,12 +321,12 @@ def test_itl_1554_loading_shared_slots_feeding_the_same_pod(tmp_path: Path) -> N
     path = tmp_path / "job.json"
     job.save(path)
 
-    with pytest.raises(NotImplementedError, match="StreamBase.identity_structure"):
-        PipelineJob.load(path, database=db)
-    with pytest.raises(
-        ValueError, match="Steps 'total_a' and 'total_b' have the same identity"
-    ):
-        job.run()
+    loaded = PipelineJob.load(path, database=db)
+    for candidate in (job, loaded):
+        with pytest.raises(
+            ValueError, match="Steps 'total_a' and 'total_b' have the same identity"
+        ):
+            candidate.run()
 
 
 @pytest.mark.parametrize("kind", ["equal", "different", "csv"])

@@ -343,8 +343,7 @@ def _extend(
     if reverse:
         slots = dict(reversed(tuple(slots.items())))
     assert set(view.unbound_sources) == slots.keys()
-    with pytest.raises(RuntimeError, match="cannot execute a loaded job"):
-        view.run()
+    assert not view.is_runnable("combined")
     with view:
         with pytest.raises(InconsistentSourceError, match="saved source bindings"):
             _ = view.left.map_data(reading="missing", label="missing")
@@ -356,6 +355,7 @@ def _extend(
         ):
             _ = view.left.map_data(reading="wrong", label="wrong")
     view.bind(sources=slots)
+    assert view.is_runnable("combined")
 
     with PipelineJob("foreign", database):
         with pytest.raises(InconsistentSourceError, match="outside this job"):

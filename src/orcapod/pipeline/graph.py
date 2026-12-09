@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import copy
 import logging
+import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import orcapod
 from orcapod.config import config_for_save, validate_descriptor_config
+from orcapod.errors import FunctionRestorationWarning
 from orcapod.contexts import resolve_saved_context
 from orcapod.core.nodes import (
     FunctionNode,
@@ -22,6 +24,7 @@ from orcapod.pipeline.graph_keys import legacy_graph_key, defined_node_hash
 from orcapod.protocols import core_protocols as cp
 from orcapod.utils.lazy_module import LazyModule
 from orcapod.utils.schema_utils import ReservedColumnNameError
+from orcapod.utils.warning_utils import outside_orcapod_stacklevel
 
 if TYPE_CHECKING:
     import networkx as nx
@@ -322,8 +325,8 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
     def load(cls, path: str | Path) -> "Pipeline":
         """Deserialize a pure pipeline blueprint from a JSON file.
 
-        Reconstructs topology and SourceNode declarations. The loaded
-        pipeline is topology-only — to run it, use
+        Reconstructs topology, source declarations, and available function and
+        operator pods. To run the blueprint with its source slots bound, use
         ``PipelineJob.from_pipeline(pipeline, sources=..., database=...)``.
 
         Args:
@@ -339,8 +342,8 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
         return cls._load(path)
 
     @classmethod
-    def _load(cls, path: str | Path, *, restore_operators: bool = True) -> "Pipeline":
-        """Restore the blueprint, optionally keeping operators as saved descriptors."""
+    def _load(cls, path: str | Path, *, restore_code: bool = True) -> "Pipeline":
+        """Restore the blueprint, optionally keeping computations as descriptors."""
         import json as _json
         from orcapod.pipeline.serialization import (
             FALL_THROUGH_TAGS_KEY,
@@ -351,7 +354,9 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
             require_nullability_records,
             arrow_schema_from_texts,
             deserialize_schema,
+            resolve_saved_function_pod,
             saved_fall_through_tags,
+            saved_function_name,
         )
         from orcapod.core.nodes import FunctionNode, OperatorNode
         from orcapod.core.nodes.source_node import SourceNode as SourceNodeClass
@@ -516,11 +521,29 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
             elif node_type in ("function", "side_effect_function"):
                 up_hashes = upstream_map.get(node_hash, [])
                 upstream_node = reconstructed.get(up_hashes[0]) if up_hashes else None
+                if restore_code:
+                    try:
+                        pod = resolve_saved_function_pod(descriptor)
+                        reconstructed[node_hash] = FunctionNode.from_descriptor(
+                            descriptor, pod, upstream_node, databases={}
+                        )
+                        continue
+                    except Warning:
+                        raise
+                    except Exception as exc:
+                        warnings.warn(
+                            f"Function node {descriptor.get('label')!r} is read-only: "
+                            f"could not restore function {saved_function_name(descriptor)!r} "
+                            f"({exc}).",
+                            FunctionRestorationWarning,
+                            stacklevel=outside_orcapod_stacklevel(),
+                        )
                 node = FunctionNode.from_descriptor(
                     descriptor,
                     function_pod=None,
                     input_stream=upstream_node,
                     databases={},
+                    function_unavailable=restore_code,
                 )
                 reconstructed[node_hash] = node
 
@@ -541,7 +564,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                 # are consistent with all other deserialization paths.
                 operator = None
                 op_config = descriptor.get("operator_config")
-                if op_config and restore_operators:
+                if op_config and restore_code:
                     try:
                         from orcapod.pipeline.serialization import (
                             resolve_operator_from_config,
