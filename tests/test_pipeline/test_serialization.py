@@ -10,6 +10,7 @@ import pyarrow as pa
 import pytest
 
 import orcapod
+import orcapod.contexts
 from orcapod.config import DEFAULT_CONFIG, DisplayConfig, HashingConfig, OrcapodConfig
 from orcapod.contexts import create_registry
 from orcapod.core.nodes import SourceNode
@@ -91,18 +92,19 @@ def test_save_rejects_mismatched_structural_storage(tmp_path, placement: str) ->
     assert not path.exists()
 
 
-@pytest.mark.parametrize("difference", ["nested_logical_identifier", "list_item_name"])
-def test_save_rejects_unregistered_structural_storage(
-    tmp_path, difference: str
-) -> None:
-    """A source slot cannot save storage hidden by an unregistered identifier."""
+@pytest.fixture
+def details_storage(monkeypatch):
+    """Return a registered structural type's writer context and storage field."""
 
     @orcapod.dataclass
     class Details:
         values: list[int]
         text: str
 
-    writer_converter = create_registry().get_context().type_converter
+    registry = create_registry()
+    monkeypatch.setattr(orcapod.contexts, "_registry", registry)
+    writer_context = registry.get_context()
+    writer_converter = writer_context.type_converter
     assert isinstance(writer_converter, UniversalTypeConverter)
     writer_converter.register_python_class(Details)
     extension = writer_converter.python_type_to_arrow_type(Details)
@@ -110,47 +112,106 @@ def test_save_rejects_unregistered_structural_storage(
         extension.storage_type, pa.StructType
     )
     identifier = arrow_type_identifier(extension)
-    values = extension.storage_type.field("values")
-    text = extension.storage_type.field("text")
-    if difference == "nested_logical_identifier":
-        path_type = writer_converter.python_type_to_arrow_type(Path)
-        assert isinstance(path_type, pa.ExtensionType)
-        path_identifier = arrow_type_identifier(path_type)
-        text = text.with_metadata(
-            {
-                b"ARROW:extension:name": path_identifier.name.encode("utf-8"),
-                b"ARROW:extension:metadata": path_identifier.metadata,
-            }
-        )
-    else:
-        list_type = values.type
-        assert isinstance(list_type, pa.LargeListType)
-        values = values.with_type(
-            pa.large_list(list_type.value_field.with_name("element"))
-        )
     details = pa.field(
         "details",
-        pa.struct([values, text]),
+        extension.storage_type,
         metadata={
             b"ARROW:extension:name": identifier.name.encode("utf-8"),
             b"ARROW:extension:metadata": identifier.metadata,
         },
     )
+    return writer_context, details
+
+
+def _change_details_storage(details, converter, difference):
+    """Change a field inside the storage described by the Details identifier."""
+    values = details.type.field("values")
+    text = details.type.field("text")
+    if difference == "nested_logical_identifier":
+        path_type = converter.python_type_to_arrow_type(Path)
+        assert isinstance(path_type, pa.ExtensionType)
+        identifier = arrow_type_identifier(path_type)
+        text = text.with_metadata(
+            {
+                b"ARROW:extension:name": identifier.name.encode("utf-8"),
+                b"ARROW:extension:metadata": identifier.metadata,
+            }
+        )
+    elif difference == "list_item_name":
+        list_type = values.type
+        assert isinstance(list_type, pa.LargeListType)
+        values = values.with_type(
+            pa.large_list(list_type.value_field.with_name("element"))
+        )
+    elif difference == "ordinary_metadata":
+        text = text.with_metadata({b"description": b"example"})
+    return details.with_type(pa.struct([values, text]))
+
+
+def _pipeline_with_details(context, details):
+    """Build a pipeline with the Details storage nested in its source slot."""
     source = SourceNode(
         "source",
         pa.schema([pa.field("site", pa.int64()), pa.field("trial", pa.int64())]),
         pa.schema(
             [pa.field("count", pa.int64()), pa.field("outer", pa.struct([details]))]
         ),
-        data_context=create_registry().get_context(),
+        data_context=context,
     )
     with Pipeline(name="structural_storage") as pipeline:
         MapColumns({"site": "location", "count": "total"})(source)
+    return pipeline
 
+
+@pytest.mark.parametrize("difference", ["nested_logical_identifier", "list_item_name"])
+def test_save_rejects_unregistered_structural_storage(
+    tmp_path, details_storage, difference: str
+) -> None:
+    """A source slot cannot save storage hidden by an unregistered identifier."""
+    writer_context, details = details_storage
+    details = _change_details_storage(
+        details, writer_context.type_converter, difference
+    )
+    pipeline = _pipeline_with_details(create_registry().get_context(), details)
     path = tmp_path / "pipeline.json"
     with pytest.raises(ValueError, match="column 'outer'.*Unregistered extension type"):
         pipeline.save(path)
     assert not path.exists()
+
+
+def test_save_rejects_registered_structural_storage_with_nested_identifier(
+    tmp_path, details_storage
+) -> None:
+    """Saving must preserve logical annotations hidden by a registered identifier."""
+    writer_context, details = details_storage
+    details = _change_details_storage(
+        details, writer_context.type_converter, "nested_logical_identifier"
+    )
+    pipeline = _pipeline_with_details(writer_context, details)
+    path = tmp_path / "pipeline.json"
+    with pytest.raises(ValueError, match="column 'outer': its Arrow storage"):
+        pipeline.save(path)
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("difference", ["list_item_name", "ordinary_metadata"])
+def test_save_preserves_registered_structural_storage_hash(
+    tmp_path, details_storage, difference: str
+) -> None:
+    """Unchanged storage and hash-neutral differences save to the same bytes."""
+    writer_context, details = details_storage
+    changed = _change_details_storage(
+        details, writer_context.type_converter, difference
+    )
+    assert writer_context.arrow_hasher.hash_schema(pa.schema([details])) == (
+        writer_context.arrow_hasher.hash_schema(pa.schema([changed]))
+    )
+
+    original = tmp_path / "original.json"
+    modified = tmp_path / "modified.json"
+    _pipeline_with_details(writer_context, details).save(original)
+    _pipeline_with_details(writer_context, changed).save(modified)
+    assert modified.read_bytes() == original.read_bytes()
 
 
 @pytest.fixture

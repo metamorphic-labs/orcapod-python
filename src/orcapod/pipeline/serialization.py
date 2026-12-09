@@ -13,6 +13,8 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
 from orcapod.logical_types.canonical_form import (
+    EXTENSION_METADATA_KEY,
+    EXTENSION_NAME_KEY,
     declaration_form_field,
     declaration_form_schema,
     storage_form_field,
@@ -1460,6 +1462,19 @@ def arrow_type_texts(
     return texts
 
 
+def _same_extension_annotations(left: "pa.Field[Any]", right: "pa.Field[Any]") -> bool:
+    """Compare only the extension annotations of structurally equal storage fields."""
+    left_metadata = left.metadata or {}
+    right_metadata = right.metadata or {}
+    return all(
+        left_metadata.get(key) == right_metadata.get(key)
+        for key in (EXTENSION_NAME_KEY, EXTENSION_METADATA_KEY)
+    ) and all(
+        _same_extension_annotations(left.type.field(i), right.type.field(i))
+        for i in range(left.type.num_fields)
+    )
+
+
 def _require_text_reads_back(
     field: "pa.Field[Any]", text: str, type_converter: Any | None
 ) -> None:
@@ -1469,7 +1484,7 @@ def _require_text_reads_back(
     on PR 454): the text is read (``parse_arrow_type_string``) and written again, and
     must come back the same. Structural identifiers must already be registered
     in the writer's context. Logical identifiers omit the physical storage type,
-    so compare the storage separately to catch a mismatch at any depth. Checked
+    so compare the storage and its extension annotations at every depth. Checked
     before anything is written: ``Pipeline.save`` and ``PipelineJob.save`` raise,
     and the caller names the node.
 
@@ -1501,13 +1516,16 @@ def _require_text_reads_back(
             f"column {field.name!r}: its saved type text {text!r} reads back as {back!r}, "
             "another type; it is not saved"
         )
-    restored_storage = storage_form_field(field.with_type(parsed)).type
-    if normalize_to_large_types(field.type, keep_null=True) != normalize_to_large_types(
-        restored_storage, keep_null=True
+    restored = storage_form_field(field.with_type(parsed))
+    original_type = normalize_to_large_types(field.type, keep_null=True)
+    restored_type = normalize_to_large_types(restored.type, keep_null=True)
+    # Arrow's type equality keeps hash-neutral list item renames compatible.
+    if original_type != restored_type or not _same_extension_annotations(
+        field.with_type(original_type), restored.with_type(restored_type)
     ):
         raise ValueError(
-            f"column {field.name!r}: its Arrow storage type {field.type} would read "
-            f"back as {restored_storage}; it is not saved"
+            f"column {field.name!r}: its Arrow storage type or extension annotations "
+            f"would change on load ({field.type} to {restored.type}); it is not saved"
         )
 
 
