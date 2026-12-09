@@ -27,6 +27,8 @@ from orcapod import (
     SourceOnlyPipelineJob,
     function_pod,
 )
+from orcapod.core.nodes.function_node import FunctionJobNode
+from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.databases import (
     ConnectorArrowDatabase,
     DeltaTableDatabase,
@@ -35,7 +37,7 @@ from orcapod.databases import (
     SQLiteConnector,
 )
 from orcapod.errors import SpiralDBWritePermissionError
-from orcapod.operators import SelectDataColumns
+from orcapod.operators import Join, SelectDataColumns
 from orcapod.pipeline.repository import PIPELINE_JSON_HASH_LABEL, _publication_hash
 from orcapod.pipeline.serialization import LoadStatus, reuse_repository_database
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
@@ -1804,6 +1806,83 @@ def test_republishing_a_loaded_job_retains_its_saved_source_binding(
     assert repository.publish(loaded).version == 2
 
 
+def test_published_join_preserves_identity_of_downstream_job(tmp_path: Path) -> None:
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    job = PipelineJob("daily", database=database)
+    with job:
+        sources: list[CSVSource] = []
+        for name, columns in (("left", "x,extra_left"), ("right", "y,extra_right")):
+            path = tmp_path / f"{name}.csv"
+            _ = path.write_text(f"group,trial,{columns}\na,1,3,5\n", encoding="utf-8")
+            sources.append(
+                CSVSource(
+                    path,
+                    tag_columns=("group", "trial"),
+                    tag_only_columns=True,
+                    source_id=name,
+                )
+            )
+        joined = Join()(*sources, label="joined")
+        _ = add_nullable.pod(joined, label="total")
+    assert job.run().ok
+    entry = repository.publish(job)
+    loaded = repository.load(entry.name, database=database)
+
+    def downstream_output(upstream: PipelineJob) -> OperatorJobNode:
+        total = cast(FunctionJobNode, upstream.nodes["total"])
+        job = PipelineJob("weekly")
+        with job:
+            _ = SelectDataColumns(("total",))(total.as_source(), label="projection")
+        return cast(OperatorJobNode, job.nodes["projection"])
+
+    live_output = downstream_output(job)
+    loaded_output = downstream_output(loaded)
+    assert loaded_output.node_hash() == live_output.node_hash()
+    assert loaded_output.content_hash() == live_output.content_hash()
+    with pytest.raises(
+        RuntimeError, match="publications do not include operator results"
+    ):
+        _ = cast(OperatorJobNode, loaded.nodes["joined"]).as_source()
+
+
+def test_read_only_publication_opens_only_the_requested_source(tmp_path: Path) -> None:
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    job = PipelineJob("daily", database=database)
+    with job:
+        for name, value in (("first", 3), ("second", 4)):
+            path = tmp_path / f"{name}.csv"
+            _ = path.write_text(f"id,x,y\n1,{value},5\n", encoding="utf-8")
+            source = CSVSource(
+                path, tag_columns="id", tag_only_columns=True, source_id=name
+            )
+            _ = add_nullable.pod(source, label=f"{name}_total")
+    assert job.run().ok
+    entry = repository.publish(job)
+    _ = (tmp_path / "first.csv").write_text("id,x,y\n1,3,5\n2,30,5\n", encoding="utf-8")
+    (tmp_path / "second.csv").unlink()
+
+    with patch.object(CSVSource, "from_config", wraps=CSVSource.from_config) as reopen:
+        view = repository.load(entry.name, database=database, read_only=True)
+        assert "configured sources open on access" in repr(view)
+        assert "reader configured from the saved source" in repr(view.nodes)
+        assert "first_total" in view.diagram().to_text()
+        assert view.nodes["first_total"].as_table()["total"].to_pylist() == [8]
+        assert view.nodes["second_total"].as_table()["total"].to_pylist() == [9]
+        reopen.assert_not_called()
+
+        first = view.nodes["first"]
+        assert first.as_table()["x"].to_pylist() == [3, 30]
+        assert view.nodes["first"] is first
+        assert reopen.call_count == 1
+        assert view.unavailable["second"] == "the source file is missing"
+        assert "second" not in view.nodes
+        assert list(view.nodes) == ["first", "first_total", "second_total"]
+        assert dict(view.unavailable) == {"second": "the source file is missing"}
+        assert reopen.call_count == 2
+
+
 def test_publication_isolates_a_source_with_new_reserved_columns(
     tmp_path: Path,
 ) -> None:
@@ -1816,7 +1895,11 @@ def test_publication_isolates_a_source_with_new_reserved_columns(
     job = PipelineJob("daily", database=database)
     with job:
         for name, path in (("broken", broken_path), ("healthy", healthy_path)):
-            source = CSVSource(path, tag_columns="id", source_id=name)
+            source = CSVSource(
+                path, tag_columns="id", tag_only_columns=True, source_id=name
+            )
+            tags, data = source.keys()
+            assert "id" in tags and "id" not in data
             _ = add_nullable.pod(source, label=f"{name}_total")
     assert job.run().ok
     entry = repository.publish(job)
@@ -1867,7 +1950,11 @@ def test_publication_missing_sqlite_source_leaves_no_file(
         connection.commit()
     database = InMemoryArrowDatabase()
     repository = PipelineRepository(database)
-    source = SQLiteTableSource(path, "samples", source_id="input")
+    source = SQLiteTableSource(
+        path, "samples", tag_only_columns=True, source_id="input"
+    )
+    tags, data = source.keys()
+    assert "id" in tags and "id" not in data
     job = PipelineJob("daily", database=database)
     with job:
         _ = add_nullable.pod(source, label="total")

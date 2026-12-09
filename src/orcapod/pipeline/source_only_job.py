@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from threading import RLock
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Never
+from typing import TYPE_CHECKING, Any, Never, final
 
 from typing_extensions import override
 
@@ -30,32 +31,65 @@ if TYPE_CHECKING:
     from orcapod.types.provenance import Highlight
 
 
+@final
 class _StoredSources(Mapping[str, "StreamProtocol"]):
     def __init__(
         self,
         sources: dict[str, StreamProtocol],
-        unavailable: Mapping[str, str],
+        unavailable: dict[str, str],
         kinds: dict[str, str],
+        loaders: dict[str, Callable[[], StreamProtocol | str]],
     ) -> None:
         self._sources = sources
         self._unavailable = unavailable
-        self._kinds: dict[str, str] = kinds
+        self._kinds = kinds
+        self._loaders = loaders
+        self._lock = RLock()
 
+    def _resolve(self, label: str) -> None:
+        """Open a pending slot once and remember its reader or failure reason."""
+        if label not in self._loaders:
+            return
+        with self._lock:
+            if (load := self._loaders.get(label)) is None:
+                return
+            opened = load()
+            if isinstance(opened, str):
+                self._unavailable[label] = opened
+            else:
+                self._sources[label] = opened
+            del self._loaders[label]
+
+    def unavailable_reason(self, label: str, *, resolve: bool = True) -> str | None:
+        """Look up a reason, optionally opening a pending reader to determine it."""
+        if resolve:
+            self._resolve(label)
+        return self._unavailable.get(label)
+
+    @property
+    def has_pending_readers(self) -> bool:
+        """Whether any configured source has yet to be opened."""
+        return bool(self._loaders)
+
+    @override
     def __getitem__(self, label: str) -> StreamProtocol:
-        if label in self._unavailable:
+        if (reason := self.unavailable_reason(label)) is not None:
             if self._kinds[label] == "source":
-                raise KeyError(
-                    f"Source slot {label!r} is unavailable: {self._unavailable[label]}"
-                )
-            raise KeyError(
-                f"Node {label!r} has no stored results: {self._unavailable[label]}"
-            )
+                raise KeyError(f"Source slot {label!r} is unavailable: {reason}")
+            raise KeyError(f"Node {label!r} has no stored results: {reason}")
         return self._sources[label]
 
+    @override
     def __iter__(self) -> Iterator[str]:
-        return iter(self._sources)
+        for label in self._kinds:
+            self._resolve(label)
+            if label in self._sources:
+                yield label
 
+    @override
     def __len__(self) -> int:
+        for label in self._kinds:
+            self._resolve(label)
         return len(self._sources)
 
     @override
@@ -66,6 +100,29 @@ class _StoredSources(Mapping[str, "StreamProtocol"]):
             state = _reader_access(kind, reason)
             lines.append(f"  {label!r} ({node_kind_text(kind)}) — {state}")
         return "\n".join(lines)
+
+
+@final
+class _UnavailableSources(Mapping[str, str]):
+    def __init__(self, readers: _StoredSources, labels: Iterable[str]) -> None:
+        self._readers = readers
+        self._labels = tuple(labels)
+
+    @override
+    def __getitem__(self, label: str) -> str:
+        if (reason := self._readers.unavailable_reason(label)) is None:
+            raise KeyError(label)
+        return reason
+
+    @override
+    def __iter__(self) -> Iterator[str]:
+        for label in self._labels:
+            if self._readers.unavailable_reason(label) is not None:
+                yield label
+
+    @override
+    def __len__(self) -> int:
+        return sum(1 for _ in self)
 
 
 def _reader_access(kind: str, reason: str | None) -> str:
@@ -84,7 +141,8 @@ class SourceOnlyPipelineJob:
         nodes: Read-only mapping of source slot names to rebuilt sources and result
             node labels to stored-result sources. If a slot name is also another
             node's label, use the source's graph label. Lookup of an unavailable
-            entry raises `KeyError` with the reason.
+            entry raises `KeyError` with the reason. Publications open each source
+            on lookup or when enumerating available entries.
         unavailable: Read-only mapping of excluded entries to their reasons.
     """
 
@@ -107,6 +165,7 @@ class SourceOnlyPipelineJob:
         source_details: Mapping[str, str],
         bound_sources: Mapping[str, StreamProtocol],
         source_failures: Mapping[str, str],
+        deferred_sources: Mapping[str, Callable[[], StreamProtocol | str]],
     ) -> SourceOnlyPipelineJob:
         """Build the view from descriptor-backed job nodes in saved order."""
         warn_provisional_use(
@@ -116,6 +175,7 @@ class SourceOnlyPipelineJob:
         )
         sources: dict[str, StreamProtocol] = {}
         unavailable: dict[str, str] = {}
+        loaders: dict[str, Callable[[], StreamProtocol | str]] = {}
         kinds: dict[str, str] = {}
         source_keys: dict[str, str] = {}
         schemas = {
@@ -138,6 +198,9 @@ class SourceOnlyPipelineJob:
                 if (source := bound_sources.get(node.name)) is not None:
                     sources[key] = source
                     continue
+                if (load := deferred_sources.get(node.name)) is not None:
+                    loaders[key] = load
+                    continue
                 reason = source_failures.get(node.name, "no source binding was saved")
             elif isinstance(node, (FunctionJobNode, OperatorJobNode)):
                 try:
@@ -158,12 +221,14 @@ class SourceOnlyPipelineJob:
                 reason = "this node type does not store output rows"
             unavailable[key] = reason
 
-        reasons = MappingProxyType(unavailable)
+        readers = _StoredSources(sources, unavailable, kinds, loaders)
         return cls(
             name,
             tuple(nodes),
-            _StoredSources(sources, reasons, kinds),
-            reasons,
+            readers,
+            _UnavailableSources(readers, kinds)
+            if loaders
+            else MappingProxyType(unavailable),
             dag,
             MappingProxyType(schemas),
             MappingProxyType(source_details),
@@ -173,18 +238,28 @@ class SourceOnlyPipelineJob:
     @override
     def __repr__(self) -> str:
         """Summarize the view and point to its inspection methods."""
-        count = len(self.nodes)
-        readers = "source" if count == 1 else "sources"
+        if isinstance(self.nodes, _StoredSources) and self.nodes.has_pending_readers:
+            summary = "configured sources open on access"
+        else:
+            count = len(self.nodes)
+            readers = "source" if count == 1 else "sources"
+            summary = (
+                f"{count} readable {readers}, {len(self.unavailable)} without a reader"
+            )
         return (
-            f"Read-only job {'.'.join(self.name)!r} (provisional) — "
-            f"{count} readable {readers}, {len(self.unavailable)} without a reader\n"
+            f"Read-only job {'.'.join(self.name)!r} (provisional) — {summary}\n"
             "  See .nodes for readers, .unavailable for reasons and .diagram() for the graph."
         )
 
     def _reader_fact(self, label: str) -> tuple[str, str]:
         """Describe access for the node with this graph label."""
         if (key := self._source_keys.get(label)) is not None:
-            return "source access", _reader_access("source", self.unavailable.get(key))
+            reason = (
+                self.nodes.unavailable_reason(key, resolve=False)
+                if isinstance(self.nodes, _StoredSources)
+                else self.unavailable.get(key)
+            )
+            return "source access", _reader_access("source", reason)
         return "stored results", stored_result_access(self.unavailable.get(label))
 
     def diagram(

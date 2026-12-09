@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pyarrow as pa
 import pyarrow.compute as pc
+from typing_extensions import override
 
 from orcapod import contexts
 from orcapod.core.base import isolating_identity_hashes
@@ -44,6 +45,7 @@ from orcapod.config import OrcapodConfig
 from orcapod.core.identity_chains import (
     pipeline_argument_group,
     require_builtin_operator_identity,
+    structural_argument_symmetry,
 )
 from orcapod.core.output_bindings import (
     capture_output_bindings,
@@ -132,6 +134,7 @@ def _stored_only_fields() -> "tuple[pa.Field[Any], pa.Field[Any]]":
 
 
 if TYPE_CHECKING:
+    from orcapod.protocols.core_protocols.pod import ArgumentGroup
     from orcapod.protocols.core_protocols.streams import (
         RecordBatchInput,
         RecordBatchOutput,
@@ -253,6 +256,7 @@ class OperatorNodeBase(StreamBase):
     # on a node rebuilt by ``OperatorJobNode.from_descriptor``. A class default, so
     # nodes built without ``__init__`` have it too.
     _saved_run_content_hash: str | None = None
+    _saved_identity_symmetry: ArgumentGroup | None = None
 
     def __init__(
         self,
@@ -345,9 +349,11 @@ class OperatorNodeBase(StreamBase):
         )
 
     def _identity_leaf(self, walk: IdentityWalkProtocol) -> None:
-        """Require the operator's grouping unless the saved unary form suffices."""
+        """Require live or saved grouping for a multi-input operator."""
         if self._operator is not None:
             require_builtin_operator_identity(self._operator)
+            return None
+        if self._saved_identity_symmetry is not None:
             return None
         from orcapod.core.operators import BUILTIN_OPERATOR_TYPES
 
@@ -372,6 +378,12 @@ class OperatorNodeBase(StreamBase):
             "Cannot compute operator identity chains because the saved form "
             "does not carry input symmetry yet and the operator is unavailable."
         )
+
+    @override
+    def _identity_symmetry(self, inputs: tuple[StreamProtocol, ...]) -> ArgumentGroup:
+        if self._saved_identity_symmetry is not None:
+            return self._saved_identity_symmetry
+        return super()._identity_symmetry(inputs)
 
     # ------------------------------------------------------------------
     # Read-only overrides (for deserialized nodes without live operator)
@@ -451,6 +463,7 @@ class OperatorNodeBase(StreamBase):
         refuse_restricted_operator_cache(self, self.cache_mode, streams=value)
         with self._identity_lock:
             self._input_streams = value
+            self._saved_identity_symmetry = None
             invalidate_output_lineage()
             self._invalidate_capture_keys()
             self._invalidate_identity_chains(names=True)
@@ -1288,6 +1301,17 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         node._cached_output_table = None
         node._loaded = True
         node._excluded_from_publication = excluded_from_publication
+        if (
+            excluded_from_publication
+            and operator is not None
+            and len(input_streams) > 1
+        ):
+            from orcapod.core.operators import BUILTIN_OPERATOR_TYPES
+
+            if type(operator) in BUILTIN_OPERATOR_TYPES:
+                node._saved_identity_symmetry = structural_argument_symmetry(
+                    operator, node._input_streams
+                )
 
         # DB persistence state
         node._pipeline_database = pipeline_db

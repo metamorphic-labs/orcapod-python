@@ -501,7 +501,7 @@ class PipelineRepository:
             name: Pipeline name as a string or tuple of name components.
             ver: Publication to load. Defaults to the latest version.
             read_only: Open the provisional view of configured sources and
-                stored function results.
+                stored function results. Configured sources open when requested.
                 Function results in a saved separate database require a live
                 handle, either an explicit ``result_database`` or a matching
                 keyed SpiralDB repository database.

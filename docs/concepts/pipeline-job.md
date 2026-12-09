@@ -837,9 +837,11 @@ Use `published_job.sources[slot_name]` for the configured source. Pass
 `read_only=True` with either the latest or a pinned version to read sources and
 function results together in `published_sources.nodes`. A publication holds each source's
 configuration exactly as its `to_config()` writes it, so source implementations must keep
-secrets and rows out of that configuration. The reader reopens the source under its own
-access and bypasses source caches. A source that cannot be rebuilt, such as an in-memory
-source, has a reason in `published_sources.unavailable`. Operators appear in the graph
+secrets and rows out of that configuration. The read-only view opens a source under the
+reader's own access and bypasses source caches when you look up its slot. Listing the
+available readers or unavailable entries checks every slot. Reading stored function
+results opens no configured sources. A source that cannot be rebuilt, such as an
+in-memory source, has a reason in `published_sources.unavailable`. Operators appear in the graph
 for lineage. Both repository load modes report their results as unavailable. To read
 function results from a saved
 separate result database, pass `result_database=` or load from a keyed SpiralDB

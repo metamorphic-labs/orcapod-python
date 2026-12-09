@@ -10,6 +10,7 @@ import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import partial
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
@@ -2602,36 +2603,17 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         sources: dict[str, cp.StreamProtocol] = {}
         saved_source_details: dict[str, str] = {}
         source_failures: dict[str, str] = {}
+        deferred_sources: dict[str, Callable[[], cp.StreamProtocol | str]] = {}
         unresolved_sources: dict[str, dict[str, Any]] = {}
         sources_by_config: dict[str, cp.StreamProtocol | None] = {}
-        saved_source_configs = data.get("bindings", {}).get("sources", {})
-        for spec_name, src_config in saved_source_configs.items():
-            # Every source states its plain tags (ITL-1019): a refusal is the file's
-            # error, not a source that could not be rebuilt.
-            try:
-                require_tag_only_columns(src_config)
-                # A tags_as_data source saved without its required source id is an
-                # invalid file, refused here; the best-effort rebuild below would
-                # leave the slot unbound instead (ITL-1313).
-                DerivedSource.require_saved_source_id(src_config)
-                if spec_name in slots:
-                    slot = slots[spec_name]
-                    check_source_config_binding(
-                        src_config, slot.tag_schema.keys(), slot.data_schema.keys()
-                    )
-                # A malformed entry of a source's own (a CSVSource's saved schema,
-                # ITL-1315) is the file's error: refused here, where the best-effort
-                # rebuild below would leave the slot unbound.
-                check_saved_source_config(src_config)
-                config = (
-                    uncached_source_config(src_config) if reader_view else src_config
-                )
-            except ValueError as exc:
-                raise ValueError(f"{path}: source {spec_name!r}: {exc}") from exc
-            if read_only and spec_name in slots:
-                saved_source_details[slots[spec_name].label] = (
-                    saved_source_display_class(config)
-                )
+
+        def rebuild_source(
+            spec_name: str,
+            config: dict[str, object],
+            *,
+            saved_config_to_warn: dict[str, object] | None = None,
+        ) -> tuple[cp.StreamProtocol | None, Exception | None]:
+            """Rebuild a slot under the reader's access and validate its live schema."""
             failure: Exception | None = None
             source: cp.StreamProtocol | None = None
             try:
@@ -2655,7 +2637,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 failure = exc
             # A failed rebuild can leave a source or a nested source unbound.
             # Check what the saved config uses regardless of what was rebuilt.
-            warn_saved_tags_as_data(src_config)
+            if saved_config_to_warn is not None:
+                warn_saved_tags_as_data(saved_config_to_warn)
             if failure is None and source is not None:
                 if (dependency := independent_source_dependency(source)) is not None:
                     raise binding_dependency_error(dependency, spec_name)
@@ -2667,12 +2650,63 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 except Exception as exc:
                     failure = exc
                 else:
-                    sources[spec_name] = source
-                    continue
-
-            unresolved_sources[spec_name] = src_config
+                    return source, None
             if isinstance(failure, Warning):
                 raise failure
+            return None, failure
+
+        def open_publication_source(
+            spec_name: str, config: dict[str, object]
+        ) -> cp.StreamProtocol | str:
+            """Resolve a requested reader and check it against already opened slots."""
+            source, failure = rebuild_source(spec_name, config)
+            if source is None:
+                return source_rebuild_failure_reason(config, failure)
+            require_consistent_sources(
+                (f"slot {name!r}", stream)
+                for name, stream in chain(sources.items(), ((spec_name, source),))
+            )
+            sources[spec_name] = source
+            return source
+
+        saved_source_configs = cast(
+            "dict[str, dict[str, object]]",
+            data.get("bindings", {}).get("sources", {}),
+        )
+        for spec_name, src_config in saved_source_configs.items():
+            # Malformed saved metadata is a file error even for a deferred reader.
+            try:
+                require_tag_only_columns(src_config)
+                DerivedSource.require_saved_source_id(src_config)
+                if spec_name in slots:
+                    slot = slots[spec_name]
+                    check_source_config_binding(
+                        src_config, slot.tag_schema.keys(), slot.data_schema.keys()
+                    )
+                check_saved_source_config(src_config)
+                config = (
+                    uncached_source_config(src_config) if reader_view else src_config
+                )
+            except ValueError as exc:
+                raise ValueError(f"{path}: source {spec_name!r}: {exc}") from exc
+            if read_only and spec_name in slots:
+                saved_source_details[slots[spec_name].label] = (
+                    saved_source_display_class(config)
+                )
+            if published and read_only:
+                warn_saved_tags_as_data(src_config)
+                deferred_sources[spec_name] = partial(
+                    open_publication_source, spec_name, config
+                )
+                continue
+
+            source, failure = rebuild_source(
+                spec_name, config, saved_config_to_warn=src_config
+            )
+            if source is not None:
+                sources[spec_name] = source
+                continue
+            unresolved_sources[spec_name] = src_config
             if reader_view:
                 reason = source_rebuild_failure_reason(config, failure)
                 if read_only:
@@ -3004,6 +3038,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 saved_source_details,
                 sources,
                 source_failures,
+                deferred_sources,
             )
 
         # Restore run metadata (run_block was already parsed earlier in this method)
