@@ -136,10 +136,25 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
             )
 
         import json as _json
+        from orcapod.pipeline.serialization import PIPELINE_FORMAT_VERSION
+
+        output = {
+            "orcapod_pipeline_version": PIPELINE_FORMAT_VERSION,
+            "orcapod_version": orcapod.__version__,
+            "pipeline": {"name": list(self._name)},
+            "nodes": self._saved_node_descriptors(),
+            "edges": [list(edge) for edge in self._capture_keyed_edges()],
+        }
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w") as f:
+            _json.dump(output, f, indent=2)
+
+    def _saved_node_descriptors(self) -> dict[str, dict[str, Any]]:
+        """Build the node definitions written by ``save()``."""
         from orcapod.pipeline.serialization import (
             FALL_THROUGH_TAGS_KEY,
             OPERATOR_INPUTS_KEY,
-            PIPELINE_FORMAT_VERSION,
             serialize_arrow_schemas,
             serialize_output_schema,
         )
@@ -179,7 +194,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                     if not stored:
                         raise
                     retained[key] = stored
-        nodes: dict[str, Any] = {}
+        nodes: dict[str, dict[str, Any]] = {}
         key_of = {id(node): key for key, node in node_map.items()}
         for content_hash_str, node in node_map.items():
             try:
@@ -308,18 +323,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
 
             nodes[content_hash_str] = descriptor
 
-        output: dict[str, Any] = {
-            "orcapod_pipeline_version": PIPELINE_FORMAT_VERSION,
-            "orcapod_version": orcapod.__version__,
-            "pipeline": {"name": list(self._name)},
-            "nodes": nodes,
-            "edges": [list(edge) for edge in self._capture_keyed_edges()],
-        }
-
-        path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "w") as f:
-            _json.dump(output, f, indent=2)
+        return nodes
 
     @classmethod
     def load(cls, path: str | Path) -> "Pipeline":

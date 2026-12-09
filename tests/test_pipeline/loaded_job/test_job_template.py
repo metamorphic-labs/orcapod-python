@@ -12,6 +12,8 @@ import pytest
 from orcapod import Pipeline, PipelineJob, function_pod
 from orcapod.core.nodes import SourceNode
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
+from orcapod.errors import InconsistentSourceError
+from orcapod.operators import SelectDataColumns
 from orcapod.sources import CSVSource
 from orcapod.types import Schema
 
@@ -294,6 +296,134 @@ def test_template_checks_all_source_slot_collisions_before_adding(
     assert job.nodes == {}
     job.compile()
     assert set(job.nodes) == {"left", "right", "old_left", "old_right"}
+
+
+@pytest.mark.parametrize(
+    "distinct_slots", [False, True], ids=["same-slot", "two-slots"]
+)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_template_refuses_equal_source_hashes_with_different_configs(
+    tmp_path: Path, distinct_slots: bool, reverse: bool
+) -> None:
+    first = _csv(tmp_path / "first.csv", "shared", 2)
+    second = _csv(tmp_path / "second.csv", "shared", 3)
+    assert first.content_hash() == second.content_hash()
+    receiving_slot = "rows"
+    imported_slot = "other_rows" if distinct_slots else receiving_slot
+    ordered = (second, first) if reverse else (first, second)
+    with Pipeline("receiving") as blueprint:
+        first_slot = SourceNode.from_stream(ordered[0], name=receiving_slot)
+        _ = increment.pod(first_slot, label="existing")
+    job = PipelineJob.from_pipeline(
+        blueprint,
+        database=InMemoryArrowDatabase(),
+        sources={receiving_slot: ordered[0]},
+    )
+    with Pipeline("publisher") as blueprint:
+        _ = double.pod(
+            SourceNode.from_stream(ordered[1], name=imported_slot), label="new"
+        )
+    template = PipelineJob.from_pipeline(blueprint, sources={imported_slot: ordered[1]})
+    path = tmp_path / "template.json"
+    template.save(path)
+    before = job.nodes
+
+    with pytest.raises(
+        InconsistentSourceError, match=rf"slot '{imported_slot}'.*configuration"
+    ):
+        _ = job.add_from_template(path)
+
+    assert job.nodes == before
+    assert job.sources[receiving_slot] is ordered[0]
+    _ = job.run()
+    assert job.nodes["existing"].as_table()["y"].to_pylist() == [4 if reverse else 3]
+
+
+@function_pod(output_keys="squared")
+def square(x: int) -> int:
+    return x * x
+
+
+@function_pod(output_keys="decremented")
+def decrement(x: int) -> int:
+    return x - 1
+
+
+@pytest.mark.parametrize("reverse_existing", [False, True])
+@pytest.mark.parametrize("reverse_template", [False, True])
+def test_template_suffix_skips_only_labels_that_are_kept(
+    tmp_path: Path, reverse_existing: bool, reverse_template: bool
+) -> None:
+    source = _csv(tmp_path / "shared.csv", "rows", 3)
+    existing_steps = [(double, "step"), (increment, "other")]
+    template_steps = [
+        (square, "step"),
+        (decrement, "other"),
+        (increment, "step_2"),
+        (double, "other_2"),
+    ]
+    job = PipelineJob("recipient", database=InMemoryArrowDatabase())
+    with job:
+        for pod, label in (
+            reversed(existing_steps) if reverse_existing else existing_steps
+        ):
+            _ = pod.pod(source, label=label)
+    template = PipelineJob("publisher")
+    with template:
+        for pod, label in (
+            reversed(template_steps) if reverse_template else template_steps
+        ):
+            _ = pod.pod(source, label=label)
+    path = tmp_path / "suffixes.json"
+    template.save(path)
+
+    labels = job.add_from_template(path)
+
+    assert labels == {
+        "rows": "rows",
+        "step": "step_2",
+        "other": "other_2",
+        "step_2": "other",
+        "other_2": "step",
+    }
+    assert set(job.nodes) == {"rows", "step", "other", "step_2", "other_2"}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("operator", [False, True], ids=["function", "operator"])
+def test_template_refuses_equal_step_hashes_with_different_saved_definitions(
+    tmp_path: Path, reverse: bool, operator: bool
+) -> None:
+    source = _csv(tmp_path / "shared.csv", "shared", 3)
+    if operator:
+        template = PipelineJob("publisher")
+        with template:
+            _ = SelectDataColumns("x")(source, label="compute")
+        path = tmp_path / "source-template.json"
+        template.save(path)
+    else:
+        path = _named_template(tmp_path, source)
+    document = json.loads(path.read_text())
+    modified = tmp_path / "modified.json"
+    descriptor = next(
+        node
+        for node in document["pipeline"]["nodes"].values()
+        if node["label"] == "compute"
+    )
+    if not operator:
+        descriptor["table_scope"] = "content_hash"
+    descriptor["config"] = {"display": {"max_rows": 9}}
+    _ = modified.write_text(json.dumps(document))
+    first, second = (modified, path) if reverse else (path, modified)
+    job = PipelineJob("recipient", database=InMemoryArrowDatabase())
+    _ = job.add_from_template(first)
+    before = job.nodes
+
+    fields = "config" if operator else "config.*table_scope"
+    with pytest.raises(ValueError, match=rf"step 'compute'.*{fields}"):
+        _ = job.add_from_template(second)
+
+    assert job.nodes == before
 
 
 def test_template_adds_beside_pending_steps(tmp_path: Path) -> None:

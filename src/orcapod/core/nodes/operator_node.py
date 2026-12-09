@@ -851,6 +851,7 @@ class OperatorNode(OperatorNodeBase):
                 operator=operator,
                 input_streams=input_streams,
                 label=descriptor.get("label"),
+                config=OrcapodConfig.from_node_descriptor(descriptor),
                 table_scope=table_scope,
             )
             node._descriptor = descriptor

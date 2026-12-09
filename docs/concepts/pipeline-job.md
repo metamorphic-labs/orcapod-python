@@ -866,15 +866,20 @@ Omit `ver` to use the latest publication. For a file written by `PipelineJob.sav
 pass the path directly as `job_from_template.add_from_template(path)`.
 Choose output storage that is separate from the original job's database scopes.
 The method returns a mapping from every template node's label to its label in your
-job. Identical steps are reused. A new step whose label is already in use gets the
-first available numeric suffix beginning with `_2`. You can add more steps with
-`with job_from_template:`, save the job, or publish it under its new name.
+job. Steps with the same node hash and saved definition are reused. Incompatible
+definitions with one node hash raise an error identifying the differing settings.
+A new step whose label is already in use gets the first available numeric suffix
+beginning with `_2`. You can add more steps with `with job_from_template:`, save the
+job, or publish it under its new name.
 
-A template slot with the same name and source as an existing slot reuses that slot.
-Conflicting source slot names are reported together before the template is added.
-Distinct named slots can share a source object. If you previously captured the source
-directly, declare it as a named slot in your job before adding a template that needs
-it under a different slot name (ITL-1559).
+A template slot reuses an existing slot with the same name, source content hash,
+and saved source configuration. Conflicting slots are reported together before the
+template is added. Distinct named slots can share a source object with the same
+saved configuration. If you previously captured the source directly, declare it as
+a named slot in your job before adding a template that needs it under a different
+slot name. If you compile the job with an unbound slot and bind it later, additive
+capture from that job can be refused. Both limits also apply to template slots
+(ITL-1559).
 
 The loader imports the saved function modules and opens input sources under your
 authority. A function pod runs the installed implementation, which may have changed

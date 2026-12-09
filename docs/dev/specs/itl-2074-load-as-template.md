@@ -28,17 +28,19 @@ create a job from a standalone blueprint with explicit source bindings.
   that cannot yet be restored stays unbound with its saved configuration and
   the usual loading report. `job.unbound_sources` identifies affected slots.
 - Keep labels, slots and schemas, ordered inputs, function and operator
-  configurations, and definition-level settings. A new step with an occupied
-  label takes the first available numeric suffix starting at `_2`. Identical
-  steps are reused. The restored nodes can serve as inputs when adding steps in
-  `with job:`. Save and publish use the destination job's name. Unchanged steps
-  retain their node and pipeline hashes.
-- Reuse a same-named slot when it holds the same source and declaration. Under
-  a different name, the imported slot remains separate and uses the existing
-  source object for that content hash. Report all source slot conflicts before
-  adding any nodes. Preserve the ITL-1559 rule against mixing direct capture of
-  a source with a declaration over it. Advise declaring the existing source as
-  a named slot in that case.
+  configurations, and definition-level settings. Reuse a step when its node
+  hash and saved definition match. Refuse distinct definitions with one node
+  hash. A new step with an occupied label takes the first available numeric
+  suffix starting at `_2`, accounting for the labels the incoming steps keep.
+  The restored nodes can serve as inputs when adding steps in `with job:`.
+  Save and publish use the destination job's name. Unchanged steps retain their
+  node and pipeline hashes.
+- Reuse a same-named slot when the source content hash and saved configuration
+  match. Under a different name, the imported slot remains separate and uses
+  the existing object for the same source hash and configuration. Report all
+  source slot conflicts before adding any nodes. Preserve the ITL-1559 rules
+  about mixing direct capture with named slots and extending a job after a slot
+  was compiled unbound and then bound.
 - Start with fresh run state. The template job's saved database bindings and
   result records play no part in restoration. Functions compute into the
   destination job's result storage. Operators such as `Explode` and `Join`

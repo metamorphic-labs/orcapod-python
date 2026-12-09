@@ -2367,10 +2367,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         """Add a pipeline job template to this job from a repository or saved job file.
 
         Restores the steps and source assignments using the regular saved-job
-        loader. Imported steps use this job's databases for output. A step label
-        in use gets a numeric suffix, starting at ``_2``. A source slot with the
-        same name is reused only when its source matches. Choose destination
-        storage separate from the template job's output storage.
+        loader. Imported steps use this job's databases for output. A new step
+        with an occupied label gets a numeric suffix, starting at ``_2``. Reuse
+        requires matching saved definitions for steps or matching source hashes
+        and saved configurations for same-named slots. Choose destination storage
+        separate from the template job's output storage.
 
         Args:
             repo: Repository holding the publication, or the path to a saved job file.
@@ -2436,6 +2437,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             staged._compile_nodes(
                 _refuse_shadowed_steps, initial_nodes=self._initial_nodes
             )
+            staged._compiled_pipeline = None
 
         labels, added = staged._merge_template_graph(restored)
         if not added and self._compiled:
@@ -2514,6 +2516,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 continue
             source = node.bound_source
             identity = source.content_hash().to_string() if source is not None else None
+            if source is not None and identity is not None and identity in sources:
+                other = sources[identity]
+                if not _same_template_source_config(other, source):
+                    conflicts.append(
+                        f"slot {node.name!r} has the same source content hash as an "
+                        "existing source with a different saved configuration"
+                    )
+                    continue
             if existing := existing_slots.get(node.name):
                 existing_key, slot = existing
                 bound = slot.bound_source
@@ -2559,24 +2569,23 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         matches, sources = self._template_source_matches(template, nodes)
         incoming = template._capture_keyed(template._persistent_node_map)
         input_keys = {id(node): key for key, node in incoming.items()}
-        labels: dict[str, str] = {}
-        occupied = set(self._nodes)
-        reserved = occupied | set(template._nodes)
+        original_labels = {key: node.label for key, node in incoming.items()}
         step_keys = {
             identity: key
             for key, node in nodes.items()
             if (identity := _template_step_identity(node)) is not None
         }
         graph_keys = {key: self._compiled_key(key) for key in nodes}
-        added = False
+        used_keys = set(self._hash_graph)
+        added: dict[str, tuple[str, ...]] = {}
+        existing_definitions: dict[str, dict[str, Any]] | None = None
+        template_definitions: dict[str, dict[str, Any]] | None = None
 
         for key, node in incoming.items():
-            original_label = node.label
             upstream_keys: tuple[str, ...] = ()
             identity = None
             if isinstance(node, SourceJobNode):
                 if key in matches:
-                    labels[original_label] = nodes[matches[key]].label
                     continue
                 if (source := node.bound_source) is not None:
                     bound = sources.setdefault(
@@ -2603,14 +2612,50 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 identity = _template_step_identity(node)
                 if identity is not None and identity in step_keys:
                     target_key = step_keys[identity]
+                    retained = nodes[target_key]
+                    if template_definitions is None:
+                        template_definitions = _saved_template_definitions(
+                            template.compiled_pipeline
+                        )
+                    if target_key in added:
+                        definitions = template_definitions
+                    else:
+                        if existing_definitions is None:
+                            existing_definitions = _saved_template_definitions(
+                                self.compiled_pipeline
+                            )
+                        definitions = existing_definitions
+                    differing = _different_template_fields(
+                        definitions[retained.label],
+                        template_definitions[original_labels[key]],
+                        retained,
+                        node,
+                    )
+                    if differing:
+                        raise InconsistentSourceError(
+                            f"Cannot add template step {node.label!r}. It shares a node "
+                            f"hash with {retained.label!r} and has different saved values for "
+                            + ", ".join(differing)
+                            + "."
+                        )
                     matches[key] = target_key
-                    labels[original_label] = nodes[target_key].label
                     continue
 
             target_key = key
-            while target_key in self._hash_graph:
+            while target_key in used_keys:
                 target_key = legacy_graph_key(target_key)
-            label = original_label
+            used_keys.add(target_key)
+            matches[key] = target_key
+            nodes[target_key] = node
+            added[target_key] = upstream_keys
+            if identity is not None:
+                step_keys[identity] = target_key
+
+        occupied = set(self._nodes)
+        reserved = occupied | {nodes[key].label for key in added}
+        for target_key, upstream_keys in added.items():
+            node = nodes[target_key]
+            label = node.label
             if label in occupied:
                 suffix = 2
                 while f"{label}_{suffix}" in reserved:
@@ -2619,9 +2664,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 node.label = label
             reserved.add(label)
             occupied.add(label)
-            labels[original_label] = label
-            matches[key] = target_key
-            nodes[target_key] = node
             graph_keys[target_key] = legacy_graph_key(target_key)
             self._hash_graph.add_node(target_key)
             self._hash_graph.add_edges_from(
@@ -2640,10 +2682,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     self._unresolved_sources[node.name] = template._unresolved_sources[
                         node.name
                     ]
-            elif identity is not None:
-                step_keys[identity] = target_key
-            added = True
-
+        labels = {
+            label: nodes[matches[key]].label for key, label in original_labels.items()
+        }
         if not added:
             return labels, False
         self._persistent_node_map = self._ordered_node_map(nodes, self._hash_graph)
@@ -3380,6 +3421,60 @@ def _template_step_identity(node: JobNode) -> tuple[str, str] | None:
     if isinstance(saved_identity := descriptor.get("content_hash"), str):
         return "saved", saved_identity
     return None
+
+
+def _same_template_source_config(
+    first: cp.StreamProtocol, second: cp.StreamProtocol
+) -> bool:
+    """A shared hash may describe different physical sources or cache settings."""
+    if first is second:
+        return True
+    if not hasattr(first, "to_config") or not hasattr(second, "to_config"):
+        return False
+    return (
+        cast("cp.SourceProtocol", first).to_config()
+        == cast("cp.SourceProtocol", second).to_config()
+    )
+
+
+def _saved_template_definitions(blueprint: Pipeline) -> dict[str, dict[str, Any]]:
+    """Index the same saved descriptors used when writing a pipeline."""
+    definitions: dict[str, dict[str, Any]] = {}
+    nodes = blueprint.nodes
+    for descriptor in blueprint._saved_node_descriptors().values():  # pyright: ignore[reportPrivateUsage]  # compare the saved form
+        label = cast(str, descriptor["label"])
+        saved = getattr(nodes[label], "_descriptor", {})
+        definitions[label] = {**descriptor, **saved, "config": descriptor["config"]}
+    return definitions
+
+
+def _different_template_fields(
+    existing: dict[str, Any],
+    incoming: dict[str, Any],
+    existing_node: JobNode,
+    incoming_node: JobNode,
+) -> list[str]:
+    """Compare saved settings independently of labels and serialized graph keys."""
+    from orcapod.pipeline.serialization import OPERATOR_INPUTS_KEY
+
+    keys = (existing.keys() | incoming.keys()) - {
+        "label",
+        "content_hash",
+        OPERATOR_INPUTS_KEY,
+    }
+    missing = object()
+    differences = [
+        key for key in keys if existing.get(key, missing) != incoming.get(key, missing)
+    ]
+    if OPERATOR_INPUTS_KEY in existing or OPERATOR_INPUTS_KEY in incoming:
+        existing_inputs = existing_node.upstreams
+        incoming_inputs = incoming_node.upstreams
+        if len(existing_inputs) != len(incoming_inputs) or any(
+            first is not second
+            for first, second in zip(existing_inputs, incoming_inputs)
+        ):
+            differences.append(OPERATOR_INPUTS_KEY)
+    return sorted(differences)
 
 
 def _checked_compiled_dag(
