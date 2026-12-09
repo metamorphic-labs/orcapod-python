@@ -635,7 +635,7 @@ def run_job_node(
     load_only: bool,
     run_alone: Callable[[tuple[str, ...]], Any],
     caller: Any,
-) -> None:
+) -> StreamView | None:
     """Run a job node as its ``run()`` does (developer, November 13, 2026; ITL-1095).
 
     Source bindings and registrations are checked as in ``job.run()``. Every
@@ -653,13 +653,16 @@ def run_job_node(
         run_alone: Runs the node over its input when no job node feeds it, given the
             sources the check could not check; returns its ``RunSummary`` or ``None``.
         caller: The frame of the ``run()`` caller.
+
+    Returns:
+        An unavailable view for a target skipped because of a missing binding.
     """
     from orcapod.pipeline.node_run import (
         check_sources,
+        database_write_scope,
         depends_on_job_nodes,
         refuse_unloadable_inputs,
         run_with_dependencies,
-        database_write_scope,
     )
     from orcapod.pipeline.restrictions import refuse_restriction_conflicts
     from orcapod.pipeline.run_summary import warn_row_failures
@@ -680,7 +683,7 @@ def run_job_node(
         # Every source feeding the run first takes in any new data (ITL-1102).
         unchecked = check_sources([node])
         if node.holds_current_run(load_only=load_only):
-            return
+            return None
         if depends_on_job_nodes(node):
             summary = run_with_dependencies(
                 node, load_only=load_only, unchecked_sources=unchecked
@@ -690,10 +693,17 @@ def run_job_node(
                 refuse_unloadable_inputs(node)
             summary = run_alone(unchecked)
     if summary is None:
-        return
+        return None
     node._last_run = summary
     if not summary.ok:
         warn_row_failures(summary, caller)
+    if node.label in summary.skipped_nodes:
+        return node._head_without_rows(
+            ColumnConfig(),
+            ViewStatus.UNAVAILABLE,
+            note=summary.unbound_sources_message(),
+        )
+    return None
 
 
 class FunctionNodeBase(StreamBase):
@@ -5780,6 +5790,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         counts), and the run's writes are committed. A node built over streams outside a
         job reads its input as it is.
 
+        If an unbound source blocks this node, runnable upstream branches can still
+        run and commit writes in a full run. The unavailable view does not undo them.
+
         Args:
             load_only: Fill the node, and the nodes it runs first, with what is already
                 stored and compute nothing (as ``job.run(load_only=True)``). A node
@@ -5788,7 +5801,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         Returns:
             A ``StreamView`` of every row ``as_table()`` then returns: status ``rows``,
-            or ``loaded_only`` after a load-only run.
+            or ``loaded_only`` after a load-only run. If an unbound source blocks
+            this node, the view is unavailable and ``last_run`` reports the missing
+            bindings.
 
         Raises:
             RuntimeError: If no database is attached (``UNAVAILABLE``); if the node is
@@ -5809,7 +5824,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 f"FunctionJobNode {self.label!r}: its input is unavailable, so it has "
                 "no inputs to run or look up; read its stored results with as_source()."
             )
-        run_job_node(
+        skipped = run_job_node(
             self,
             load_only=load_only,
             run_alone=lambda unchecked: self._run_alone(
@@ -5817,7 +5832,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             ),
             caller=sys._getframe(1),  # pyright: ignore[reportPrivateUsage]  # the caller's line is where a failure warning is shown
         )
-        return self._run_view()
+        return skipped if skipped is not None else self._run_view()
 
     def _run_alone(
         self, *, load_only: bool, unchecked_sources: tuple[str, ...] = ()

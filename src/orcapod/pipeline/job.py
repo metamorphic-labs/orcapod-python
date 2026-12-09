@@ -56,8 +56,10 @@ from orcapod.pipeline.node_run import (
     check_sources,
     clear_run_rows,
     database_write_scope,
+    excluded_by_unbound_sources,
     plan_run,
     prepare_committed_runs,
+    unbound_slots,
 )
 from orcapod.pipeline.observer_losses import RunLosses
 from orcapod.pipeline.pod_invocation import OperatorInvocation
@@ -71,7 +73,9 @@ from orcapod.pipeline.restrictions import (
 from orcapod.pipeline.run_summary import (
     RunCountingObserver,
     RunSummary,
+    UnboundSlot,
     run_node_summaries,
+    source_slot_label,
     warn_lost_observer_events,
     warn_row_failures,
 )
@@ -123,6 +127,11 @@ def _backend(database: WriteDatabase) -> WriteDatabase:
     return database
 
 
+def _source_slot_positions(names: Iterable[str]) -> dict[str, int]:
+    """Number every source slot in the job by name, starting at one."""
+    return {name: position for position, name in enumerate(sorted(set(names)), 1)}
+
+
 def _refuse_shadowed_steps(nodes: Iterable[JobNode]) -> None:
     """Refuse distinct steps that would share an object-keyed DAG vertex (ITL-1767)."""
     steps: dict[JobNode, JobNode] = {}
@@ -170,6 +179,14 @@ _PENDING_BEFORE_RUN_NOTE = (
 )
 
 
+def _is_saved_job_backed_source(config: Mapping[str, Any]) -> bool:
+    """Recognize a derived source whose job node was omitted from its config."""
+    return (
+        config.get("source_type") == DerivedSource.SOURCE_KIND
+        and config.get("origin") is None
+    )
+
+
 @dataclass(frozen=True)
 class _PreparedRun:
     """What one run of a job needs, built by ``PipelineJob._prepare_run``.
@@ -184,6 +201,8 @@ class _PreparedRun:
         plan: What the run runs and holds (``plan_run``, ITL-1095).
         unchecked_sources: The sources the start-of-run check could not check
             (``check_sources``, ITL-1102).
+        unbound_slots: Missing source bindings and their safe display labels.
+        skipped_nodes: Labels of nodes excluded because they depend on those slots.
     """
 
     exec_dag: OrcaDAG[Any]
@@ -193,6 +212,8 @@ class _PreparedRun:
     result_db: "ArrowDatabaseProtocol"
     plan: "RunPlan"
     unchecked_sources: tuple[str, ...]
+    unbound_slots: tuple[UnboundSlot, ...]
+    skipped_nodes: tuple[str, ...]
     writes: DatabaseWrites
 
 
@@ -667,6 +688,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             self._has_run = False
             self._run_id = None
 
+        slot_positions = _source_slot_positions(
+            node.name
+            for node in self._persistent_node_map.values()
+            if isinstance(node, SourceJobNode)
+        )
         for slot in previous_slots:
             slot._set_binding_owner(None)  # pyright: ignore[reportPrivateUsage]  # the replaced slot no longer belongs to this job
         self._sources = {}
@@ -676,6 +702,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 node._set_pipeline_job(self)  # pyright: ignore[reportPrivateUsage]  # compiled node provenance
             if isinstance(node, SourceJobNode):
                 self._sources_as_captured.setdefault(key, node.bound_source)
+                node._slot_display_position = slot_positions[node.name]  # pyright: ignore[reportPrivateUsage]  # the job numbers its slots
                 node._set_binding_owner(self)  # pyright: ignore[reportPrivateUsage]  # setters participate in this job's binding transaction
                 if node.bound_source is not None:
                     self._sources[node.name] = node.bound_source
@@ -1487,9 +1514,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         """Execute the resolvable subgraph of this job in place.
 
         Nodes whose upstream includes an unbound source (and all their
-        dependents) are excluded from execution. Partial execution is a
-        first-class outcome — ``unbound_sources`` reports which source
-        slots were excluded.
+        dependents) are excluded from execution. The run summary reports
+        the unbound source slots and the skipped nodes.
 
         After a successful run, ``job.nodes`` returns the execution-ready
         nodes with populated database caches.
@@ -1867,21 +1893,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             if node_hash not in hash_dag:
                 hash_dag.add_node(node_hash)
 
-        # Walk topologically; exclude unbound sources and all their dependents.
-        excluded_hashes: set[str] = set()
-        for node_hash in hash_dag.topological_sort():
-            if node_hash not in self._persistent_node_map:
-                # A node a loaded job did not restore (a kind PipelineJob.load does
-                # not know): below an unbound source it is left out too, so the nodes
-                # below it are as well.
-                if any(p in excluded_hashes for p in hash_dag.predecessors(node_hash)):
-                    excluded_hashes.add(node_hash)
-                continue
-            node = self._persistent_node_map[node_hash]
-            if isinstance(node, SourceJobNode) and node.bound_source is None:
-                excluded_hashes.add(node_hash)
-            elif any(p in excluded_hashes for p in hash_dag.predecessors(node_hash)):
-                excluded_hashes.add(node_hash)
+        excluded_hashes = excluded_by_unbound_sources(
+            hash_dag,
+            (
+                key
+                for key, node in self._persistent_node_map.items()
+                if isinstance(node, SourceJobNode) and node.bound_source is None
+            ),
+        )
 
         # A loaded job whose graph lost a node (the file records a node of a kind
         # PipelineJob.load does not restore) cannot feed the nodes below it: every
@@ -1915,6 +1934,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             for key, node in self._persistent_node_map.items()
             if key not in excluded_hashes
         ]
+        missing_bindings = unbound_slots(self._persistent_node_map.values())
+        skipped_nodes = tuple(
+            sorted(
+                node.label
+                for key, node in self._persistent_node_map.items()
+                if key in excluded_hashes and not isinstance(node, SourceJobNode)
+            )
+        )
         _refuse_shadowed_steps(runnable_nodes)
 
         # --- Build execution OrcaDAG from existing node objects (no cloning) ---
@@ -2028,6 +2055,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             result_db=result_db,
             plan=plan,
             unchecked_sources=unchecked,
+            unbound_slots=missing_bindings,
+            skipped_nodes=skipped_nodes,
             writes=writes,
         )
 
@@ -2225,6 +2254,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 run_node_summaries(prepared.exec_dag, counter, held=plan.held_counts),
                 load_only=load_only,
                 unchecked_sources=unchecked_sources,
+                unbound_slots=prepared.unbound_slots,
+                skipped_nodes=prepared.skipped_nodes,
                 ran_nothing=not plan.to_run,
                 restricted_sources=restrictions_in_force(prepared.exec_dag.nodes()),
                 asynchronous=asynchronous,
@@ -2243,6 +2274,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         except BaseException:
             clear_run_rows(plan.to_run)
             raise
+        if message := summary.unbound_sources_message():
+            logger.warning("%s", message)
         return summary
 
     def _flush_run(self, prepared: "_PreparedRun") -> None:
@@ -2787,9 +2820,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         saved_source_details: dict[str, str] = {}
         unresolved_sources: dict[str, dict[str, Any]] = {}
         sources_by_config: dict[str, cp.StreamProtocol | None] = {}
-        for spec_name, src_config in (
-            data.get("bindings", {}).get("sources", {}).items()
-        ):
+        saved_bindings: dict[str, dict[str, Any]] = data.get("bindings", {}).get(
+            "sources", {}
+        )
+        slot_positions = _source_slot_positions(slots)
+        for spec_name, src_config in saved_bindings.items():
             # Every source states its plain tags (ITL-1019): a refusal is the file's
             # error, not a source that could not be rebuilt.
             try:
@@ -2857,32 +2892,55 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     continue
 
             unresolved_sources[spec_name] = src_config
+            slot_label = source_slot_label(
+                spec_name,
+                slot_positions.get(spec_name),
+                default_name=src_config.get("source_name_given") is False,
+            )
+            if isinstance(failure, NotImplementedError) and _is_saved_job_backed_source(
+                src_config
+            ):
+                logger.info(
+                    "Source %s reads another job's stored results. Bind it again "
+                    "using the upstream job's node.as_source().",
+                    slot_label,
+                )
+                continue
+            if isinstance(failure, Warning):
+                raise failure
+            if spec_name not in slots:
+                remedy = "Check the source bindings in the saved job."
+            elif slot_label.startswith("#"):
+                remedy = (
+                    "To read the source node itself, bind a source: "
+                    "job.bind(sources={slot_name: source}). "
+                    "Exact slot names are available in job.unbound_sources."
+                )
+            else:
+                remedy = (
+                    f"To read source node {slot_label} itself, bind a source: "
+                    f"job.bind(sources={{{slot_label}: <source>}})."
+                )
             if isinstance(failure, NotImplementedError):
                 # In-memory source data is not saved with the job, by design.
                 logger.info(
-                    "Source %r (%s) keeps its data in memory and is not saved with the "
+                    "Source %s (%s) keeps its data in memory and is not saved with the "
                     "job; the loaded job has no data for it. Stored function-node "
-                    "results are still readable from the database. To read source node "
-                    "%r itself, bind a source: job.bind(sources={%r: <source>}).",
-                    spec_name,
+                    "results are still readable from the database. %s",
+                    slot_label,
                     saved_source_kind(src_config),
-                    spec_name,
-                    spec_name,
+                    remedy,
                 )
-            elif isinstance(failure, Warning):
-                raise failure
-            elif failure is not None:
+            else:
                 logger.warning(
-                    "Could not reconstruct source %r (%s) from its saved config: %s. "
+                    "Could not reconstruct source %s (%s) from its saved config: %s. "
                     "Stored function-node results are still readable from the database. "
-                    "To read source node %r itself, bind a source: "
-                    "job.bind(sources={%r: <source>}).",
-                    spec_name,
+                    "%s",
+                    slot_label,
                     saved_source_kind(src_config),
                     # Its type, never its text (ITL-1391).
                     type(failure).__name__,
-                    spec_name,
-                    spec_name,
+                    remedy,
                 )
 
         require_consistent_sources(
@@ -3064,8 +3122,19 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             if isinstance(bp_node, _SourceNode):
                 # Keeps the loaded slot's saved hashes and saved type texts (ITL-1138).
                 sjn = SourceJobNode._from_loaded_slot(  # pyright: ignore[reportPrivateUsage]  # the loader is the one caller
-                    bp_node, bound_source=sources.get(bp_node.name)
+                    bp_node,
+                    bound_source=sources.get(bp_node.name),
+                    default_source_name=(
+                        unresolved_sources.get(bp_node.name, {}).get(
+                            "source_name_given"
+                        )
+                        is False
+                    ),
+                    job_backed_binding=_is_saved_job_backed_source(
+                        unresolved_sources.get(bp_node.name, {})
+                    ),
                 )
+                sjn._slot_display_position = slot_positions[bp_node.name]  # pyright: ignore[reportPrivateUsage]  # keep the loader's numbering
                 sjn._set_binding_owner(job)  # pyright: ignore[reportPrivateUsage]  # loading assigns the job's active slots
                 job._persistent_node_map[node_hash] = sjn
 
