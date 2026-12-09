@@ -9,7 +9,7 @@ import sys
 import traceback
 from collections.abc import AsyncGenerator, Mapping
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -1587,23 +1587,48 @@ def test_equal_s3_endpoint_aliases_and_the_s3_setting_are_accepted(
     assert s3.s3_endpoint == "http://store-s3.invalid"
 
 
+_SECRET = "synthetic-endpoint-secret"
+_SECRET_URL = f"https://user:{_SECRET}@store.invalid"
+
+
+def _dependency(scope: str) -> dict[str, object]:
+    return {"scope": scope, "node": "double", "via": [], "slot": None}
+
+
+def _locator_with(*scopes: str) -> dict[str, Any]:
+    return {
+        "database": {"type": "delta_table", "root_uri": "/data/root", "base_path": []},
+        "job_name": ["job"],
+        "node": {},
+        "binding_dependencies": [_dependency(scope) for scope in scopes],
+    }
+
+
+def _resave(locator: dict[str, Any]) -> dict[str, Any] | None:
+    from orcapod.pipeline.stored_source import stored_node_config_for_resave
+
+    with patch(
+        "orcapod.pipeline.stored_source._require_descriptor_fields", lambda _: None
+    ):
+        return stored_node_config_for_resave(locator)
+
+
 @pytest.mark.parametrize(
     "endpoint",
-    [
-        "https://user:synthetic-endpoint-secret@store.invalid",
-        "https://store.invalid/?token=synthetic-endpoint-secret",
-    ],
+    [_SECRET_URL, f"https://store.invalid/?token={_SECRET}"],
     ids=["userinfo", "query"],
 )
-def test_a_credential_bearing_endpoint_never_enters_a_scope_or_locator(
+def test_ancestry_on_a_credential_bearing_endpoint_refuses_the_save(
     monkeypatch: pytest.MonkeyPatch, endpoint: str
 ) -> None:
-    """An endpoint with a login or a query names no shareable location, as a root
-    with one does not: no dependency scope and no saved locator holds it
-    (CodeRabbit on PR 735)."""
+    """An ancestor whose S3 endpoint carries a login or a query still gives its
+    scope (in memory, so the feedback check keeps it), and saving that record is
+    refused with a message that never repeats the secret, never saved without it
+    (CodeRabbit on PRs 735 and 733). The node's own locator on such a store is
+    still omitted, as one on a credential-bearing root is."""
     from orcapod.pipeline.stored_source import (
+        InvalidStoredNodeError,
         _located,
-        stored_node_config_for_resave,
         stored_node_job_scope,
     )
 
@@ -1613,101 +1638,79 @@ def test_a_credential_bearing_endpoint_never_enters_a_scope_or_locator(
         "s3://bucket/root", storage_options={"AWS_ENDPOINT_URL": endpoint}
     )
     node = cast("FunctionJobNode", object())
-    assert stored_node_job_scope(node, database) is None
-    locator = {
-        "database": _located(database),
-        "job_name": [],
-        "node": {},
-    }
-    assert stored_node_config_for_resave(locator) is None
+    scope = stored_node_job_scope(node, database)
+    assert scope is not None and scope.endswith(f" at {endpoint}")
+    with pytest.raises(InvalidStoredNodeError, match="cannot be saved") as error:
+        _ = _resave(_locator_with(scope))
+    assert _SECRET not in str(error.value)
+    own = {"database": _located(database), "job_name": [], "node": {}}
+    assert _resave(own) is None
     clean = DeltaTableDatabase(
         "s3://bucket/root",
         storage_options={"AWS_ENDPOINT_URL": "https://store.invalid"},
     )
-    scope = stored_node_job_scope(node, clean)
-    assert scope is not None and scope.endswith(" at https://store.invalid")
-
-
-@pytest.mark.parametrize(
-    "endpoint",
-    [
-        "https://user:synthetic-endpoint-secret@store.invalid",
-        "https://store.invalid/?token=synthetic-endpoint-secret",
-    ],
-    ids=["userinfo", "query"],
-)
-def test_a_saved_scope_naming_a_credential_bearing_endpoint_is_dropped(
-    endpoint: str,
-) -> None:
-    """A saved dependency scope whose endpoint carries a login or a query is
-    dropped on read, as a scope with a credential-bearing root is, so it is never
-    saved again (CodeRabbit on PR 733)."""
-    from orcapod.pipeline.stored_source import _binding_dependencies
-
-    def entry(scope: str) -> dict[str, object]:
-        return {"scope": scope, "node": "double", "via": [], "slot": None}
-
-    clean = "s3://bucket/root/job at https://store.invalid"
-    read = _binding_dependencies(
-        {
-            "binding_dependencies": [
-                entry(f"s3://bucket/root/job at {endpoint}"),
-                entry(clean),
-            ]
-        }
-    )
-    assert [dependency.scope for dependency in read] == [clean]
-
-
-_SECRET_URL = "https://user:synthetic-endpoint-secret@store.invalid"
+    clean_scope = stored_node_job_scope(node, clean)
+    assert clean_scope is not None and clean_scope.endswith(" at https://store.invalid")
 
 
 @pytest.mark.parametrize(
     "scope",
     [
+        f"s3://bucket/root/job at {_SECRET_URL}",
+        f"s3://bucket/root/job at https://store.invalid/?token={_SECRET}",
         f"s3://bucket/root/job at {_SECRET_URL} at https://store.invalid",
+        f"s3://user:{_SECRET}@bucket/root/job",
         f"/data/root/job at {_SECRET_URL}",
-        f"/data/root/job at {_SECRET_URL} at https://store.invalid",
-        "/data/a at b at https://store.invalid",
+        "s3://bucket/a at b/job at https://store.invalid",
     ],
-    ids=["smuggled-in-location", "local-root", "local-smuggled", "two-separators"],
+    ids=[
+        "endpoint-login",
+        "endpoint-query",
+        "smuggled-in-location",
+        "root-login",
+        "local-then-login",
+        "two-separators",
+    ],
 )
-def test_an_ambiguous_or_credential_bearing_saved_scope_is_dropped(
+def test_a_saved_scope_that_cannot_be_shared_is_refused_never_dropped(
     scope: str,
 ) -> None:
-    """A saved scope with the endpoint separator more than once, or with a login in
-    any part, is dropped on read, also on resave, so the login is never saved
-    again; ordinary scopes are kept (CodeRabbit on PR 735)."""
+    """A saved cloud scope with a login or a query in any part, or with the
+    endpoint separator more than once, refuses the load and the save that hold
+    it, never dropped silently: it is ancestry the feedback check needs
+    (CodeRabbit on PRs 735 and 733)."""
     from orcapod.pipeline.stored_source import (
+        InvalidStoredNodeError,
         _binding_dependencies,
-        stored_node_config_for_resave,
     )
 
-    def entry(scope: str) -> dict[str, object]:
-        return {"scope": scope, "node": "double", "via": [], "slot": None}
+    config = _locator_with("/data/root/job", scope)
+    with pytest.raises(InvalidStoredNodeError, match="cannot be saved") as read:
+        _ = _binding_dependencies(config)
+    with pytest.raises(InvalidStoredNodeError, match="cannot be saved") as saved:
+        _ = _resave(config)
+    for error in (read, saved):
+        assert _SECRET not in str(error.value)
+
+
+def test_a_local_scope_is_one_path_whatever_text_it_holds() -> None:
+    """A scope without a URI is one local path: a root whose directories hold the
+    endpoint separator text, even twice, keeps every dependency below it
+    (CodeRabbit on PR 733)."""
+    from orcapod.pipeline.stored_source import _binding_dependencies
 
     kept = [
+        "/tmp/work at home/results at noon/job",
+        "/data/my at home/job",
+        "/data/root/job",
         "s3://bucket/root/job at https://store.invalid",
         "s3://bucket/root/job",
-        "/data/root/job",
-        "/data/my at home/job",
     ]
-    config = {"binding_dependencies": [entry(scope), *map(entry, kept)]}
-    read = _binding_dependencies(config)
-    assert [dependency.scope for dependency in read] == kept
-
-    locator = {
-        "database": {"type": "delta_table", "root_uri": "/data/root", "base_path": []},
-        "job_name": ["job"],
-        "node": {},
-        **config,
-    }
-    with patch(
-        "orcapod.pipeline.stored_source._require_descriptor_fields", lambda _: None
-    ):
-        resaved = stored_node_config_for_resave(locator)
+    config = _locator_with(*kept)
+    assert [dependency.scope for dependency in _binding_dependencies(config)] == kept
+    resaved = _resave(config)
     assert resaved is not None
-    assert "synthetic-endpoint-secret" not in json.dumps(resaved)
+    assert [entry["scope"] for entry in resaved["binding_dependencies"]] == kept
 
 
 def test_stored_locator_saves_the_s3_endpoint_but_no_credential(

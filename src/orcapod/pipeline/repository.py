@@ -154,6 +154,18 @@ def _publication_from_row(
     )
 
 
+# What decoding a stored publication row (its saved job included) can raise.
+_DECODE_ERRORS = (ValueError, KeyError, TypeError, AttributeError)
+
+
+def _unreadable_publication(name: tuple[str, ...], version: object) -> RuntimeError:
+    """The refusal of a listed publication whose saved job cannot be read."""
+    return RuntimeError(
+        f"Pipeline {name!r} at version {version} is listed but its saved job "
+        "cannot be read."
+    )
+
+
 class PipelineRepository:
     """Store saved jobs in a database, with a version history for each name.
 
@@ -431,20 +443,26 @@ class PipelineRepository:
         publications: list[PipelinePublication] = []
         for name in sorted(latest):
             rows = self._publication_rows(name, latest[name])
-            if rows is None or not rows.num_rows:
-                raise RuntimeError(
-                    f"Pipeline {name!r} at version {latest[name]} is listed but "
-                    "its saved job cannot be read."
-                )
-            publications.append(_publication_from_row(rows.to_pylist()[0]))
+            failure: Exception | None = None
+            if rows is not None and rows.num_rows:
+                try:
+                    publications.append(_publication_from_row(rows.to_pylist()[0]))
+                    continue
+                except _DECODE_ERRORS as exc:
+                    failure = exc
+            raise _unreadable_publication(name, latest[name]) from failure
         return publications
 
     def list_versions(self, name: str | tuple[str, ...]) -> list[PipelinePublication]:
         """Return publications for the name, sorted by version, or an empty list."""
-        rows = self._publications(_name_tuple(name), include_saved_job=True)
-        return sorted(
-            (_publication_from_row(row) for row in rows), key=lambda row: row.version
-        )
+        name = _name_tuple(name)
+        publications: list[PipelinePublication] = []
+        for row in self._publications(name, include_saved_job=True):
+            try:
+                publications.append(_publication_from_row(row))
+            except _DECODE_ERRORS as exc:
+                raise _unreadable_publication(name, row[_VERSION]) from exc
+        return sorted(publications, key=lambda row: row.version)
 
     def _latest(
         self, name: tuple[str, ...], *, for_publish: bool = False
