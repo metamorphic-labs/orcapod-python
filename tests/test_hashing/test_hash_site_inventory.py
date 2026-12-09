@@ -74,7 +74,16 @@ def test_saved_derived_source_name_validator_documents_job_exception() -> None:
     assert "``source_name=None``" in docstring
     assert "``source_name_given=False``" in docstring
     assert "no embedded ``origin``" in docstring
-    assert "``from_config`` cannot reconstruct the job node" in docstring
+    assert "``from_config`` reopens the job node from its ``stored_node`` locator" in (
+        docstring
+    )
+    assert (
+        "Without the locator, the config still passes name validation but cannot be rebuilt"
+        in docstring
+    )
+    assert (
+        "``PipelineJob.load`` checks names before it attempts to rebuild" in docstring
+    )
 
 
 def test_tagged_derived_source_identity_table_documents_policy_markers() -> None:

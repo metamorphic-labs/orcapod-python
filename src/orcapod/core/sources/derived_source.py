@@ -439,9 +439,11 @@ class DerivedSource(RootSource):
         ``serialization.NESTED_SOURCE_CONFIG_KEYS``: a derived source's ``origin``, a
         cached source's ``inner_source``), without rebuilding anything. A job-backed
         config with no embedded ``origin`` may use its default name, recorded as
-        ``source_name=None`` and ``source_name_given=False``. This config passes name
-        validation. ``PipelineJob.load`` checks names before it attempts to rebuild
-        its sources.
+        ``source_name=None`` and ``source_name_given=False``. ``from_config`` reopens
+        the job node from its ``stored_node`` locator when the upstream storage is
+        available. Without the locator, the config still passes name validation but
+        cannot be rebuilt. ``PipelineJob.load`` checks names before it attempts to
+        rebuild its sources.
 
         Args:
             config: A source config, as ``to_config`` writes it.
