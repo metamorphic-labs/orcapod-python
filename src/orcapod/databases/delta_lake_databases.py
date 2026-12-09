@@ -2044,6 +2044,25 @@ _CREDENTIAL_STORAGE_OPTION_KEYS = frozenset(
 )
 
 
+def storage_options_hold_secret(options: object) -> bool:
+    """Whether saved storage options set an option the save policy omits.
+
+    The names are those ``DeltaTableDatabase.config_for_resave`` omits on save,
+    matched case-insensitively; an option set to ``None`` holds nothing.
+
+    Args:
+        options: A saved `storage_options` value.
+    """
+    if not isinstance(options, dict):
+        return False
+    return any(
+        isinstance(name, str)
+        and name.lower() in _CREDENTIAL_STORAGE_OPTION_KEYS
+        and value is not None
+        for name, value in cast("dict[object, object]", options).items()
+    )
+
+
 class DeltaTableDatabase:
     """
     A Delta table database with clear insert vs update semantics.

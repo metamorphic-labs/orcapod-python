@@ -1860,7 +1860,9 @@ def test_republishing_a_loaded_job_applies_the_cache_storage_save_policy(
     if not rebuilt:
         path.unlink()
     loaded = repository.load(first.name, database=database)
-    assert ("input" in loaded.sources) is rebuilt
+    # The saved credential is refused before the slot is rebuilt, whether or
+    # not its file is present; its descriptor is retained for the save.
+    assert "input" not in loaded.sources
 
     saved = json.loads(loaded._saved_text())["bindings"]["sources"]
     assert SYNTHETIC_SECRET not in json.dumps(saved)
@@ -2234,3 +2236,103 @@ def test_reader_view_never_connects_with_a_saved_credential(
             assert "input" not in loaded.sources
         connect.assert_not_called()
         opened.assert_not_called()
+
+
+def test_listing_reads_saved_jobs_only_for_the_latest_matching_publications() -> None:
+    """``list_pipelines`` picks the latest versions from metadata, then reads only
+    their saved jobs, by record id (CodeRabbit on PR 735)."""
+    from orcapod.pipeline.repository import _SAVED_JOB
+
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    results = InMemoryArrowDatabase()
+    first = _run_job("original", results, 10)
+    second = _run_job("original", results, 20)
+    for name in (("reports", "daily"), ("reports", "weekly"), ("sales", "daily")):
+        _ = repository.publish(first, name=name)
+        _ = repository.publish(second, name=name)
+    expected = [
+        repository.list_versions(("reports", "daily"))[-1],
+        repository.list_versions(("reports", "weekly"))[-1],
+    ]
+    with (
+        patch.object(
+            database,
+            "get_records_with_column_value",
+            wraps=database.get_records_with_column_value,
+        ) as scans,
+        patch.object(
+            database, "get_record_by_id", wraps=database.get_record_by_id
+        ) as exact,
+    ):
+        assert repository.list_pipelines(prefix="reports") == expected
+    for call in scans.call_args_list:
+        assert _SAVED_JOB not in call.kwargs["columns"]
+    assert sorted(json.loads(call.args[1]) for call in exact.call_args_list) == [
+        [repository._context_key, ["reports", "daily"], 2],  # pyright: ignore[reportPrivateUsage]
+        [repository._context_key, ["reports", "weekly"], 2],  # pyright: ignore[reportPrivateUsage]
+    ]
+    assert [entry.version for entry in expected] == [2, 2]
+    assert all(entry.source_slots for entry in expected)
+
+
+@pytest.mark.parametrize("read_only", [True, False])
+@pytest.mark.parametrize(
+    "option", ["AWS_SECRET_ACCESS_KEY", "azure_storage_account_key"]
+)
+def test_reader_never_opens_a_cache_with_a_saved_storage_credential(
+    tmp_path: Path, read_only: bool, option: str
+) -> None:
+    """A saved Delta cache credential is refused before the cache database is
+    built, in a full load as in a reader view (CodeRabbit on PR 735)."""
+    path = tmp_path / "input.csv"
+    path.write_text("id,x,y\n1,3,5\n", encoding="utf-8")
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    cache = DeltaTableDatabase(
+        tmp_path / "cache", storage_options={"AWS_REGION": "us-east-1"}
+    )
+    source = CSVSource(path, tag_columns="id", tag_only_columns=True, source_id="input")
+    job = PipelineJob("daily", database=database)
+    with job:
+        _ = add_nullable.pod(source.cached(cache_database=cache))
+
+    def add_credential(sources: dict[str, object]) -> None:
+        options = cast("dict[str, Any]", sources["input"])["cache_database"]
+        options["storage_options"][option] = SYNTHETIC_SECRET
+
+    entry = _publish_saved_document(repository, job, add_credential)
+    with patch.object(
+        DeltaTableDatabase, "from_config", wraps=DeltaTableDatabase.from_config
+    ) as opened:
+        if read_only:
+            # A reader view reads the wrapped source and never opens the cache.
+            view = repository.load(entry.name, database=database, read_only=True)
+            assert "input" not in view.unavailable
+        else:
+            loaded = repository.load(entry.name, database=database)
+            assert "input" not in loaded.sources
+        assert all(
+            SYNTHETIC_SECRET not in json.dumps(call.args)
+            for call in opened.call_args_list
+        )
+
+
+def test_full_load_keeps_a_cache_with_credential_free_storage_options(
+    tmp_path: Path,
+) -> None:
+    """Storage options without a credential (a region) still rebuild the cache."""
+    path = tmp_path / "input.csv"
+    path.write_text("id,x,y\n1,3,5\n", encoding="utf-8")
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    cache = DeltaTableDatabase(
+        tmp_path / "cache", storage_options={"AWS_REGION": "us-east-1"}
+    )
+    source = CSVSource(path, tag_columns="id", tag_only_columns=True, source_id="input")
+    job = PipelineJob("daily", database=database)
+    with job:
+        _ = add_nullable.pod(source.cached(cache_database=cache))
+    entry = repository.publish(job)
+    loaded = repository.load(entry.name, database=database)
+    assert "input" in loaded.sources
