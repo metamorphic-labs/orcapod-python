@@ -116,14 +116,27 @@ def _safe_location(value: object) -> bool:
 def _binding_dependencies(
     config: dict[str, Any],
 ) -> tuple[StoredBindingDependency, ...]:
-    """Read safe records and discard fields outside the saved dependency format."""
+    """Read the saved records, refusing one that cannot be shared.
+
+    A record is ancestry the feedback check needs, so it is never dropped: a
+    scope with a login, a query or an ambiguous endpoint is refused, and so is
+    the load or save that holds it. The error never repeats the scope.
+
+    Raises:
+        InvalidStoredNodeError: If a scope cannot be shared.
+        ValueError: If a record is outside the saved dependency format.
+    """
     dependencies: list[StoredBindingDependency] = []
     for entry in config.get("binding_dependencies", ()):
         scope, node, via, slot = (
             entry[key] for key in ("scope", "node", "via", "slot")
         )
         if not _safe_scope(scope):
-            continue
+            raise InvalidStoredNodeError(
+                "a stored-result dependency names a location with a login, a "
+                "query or an ambiguous S3 endpoint, which cannot be saved; give "
+                "the store's credentials through the environment instead"
+            )
         if (
             not isinstance(node, str)
             or not isinstance(via, list)
@@ -249,7 +262,7 @@ def stored_node_job_scope(
     """Return the configured job location addressed by a reader or producer."""
     if database is None:
         database = node._pipeline_database  # pyright: ignore[reportPrivateUsage]  # actual node table scope
-    if not isinstance(database, DeltaTableDatabase) or not _shareable(database):
+    if not isinstance(database, DeltaTableDatabase):
         return None
     scope = (
         node.job_name or ()
@@ -257,18 +270,6 @@ def stored_node_job_scope(
         else ()
     )
     return _database_job_scope(database, scope)
-
-
-def _shareable(database: DeltaTableDatabase) -> bool:
-    """Whether the database's location, with its S3 endpoint, can be shared.
-
-    A root or an endpoint with an embedded login or a query names no shareable
-    location: it gives no job scope, as a saved locator omits it.
-    """
-    endpoint = database.s3_endpoint
-    return _safe_location(database.storage_location) and (
-        endpoint is None or (_safe_location(endpoint) and "://" in endpoint)
-    )
 
 
 def _database_job_scope(database: DeltaTableDatabase, scope: tuple[str, ...]) -> str:
@@ -295,14 +296,16 @@ def _on_endpoint(uri: str, endpoint: object) -> str:
 
 
 def _safe_scope(scope: object) -> bool:
-    """Whether a saved job scope, and the S3 endpoint it names, can be shared.
+    """Whether a saved job scope can be shared.
 
-    A scope holds the endpoint separator at most once, and no part of it (the
-    location, the endpoint) carries a login or a query; a scope that holds the
-    separator more than once is ambiguous and refused.
+    A scope without ``://`` is one local path, whatever text it holds. A cloud
+    scope names its S3 endpoint after the separator at most once, and neither
+    its location nor its endpoint carries a login or a query.
     """
-    if not isinstance(scope, str):
+    if not isinstance(scope, str) or not scope:
         return False
+    if "://" not in scope:
+        return True
     parts = scope.split(_ENDPOINT_SEPARATOR)
     return len(parts) <= 2 and all(_safe_location(part) for part in parts)
 
@@ -675,8 +678,6 @@ def saved_stored_node_dependencies(
         # An offline producer: its location is read from the locator alone.
         scope = _saved_job_scope(clean["database"], job_scope)
     else:
-        if not _shareable(database):
-            return _binding_dependencies(clean)
         scope = _database_job_scope(database, job_scope)
     if scope is None:
         return _binding_dependencies(clean)

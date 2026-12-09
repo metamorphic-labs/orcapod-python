@@ -595,6 +595,37 @@ def test_publication_listing_reads_a_slot_name_as_the_loader_does(field: str) ->
     assert view.unavailable["measurements"] == "no source binding was saved"
 
 
+@pytest.mark.parametrize("listing", ["pipelines", "versions"])
+def test_a_listing_refusal_names_the_publication_whose_saved_job_fails(
+    listing: str,
+) -> None:
+    """A saved job that fails source-slot decoding refuses the whole listing with
+    the publication's name and version, never a partial list (CodeRabbit on PR
+    733)."""
+    from orcapod.pipeline import repository as repository_module
+
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    for name in ("alpha", "beta"):
+        _ = repository.publish(_run_job(name, InMemoryArrowDatabase(), 10, run=False))
+    decode = repository_module._source_slots  # pyright: ignore[reportPrivateUsage]
+
+    def failing(document: dict[str, Any]) -> tuple[str, ...]:
+        if '"beta"' in json.dumps(document):
+            raise KeyError("name")
+        return decode(document)
+
+    with (
+        patch.object(repository_module, "_source_slots", failing),
+        pytest.raises(RuntimeError, match=r"\('beta',\) at version 1") as error,
+    ):
+        if listing == "pipelines":
+            _ = repository.list_pipelines()
+        else:
+            _ = repository.list_versions("beta")
+    assert isinstance(error.value.__cause__, KeyError)
+
+
 def test_publication_lists_an_unbound_source_slot() -> None:
     database = InMemoryArrowDatabase()
     repository = PipelineRepository(database)
