@@ -1595,6 +1595,15 @@ data. The rules:
   every execution path (sync and async).
   Something that used to complete may be changed to a refusal when the behaviour that let it complete was erroneous: a result reached through a bug (a silently changed type, a value that is not what it claims to be) is not protected by "nothing that completes may stop completing". The refusal stands until a proper fix exists, and is often the proper permanent answer. (Developer, November 27, 2026.)
   Function-output rule (developer, November 12, 2026): the returned value must be an instance of the declared type, or an exact numeric equivalent; a subclass stands in for its base.
+  The output check is a convenience and must stay cheap (developer, December 9, 2026,
+  ITL-2132): a list, set or dict with more than `ELEMENT_CHECK_LIMIT` (10) elements
+  (`semantic_types/output_conformance.py`) is checked as a container, and its elements are
+  not walked one by one. Elements declared a plain scalar type (optionally `| None`) are
+  screened by exact type at C speed (`set(map(type, ...))`); a mismatch falls back to the
+  element walk, so the error and hint are those of a short container. Other elements of a
+  large container (objects, inner containers) are left to storage, which may truncate
+  silently (`1.5` in an `int` field of an object in a list of 11 is stored as `1`;
+  documented and pinned by `test_output_check_limit.py`). Never walk every element again.
   What is stored for a subclass instance is decided by the logical type of the declared
   class (developer, November 12, 2026, ITL-871): a plain user class is stored as the base
   (the declared class's fields only; subclass-only fields are omitted and do not enter the

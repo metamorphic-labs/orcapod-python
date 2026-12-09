@@ -1,0 +1,237 @@
+"""The output check walks the elements of short containers only (ITL-2132).
+
+The check of a returned value against its declared type is a convenience and must stay
+cheap: a list, set or dict with more than ``ELEMENT_CHECK_LIMIT`` elements is checked as
+a container, and its elements are not walked one by one. Elements declared a plain
+scalar type are screened by their exact types at C speed, and a wrong one is reported
+exactly as in a short container. Elements of any other declared type in a large
+container are left to storage; the cases where storage converts such an element
+silently are pinned here, as documented.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import random
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+import pytest
+
+from orcapod import errors
+from orcapod.contexts import get_default_context
+from orcapod.semantic_types import output_conformance
+from orcapod.semantic_types.output_conformance import (
+    ELEMENT_CHECK_LIMIT,
+    check_conformance,
+)
+
+from .test_output_conformance import make_pod, make_source
+
+
+@dataclass
+class Count:
+    """An object with an integer field."""
+
+    count: int
+
+
+@dataclass
+class Trace:
+    """An object holding a list of floats."""
+
+    values: list[float]
+
+
+@dataclass
+class Counts:
+    """An object holding a list of objects."""
+
+    items: list[Count]
+
+
+def _padding(element: Any) -> list[Any]:
+    """Enough conforming elements to take a container past the limit."""
+    return [element] * ELEMENT_CHECK_LIMIT
+
+
+def _refusal(declared: Any, value: Any) -> errors.OutputTypeError:
+    """Run a pod declared ``-> declared`` returning ``value``; return its refusal."""
+    pod = make_pod(declared, value, name="fn")
+    with pytest.raises(errors.OutputTypeError) as info:
+        list(pod.pod(make_source()).iter_data())
+    return info.value
+
+
+def test_the_limit_is_ten() -> None:
+    """The limit is a fixed, named value (developer decision, ITL-2132)."""
+    assert ELEMENT_CHECK_LIMIT == 10
+
+
+# (declared type, a short value with a wrong element, the same made long). The wrong
+# element is placed first, or at the same index, so both report the same path.
+SCREENED = [
+    pytest.param(list[int], [1, 1.5], [1, 1.5, *_padding(1)], id="float-in-list-int"),
+    pytest.param(list[int], [1, None], [1, None, *_padding(1)], id="none-in-list-int"),
+    pytest.param(
+        list[float], [1.0, 2], [1.0, 2, *_padding(1.0)], id="int-in-list-float"
+    ),
+    pytest.param(
+        list[float], [1.0, True], [1.0, True, *_padding(1.0)], id="bool-in-list-float"
+    ),
+    pytest.param(list[str], ["a", 3], ["a", 3, *_padding("a")], id="int-in-list-str"),
+    pytest.param(
+        list[bool], [True, 1], [True, 1, *_padding(True)], id="int-in-list-bool"
+    ),
+    pytest.param(
+        list[int | None],
+        [None, 1.5],
+        [None, 1.5, *_padding(1)],
+        id="float-in-list-optional-int",
+    ),
+    pytest.param(
+        list[np.float32],
+        [np.float32(1), 1.0],
+        [np.float32(1), 1.0, *_padding(np.float32(1))],
+        id="narrowing-in-list-np-float32",
+    ),
+    pytest.param(
+        list[dt.date],
+        [dt.date(2026, 1, 1), "2026-01-01"],
+        [dt.date(2026, 1, 1), "2026-01-01", *_padding(dt.date(2026, 1, 1))],
+        id="str-in-list-date",
+    ),
+    pytest.param(
+        set[int],
+        {1.5},
+        {1.5, *range(ELEMENT_CHECK_LIMIT)},
+        id="float-in-set-int",
+    ),
+    pytest.param(
+        dict[str, int],
+        {"a": 1.5},
+        {"a": 1.5, **{str(i): i for i in range(ELEMENT_CHECK_LIMIT)}},
+        id="float-value-in-dict",
+    ),
+    pytest.param(
+        dict[int, str],
+        {1.5: "a"},
+        {1.5: "a", **{i: "a" for i in range(ELEMENT_CHECK_LIMIT)}},
+        id="float-key-in-dict",
+    ),
+]
+
+
+@pytest.mark.parametrize(("declared", "short", "long"), SCREENED)
+def test_a_wrong_scalar_in_a_large_container_is_refused_as_in_a_short_one(
+    declared: Any, short: Any, long: Any
+) -> None:
+    """The type screen sends a large container with a wrong scalar element to the
+    element walk, which refuses it with the error and hint a short container gets."""
+    assert len(short) <= ELEMENT_CHECK_LIMIT < len(long)
+    short_error = _refusal(declared, short)
+    long_error = _refusal(declared, long)
+    assert str(long_error) == str(short_error)
+    assert long_error.hint == short_error.hint
+
+
+def test_a_wrong_scalar_deep_in_a_large_list_is_refused_with_its_path() -> None:
+    """The limit and the screen apply at every depth: a large list of floats inside
+    an object inside a short list is screened, and its wrong element reported."""
+    values = [0.5] * (ELEMENT_CHECK_LIMIT + 5)
+    values[7] = 2
+    error = _refusal(list[Trace], [Trace([0.5]), Trace(values)])
+    assert "[1].values[7] is int, expected float" in str(error)
+
+
+@pytest.mark.parametrize(
+    ("declared", "value"),
+    [
+        pytest.param(list[int], list(range(50)), id="list-int"),
+        pytest.param(list[int], [True, *range(50)], id="bool-for-int-walked"),
+        pytest.param(list[float | None], [None, *_padding(0.5)], id="optional"),
+        pytest.param(set[str], {str(i) for i in range(50)}, id="set-str"),
+        pytest.param(dict[str, float], {str(i): 0.5 for i in range(50)}, id="dict"),
+        pytest.param(
+            list[dt.date],
+            [dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)] * 20,
+            id="subclass-walked",
+        ),
+    ],
+)
+def test_a_conforming_large_container_is_accepted(declared: Any, value: Any) -> None:
+    """Conforming elements pass, also those of an accepted subclass type, which the
+    screen does not list and the element walk accepts."""
+    converter = get_default_context().type_converter
+    assert check_conformance(value, declared, converter) is None  # pyright: ignore[reportArgumentType]
+
+
+def test_a_large_list_of_objects_is_not_walked() -> None:
+    """Objects in a large list are not checked: the check accepts a wrong field the
+    same values in a short list are refused for."""
+    converter = get_default_context().type_converter
+    wrong = Count(count=1.5)  # pyright: ignore[reportArgumentType]  # the wrong field type is the point of the test
+    short = [wrong]
+    long = [wrong, *_padding(Count(1))]
+    mismatch = check_conformance(short, list[Count], converter)  # pyright: ignore[reportArgumentType]
+    assert mismatch is not None
+    assert mismatch.describe() == "[0].count is float, expected int"
+    assert check_conformance(long, list[Count], converter) is None  # pyright: ignore[reportArgumentType]
+
+
+def test_a_large_list_of_objects_at_depth_is_not_walked() -> None:
+    """A large list inside an object inside a short list is not walked either."""
+    converter = get_default_context().type_converter
+    wrong = Count(count=1.5)  # pyright: ignore[reportArgumentType]  # the wrong field type is the point of the test
+    assert (
+        check_conformance([Counts([wrong])], list[Counts], converter)  # pyright: ignore[reportArgumentType]
+        is not None
+    )
+    long = [Counts([wrong, *_padding(Count(1))])]
+    assert check_conformance(long, list[Counts], converter) is None  # pyright: ignore[reportArgumentType]
+
+
+def test_storage_truncates_a_float_field_of_an_object_in_a_large_list() -> None:
+    """The documented gap: a float in an ``int`` field of an object in a large list is
+    not checked, and pyarrow stores it truncated (``1.5`` as ``1``), while the object
+    passed on in memory keeps it. The same value in a short list is refused."""
+    wrong = Count(count=1.5)  # pyright: ignore[reportArgumentType]  # the wrong field type is the point of the test
+    _refusal(list[Count], [wrong])
+    pod = make_pod(list[Count], [wrong, *_padding(Count(1))])
+    table = pod.pod(make_source()).as_table()
+    stored = table.column("y").to_pylist()[0]
+    assert stored[0] == {"count": 1}
+    assert type(stored[0]["count"]) is int
+
+
+def test_storage_refuses_a_text_field_of_an_object_in_a_large_list() -> None:
+    """An element storage cannot convert is refused there, with a less specific error
+    than the check gives."""
+    wrong = Count(count="x")  # pyright: ignore[reportArgumentType]  # the wrong field type is the point of the test
+    short_error = _refusal(list[Count], [wrong])
+    long_error = _refusal(list[Count], [wrong, *_padding(Count(1))])
+    assert "[0].count is str, expected int" in str(short_error)
+    assert "[0].count" not in str(long_error)
+    assert "'y'" in str(long_error)
+
+
+def test_large_outputs_are_checked_without_walking_their_elements(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """500 objects of 500 floats each: the check visits the outer list only (the
+    measured case of ITL-2132, which took about 0.19 s before)."""
+    calls = 0
+    original = output_conformance._Checker.check  # pyright: ignore[reportPrivateUsage]
+
+    def counting(self: Any, value: object, declared: object) -> Any:
+        nonlocal calls
+        calls += 1
+        return original(self, value, declared)
+
+    monkeypatch.setattr(output_conformance._Checker, "check", counting)  # pyright: ignore[reportPrivateUsage]
+    rng = random.Random(0)
+    value = [Trace([rng.random() for _ in range(500)]) for _ in range(500)]
+    converter = get_default_context().type_converter
+    assert check_conformance(value, list[Trace], converter) is None  # pyright: ignore[reportArgumentType]
+    assert calls == 1

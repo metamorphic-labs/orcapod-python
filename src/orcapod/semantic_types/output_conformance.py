@@ -27,6 +27,28 @@ if typing.TYPE_CHECKING:
     from orcapod.logical_types.protocols import TypeConverterProtocol
 
 
+ELEMENT_CHECK_LIMIT = 10
+"""The most elements of a list, set or dict whose elements the output check walks.
+
+The output check is a convenience: it gives a specific error and hint for a returned
+value that does not match its declared type, and it must stay cheap (developer
+decision, ITL-2132). A container with more elements than this is checked as a
+container (a list is a list, a set a set, a dict a dict), and its elements are not
+walked one by one. Where the elements are declared a plain scalar type
+(``_screened_types``), their types are screened at C speed instead
+(``set(map(type, ...))``): when every element's type is exactly one the declared type
+accepts, nothing more is done; otherwise the elements are walked as for a short
+container, so a wrong element gets the same error and hint. Elements of any other
+declared type (a user class, a nested container) in a large container are left to
+storage, which may refuse them with a less specific error, or convert them silently
+(pyarrow stores ``1.5`` given for an ``int`` as ``1``).
+"""
+
+_PLAIN_SCALAR_TYPES: frozenset[type] = frozenset(
+    {bool, int, float, str, bytes, dt.date, dt.datetime, dt.time, dt.timedelta}
+)
+
+
 class Treatment(enum.Enum):
     """Whether a classified near miss is accepted or rejected."""
 
@@ -118,6 +140,36 @@ def _declared_ndarray_type(declared: object) -> type | None:
     return None
 
 
+def _screened_types(declared: object) -> frozenset[type] | None:
+    """Return the exact element types a type screen accepts for ``declared``.
+
+    Only a plain scalar type (``_PLAIN_SCALAR_TYPES``, a NumPy scalar type), optionally
+    ``| None``, is screened; ``None`` for any other type. Every type returned is one
+    ``_Checker.check`` accepts for ``declared`` without a mismatch, so an element of
+    one of these exact types needs no further check.
+    """
+    if typing.get_origin(declared) in (typing.Union, types.UnionType):
+        args = typing.get_args(declared)
+        non_none = [a for a in args if a is not type(None)]
+        if len(non_none) != 1 or len(non_none) == len(args):
+            return None
+        inner = _screened_types(non_none[0])
+        return None if inner is None else inner | {type(None)}
+    if declared in _PLAIN_SCALAR_TYPES or _numpy_type(declared) is not None:
+        return frozenset({typing.cast(type, declared)})
+    return None
+
+
+def _screen_passes(elements: typing.Iterable[object], declared: object) -> bool:
+    """Return whether the elements of a large container need no element walk.
+
+    True when ``declared`` is not screened (its elements are left unchecked) or when
+    every element's type is exactly one the screen accepts.
+    """
+    accepted = _screened_types(declared)
+    return accepted is None or set(map(type, elements)) <= accepted
+
+
 class _Checker:
     """Apply the output policy recursively using the active logical-type converter."""
 
@@ -204,6 +256,10 @@ class _Checker:
         if origin is list:
             if not isinstance(value, list):
                 return self.near(NearMiss.ITERABLE_FOR_LIST, value, declared)
+            if len(value) > ELEMENT_CHECK_LIMIT and _screen_passes(
+                value, args[0] if args else object
+            ):
+                return None
             for index, item in enumerate(value):
                 mismatch = self.check(item, args[0] if args else object)
                 if mismatch:
@@ -214,6 +270,8 @@ class _Checker:
                 return Nonconformance(
                     "", declared, value, "Return a set instead: set(value)"
                 )
+            if len(value) > ELEMENT_CHECK_LIMIT and _screen_passes(value, args[0]):
+                return None
             for item in value:
                 mismatch = self.check(item, args[0])
                 if mismatch:
@@ -225,6 +283,12 @@ class _Checker:
                     "", declared, value, "Return a dict instead: dict(value)"
                 )
             key_type, value_type = args if len(args) == 2 else (object, object)
+            if (
+                len(value) > ELEMENT_CHECK_LIMIT
+                and _screen_passes(value.keys(), key_type)
+                and _screen_passes(value.values(), value_type)
+            ):
+                return None
             for key, item in value.items():
                 mismatch = _at(self.check(key, key_type), ".keys()") or _at(
                     self.check(item, value_type), "[*]"
