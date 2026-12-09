@@ -2336,3 +2336,58 @@ def test_full_load_keeps_a_cache_with_credential_free_storage_options(
     entry = repository.publish(job)
     loaded = repository.load(entry.name, database=database)
     assert "input" in loaded.sources
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"source_type": "csv", "data_schema": {"dsn": "large_string"}},
+        {"source_type": "csv", "data_schema": {"dsn": "password=x"}},
+        {
+            "source_type": "csv",
+            "tag_schema": {"storage_options": {"AWS_SECRET_ACCESS_KEY": "x"}},
+        },
+    ],
+    ids=["dsn-column", "dsn-column-like-a-password", "storage-options-key"],
+)
+def test_saved_credential_check_reads_only_connection_configs(
+    config: dict[str, object],
+) -> None:
+    """A key named like a credential field outside a PostgreSQL or Delta config (a
+    saved schema's column) is data, never a refused credential (CodeRabbit on PR
+    733)."""
+    from orcapod.pipeline.serialization import refuse_saved_credentials
+
+    refuse_saved_credentials(config)
+    refuse_saved_credentials({"source_type": "cached", "inner_source": config})
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"source_type": "postgresql_table", "dsn": "postgresql://u:pw@h/db"},
+        {
+            "source_type": "db_table",
+            "connector": {"connector_type": "postgresql", "dsn": "password=pw"},
+        },
+        {
+            "source_type": "cached",
+            "cache_database": {
+                "type": "delta_table",
+                "storage_options": {"AWS_SECRET_ACCESS_KEY": "x"},
+            },
+        },
+    ],
+    ids=["postgresql-source", "postgresql-connector", "delta-cache"],
+)
+def test_saved_credential_check_refuses_connection_credentials(
+    config: dict[str, object],
+) -> None:
+    from orcapod.pipeline.serialization import (
+        SavedCredentialError,
+        refuse_saved_credentials,
+    )
+
+    pytest.importorskip("psycopg")
+    with pytest.raises(SavedCredentialError):
+        refuse_saved_credentials(config)
