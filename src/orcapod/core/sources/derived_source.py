@@ -5,12 +5,14 @@ import html
 import json
 import re
 from collections.abc import Collection, Mapping, Sequence
+from contextlib import nullcontext
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import pyarrow as pa
 from typing_extensions import override
 
+from orcapod.contexts.stored import reading_restored_source
 from orcapod.core.data_tags import (
     TAG_KIND_METADATA_KEY,
     stored_data_tags,
@@ -68,6 +70,7 @@ if TYPE_CHECKING:
     from orcapod.core.nodes.function_node import FunctionJobNode
     from orcapod.core.nodes.operator_node import OperatorJobNode
     from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+    from orcapod.pipeline.stored_source import StoredBindingDependency
     from orcapod.protocols.core_protocols import StreamProtocol
     from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
 
@@ -438,9 +441,11 @@ class DerivedSource(RootSource):
         ``serialization.NESTED_SOURCE_CONFIG_KEYS``: a derived source's ``origin``, a
         cached source's ``inner_source``), without rebuilding anything. A job-backed
         config with no embedded ``origin`` may use its default name, recorded as
-        ``source_name=None`` and ``source_name_given=False``. This config passes name
-        validation. ``from_config`` cannot reconstruct the job node from that config.
-        ``PipelineJob.load`` checks names before it attempts to rebuild its sources.
+        ``source_name=None`` and ``source_name_given=False``. ``from_config`` reopens
+        the job node from its ``stored_node`` locator when the upstream storage is
+        available. Without the locator, the config still passes name validation but
+        cannot be rebuilt. ``PipelineJob.load`` checks names before it attempts to
+        rebuild its sources.
 
         Args:
             config: A source config, as ``to_config`` writes it.
@@ -484,6 +489,11 @@ class DerivedSource(RootSource):
         # methods explicitly identify their route.
         route: TagsAsDataRoute = kwargs.pop("_tags_as_data_route", "DerivedSource")
         source_only = bool(kwargs.pop("_source_only", False))
+        stored_origin = bool(kwargs.pop("_stored_origin", False))
+        self._stored_dependencies: tuple[StoredBindingDependency, ...] = kwargs.pop(
+            "_stored_dependencies", ()
+        )
+        detached_origin = source_only or stored_origin
         self._saved_display_schema: SavedSchemaDisplay | None = kwargs.pop(
             "_saved_display_schema", None
         )
@@ -498,7 +508,7 @@ class DerivedSource(RootSource):
                 raise ValueError(
                     "record_id_columns is only used together with tags_as_data."
                 )
-        if not source_only and isinstance(origin, RunHoldingNode):
+        if not detached_origin and isinstance(origin, RunHoldingNode):
             # Constructing a stored-result source can inspect the live node's
             # schema or hash.
             require_live_source_bindings((origin,))
@@ -525,6 +535,7 @@ class DerivedSource(RootSource):
             warn_provisional_tags_as_data(route)
         self._origin = origin
         self._source_only = source_only
+        self._detached_origin = detached_origin
         self._record_id_columns = key_columns
         self._key_columns = key_columns or ()
         self._cached_stream: ArrowTableStream | None = None
@@ -535,7 +546,7 @@ class DerivedSource(RootSource):
         self._origin_seen: datetime | None = None
         with identity_lock:
             self._origin_bindings = (
-                () if source_only else capture_output_bindings(origin)
+                () if detached_origin else capture_output_bindings(origin)
             )
             self._origin_lineage_version = output_lineage_version()
             self._origin_stored_run_hash = self._stored_origin_run_hash()
@@ -581,7 +592,7 @@ class DerivedSource(RootSource):
         Returns:
             The identity structure.
         """
-        if not self._source_only and not isinstance(self._origin, RootSource):
+        if not self._detached_origin and not isinstance(self._origin, RootSource):
             require_bound_identity_origin(self._origin)
         self._require_origin_bindings()
         identity = super().identity_structure()
@@ -647,9 +658,10 @@ class DerivedSource(RootSource):
     def to_config(self, db_registry: Any = None) -> dict[str, Any]:
         """Serialize this source to a JSON-compatible dict.
 
-        The origin's own config is embedded when the origin is a source, which
-        makes the derived source reloadable whenever its origin is. The
-        ``source_id`` is the one given. A default is recomputed from the job node.
+        Embed the origin's own config for a source, or the storage location for
+        a job node. A default source ID is recomputed from the origin.
+        A read-only view's stored source saves as ``node.as_source()`` of the normally
+        loaded node does, with the dependencies recorded in the saved graph.
 
         Args:
             db_registry: Optional database registry, forwarded to the origin.
@@ -681,6 +693,16 @@ class DerivedSource(RootSource):
             and origin_to_config is not None
         ):
             config["origin"] = origin_to_config(db_registry=db_registry)
+        elif not isinstance(self._origin, RootSource):
+            from orcapod.pipeline.stored_source import stored_node_config
+
+            if (
+                stored := stored_node_config(
+                    self._origin,
+                    self._stored_dependencies if self._detached_origin else None,
+                )
+            ) is not None:
+                config["stored_node"] = stored
         config.update(self._identity_config())
         return config
 
@@ -688,6 +710,16 @@ class DerivedSource(RootSource):
     def config_for_resave(cls, config: dict[str, Any]) -> dict[str, Any]:
         """Apply the save policy of the retained origin."""
         from orcapod.pipeline.serialization import source_config_for_resave
+        from orcapod.pipeline.stored_source import stored_node_config_for_resave
+
+        stored = config.get("stored_node")
+        if isinstance(stored, dict):
+            config = dict(config)
+            saved = stored_node_config_for_resave(cast("dict[str, Any]", stored))
+            if saved is None:
+                del config["stored_node"]
+            else:
+                config["stored_node"] = saved
 
         origin = config.get("origin")
         if not isinstance(origin, dict):
@@ -701,9 +733,13 @@ class DerivedSource(RootSource):
 
     @classmethod
     def check_saved_config(cls, config: dict[str, Any]) -> None:
-        """Validate saved tag-copy names before resolving the origin."""
+        """Validate saved tag-copy names and locators before resolving the origin."""
         if targets := config.get("tags_as_data"):
             schema_utils.require_names_not_system(targets.values())
+        if "stored_node" in config:
+            from orcapod.pipeline.stored_source import check_saved_stored_node
+
+            check_saved_stored_node(config["stored_node"])
 
     @classmethod
     def from_config(
@@ -719,8 +755,7 @@ class DerivedSource(RootSource):
             A new ``DerivedSource`` over the rebuilt origin.
 
         Raises:
-            NotImplementedError: If the config holds no origin: a derived source
-                over a job node cannot be rebuilt from a config.
+            NotImplementedError: If an older config holds no origin or stored node.
             ValueError: If a tag-copy config requires a name and lacks one.
         """
         from orcapod.pipeline.serialization import resolve_source_from_config
@@ -735,17 +770,28 @@ class DerivedSource(RootSource):
         cls.require_saved_source_id(config)
         cls.check_saved_config(config)
 
-        if config.get("origin") is None:
+        stored = config.get("stored_node")
+        dependencies: tuple[StoredBindingDependency, ...] = ()
+        if (source_config := config.get("origin")) is not None:
+            origin = resolve_source_from_config(source_config, db_registry=db_registry)
+        elif stored is not None:
+            from orcapod.pipeline.stored_source import resolve_stored_node
+
+            origin, dependencies = resolve_stored_node(stored, db_registry=db_registry)
+        else:
             raise NotImplementedError(
                 "A DerivedSource over a job node cannot be reconstructed from "
-                "config: its rows live in the node's pipeline database."
+                "this config: it does not contain the node's storage location."
             )
-        origin = resolve_source_from_config(config["origin"], db_registry=db_registry)
+        from_node = source_config is None
         return cls(
             origin,
             source_id=cls.saved_source_name(config),
             tags_as_data=config["tags_as_data"],
             record_id_columns=config.get("record_id_columns"),
+            _stored_origin=from_node,
+            _stored_dependencies=dependencies,
+            _tags_as_data_route="node.as_source()" if from_node else "DerivedSource",
         )
 
     # -------------------------------------------------------------------------
@@ -857,9 +903,28 @@ class DerivedSource(RootSource):
         return None
 
     @property
-    def stored_result_origin(self) -> StreamProtocol | None:
-        """Return the stored-result node whose live schema and keys this source uses."""
+    def stored_result_origin(self) -> FunctionJobNode | OperatorJobNode | None:
+        """Return the stored-result node for the slot dependency walk."""
         if self._source_only or self.live_source_inputs is not None:
+            return None
+        return cast("FunctionJobNode | OperatorJobNode", self._origin)
+
+    @property
+    def stored_binding_dependencies(self) -> tuple[StoredBindingDependency, ...]:
+        """Return saved slot dependencies that the detached reader cannot walk."""
+        return self._stored_dependencies
+
+    @property
+    def restored_result_origin(self) -> FunctionJobNode | OperatorJobNode | None:
+        """Expose a reopened reader's physical storage to slot binding validation.
+
+        A read-only view's result (``_source_only``) is exposed too: it reads the
+        same stored run as the loaded node's ``as_source()``, so it is refused where
+        that is. Only its stored identity is read, never its live inputs.
+        """
+        if isinstance(self._origin, RootSource) or not (
+            self._detached_origin or self._source_only
+        ):
             return None
         return self._origin
 
@@ -876,7 +941,7 @@ class DerivedSource(RootSource):
 
     def _refresh_origin_bindings(self) -> bool:
         """Drop cached rows when the origin's bindings or stored run change."""
-        if self._source_only:
+        if self._detached_origin:
             return False
         if (
             self._origin_lineage_version == output_lineage_version()
@@ -953,13 +1018,41 @@ class DerivedSource(RootSource):
         if isinstance(origin, RootSource):
             return origin.as_table(columns={"system_tags": True})
         try:
-            if isinstance(origin, OperatorJobNode):
-                records = origin._stored_rows_for_source()  # pyright: ignore[reportPrivateUsage]  # internal stored read for derivation
-            else:
-                records = origin.get_all_records(all_info=True)
+            diagnostics = (
+                reading_restored_source(origin.label)
+                if self._detached_origin and not self._source_only
+                else nullcontext()
+            )
+            with diagnostics:
+                if isinstance(origin, OperatorJobNode):
+                    records = origin._stored_rows_for_source()  # pyright: ignore[reportPrivateUsage]  # internal stored read for derivation
+                else:
+                    records = origin.get_all_records(all_info=True)
+                if (
+                    self._detached_origin
+                    and not self._source_only
+                    and (records is None or records.num_rows == 0)
+                ):
+                    # A table that disappeared also reads as no rows: tell it apart
+                    # from a readable table with no matching rows.
+                    from orcapod.pipeline.stored_source import require_stored_tables
+
+                    require_stored_tables(origin)
+        except Warning:
+            raise
         except Exception as exc:
             if self._source_only:
                 exc.add_note(f"Reading stored results of node {origin.label!r}.")
+            elif self._detached_origin:
+                from orcapod.pipeline.stored_source import StoredSourceUnavailableError
+
+                reason = (
+                    f" ({exc})" if isinstance(exc, StoredSourceUnavailableError) else ""
+                )
+                raise StoredSourceUnavailableError(
+                    f"Could not read stored results of node {origin.label!r}{reason}. "
+                    "Rebind the source slot to an available source."
+                ) from None
             raise
         if self._source_only and (records is None or records.num_rows == 0):
             raise RuntimeError(
@@ -1282,7 +1375,12 @@ class DerivedSource(RootSource):
         seen = self._origin.last_modified
         stream = self._build_derived_stream()
         require_current_bindings(bindings)
-        self._cached_stream = stream if stream.as_table().num_rows else None
+        # A restored binding compares each storage read with the rows it last saw.
+        # Keep that comparison point even if the table had no matching rows yet.
+        keep_empty = self._detached_origin and not self._source_only
+        self._cached_stream = (
+            stream if keep_empty or stream.as_table().num_rows else None
+        )
         self._origin_seen = seen
         return stream
 
@@ -1320,7 +1418,11 @@ class DerivedSource(RootSource):
         if isinstance(self._origin, RootSource):
             _ = self._origin.check_for_new_data()
         seen = self._origin.last_modified
-        if seen == self._origin_seen:
+        # A reconnected node has no live producer to report its modified time.
+        check_storage = self._detached_origin and not self._source_only
+        if seen == self._origin_seen and not (
+            check_storage and self._cached_stream is not None
+        ):
             return rebound
         if self._cached_stream is None:
             self._origin_seen = seen
@@ -1338,7 +1440,9 @@ class DerivedSource(RootSource):
         self._origin_seen = seen
         if unchanged:
             return False
-        self._cached_stream = stream if stream.as_table().num_rows else None
+        self._cached_stream = (
+            stream if check_storage or stream.as_table().num_rows else None
+        )
         self._update_modified_time()
         return True
 

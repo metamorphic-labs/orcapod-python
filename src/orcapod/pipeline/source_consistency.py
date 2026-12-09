@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, cast
 
 from orcapod.errors import (
@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from orcapod.pipeline.job import PipelineJob
     from orcapod.pipeline.pod_invocation import PodInvocation
     from orcapod.pipeline.restrictions import Rebinding
+    from orcapod.pipeline.stored_source import StoredBindingDependency
     from orcapod.protocols.core_protocols import StreamProtocol
     from orcapod.types import ContentHash
 
@@ -29,7 +30,7 @@ SourceUse = tuple[str, "StreamProtocol"]
 
 
 def binding_dependency_error(
-    dependency: StreamProtocol, name: str | None = None
+    dependency: StreamProtocol | StoredBindingDependency, name: str | None = None
 ) -> SourceSpecMismatchError:
     """Name the dependency that makes a slot binding unsupported."""
     from orcapod.core.nodes.source_node import SourceJobNode
@@ -59,6 +60,14 @@ def owned_node_dependency(
     )
     if isinstance(dependency, RunHoldingNode) and dependency._belongs_to_job(owner):  # pyright: ignore[reportPrivateUsage]  # binding checks use node provenance
         return dependency
+    if (
+        isinstance(stream, DerivedSource)
+        and (restored := stream.restored_result_origin) is not None
+    ):
+        from orcapod.pipeline.stored_source import job_owns_stored_node
+
+        if job_owns_stored_node(owner, restored):
+            return restored
     return None
 
 
@@ -70,11 +79,101 @@ class _Binding:
     slot: SourceJobNode | None = None
 
 
+def stored_binding_dependencies(
+    stream: StreamProtocol,
+) -> tuple[StoredBindingDependency, ...]:
+    """Record foreign stored-result dependencies without serializing their graphs."""
+    from orcapod.core.nodes.source_node import SourceJobNode
+    from orcapod.core.sources.derived_source import DerivedSource
+    from orcapod.pipeline.restrictions import streams_beneath
+    from orcapod.pipeline.stored_source import (
+        StoredBindingDependency,
+        stored_node_job_scope,
+    )
+
+    pending: list[
+        tuple[StreamProtocol, tuple[str, ...], StoredBindingDependency | None]
+    ] = [(stream, (), None)]
+    seen: set[tuple[int, str | None]] = set()
+    dependencies: dict[StoredBindingDependency, None] = {}
+    while pending:
+        current, via, producer = pending.pop()
+        key = (id(current), None if producer is None else producer.scope)
+        if key in seen:
+            continue
+        seen.add(key)
+        if isinstance(current, DerivedSource):
+            origin = current.stored_result_origin
+            if origin is not None:
+                scope = stored_node_job_scope(origin)
+                producer = (
+                    None
+                    if scope is None
+                    else StoredBindingDependency(scope, origin.label, via)
+                )
+                if producer is not None:
+                    dependencies[producer] = None
+            elif (restored := current.restored_result_origin) is not None:
+                # A read-only view's result: record its producer itself, without
+                # walking the view's unbound inputs (ITL-2072).
+                scope = stored_node_job_scope(restored)
+                if scope is not None:
+                    dependencies[
+                        StoredBindingDependency(scope, restored.label, via)
+                    ] = None
+            # Recorded even where the origin cannot be walked: a read-only view's
+            # result source holds only its saved graph's record.
+            for saved in current.stored_binding_dependencies:
+                dependencies[replace(saved, via=via + saved.via)] = None
+            if origin is not None:
+                pending.append((origin, via, producer))
+                continue
+        if isinstance(current, SourceJobNode):
+            if producer is not None:
+                dependencies[replace(producer, via=via, slot=current.name)] = None
+            via += (current.name,)
+            if current.bound_source is None:
+                # A read-only view's slot: what its saved binding records (ITL-2072).
+                for saved in current._saved_binding_dependencies:  # pyright: ignore[reportPrivateUsage]  # set by the read-only loader
+                    dependencies[replace(saved, via=via + saved.via)] = None
+        pending.extend(
+            (upstream, via, producer) for upstream in reversed(streams_beneath(current))
+        )
+    return tuple(dependencies)
+
+
+def _saved_dependency(
+    stream: StreamProtocol, owner: PipelineJob, slot: SourceJobNode | None
+) -> StoredBindingDependency | None:
+    """Check recorded producer dependencies against the receiving job's storage."""
+    from orcapod.core.sources.derived_source import DerivedSource
+    from orcapod.pipeline.stored_source import (
+        resolve_stored_job_scope,
+        stored_job_scopes,
+    )
+
+    if not isinstance(stream, DerivedSource) or not stream.stored_binding_dependencies:
+        return None
+    scopes = stored_job_scopes(owner)
+    if not scopes:
+        return None
+    matching = [
+        dependency
+        for dependency in stream.stored_binding_dependencies
+        if resolve_stored_job_scope(dependency.scope) in scopes
+    ]
+    for dependency in matching:
+        if slot is not None and dependency.slot == slot.name:
+            slots = tuple(dict.fromkeys((slot.name, *dependency.via)))
+            raise live_input_cycle_error(stream.label, slots=slots)
+    return matching[0] if matching else None
+
+
 def _binding_dependency(
     streams: Iterable[StreamProtocol],
     binding: _Binding | None = None,
     rebinding: Rebinding = (),
-) -> StreamProtocol | None:
+) -> StreamProtocol | StoredBindingDependency | None:
     """Walk live and stored-result dependencies before a read resolves them.
 
     The path tracks identity across all wrappers and jobs. At a stored-result
@@ -106,6 +205,8 @@ def _binding_dependency(
                 dependency = stream
             elif owner is not None:
                 dependency = owned_node_dependency(stream, owner)
+                if dependency is None:
+                    dependency = _saved_dependency(stream, owner, current_binding.slot)
             if dependency is not None:
                 if current_binding.slot is None:
                     return dependency
@@ -152,6 +253,8 @@ def _binding_dependency(
                 continue
             checked_origins.add(origin_key)
             dependency = owned_node_dependency(stream, owner)
+            if dependency is None:
+                dependency = _saved_dependency(stream, owner, slot)
             if dependency is not None:
                 if slot is None:
                     return dependency
@@ -168,7 +271,7 @@ def _binding_dependency(
 
 def independent_source_dependency(
     source: StreamProtocol | None, owner: PipelineJob | None = None
-) -> StreamProtocol | None:
+) -> StreamProtocol | StoredBindingDependency | None:
     """Return a forbidden dependency before inferring or creating a source slot."""
     if source is None:
         return None

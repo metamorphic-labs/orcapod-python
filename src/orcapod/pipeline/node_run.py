@@ -313,25 +313,31 @@ def run_sources(streams: Iterable[Any]) -> list[Any]:
     Returns:
         Every ``RootSource`` met, once each.
     """
+    return [source for source, _ in _run_sources_with_slots(streams)]
+
+
+def _run_sources_with_slots(streams: Iterable[Any]) -> list[tuple[Any, str | None]]:
+    """Remember the first receiving slot for each source's check diagnostics."""
     from orcapod.core.nodes.source_node import SourceJobNode
     from orcapod.core.sources.base import RootSource
 
-    found: list[Any] = []
+    found: list[tuple[Any, str | None]] = []
     visited: list[Any] = []
-    pending = list(streams)
+    pending: list[tuple[Any, str | None]] = [(stream, None) for stream in streams]
     while pending:
-        stream = pending.pop(0)
+        stream, slot = pending.pop(0)
         if any(stream is seen for seen in visited):
             continue
         visited.append(stream)
         if isinstance(stream, SourceJobNode):
             if stream.bound_source is not None:
-                pending.append(stream.bound_source)
+                pending.append((stream.bound_source, stream.name))
         elif isinstance(stream, RootSource):
-            if not any(stream is source for source in found):
-                found.append(stream)
+            found.append((stream, slot))
         else:
-            pending.extend(getattr(stream, "upstreams", ()))
+            pending.extend(
+                (upstream, slot) for upstream in getattr(stream, "upstreams", ())
+            )
     return found
 
 
@@ -565,8 +571,8 @@ def check_sources(streams: Iterable[Any]) -> tuple[str, ...]:
     source that found new data has moved its modified time, so the nodes below it are
     stale. A changed cached row refuses the run (ITL-1396). Other check failures
     issue one ``SourceCheckFailedWarning`` (developer, November 14, 2026) naming
-    the source and the error, at the user's line that started the run and at every run,
-    and the run proceeds with the data the source holds (a ``PollingSource`` that a run
+    the source, its slot when known, and the error at the user's line on every run.
+    The run proceeds with the data the source holds (a ``PollingSource`` that a run
     reads is polled again by that read, and a poll that fails then raises: ITL-1139).
 
     Args:
@@ -577,23 +583,26 @@ def check_sources(streams: Iterable[Any]) -> tuple[str, ...]:
     """
     import sys
 
+    from orcapod.contexts.stored import reading_source_slot
     from orcapod.errors import SourceCheckFailedWarning
     from orcapod.utils.warning_utils import outside_orcapod_stacklevel, warn_at_frame
 
     unchecked: list[str] = []
-    for source in run_sources(streams):
+    for source, slot in _run_sources_with_slots(streams):
         try:
-            source.check_for_new_data()
+            with reading_source_slot(slot):
+                source.check_for_new_data()
         except CachedSourceChangedRowError:
             raise
         except Exception as exc:
             name = source_name(source)
             unchecked.append(name)
+            receiving = f" (receiving slot {slot!r})" if slot is not None else ""
             # Shown at the user's line that started the run, at every run, as
             # RowFailuresWarning is: the next run's failure is never hidden.
             caller = sys._getframe(outside_orcapod_stacklevel() - 1)  # pyright: ignore[reportPrivateUsage]  # as the warnings module does
             warn_at_frame(
-                f"Source {name!r} could not be checked for new data: "
+                f"Source {name!r} could not be checked for new data{receiving}: "
                 f"{type(exc).__name__}: {str(exc).rstrip('.')}. The run proceeds "
                 "with the data the source already holds.",
                 SourceCheckFailedWarning,

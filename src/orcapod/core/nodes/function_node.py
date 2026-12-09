@@ -117,6 +117,7 @@ from orcapod.contexts.stored import (
     find_stale_tables,
     report_rows_of_other_data_contexts,
     report_unexpected_row_count,
+    restored_read_label,
     require_storable,
     require_storable_path,
 )
@@ -2875,6 +2876,12 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         """The stored run selected independently of a restored function's inputs."""
         return self._stored_run_content_hash if self._function_pod is not None else None
 
+    def _stored_source_pipeline_hash(self) -> str:
+        """Return the schema identity of the pipeline table read by a derived source."""
+        if self._saved_view_hash is not None and self._committed_run is None:
+            return self._descriptor["pipeline_hash"]
+        return self.pipeline_hash().to_string()
+
     def _saved_view_pipeline_path(
         self, saved_hash: ContentHash | None
     ) -> tuple[str, ...]:
@@ -2885,7 +2892,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             return self._committed_run[1]
         descriptor = self._descriptor
         uri = tuple(descriptor["function_config"]["uri"])
-        path = uri + (f"schema:{_bare_digest(descriptor['pipeline_hash'])}",)
+        path = uri + (f"schema:{_bare_digest(self._stored_source_pipeline_hash())}",)
         if self._table_scope == "content_hash":
             path += (f"instance:{saved_hash.to_hex()}",)
         return path + (PIPELINE_DB_SCHEMA_VERSION,)
@@ -5275,12 +5282,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 # input, not its output) and would silently cause cache misses.
                 raw_hash = row.get(constants.OUTPUT_DATA_HASH_COL)
                 if raw_hash is None:
+                    label = restored_read_label.get()
                     logger.warning(
-                        "Pipeline DB row missing %r column — EmptyData will have "
-                        "no cached hash; flow-through unavailable for this row. "
-                        "instance_id: %r",
+                        "%sPipeline DB row missing %r column — EmptyData will have "
+                        "no cached hash; flow-through unavailable for this row.%s",
+                        f"{label}: " if label is not None else "",
                         constants.OUTPUT_DATA_HASH_COL,
-                        instance,
+                        f" instance_id: {instance!r}" if label is None else "",
                     )
                     cached_hash = None
                 else:
@@ -5311,8 +5319,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     merged_df.select(INSTANCE_ID_COL), on=INSTANCE_ID_COL, how="anti"
                 )
             if missing_instances.height > 0:
+                label = restored_read_label.get()
                 logger.warning(
-                    _NO_STORED_RESULT_MESSAGE,
+                    "%s" + _NO_STORED_RESULT_MESSAGE,
+                    f"{label}: " if label is not None else "",
                     missing_instances.get_column(INSTANCE_ID_COL).n_unique(),
                 )
 

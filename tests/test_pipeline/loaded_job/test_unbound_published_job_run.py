@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -168,13 +169,15 @@ def test_load_only_reports_job_backed_source_and_runs_after_bind(
     elif naming == "uri":
         assert (published / "stored_readings").as_uri() not in stderr
     assert str(published) not in stderr
-    info = [
+    # The saved binding names unavailable upstream tables, so it is not reconnected.
+    unavailable = [
         line
         for line in stderr.splitlines()
-        if "reads another job's stored results" in line
+        if "Could not reconstruct source" in line and "(derived)" in line
     ]
-    assert len(info) == 1
-    assert f"Source {label} reads" in info[0] and "node.as_source()" in info[0]
+    assert len(unavailable) == 1
+    assert f"source {label} (derived)" in unavailable[0]
+    assert "upstream function result table is missing" in unavailable[0]
     warnings = _binding_warnings(stderr)
     assert len(warnings) == 2
     for warning in warnings:
@@ -636,15 +639,31 @@ def _verify_derived_run(root: Path, loader: str, naming: str) -> None:
     """Restore an external stored-result binding without running its upstream job."""
     db = DeltaTableDatabase(str(root / "store"))
     name = f"{DERIVED_JOB_NAME}_{naming}"
-    if loader == "repository":
-        job = PipelineRepository(db).load(name, database=db)
-    else:
-        job = PipelineJob.load(root / f"{name}.json", database=db)
+
+    def load() -> PipelineJob:
+        if loader == "repository":
+            return PipelineRepository(db).load(name, database=db)
+        return PipelineJob.load(root / f"{name}.json", database=db)
+
     upstream = PipelineJob.load(root / "upstream.json", database=db)
     upstream.bind(sources={"readings": _source("readings")})
     stored = _stored_source(upstream, root, naming)
     # A default stored-result binding takes its origin node's label as its slot name.
     slot = stored.default_slot_name or stored.source_name
+
+    # With the upstream tables available the saved binding reconnects (ITL-2072).
+    reconnected = load()
+    assert reconnected.unbound_sources == []
+    assert reconnected.sources[slot].content_hash() == stored.content_hash()
+
+    # Without them the slot stays unbound and the load-only run reports it.
+    upstream_tables = root / "store" / UPSTREAM_JOB_NAME[0]
+    moved = root / "upstream_tables_moved"
+    shutil.move(upstream_tables, moved)
+    try:
+        job = load()
+    finally:
+        shutil.move(moved, upstream_tables)
     assert job.unbound_sources == [slot]
     selected = _operator(job, "selected")
     assert selected.is_stale and selected.as_polars_df().height == 0

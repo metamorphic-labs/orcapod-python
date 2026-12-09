@@ -98,6 +98,7 @@ if TYPE_CHECKING:
     from orcapod.core.output_bindings import OutputBindings
     from orcapod.core.streams.arrow_table_stream import WholeRead
     from orcapod.pipeline.job import PipelineJob
+    from orcapod.pipeline.stored_source import StoredBindingDependency
     from orcapod.protocols.core_protocols import SourceProtocol, StreamProtocol
     from orcapod.protocols.core_protocols.streams import (
         RecordBatchInput,
@@ -2085,7 +2086,7 @@ def prospective_source_bindings(
         tuple[SourceJobNode, StreamProtocol | None, _DeclaredForm | None]
     ],
 ) -> Iterator[None]:
-    """Expose validated candidate bindings to storage checks in the current context."""
+    """Expose candidate bindings to schema and identity checks in the current context."""
     if not bindings:
         yield
         return
@@ -2204,6 +2205,9 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         self._declared_form: _DeclaredForm | None = None
         self._binding_owner: weakref.ReferenceType[PipelineJob] | None = None
         self._slot_display_position: int | None = None
+        # A read-only view's unbound slot keeps what its saved job-backed binding
+        # records, so its stored results save the same dependencies (ITL-2072).
+        self._saved_binding_dependencies: tuple[StoredBindingDependency, ...] = ()
         if bound_source is not None:
             # Checks the source and, for a narrower one, records how its rows become
             # rows of the declared schema (ITL-1112), as the setter does, but does not
@@ -2592,7 +2596,8 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             # one whose rows report another data context than the node's: its rows,
             # as main iterated them (the edge table is built in the node's context).
             return None
-        table = source.as_table(columns=ZERO_ROW_INPUT_COLUMNS)
+        with self._stored_source_read():
+            table = source.as_table(columns=ZERO_ROW_INPUT_COLUMNS)
         if not system_tags_as_rows_give(table):
             # System tags the rows would type otherwise (a narrow integer, a
             # nullable field): the rows decide, as on main.
@@ -2816,9 +2821,42 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                 f"SourceJobNode '{self._name}' has no concrete source bound. "
                 "Call job.bind(sources={'<name>': source}) before running."
             )
+        with self._stored_source_read():
+            rows = self._rows_read_in_slot(iter(source.iter_data()))
         if self._declared_form is None:
-            return source.iter_data()
-        return self._declared_rows(source.iter_data(), self._declared_form)
+            return rows
+        return self._declared_rows(rows, self._declared_form)
+
+    def _rows_read_in_slot(
+        self, rows: Iterator[tuple[TagProtocol, DataProtocol]]
+    ) -> Iterator[tuple[TagProtocol, DataProtocol]]:
+        """Advance a lazy source in this slot's read context, one row at a time.
+
+        A source may only create its generator when asked for rows (a function pod's
+        stream over a restored source); its reads happen at each advance. The
+        context is entered for each advance only, so it never leaks to the caller
+        between rows.
+        """
+        while True:
+            with self._stored_source_read():
+                try:
+                    row = next(rows)
+                except StopIteration:
+                    return
+            yield row
+
+    @contextlib.contextmanager
+    def _stored_source_read(self) -> Iterator[None]:
+        """Name this slot in a restored source's read diagnostics."""
+        from orcapod.contexts.stored import reading_source_slot
+        from orcapod.pipeline.stored_source import StoredSourceUnavailableError
+
+        try:
+            with reading_source_slot(self.name):
+                yield
+        except StoredSourceUnavailableError as exc:
+            exc.add_note(f"Reading stored results for source slot {self.name!r}.")
+            raise
 
     def _typed_zero_row_table(self) -> "pa.Table | None":
         """The bound source's zero-row table in the declared form; ``None`` if unknown.
@@ -2871,24 +2909,26 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                 note="no source bound",
             )
         if self._declared_form is None:
-            return head_of(source.head(n, columns=columns, all_info=all_info), self)
+            with self._stored_source_read():
+                return head_of(source.head(n, columns=columns, all_info=all_info), self)
         # The source's own head, read with every column group the declared stream
         # needs; the declared stream then selects the asked-for groups and computes
         # the content hashes of the declared rows. Nothing is computed.
         config = ColumnConfig.handle_config(columns, all_info=all_info)
-        view = head_of(
-            source.head(
-                n,
-                columns=ColumnConfig(
-                    meta=True,
-                    source=True,
-                    system_tags=True,
-                    context=True,
-                    sort_by_tags=config.sort_by_tags,
+        with self._stored_source_read():
+            view = head_of(
+                source.head(
+                    n,
+                    columns=ColumnConfig(
+                        meta=True,
+                        source=True,
+                        system_tags=True,
+                        context=True,
+                        sort_by_tags=config.sort_by_tags,
+                    ),
                 ),
-            ),
-            self,
-        )
+                self,
+            )
         table = self._declared_stream(source, self._declared_form, view.table).as_table(
             columns=config
         )
@@ -2921,7 +2961,13 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                 "Call job.bind(sources={'<name>': source}) before running."
             )
         form = self._declared_form
-        async for tag, data in source.async_iter_data():
+        rows = aiter(source.async_iter_data())
+        while True:
+            try:
+                with self._stored_source_read():
+                    tag, data = await anext(rows)
+            except StopAsyncIteration:
+                break
             yield (tag, data) if form is None else self._declared_row(tag, data, form)
 
     def output_schema(
@@ -2978,17 +3024,18 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                 f"SourceJobNode '{self._name}' has no concrete source bound. "
                 "Call job.bind(sources={'<name>': source}) before calling as_table()."
             )
-        if self._declared_form is None:
-            return source.as_table(columns=columns, all_info=all_info)
-        table = source.as_table(
-            columns={
-                "meta": True,
-                "source": True,
-                "system_tags": True,
-                "context": True,
-                "sort_by_tags": False,
-            }
-        )
+        with self._stored_source_read():
+            if self._declared_form is None:
+                return source.as_table(columns=columns, all_info=all_info)
+            table = source.as_table(
+                columns={
+                    "meta": True,
+                    "source": True,
+                    "system_tags": True,
+                    "context": True,
+                    "sort_by_tags": False,
+                }
+            )
         return self._declared_stream(source, self._declared_form, table).as_table(
             columns=columns, all_info=all_info
         )

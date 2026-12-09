@@ -602,7 +602,7 @@ def saved_source_display_class(config: dict[str, Any]) -> str:
         "data_frame",
     }:
         return ""
-    if kind == "derived":
+    if kind == "derived" and not isinstance(config.get("stored_node"), dict):
         origin = config.get("origin")
         if not isinstance(origin, dict) or not saved_source_display_class(origin):
             return ""

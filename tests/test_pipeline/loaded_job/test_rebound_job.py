@@ -2,11 +2,13 @@
 
 import json
 from pathlib import Path
+from unittest.mock import patch
 from typing import Any
 
 import pytest
 
 from orcapod import PipelineJob, function_pod
+from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.database_writes import DatabaseWrites
 from orcapod.core.nodes import FunctionJobNode
 from orcapod.databases import DeltaTableDatabase
@@ -15,7 +17,7 @@ from orcapod.operators import SelectDataColumns
 from orcapod.pipeline.node_run import RunPublication
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.protocols.core_protocols import StreamProtocol
-from orcapod.sources import CSVSource
+from orcapod.sources import CSVSource, DerivedSource
 from orcapod.types import CacheMode, ContentHash
 
 
@@ -65,7 +67,10 @@ async def test_committed_run_invalidates_downstream_stored_source_identity(
             SelectDataColumns(["value", "step"])(initial, label="origin")
     cache = database.at("parent")
     if origin_kind == "operator":
-        original.nodes["origin"].attach_databases(cache, cache_mode=CacheMode.LOG)
+        operator_node = original.nodes["origin"]
+        assert isinstance(operator_node, OperatorJobNode)
+        operator_node._table_scope = "content_hash"  # pyright: ignore[reportPrivateUsage]  # distinct paths for the saved and live runs
+        operator_node.attach_databases(cache, cache_mode=CacheMode.LOG)
     original.run()
     original.save(path)
 
@@ -82,12 +87,28 @@ async def test_committed_run_invalidates_downstream_stored_source_identity(
     parent.bind(sources={"input": replacement})
     previous_hash = node.content_hash()
     previous_source_id = source.source_id
+    if origin_kind == "operator":
+        (stored_path,) = cache.list_table_paths(
+            original.nodes["origin"].node_identity_path
+        )
+        with patch.object(cache, "refresh_table", wraps=cache.refresh_table) as refresh:
+            assert source.as_table()["value"].to_pylist() == [1]
+        refresh.assert_called_once_with(stored_path)
     if asynchronous:
         await child.run_async()
     else:
         child.run()
     assert node.as_source().as_table()["doubled"].to_pylist() == [
         4 if origin_kind == "function" else 2
+    ]
+    child_path = tmp_path / "child.json"
+    child.save(child_path)
+    restored_source = next(iter(PipelineJob.load(child_path).sources.values()))
+    assert isinstance(restored_source, DerivedSource)
+    origin_column = "result" if origin_kind == "function" else "value"
+    assert restored_source.source_id == previous_source_id
+    assert restored_source.as_table()[origin_column].to_pylist() == [
+        2 if origin_kind == "function" else 1
     ]
 
     if asynchronous:
@@ -107,6 +128,13 @@ async def test_committed_run_invalidates_downstream_stored_source_identity(
     assert (
         fresh.nodes["double"].as_source().as_table()["doubled"].to_pylist() == expected
     )
+    child.save(child_path)
+    restored_source = next(iter(PipelineJob.load(child_path).sources.values()))
+    assert isinstance(restored_source, DerivedSource)
+    assert restored_source.source_id == source.source_id
+    assert restored_source.as_table()[origin_column].to_pylist() == [
+        6 if origin_kind == "function" else 5
+    ]
 
 
 @pytest.mark.asyncio

@@ -126,6 +126,15 @@ Three more things a job node offers:
   even before the node has run in this process.
 - **`upstreams`** and **`label`** let you walk the pipeline backwards.
 
+Saving a job with an `as_source()` input over Delta Lake storage records the
+upstream node's storage location. `PipelineJob.load()` and
+`PipelineRepository.load()` reconnect such an input when they can open the saved
+Delta tables with their own storage settings. If a saved location is
+unavailable, loading warns and leaves the slot unbound. Warnings when reading a
+reconnected input identify the receiving slot. An `as_source()` input over
+connector-backed storage saves no location: loading leaves its slot unbound, and
+you rebind it by hand (ITL-2079).
+
 As a stopgap pending ITL-1559, a job cannot absorb steps from another job by
 capturing compiled nodes or other streams that depend on the other job's
 bindable source slots (`SourceJobNode`). The same restriction applies to
@@ -192,7 +201,10 @@ saved schema and leaves row previews to an explicit `head()` call.
 `view.nodes[label]` for exact-string lookup. `view.nodes` holds the stored sources for
 function nodes with a saved run key and a result database and operators with an
 existing cache. The sources preserve the identity, Arrow schemas, provenance and
-row selection of `node.as_source()` and can feed another job.
+row selection of `node.as_source()` and can feed another job. A job that uses one
+saves and publishes as it would with `node.as_source()` of the normally loaded job;
+the saved binding records the upstream job's dependencies as its saved graph holds
+them, for the check against feedback between jobs.
 `view.unavailable` explains excluded labels, such as source slots, functions with
 no saved run key and uncached operators. Dot access to an excluded label raises
 `AttributeError` unless the label collides with an existing attribute such as
@@ -295,8 +307,11 @@ the path it was created with, whatever job reads it, so two jobs given one `Cach
 Every run reads a function node's stored tables (its result table and its pipeline
 records) as they are when the node starts: results that another job, or another handle on
 the same database (a second `DeltaTableDatabase` over the same directory, another
-process), committed before then are reused, not computed again. A read of what is stored
-(`as_source()`, `get_all_records()`) likewise reads the tables as they are at that read.
+process), committed before then are reused, not computed again. `get_all_records()` and
+the first read through `as_source()` likewise read the tables as they are at that read.
+After `as_table()` or row iteration caches the results, reads reuse those rows until
+`check_for_new_data()` refreshes them. A downstream job checks its sources at the start
+of each run.
 For a `DeltaTableDatabase` each costs one read of each of the node's tables' logs: once
 per node and run, or per read call, never per row. Each node looks at its own tables, so
 two nodes of one job that share a result table each read its log once in a run.

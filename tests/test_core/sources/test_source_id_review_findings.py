@@ -45,6 +45,7 @@ from orcapod.sources import (
     CSVSource,
     DataFrameSource,
     DeltaTableSource,
+    DerivedSource,
     SQLiteTableSource,
 )
 from orcapod.types import Schema
@@ -268,10 +269,16 @@ class TestFinding2SourcesSharingASlotName:
 
 class TestFinding3CachedDefaultDerivedSource:
     @pytest.mark.parametrize("tags", TAG_ORDERS)
-    def test_reload_keeps_the_saved_id_name_and_slot(self, tmp_path, csv_path, tags):
+    @pytest.mark.parametrize(
+        "storage_available", [True, False], ids=["online", "offline"]
+    )
+    def test_reload_keeps_the_saved_id_name_and_slot(
+        self, tmp_path, csv_path, tags, storage_available
+    ):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", ProvisionalHashWarning)
-            job = PipelineJob(name="calc", database=DeltaTableDatabase(tmp_path / "db"))
+            store = tmp_path / "db"
+            job = PipelineJob(name="calc", database=DeltaTableDatabase(store))
             with job:
                 ratio.pod(_csv(csv_path, tags, source_id="subjects"), label="calc")
             job.run()
@@ -282,16 +289,20 @@ class TestFinding3CachedDefaultDerivedSource:
             rows = cached.as_table().num_rows
             config = cached.to_config()
             assert config["inner_source"]["source_name"] is None
+            if not storage_available:
+                _ = store.rename(tmp_path / "offline")
             reloaded = CachedSource.from_config(config)
-            assert isinstance(reloaded.cached_source, SourceProxy)
+            assert isinstance(
+                reloaded.cached_source,
+                DerivedSource if storage_available else SourceProxy,
+            )
             assert reloaded.source_id == cached.source_id
             assert (
                 reloaded.source_id
                 == f"derived_v1:calc:{job.nodes['calc'].content_hash().to_string()}"
             )
-            # A slot over a source is named by its source_name (SourceJobNode.from_stream);
-            # binding a cache over a proxy is refused for another reason, on main too
-            # (its zero-row table has no system-tag columns), so the name is compared.
+            # Compare the slot name across both reload paths. Binding over the
+            # fallback proxy requires a zero-row schema with system-tag columns.
             assert reloaded.source_name == cached.source_name
             assert SourceJobNode.from_stream(cached).name == reloaded.source_name
             assert reloaded.as_table().num_rows == rows == len(ROWS)
