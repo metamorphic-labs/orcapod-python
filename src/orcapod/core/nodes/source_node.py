@@ -2822,10 +2822,28 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                 "Call job.bind(sources={'<name>': source}) before running."
             )
         with self._stored_source_read():
-            rows = source.iter_data()
+            rows = self._rows_read_in_slot(iter(source.iter_data()))
         if self._declared_form is None:
             return rows
         return self._declared_rows(rows, self._declared_form)
+
+    def _rows_read_in_slot(
+        self, rows: Iterator[tuple[TagProtocol, DataProtocol]]
+    ) -> Iterator[tuple[TagProtocol, DataProtocol]]:
+        """Advance a lazy source in this slot's read context, one row at a time.
+
+        A source may only create its generator when asked for rows (a function pod's
+        stream over a restored source); its reads happen at each advance. The
+        context is entered for each advance only, so it never leaks to the caller
+        between rows.
+        """
+        while True:
+            with self._stored_source_read():
+                try:
+                    row = next(rows)
+                except StopIteration:
+                    return
+            yield row
 
     @contextlib.contextmanager
     def _stored_source_read(self) -> Iterator[None]:

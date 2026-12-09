@@ -695,34 +695,33 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         if self._database is not None:
             database_views = self._database_views(self._database, self._result_database)
 
-        def check_compiled_nodes(nodes: Iterable[JobNode]) -> None:
-            """Check the new nodes before anything is published.
-
-            The database checks run on the new nodes first, so a refused database
-            leaves the job as it was, a loaded job's view included (ITL-2095); then
-            stored feedback is checked with the pipeline view compilation will attach.
-            """
+        def validate(nodes: Iterable[JobNode]) -> None:
+            # The database checks run on the new nodes before anything is published,
+            # so a refused database leaves the job as it was, a loaded job's view
+            # included (ITL-2095).
             nodes = tuple(nodes)
             if validate_nodes is not None:
                 validate_nodes(nodes)
-            if database_views is not None:
-                self._require_attachable_databases(nodes, *database_views)
-                pipeline_db, _ = database_views
-                with prospective_stored_source_database_views(
-                    self,
-                    pipeline_db,
-                    attach_functions=self._unresolved_result_database is None,
-                    new_nodes=nodes,
-                ):
-                    for node in nodes:
-                        if isinstance(node, SourceJobNode):
-                            dependency = independent_source_dependency(
-                                node.bound_source, self
-                            )
-                            if dependency is not None:
-                                raise binding_dependency_error(dependency, node.name)
+            if database_views is None:
+                return
+            self._require_attachable_databases(nodes, *database_views)
+            # Check stored feedback with the pipeline view compilation will attach.
+            pipeline_db, _ = database_views
+            with prospective_stored_source_database_views(
+                self,
+                pipeline_db,
+                attach_functions=self._unresolved_result_database is None,
+                new_nodes=nodes,
+            ):
+                for node in nodes:
+                    if isinstance(node, SourceJobNode):
+                        dependency = independent_source_dependency(
+                            node.bound_source, self
+                        )
+                        if dependency is not None:
+                            raise binding_dependency_error(dependency, node.name)
 
-        self._compile_nodes(check_compiled_nodes, initial_nodes=self._initial_nodes)
+        self._compile_nodes(validate, initial_nodes=self._initial_nodes)
         self._has_uncompiled_invocations = False
         self._restored_step_keys = {
             id(self._persistent_node_map[self._compiled_key(key)]): key
@@ -3308,7 +3307,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         from orcapod.pipeline.stored_source import (
             InvalidStoredNodeError,
             StoredSourceUnavailableError,
-            saved_stored_node_dependencies,
+            saved_source_dependencies,
         )
 
         path = getattr(stream, "name", "published job")
@@ -3795,15 +3794,12 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 if read_only:
                     # The view leaves slots unbound; keep what a saved job-backed
                     # binding records for the dependency record of its results.
-                    stored_node = saved_source_configs.get(bp_node.name, {}).get(
-                        "stored_node"
-                    )
-                    if isinstance(stored_node, dict):
-                        sjn._saved_binding_dependencies = (  # pyright: ignore[reportPrivateUsage]  # loader-owned slot metadata
-                            saved_stored_node_dependencies(
-                                cast("dict[str, Any]", stored_node)
-                            )
+                    # A cache wrapper keeps its stored-result source nested.
+                    sjn._saved_binding_dependencies = saved_source_dependencies(  # pyright: ignore[reportPrivateUsage]  # loader-owned slot metadata
+                        cast(
+                            "dict[str, Any]", saved_source_configs.get(bp_node.name, {})
                         )
+                    )
                 sjn._set_binding_owner(job)  # pyright: ignore[reportPrivateUsage]  # loading assigns the job's active slots
                 job._persistent_node_map[node_hash] = sjn
 
