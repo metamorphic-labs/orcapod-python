@@ -828,6 +828,48 @@ the reasons other nodes are unavailable. To read function results from a saved
 separate result database, pass `result_database=` or load from a keyed SpiralDB
 repository whose database matches the saved result binding.
 
+### Using a publication as a pipeline job template
+
+A pipeline job template carries the published job's steps and source assignments.
+Create a fresh `PipelineJob` with your own name and database, then add the template
+and run the job. Function pods compute into the new job's storage. View steps such
+as `Explode` and `Join` carry their definitions and run over the new job's inputs.
+
+```python
+from orcapod.sources import CSVSource
+
+with TemporaryDirectory() as directory:
+    measurements = Path(directory) / "measurements.csv"
+    measurements.write_text("subject_id,weight,height\nmouse_01,25.0,0.10\n")
+    source = CSVSource(str(measurements), tag_columns=["subject_id"], tag_only_columns=True)
+    original = PipelineJob(name="reference-bmi", database=database)
+    with original:
+        compute_bmi.pod(source, label="bmi")
+    template = repository.publish(original, name=("examples", "bmi-template"))
+
+    job_from_template = PipelineJob(name="my-bmi-run", database=InMemoryArrowDatabase())
+    job_from_template.add_from_template(reader, template.name, ver=template.version)
+    job_from_template.run()
+    print(job_from_template.nodes["bmi"].as_table()["subject_id"].to_pylist())
+    # ['mouse_01']
+```
+
+Omit `ver` to use the latest publication. For a file written by `PipelineJob.save`,
+pass the path directly as `job_from_template.add_from_template(path)` on a fresh job.
+Choose output storage that is separate from the original job's database scopes.
+You can add more steps with `with job_from_template:`, save the job, or publish it
+under its new name.
+
+The loader imports the saved function modules and opens input sources under your
+authority. A function pod runs the installed implementation, which may have changed
+since publication. Check `job_from_template.unbound_sources` for sources the loader
+could not reconstruct, and provide compatible inputs with `bind(sources=...)`.
+Branches with unbound inputs wait for their sources while independent branches can run.
+A source created with `node.as_source()` can reconnect to an upstream job's stored
+results when its saved configuration includes that location and the reader can open it.
+For a blueprint with only declared source slots, use `PipelineJob.from_pipeline`
+with explicit source bindings.
+
 ## How it connects to other concepts
 
 - A job records applications of [Function Pods](function-pods.md) and

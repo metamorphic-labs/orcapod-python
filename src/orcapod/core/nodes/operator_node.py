@@ -1187,6 +1187,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         expected_row_count: int | None = None,
         *,
         restore_cache_path: bool = False,
+        fresh_run: bool = False,
     ) -> OperatorJobNode:
         """Construct an OperatorJobNode from a serialized descriptor.
 
@@ -1213,6 +1214,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 holds and only warns (``OrcapodDatabaseContentWarning``) when it differs.
             restore_cache_path: Derive the cache path from saved hashes for a source-only
                 load that skips reconstructing the operator.
+            fresh_run: Use the restored operator as a fresh step in a pipeline job template.
 
         Returns:
             A new ``OperatorJobNode`` instance.
@@ -1246,6 +1248,9 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 operator=operator,
                 input_streams=input_streams,
                 label=descriptor.get("label"),
+                config=OrcapodConfig.from_node_descriptor(descriptor)
+                if fresh_run
+                else None,
                 table_scope=table_scope,
             )
             if pipeline_db is not None:
@@ -1260,7 +1265,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             node._saved_run_content_hash = job_content_hash
             node._expected_row_count = expected_row_count
             node._load_status = LoadStatus.FULL
-            node._loaded = True
+            node._loaded = not fresh_run
             return node
 
         # Read-only mode: bypass __init__, set minimum required state

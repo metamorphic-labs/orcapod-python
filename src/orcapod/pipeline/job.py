@@ -10,6 +10,7 @@ import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
+from io import StringIO
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
@@ -101,6 +102,7 @@ if TYPE_CHECKING:
     from orcapod.pipeline.graph import Pipeline
     from orcapod.pipeline.observer_losses import LostObserverEvents
     from orcapod.pipeline.pod_invocation import PodInvocation
+    from orcapod.pipeline.repository import PipelineRepository
     from orcapod.pipeline.restrictions import Rebinding
     from orcapod.pipeline.source_consistency import SourceUse
     from orcapod.pipeline.sync_orchestrator import SyncPipelineOrchestrator
@@ -336,13 +338,15 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._last_run: RunSummary | None = None
         # A loaded job reads the results of the run this record describes.
         self._saved_run: dict[str, Any] | None = None
-        # True for a job built by load(): it reads stored results and never runs.
+        # True for a job that restores saved run metadata for stored-result views.
         self._loaded: bool = False
 
         # Lazy cache for the corresponding Pipeline blueprint.
         # Set to None after compile() to force recomputation on next access.
         # Pre-set by from_pipeline() via _set_compiled_pipeline().
         self._compiled_pipeline: Pipeline | None = None
+        self._template_pipeline: Pipeline | None = None
+        self._template_nodes: dict[str, JobNode] = {}
 
     # ------------------------------------------------------------------
     # Context manager — respects auto_compile flag
@@ -367,7 +371,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._has_uncompiled_invocations = True
 
     def _input_graph_key(self, upstream: cp.StreamProtocol) -> str:
-        """Reuse an active slot's recorded key when capturing from that slot."""
+        """Reuse the recorded key of an active slot or imported step."""
+        for key, node in self._template_nodes.items():
+            if node is upstream:
+                return key
         if isinstance(upstream, SourceJobNode):
             for key, slot in self._persistent_node_map.items():
                 if slot is upstream:
@@ -438,6 +445,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
     def _source_uses(self, extra: PodInvocation | None = None) -> Iterator[SourceUse]:
         """Validate actual graph leaves after a binding replaces a captured input."""
+        for node in self._template_nodes.values():
+            if isinstance(node, SourceJobNode):
+                yield f"node {node.label!r}", node
         if not self._rebound_source_keys:
             yield from super()._source_uses(extra)
             return
@@ -506,7 +516,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             for node in self._persistent_node_map.values()
             if isinstance(node, SourceJobNode)
         ]
-        self._compile_nodes(validate_nodes)
+        self._compile_nodes(validate_nodes, initial_nodes=self._template_nodes)
         self._has_uncompiled_invocations = False
 
         for slot in previous_slots:
@@ -858,7 +868,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         for slot, source, form in prepared:
             slot._apply_binding(source, form)  # pyright: ignore[reportPrivateUsage]  # install the validated row form
             slot._update_modified_time()  # pyright: ignore[reportPrivateUsage]  # the job owns the slot's binding
-            self._rebound_source_keys.add(keys[id(slot)])
+            key = keys[id(slot)]
+            self._rebound_source_keys.add(key)
+            if source is not None and self._capture_key(key) in self._template_nodes:
+                self._sources_as_captured.setdefault(key, source)
             self._unresolved_sources.pop(slot.name, None)
             if source is None:
                 self._sources.pop(slot.name, None)
@@ -1075,7 +1088,15 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         node_map: dict[str, IdentityChainProtocol] = {}
 
         for node_hash, job_node in persistent.items():
-            if isinstance(job_node, SourceJobNode):
+            if (
+                self._template_pipeline is not None
+                and self._capture_key(node_hash) in self._template_nodes
+            ):
+                node_map[node_hash] = self._template_pipeline._persistent_node_map[
+                    node_hash
+                ]
+
+            elif isinstance(job_node, SourceJobNode):
                 node_map[node_hash] = job_node.as_node()
 
             elif isinstance(job_node, FunctionJobNode):
@@ -2291,6 +2312,132 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             **({"expected_rows": expected_rows} if expected_rows else {}),
         }
 
+    @overload
+    def add_from_template(
+        self,
+        repo: PipelineRepository,
+        template_name: str | tuple[str, ...],
+        *,
+        ver: int | None = None,
+    ) -> None: ...
+
+    @overload
+    def add_from_template(self, path: str | Path, /) -> None: ...
+
+    def add_from_template(
+        self,
+        repo: PipelineRepository | str | Path,
+        template_name: str | tuple[str, ...] | None = None,
+        *,
+        ver: int | None = None,
+    ) -> None:
+        """Add a pipeline job template to this job from a repository or saved job file.
+
+        Restores the steps and source assignments using the regular saved-job
+        loader. The job starts with fresh run state and uses its own database
+        bindings for output. Choose destination storage that does not overlap
+        the template job's output storage.
+
+        Args:
+            repo: Repository holding the publication, or the path to a saved job file.
+            template_name: Publication name in the repository. This is separate from
+                the destination job's name. Omit it when passing a saved job path.
+            ver: Publication version. Defaults to the latest committed version.
+
+        Raises:
+            KeyError: If the requested publication or version does not exist.
+            TypeError: If the arguments mix repository and saved-file selectors.
+            ValueError: If this job has existing steps or no database, or loading fails.
+        """
+        from pathlib import Path
+
+        steps = set(self._nodes)
+        steps.update(
+            invocation.label or invocation.pod.label or type(invocation.pod).__name__
+            for invocation in self._invocation_lut.values()
+        )
+        if steps:
+            raise ValueError(
+                f"Cannot add a pipeline job template to a job with existing steps "
+                f"{sorted(steps)}. Use a fresh job."
+            )
+        if self._database is None:
+            raise ValueError(
+                "Adding a pipeline job template requires a job with a database."
+            )
+        if not self.name or any(
+            not isinstance(part, str) or not part for part in self.name
+        ):
+            raise ValueError(
+                "A pipeline job name must have one or more non-empty strings."
+            )
+
+        if isinstance(repo, (str, Path)):
+            if template_name is not None or ver is not None:
+                raise TypeError(
+                    "Pass only the path when adding a saved job file as a template."
+                )
+            with open(repo, encoding="utf-8") as stream:
+                self._add_saved_template(stream)
+        else:
+            if template_name is None:
+                raise TypeError("A repository template requires a publication name.")
+            name, version, saved_text = repo._saved_publication(template_name, ver)  # pyright: ignore[reportPrivateUsage]  # shared publication lookup
+            try:
+                self._add_saved_template(StringIO(saved_text))
+            except ValueError as exc:
+                exc.add_note(
+                    f"Loading pipeline job template {name!r} at version {version}."
+                )
+                raise
+
+    def _add_saved_template(self, stream: TextIO) -> None:
+        """Stage restoration and database validation before installing the template."""
+        restored = self._load_saved_job(
+            stream,
+            database=self._database,
+            result_database=self._result_database,
+            template_destination=self.name,
+        )
+        template_nodes = restored._capture_keyed(restored._persistent_node_map)
+        capture_leaves = {
+            key: [self._describe_capture_leaf(node.as_node(), key)]
+            for key, node in template_nodes.items()
+            if isinstance(node, SourceJobNode)
+        }
+        self._template_pipeline = restored.compiled_pipeline
+        self._compiled_pipeline = self._template_pipeline
+        self._hash_graph = restored._hash_graph
+        self._nodes = restored._nodes
+        self._persistent_node_map = restored._persistent_node_map
+        self._node_graph = restored._node_graph
+        self._node_lut = restored._node_lut
+        self._upstreams = restored._upstreams
+        self._graph_edges = restored._graph_edges
+        self._graph_key_of = restored._graph_key_of
+        self._capture_key_of = restored._capture_key_of
+        self._template_nodes = template_nodes
+        self._capture_leaves = capture_leaves
+        self._sources = restored._sources
+        self._unresolved_sources = restored._unresolved_sources
+        self._sources_as_captured = {
+            key: node.bound_source
+            for key, node in self._persistent_node_map.items()
+            if isinstance(node, SourceJobNode) and node.bound_source is not None
+        }
+        self._node_database_views = restored._node_database_views
+        self._set_restored_node_owners()
+        self._compiled = True
+
+    def _set_restored_node_owners(self) -> None:
+        """Attach restored nodes to the job that owns their bindings and run state."""
+        for node in self._persistent_node_map.values():
+            if isinstance(node, SourceJobNode):
+                node._set_binding_owner(self)  # pyright: ignore[reportPrivateUsage]  # restored source binding owner
+            if isinstance(node, RunHoldingNode):
+                node.job_name = self.name
+                node._set_pipeline_job(self)  # pyright: ignore[reportPrivateUsage]  # restored node provenance
+
     @classmethod
     @overload
     def load(
@@ -2423,6 +2570,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         result_database: ArrowDatabaseProtocol | None = None,
         read_only: Literal[False] = False,
         repository_database: ArrowDatabaseProtocol | None = None,
+        template_destination: tuple[str, ...] | None = None,
     ) -> PipelineJob: ...
 
     @classmethod
@@ -2446,6 +2594,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         result_database: ArrowDatabaseProtocol | None = None,
         read_only: bool = False,
         repository_database: ArrowDatabaseProtocol | None = None,
+        template_destination: tuple[str, ...] | None = None,
     ) -> PipelineJob | SourceOnlyPipelineJob:
         """Reconstruct a job or its stored source view from saved text."""
         import json as _json
@@ -2473,6 +2622,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         path = getattr(stream, "name", "published job")
         data = _json.load(stream)
+        as_template = template_destination is not None
 
         try:
             require_current_format(
@@ -2483,22 +2633,27 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             exc.add_note(f"Loading the job file {path}")
             raise
 
+        bindings = data.get("bindings", {})
+        pipeline_data = data["pipeline"]
+        if template_destination is not None:
+            # Saved output bindings and run metadata play no part in a template.
+            bindings = {"sources": bindings.get("sources", {})}
+            pipeline_data["pipeline"]["name"] = list(template_destination)
+            for descriptor in pipeline_data["nodes"].values():
+                descriptor.pop("pipeline_path", None)
+                descriptor.pop("result_record_path", None)
+
         # Report unsupported keyed SpiralDB configurations before reporting missing
         # connectors, even if the caller supplies a connector for the affected slot.
         unreadable = [
             f"bindings.{slot_name}: {reason}"
             for slot_name in ("database", "result_database")
-            if (
-                reason := spiraldb_saved_config_refusal(
-                    data.get("bindings", {}).get(slot_name)
-                )
-            )
+            if (reason := spiraldb_saved_config_refusal(bindings.get(slot_name)))
             is not None
         ]
         if unreadable:
             raise ValueError(f"{path}: " + "; ".join(unreadable) + ".")
         if repository_database is not None:
-            bindings = data.get("bindings", {})
             if database is None:
                 database = reuse_repository_database(
                     bindings.get("database"), repository_database
@@ -2516,7 +2671,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             ("database", database),
             ("result_database", result_database),
         ):
-            kind = saved_connector_kind(data.get("bindings", {}).get(slot_name))
+            kind = saved_connector_kind(bindings.get(slot_name))
             if kind is not None and given is None:
                 missing.append(
                     f"bindings.{slot_name} is a connector database ({kind}): pass "
@@ -2535,11 +2690,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 ("database", database),
                 ("result_database", result_database),
             )
-            if (
-                reason := spiraldb_writable_mismatch(
-                    data.get("bindings", {}).get(slot_name), given
-                )
-            )
+            if (reason := spiraldb_writable_mismatch(bindings.get(slot_name), given))
             is not None
         ]
         if mismatched:
@@ -2548,7 +2699,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # Reconstruct pipeline from embedded blueprint data
         with tempfile.NamedTemporaryFile(suffix=".json", delete=False, mode="w") as tmp:
             tmp_path = tmp.name
-            _json.dump(data["pipeline"], tmp)
+            _json.dump(pipeline_data, tmp)
         try:
             pipeline = Pipeline._load(tmp_path, restore_code=not read_only)  # pyright: ignore[reportPrivateUsage]  # shared blueprint loader
         except ValueError as exc:
@@ -2570,9 +2721,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         saved_source_details: dict[str, str] = {}
         unresolved_sources: dict[str, dict[str, Any]] = {}
         sources_by_config: dict[str, cp.StreamProtocol | None] = {}
-        for spec_name, src_config in (
-            data.get("bindings", {}).get("sources", {}).items()
-        ):
+        for spec_name, src_config in bindings.get("sources", {}).items():
             # Every source states its plain tags (ITL-1019): a refusal is the file's
             # error, not a source that could not be rebuilt.
             try:
@@ -2640,7 +2789,23 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     continue
 
             unresolved_sources[spec_name] = src_config
-            if isinstance(failure, NotImplementedError):
+            if isinstance(failure, Warning):
+                raise failure
+            if as_template and failure is not None:
+                log = (
+                    logger.info
+                    if isinstance(failure, NotImplementedError)
+                    else logger.warning
+                )
+                log(
+                    "Could not reconstruct source %r (%s) from its saved config: %s. "
+                    "Bind the slot with job.bind(sources={%r: <source>}).",
+                    spec_name,
+                    saved_source_kind(src_config),
+                    type(failure).__name__,
+                    spec_name,
+                )
+            elif isinstance(failure, NotImplementedError):
                 # In-memory source data is not saved with the job, by design.
                 logger.info(
                     "Source %r (%s) keeps its data in memory and is not saved with the "
@@ -2652,8 +2817,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     spec_name,
                     spec_name,
                 )
-            elif isinstance(failure, Warning):
-                raise failure
             elif failure is not None:
                 logger.warning(
                     "Could not reconstruct source %r (%s) from its saved config: %s. "
@@ -2676,7 +2839,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         effective_database = database
         unresolved_database: dict[str, Any] | None = None
         if effective_database is None:
-            bindings = data.get("bindings", {})
             if bindings.get("store") and "database" not in bindings:
                 # A file saved before ITL-1082 renamed the key. It is not read under
                 # the old name: the job would load without its database, silently.
@@ -2714,7 +2876,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         effective_result_database = result_database
         unresolved_result_database: dict[str, Any] | None = None
         if effective_result_database is None:
-            result_config = data.get("bindings", {}).get("result_database")
+            result_config = bindings.get("result_database")
             if result_config is not None and not isinstance(result_config, dict):
                 raise ValueError(f"{path}: bindings.result_database must be an object.")
             if result_config and read_only:
@@ -2755,7 +2917,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         )
         job._unresolved_result_database = unresolved_result_database
         job._unresolved_database = unresolved_database
-        job._loaded = True
+        job._loaded = not as_template
         job._compiled_pipeline = pipeline
         # Mark compiled so save() / compiled_pipeline can be accessed.
         job._compiled = True
@@ -2790,8 +2952,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # These are keyed by node label and used below to override the blueprint
         # hash stored in each function and operator node descriptor so that loaded stubs'
         # content_hash() matches the _node_content_hash column in the DB.
-        run_block = data.get("run", {})
-        job._saved_run = run_block
+        run_block = {} if as_template else data.get("run", {})
+        job._saved_run = None if as_template else run_block
         node_job_content_hashes: dict[str, str | None] = run_block.get(
             "node_job_content_hashes", {}
         )
@@ -2813,7 +2975,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         unrecorded = sorted(
             bp_node.label
             for bp_node in bp_map.values()
-            if isinstance(bp_node, (_FunctionNode, _OperatorNode, SideEffectNode))
+            if not as_template
+            and isinstance(bp_node, (_FunctionNode, _OperatorNode, SideEffectNode))
             and (
                 bp_node.label not in node_job_content_hashes
                 or (
@@ -2844,7 +3007,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 sjn = SourceJobNode._from_loaded_slot(  # pyright: ignore[reportPrivateUsage]  # the loader is the one caller
                     bp_node, bound_source=sources.get(bp_node.name)
                 )
-                sjn._set_binding_owner(job)  # pyright: ignore[reportPrivateUsage]  # loading assigns the job's active slots
                 job._persistent_node_map[node_hash] = sjn
 
             elif isinstance(bp_node, _FunctionNode):
@@ -2890,6 +3052,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     job_content_hash=node_job_content_hashes.get(bp_node.label),
                     expected_row_count=expected_rows.get(bp_node.label),
                     restore_cache_path=read_only,
+                    fresh_run=as_template,
                 )
                 job._persistent_node_map[node_hash] = ojn
 
@@ -2923,10 +3086,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # Stored views read the persistent nodes directly. Check for shadowed
         # steps if a load-only run builds an execution graph to fill live views.
         job._publish_graph_keys(pipeline._graph_key_of)  # pyright: ignore[reportPrivateUsage]  # the loaded pipeline's graph keys
-        for node in job._persistent_node_map.values():
-            if isinstance(node, RunHoldingNode):
-                node.job_name = job.name
-                node._set_pipeline_job(job)  # pyright: ignore[reportPrivateUsage]  # restored node provenance
+        job._set_restored_node_owners()
         persistent = job._persistent_node_map
         job_dag: OrcaDAG = _checked_compiled_dag(
             persistent,
@@ -2949,7 +3109,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         if read_only:
             saved_descriptors = {
                 label: descriptor
-                for descriptor in data["pipeline"]["nodes"].values()
+                for descriptor in pipeline_data["nodes"].values()
                 if (label := descriptor.get("label")) in job._nodes
             }
             return SourceOnlyPipelineJob._from_nodes(  # pyright: ignore[reportPrivateUsage]  # loader builds the view
