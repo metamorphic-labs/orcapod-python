@@ -73,12 +73,6 @@ class _StoreErrorWithBrokenAddNote(fake.SpiralError):
         raise RuntimeError("cannot add note")
 
 
-class _StoreErrorWithBrokenStr(fake.SpiralError):
-    @override
-    def __str__(self) -> str:
-        raise RuntimeError("cannot format error")
-
-
 def _create(
     rows: pa.Table | None = None,
     *,
@@ -392,9 +386,8 @@ def test_create_rolls_back_with_trailing_slash_service_address(spiral: None):
         KeyboardInterrupt,
         OSError,
         _StoreErrorWithBrokenAddNote,
-        _StoreErrorWithBrokenStr,
     ],
-    ids=["sdk-error", "interrupt", "os-error", "broken-add-note", "broken-str"],
+    ids=["sdk-error", "interrupt", "os-error", "broken-add-note"],
 )
 def test_create_reports_unknown_table_id_after_lost_response(
     spiral: None, monkeypatch: pytest.MonkeyPatch, failure_type: type[BaseException]
@@ -422,6 +415,43 @@ def test_create_reports_unknown_table_id_after_lost_response(
     assert "table ID is unknown" in note
     assert table.table_id not in note
     assert "verify" in note and "drop" in note
+
+
+@pytest.mark.parametrize("format_error_type", [KeyboardInterrupt, ValueError])
+@pytest.mark.usefixtures("spiral")
+def test_create_preserves_errors_when_status_formatting_fails(
+    monkeypatch: pytest.MonkeyPatch, format_error_type: type[BaseException]
+):
+    format_error = format_error_type("cannot format create error")
+
+    class StoreError(fake.SpiralError):
+        @override
+        def __str__(self) -> str:
+            raise format_error
+
+    service_error = StoreError("create response lost")
+
+    def lose_response(
+        project: fake.FakeProject,
+        dataset: str,
+        name: str,
+        key_schema: pa.Schema,
+        *,
+        exist_ok: bool = False,
+    ) -> fake.FakeKeyedTable:
+        project._create(dataset, name, key_schema, exist_ok=exist_ok)
+        raise service_error
+
+    monkeypatch.setattr(fake.FakeProject, "create_keyed_table", lose_response)
+    expected = service_error if isinstance(format_error, Exception) else format_error
+    with pytest.raises((StoreError, KeyboardInterrupt)) as caught:
+        _ = _create()
+    assert caught.value is expected
+    assert any(
+        f"may have created {_PROJECT}/default/{_NAME}, but the table ID is unknown"
+        in note
+        for note in caught.value.__notes__
+    )
 
 
 @pytest.mark.usefixtures("spiral")

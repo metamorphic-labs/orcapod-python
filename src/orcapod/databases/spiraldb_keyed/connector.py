@@ -2028,25 +2028,28 @@ class SpiralDBKeyedConnector:
                     exist_ok=False,
                 )
         except BaseException as exc:
-            # The pinned SDK reports explicit client refusals as HTTP status text.
-            if isinstance(exc, service_errors):
-                try:
-                    status = re.search(r"\(status (4\d\d)\)$", str(exc).strip())
-                except BaseException:
-                    # Formatting the error must not replace it.
-                    status = None
-                if status is not None and status[1] != "408":
-                    raise
-            elif isinstance(exc, Exception):
-                raise
-            _add_note_best_effort(
-                exc,
+            recovery_note = (
                 f"SpiralDB may have created {self._qualified(table_name)}, but the "
                 "table ID is unknown. Before retrying, ask an administrator to list "
                 "the dataset's keyed tables in SpiralDB and check that address. If "
                 "they verify that this request created the table, they can drop it "
-                "by its verified table ID.",
+                "by its verified table ID."
             )
+            # The pinned SDK reports explicit client refusals as HTTP status text.
+            if isinstance(exc, service_errors):
+                try:
+                    status = re.search(r"\(status (4\d\d)\)$", str(exc).strip())
+                except Exception:
+                    # Formatting the error must not replace it.
+                    status = None
+                except BaseException as interrupted:
+                    _add_note_best_effort(interrupted, recovery_note)
+                    raise
+                if status is not None and status[1] != "408":
+                    raise
+            elif isinstance(exc, Exception):
+                raise
+            _add_note_best_effort(exc, recovery_note)
             raise
         table_id = str(table.resource_id)
         address = self._qualified(table_name)
