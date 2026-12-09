@@ -253,21 +253,24 @@ class SQLiteConnector:
     Args:
         db_path: Path to the SQLite database file, or ":memory:" for an
             in-process in-memory database. Defaults to ":memory:".
+        read_only: Open an existing file in SQLite's read-only mode: a missing
+            file raises ``FileNotFoundError`` and is never created, and every
+            write is refused by SQLite. Not for ":memory:".
     """
 
     def __init__(
-        self, db_path: str | os.PathLike[str] = ":memory:", *, _read_only: bool = False
+        self, db_path: str | os.PathLike[str] = ":memory:", *, read_only: bool = False
     ) -> None:
         self._db_path = db_path
         target = str(db_path)
-        if _read_only:
+        if read_only:
             path = Path(db_path).absolute()
             # Classify a missing file before SQLite's generic open error. The URI
             # mode also prevents creation if the file is removed before connect.
             _ = path.stat()
             target = f"{path.as_uri()}?mode=ro"
         self._conn: sqlite3.Connection | None = sqlite3.connect(
-            target, uri=_read_only, check_same_thread=False, isolation_level=None
+            target, uri=read_only, check_same_thread=False, isolation_level=None
         )
         self._conn.row_factory = sqlite3.Row
         self._lock = threading.RLock()

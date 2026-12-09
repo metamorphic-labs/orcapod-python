@@ -640,3 +640,31 @@ def test_a_float_sqlite_does_not_keep_is_refused_naming_the_column(
     back = db.get_all_records(("u",), record_id_column="id")
     assert back is not None
     assert back.sort_by("id").column("d").to_pylist() == [1.5, None]
+
+
+def test_read_only_opens_an_existing_file_and_refuses_writes_and_missing_files(
+    tmp_path: Path,
+) -> None:
+    """``read_only=True`` reads an existing file, refuses every write, and never
+    creates a missing file (the mode a SQLite table source opens its file in)."""
+    import sqlite3
+
+    path = tmp_path / "rows.db"
+    with sqlite3.connect(path) as setup:
+        _ = setup.execute('CREATE TABLE "rows" ("k" INTEGER PRIMARY KEY, "v" TEXT)')
+        _ = setup.execute("INSERT INTO \"rows\" VALUES (1, 'a'), (2, 'b')")
+    setup.close()
+    connector = SQLiteConnector(path, read_only=True)
+    try:
+        assert connector.get_table_names() == ["rows"]
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            connector._require_open().execute(  # pyright: ignore[reportPrivateUsage]
+                "INSERT INTO \"rows\" VALUES (3, 'c')"
+            )
+    finally:
+        connector.close()
+
+    missing = tmp_path / "missing.db"
+    with pytest.raises(FileNotFoundError):
+        _ = SQLiteConnector(missing, read_only=True)
+    assert not missing.exists()
