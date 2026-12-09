@@ -14,6 +14,7 @@ Orcapod does not currently rely on any such pattern.
 
 Public API
 ----------
+- ``extension_metadata_for_hashing(metadata)`` — returns the hash-bearing entries.
 - ``clean_schema_for_hashing(schema)`` — returns a cleaned copy of the schema.
 - ``has_extension_metadata(schema)`` — returns True if the (cleaned) schema has
   any ``ARROW:extension:name`` key on any field at any nesting depth, or in the
@@ -31,13 +32,6 @@ _EXTENSION_NAME_KEY: bytes = b"ARROW:extension:name"
 # ---------------------------------------------------------------------------
 # Private helpers
 # ---------------------------------------------------------------------------
-
-
-def _filter_metadata(metadata: dict[bytes, bytes] | None) -> dict[bytes, bytes]:
-    """Return only the entries whose key starts with ``b'ARROW:extension:'``."""
-    if not metadata:
-        return {}
-    return {k: v for k, v in metadata.items() if k.startswith(_EXTENSION_PREFIX)}
 
 
 def _clean_type(arrow_type: pa.DataType) -> pa.DataType:
@@ -95,7 +89,7 @@ def _clean_field(field: pa.Field) -> pa.Field:
         field.name,
         _clean_type(field.type),
         nullable=field.nullable,
-        metadata=_filter_metadata(field.metadata),
+        metadata=extension_metadata_for_hashing(field.metadata),
     )
 
 
@@ -138,6 +132,15 @@ def _has_extension_in_field(field: pa.Field) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def extension_metadata_for_hashing(
+    metadata: dict[bytes, bytes] | None,
+) -> dict[bytes | str, bytes | str]:
+    """Return only the entries whose key starts with ``b'ARROW:extension:'``."""
+    if not metadata:
+        return {}
+    return {k: v for k, v in metadata.items() if k.startswith(_EXTENSION_PREFIX)}
+
+
 def clean_schema_for_hashing(schema: pa.Schema) -> pa.Schema:
     """Return a copy of ``schema`` with all non-extension metadata stripped.
 
@@ -158,7 +161,7 @@ def clean_schema_for_hashing(schema: pa.Schema) -> pa.Schema:
     """
     return pa.schema(
         [_clean_field(schema.field(i)) for i in range(len(schema))],
-        metadata=_filter_metadata(schema.metadata),
+        metadata=extension_metadata_for_hashing(schema.metadata),
     )
 
 

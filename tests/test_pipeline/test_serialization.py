@@ -154,13 +154,13 @@ def _change_details_storage(details, converter, difference):
     return details.with_type(pa.struct([text, values]))
 
 
-def _pipeline_with_details(context, details):
-    """Build a pipeline with the Details storage nested in its source slot."""
+def _pipeline_with_nested_storage(context, field):
+    """Build a pipeline with a storage field nested in its source slot."""
     source = SourceNode(
         "source",
         pa.schema([pa.field("site", pa.int64()), pa.field("trial", pa.int64())]),
         pa.schema(
-            [pa.field("count", pa.int64()), pa.field("outer", pa.struct([details]))]
+            [pa.field("count", pa.int64()), pa.field("outer", pa.struct([field]))]
         ),
         data_context=context,
     )
@@ -178,7 +178,7 @@ def test_save_rejects_unregistered_structural_storage(
     details = _change_details_storage(
         details, writer_context.type_converter, difference
     )
-    pipeline = _pipeline_with_details(create_registry().get_context(), details)
+    pipeline = _pipeline_with_nested_storage(create_registry().get_context(), details)
     path = tmp_path / "pipeline.json"
     with pytest.raises(ValueError, match="column 'outer'.*Unregistered extension type"):
         pipeline.save(path)
@@ -193,7 +193,7 @@ def test_save_rejects_registered_structural_storage_with_nested_identifier(
     details = _change_details_storage(
         details, writer_context.type_converter, "nested_logical_identifier"
     )
-    pipeline = _pipeline_with_details(writer_context, details)
+    pipeline = _pipeline_with_nested_storage(writer_context, details)
     path = tmp_path / "pipeline.json"
     with pytest.raises(ValueError, match="column 'outer': its Arrow storage"):
         pipeline.save(path)
@@ -217,8 +217,8 @@ def test_save_preserves_registered_structural_storage_hash(
 
     original = tmp_path / "original.json"
     modified = tmp_path / "modified.json"
-    _pipeline_with_details(writer_context, details).save(original)
-    _pipeline_with_details(writer_context, changed).save(modified)
+    _pipeline_with_nested_storage(writer_context, details).save(original)
+    _pipeline_with_nested_storage(writer_context, changed).save(modified)
     assert modified.read_bytes() == original.read_bytes()
 
 
@@ -245,6 +245,87 @@ def test_save_rejects_extension_metadata_without_name(tmp_path, nested: bool) ->
     )
     with Pipeline(name="incomplete_extension_annotation") as pipeline:
         MapColumns({"site": "location", "count": "total"})(source)
+
+    path = tmp_path / "pipeline.json"
+    with pytest.raises(ValueError, match="column 'outer':.*extension annotations"):
+        pipeline.save(path)
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("placement", ["column", "struct_child", "schema"])
+def test_save_rejects_extra_extension_metadata(tmp_path: Path, placement: str) -> None:
+    """A logical sibling makes the extra reserved metadata part of the schema hash."""
+    context = create_registry().get_context()
+    path_type = context.type_converter.python_type_to_arrow_type(Path)
+    marker: dict[bytes | str, bytes | str] = {b"ARROW:extension:review-marker": b"keep"}
+    raw = pa.field("raw", pa.large_string())
+    if placement == "column":
+        raw = raw.with_metadata(marker)
+    elif placement == "struct_child":
+        child = raw.with_name("text").with_metadata(marker)
+        raw = pa.field("raw", pa.struct([child]))
+    data = pa.schema(
+        [raw, pa.field("path", path_type), pa.field("count", pa.int64())],
+        metadata=marker if placement == "schema" else None,
+    )
+    source = SourceNode(
+        "source", pa.schema([("site", pa.int64())]), data, data_context=context
+    )
+    with Pipeline(name="extension_metadata") as pipeline:
+        _ = MapColumns({"site": "location", "count": "total"})(source)
+
+    path = tmp_path / "pipeline.json"
+    location = "schema metadata" if placement == "schema" else "column 'raw'"
+    with pytest.raises(ValueError, match=rf"{location}:.*extension annotations"):
+        pipeline.save(path)
+    assert not path.exists()
+
+
+@orcapod.dataclass
+class _StorageLeaf:
+    """A leaf with two fields whose storage order can change."""
+
+    label: str
+    number: int
+
+
+@orcapod.dataclass
+class _StorageBranch:
+    """A branch with leaves nested two list levels deep."""
+
+    leaves: list[list[_StorageLeaf]]
+    count: int
+
+
+def test_save_rejects_extra_extension_metadata_in_reordered_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Matching reordered storage by name must still check deeply nested metadata."""
+
+    registry = create_registry()
+    monkeypatch.setattr(orcapod.contexts, "_registry", registry)
+    context = registry.get_context()
+    converter = context.type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    converter.register_python_class(_StorageLeaf)
+    converter.register_python_class(_StorageBranch)
+    branch = storage_form_field(
+        pa.field("branch", converter.python_type_to_arrow_type(_StorageBranch))
+    )
+    assert isinstance(branch.type, pa.StructType)
+    leaves = branch.type.field("leaves")
+    assert isinstance(leaves.type, pa.LargeListType)
+    inner = leaves.type.value_field
+    assert isinstance(inner.type, pa.LargeListType)
+    leaf = inner.type.value_field
+    assert isinstance(leaf.type, pa.StructType)
+    label = leaf.type.field("label").with_metadata(
+        {b"ARROW:extension:review-marker": b"keep"}
+    )
+    leaf = leaf.with_type(pa.struct([leaf.type.field("number"), label]))
+    leaves = leaves.with_type(pa.large_list(inner.with_type(pa.large_list(leaf))))
+    branch = branch.with_type(pa.struct([branch.type.field("count"), leaves]))
+    pipeline = _pipeline_with_nested_storage(context, branch)
 
     path = tmp_path / "pipeline.json"
     with pytest.raises(ValueError, match="column 'outer':.*extension annotations"):

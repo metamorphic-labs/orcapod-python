@@ -13,6 +13,7 @@ from functools import partial
 from operator import attrgetter
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
+from orcapod.hashing.schema_cleaner import extension_metadata_for_hashing
 from orcapod.logical_types.canonical_form import (
     EXTENSION_METADATA_KEY,
     EXTENSION_NAME_KEY,
@@ -1180,10 +1181,10 @@ def _serialize_field_type(field: Any) -> str:
     import pyarrow as pa
 
     metadata = field.metadata or {}
-    name = metadata.get(b"ARROW:extension:name")
+    name = metadata.get(EXTENSION_NAME_KEY)
     if name is not None and not isinstance(field.type, pa.ExtensionType):
         identifier = LogicalTypeIdentifier(
-            name.decode("utf-8"), metadata.get(b"ARROW:extension:metadata", b"")
+            name.decode("utf-8"), metadata.get(EXTENSION_METADATA_KEY, b"")
         )
         return f"extension<{identifier.text}>"
     return _serialize_arrow_type(field.type)
@@ -1452,9 +1453,14 @@ def arrow_type_texts(
         A dict mapping field names to Arrow type strings, in the schema's order.
 
     Raises:
-        ValueError: If a field's text would not read back as its type
-            (``_require_text_reads_back``).
+        ValueError: If schema-level extension metadata would be lost or a field's
+            text would not read back as its type (``_require_text_reads_back``).
     """
+    if extension_metadata_for_hashing(schema.metadata):
+        raise ValueError(
+            "schema metadata: its Arrow extension annotations would be lost on load; "
+            "it is not saved"
+        )
     texts: dict[str, str] = {}
     for field in storage_form_schema(schema):
         text = _serialize_field_type(field)
@@ -1465,14 +1471,10 @@ def arrow_type_texts(
 
 def _same_saved_storage_field(left: "pa.Field[Any]", right: "pa.Field[Any]") -> bool:
     """Compare normalized storage fields paired by their parent's layout."""
-    left_metadata = left.metadata or {}
-    right_metadata = right.metadata or {}
     return (
         left.nullable == right.nullable
-        and all(
-            left_metadata.get(key) == right_metadata.get(key)
-            for key in (EXTENSION_NAME_KEY, EXTENSION_METADATA_KEY)
-        )
+        and extension_metadata_for_hashing(left.metadata)
+        == extension_metadata_for_hashing(right.metadata)
         and _same_saved_storage_type(left.type, right.type)
     )
 
@@ -1500,6 +1502,11 @@ def _same_saved_storage_type(left: "pa.DataType", right: "pa.DataType") -> bool:
             left.keys_sorted == right.keys_sorted
             and _same_saved_storage_field(left.key_field, right.key_field)
             and _same_saved_storage_field(left.item_field, right.item_field)
+        )
+    elif isinstance(left, pa.DictionaryType) and isinstance(right, pa.DictionaryType):
+        # Arrow exposes the dictionary's value type separately from child fields.
+        return left == right and _same_saved_storage_type(
+            left.value_type, right.value_type
         )
     elif not isinstance(left, (pa.ListType, pa.LargeListType)) and left != right:
         return False
@@ -1590,8 +1597,8 @@ def serialize_arrow_schemas(
         The entry, ready for JSON.
 
     Raises:
-        ValueError: If a field's type text would not read back as its type; nothing
-            is written (the caller names the node).
+        ValueError: If schema-level extension metadata would be lost or a field's
+            type text would not read back as its type (the caller names the node).
     """
     return {
         "tag": arrow_type_texts(tag_schema, type_converter),
