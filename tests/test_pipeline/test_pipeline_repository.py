@@ -2420,6 +2420,9 @@ def test_template_from_a_repository_never_opens_a_saved_storage_credential(
         DeltaTableDatabase, "from_config", wraps=DeltaTableDatabase.from_config
     ) as opened:
         _ = destination.add_from_template(repository, entry.name)
+    assert all(
+        SYNTHETIC_SECRET not in json.dumps(call.args) for call in opened.call_args_list
+    )
 
 
 @pytest.mark.parametrize("read_only", [True, False])
