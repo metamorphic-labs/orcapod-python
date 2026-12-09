@@ -88,11 +88,6 @@ def local_path_base(directory: str) -> Iterator[None]:
         _LOCAL_PATH_BASE.reset(token)
 
 
-def active_local_path_base() -> str | None:
-    """The directory ``local_path_base`` set for this block, or ``None``."""
-    return _LOCAL_PATH_BASE.get()
-
-
 def resolved_local_path(text: str) -> str:
     """Return the location a local source path names, resolved once.
 

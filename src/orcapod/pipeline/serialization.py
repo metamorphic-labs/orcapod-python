@@ -597,6 +597,11 @@ SAVED_CREDENTIAL_REASON = (
 )
 
 
+# Saved source config keys whose mapping is keyed by column names: their entries
+# are names and values, never a connection config.
+_COLUMN_NAME_MAPPINGS = frozenset({"tags_as_data", "where"})
+
+
 def refuse_saved_credentials(config: Any) -> None:
     """Refuse a saved source config that carries a connection credential.
 
@@ -606,7 +611,9 @@ def refuse_saved_credentials(config: Any) -> None:
     config (a cached source's cache database) for a credential option the Delta
     save policy omits, before anything connects. Only those configs are read:
     a key of the same name elsewhere (a column named `dsn` in a saved schema) is
-    data. Credential-free storage options, such as a region, are kept.
+    data, and so is every entry of a mapping keyed by column names (a derived
+    source's ``tags_as_data``, a restriction's ``where``). Credential-free storage
+    options, such as a region, are kept.
 
     Args:
         config: A saved source config, or any value nested in one.
@@ -631,8 +638,9 @@ def refuse_saved_credentials(config: Any) -> None:
             entries.get("storage_options")
         ):
             raise SavedCredentialError(SAVED_CREDENTIAL_REASON)
-        for value in entries.values():
-            refuse_saved_credentials(value)
+        for key, value in entries.items():
+            if key not in _COLUMN_NAME_MAPPINGS:
+                refuse_saved_credentials(value)
     elif isinstance(config, list):
         for value in cast("list[Any]", config):
             refuse_saved_credentials(value)

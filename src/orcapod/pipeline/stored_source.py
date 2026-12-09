@@ -12,6 +12,7 @@ from os.path import join
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
+from weakref import finalize
 
 from orcapod.contexts import resolve_saved_context
 from orcapod.core.nodes.function_node import FunctionJobNode, StoredFunctionTables
@@ -48,6 +49,10 @@ class _PendingDatabaseView:
 _prospective_database_views: ContextVar[dict[int, _PendingDatabaseView]] = ContextVar(
     "_prospective_stored_source_database_views", default={}
 )
+# The locations a reopened stored node was saved with, as saved, by the node's id
+# (a node compares by content): a relative root is anchored for reading
+# (``_with_local_root``) but saved again as given. Dropped with the node.
+_saved_locations: dict[int, dict[str, dict[str, Any]]] = {}
 _active_ownership_checks: ContextVar[frozenset[tuple[int, int]]] = ContextVar(
     "_active_stored_source_ownership_checks", default=frozenset()
 )
@@ -257,11 +262,23 @@ def stored_node_job_scope(
 
 
 def _database_job_scope(database: DeltaTableDatabase, scope: tuple[str, ...]) -> str:
-    """Join a job namespace to the database location with the reader's path rules."""
+    """Join a job namespace to the database location with the reader's path rules.
+
+    A cloud location names the S3 endpoint that serves it, when not the default
+    one: one bucket and path on two stores are two locations.
+    """
     root = database.storage_location
     if "://" in root:
-        return database._get_table_uri(scope)  # pyright: ignore[reportPrivateUsage]  # use the same URI rules as the reader
+        return _on_endpoint(
+            database._get_table_uri(scope),  # pyright: ignore[reportPrivateUsage]  # use the same URI rules as the reader
+            database.s3_endpoint,
+        )
     return _local_job_scope(root, database.base_path + scope)
+
+
+def _on_endpoint(uri: str, endpoint: object) -> str:
+    """A cloud job location with the S3 endpoint that serves it, if one is named."""
+    return uri if endpoint is None else f"{uri} at {endpoint}"
 
 
 def _local_job_scope(root: str, parts: tuple[str, ...]) -> str:
@@ -279,13 +296,16 @@ def _saved_job_scope(database: dict[str, Any], scope: tuple[str, ...]) -> str | 
     """Derive a job location from a saved Delta location without opening it.
 
     The same text ``_database_job_scope`` gives for the opened database: a cloud URI
-    joined as the reader joins it, a local path with the reader's components. A
+    joined as the reader joins it, with the saved S3 endpoint, a local path with
+    the reader's components. A
     ``file://`` URI needs the opened reader's local root and gives ``None``.
     """
     root = database["root_uri"]
     prefix = tuple(database.get("base_path") or ())
     if is_cloud_uri(root):
-        return root.rstrip("/") + "/" + "/".join(prefix + scope)
+        return _on_endpoint(
+            root.rstrip("/") + "/" + "/".join(prefix + scope), database.get("endpoint")
+        )
     if "://" in root:
         return None
     return _local_job_scope(root, prefix + scope)
@@ -355,6 +375,8 @@ def stored_node_config(
         descriptor[FALL_THROUGH_TAGS_KEY] = list(node.declared_data_tags())
     else:
         descriptor["cache_mode"] = node.cache_mode.value
+    # A reopened node saves the locations it was loaded from, as given.
+    saved.update(deepcopy(_saved_locations.get(id(node), {})))
     if dependencies is None:
         dependencies = stored_binding_dependencies(node)
     if dependencies:
@@ -503,31 +525,16 @@ def check_saved_stored_node(config: object) -> None:
         raise InvalidStoredNodeError("invalid stored node descriptor") from None
 
 
-def _same_directory(first: str, second: str) -> bool:
-    """Whether two directory texts name one directory (by text if one is gone)."""
-    try:
-        return os.path.samefile(first, second)
-    except OSError:
-        return os.path.abspath(first) == os.path.abspath(second)
-
-
 def _with_local_root(config: dict[str, Any]) -> dict[str, Any]:
-    """The config with a relative local root read from the load directory.
+    """The config with a relative local root anchored where it is read from.
 
-    Inside ``local_path_base`` (a read-only view's deferred reader) whose
-    directory is not the working directory, a relative root is resolved from that
-    directory. Otherwise, and for a URI or an absolute path, the config is kept
-    as saved, so the root text is saved again as given.
+    A relative root is resolved once, from the directory ``local_path_base`` gives
+    (a read-only view's load directory), else from the working directory, so a
+    later change of directory never moves it. A URI or an absolute path is kept.
+    The saved text is kept apart (``_saved_locations``) and saved again as given.
     """
-    from orcapod.core.sources.base import (
-        active_local_path_base,
-        is_uri,
-        resolved_local_path,
-    )
+    from orcapod.core.sources.base import is_uri, resolved_local_path
 
-    base = active_local_path_base()
-    if base is None or _same_directory(base, os.getcwd()):
-        return config
     key = "root_uri" if "root_uri" in config else "base_path"
     root = config.get(key)
     if not isinstance(root, str) or is_uri(root) or os.path.isabs(root):
@@ -754,5 +761,11 @@ def resolve_stored_node(
     else:
         raise ValueError("Unknown stored source node type")
     node.job_name = name or None
+    _saved_locations[id(node)] = {
+        key: deepcopy(config[key])
+        for key in ("database", "result_database")
+        if key in config
+    }
+    _ = finalize(node, _saved_locations.pop, id(node), None)
     _require_stored_table(database, _pipeline_path(node), "pipeline")
     return node, _binding_dependencies(config)

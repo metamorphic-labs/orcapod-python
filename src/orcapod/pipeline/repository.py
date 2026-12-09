@@ -17,6 +17,7 @@ from orcapod.contexts.stored import keep_rows_of_data_context, with_data_context
 from orcapod.databases._pending_commits import PendingCommit, observe_records
 from orcapod.errors import SpiralDBWritePermissionError
 from orcapod.hashing.labelled_hash import canonical_json
+from orcapod.pipeline.graph import saved_slot_name
 from orcapod.pipeline.job import PipelineJob
 from orcapod.pipeline.source_only_job import SourceOnlyPipelineJob
 from orcapod.protocols.database_protocols import PublisherIdentityProtocol
@@ -67,7 +68,7 @@ def _source_slots(document: dict[str, Any]) -> tuple[str, ...]:
     """Read the input names from the saved blueprint, including unbound slots."""
     return tuple(
         sorted(
-            node["source_config"]["name"]
+            saved_slot_name(node)
             for node in document["pipeline"]["nodes"].values()
             if node["node_type"] == "source"
         )
