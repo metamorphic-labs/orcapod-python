@@ -428,7 +428,8 @@ def test_copied_unbound_slot_hides_default_filename(
         else:
             job = PipelineJob.from_pipeline(job.as_pipeline(), database=db)
 
-        assert job.nodes[filename] is not slot
+        # A recompile keeps the slot (ITL-2122); a new job copies it.
+        assert (job.nodes[filename] is slot) == (route == "recompile")
         summary = job.run(load_only=True)
     assert summary.unbound_sources == (filename,)
     (warning,) = _binding_warnings(caplog.text)

@@ -335,6 +335,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._database = database
         self._result_database: "ArrowDatabaseProtocol | None" = result_database
         self._node_database_views: "tuple[ArrowDatabaseProtocol, ...]" = ()
+        # Every view the job has attached to a node: a node kept by a recompile
+        # holds the views of the compile that built it (ITL-2122).
+        self._attached_views: "list[ArrowDatabaseProtocol]" = []
         self._retry_attachment_flushes: dict[int, _AttachmentRetry] = {}
         # For a loaded job whose file names a separate result database that is not
         # available (it could not be rebuilt, or it was in memory) and none was given:
@@ -688,9 +691,15 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             nodes = tuple(nodes)
             if validate_nodes is not None:
                 validate_nodes(nodes)
+            self._refuse_dropped_attachments(nodes)
             if database_views is None:
                 return
-            self._require_attachable_databases(nodes, *database_views)
+            # A node kept from the last compile keeps what is attached to it
+            # (ITL-2122): the job's databases go to new nodes only.
+            self._require_attachable_databases(
+                (node for node in nodes if id(node) not in self._kept_node_ids),
+                *database_views,
+            )
             # Check stored feedback with the pipeline view compilation will attach.
             pipeline_db, _ = database_views
             with prospective_stored_source_database_views(
@@ -740,9 +749,58 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # Invalidate the lazy compiled_pipeline cache.
         self._compiled_pipeline = None
 
-        # Wire databases if a database is already set (checked above).
+        # Wire databases if a database is already set (checked above), to the new
+        # nodes only: a kept node keeps its own (ITL-2122).
         if database_views is not None:
-            self._attach_database_views(*database_views)
+            self._attach_database_views(
+                *database_views,
+                nodes=[
+                    node
+                    for node in self._persistent_node_map.values()
+                    if id(node) not in self._kept_node_ids
+                ],
+            )
+
+    def _keeps_compiled_nodes(self) -> bool:
+        """A loaded job's first extension rebuilds its restored nodes as live ones."""
+        return not self._loaded
+
+    def _refuse_dropped_attachments(self, nodes: tuple[JobNode, ...]) -> None:
+        """Refuse a compile that would replace a node carrying its own settings.
+
+        A recompile keeps every unchanged node. The first extension of a loaded job
+        rebuilds its restored nodes, and a step recorded again with another pod object
+        under the same identity is rebuilt too. A database attached to such a node
+        (``node.attach_databases``) that is not the job's, or an ephemeral database,
+        would be dropped silently, so the compile is refused instead (ITL-2122).
+
+        Args:
+            nodes: The nodes the compile would publish.
+
+        Raises:
+            ValueError: Naming the node whose attachment would be dropped; nothing
+                changes.
+        """
+        new = {id(node) for node in nodes}
+        job_views = self._attached_views
+        for prev in self._persistent_node_map.values():
+            if id(prev) in new:
+                continue
+            attached: list[Any] = [getattr(prev, "_pipeline_database", None)]
+            if isinstance(prev, FunctionJobNode):
+                cached = prev._cached_function_pod  # pyright: ignore[reportPrivateUsage]  # where the node's results are stored
+                attached.append(getattr(cached, "result_database", None))
+                attached.append(prev.ephemeral_result_database)
+            if any(
+                database is not None and not any(database is view for view in job_views)
+                for database in attached
+            ):
+                raise ValueError(
+                    f"Cannot compile the job: node {prev.label!r} has a database "
+                    "attached with attach_databases or set_ephemeral_database, and "
+                    "compiling would rebuild the node without it (ITL-2122). Attach "
+                    "it again after the job is extended."
+                )
 
     # ------------------------------------------------------------------
     # compiled_pipeline — lazy cache
@@ -1223,10 +1281,15 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._require_storable_tables(pipeline_db, result_db, nodes)
 
     def _attach_database_views(
-        self, pipeline_db: "ArrowDatabaseProtocol", result_db: "ArrowDatabaseProtocol"
+        self,
+        pipeline_db: "ArrowDatabaseProtocol",
+        result_db: "ArrowDatabaseProtocol",
+        *,
+        nodes: Iterable[JobNode] | None = None,
     ) -> None:
-        """Install the validated views on the job's nodes."""
-        nodes = (self._persistent_node_map or {}).values()
+        """Install the validated views on ``nodes``, by default every job node."""
+        if nodes is None:
+            nodes = (self._persistent_node_map or {}).values()
         for node in nodes:
             if isinstance(node, FunctionJobNode):
                 if self._unresolved_result_database is not None:
@@ -1244,6 +1307,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             elif isinstance(node, SideEffectJobNode):
                 node._attach_database(pipeline_db)  # pyright: ignore[reportPrivateUsage]  # checked for all nodes before attaching any
         self._node_database_views = (pipeline_db, result_db)
+        self._attached_views.extend(
+            view
+            for view in (pipeline_db, result_db)
+            if not any(view is held for held in self._attached_views)
+        )
 
     # ------------------------------------------------------------------
     # _iter_function_job_nodes() / apply_node_config()
