@@ -1628,6 +1628,37 @@ def test_a_credential_bearing_endpoint_never_enters_a_scope_or_locator(
     assert scope is not None and scope.endswith(" at https://store.invalid")
 
 
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "https://user:synthetic-endpoint-secret@store.invalid",
+        "https://store.invalid/?token=synthetic-endpoint-secret",
+    ],
+    ids=["userinfo", "query"],
+)
+def test_a_saved_scope_naming_a_credential_bearing_endpoint_is_dropped(
+    endpoint: str,
+) -> None:
+    """A saved dependency scope whose endpoint carries a login or a query is
+    dropped on read, as a scope with a credential-bearing root is, so it is never
+    saved again (CodeRabbit on PR 733)."""
+    from orcapod.pipeline.stored_source import _binding_dependencies
+
+    def entry(scope: str) -> dict[str, object]:
+        return {"scope": scope, "node": "double", "via": [], "slot": None}
+
+    clean = "s3://bucket/root/job at https://store.invalid"
+    read = _binding_dependencies(
+        {
+            "binding_dependencies": [
+                entry(f"s3://bucket/root/job at {endpoint}"),
+                entry(clean),
+            ]
+        }
+    )
+    assert [dependency.scope for dependency in read] == [clean]
+
+
 def test_stored_locator_saves_the_s3_endpoint_but_no_credential(
     tmp_path: Path,
 ) -> None:

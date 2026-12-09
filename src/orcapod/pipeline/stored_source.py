@@ -122,7 +122,7 @@ def _binding_dependencies(
         scope, node, via, slot = (
             entry[key] for key in ("scope", "node", "via", "slot")
         )
-        if not _safe_location(scope):
+        if not _safe_scope(scope):
             continue
         if (
             not isinstance(node, str)
@@ -286,9 +286,22 @@ def _database_job_scope(database: DeltaTableDatabase, scope: tuple[str, ...]) ->
     return _local_job_scope(root, database.base_path + scope)
 
 
+_ENDPOINT_SEPARATOR = " at "
+
+
 def _on_endpoint(uri: str, endpoint: object) -> str:
     """A cloud job location with the S3 endpoint that serves it, if one is named."""
-    return uri if endpoint is None else f"{uri} at {endpoint}"
+    return uri if endpoint is None else f"{uri}{_ENDPOINT_SEPARATOR}{endpoint}"
+
+
+def _safe_scope(scope: object) -> bool:
+    """Whether a saved job scope, and the S3 endpoint it names, can be shared."""
+    if not isinstance(scope, str):
+        return False
+    location, separator, endpoint = scope.rpartition(_ENDPOINT_SEPARATOR)
+    if not separator or "://" not in location:
+        return _safe_location(scope)
+    return _safe_location(location) and _safe_location(endpoint) and "://" in endpoint
 
 
 def _local_job_scope(root: str, parts: tuple[str, ...]) -> str:
