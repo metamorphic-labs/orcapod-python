@@ -739,9 +739,13 @@ class DerivedSource(RootSource):
 
     @classmethod
     def check_saved_config(cls, config: dict[str, Any]) -> None:
-        """Validate saved tag-copy names before resolving the origin."""
+        """Validate saved tag-copy names and locators before resolving the origin."""
         if targets := config.get("tags_as_data"):
             schema_utils.require_names_not_system(targets.values())
+        if "stored_node" in config:
+            from orcapod.pipeline.stored_source import check_saved_stored_node
+
+            check_saved_stored_node(config["stored_node"])
 
     @classmethod
     def from_config(

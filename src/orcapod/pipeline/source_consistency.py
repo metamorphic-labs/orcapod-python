@@ -64,15 +64,9 @@ def owned_node_dependency(
         isinstance(stream, DerivedSource)
         and (restored := stream.restored_result_origin) is not None
     ):
-        from orcapod.pipeline.stored_source import (
-            resolve_stored_job_scope,
-            stored_job_scopes,
-            stored_node_job_scope,
-        )
+        from orcapod.pipeline.stored_source import job_owns_stored_node
 
-        if (
-            scope := stored_node_job_scope(restored)
-        ) is not None and resolve_stored_job_scope(scope) in stored_job_scopes(owner):
+        if job_owns_stored_node(owner, restored):
             return restored
     return None
 

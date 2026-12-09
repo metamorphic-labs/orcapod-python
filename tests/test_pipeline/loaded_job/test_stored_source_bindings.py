@@ -62,6 +62,12 @@ def increment(value: int) -> int:
     return value + 1
 
 
+@function_pod(output_keys="value")
+def add_two(value: int) -> int:
+    """Add two to the input."""
+    return value + 2
+
+
 def _write_upstream(
     root: Path,
     reverse: bool,
@@ -461,6 +467,54 @@ def test_reopened_stored_result_uses_attached_node_database(tmp_path: Path) -> N
         assert producer.sources["producer"] is original
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_reopened_stored_results_can_cross_a_shared_database_view(
+    tmp_path: Path, reverse: bool
+) -> None:
+    view = DeltaTableDatabase(tmp_path / "shared").at("attached")
+    jobs = []
+    for name, function in (("first", increment), ("second", add_two)):
+        source = DictSource(
+            [{"id": 1, "value": 2}],
+            tag_columns=["id"],
+            tag_only_columns=True,
+            source_id=name,
+        )
+        with PipelineJob(
+            name=name, database=DeltaTableDatabase(tmp_path / name)
+        ) as job:
+            _ = function.pod(source, label="result")
+        job.result.attach_databases(pipeline_database=view)
+        job.run()
+        jobs.append(job)
+
+    producer, receiver = reversed(jobs) if reverse else jobs
+    assert producer.result.node_identity_path != receiver.result.node_identity_path
+    live = producer.result.as_source()
+    restored = DerivedSource.from_config(live.to_config())
+    slot = receiver.name[-1]
+    for source in (live, restored):
+        receiver.bind(sources={slot: source})
+        receiver.run()
+        assert _values(receiver.result, "value") == [5]
+
+
+@pytest.mark.parametrize("route", ["from_pipeline", "capture"])
+def test_construction_refuses_own_restored_result(tmp_path: Path, route: str) -> None:
+    producer = _feedback_job(tmp_path, "producer")
+    restored = DerivedSource.from_config(producer.result.as_source().to_config())
+    with pytest.raises(SourceSpecMismatchError, match=r"node 'result'.*ITL-1559"):
+        if route == "from_pipeline":
+            PipelineJob.from_pipeline(
+                producer.pipeline,
+                database=producer.database,
+                sources={"producer": restored},
+            )
+        else:
+            with PipelineJob(name="producer", database=producer.database):
+                _ = increment.pod(restored, label="result")
+
+
 def test_bind_checks_restored_source_against_candidate_database(tmp_path: Path) -> None:
     producer = _feedback_job(tmp_path / "original", "producer")
     original_source = producer.sources["producer"]
@@ -603,6 +657,58 @@ def test_saved_binding_scope_preserves_alias_and_refuses_feedback(
         SourceSpecMismatchError, match=r"cycle.*'second'.*'first'.*ITL-1559"
     ):
         b.bind(sources={"second": restored})
+
+
+def test_looping_saved_dependency_alias_allows_independent_binding(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    target = tmp_path / "physical"
+    target.mkdir()
+    alias = tmp_path / "dependency-alias"
+    alias.symlink_to(target, target_is_directory=True)
+    dependency = _feedback_job(alias, "dependency")
+    producer = _feedback_job(tmp_path / "producer", "producer")
+    producer.bind(sources={"producer": dependency.result.as_source()})
+    producer.run()
+    config = producer.result.as_source().to_config()
+    alias.unlink()
+    alias.symlink_to(alias, target_is_directory=True)
+    restored = DerivedSource.from_config(config)
+    assert _values(restored, "value") == [4]
+
+    receiver = _feedback_job(tmp_path / "receiver", "receiver")
+    receiver.bind(sources={"receiver": restored})
+    receiver.run()
+    assert _values(receiver.result, "value") == [5]
+    assert str(alias) not in caplog.text
+
+
+@pytest.mark.parametrize("defect", ["database", "result_database", "nullable"])
+def test_load_refuses_invalid_retained_stored_locator(
+    tmp_path: Path, defect: str
+) -> None:
+    _ = _write_upstream(tmp_path, True)
+    _write_downstream(tmp_path, True)
+    saved = tmp_path / "downstream.json"
+    config = json.loads(saved.read_text())
+    locator = config["bindings"]["sources"]["left_slot"]["stored_node"]
+    unavailable = str(tmp_path / "missing")
+    secret = "synthetic-prefix-password"
+    if defect == "nullable":
+        locator["database"]["root_uri"] = unavailable
+        del locator["node"]["output_schema"]["nullable"]
+    else:
+        locator[defect]["root_uri"] = unavailable
+        locator[defect]["base_path"].append(f"s3://user:{secret}@example.invalid/store")
+    saved.write_text(json.dumps(config))
+
+    resaved = tmp_path / "resaved.json"
+    with pytest.raises(ValueError, match=r"source 'left_slot'.*stored node") as error:
+        job = PipelineJob.load(saved)
+        job.save(resaved)
+    assert not resaved.exists()
+    assert str(tmp_path) not in str(error.value)
+    assert secret not in str(error.value)
 
 
 @pytest.mark.parametrize("route", ["file", "repository"])

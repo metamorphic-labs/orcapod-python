@@ -507,7 +507,31 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             for node in self._persistent_node_map.values()
             if isinstance(node, SourceJobNode)
         ]
-        self._compile_nodes(validate_nodes)
+
+        def check_compiled_nodes(nodes: Iterable[JobNode]) -> None:
+            """Check stored feedback with the pipeline view compilation will attach."""
+            nodes = tuple(nodes)
+            if validate_nodes is not None:
+                validate_nodes(nodes)
+            if self._database is not None:
+                pipeline_db, _ = self._database_views(
+                    self._database, self._result_database
+                )
+                with prospective_stored_source_database_views(
+                    self,
+                    pipeline_db,
+                    attach_functions=self._unresolved_result_database is None,
+                    new_nodes=nodes,
+                ):
+                    for node in nodes:
+                        if isinstance(node, SourceJobNode):
+                            dependency = independent_source_dependency(
+                                node.bound_source, self
+                            )
+                            if dependency is not None:
+                                raise binding_dependency_error(dependency, node.name)
+
+        self._compile_nodes(check_compiled_nodes)
         self._has_uncompiled_invocations = False
 
         for slot in previous_slots:
@@ -681,14 +705,26 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # Reconstruct via InvocationGraph (creates unbound SourceJobNodes).
         # Leave the compiled blueprint lazy so as_pipeline() builds it with
         # the schema-based keys of the new job's slots.
-        job = cls.from_invocations(pipeline.to_invocations(), name=pipeline._name)
-        job._database = database  # pyright: ignore[reportAttributeAccessIssue]  # from_invocations is typed as the base class; the instance is a PipelineJob
+        job = cast(
+            "PipelineJob",
+            cls.from_invocations(pipeline.to_invocations(), name=pipeline._name),
+        )
+        job._database = database
         job._execution_context = execution_context
-        job._result_database = result_database  # pyright: ignore[reportAttributeAccessIssue]  # as for _database above
+        job._result_database = result_database
 
         # Bind concrete sources and distribute databases.
         if bound_sources:
-            job.bind(sources=bound_sources)
+            prospective_views: contextlib.AbstractContextManager[None] = (
+                contextlib.nullcontext()
+            )
+            if database is not None:
+                pipeline_db, _ = job._database_views(database, result_database)
+                prospective_views = prospective_stored_source_database_views(
+                    job, pipeline_db, attach_functions=True
+                )
+            with prospective_views:
+                job.bind(sources=bound_sources)
             _refuse_shadowed_steps(job._persistent_node_map.values())
         if database is not None:
             job._distribute_databases()
@@ -2502,7 +2538,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             spiraldb_writable_mismatch,
             warn_saved_tags_as_data,
         )
-        from orcapod.pipeline.stored_source import StoredSourceUnavailableError
+        from orcapod.pipeline.stored_source import (
+            InvalidStoredNodeError,
+            StoredSourceUnavailableError,
+        )
 
         path = getattr(stream, "name", "published job")
         data = _json.load(stream)
@@ -2623,6 +2662,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 # ITL-1315) is the file's error: refused here, where the best-effort
                 # rebuild below would leave the slot unbound.
                 check_saved_source_config(src_config)
+            except InvalidStoredNodeError as exc:
+                raise ValueError(f"source {spec_name!r}: {exc}") from None
             except ValueError as exc:
                 raise ValueError(f"{path}: source {spec_name!r}: {exc}") from exc
             if read_only:

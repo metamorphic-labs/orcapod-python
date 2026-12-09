@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -25,11 +25,23 @@ from orcapod.pipeline.serialization import (
 )
 
 if TYPE_CHECKING:
+    from orcapod.core.nodes import JobNode
     from orcapod.pipeline.job import PipelineJob
     from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 
 StoredNode = FunctionJobNode | OperatorJobNode
-_prospective_database_views: ContextVar[dict[int, ArrowDatabaseProtocol]] = ContextVar(
+
+
+@dataclass(frozen=True)
+class _PendingDatabaseView:
+    """The pipeline view a binding or compilation would give selected nodes."""
+
+    database: ArrowDatabaseProtocol
+    nodes: tuple[StoredNode, ...]
+    compiling: bool
+
+
+_prospective_database_views: ContextVar[dict[int, _PendingDatabaseView]] = ContextVar(
     "_prospective_stored_source_database_views", default={}
 )
 
@@ -57,9 +69,18 @@ class StoredSourceUnavailableError(RuntimeError):
     """A saved node's storage is unavailable, with a reason safe to log."""
 
 
+class InvalidStoredNodeError(ValueError):
+    """A stored node locator is malformed, with a reason safe to report."""
+
+
 def resolve_stored_job_scope(scope: str) -> str:
     """Compare separately opened views, resolving storage aliases in memory."""
-    return scope.rstrip("/") if "://" in scope else str(Path(scope).resolve())
+    if "://" in scope:
+        return scope.rstrip("/")
+    try:
+        return str(Path(scope).resolve())
+    except (OSError, RuntimeError):
+        return scope
 
 
 def _safe_location(value: object) -> bool:
@@ -115,14 +136,18 @@ def prospective_stored_source_database_views(
     database: ArrowDatabaseProtocol,
     *,
     attach_functions: bool,
+    new_nodes: Iterable[JobNode] | None = None,
 ) -> Iterator[None]:
     """Check stored binding ancestry against the views a bind would install."""
-    views = {
-        id(node): database
-        for node in job._persistent_node_map.values()  # pyright: ignore[reportPrivateUsage]  # nodes affected by database redistribution
+    nodes = tuple(
+        node
+        for node in (
+            job._persistent_node_map.values() if new_nodes is None else new_nodes  # pyright: ignore[reportPrivateUsage]  # nodes affected by database redistribution
+        )
         if isinstance(node, OperatorJobNode)
         or (attach_functions and isinstance(node, FunctionJobNode))
-    }
+    )
+    views = {id(job): _PendingDatabaseView(database, nodes, new_nodes is not None)}
     token = _prospective_database_views.set(_prospective_database_views.get() | views)
     try:
         yield
@@ -132,14 +157,52 @@ def prospective_stored_source_database_views(
 
 def stored_job_scopes(job: PipelineJob) -> set[str]:
     """Return the physical scopes of the receiving job's actual or prospective views."""
-    views = _prospective_database_views.get()
-    configured = {
-        scope
+    return {scope for _, scope in _stored_job_nodes(job)}
+
+
+def _stored_job_nodes(job: PipelineJob) -> Iterator[tuple[StoredNode, str]]:
+    """Pair receiving nodes with their actual or proposed pipeline locations."""
+    pending = _prospective_database_views.get().get(id(job))
+    prospective_ids: set[int] = set()
+    if pending is not None:
+        prospective_ids = {id(node) for node in pending.nodes}
+        for node in pending.nodes:
+            if (scope := stored_node_job_scope(node, pending.database)) is not None:
+                yield node, resolve_stored_job_scope(scope)
+        if pending.compiling:
+            return
+    yield from (
+        (node, resolve_stored_job_scope(scope))
         for node in job._persistent_node_map.values()  # pyright: ignore[reportPrivateUsage]  # job-owned nodes
         if isinstance(node, (FunctionJobNode, OperatorJobNode))
-        and (scope := stored_node_job_scope(node, views.get(id(node)))) is not None
-    }
-    return {resolve_stored_job_scope(scope) for scope in configured}
+        and id(node) not in prospective_ids
+        and (scope := stored_node_job_scope(node)) is not None
+    )
+
+
+def job_owns_stored_node(job: PipelineJob, restored: StoredNode) -> bool:
+    """Match a stored result against the job's computations in the same view."""
+    scope = stored_node_job_scope(restored)
+    if scope is None:
+        return False
+    scope = resolve_stored_job_scope(scope)
+    pending = _prospective_database_views.get().get(id(job))
+    for node, node_scope in _stored_job_nodes(job):
+        if node_scope != scope or node.node_uri != restored.node_uri:
+            continue
+        if node.pipeline_hash() == restored.pipeline_hash():
+            return True
+        # Capturing a new slot directly over the restored source can change the
+        # slot name in the pipeline hash. The named computation still belongs to
+        # the same job being captured.
+        if (
+            pending is not None
+            and pending.compiling
+            and restored.job_name == job.name
+            and node.label == restored.label
+        ):
+            return True
+    return False
 
 
 def stored_node_job_scope(
@@ -234,11 +297,20 @@ def stored_node_config_for_resave(config: dict[str, Any]) -> dict[str, Any] | No
         if not isinstance(entry, dict) or entry.get("type") != "delta_table":
             return None
         database = cast("dict[str, Any]", entry)
+        prefix = database.get("base_path")
+        if isinstance(prefix, list):
+            try:
+                DeltaTableDatabase._validate_scope_components(tuple(prefix))  # pyright: ignore[reportPrivateUsage]  # same rules as at()
+            except (TypeError, ValueError):
+                raise InvalidStoredNodeError(
+                    "invalid stored node database prefix"
+                ) from None
+        elif prefix is not None and not isinstance(prefix, str):
+            raise InvalidStoredNodeError("invalid stored node database prefix")
         # A URI with an embedded login or possible signed query cannot be shared.
         root = database.get("root_uri")
         if not _safe_location(root):
             return None
-        prefix = database.get("base_path")
         saved[key] = {
             "type": "delta_table",
             "root_uri": root,
@@ -280,6 +352,18 @@ def stored_node_config_for_resave(config: dict[str, Any]) -> dict[str, Any] | No
             dependency.to_config() for dependency in _binding_dependencies(config)
         ]
     return saved
+
+
+def check_saved_stored_node(config: object) -> None:
+    """Refuse malformed locators before a source is opened or retained."""
+    if not isinstance(config, dict) or not isinstance(config.get("database"), dict):
+        raise InvalidStoredNodeError("invalid stored node locator")
+    try:
+        stored_node_config_for_resave(cast("dict[str, Any]", config))
+    except InvalidStoredNodeError:
+        raise
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise InvalidStoredNodeError("invalid stored node descriptor") from None
 
 
 def _open_database(
