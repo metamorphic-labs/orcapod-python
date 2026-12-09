@@ -17,7 +17,7 @@ from __future__ import annotations
 import contextlib
 import logging
 from collections import deque
-from collections.abc import Hashable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -790,17 +790,56 @@ def commit_run(databases: Sequence[ArrowDatabaseProtocol], ran: Sequence[Any]) -
             # An interruption during the commit leaves its outcome unknown too.
             clear_run_rows(ran)
             raise
-    record_committed_runs(ran)
+    try:
+        prepare_committed_runs(ran).publish()
+    except BaseException:
+        clear_run_rows(ran)
+        raise
 
 
-def record_committed_runs(nodes: Sequence[Any]) -> None:
-    """Advance the stored view only for nodes whose full run committed."""
+class RunPublication:
+    """Publish a committed run's selectors and metadata as one transition."""
+
+    def __init__(self) -> None:
+        self.invalidations: list[Callable[[], None]] = []
+        self._changes: list[
+            tuple[dict[str, object], dict[str, object], dict[str, object]]
+        ] = []
+
+    def stage(self, target: object, /, **updates: object) -> None:
+        """Remember a run state change and the values it replaces."""
+        state: dict[str, object] = vars(target)
+        previous = {key: state[key] for key in updates if key in state}
+        self._changes.append((state, updates, previous))
+
+    def publish(self) -> None:
+        """Invalidate dependent identities and install all values, or restore them."""
+        # Hash and path preparation can cache identities. Invalidate them only once
+        # preparation is complete, before changing any selector.
+        for invalidate in self.invalidations:
+            invalidate()
+        try:
+            for state, updates, _ in self._changes:
+                state.update(updates)
+        except BaseException:
+            # Only plain attribute dictionaries are changed during installation.
+            for state, updates, previous in self._changes:
+                state.update(previous)
+                for key in updates.keys() - previous.keys():
+                    _ = state.pop(key, None)
+            raise
+
+
+def prepare_committed_runs(nodes: Sequence[object]) -> RunPublication:
+    """Prepare stored selectors for the nodes whose full run committed."""
     from orcapod.core.nodes.function_node import FunctionJobNode
     from orcapod.core.nodes.operator_node import OperatorJobNode
 
+    publication = RunPublication()
     for node in nodes:
         if isinstance(node, (FunctionJobNode, OperatorJobNode)):
-            node._record_committed_run()  # pyright: ignore[reportPrivateUsage]  # shared commit bookkeeping
+            node._stage_committed_run(publication)  # pyright: ignore[reportPrivateUsage]  # shared commit bookkeeping
+    return publication
 
 
 def batches_node_commits(node: Any) -> bool:
