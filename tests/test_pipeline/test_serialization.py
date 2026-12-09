@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 from pathlib import Path
+from typing import Literal
 
 import pyarrow as pa
 import pytest
@@ -15,9 +16,9 @@ from orcapod.config import DEFAULT_CONFIG, DisplayConfig, HashingConfig, Orcapod
 from orcapod.contexts import create_registry
 from orcapod.core.nodes import SourceNode
 from orcapod.core.operators import Join, MapColumns
-from orcapod.core.sources import ArrowTableSource
+from orcapod.core.sources import ArrowTableSource, CSVSource
 from orcapod.databases.in_memory_databases import InMemoryArrowDatabase
-from orcapod.errors import InputValidationError
+from orcapod.errors import FunctionRestorationWarning, InputValidationError
 from orcapod.logical_types.canonical_form import (
     EXTENSION_METADATA_KEY,
     storage_form_field,
@@ -27,10 +28,112 @@ from orcapod.pipeline import Pipeline
 from orcapod.pipeline.job import PipelineJob
 from orcapod.pipeline.serialization import (
     PIPELINE_FORMAT_VERSION,
+    LoadStatus,
     serialize_arrow_schema,
 )
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.types import Schema
+
+
+@orcapod.function_pod(output_keys="y", function_name="_metric")
+def _score(x: int) -> int:
+    return x * 2
+
+
+def _metric(x: int) -> int:
+    return x * 3
+
+
+@orcapod.function_pod(
+    output_keys=["y", "z", "labels"],
+    input_schema={"x": int, "w": int | None},
+    output_schema={"y": int, "z": int | None, "labels": list[Literal["ok"]]},
+)
+def _explicit_schemas(x, w: float | None) -> tuple[float, float | None, list[str]]:
+    return x, w, ["ok"]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_load_resolves_the_callable_separately_from_its_logical_name(
+    tmp_path: Path, legacy: bool
+) -> None:
+    source = SourceNode(
+        name="source", tag_schema=Schema({"id": int}), data_schema=Schema({"x": int})
+    )
+    with Pipeline(name="scores") as pipeline:
+        _ = _score.pod(source, label="score")
+    path = tmp_path / "pipeline.json"
+    pipeline.save(path)
+
+    if legacy:
+        saved = json.loads(path.read_text())
+        descriptor = next(n for n in saved["nodes"].values() if n["label"] == "score")
+        config = descriptor["function_config"]["data_function"]["config"]
+        config.pop("function_name", None)
+        config["callable_name"] = _metric.__name__
+        _ = path.write_text(json.dumps(saved))
+        with pytest.warns(FunctionRestorationWarning, match="read-only"):
+            loaded = Pipeline.load(path)
+        assert loaded.nodes["score"].load_status is LoadStatus.READ_ONLY
+        return
+
+    loaded = Pipeline.load(path)
+    csv = tmp_path / "input.csv"
+    _ = csv.write_text("id,x\n1,10\n")
+    job = PipelineJob.from_pipeline(
+        loaded,
+        sources={"source": CSVSource(csv, tag_columns=["id"], tag_only_columns=True)},
+        database=InMemoryArrowDatabase(),
+    )
+    _ = job.run()
+    assert job.nodes["score"].as_table()["y"].to_pylist() == [20]
+    assert (
+        job.nodes["score"].producer.data_function.canonical_function_name == "_metric"
+    )
+
+
+def test_load_keeps_explicit_function_schemas(tmp_path: Path) -> None:
+    source = SourceNode(
+        name="source",
+        tag_schema=Schema({"id": int}),
+        data_schema=Schema({"x": int, "w": int | None}),
+    )
+    with Pipeline(name="schemas") as pipeline:
+        original = _explicit_schemas.pod(source, label="declared")
+    path = tmp_path / "pipeline.json"
+    pipeline.save(path)
+
+    node = Pipeline.load(path).nodes["declared"]
+    assert node.load_status is LoadStatus.FULL
+    assert node.producer.input_data_schema == Schema({"x": int, "w": int | None})
+    assert node.output_schema()[1] == Schema(
+        {"y": int, "z": int | None, "labels": list[Literal["ok"]]}
+    )
+    assert node.pipeline_hash() == original.pipeline_hash()
+
+
+def test_restored_function_needs_its_result_database_to_be_runnable(
+    tmp_path: Path,
+) -> None:
+    csv = tmp_path / "input.csv"
+    _ = csv.write_text("id,x\n1,10\n")
+    database = InMemoryArrowDatabase()
+    result_database = InMemoryArrowDatabase()
+    with PipelineJob(
+        name="scores", database=database, result_database=result_database
+    ) as job:
+        _ = _score.pod(
+            CSVSource(csv, tag_columns=["id"], tag_only_columns=True), label="score"
+        )
+    _ = job.run()
+    path = tmp_path / "job.json"
+    job.save(path)
+
+    loaded = PipelineJob.load(path, database=database)
+    assert loaded.nodes["score"].load_status is LoadStatus.UNAVAILABLE
+    assert not loaded.is_runnable("score")
+    loaded.bind(result_database=result_database)
+    assert loaded.is_runnable("score")
 
 
 @pytest.fixture

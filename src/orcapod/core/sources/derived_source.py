@@ -58,7 +58,7 @@ from orcapod.logical_types.canonical_form import (
     EXTENSION_NAME_KEY,
 )
 from orcapod.system_constants import constants
-from orcapod.types import ColumnConfig, Schema
+from orcapod.types import ColumnConfig, ContentHash, Schema
 from orcapod.utils import arrow_utils, schema_utils
 from orcapod.utils.provisional import provisional_class_name
 
@@ -70,7 +70,6 @@ if TYPE_CHECKING:
     from orcapod.core.streams.arrow_table_stream import ArrowTableStream
     from orcapod.protocols.core_protocols import StreamProtocol
     from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
-    from orcapod.types import ContentHash
 
 
 DERIVED_ROW_FOLD_LABEL = "derived_row_v1"
@@ -539,6 +538,7 @@ class DerivedSource(RootSource):
                 () if source_only else capture_output_bindings(origin)
             )
             self._origin_lineage_version = output_lineage_version()
+            self._origin_stored_run_hash = self._stored_origin_run_hash()
         self._origin_rebound = False
 
     # -------------------------------------------------------------------------
@@ -555,7 +555,8 @@ class DerivedSource(RootSource):
                 origin = self._origin
                 assert not isinstance(origin, RootSource)
                 self._source_name = derived_source_name(
-                    origin.job_name, origin.content_hash()
+                    origin.job_name,
+                    self._origin_stored_run_hash or origin.content_hash(),
                 )
             return super().source_name
 
@@ -861,28 +862,43 @@ class DerivedSource(RootSource):
 
         require_live_source_bindings((self,))
 
+    def _stored_origin_run_hash(self) -> "ContentHash | None":
+        """Return the stored-view key when the origin tracks a restored run."""
+        run_hash = getattr(self._origin, "_stored_run_content_hash", None)
+        return run_hash if isinstance(run_hash, ContentHash) else None
+
     def _refresh_origin_bindings(self) -> bool:
-        """Drop rows from the previous binding and notify this source's readers."""
+        """Drop cached rows when the origin's bindings or stored run change."""
         if self._source_only:
             return False
-        if self._origin_lineage_version == output_lineage_version() and not (
-            bindings_changed(self._origin_bindings)
+        if (
+            self._origin_lineage_version == output_lineage_version()
+            and not bindings_changed(self._origin_bindings)
+            and self._origin_stored_run_hash == self._stored_origin_run_hash()
         ):
             return False
         with identity_lock:
             version = output_lineage_version()
             previous = self._origin_bindings
-            if self._origin_lineage_version == version and not bindings_changed(
-                previous
+            run_hash = self._stored_origin_run_hash()
+            same_run = self._origin_stored_run_hash == run_hash
+            if (
+                same_run
+                and self._origin_lineage_version == version
+                and not bindings_changed(previous)
             ):
                 return False
             current = capture_output_bindings(self._origin)
-            # Another graph may have changed. Only discard rows when this
-            # origin's contributing slots or their generations changed.
-            if len(current) == len(previous) and all(
-                slot is old_slot and generation == old_generation
-                for (slot, generation), (old_slot, old_generation) in zip(
-                    current, previous
+            # Another graph may have changed. Keep the cache when this origin
+            # still has the same run, slots and binding generations.
+            if (
+                same_run
+                and len(current) == len(previous)
+                and all(
+                    slot is old_slot and generation == old_generation
+                    for (slot, generation), (old_slot, old_generation) in zip(
+                        current, previous
+                    )
                 )
             ):
                 self._origin_lineage_version = version
@@ -898,6 +914,7 @@ class DerivedSource(RootSource):
             self._update_modified_time()
             self._origin_bindings = current
             self._origin_lineage_version = version
+            self._origin_stored_run_hash = run_hash
             return True
 
     @property

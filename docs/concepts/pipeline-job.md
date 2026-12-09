@@ -692,24 +692,20 @@ print(loaded.nodes["bmi"].get_all_records().num_rows)
 # 4
 ```
 
-A loaded job is for **reading stored results**. The file holds the names of your functions,
-not their code, so a loaded job cannot compute:
+A full load imports the saved functions and rebuilds their pods. Load only jobs whose
+function modules and database bindings you trust.
 
 - Its nodes have not run in this process, so they are empty. `get_all_records()` and
   `as_source()` read what the database holds for the node: here the three rows of cohort A
   and the one of cohort B, because both cohorts were read through a source named `"mice"`.
-- `loaded.run()` raises `RuntimeError`. To compute, run the code that defines the pipeline.
+- `loaded.run()` reuses stored results and computes missing results where the function
+  is available. A function that cannot be restored issues `FunctionRestorationWarning`
+  and can replay its stored results.
 - `loaded.run(load_only=True)` fills the nodes with the stored results for the sources'
   current rows, computing nothing. An in-memory source such as `DictSource` is not saved
   with the job, so bind it first:
 
 ```python
-try:
-    loaded.run()
-except RuntimeError:
-    print("a loaded job cannot compute")
-# a loaded job cannot compute
-
 loaded.bind(sources={"mice": mice(cohort_a)})
 summary = loaded.run(load_only=True)
 print(loaded.nodes["bmi"].as_table().num_rows, summary.nodes["bmi"].not_stored)
@@ -826,9 +822,8 @@ database bindings under the reader's authority. When reopening the job's
 the root directory must already exist. If the directory is missing, loading logs a
 warning and leaves that binding unresolved.
 
-A loaded job can run in `load_only=True` mode, and nodes with stored results
-expose them through their stored views without importing the original function
-modules.
+A full repository load imports saved function modules, just as `PipelineJob.load` does.
+Use `load_only=True` when running the loaded job to replay stored results and skip misses.
 Pass `read_only=True` with either the latest or a pinned version to get a
 provisional `SourceOnlyPipelineJob` with stored sources, saved labels, and
 the reasons other nodes are unavailable. To read function results from a saved

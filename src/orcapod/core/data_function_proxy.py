@@ -49,7 +49,9 @@ class DataFunctionProxy(DataFunctionBase):
         inner = config["config"]
         self._original_config = config
         self._data_function_type_id = config["data_function_type_id"]
-        self._canonical_function_name = inner["callable_name"]
+        self._canonical_function_name = inner.get(
+            "function_name", inner["callable_name"]
+        )
 
         # Eagerly deserialize schemas.
         self._raw_input_schema_dict = inner["input_data_schema"]

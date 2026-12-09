@@ -229,14 +229,14 @@ not when the function is decorated. This is a known defect.
 `InvocationContext` (`from orcapod import InvocationContext`); ignore it if you do not need
 it.
 
-### `RuntimeError: PipelineJob.run() cannot execute a loaded job: its function pods are not saved with it, so it cannot compute.`
+### `RuntimeError: Cannot compute missing results for read-only nodes`
 
-**Cause.** `run()` was called on a job read with `PipelineJob.load()`. The saved file holds
-the names of your functions, not their code.
+**Cause.** The loaded job could not restore the named function, and a node has an input
+without a stored result. `FunctionRestorationWarning` reports the reason at load time.
 
 **Fix.** To read the stored results, use `loaded.nodes[label].as_source()`, or
 `loaded.run(load_only=True)` to fill the nodes from the database (bind in-memory sources
-first). To compute, run the script that defines the pipeline.
+first). To compute missing results, make the named module and function importable and reload.
 
 ### `InputValidationError: Delta refused the commit to table ...`
 
