@@ -249,9 +249,7 @@ def stored_node_job_scope(
     """Return the configured job location addressed by a reader or producer."""
     if database is None:
         database = node._pipeline_database  # pyright: ignore[reportPrivateUsage]  # actual node table scope
-    if not isinstance(database, DeltaTableDatabase) or not _safe_location(
-        database.storage_location
-    ):
+    if not isinstance(database, DeltaTableDatabase) or not _shareable(database):
         return None
     scope = (
         node.job_name or ()
@@ -259,6 +257,18 @@ def stored_node_job_scope(
         else ()
     )
     return _database_job_scope(database, scope)
+
+
+def _shareable(database: DeltaTableDatabase) -> bool:
+    """Whether the database's location, with its S3 endpoint, can be shared.
+
+    A root or an endpoint with an embedded login or a query names no shareable
+    location: it gives no job scope, as a saved locator omits it.
+    """
+    endpoint = database.s3_endpoint
+    return _safe_location(database.storage_location) and (
+        endpoint is None or (_safe_location(endpoint) and "://" in endpoint)
+    )
 
 
 def _database_job_scope(database: DeltaTableDatabase, scope: tuple[str, ...]) -> str:
@@ -649,7 +659,7 @@ def saved_stored_node_dependencies(
         # An offline producer: its location is read from the locator alone.
         scope = _saved_job_scope(clean["database"], job_scope)
     else:
-        if not _safe_location(database.storage_location):
+        if not _shareable(database):
             return _binding_dependencies(clean)
         scope = _database_job_scope(database, job_scope)
     if scope is None:

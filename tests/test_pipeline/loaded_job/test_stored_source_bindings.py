@@ -1532,6 +1532,102 @@ def test_stored_job_scope_names_the_s3_endpoint(
     assert len({store_a[0], store_b[0], default[0]}) == 3
 
 
+@pytest.mark.parametrize(
+    "options",
+    [
+        {
+            "endpoint": "http://store-a.invalid",
+            "AWS_ENDPOINT_URL": "http://store-b.invalid",
+        },
+        {
+            "endpoint_url": "http://store-a.invalid",
+            "aws_endpoint": "http://store-b.invalid",
+        },
+        {
+            "aws_endpoint_url_s3": "http://store-a.invalid",
+            "AWS_ENDPOINT_URL_S3": "http://store-b.invalid",
+        },
+    ],
+    ids=["endpoint-vs-url", "endpoint-url-vs-endpoint", "s3-key-cases"],
+)
+def test_conflicting_s3_endpoint_options_are_refused(
+    options: dict[str, str],
+) -> None:
+    """Two spellings of one endpoint setting with different values are refused when
+    the database is built, before any read: deltalake keeps one of them in no
+    fixed order (CodeRabbit on PR 735). Nothing here connects."""
+    with pytest.raises(ValueError, match="S3 endpoint") as error:
+        _ = DeltaTableDatabase("s3://bucket/root", storage_options=options)
+    assert "store-a" not in str(error.value)
+    assert "store-b" not in str(error.value)
+
+
+def test_equal_s3_endpoint_aliases_and_the_s3_setting_are_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Aliases with one value are one setting; the S3-specific setting still wins
+    over a different generic one."""
+    for name in _ENDPOINT_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    same = DeltaTableDatabase(
+        "s3://bucket/root",
+        storage_options={
+            "endpoint": "http://store-a.invalid/",
+            "AWS_ENDPOINT_URL": "http://store-a.invalid",
+        },
+    )
+    assert same.s3_endpoint == "http://store-a.invalid"
+    s3 = DeltaTableDatabase(
+        "s3://bucket/root",
+        storage_options={
+            "aws_endpoint_url_s3": "http://store-s3.invalid",
+            "endpoint": "http://store-a.invalid",
+        },
+    )
+    assert s3.s3_endpoint == "http://store-s3.invalid"
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "https://user:synthetic-endpoint-secret@store.invalid",
+        "https://store.invalid/?token=synthetic-endpoint-secret",
+    ],
+    ids=["userinfo", "query"],
+)
+def test_a_credential_bearing_endpoint_never_enters_a_scope_or_locator(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str
+) -> None:
+    """An endpoint with a login or a query names no shareable location, as a root
+    with one does not: no dependency scope and no saved locator holds it
+    (CodeRabbit on PR 735)."""
+    from orcapod.pipeline.stored_source import (
+        _located,
+        stored_node_config_for_resave,
+        stored_node_job_scope,
+    )
+
+    for name in _ENDPOINT_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    database = DeltaTableDatabase(
+        "s3://bucket/root", storage_options={"AWS_ENDPOINT_URL": endpoint}
+    )
+    node = cast("FunctionJobNode", object())
+    assert stored_node_job_scope(node, database) is None
+    locator = {
+        "database": _located(database),
+        "job_name": [],
+        "node": {},
+    }
+    assert stored_node_config_for_resave(locator) is None
+    clean = DeltaTableDatabase(
+        "s3://bucket/root",
+        storage_options={"AWS_ENDPOINT_URL": "https://store.invalid"},
+    )
+    scope = stored_node_job_scope(node, clean)
+    assert scope is not None and scope.endswith(" at https://store.invalid")
+
+
 def test_stored_locator_saves_the_s3_endpoint_but_no_credential(
     tmp_path: Path,
 ) -> None:

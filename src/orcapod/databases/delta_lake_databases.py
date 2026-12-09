@@ -2052,6 +2052,29 @@ _ENDPOINT_OPTION_KEYS = frozenset(
 )
 
 
+def _refuse_conflicting_endpoint_options(options: dict[str, str]) -> None:
+    """Refuse two spellings of one S3 endpoint setting that hold different values.
+
+    deltalake keeps one of them in no fixed order, so the store read could not be
+    told. Equal values (a trailing ``/`` aside) are one setting. The error names
+    the option keys only, never a value (an endpoint can hold a login).
+
+    Raises:
+        ValueError: If two keys of one setting hold different endpoints.
+    """
+    for keys in (_S3_ENDPOINT_OPTION_KEYS, _ENDPOINT_OPTION_KEYS):
+        named = {
+            name: value.rstrip("/")
+            for name, value in options.items()
+            if name.lower() in keys and value
+        }
+        if len(set(named.values())) > 1:
+            raise ValueError(
+                "The storage options name different S3 endpoints under "
+                f"{', '.join(sorted(named))}; give the endpoint once"
+            )
+
+
 def storage_options_hold_secret(options: object) -> bool:
     """Whether saved storage options set an option the save policy omits.
 
@@ -2112,6 +2135,8 @@ class DeltaTableDatabase:
             base_path, storage_options
         )
         self._is_cloud: bool = is_cloud_uri(self._root_uri)
+        if self._root_uri.split("://", 1)[0].lower() in ("s3", "s3a"):
+            _refuse_conflicting_endpoint_options(self._storage_options)
         self._path_prefix = _path_prefix
         self._root = _root
         self._scoped_path = _scoped_path
