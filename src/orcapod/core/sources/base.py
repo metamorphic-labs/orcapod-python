@@ -88,6 +88,19 @@ def local_path_base(directory: str) -> Iterator[None]:
         _LOCAL_PATH_BASE.reset(token)
 
 
+def anchored_local_path(text: str) -> str:
+    """Return a local path as an absolute path, without resolving links.
+
+    A relative path is joined to the working directory, or to the directory
+    ``local_path_base`` gives; an absolute path is returned as given, so an alias
+    such as a symbolic link keeps its name.
+    """
+    if os.path.isabs(text):
+        return text
+    base = _LOCAL_PATH_BASE.get()
+    return os.path.join(os.getcwd() if base is None else base, text)
+
+
 def resolved_local_path(text: str) -> str:
     """Return the location a local source path names, resolved once.
 
