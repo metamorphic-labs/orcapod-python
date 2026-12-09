@@ -18,6 +18,10 @@ from orcapod.core.operators import Join, MapColumns
 from orcapod.core.sources import ArrowTableSource
 from orcapod.databases.in_memory_databases import InMemoryArrowDatabase
 from orcapod.errors import InputValidationError
+from orcapod.logical_types.canonical_form import (
+    EXTENSION_METADATA_KEY,
+    storage_form_field,
+)
 from orcapod.logical_types.identifier import arrow_type_identifier
 from orcapod.pipeline import Pipeline
 from orcapod.pipeline.job import PipelineJob
@@ -98,8 +102,8 @@ def details_storage(monkeypatch):
 
     @orcapod.dataclass
     class Details:
-        values: list[int]
         text: str
+        values: list[int]
 
     registry = create_registry()
     monkeypatch.setattr(orcapod.contexts, "_registry", registry)
@@ -125,6 +129,8 @@ def details_storage(monkeypatch):
 
 def _change_details_storage(details, converter, difference):
     """Change a field inside the storage described by the Details identifier."""
+    if difference == "struct_field_order":
+        return details.with_type(pa.struct(list(reversed(list(details.type)))))
     values = details.type.field("values")
     text = details.type.field("text")
     if difference == "nested_logical_identifier":
@@ -145,7 +151,7 @@ def _change_details_storage(details, converter, difference):
         )
     elif difference == "ordinary_metadata":
         text = text.with_metadata({b"description": b"example"})
-    return details.with_type(pa.struct([values, text]))
+    return details.with_type(pa.struct([text, values]))
 
 
 def _pipeline_with_details(context, details):
@@ -194,7 +200,9 @@ def test_save_rejects_registered_structural_storage_with_nested_identifier(
     assert not path.exists()
 
 
-@pytest.mark.parametrize("difference", ["list_item_name", "ordinary_metadata"])
+@pytest.mark.parametrize(
+    "difference", ["list_item_name", "ordinary_metadata", "struct_field_order"]
+)
 def test_save_preserves_registered_structural_storage_hash(
     tmp_path, details_storage, difference: str
 ) -> None:
@@ -212,6 +220,36 @@ def test_save_preserves_registered_structural_storage_hash(
     _pipeline_with_details(writer_context, details).save(original)
     _pipeline_with_details(writer_context, changed).save(modified)
     assert modified.read_bytes() == original.read_bytes()
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["column", "struct_child"])
+def test_save_rejects_extension_metadata_without_name(tmp_path, nested: bool) -> None:
+    """An incomplete extension annotation would be lost on load."""
+    context = create_registry().get_context()
+    path_type = context.type_converter.python_type_to_arrow_type(Path)
+    logical = storage_form_field(pa.field("path", path_type))
+    assert logical.metadata is not None
+    orphan = pa.field(
+        "outer",
+        pa.large_string(),
+        metadata={EXTENSION_METADATA_KEY: logical.metadata[EXTENSION_METADATA_KEY]},
+    )
+    column = (
+        pa.field("outer", pa.struct([orphan.with_name("text")])) if nested else orphan
+    )
+    source = SourceNode(
+        "source",
+        pa.schema([("site", pa.int64())]),
+        pa.schema([pa.field("count", pa.int64()), column, logical]),
+        data_context=context,
+    )
+    with Pipeline(name="incomplete_extension_annotation") as pipeline:
+        MapColumns({"site": "location", "count": "total"})(source)
+
+    path = tmp_path / "pipeline.json"
+    with pytest.raises(ValueError, match="column 'outer':.*extension annotations"):
+        pipeline.save(path)
+    assert not path.exists()
 
 
 @pytest.fixture

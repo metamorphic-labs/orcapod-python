@@ -10,6 +10,7 @@ from collections import Counter
 from collections.abc import Callable, Collection, Iterable
 from enum import Enum
 from functools import partial
+from operator import attrgetter
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
 from orcapod.logical_types.canonical_form import (
@@ -1462,16 +1463,49 @@ def arrow_type_texts(
     return texts
 
 
-def _same_extension_annotations(left: "pa.Field[Any]", right: "pa.Field[Any]") -> bool:
-    """Compare only the extension annotations of structurally equal storage fields."""
+def _same_saved_storage_field(left: "pa.Field[Any]", right: "pa.Field[Any]") -> bool:
+    """Compare normalized storage fields paired by their parent's layout."""
     left_metadata = left.metadata or {}
     right_metadata = right.metadata or {}
+    return (
+        left.nullable == right.nullable
+        and all(
+            left_metadata.get(key) == right_metadata.get(key)
+            for key in (EXTENSION_NAME_KEY, EXTENSION_METADATA_KEY)
+        )
+        and _same_saved_storage_type(left.type, right.type)
+    )
+
+
+def _same_saved_storage_type(left: "pa.DataType", right: "pa.DataType") -> bool:
+    """Compare normalized storage types, pairing struct children by name."""
+    import pyarrow as pa
+
+    if left.id != right.id or left.num_fields != right.num_fields:
+        return False
+    if isinstance(left, pa.StructType) and isinstance(right, pa.StructType):
+        # Struct order and list item names are ignored by the schema hash.
+        by_name = attrgetter("name")
+        return all(
+            a.name == b.name and _same_saved_storage_field(a, b)
+            for a, b in zip(sorted(left, key=by_name), sorted(right, key=by_name))
+        )
+    if isinstance(left, pa.FixedSizeListType) and isinstance(
+        right, pa.FixedSizeListType
+    ):
+        if left.list_size != right.list_size:
+            return False
+    elif isinstance(left, pa.MapType) and isinstance(right, pa.MapType):
+        return (
+            left.keys_sorted == right.keys_sorted
+            and _same_saved_storage_field(left.key_field, right.key_field)
+            and _same_saved_storage_field(left.item_field, right.item_field)
+        )
+    elif not isinstance(left, (pa.ListType, pa.LargeListType)) and left != right:
+        return False
     return all(
-        left_metadata.get(key) == right_metadata.get(key)
-        for key in (EXTENSION_NAME_KEY, EXTENSION_METADATA_KEY)
-    ) and all(
-        _same_extension_annotations(left.type.field(i), right.type.field(i))
-        for i in range(left.type.num_fields)
+        _same_saved_storage_field(left.field(i), right.field(i))
+        for i in range(left.num_fields)
     )
 
 
@@ -1516,11 +1550,10 @@ def _require_text_reads_back(
             f"column {field.name!r}: its saved type text {text!r} reads back as {back!r}, "
             "another type; it is not saved"
         )
-    restored = storage_form_field(field.with_type(parsed))
+    restored = storage_form_field(field.remove_metadata().with_type(parsed))
     original_type = normalize_to_large_types(field.type, keep_null=True)
     restored_type = normalize_to_large_types(restored.type, keep_null=True)
-    # Arrow's type equality keeps hash-neutral list item renames compatible.
-    if original_type != restored_type or not _same_extension_annotations(
+    if not _same_saved_storage_field(
         field.with_type(original_type), restored.with_type(restored_type)
     ):
         raise ValueError(
