@@ -2794,6 +2794,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         from orcapod.pipeline.stored_source import (
             InvalidStoredNodeError,
             StoredSourceUnavailableError,
+            saved_stored_node_dependencies,
         )
 
         path = getattr(stream, "name", "published job")
@@ -3261,6 +3262,18 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     ),
                 )
                 sjn._slot_display_position = slot_positions[bp_node.name]  # pyright: ignore[reportPrivateUsage]  # keep the loader's numbering
+                if read_only:
+                    # The view leaves slots unbound; keep what a saved job-backed
+                    # binding records for the dependency record of its results.
+                    stored_node = saved_bindings.get(bp_node.name, {}).get(
+                        "stored_node"
+                    )
+                    if isinstance(stored_node, dict):
+                        sjn._saved_binding_dependencies = (  # pyright: ignore[reportPrivateUsage]  # loader-owned slot metadata
+                            saved_stored_node_dependencies(
+                                cast("dict[str, Any]", stored_node)
+                            )
+                        )
                 sjn._set_binding_owner(job)  # pyright: ignore[reportPrivateUsage]  # loading assigns the job's active slots
                 job._persistent_node_map[node_hash] = sjn
 

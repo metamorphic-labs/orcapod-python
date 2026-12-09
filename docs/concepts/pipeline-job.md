@@ -210,11 +210,10 @@ The view exposes stored results for functions with a saved run key and a result
 database. A view opened from a job file can also expose operators with an existing
 cache. These stored sources preserve the identity, Arrow schemas, provenance and
 row selection of `node.as_source()` and can feed another job. A stored-result
-source whose database has no matching rows raises `RuntimeError` when read. To save a job that
-uses these results as an input, load the upstream job normally and bind its
-`node.as_source()`, or use `node.as_source()` from the live upstream job. The
-source-only view cannot serialize the binding dependencies needed to check for
-feedback between jobs.
+source whose database has no matching rows raises `RuntimeError` when read. A job
+that uses one saves and publishes as it would with `node.as_source()` of the
+normally loaded job; the saved binding records the upstream job's dependencies as
+its saved graph holds them, for the check against feedback between jobs.
 
 `view.unavailable` explains why a source or result is unavailable. Looking up
 an unavailable entry in `view.nodes` raises `KeyError` with its reason. Attribute
@@ -928,18 +927,14 @@ view_publication = repository.publish(view_job)
 ```
 
 Load the view with the default `read_only=False`. A job-backed source's saved
-binding records the producer's stored results. Loading reconnects it when the
-storage is a Delta Lake database the reader can open; here the database is in
-memory, so the slots stay unbound. Bind each slot by name to `node.as_source()`
-of the producer job that wrote the results, here the live `job`; a producer loaded
-normally can provide it too when its own inputs are bound. Use the restored
+binding records its identity and needs the reader to reopen the origin job.
+Restore both bindings by slot name from the same producer version. Use the restored
 operator nodes inside `with loaded_view:` and then run or save the extended job.
 
 ```python
+inputs = reader.load(producer.name, ver=producer.version, read_only=True, database=database)
 loaded_view = reader.load(view_publication.name, ver=view_publication.version, database=database)
-print(sorted(loaded_view.unbound_sources))
-# ['bmi', 'mass']
-loaded_view.bind(sources={"bmi": job.bmi.as_source(), "mass": job.mass.as_source()})
+loaded_view.bind(sources={"bmi": inputs.nodes["bmi"], "mass": inputs.nodes["mass"]})
 with loaded_view:
     loaded_view.metrics.map_data(metric="bmi_metric", label="display")
     loaded_view.readings.map_data(reading="bmi_reading", label="export")
@@ -948,9 +943,6 @@ loaded_view.run()
 print(sorted(loaded_view.nodes))
 # ['bmi', 'display', 'export', 'mass', 'mass_display', 'metrics', 'readings', 'weights']
 ```
-
-A stored source from a `read_only=True` view can feed a job, but such a job
-cannot be saved, because the view cannot record the binding's dependencies.
 
 A stored-result source takes its slot name from the origin node's label.
 Two sources that would take the same slot name raise

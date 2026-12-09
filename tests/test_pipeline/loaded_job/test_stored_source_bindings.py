@@ -28,6 +28,7 @@ from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.source_node import SourceJobNode
 from orcapod.databases import DeltaTableDatabase
 from orcapod.errors import SourceCheckFailedWarning, SourceSpecMismatchError
+from orcapod.pipeline.source_only_job import SourceOnlyPipelineJob
 from orcapod.pipeline.stored_source import StoredSourceUnavailableError
 from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.sources import CSVSource, DerivedSource, DictSource
@@ -674,24 +675,107 @@ def test_bind_checks_restored_source_against_candidate_slots(
     assert _values(receiver.nodes["fed"], "value") == [5]
 
 
-def test_source_only_result_refuses_job_backed_config(tmp_path: Path) -> None:
+def _feedback_pair(tmp_path: Path) -> tuple[PipelineJob, PipelineJob, Path]:
+    """Save job ``first`` with its slot bound to job ``second``'s stored result."""
     a = _feedback_job(tmp_path / "store", "first")
     b = _feedback_job(tmp_path / "store", "second")
     a.bind(sources={"first": b.result.as_source()})
     a.run()
     saved = tmp_path / "first.json"
     a.save(saved)
+    return a, b, saved
 
+
+def _identity(source: StreamProtocol) -> tuple[object, ...]:
+    assert isinstance(source, DerivedSource)
+    return (
+        source.content_hash(),
+        source.pipeline_hash(),
+        source.source_id,
+        source.output_schema(),
+        source.arrow_schemas,
+    )
+
+
+@pytest.mark.parametrize("loader", ["file", "repository"])
+def test_read_only_view_result_saves_as_its_loaded_node_source(
+    tmp_path: Path, loader: str
+) -> None:
+    """A read-only view's stored source is the loaded node's as_source(), saved too."""
+    _, _, saved = _feedback_pair(tmp_path)
+    database = DeltaTableDatabase(tmp_path / "store")
+    repository = PipelineRepository(DeltaTableDatabase(tmp_path / "repository"))
+    _ = repository.publish(PipelineJob.load(saved))
+
+    def load(read_only: bool) -> PipelineJob | SourceOnlyPipelineJob:
+        if loader == "file":
+            return PipelineJob.load(saved, read_only=read_only)
+        return repository.load("first", database=database, read_only=read_only)
+
+    view_source = load(True).nodes["result"]
+    loaded = load(False)
+    assert isinstance(loaded, PipelineJob)
+    node_source = loaded.result.as_source()
+    assert _identity(view_source) == _identity(node_source)
+    assert view_source.to_config() == node_source.to_config()
+
+    jobs: list[PipelineJob] = []
+    for name, source in (("from_view", view_source), ("from_node", node_source)):
+        with PipelineJob(name=name, database=database) as job:
+            _ = increment.pod(source, label="again")
+        job.run()
+        job.save(tmp_path / f"{name}.json")
+        _ = repository.publish(job)
+        jobs.append(job)
+    view_job, node_job = jobs
+    assert view_job.again.content_hash() == node_job.again.content_hash()
+    assert view_job.again.pipeline_hash() == node_job.again.pipeline_hash()
+    view_saved = json.loads((tmp_path / "from_view.json").read_text())
+    node_saved = json.loads((tmp_path / "from_node.json").read_text())
+    assert view_saved["bindings"]["sources"] == node_saved["bindings"]["sources"]
+
+    for name in ("from_view", "from_node"):
+        for reloaded in (
+            PipelineJob.load(tmp_path / f"{name}.json"),
+            repository.load(name, database=database),
+        ):
+            assert reloaded.unbound_sources == []
+            assert _values(reloaded.sources["result"], "value") == [4]
+            assert _identity(reloaded.sources["result"]) == _identity(node_source)
+
+
+def test_read_only_view_result_records_and_checks_saved_dependencies(
+    tmp_path: Path,
+) -> None:
+    """The saved graph's dependency record is saved and still refuses a cycle."""
+    _, b, saved = _feedback_pair(tmp_path)
     source_only = PipelineJob.load(saved, read_only=True).nodes["result"]
     assert isinstance(source_only, DerivedSource)
     assert _values(source_only, "value") == [4]
-    with pytest.raises(ValueError, match=r"load the job normally.*node\.as_source\(\)"):
-        source_only.to_config()
+    record = source_only.to_config()["stored_node"]["binding_dependencies"]
+    assert {(entry["node"], entry["slot"]) for entry in record} >= {("result", None)}
+    control = PipelineJob.load(saved).result.as_source().to_config()
+    assert record == control["stored_node"]["binding_dependencies"]
 
-    control = PipelineJob.load(saved)
-    restored = DerivedSource.from_config(control.result.as_source().to_config())
-    with pytest.raises(SourceSpecMismatchError, match="ITL-1559"):
-        b.bind(sources={"second": restored})
+    restored = DerivedSource.from_config(source_only.to_config())
+    for candidate in (source_only, restored):
+        with pytest.raises(SourceSpecMismatchError, match="ITL-1559"):
+            b.bind(sources={"second": candidate})
+
+
+def test_read_only_view_result_saves_without_a_missing_record(tmp_path: Path) -> None:
+    """Without a record in the saved graph the binding saves without one (ITL-2086)."""
+    _, _, saved = _feedback_pair(tmp_path)
+    data = json.loads(saved.read_text())
+    del data["bindings"]["sources"]["first"]["stored_node"]
+    legacy = tmp_path / "legacy.json"
+    legacy.write_text(json.dumps(data))
+    source_only = PipelineJob.load(legacy, read_only=True).nodes["result"]
+    assert isinstance(source_only, DerivedSource)
+    config = source_only.to_config()
+    assert "binding_dependencies" not in config["stored_node"]
+    restored = DerivedSource.from_config(config)
+    assert _values(restored, "value") == [4]
 
 
 def test_restored_missing_result_warning_formats_percent_in_slot(
