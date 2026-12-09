@@ -16,7 +16,11 @@ from orcapod.core.base import ContentIdentifiableBase
 from orcapod.core.identity_chains import graph_hash
 from orcapod.core.nodes.function_node import FunctionNodeBase
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
-from orcapod.errors import InconsistentSourceError, InputValidationError
+from orcapod.errors import (
+    InconsistentSourceError,
+    InputValidationError,
+    SourceSlotNameCollisionError,
+)
 from orcapod.pipeline.dag import CompiledDAG, OrcaDAG
 from orcapod.pipeline.graph_keys import (
     compiled_graph_key,
@@ -83,8 +87,6 @@ def _refuse_sources_sharing_a_slot_name(
     sources = [s for s in streams if isinstance(s, RootSource)]
     if len(sources) < 2:
         return
-    from orcapod.errors import SourceSlotNameCollisionError
-
     ids = sorted({s.source_id for s in sources})
     described = (
         ", ".join(repr(i) for i in ids)
@@ -113,6 +115,7 @@ class CaptureLeaf:
         declared: Whether the leaf came through an explicit slot declaration.
         root: Whether the leaf is a source captured directly.
         compiled: Whether the leaf is a slot a pipeline's compile built.
+        named_for_result: Whether a stored result supplied the slot's name.
     """
 
     capture_key: str
@@ -123,6 +126,7 @@ class CaptureLeaf:
     declared: bool
     root: bool
     compiled: bool = False
+    named_for_result: bool = False
 
     def is_object(self, other: CaptureLeaf) -> bool:
         """Whether both leaves are one live object."""
@@ -571,6 +575,15 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 *staged,
             ]
             self._refuse_one_object_twice(leaf, known)
+            for other in known:
+                if leaf.name == other.name and (
+                    leaf.named_for_result or other.named_for_result
+                ):
+                    raise SourceSlotNameCollisionError(
+                        f"{other.described} and {leaf.described} would take the slot "
+                        f"name {leaf.name!r}. Give a stored-result source a distinct "
+                        "name with source_id=..."
+                    )
             self._refuse_shared_node_hash(leaf, known)
             staged.append(leaf)
         return staged
@@ -600,6 +613,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             slot_name_for,
         )
         from orcapod.core.sources.base import RootSource
+        from orcapod.core.sources.derived_source import DerivedSource
         from orcapod.types import ContentHash
 
         declared = isinstance(stream, SourceNode)
@@ -613,6 +627,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             origin = declared_from() if declared_from is not None else None
             leaf = self._origin_ref(origin, key) if origin is not None else None
         else:
+            origin = stream
             name = slot_name_for(stream, ContentHash.from_string(key))
             if isinstance(stream, RootSource):
                 described = f"source {stream.source_id!r}"
@@ -652,6 +667,9 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             declared=declared,
             root=isinstance(stream, RootSource),
             compiled=compiled,
+            named_for_result=(
+                isinstance(origin, DerivedSource) and origin.default_slot_name == name
+            ),
         )
 
     @staticmethod
@@ -805,6 +823,14 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             node._declared_from = None
             node._built_by_compile = True
         return node
+
+    def _operator_node_from_recording(
+        self, key: str, invocation: PodInvocation, inputs: tuple[StreamProtocol, ...]
+    ) -> Any:
+        """Compile a recorded operator invocation."""
+        return self.operator_node_class(
+            operator=invocation.pod, input_streams=inputs, label=invocation.label
+        )
 
     # ------------------------------------------------------------------
     # Diagram (ITL-1197)
@@ -1018,10 +1044,8 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                     label=inv.label,
                 )
             else:
-                node_map[key] = self.operator_node_class(
-                    operator=inv.pod,
-                    input_streams=tuple(upstream_nodes),
-                    label=inv.label,
+                node_map[key] = self._operator_node_from_recording(
+                    key, inv, tuple(upstream_nodes)
                 )
 
         # 4. Reserve every original label before generating any suffixes.
