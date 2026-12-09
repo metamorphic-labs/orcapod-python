@@ -379,10 +379,15 @@ def test_create_rolls_back_with_trailing_slash_service_address(spiral: None):
         fake.ExternalProject(_PROJECT).table(f"default.{_NAME}")
 
 
+@pytest.mark.parametrize(
+    "failure_type",
+    [fake.SpiralError, KeyboardInterrupt, _StoreErrorWithBrokenAddNote],
+    ids=["sdk-error", "interrupt", "broken-add-note"],
+)
 def test_create_reports_unknown_table_id_after_lost_response(
-    spiral: None, monkeypatch: pytest.MonkeyPatch
+    spiral: None, monkeypatch: pytest.MonkeyPatch, failure_type: type[BaseException]
 ):
-    lost = fake.SpiralError("connection reset before receiving the create response")
+    lost = failure_type("create response lost")
 
     def lose_response(
         project: fake.FakeProject,
@@ -396,11 +401,11 @@ def test_create_reports_unknown_table_id_after_lost_response(
         raise lost
 
     monkeypatch.setattr(fake.FakeProject, "create_keyed_table", lose_response)
-    with pytest.raises(fake.SpiralError, match="connection reset") as caught:
+    with pytest.raises(failure_type, match="create response lost") as caught:
         _create()
     assert caught.value is lost
     table = fake.ExternalProject(_PROJECT).table(f"default.{_NAME}")
-    note = " ".join(lost.__notes__)
+    note = " ".join(getattr(lost, "__notes__", ()))
     assert f"{_PROJECT}/default/{_NAME}" in note
     assert "table ID is unknown" in note
     assert table.table_id not in note

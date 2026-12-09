@@ -2016,17 +2016,20 @@ class SpiralDBKeyedConnector:
                     key_schema,
                     exist_ok=False,
                 )
-        except (OSError, sp.SpiralError) as exc:
+        except BaseException as exc:
             # The pinned SDK reports explicit client refusals as HTTP status text.
-            status = re.search(r"\(status (4\d\d)\)$", str(exc).strip())
-            if status is None or status[1] == "408":
-                exc.add_note(
-                    f"SpiralDB may have created {self._qualified(table_name)}, but the "
-                    "table ID is unknown. Before retrying, ask an administrator to list "
-                    "the dataset's keyed tables in SpiralDB and check that address. If "
-                    "they verify that this request created the table, they can drop it "
-                    "by its verified table ID."
-                )
+            if isinstance(exc, (OSError, sp.SpiralError)):
+                status = re.search(r"\(status (4\d\d)\)$", str(exc).strip())
+                if status is not None and status[1] != "408":
+                    raise
+            _add_note_best_effort(
+                exc,
+                f"SpiralDB may have created {self._qualified(table_name)}, but the "
+                "table ID is unknown. Before retrying, ask an administrator to list "
+                "the dataset's keyed tables in SpiralDB and check that address. If "
+                "they verify that this request created the table, they can drop it "
+                "by its verified table ID.",
+            )
             raise
         table_id = str(table.resource_id)
         address = self._qualified(table_name)
