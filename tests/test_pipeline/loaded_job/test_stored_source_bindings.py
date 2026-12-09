@@ -1533,8 +1533,9 @@ def test_a_view_keeps_the_safe_reason_of_an_s3_endpoint_mismatch(
 def test_stored_job_scope_names_the_s3_endpoint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """One bucket and path on two S3 endpoints are two job locations, for an
-    opened database and for a saved locator alike (CodeRabbit on PR 733)."""
+    """A job scope keeps the S3 endpoint it was opened through, the same for an
+    opened database and for a saved locator (CodeRabbit on PR 733); the feedback
+    checks then compare the location alone (CodeRabbit on PR 735)."""
     from orcapod.pipeline.stored_source import (
         _database_job_scope,
         _located,
@@ -1765,11 +1766,11 @@ def test_a_saved_scope_keeps_its_location_and_endpoint_apart(
     ] == kept
 
 
-def test_a_record_without_an_endpoint_matches_the_location_on_any_endpoint() -> None:
-    """The feedback check is conservative: a recorded scope that names no S3
-    endpoint matches a receiving job at the same location whatever endpoint it
-    uses, so a loop is never let through for want of one; two named endpoints
-    are two stores (CodeRabbit on PR 735)."""
+def test_the_feedback_check_matches_a_location_on_any_endpoint() -> None:
+    """The feedback check compares locations only: endpoint names alone cannot
+    prove two stores apart (two names can serve one bucket), so a recorded scope
+    at the receiving job's location is its ancestry whatever endpoint either
+    names, and the loop is refused (CodeRabbit on PR 735)."""
     from unittest.mock import MagicMock
 
     from orcapod.core.sources.derived_source import DerivedSource
@@ -1794,9 +1795,58 @@ def test_a_record_without_an_endpoint_matches_the_location_on_any_endpoint() -> 
 
     assert matched(JobScope(location)) is not None
     assert matched(JobScope(location + "/", "https://store-a.invalid")) is not None
-    assert matched(JobScope(location, "https://store-b.invalid")) is None
-    assert matched(JobScope("s3://bucket/other/job")) is None
-    assert JobScope(location, "https://store-b.invalid").may_be(JobScope(location))
+    assert matched(JobScope(location, "https://store-b.invalid")) is not None
+    assert matched(JobScope("s3://bucket/other/job", "https://store-a.invalid")) is None
+
+
+def test_a_restored_node_is_owned_at_its_location_on_any_endpoint() -> None:
+    """The ownership check compares locations only, as the feedback check does: a
+    stored result read through one endpoint name is the receiving job's own
+    computation when the job stores the same node at the same location through
+    another name (CodeRabbit on PR 735)."""
+    from unittest.mock import MagicMock
+
+    from orcapod.pipeline import stored_source
+
+    location = "s3://bucket/root/job"
+    run, pipeline = MagicMock(), MagicMock()
+    restored = MagicMock(spec=FunctionJobNode)
+    restored.node_uri = ("double",)
+    restored.content_hash.return_value = run
+    restored.pipeline_hash.return_value = pipeline
+    own = MagicMock(spec=FunctionJobNode)
+    own.node_uri = ("double",)
+    own._stored_run_content_hash = run
+    job = cast("PipelineJob", MagicMock(spec=PipelineJob))
+
+    def owned(restored_endpoint: str, own_scope: JobScope) -> bool:
+        with (
+            patch.object(
+                stored_source,
+                "stored_node_job_scope",
+                lambda _: JobScope(location, restored_endpoint),
+            ),
+            patch.object(
+                stored_source, "_stored_job_nodes", lambda _: [(own, own_scope)]
+            ),
+            patch.object(
+                stored_source,
+                "_stored_view_pipeline_hash",
+                lambda _: pipeline.to_string(),
+            ),
+        ):
+            return stored_source.job_owns_stored_node(job, restored)
+
+    assert owned(
+        "https://store-a.invalid", JobScope(location, "https://store-a.invalid")
+    )
+    assert owned(
+        "https://store-b.invalid", JobScope(location, "https://store-a.invalid")
+    )
+    assert not owned(
+        "https://store-a.invalid",
+        JobScope("s3://bucket/other/job", "https://store-a.invalid"),
+    )
 
 
 def test_stored_locator_saves_the_s3_endpoint_but_no_credential(
