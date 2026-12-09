@@ -575,26 +575,31 @@ after.
 A tag whose type has no order can be neither a key nor a non-key tag of the input, because
 every non-key tag orders the members: a struct or a map (a user class, a `dict[K, V]`), an
 interval, a union. `GroupBy` raises `InputValidationError` for it, from the schema alone. A
-key that is a list of any kind, a fixed-size list included, is refused as list-valued. Since
-`GroupBy` drops a non-key tag anyway, drop it before grouping, with `select_tag_columns`
-naming the tags to keep. A list-valued non-key tag orders the members element by element,
-nulls last at every depth.
+key that is a list of any kind, a fixed-size list included, is refused as list-valued.
+Use `select_tag_columns` to keep the tags you need before grouping, or
+`drop_tag_columns` to name the tags to remove. A list-valued non-key tag orders
+the members element by element, with nulls last at every depth.
 
-The fluent method accepts separate key names or one collection of keys.
+The fluent methods accept separate column names or one collection.
 
 ```python
 grouped = units.group_by("subject_id", "probe", member_order=["unit"])
 same = units.group_by(["probe", "subject_id"], member_order=["unit"])
 assert same.pipeline_hash() == grouped.pipeline_hash()
+
+selected_tags = units.select_tag_columns("subject_id", "probe")
+assert set(selected_tags.keys()[0]) == {"subject_id", "probe"}
+by_subject = units.drop_tag_columns("unit", "probe")
+assert by_subject.keys()[0] == ("subject_id",)
 ```
 
 ### Explode
 
 `Explode` expands parallel lists into one row per element. This API is provisional and
 likely to change. The fluent method accepts list-column names as positional arguments
-or as one collection. You can also use `tag_from` alone. Expand a list-valued tag or choose a new index tag or a list column
-whose elements will be the tag. Columns outside the expansion repeat unchanged on every
-output row.
+or as one collection. You can also use `tag_from` alone. Expand a list-valued tag or
+choose a new index tag or a list column whose elements will be the tag. Columns outside
+the expansion repeat unchanged on every output row.
 
 ```python
 import pyarrow as pa
@@ -1528,11 +1533,6 @@ sizes = profiles.select_data_columns("height", "weight", strict=True)
 assert set(sizes.keys()[1]) == {"height", "weight"}
 ages = profiles.drop_data_columns("height", "weight")
 assert ages.keys()[1] == ("age",)
-
-selected_tags = units.select_tag_columns("subject_id", "probe")
-assert set(selected_tags.keys()[0]) == {"subject_id", "probe"}
-by_subject = units.drop_tag_columns("unit", "probe")
-assert by_subject.keys()[0] == ("subject_id",)
 ```
 
 !!! note
