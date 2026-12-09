@@ -51,16 +51,14 @@ def record_intended(path: str, note: str = "") -> None:
     _append_to_ledger({"path": path, "at": stamp(), "note": note, "intended": True})
 
 
-def record_created(path: str, note: str = "") -> None:
-    """Record a table this run created, with its resource id as bound at main now.
+def record_created(path: str, published: Any, note: str = "") -> None:
+    """Record a table this run created, with its resource id in the head that published it.
 
-    Cleanup drops a table only when the resource bound at its name has an id recorded here,
-    so a name taken by another table since is never dropped.
+    ``published`` is the head ``publish()`` returned: the id is read from that snapshot, never
+    from ``main`` later, where another writer may have bound the name to another table since.
+    Cleanup drops a table only when the resource bound at its name has an id recorded here.
     """
-    try:
-        resource_id = str(project(client()).branch("main").table(path).resource_id)
-    except Exception:  # noqa: BLE001  # not bound (a failed publish): recorded without id
-        resource_id = None
+    resource_id = str(published.table(path).resource_id)
     _append_to_ledger(
         {"path": path, "at": stamp(), "note": note, "resource_id": resource_id}
     )
@@ -92,5 +90,5 @@ def create(c, path: str, data, note: str = ""):
     cm.create_table(path, t)
     record_intended(path, note)
     new_head = cm.publish()
-    record_created(path, note)
+    record_created(path, new_head, note)
     return new_head.table(path), new_head

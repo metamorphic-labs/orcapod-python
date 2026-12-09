@@ -175,8 +175,8 @@ if len(sys.argv) > 1:
     cm = head.commit("bloom create")
     cm.create_table(name, first)
     record_intended(name, "bloom")
-    cm.publish()
-    record_created(name, "bloom")
+    published = cm.publish()
+    record_created(name, published, "bloom")
     print(f"  create with bloom filter: {time.perf_counter() - t0:.3f} s")
     for rep in (1, 2):
         for label, src in (

@@ -121,11 +121,11 @@ for n in names:
 cm.update_table(head.table(name).append(d(11)))
 r = try_(
     "one commit creating 5 tables and appending to a 6th",
-    lambda: cm.publish().commit_id,
+    lambda: cm.publish(),
 )
 if not isinstance(r, Exception):
     for n in names:
-        record_created(n)
+        record_created(n, r)
 # commit log: what history keeps
 record_intended(name + "_renamed", "rename of " + name)
 renamed = try_(
@@ -140,7 +140,7 @@ renamed = try_(
     )(p.branch("main")),
 )
 if not isinstance(renamed, Exception):
-    record_created(name + "_renamed", "rename of " + name)
+    record_created(name + "_renamed", renamed[1], "rename of " + name)
 try_("old name after rename", lambda: p.branch("main").table(name).version_id)
 try_(
     "new name after rename",

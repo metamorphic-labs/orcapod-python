@@ -79,8 +79,8 @@ for N in [int(a) for a in sys.argv[1:]]:
     head = p.branch("main")
     cm = head.commit(f"create {name}")
     cm.create_table(name, t_w)
-    _, dt_p = timed("publish create", lambda: cm.publish())
-    record_created(name, f"merge cost N={N}")
+    published, dt_p = timed("publish create", lambda: cm.publish())
+    record_created(name, published, f"merge cost N={N}")
     del data
     for rep in (1, 2):
         merge_publish(name, rows(N + rep * 10_000_000, 1_000), f"rep{rep} 1k all-new")

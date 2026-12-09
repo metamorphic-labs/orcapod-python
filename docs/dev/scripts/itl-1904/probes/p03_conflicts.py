@@ -57,7 +57,7 @@ cmA.create_table(f"{base}_same", p.write_table(d(1)))
 cmB.create_table(f"{base}_same", p.write_table(d(2)))
 r1 = publish("B1", cmA)
 if not isinstance(r1, Exception):
-    record_created(f"{base}_same")
+    record_created(f"{base}_same", r1)
 r2 = publish("B2", cmB)
 try_(
     "B: which rows won",
@@ -112,10 +112,10 @@ head = p.branch("main")
 cm1, cm2 = head.commit("G1"), head.commit("G2")
 cm1.create_table(f"{base}_gx", p.write_table(d(1)))
 cm2.create_table(f"{base}_gy", p.write_table(d(1)))
-if not isinstance(publish("G1", cm1), Exception):
-    record_created(f"{base}_gx")
-if not isinstance(publish("G2", cm2), Exception):
-    record_created(f"{base}_gy")
+if not isinstance(g1 := publish("G1", cm1), Exception):
+    record_created(f"{base}_gx", g1)
+if not isinstance(g2 := publish("G2", cm2), Exception):
+    record_created(f"{base}_gy", g2)
 
 print("== head. drop T2 vs append to T2 concurrently")
 head = p.branch("main")
