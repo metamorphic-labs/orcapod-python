@@ -99,6 +99,20 @@ class _StoredSources(Mapping[str, "StreamProtocol"]):
             self._resolve(label)
         return len(self._sources)
 
+    def __bool__(self) -> bool:
+        """Whether any reader is available, opening pending sources only until one is.
+
+        ``if view.nodes:`` would otherwise call ``__len__``, which opens every
+        pending source.
+        """
+        if self._sources:
+            return True
+        for label in self._kinds:
+            self._resolve(label)
+            if label in self._sources:
+                return True
+        return False
+
     @override
     def __repr__(self) -> str:
         lines = ["Job sources and stored results"]

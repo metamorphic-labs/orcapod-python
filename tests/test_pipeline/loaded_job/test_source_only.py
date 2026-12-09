@@ -415,6 +415,63 @@ def test_read_only_saved_file_reads_results_without_reopening_grown_csv(
         read_csv.assert_called_once()
 
 
+def test_view_truth_opens_sources_only_until_a_reader_is_found(
+    tmp_path: Path,
+) -> None:
+    """``if view.nodes:`` stops at the first available reader: with a stored
+    result it opens no source, and without one it opens sources only until one
+    opens; ``len`` and enumeration stay exact (CodeRabbit on PR 735)."""
+    first = tmp_path / "first.csv"
+    second = tmp_path / "second.csv"
+    for path in (first, second):
+        _ = path.write_text("unit,trial,x,y\na,1,4,2\n", encoding="utf-8")
+
+    @function_pod(output_keys="total")
+    def total(x: int | None, y: int | None) -> int:
+        return (x or 0) + (y or 0)
+
+    def sources() -> tuple[CSVSource, CSVSource]:
+        return tuple(  # pyright: ignore[reportReturnType]
+            CSVSource(
+                path,
+                tag_columns=("unit", "trial"),
+                tag_only_columns=True,
+                source_id=path.stem,
+            )
+            for path in (first, second)
+        )
+
+    database = InMemoryArrowDatabase()
+    with_result = PipelineJob("with_result", database=database)
+    with with_result:
+        left, right = sources()
+        _ = total.pod(left, label="summary")
+        _ = right.select_data_columns(("x",), label="only_x")
+    assert with_result.run().ok
+    saved = tmp_path / "with_result.json"
+    with_result.save(saved)
+    sources_only = PipelineJob("sources_only")
+    with sources_only:
+        left, right = sources()
+        _ = left.select_data_columns(("x",), label="left_x")
+        _ = right.select_data_columns(("y",), label="right_y")
+    plain = tmp_path / "sources_only.json"
+    sources_only.save(plain)
+
+    with patch.object(CSVSource, "from_config", wraps=CSVSource.from_config) as opened:
+        view = PipelineJob.load(saved, database, read_only=True)
+        opened.reset_mock()
+        assert view.nodes
+        opened.assert_not_called()
+
+        view = PipelineJob.load(plain, read_only=True)
+        opened.reset_mock()
+        assert view.nodes
+        assert opened.call_count == 1
+        assert len(view.nodes) == 2
+        assert sorted(view.nodes) == ["first", "second"]
+
+
 @pytest.mark.parametrize(
     ("error", "reason"),
     [

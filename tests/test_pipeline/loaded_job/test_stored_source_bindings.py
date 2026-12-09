@@ -29,7 +29,7 @@ from orcapod.core.nodes.source_node import SourceJobNode
 from orcapod.databases import DeltaTableDatabase
 from orcapod.errors import SourceCheckFailedWarning, SourceSpecMismatchError
 from orcapod.pipeline.source_only_job import SourceOnlyPipelineJob
-from orcapod.pipeline.stored_source import StoredSourceUnavailableError
+from orcapod.pipeline.stored_source import JobScope, StoredSourceUnavailableError
 from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.sources import CachedSource, CSVSource, DerivedSource, DictSource
 from orcapod.system_constants import constants
@@ -1427,7 +1427,7 @@ def test_stored_result_is_opened_only_on_the_saved_s3_endpoint(
     PR 736). Nothing here connects."""
     from orcapod.pipeline.stored_source import _open_database
 
-    for name in ("AWS_ENDPOINT_URL", "AWS_ENDPOINT"):
+    for name in _ENDPOINT_VARIABLES:
         monkeypatch.delenv(name, raising=False)
     if reader is not None:
         monkeypatch.setenv("AWS_ENDPOINT_URL", reader)
@@ -1504,6 +1504,32 @@ def test_s3_endpoint_follows_deltalakes_precedence(
     assert database.s3_endpoint == expected
 
 
+def test_a_view_keeps_the_safe_reason_of_an_s3_endpoint_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read-only view whose slot reads stored results on another S3 endpoint than
+    the reader's reports the library's reason, which says to rebind the slot,
+    not the generic rebuild failure; nothing is read and no setting is shown
+    (CodeRabbit on PR 735)."""
+    for name in _ENDPOINT_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    _ = _write_upstream(tmp_path, False)
+    _write_downstream(tmp_path, False)
+    saved = json.loads((tmp_path / "downstream.json").read_text())
+    slot = saved["bindings"]["sources"]["left_slot"]
+    slot["stored_node"]["database"] = {
+        **_S3_LOCATOR,
+        "endpoint": "http://store-a.invalid",
+    }
+    (tmp_path / "downstream.json").write_text(json.dumps(saved))
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "http://store-b.invalid")
+    view = PipelineJob.load(tmp_path / "downstream.json", read_only=True)
+    reason = view.unavailable["left_slot"]
+    assert "another S3 endpoint" in reason and "rebind the slot" in reason
+    assert "store-a" not in reason and "store-b" not in reason
+    assert "bucket" not in reason
+
+
 def test_stored_job_scope_names_the_s3_endpoint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1513,18 +1539,17 @@ def test_stored_job_scope_names_the_s3_endpoint(
         _database_job_scope,
         _located,
         _saved_job_scope,
-        resolve_stored_job_scope,
     )
 
     for name in _ENDPOINT_VARIABLES:
         monkeypatch.delenv(name, raising=False)
 
-    def scopes(endpoint: str | None) -> tuple[str, str | None]:
+    def scopes(endpoint: str | None) -> tuple[JobScope, JobScope | None]:
         options = {} if endpoint is None else {"AWS_ENDPOINT_URL": endpoint}
         database = DeltaTableDatabase("s3://bucket/root", storage_options=options)
-        opened = resolve_stored_job_scope(_database_job_scope(database, ("job",)))
+        opened = _database_job_scope(database, ("job",)).resolved()
         saved = _saved_job_scope(_located(database), ("job",))
-        return opened, None if saved is None else resolve_stored_job_scope(saved)
+        return opened, None if saved is None else saved.resolved()
 
     store_a, store_b, default = (
         scopes("http://store-a.invalid"),
@@ -1595,11 +1620,17 @@ _SECRET = "synthetic-endpoint-secret"
 _SECRET_URL = f"https://user:{_SECRET}@store.invalid"
 
 
-def _dependency(scope: str) -> dict[str, object]:
-    return {"scope": scope, "node": "double", "via": [], "slot": None}
+def _dependency(scope: JobScope) -> dict[str, object]:
+    return {
+        "scope": scope.location,
+        "endpoint": scope.endpoint,
+        "node": "double",
+        "via": [],
+        "slot": None,
+    }
 
 
-def _locator_with(*scopes: str) -> dict[str, Any]:
+def _locator_with(*scopes: JobScope) -> dict[str, Any]:
     return {
         "database": {"type": "delta_table", "root_uri": "/data/root", "base_path": []},
         "job_name": ["job"],
@@ -1643,7 +1674,8 @@ def test_ancestry_on_a_credential_bearing_endpoint_refuses_the_save(
     )
     node = cast("FunctionJobNode", object())
     scope = stored_node_job_scope(node, database)
-    assert scope is not None and scope.endswith(f" at {endpoint}")
+    assert scope is not None
+    assert scope == JobScope("s3://bucket/root/", endpoint.rstrip("/"))
     with pytest.raises(InvalidStoredNodeError, match="cannot be saved") as error:
         _ = _resave(_locator_with(scope))
     assert _SECRET not in str(error.value)
@@ -1653,42 +1685,40 @@ def test_ancestry_on_a_credential_bearing_endpoint_refuses_the_save(
         "s3://bucket/root",
         storage_options={"AWS_ENDPOINT_URL": "https://store.invalid"},
     )
-    clean_scope = stored_node_job_scope(node, clean)
-    assert clean_scope is not None and clean_scope.endswith(" at https://store.invalid")
+    assert stored_node_job_scope(node, clean) == JobScope(
+        "s3://bucket/root/", "https://store.invalid"
+    )
 
 
 @pytest.mark.parametrize(
     "scope",
     [
-        f"s3://bucket/root/job at {_SECRET_URL}",
-        f"s3://bucket/root/job at https://store.invalid/?token={_SECRET}",
-        f"s3://bucket/root/job at {_SECRET_URL} at https://store.invalid",
-        f"s3://user:{_SECRET}@bucket/root/job",
-        f"/data/root/job at {_SECRET_URL}",
-        "s3://bucket/a at b/job at https://store.invalid",
+        JobScope("s3://bucket/root/job", _SECRET_URL),
+        JobScope("s3://bucket/root/job", f"https://store.invalid/?token={_SECRET}"),
+        JobScope(f"s3://user:{_SECRET}@bucket/root/job"),
+        JobScope(f"s3://bucket/root/job?token={_SECRET}", "https://store.invalid"),
+        JobScope("/data/root/job", _SECRET_URL),
     ],
     ids=[
         "endpoint-login",
         "endpoint-query",
-        "smuggled-in-location",
         "root-login",
-        "local-then-login",
-        "two-separators",
+        "root-query",
+        "local-with-login-endpoint",
     ],
 )
 def test_a_saved_scope_that_cannot_be_shared_is_refused_never_dropped(
-    scope: str,
+    scope: JobScope,
 ) -> None:
-    """A saved cloud scope with a login or a query in any part, or with the
-    endpoint separator more than once, refuses the load and the save that hold
-    it, never dropped silently: it is ancestry the feedback check needs
-    (CodeRabbit on PRs 735 and 733)."""
+    """A saved dependency whose location or endpoint carries a login or a query
+    refuses the load and the save that hold it, never dropped silently: it is
+    ancestry the feedback check needs (CodeRabbit on PRs 735 and 733)."""
     from orcapod.pipeline.stored_source import (
         InvalidStoredNodeError,
         _binding_dependencies,
     )
 
-    config = _locator_with("/data/root/job", scope)
+    config = _locator_with(JobScope("/data/root/job"), scope)
     with pytest.raises(InvalidStoredNodeError, match="cannot be saved") as read:
         _ = _binding_dependencies(config)
     with pytest.raises(InvalidStoredNodeError, match="cannot be saved") as saved:
@@ -1697,33 +1727,87 @@ def test_a_saved_scope_that_cannot_be_shared_is_refused_never_dropped(
         assert _SECRET not in str(error.value)
 
 
-def test_a_local_scope_is_one_path_whatever_text_it_holds() -> None:
-    """A scope without a URI is one local path: a root whose directories hold the
-    endpoint separator text, even twice, keeps every dependency below it
-    (CodeRabbit on PR 733)."""
-    from orcapod.pipeline.stored_source import _binding_dependencies
+def test_a_saved_scope_keeps_its_location_and_endpoint_apart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A location and its S3 endpoint are two fields of the saved record, so no
+    text in either is read as the other: an S3 root or a local path holding any
+    text (here the words " at ", which once separated them) round-trips with or
+    without an endpoint (CodeRabbit on PRs 733 and 735)."""
+    from orcapod.pipeline.stored_source import (
+        _binding_dependencies,
+        stored_node_job_scope,
+    )
 
+    for name in _ENDPOINT_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    database = DeltaTableDatabase(
+        "s3://bucket/work at home",
+        storage_options={"AWS_ENDPOINT_URL": "https://store.invalid"},
+    )
+    opened = stored_node_job_scope(cast("FunctionJobNode", object()), database)
+    assert opened is not None
+    assert opened == JobScope("s3://bucket/work at home/", "https://store.invalid")
     kept = [
-        "/tmp/work at home/results at noon/job",
-        "/data/my at home/job",
-        "/data/root/job",
-        "s3://bucket/root/job at https://store.invalid",
-        "s3://bucket/root/job",
+        opened,
+        JobScope("s3://bucket/a at https://b.invalid/job", "https://store.invalid"),
+        JobScope("s3://bucket/root/job"),
+        JobScope("/tmp/work at home/results at noon/job"),
+        JobScope("/data/root/job at https://store.invalid"),
     ]
     config = _locator_with(*kept)
     assert [dependency.scope for dependency in _binding_dependencies(config)] == kept
     resaved = _resave(config)
     assert resaved is not None
-    assert [entry["scope"] for entry in resaved["binding_dependencies"]] == kept
+    assert [
+        JobScope(entry["scope"], entry["endpoint"])
+        for entry in resaved["binding_dependencies"]
+    ] == kept
+
+
+def test_a_record_without_an_endpoint_matches_the_location_on_any_endpoint() -> None:
+    """The feedback check is conservative: a recorded scope that names no S3
+    endpoint matches a receiving job at the same location whatever endpoint it
+    uses, so a loop is never let through for want of one; two named endpoints
+    are two stores (CodeRabbit on PR 735)."""
+    from unittest.mock import MagicMock
+
+    from orcapod.core.sources.derived_source import DerivedSource
+    from orcapod.pipeline import source_consistency
+    from orcapod.pipeline.stored_source import StoredBindingDependency
+
+    location = "s3://bucket/root/job"
+    receiving = JobScope(location, "https://store-a.invalid")
+
+    def matched(recorded: JobScope) -> StoredBindingDependency | None:
+        stream = MagicMock(spec=DerivedSource)
+        stream.stored_binding_dependencies = (
+            StoredBindingDependency(recorded, "double", ()),
+        )
+        with patch(
+            "orcapod.pipeline.stored_source.stored_job_scopes",
+            lambda _: {receiving},
+        ):
+            return source_consistency._saved_dependency(  # pyright: ignore[reportPrivateUsage]
+                stream, cast("PipelineJob", object()), None
+            )
+
+    assert matched(JobScope(location)) is not None
+    assert matched(JobScope(location + "/", "https://store-a.invalid")) is not None
+    assert matched(JobScope(location, "https://store-b.invalid")) is None
+    assert matched(JobScope("s3://bucket/other/job")) is None
+    assert JobScope(location, "https://store-b.invalid").may_be(JobScope(location))
 
 
 def test_stored_locator_saves_the_s3_endpoint_but_no_credential(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The saved locator names the producer's endpoint (its store's identity) and
     drops its credentials."""
     from orcapod.pipeline.stored_source import _located, stored_node_config_for_resave
 
+    for name in _ENDPOINT_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
     database = DeltaTableDatabase(
         "s3://bucket/root",
         storage_options={

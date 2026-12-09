@@ -626,6 +626,30 @@ def test_a_listing_refusal_names_the_publication_whose_saved_job_fails(
     assert isinstance(error.value.__cause__, KeyError)
 
 
+def test_a_listing_refusal_names_the_publication_whose_payload_read_fails() -> None:
+    """A backend failure while reading a selected publication's payload refuses the
+    listing with the publication's name and version, chaining the backend's error,
+    never a partial list (CodeRabbit on PR 735)."""
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    for name in ("alpha", "beta"):
+        _ = repository.publish(_run_job(name, InMemoryArrowDatabase(), 10, run=False))
+    read = database.get_record_by_id
+    backend = OSError("synthetic backend failure")
+
+    def failing(path: Any, record_id: str, **kwargs: Any) -> Any:
+        if record_id == repository._record_id(("beta",), 1):  # pyright: ignore[reportPrivateUsage]
+            raise backend
+        return read(path, record_id, **kwargs)
+
+    with (
+        patch.object(database, "get_record_by_id", failing),
+        pytest.raises(RuntimeError, match=r"\('beta',\) at version 1") as error,
+    ):
+        _ = repository.list_pipelines()
+    assert error.value.__cause__ is backend
+
+
 def test_publication_lists_an_unbound_source_slot() -> None:
     database = InMemoryArrowDatabase()
     repository = PipelineRepository(database)

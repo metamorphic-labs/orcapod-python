@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from orcapod.pipeline.job import PipelineJob
     from orcapod.pipeline.pod_invocation import PodInvocation
     from orcapod.pipeline.restrictions import Rebinding
-    from orcapod.pipeline.stored_source import StoredBindingDependency
+    from orcapod.pipeline.stored_source import JobScope, StoredBindingDependency
     from orcapod.protocols.core_protocols import StreamProtocol
     from orcapod.types import ContentHash
 
@@ -94,7 +94,7 @@ def stored_binding_dependencies(
     pending: list[
         tuple[StreamProtocol, tuple[str, ...], StoredBindingDependency | None]
     ] = [(stream, (), None)]
-    seen: set[tuple[int, str | None]] = set()
+    seen: set[tuple[int, JobScope | None]] = set()
     dependencies: dict[StoredBindingDependency, None] = {}
     while pending:
         current, via, producer = pending.pop()
@@ -147,10 +147,7 @@ def _saved_dependency(
 ) -> StoredBindingDependency | None:
     """Check recorded producer dependencies against the receiving job's storage."""
     from orcapod.core.sources.derived_source import DerivedSource
-    from orcapod.pipeline.stored_source import (
-        resolve_stored_job_scope,
-        stored_job_scopes,
-    )
+    from orcapod.pipeline.stored_source import stored_job_scopes
 
     if not isinstance(stream, DerivedSource) or not stream.stored_binding_dependencies:
         return None
@@ -160,7 +157,7 @@ def _saved_dependency(
     matching = [
         dependency
         for dependency in stream.stored_binding_dependencies
-        if resolve_stored_job_scope(dependency.scope) in scopes
+        if any(dependency.scope.resolved().may_be(scope) for scope in scopes)
     ]
     for dependency in matching:
         if slot is not None and dependency.slot == slot.name:
