@@ -809,6 +809,29 @@ def test_result_over_a_read_only_view_keeps_its_saved_record(
     assert b.sources["second"] is original
 
 
+@pytest.mark.parametrize("kind", ["function", "operator"])
+def test_read_only_view_result_cannot_feed_its_own_job(
+    tmp_path: Path, kind: str
+) -> None:
+    """A view's result is the job's own result, as the loaded node's as_source() is."""
+    producer = _feedback_job(tmp_path / "store", "producer", kind)
+    saved = tmp_path / "producer.json"
+    producer.save(saved)
+    view_source = PipelineJob.load(saved, read_only=True).nodes["result"]
+    assert isinstance(view_source, DerivedSource)
+    original = producer.sources["producer"]
+    with pytest.raises(
+        SourceSpecMismatchError, match=r"slot 'producer'.*node 'result'.*ITL-1559"
+    ):
+        producer.bind(sources={"producer": view_source})
+    assert producer.sources["producer"] is original
+
+    # The same reader still feeds an independent job.
+    independent = _feedback_job(tmp_path / "other", "producer", kind)
+    independent.bind(sources={"producer": view_source})
+    assert independent.sources["producer"] is view_source
+
+
 def test_read_only_view_records_a_binding_inside_a_cache_wrapper(
     tmp_path: Path,
 ) -> None:
@@ -854,9 +877,8 @@ def test_read_only_view_keeps_records_of_an_unavailable_producer(
 
     shutil.move(tmp_path / "second-store", tmp_path / "moved")
     offline = PipelineJob.load(saved, read_only=True).nodes["result"]
-    scopes = {entry["scope"] for entry in _records(offline)}
-    assert third_scope in scopes
-    assert str(tmp_path / "second-store" / "second") not in scopes
+    # The producer's own entry is derived from its locator, without its storage.
+    assert _records(offline) == available
 
 
 def test_restored_missing_result_warning_formats_percent_in_slot(
@@ -877,6 +899,31 @@ def test_restored_missing_result_warning_formats_percent_in_slot(
         "source slot 'input%d': 1 inputs have persistent pipeline records"
         in caplog.text
     )
+
+
+def test_lazy_stream_over_restored_source_reads_in_its_slot(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A function pod's stream over a restored source reads when first advanced."""
+    producer = _feedback_job(tmp_path / "producer", "producer")
+    restored = DerivedSource.from_config(producer.result.as_source().to_config())
+    stream = add_two.pod(restored)
+    with PipelineJob(name="receiver") as receiver:
+        _ = increment.pod(SourceNode.from_stream(stream, name="lazy"), label="result")
+    receiver.bind(sources={"lazy": stream})
+    (result_log,) = (tmp_path / "producer").glob("**/_result/**/_delta_log")
+    _ = DeltaTable(str(result_log.parent)).delete()
+
+    slot = receiver.nodes["lazy"]
+    assert isinstance(slot, SourceJobNode)
+    rows = slot.iter_data()
+    caplog.clear()
+    _ = list(rows)
+    assert "source slot 'lazy': 1 inputs have persistent pipeline records" in (
+        caplog.text
+    )
+    with reading_restored_source("outside"):
+        assert restored_read_label.get() == "node 'outside'"
 
 
 @pytest.mark.parametrize("reverse_close", [False, True])
@@ -1117,7 +1164,15 @@ def test_looping_saved_dependency_alias_allows_independent_binding(
 
 
 @pytest.mark.parametrize(
-    "defect", ["database", "result_database", "nullable", "content_hash", "table_scope"]
+    "defect",
+    [
+        "database",
+        "result_database",
+        "nullable",
+        "content_hash",
+        "table_scope",
+        "node_type",
+    ],
 )
 def test_load_refuses_invalid_retained_stored_locator(
     tmp_path: Path, defect: str
@@ -1135,9 +1190,9 @@ def test_load_refuses_invalid_retained_stored_locator(
     elif defect == "content_hash":
         # Storage is available: the locator is refused before it is opened.
         del locator["node"]["content_hash"]
-    elif defect == "table_scope":
-        # Storage is available: an unknown scope is refused before it is opened.
-        locator["node"]["table_scope"] = "unknown"
+    elif defect in ("table_scope", "node_type"):
+        # Storage is available: an unknown value is refused before it is opened.
+        locator["node"][defect] = "unknown"
     else:
         locator[defect]["root_uri"] = unavailable
         locator[defect]["base_path"].append(f"s3://user:{secret}@example.invalid/store")

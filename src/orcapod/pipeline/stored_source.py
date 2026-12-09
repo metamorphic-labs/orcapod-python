@@ -17,6 +17,7 @@ from orcapod.core.nodes.function_node import FunctionJobNode, StoredFunctionTabl
 from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.streams.base import typed_arrow_schemas
 from orcapod.databases.delta_lake_databases import DeltaTableDatabase
+from orcapod.databases.storage_utils import is_cloud_uri
 from orcapod.errors import UnboundSourceError
 from orcapod.pipeline.serialization import (
     FALL_THROUGH_TAGS_KEY,
@@ -258,13 +259,34 @@ def _database_job_scope(database: DeltaTableDatabase, scope: tuple[str, ...]) ->
     root = database.storage_location
     if "://" in root:
         return database._get_table_uri(scope)  # pyright: ignore[reportPrivateUsage]  # use the same URI rules as the reader
+    return _local_job_scope(root, database.base_path + scope)
+
+
+def _local_job_scope(root: str, parts: tuple[str, ...]) -> str:
+    """Join path components to a local root as the reader does."""
     return join(
         root,
         *(
-            database._sanitize_path_component(part)  # pyright: ignore[reportPrivateUsage]  # use the same path components as the reader
-            for part in database.base_path + scope
+            DeltaTableDatabase._sanitize_path_component(part)  # pyright: ignore[reportPrivateUsage]  # use the same path components as the reader
+            for part in parts
         ),
     )
+
+
+def _saved_job_scope(database: dict[str, Any], scope: tuple[str, ...]) -> str | None:
+    """Derive a job location from a saved Delta location without opening it.
+
+    The same text ``_database_job_scope`` gives for the opened database: a cloud URI
+    joined as the reader joins it, a local path with the reader's components. A
+    ``file://`` URI needs the opened reader's local root and gives ``None``.
+    """
+    root = database["root_uri"]
+    prefix = tuple(database.get("base_path") or ())
+    if is_cloud_uri(root):
+        return root.rstrip("/") + "/" + "/".join(prefix + scope)
+    if "://" in root:
+        return None
+    return _local_job_scope(root, prefix + scope)
 
 
 def stored_node_config(
@@ -347,7 +369,9 @@ def _require_descriptor_fields(descriptor: object) -> None:
         for key in _REQUIRED_TEXT_FIELDS
     ):
         raise InvalidStoredNodeError("invalid stored node descriptor")
-    if fields["table_scope"] not in ("pipeline_hash", "content_hash"):
+    if fields["table_scope"] not in ("pipeline_hash", "content_hash") or fields[
+        "node_type"
+    ] not in ("function", "side_effect_function", "operator"):
         raise InvalidStoredNodeError("invalid stored node descriptor")
     if not isinstance(fields.get("node_uri"), list) or not isinstance(
         fields.get("output_schema"), dict
@@ -528,21 +552,23 @@ def saved_stored_node_dependencies(
     clean = stored_node_config_for_resave(config)
     if clean is None:
         return ()
-    try:
-        database = _open_database(clean["database"], None)
-    except StoredSourceUnavailableError:
-        # The producer's own scope needs its storage; what it records does not.
-        return _binding_dependencies(clean)
     descriptor = clean["node"]
     discovered = descriptor["node_type"] in (
         "function",
         "side_effect_function",
     ) and isinstance(descriptor.get("stored_tables"), dict)
-    if not _safe_location(database.storage_location):
+    job_scope = tuple(clean["job_name"]) if discovered else ()
+    try:
+        database = _open_database(clean["database"], None)
+    except StoredSourceUnavailableError:
+        # An offline producer: its location is read from the locator alone.
+        scope = _saved_job_scope(clean["database"], job_scope)
+    else:
+        if not _safe_location(database.storage_location):
+            return _binding_dependencies(clean)
+        scope = _database_job_scope(database, job_scope)
+    if scope is None:
         return _binding_dependencies(clean)
-    scope = _database_job_scope(
-        database, tuple(clean["job_name"]) if discovered else ()
-    )
     producer = StoredBindingDependency(scope, descriptor["label"], ())
     return (producer, *_binding_dependencies(clean))
 

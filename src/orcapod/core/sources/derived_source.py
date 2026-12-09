@@ -916,11 +916,14 @@ class DerivedSource(RootSource):
 
     @property
     def restored_result_origin(self) -> FunctionJobNode | OperatorJobNode | None:
-        """Expose a reopened reader's physical storage to slot binding validation."""
-        if (
-            not self._detached_origin
-            or self._source_only
-            or isinstance(self._origin, RootSource)
+        """Expose a reopened reader's physical storage to slot binding validation.
+
+        A read-only view's result (``_source_only``) is exposed too: it reads the
+        same stored run as the loaded node's ``as_source()``, so it is refused where
+        that is. Only its stored identity is read, never its live inputs.
+        """
+        if isinstance(self._origin, RootSource) or not (
+            self._detached_origin or self._source_only
         ):
             return None
         return self._origin
