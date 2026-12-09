@@ -1155,10 +1155,15 @@ print(loaded.nodes["bmi"].as_source().as_table().sort_by("subject_id").to_pandas
 # 2   mouse_03  2297.520661
 ```
 
-A loaded job is for reading stored results. Its nodes have not run in this process, so
-they are empty; each node's stored view, `node.as_source()`, reads what the database holds. A
-loaded job cannot compute: function pods are not saved with it, so `loaded.run()` raises.
-`loaded.run(load_only=True)` fills its nodes from the database instead, as for any job (see
+The nodes of a loaded job start empty. Each node's stored view, `node.as_source()`,
+reads what the database holds. A full load imports the functions named in the saved file
+and rebuilds their pods. `loaded.run()`, `loaded.run_async()`, and `node.run()` reuse stored
+results and compute missing results where the code is available. A function that cannot be
+restored issues a `FunctionRestorationWarning` and loads read-only. A full run raises when
+that node has an input with no stored result. If the inputs only become known after other
+nodes run, upstream nodes may already have stored results when the error is raised.
+
+`loaded.run(load_only=True)` fills its nodes from the database (see
 *Loading without computing* above): the sources are read (an in-memory source must be bound
 first, since its data is not saved), the rebuilt operators run, and each function node takes
 the results stored for those inputs. Nodes below a source that is not available stay empty.
@@ -1171,7 +1176,10 @@ print(loaded.nodes["bmi"].as_table().num_rows, summary.nodes["bmi"].not_stored)
 # 3 0
 ```
 
-To compute again, build the job from your code as before.
+**Known limitation (ITL-2076).** Loading uses the saved version and output keys with the
+installed function body and annotations. If the function changed since saving, its rebuilt
+identity can differ from both declarations, and a cache miss runs the installed code. Keep
+published functions stable to reproduce their behavior.
 
 The database is the source of truth: a loaded job's stored views show what the database holds for
 it. The job file names each run's rows by the content hash the run stored them under, so a

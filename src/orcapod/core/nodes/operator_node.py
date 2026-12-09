@@ -387,6 +387,10 @@ class OperatorNodeBase(StreamBase):
         """
         if self._saved_run_content_hash is not None:
             return ContentHash.from_string(self._saved_run_content_hash)
+        return self._current_content_hash(hasher)
+
+    def _current_content_hash(self, hasher=None) -> ContentHash:
+        """Resolve the content identity of the current inputs."""
         return super().content_hash(hasher)
 
     def pipeline_hash(self, hasher=None) -> ContentHash:
@@ -617,11 +621,15 @@ class OperatorNodeBase(StreamBase):
             self._node_identity_path_cache = path
         return path
 
-    def _identity_path_from_hashes(self) -> tuple[str, ...]:
+    def _identity_path_from_hashes(
+        self, content_hash: ContentHash | None = None
+    ) -> tuple[str, ...]:
         """Build a table path from the URI, scope and live or saved hashes."""
         path = self.node_uri + (f"schema:{self.pipeline_hash().to_hex()}",)
         if self._table_scope == "content_hash":
-            return path + (f"instance:{self.content_hash().to_hex()}",)
+            return path + (
+                f"instance:{(content_hash or self.content_hash()).to_hex()}",
+            )
         return path
 
     @property
@@ -968,6 +976,12 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
     # against the attached database (ITL-1043). Advisory: a mismatch only warns.
     _expected_row_count: int | None = None
     _row_count_checked: bool = False
+
+    def _object_hash(self) -> ContentHash:
+        """Keep the graph key stable when a restored node stores another run."""
+        if self._operator is not None and (key := self._descriptor.get("content_hash")):
+            return ContentHash.from_string(key)
+        return super()._object_hash()
 
     @property
     def _stored_table_path(self) -> tuple[str, ...]:
@@ -1569,7 +1583,11 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         # In content_hash scope each run has its own isolated table so the column
         # is present in storage but filtering is never applied on reads.
         n_rows = output_table.num_rows
-        node_content_hash = self.content_hash()
+        # A restored operator reads its saved run's hash until it produces new
+        # stored rows. Write those under the current inputs' identity.
+        node_content_hash = (
+            self._current_content_hash() if self._loaded else self.content_hash()
+        )
         # The node content hash enters the hashed row as it is stored, with its label:
         # a hash fed into another hash carries its label (ITL-1154).
         output_table = output_table.append_column(
@@ -1621,7 +1639,9 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         # deduplicates exact re-runs of the same node within a single run.
         # The data context column is appended after the record hashes are computed:
         # it names the generation of hashing that produced them and is not hashed.
-        path = self._stored_table_path
+        path = self._identity_path_from_hashes(node_content_hash) + (
+            OPERATOR_DB_SCHEMA_VERSION,
+        )
         try:
             with track_database_write(pipeline_database, path):
                 pipeline_database.add_records(
@@ -1639,6 +1659,9 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         except Exception as exc:
             raise OrcapodDatabaseWriteError(path, node_label=self.label) from exc
 
+        if self._loaded:
+            self._saved_run_content_hash = node_content_hash.to_string()
+            self._expected_row_count = None
         self._cached_output_table = output_table.drop(
             [self.HASH_COLUMN_NAME, constants.NODE_CONTENT_HASH_COL]
         )
@@ -1910,8 +1933,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         from orcapod.pipeline.observer import NoOpObserver
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
 
-        # A loaded node runs only in a load-only run, with its rebuilt operator.
-        if self._loaded and (not load_only or self._operator is None):
+        if self._operator is None:
             raise self._cannot_compute_error()
         try:
             bindings = capture_output_bindings(self, *input_streams)
@@ -2116,8 +2138,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             as ``head()`` then names them.
 
         Raises:
-            RuntimeError: If the node was loaded by ``PipelineJob.load`` and
-                ``load_only`` is false.
+            RuntimeError: If the node's operator could not be restored.
             ValueError: If this node or one it depends on caches (``LOG`` or
                 ``REPLAY``) over a restricted source (ITL-1218); nothing has run.
             InconsistentSourceError: If distinct source objects share a content
@@ -2132,7 +2153,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             require_live_source_bindings,
         )
 
-        if self._loaded and not load_only:
+        if self._operator is None:
             raise self._cannot_compute_error()
         require_live_source_bindings([self])
         require_consistent_sources([(f"node {self.label!r}", self)])
@@ -2175,8 +2196,6 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             if not summary.ok:
                 warn_row_failures(summary, caller)
             return self._run_view(computed=False)
-        if self._loaded:
-            raise self._cannot_compute_error()
         if load_only:
             refuse_unloadable_inputs(self)
         if self.is_stale or not self._holds_run(load_only=load_only):
@@ -2548,8 +2567,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         from orcapod.pipeline.observer import NoOpObserver
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
 
-        # A loaded node runs only in a load-only run, with its rebuilt operator.
-        if self._loaded and (not load_only or self._operator is None):
+        if self._operator is None:
             await output.close()
             raise self._cannot_compute_error()
         try:
@@ -2734,8 +2752,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
 
         try:
-            # A loaded node runs only in a load-only run, with its rebuilt operator.
-            if self._loaded and (not load_only or self._operator is None):
+            if self._operator is None:
                 raise self._cannot_compute_error()
             refuse_restricted_operator_cache(self, self._cache_mode)
         except BaseException as error:

@@ -43,6 +43,7 @@ from orcapod.pipeline.run_summary import (
 from orcapod.utils.database_errors import flush_best_effort
 
 if TYPE_CHECKING:
+    from orcapod.core.nodes.function_node import FunctionJobNode
     from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 
 DEFAULT_COMMIT_EVERY_ROWS = 100
@@ -568,6 +569,15 @@ def _rows_on_read(rows: Sequence[Any], node: Any) -> Any:
     return rows_on_read(rows, node)
 
 
+def missing_function_results_error(nodes: Sequence[FunctionJobNode]) -> RuntimeError:
+    """Describe read-only nodes that have inputs requiring computation."""
+    names = ", ".join(node.unavailable_function for node in nodes)
+    return RuntimeError(
+        f"Cannot compute missing results for read-only nodes: {names}. "
+        "Use run(load_only=True) to skip inputs without stored results."
+    )
+
+
 @dataclass(frozen=True)
 class RunPlan:
     """What a run does with each node of its graph (ITL-1095).
@@ -601,7 +611,8 @@ def plan_run(graph: Any, *, load_only: bool, outside: Sequence[Any] = ()) -> Run
     (``outside``) is read for the nodes it feeds; every other node runs. The same plan
     serves ``job.run()`` (its whole graph) and ``node.run()`` (the node and what it
     depends on). A load-only plan refuses, before reading anything, a node to run whose
-    input computes or delivers when read (``refuse_unloadable_inputs``).
+    input computes or delivers when read (``refuse_unloadable_inputs``). A full run
+    checks read-only functions whose input rows can be read during planning.
 
     Args:
         graph: The run's node graph (``topological_sort``, ``predecessors``).
@@ -614,6 +625,7 @@ def plan_run(graph: Any, *, load_only: bool, outside: Sequence[Any] = ()) -> Run
 
     Raises:
         ValueError: As ``refuse_unloadable_inputs``, for a load-only run.
+        RuntimeError: If a read-only function has an input with no stored result.
     """
     from orcapod.core.nodes.source_node import SourceJobNode
     from orcapod.core.nodes.staleness import RunHoldingNode
@@ -669,6 +681,8 @@ def plan_run(graph: Any, *, load_only: bool, outside: Sequence[Any] = ()) -> Run
         for node in included
         if not any(node is r for r in to_run) and not is_source(node)
     }
+    if not load_only:
+        _require_known_function_results(to_run, held_rows)
     # The rows main held, built where a successor reads them (``RowsOnRead``,
     # ``at_edge``), never while planning; an async run reads only the rows.
     # The plan keeps no output it handed out (``keep=False``): the orchestrator drops
@@ -678,6 +692,39 @@ def plan_run(graph: Any, *, load_only: bool, outside: Sequence[Any] = ()) -> Run
     # (Tag, Data) pair per row only to count them (ITL-1351).
     held_counts = {node: node.held_row_count() for node in current}
     return RunPlan(dag, held, to_run, held_counts, held_rows)
+
+
+def _require_known_function_results(
+    nodes: Sequence[Any], held_rows: Mapping[Any, list[Any]]
+) -> None:
+    """Refuse read-only nodes with missing results among already readable inputs."""
+    from orcapod.core.nodes.function_node import FunctionJobNode
+    from orcapod.core.nodes.source_node import SourceJobNode
+    from orcapod.core.sources.cached_source import CachedSource
+    from orcapod.pipeline.serialization import LoadStatus
+
+    missing: list[FunctionJobNode] = []
+    for node in nodes:
+        if (
+            not isinstance(node, FunctionJobNode)
+            or node.load_status != LoadStatus.READ_ONLY
+        ):
+            continue
+        (upstream,) = node.upstreams
+        if upstream in held_rows:
+            rows = held_rows[upstream]
+        elif isinstance(upstream, SourceJobNode) and all(
+            _unloadable(stream) is None and not isinstance(stream, CachedSource)
+            for stream in _streams_read_by(node)
+        ):
+            # Cached sources may ingest on a consuming read, so leave those to execution.
+            rows = upstream.iter_data()
+        else:
+            continue
+        if node.has_missing_stored_results(rows):
+            missing.append(node)
+    if missing:
+        raise missing_function_results_error(missing)
 
 
 def commit_run(databases: Sequence[ArrowDatabaseProtocol], ran: Sequence[Any]) -> None:

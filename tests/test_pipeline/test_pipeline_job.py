@@ -16,7 +16,7 @@ from orcapod.core.nodes.source_node import SourceNode
 from orcapod.core.operators import Join
 from orcapod.core.sources import ArrowTableSource
 from orcapod.databases import InMemoryArrowDatabase
-from orcapod.errors import SourceSpecMismatchError
+from orcapod.errors import FunctionRestorationWarning, SourceSpecMismatchError
 from orcapod.pipeline.job import PipelineJob
 from orcapod.types import Schema
 
@@ -971,8 +971,8 @@ class TestPipelineJobSerialization:
         assert loaded._sources[src_a.source_name] is src_a
         assert loaded._sources[src_b.source_name] is src_b
 
-    def test_load_is_not_runnable_after_bind(self, store, tmp_path):
-        """Binding every source leaves a loaded job read-only."""
+    def test_load_is_runnable_after_bind(self, store, tmp_path):
+        """Binding every source lets a restored function compute."""
         src_a, src_b = _make_two_sources()
         pf = PythonDataFunction(add_values, output_keys="total")
         pod = FunctionPod(data_function=pf)
@@ -994,8 +994,12 @@ class TestPipelineJobSerialization:
             database=store,
         )
 
-        # Binding sources permits reads, not execution of a loaded job.
-        assert loaded.is_runnable("adder") is False
+        assert loaded.is_runnable("adder") is True
+        assert loaded.run().nodes["adder"].computed == 2
+        assert sorted(loaded.nodes["adder"].as_table()["total"].to_pylist()) == [
+            110,
+            220,
+        ]
 
     def test_load_nodes_are_job_nodes(self, store, tmp_path):
         """job.nodes on a loaded job returns FunctionJobNode, not blueprint FunctionNode."""
@@ -1195,8 +1199,11 @@ class TestFromPipeline:
         """from_pipeline() raises RuntimeError if the pipeline has stub nodes (loaded without live pods)."""
         from orcapod.pipeline.graph import Pipeline
 
+        def local_add(value: int, score: int) -> int:
+            return value + score
+
         src_a, src_b = _make_two_sources()
-        pf = PythonDataFunction(add_values, output_keys="total")
+        pf = PythonDataFunction(local_add, output_keys="total")
         pod = FunctionPod(data_function=pf)
 
         pipeline = Pipeline(name="stub_test")
@@ -1207,8 +1214,8 @@ class TestFromPipeline:
         path = tmp_path / "pipeline.json"
         pipeline.save(str(path))
 
-        # Load the pipeline without live pods — FunctionNode._function_pod will be None.
-        loaded_pipeline = Pipeline.load(str(path))
+        with pytest.warns(FunctionRestorationWarning, match="local_add"):
+            loaded_pipeline = Pipeline.load(str(path))
 
         with pytest.raises(RuntimeError, match="function_pod is None"):
             PipelineJob.from_pipeline(loaded_pipeline, database=db)

@@ -31,6 +31,7 @@ from orcapod.utils.schema_utils import ReservedColumnNameError, require_names_no
 if TYPE_CHECKING:
     import pyarrow as pa
 
+    from orcapod.protocols.core_protocols import FunctionPodProtocol
     from orcapod.pipeline.composite_observer import CompositeObserver
     from orcapod.pipeline.logging_observer import LoggingObserver
     from orcapod.pipeline.status_observer import StatusObserver
@@ -840,6 +841,27 @@ def resolve_operator_from_config(config: dict[str, Any]) -> Any:
         )
     cls = OPERATOR_REGISTRY[class_name]
     return cls.from_config(config)
+
+
+def saved_function_name(descriptor: dict[str, Any]) -> str:
+    """Return the qualified callable name recorded for a function node."""
+    config = descriptor.get("function_config", {}).get("data_function", {})
+    details = config.get("config", config)
+    if module := details.get("module_path"):
+        return f"{module}.{details.get('callable_name', '<unknown>')}"
+    uri = descriptor.get("node_uri") or ("<unknown>",)
+    return uri[0]
+
+
+def resolve_saved_function_pod(descriptor: dict[str, Any]) -> FunctionPodProtocol:
+    """Rebuild the function pod using its saved configuration and imported callable."""
+    from orcapod.core.function_pod import FallThroughPod, FunctionPod
+
+    if not (config := descriptor.get("function_config")):
+        raise ValueError("no function configuration was saved")
+    if FALL_THROUGH_TAGS_KEY in config:
+        return FallThroughPod.from_config(config)
+    return FunctionPod.from_config(config)
 
 
 def resolve_data_function_from_config(
