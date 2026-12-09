@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -11,6 +12,7 @@ from orcapod.core.nodes import FunctionJobNode
 from orcapod.databases import DeltaTableDatabase
 from orcapod.errors import OrcapodDatabaseWriteError
 from orcapod.operators import SelectDataColumns
+from orcapod.pipeline.node_run import RunPublication
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.sources import CSVSource
@@ -366,6 +368,96 @@ async def test_failed_selector_advance_preserves_saved_run_and_retries(
             retried_run["node_job_content_hashes"][label]
             != saved_run["node_job_content_hashes"][label]
         )
+    readback = PipelineJob.load(path, database=database, read_only=True)
+    assert readback.nodes["selected"].as_table()["value"].to_pylist() == [5]
+    assert readback.nodes["increment"].as_table()["result"].to_pylist() == [6]
+
+
+class _InterruptedInstall(dict[str, object]):
+    """An attribute dictionary whose next update installs, then fails once."""
+
+    failure: BaseException | None = None
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        super().update(*args, **kwargs)
+        failure, self.failure = self.failure, None
+        if failure is not None:
+            raise failure
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("failure", [KeyboardInterrupt, RuntimeError])
+async def test_interrupted_publication_rolls_back_installed_updates(
+    tmp_path: Path,
+    asynchronous: bool,
+    failure: type[BaseException],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database = DeltaTableDatabase(tmp_path / "store")
+    path = tmp_path / "saved.json"
+    with PipelineJob("chain", database=database) as original:
+        selected = SelectDataColumns(["value", "step"])(
+            _source(tmp_path, "input", 1), label="selected"
+        )
+        increment.pod(selected, label="increment")
+    cache = database.at("chain")
+    original.nodes["selected"].attach_databases(cache, cache_mode=CacheMode.LOG)
+    original.run()
+    original.save(path)
+    saved_run = json.loads(path.read_text())["run"]
+
+    loaded = PipelineJob.load(path, database=database)
+    loaded.bind(sources={"input": _source(tmp_path, "replacement", 5)})
+    loaded.nodes["selected"].attach_databases(cache, cache_mode=CacheMode.LOG)
+    job_state = _InterruptedInstall(vars(loaded))
+    # Replace the job's attribute dictionary with one that fails mid-install.
+    object.__setattr__(loaded, "__dict__", job_state)
+    function_node = loaded.nodes["increment"]
+    assert isinstance(function_node, FunctionJobNode)
+    assert "_committed_run" not in vars(function_node)
+
+    publish = RunPublication.publish
+    snapshots: list[tuple[dict[str, object], dict[str, object], set[str]]] = []
+
+    def interrupted_publish(publication: RunPublication) -> None:
+        changes = publication._changes  # pyright: ignore[reportPrivateUsage]  # the staged installation
+        states = [state for state, _, _ in changes]
+        snapshots[:] = [
+            (state, {key: state[key] for key in updates if key in state}, set(updates))
+            for state, updates, _ in changes
+        ]
+        # The job's own change is staged after its nodes' changes: the nodes'
+        # updates are installed when the job's update fails.
+        assert states[-1] is job_state
+        assert len(states) >= 3
+        job_state.failure = failure("publication interrupted")
+        publish(publication)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(RunPublication, "publish", interrupted_publish)
+        with pytest.raises(failure, match="publication interrupted"):
+            if asynchronous:
+                await loaded.run_async()
+            else:
+                loaded.run()
+
+    # Every staged attribute holds its earlier value again, and one the run
+    # would have introduced is removed again.
+    for state, before, staged in snapshots:
+        assert {key for key in staged if key in state} == before.keys()
+        assert all(state[key] is value for key, value in before.items())
+    assert "_committed_run" not in vars(function_node)
+    assert loaded.last_run is None
+    loaded.save(path)
+    assert json.loads(path.read_text())["run"] == saved_run
+
+    summary = await loaded.run_async() if asynchronous else loaded.run()
+    assert not summary.ran_nothing
+    assert "_committed_run" in vars(function_node)
+    loaded.save(path)
+    retried_run = json.loads(path.read_text())["run"]
+    assert retried_run["run_id"] != saved_run["run_id"]
     readback = PipelineJob.load(path, database=database, read_only=True)
     assert readback.nodes["selected"].as_table()["value"].to_pylist() == [5]
     assert readback.nodes["increment"].as_table()["result"].to_pylist() == [6]
