@@ -380,21 +380,9 @@ class StreamWithOperationsProtocol(StreamProtocol, Protocol):
         ...
 
     def join(
-        self, other_stream: "StreamProtocol", label: str | None = None
+        self, *other_streams: "StreamProtocol", label: str | None = None
     ) -> "StreamProtocol":
-        """
-        Join this stream with another stream.
-
-        Combines two streams into a single stream by merging their content.
-        The resulting stream contains all (tag, data) pairs from both
-        streams, preserving their order.
-
-        Args:
-            other_stream: The other stream to join with this one.
-
-        Returns:
-            Self: New stream containing combined content from both streams.
-        """
+        """Join this stream and at least one other stream on their shared tags."""
         ...
 
     def rejoin(
@@ -412,7 +400,7 @@ class StreamWithOperationsProtocol(StreamProtocol, Protocol):
         ...
 
     def semi_join(
-        self, other_stream: "StreamProtocol", label: str | None = None
+        self, other_stream: "StreamProtocol", *, label: str | None = None
     ) -> "StreamProtocol":
         """
         Perform a semi-join with another stream.
@@ -509,13 +497,14 @@ class StreamWithOperationsProtocol(StreamProtocol, Protocol):
 
     def drop_nulls(
         self,
-        columns: str | Collection[str] | None = None,
+        *columns: str | Collection[str],
         label: str | None = None,
     ) -> "StreamProtocol":
         """
         Keep the rows where every named column (tag or data) is non-null, and
         narrow each named column from ``T | None`` to ``T``. Without names,
-        every tag and data column is tested and narrowed.
+        every tag and data column is tested and narrowed. Pass the names as
+        positional strings or one collection.
         """
         ...
 
@@ -547,51 +536,39 @@ class StreamWithOperationsProtocol(StreamProtocol, Protocol):
 
     def select_tag_columns(
         self,
-        tag_columns: str | Collection[str],
+        *tag_columns: str | Collection[str],
         strict: bool = True,
         label: str | None = None,
     ) -> "StreamProtocol":
-        """
-        Select the specified tag columns from the stream. A ValueError is raised
-        if one or more specified tag columns do not exist in the stream unless strict = False.
-        """
+        """Keep tag columns named as positional strings or one collection."""
         ...
 
     def select_data_columns(
         self,
-        data_columns: str | Collection[str],
+        *data_columns: str | Collection[str],
         strict: bool = True,
         label: str | None = None,
     ) -> "StreamProtocol":
-        """
-        Select the specified tag columns from the stream. A ValueError is raised
-        if one or more specified tag columns do not exist in the stream unless strict = False.
-        """
+        """Keep data columns named as positional strings or one collection."""
         ...
 
     def drop_tag_columns(
         self,
-        tag_columns: str | Collection[str],
+        *tag_columns: str | Collection[str],
         strict: bool = True,
         label: str | None = None,
     ) -> "StreamProtocol":
-        """
-        Drop the specified tag columns from the stream. A ValueError is raised
-        if one or more specified tag columns do not exist in the stream unless strict = False.
-        """
+        """Drop tag columns named as positional strings or one collection."""
         ...
 
     # TODO: check to make sure source columns are also dropped
     def drop_data_columns(
         self,
-        data_columns: str | Collection[str],
+        *data_columns: str | Collection[str],
         strict: bool = True,
         label: str | None = None,
     ) -> "StreamProtocol":
-        """
-        Drop the specified data columns from the stream. A ValueError is raised
-        if one or more specified data columns do not exist in the stream unless strict = False.
-        """
+        """Drop data columns named as positional strings or one collection."""
         ...
 
     def drop_columns(
@@ -622,17 +599,30 @@ class StreamWithOperationsProtocol(StreamProtocol, Protocol):
 
     def explode(
         self,
-        *columns: str,
+        *columns: str | Collection[str],
         index_tag: str | None = None,
         tag_from: str | None = None,
         label: str | None = None,
     ) -> "StreamProtocol":
-        """Expand parallel list columns. This provisional API is likely to change."""
+        """Expand parallel list columns named as positional strings or one collection.
+
+        This provisional API is likely to change.
+        """
+        ...
+
+    def group_by(
+        self,
+        *by: str | Collection[str],
+        label: str | None = None,
+        member_order: str | Sequence[str] | None = None,
+    ) -> "StreamProtocol":
+        """Group rows by scalar tags named as positional strings or one collection."""
         ...
 
     def batch(
         self,
         batch_size: int = 0,
+        *,
         drop_partial_batch: bool = False,
         label: str | None = None,
     ) -> "StreamProtocol":

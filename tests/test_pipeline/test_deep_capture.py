@@ -8,7 +8,7 @@ import pyarrow as pa
 import pytest
 
 from orcapod import Pipeline, PipelineJob
-from orcapod.core.operators import Join
+from orcapod.core.operators import DropDataColumns, Join
 from orcapod.core.streams import ArrowTableStream
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.errors import UnboundSourceError
@@ -76,7 +76,7 @@ def test_capture_and_hash_deep_diamond_ladder() -> None:
     with graph:
         for i in range(400):
             left = stream.select_tag_columns(["k", "l"], label=f"left{i}")
-            right = stream.drop_data_columns([], label=f"right{i}")
+            right = DropDataColumns([])(stream, label=f"right{i}")
             stream = Join()(left, right, label=f"join{i}")
 
     assert len(graph.nodes) == 1201

@@ -233,21 +233,25 @@ def test_unregistered_user_type_reports_node_and_column(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A class registered only in the writer leaves a reported operator stub on load."""
+    """A missing exact class names its module and leaves an operator stub on load."""
+    module = tmp_path / "writer_payload.py"
+    module.write_text("""from dataclasses import dataclass
+@dataclass
+class WriterOnly:
+    value: int
+    offset: int
+""")
     script = tmp_path / "save_unknown.py"
-    script.write_text("""from dataclasses import dataclass
-from pathlib import Path
+    script.write_text("""from pathlib import Path
 import sys
 from orcapod import PipelineJob, function_pod
 from orcapod.core.operators import Join
 from orcapod.databases import DeltaTableDatabase
 from orcapod.sources import DictSource
-@dataclass
-class WriterOnly:
-    value: int
+from writer_payload import WriterOnly
 @function_pod(output_keys="payload")
 def make_payload(x: int) -> WriterOnly:
-    return WriterOnly(x)
+    return WriterOnly(x, 2)
 root = Path(sys.argv[1])
 job = PipelineJob(name="unknown", database=DeltaTableDatabase(root / "store"))
 with job:
@@ -259,14 +263,25 @@ job.run()
 job.save(root / "job.json")
 """)
     subprocess.run([sys.executable, str(script), str(tmp_path)], check=True)
+    module.unlink()
+    path = tmp_path / "job.json"
     with caplog.at_level(logging.WARNING):
-        loaded = op.PipelineJob.load(tmp_path / "job.json")
+        loaded = op.PipelineJob.load(path)
     assert loaded.nodes["joined"].load_status == LoadStatus.UNAVAILABLE
     assert "joined" in caplog.text
     assert "producer" in caplog.text
     assert "payload" in caplog.text
-    with pytest.raises(ValueError, match="producer.*payload"):
+    guidance = "The exact class 'writer_payload.WriterOnly' must be available"
+    assert guidance in caplog.text
+    message = r"producer.*payload.*The exact class 'writer_payload\.WriterOnly'"
+    with pytest.raises(ValueError, match=message):
         loaded.nodes["producer"].output_schema()
+    view = op.PipelineJob.load(path, read_only=True)
+    producer = view.nodes["producer"]
+    with pytest.raises(ValueError, match=message):
+        producer.as_table()
+    with pytest.raises(ValueError, match=message):
+        list(producer.iter_data())
 
 
 # A writer process whose function returns a class only it registers, beside narrow

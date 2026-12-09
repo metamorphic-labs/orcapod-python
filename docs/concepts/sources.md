@@ -635,6 +635,85 @@ Things to know about Spiral tables:
   other rows are added, and has
   the same one whichever read returned it.
 
+#### Writing a Spiral table
+
+Use `SpiralDBTableSource.create()` to define a parameter table once in an existing
+dataset. Give it the ordered names of non-nullable primary-key columns and a
+nonempty Arrow table of initial rows. Creation uses the initial table's schema by
+default. If you pass `schema=`, the rows must match that declaration. Construct
+each batch from Python with the same Arrow schema. Use Arrow's large string,
+binary, and list types so the batches match the types the source reads.
+Use string or integer keys for new tables and native Arrow types for their data
+columns. The keyed creation API accepts fewer key types than the reader.
+SpiralDB may record struct fields in its own order. Inserts match nested struct
+fields by name and put them in the recorded order.
+
+<!-- docs-test: skip -->
+```python
+import pyarrow as pa
+
+from orcapod import PipelineJob, function_pod
+from orcapod.databases import DeltaTableDatabase
+from orcapod.sources import SpiralDBTableSource
+
+schema = pa.schema([
+    pa.field("method_id", pa.large_string(), nullable=False),
+    pa.field("minimum_count", pa.int64(), nullable=False),
+    pa.field("weight", pa.float64(), nullable=False),
+])
+methods = SpiralDBTableSource.create(
+    "my-project-123456",
+    "analysis_methods",
+    dataset="my_dataset",
+    primary_key=("method_id", "minimum_count"),
+    rows=pa.Table.from_pylist([
+        {"method_id": "baseline", "minimum_count": 3, "weight": 1.0},
+    ], schema=schema),
+)
+methods.insert(pa.Table.from_pylist([
+    {"method_id": "strict", "minimum_count": 5, "weight": 0.5},
+], schema=schema))
+
+@function_pod(output_keys="weighted_minimum")
+def weighted_minimum(minimum_count: int, weight: float) -> float:
+    """Compute the weighted threshold for one method."""
+    return minimum_count * weight
+
+job = PipelineJob(name="method_settings", database=DeltaTableDatabase("job_store"))
+with job:
+    weighted_minimum.pod(methods, label="weighted_minimum")
+job.run()
+```
+
+On later runs, open the table with the ordinary `SpiralDBTableSource` constructor.
+`insert()` returns the number of new rows and skips rows the table already holds
+with identical contents. A different value for an existing key rejects the whole
+batch. Each batch must match the table's column names, Arrow types and nullability.
+For a table with a `date64` key, pass midnight values. The conflict check scans
+key columns for the same prefix and calendar day of the first `date64` key
+column. It reads payload columns only for matching full keys. For a composite
+key, the prefix comprises the columns before that date column. Even a single-row
+retry may scan many keys on a busy day for that prefix.
+Serialize writers to the same table across processes and clients. During creation,
+serialize writes to the dataset's schema registry as well.
+
+Create checks the declaration and seed with the source's schema and hashing rules
+before writing. If SpiralDB refuses the seed or stores a schema that differs from
+the declaration, Orcapod tries to drop the table it just created and raises the
+original error. If the table may remain after a failure, the error identifies its
+address and includes the table ID when available. If the create response was lost,
+an administrator should check the address in SpiralDB and drop the table by its
+verified ID only after confirming the failed request created it. For a failure
+after the create response, an administrator should verify whether the seed rows and
+schema record committed. If the schema registry is incomplete, restore it with a valid
+completion marker. If the seed rows committed without a schema record, add the
+declared Arrow schema for that table ID before opening the table again.
+
+Write through a source with the primary key as its record ID and without `where`,
+`limit`, or `asof`. Both the writer and any
+other readers keep reading their pinned versions until `check_for_new_data()`
+advances them. A job calls that check before running.
+
 #### Reading a Spiral table
 
 Building a `SpiralDBTableSource` reads no rows. It reads the table's schema, key columns and
