@@ -23,7 +23,10 @@ from orcapod.core.identity_chains import graph_hash
 from orcapod.core.nodes import JobNode
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
-from orcapod.core.nodes.source_node import SourceJobNode, prospective_source_bindings
+from orcapod.core.nodes.source_node import (
+    SourceJobNode,
+    prospective_source_bindings,
+)
 from orcapod.core.nodes.staleness import RunHoldingNode
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.derived_source import DerivedSource
@@ -57,6 +60,7 @@ from orcapod.pipeline.node_run import (
     record_committed_runs,
 )
 from orcapod.pipeline.observer_losses import RunLosses
+from orcapod.pipeline.pod_invocation import OperatorInvocation
 from orcapod.pipeline.restrictions import (
     refuse_restricted_operator_caches,
     refuse_restriction_conflicts,
@@ -329,6 +333,12 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._unresolved_sources: dict[str, dict[str, Any]] = {}
         self._rebound_source_keys: set[str] = set()
         self._sources_as_captured: dict[str, cp.StreamProtocol | None] = {}
+        # A saved but unavailable source can establish its original binding once.
+        self._unrestored_sources: dict[str, dict[str, Any]] = {}
+        self._saved_direct_source_slots: set[str] = set()
+        self._saved_operator_invocation_labels: dict[str, str | None] = {}
+        # Record the capture keys of rebuilt operator nodes as they are recompiled.
+        self._restored_step_keys: dict[int, str] = {}
         self._has_run: bool = False
         # True only while the last run started has finished and committed its writes:
         # what the database then holds for each node is what that run left (ITL-1043).
@@ -369,15 +379,17 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._has_uncompiled_invocations = True
 
     def _input_graph_key(self, upstream: cp.StreamProtocol) -> str:
-        """Reuse an active slot's recorded key when capturing from that slot."""
+        """Reuse the recorded key of a compiled slot or restored operator."""
+        if (key := self._restored_step_keys.get(id(upstream))) is not None:
+            return key
         if isinstance(upstream, SourceJobNode):
             for key, slot in self._persistent_node_map.items():
                 if slot is upstream:
                     return self._capture_key(key)
         return super()._input_graph_key(upstream)
 
-    def _validate_capture_sources(self, streams: Iterable[cp.StreamProtocol]) -> None:
-        """Require original bindings and refuse captures that can detach a slot."""
+    def _require_original_bindings(self) -> None:
+        """Refuse additional recording after a change to the captured bindings."""
         # ITL-1559: refuse additive capture until the relationship between captured
         # objects and slots is defined. Check at recording so a bind inside an
         # open capture context cannot bypass the rule.
@@ -397,6 +409,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 f"{names}. Bind them back to their original objects or build a new "
                 "job (ITL-1559)."
             )
+
+    def _validate_capture_sources(self, streams: Iterable[cp.StreamProtocol]) -> None:
+        """Require original bindings and refuse captures that can detach a slot."""
+        self._require_original_bindings()
         # ITL-1559 stopgap: SourceJobNode has a mutable bound_source even when
         # unbound. SourceNode only declares a name and schemas.
         # A prebuilt stream can retain an own slot after compile replaces it.
@@ -418,7 +434,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             ):
                 # The stored origin ends the live capture walk. Its metadata
                 # still follows bindings, which must be valid for the new slot.
-                raise binding_dependency_error(dependency, stream.source_name)
+                raise binding_dependency_error(
+                    dependency, stream.default_slot_name or stream.source_name
+                )
             if isinstance(stream, SourceJobNode):
                 if id(stream) not in own_nodes:
                     raise InconsistentSourceError(
@@ -437,6 +455,102 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             ):
                 prebuilt = True
             pending.extend((upstream, prebuilt) for upstream in streams_beneath(stream))
+
+        if self._loaded and not self._invocation_lut:
+            self._restore_operator_recording()
+
+    def _restore_operator_recording(self) -> None:
+        """Restore the saved graph's inputs so new steps can use its operators."""
+        if self._unrestored_sources:
+            names = ", ".join(repr(name) for name in sorted(self._unrestored_sources))
+            raise InconsistentSourceError(
+                f"Cannot extend the loaded job until its saved source bindings are "
+                f"restored for {names}. Use job.bind(sources=...) with the saved sources."
+            )
+
+        saved_nodes = self._capture_keyed(self._persistent_node_map)
+        keys = {id(node): key for key, node in saved_nodes.items()}
+        invocations: dict[str, OperatorInvocation] = {}
+        input_keys: dict[str, tuple[str, ...]] = {}
+        slots: dict[str, SourceJobNode] = {}
+        saved_inputs = self.compiled_pipeline._loaded_input_keys  # pyright: ignore[reportPrivateUsage]  # the loader retains saved argument order
+        for key, node in saved_nodes.items():
+            if isinstance(node, SourceJobNode):
+                slots[key] = node
+            elif (
+                isinstance(node, OperatorJobNode)
+                and node.producer is not None
+                and node.upstreams
+                and all(id(upstream) in keys for upstream in node.upstreams)
+            ):
+                upstream_keys = tuple(keys[id(upstream)] for upstream in node.upstreams)
+                if upstream_keys != tuple(
+                    saved_inputs.get(key) or self._hash_graph.predecessors(key)
+                ):
+                    continue
+                invocations[key] = OperatorInvocation(
+                    node.producer,
+                    node.upstreams,
+                    self._saved_operator_invocation_labels.get(node.label, node.label),
+                )
+                input_keys[key] = upstream_keys
+
+        if slots.keys() | invocations.keys() != self._hash_graph.nodes.keys():
+            raise InconsistentSourceError(
+                "Only a loaded job with a fully restored operator graph can be "
+                "extended. Use a function node's as_source() to read its stored "
+                "results in a new job."
+            )
+
+        from networkx import relabel_nodes
+
+        capture_keys = {
+            key: graph_hash(invocation).to_string()
+            for key, invocation in invocations.items()
+        }
+        leaves = []
+        for key, slot in slots.items():
+            source = slot.bound_source
+            # A matching name and schema can also come from a declared slot.
+            if (
+                isinstance(source, RootSource)
+                and slot.name in self._saved_direct_source_slots
+            ):
+                capture_key = graph_hash(source).to_string()
+                leaf_stream = source
+            else:
+                capture_key = key
+                declaration = slot.as_node()
+                if source is not None:
+                    declaration._declared_from = self._origin_ref(source, capture_key)  # pyright: ignore[reportPrivateUsage]  # retain the saved declaration's origin
+                leaf_stream = declaration
+            capture_keys[key] = capture_key
+            leaves.append(self._describe_capture_leaf(leaf_stream, capture_key))
+
+        self._require_one_node_per_graph_key(saved_nodes, capture_keys)
+        graph_keys = {
+            capture_key: self._compiled_key(saved_key)
+            for saved_key, capture_key in capture_keys.items()
+        }
+        self._hash_graph = relabel_nodes(self._hash_graph, capture_keys)
+        self._graph_key_of = graph_keys
+        self._capture_key_of = {graph: capture for capture, graph in graph_keys.items()}
+        self._commit_capture_leaves(leaves, ())
+        self._source_streams.update(
+            (capture_keys[key], slot) for key, slot in slots.items()
+        )
+        self._invocation_lut.update(
+            (capture_keys[key], invocation) for key, invocation in invocations.items()
+        )
+        self._invocation_input_keys.update(
+            (capture_keys[key], tuple(capture_keys[upstream] for upstream in upstreams))
+            for key, upstreams in input_keys.items()
+        )
+        self._restored_step_keys = {
+            identity: capture_keys[key]
+            for identity, key in keys.items()
+            if key in invocations
+        }
 
     def _source_uses(self, extra: PodInvocation | None = None) -> Iterator[SourceUse]:
         """Validate actual graph leaves after a binding replaces a captured input."""
@@ -477,6 +591,35 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             raise binding_dependency_error(dependency, name)
         return self.source_node_class.from_stream(stream)
 
+    def _operator_node_from_recording(
+        self, key: str, invocation: PodInvocation, inputs: tuple[cp.StreamProtocol, ...]
+    ) -> OperatorJobNode:
+        """Restore the table scope and cache mode of an existing operator."""
+        previous = self._persistent_node_map.get(self._compiled_key(key))
+        if (
+            isinstance(previous, OperatorJobNode)
+            and id(previous) in self._restored_step_keys
+        ):
+            node = self.operator_node_class(
+                operator=invocation.pod,
+                input_streams=inputs,
+                label=invocation.label,
+                table_scope=previous._table_scope,
+            )
+            node._cache_mode = previous.cache_mode  # pyright: ignore[reportPrivateUsage]  # database attachment follows compilation
+            return node
+        return super()._operator_node_from_recording(key, invocation, inputs)
+
+    def _graph_keys_for(self, node_map: Mapping[str, Any]) -> dict[str, str]:
+        """Enforce node-hash uniqueness alongside restored legacy graph keys."""
+        keys = super()._graph_keys_for(node_map)
+        if self._restored_step_keys:
+            self._require_one_node_per_graph_key(
+                node_map,
+                {key: defined_node_hash(node) for key, node in node_map.items()},
+            )
+        return keys
+
     def compile(self) -> None:
         """Compile recorded invocations into a frozen DAG of job nodes.
 
@@ -503,6 +646,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self, validate_nodes: Callable[[Iterable[JobNode]], None] | None = None
     ) -> None:
         """Rebuild the graph and wire the compiled job's bindings and databases."""
+        if self._loaded and not self._has_uncompiled_invocations:
+            return
+        if self._loaded:
+            self._require_original_bindings()
+        restored_keys = set(self._restored_step_keys.values())
         previous_slots = [
             node
             for node in self._persistent_node_map.values()
@@ -534,26 +682,28 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         self._compile_nodes(check_compiled_nodes)
         self._has_uncompiled_invocations = False
+        self._restored_step_keys = {
+            id(self._persistent_node_map[self._compiled_key(key)]): key
+            for key in restored_keys
+        }
+        if self._loaded:
+            self._loaded = False
+            self._saved_run = None
+            self._has_run = False
+            self._run_id = None
 
         for slot in previous_slots:
             slot._set_binding_owner(None)  # pyright: ignore[reportPrivateUsage]  # the replaced slot no longer belongs to this job
-        previous_sources = self._sources
         self._sources = {}
         for key, node in self._persistent_node_map.items():
             if isinstance(node, RunHoldingNode):
                 node.job_name = self.name
                 node._set_pipeline_job(self)  # pyright: ignore[reportPrivateUsage]  # compiled node provenance
             if isinstance(node, SourceJobNode):
-                if not self._loaded:
-                    self._sources_as_captured.setdefault(key, node.bound_source)
+                self._sources_as_captured.setdefault(key, node.bound_source)
                 node._set_binding_owner(self)  # pyright: ignore[reportPrivateUsage]  # setters participate in this job's binding transaction
                 if node.bound_source is not None:
                     self._sources[node.name] = node.bound_source
-        if self._loaded:
-            # Loaded jobs have no recorded invocations (ITL-1560). Preserve the
-            # bindings restored from the saved job when recompiling.
-            self._sources.update(previous_sources)
-
         # Invalidate the lazy compiled_pipeline cache.
         self._compiled_pipeline = None
 
@@ -906,7 +1056,19 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         """Commit validated slot replacements and invalidate dependent predictions."""
         if not prepared:
             return
+        from orcapod.pipeline.serialization import matches_saved_source_binding
+
         keys = {id(node): key for key, node in self._persistent_node_map.items()}
+        restored = [
+            (slot, source)
+            for slot, source, _ in prepared
+            if isinstance(source, RootSource)
+            and (saved := self._unrestored_sources.get(slot.name)) is not None
+            and matches_saved_source_binding(source, saved)
+        ]
+        for slot, source in restored:
+            self._sources_as_captured[keys[id(slot)]] = source
+            del self._unrestored_sources[slot.name]
         for slot, source, form in prepared:
             slot._apply_binding(source, form)  # pyright: ignore[reportPrivateUsage]  # install the validated row form
             slot._update_modified_time()  # pyright: ignore[reportPrivateUsage]  # the job owns the slot's binding
@@ -2285,6 +2447,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 self._unresolved_result_database, block="bindings.result_database"
             )
 
+        recording = self._operator_recording_config()
         output: dict[str, Any] = {
             "orcapod_pipeline_job_version": PIPELINE_JOB_FORMAT_VERSION,
             "orcapod_version": orcapod.__version__,
@@ -2295,9 +2458,40 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 "database": database_block,
                 "result_database": result_database_block,
             },
+            **({"recording": recording} if recording else {}),
         }
 
         return _json.dumps(output, indent=2)
+
+    def _operator_recording_config(self) -> dict[str, Any]:
+        """Save capture information used to extend a restored operator-only job."""
+        if self._loaded:
+            direct_slots = self._saved_direct_source_slots
+            invocation_labels = self._saved_operator_invocation_labels
+        else:
+            direct_slots = set()
+            invocation_labels = {}
+            for key, node in self._persistent_node_map.items():
+                capture_key = self._capture_key(key)
+                if isinstance(node, SourceJobNode):
+                    if any(
+                        leaf.root and not leaf.declared
+                        for leaf in self._capture_leaves.get(capture_key, ())
+                    ):
+                        direct_slots.add(node.name)
+                elif isinstance(node, OperatorJobNode):
+                    invocation = self._invocation_lut.get(capture_key)
+                    if invocation is not None and invocation.label != node.label:
+                        invocation_labels[node.label] = invocation.label
+                else:
+                    return {}
+
+        recording: dict[str, Any] = {}
+        if direct_slots:
+            recording["direct_source_slots"] = sorted(direct_slots)
+        if invocation_labels:
+            recording["operator_invocation_labels"] = invocation_labels
+        return recording
 
     def _run_record(self) -> dict[str, Any]:
         """Return the run metadata to write to a job file."""
@@ -2404,6 +2598,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         ``get_all_records()``. Operators store outputs only when caching is enabled;
         the stored view of a loaded operator whose run's rows cannot be named raises
         ``RuntimeError``.
+
+        To extend a loaded operator-only graph, restore unavailable source bindings
+        with their saved sources and record new steps inside ``with job:``.
 
         The embedded ``Pipeline`` blueprint is always restored. Sources whose data
         lives in files (CSV, Delta) are rebuilt from the saved config. In-memory
@@ -2855,6 +3052,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         job._sources = dict(sources)
         job._unresolved_sources = unresolved_sources
+        recording = data.get("recording", {})
+        job._saved_direct_source_slots = set(recording.get("direct_source_slots", ()))
+        job._saved_operator_invocation_labels = recording.get(
+            "operator_invocation_labels", {}
+        )
 
         # Extract the live (data-inclusive) content hashes saved at run time.
         # These are keyed by node label and used below to override the blueprint
@@ -2993,6 +3195,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # Stored views read the persistent nodes directly. Check for shadowed
         # steps if a load-only run builds an execution graph to fill live views.
         job._publish_graph_keys(pipeline._graph_key_of)  # pyright: ignore[reportPrivateUsage]  # the loaded pipeline's graph keys
+        for key, node in job._persistent_node_map.items():
+            if isinstance(node, SourceJobNode):
+                job._sources_as_captured[key] = node.bound_source
+                if (config := unresolved_sources.get(node.name)) is not None:
+                    job._unrestored_sources[node.name] = config
         for node in job._persistent_node_map.values():
             if isinstance(node, RunHoldingNode):
                 node.job_name = job.name
