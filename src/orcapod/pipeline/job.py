@@ -2799,7 +2799,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         path = getattr(stream, "name", "published job")
         data = _json.load(stream)
         published = repository_database is not None
-        reader_view = read_only or published
+        # Only a read-only view is a reader view: a full repository load rebuilds
+        # and runs the job as a file load does (ITL-2069). Every repository load
+        # and every read-only view connects with the reader's own credentials.
+        reader_view = read_only
+        reader_credentials_only = read_only or published
 
         try:
             require_current_format(
@@ -2913,8 +2917,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 # Slots with equal saved configs share a rebuild. Storage credentials
                 # are outside source identity: two live objects that differ only in
                 # credentials already need distinct source IDs to be saved together.
-                if reader_view:
-                    # A reader view connects only with the reader's own credentials.
+                if reader_credentials_only:
+                    # Connect only with the reader's own credentials.
                     refuse_saved_credentials(config)
                 config_key = _json.dumps(config, sort_keys=True)
                 if config_key not in sources_by_config:
@@ -3303,7 +3307,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     job_content_hash=node_job_content_hashes.get(bp_node.label),
                     expected_row_count=expected_rows.get(bp_node.label),
                     restore_cache_path=read_only and not published,
-                    excluded_from_publication=published,
+                    excluded_from_publication=read_only and published,
                 )
                 job._persistent_node_map[node_hash] = ojn
 
