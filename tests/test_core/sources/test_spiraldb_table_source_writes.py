@@ -61,6 +61,16 @@ _SECOND = ("base", 1, 3.0, None, [3])
 _THIRD = ("new", 1, 2.0, b"new", None)
 
 
+class _InterruptWithBrokenAddNote(KeyboardInterrupt):
+    def add_note(self, note: str) -> None:
+        raise RuntimeError("cannot add note")
+
+
+class _StoreErrorWithBrokenAddNote(fake.SpiralError):
+    def add_note(self, note: str) -> None:
+        raise RuntimeError("cannot add note")
+
+
 def _create(
     rows: pa.Table | None = None,
     *,
@@ -395,11 +405,12 @@ def test_create_reports_unknown_table_id_after_lost_response(
     assert "verify" in note and "drop" in note
 
 
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, _InterruptWithBrokenAddNote])
 def test_create_rolls_back_after_interrupted_seed_append(
-    spiral: None, monkeypatch: pytest.MonkeyPatch
+    spiral: None, monkeypatch: pytest.MonkeyPatch, interrupt: type[KeyboardInterrupt]
 ):
     append = fake.FakeKeyedTable.append
-    interrupted = KeyboardInterrupt("seed append interrupted")
+    interrupted = interrupt("seed append interrupted")
     created_ids: list[str] = []
 
     def commit_then_interrupt(
@@ -465,6 +476,70 @@ def test_create_reports_failed_rollback_without_dropping_a_replacement(
     assert ("no longer identifies" if replaced else "drop refused by store") in note
 
 
+@pytest.mark.parametrize("seed_type", [fake.SpiralError, KeyboardInterrupt])
+def test_create_preserves_the_first_interrupt_when_rollback_is_interrupted(
+    spiral: None, monkeypatch: pytest.MonkeyPatch, seed_type: type[BaseException]
+):
+    seed_error = seed_type("seed append failed")
+    rollback_error = KeyboardInterrupt("rollback interrupted")
+    drops: list[str] = []
+
+    def refuse_seed(table: fake.FakeKeyedTable, rows: pa.Table) -> fake.FakeKeyedTable:
+        raise seed_error
+
+    def interrupt_drop(url: str, token: str) -> None:
+        drops.append(url)
+        raise rollback_error
+
+    monkeypatch.setattr(fake.FakeKeyedTable, "append", refuse_seed)
+    monkeypatch.setattr(keyed, "_http_drop_keyed_table", interrupt_drop)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        _create()
+
+    if isinstance(seed_error, Exception):
+        assert caught.value is rollback_error
+        assert caught.value.__context__ is seed_error
+    else:
+        assert caught.value is seed_error
+        assert "rollback interrupted" in " ".join(caught.value.__notes__)
+    (drop_url,) = drops
+    held = fake.ExternalProject(_PROJECT).table(f"default.{_NAME}")
+    assert drop_url.endswith(f"/{held.table_id}")
+    note = " ".join(caught.value.__notes__)
+    assert f"{_PROJECT}/default/{_NAME}" in note
+    assert held.table_id in note
+
+
+def test_create_preserves_seed_interrupt_when_rollback_error_cannot_be_printed(
+    spiral: None, monkeypatch: pytest.MonkeyPatch
+):
+    class UnprintableRollbackError(fake.SpiralError):
+        def __str__(self) -> str:
+            raise ValueError("cannot format rollback error")
+
+    interrupted = _InterruptWithBrokenAddNote("seed append interrupted")
+
+    def interrupt_seed(
+        table: fake.FakeKeyedTable, rows: pa.Table
+    ) -> fake.FakeKeyedTable:
+        raise interrupted
+
+    def refuse_drop(url: str, token: str) -> None:
+        raise UnprintableRollbackError()
+
+    monkeypatch.setattr(fake.FakeKeyedTable, "append", interrupt_seed)
+    monkeypatch.setattr(keyed, "_http_drop_keyed_table", refuse_drop)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        _create()
+
+    assert caught.value is interrupted
+    held = fake.ExternalProject(_PROJECT).table(f"default.{_NAME}")
+    note = " ".join(interrupted.__notes__)
+    assert f"{_PROJECT}/default/{_NAME}" in note
+    assert held.table_id in note
+    assert "Rollback failed: <exception text unavailable>" in note
+
+
 def test_create_is_exclusive_and_keeps_other_schema_records(spiral: None):
     with _create() as source, _create(name="another_grid") as other:
         assert source.as_table().schema.field("weight").metadata == {b"unit": b"ratio"}
@@ -477,11 +552,14 @@ def test_create_is_exclusive_and_keeps_other_schema_records(spiral: None):
             assert reopened.as_table().schema.field("weight").nullable is False
 
 
+@pytest.mark.parametrize(
+    "store_error", [fake.SpiralError, _StoreErrorWithBrokenAddNote]
+)
 def test_failed_registry_bootstrap_names_the_table_and_blocks_adoption(
-    spiral: None, monkeypatch: pytest.MonkeyPatch
+    spiral: None, monkeypatch: pytest.MonkeyPatch, store_error: type[fake.SpiralError]
 ):
     append = fake.FakeKeyedTable.append
-    denied = fake.SpiralError("registry append refused by store")
+    denied = store_error("registry append refused by store")
 
     def write(table: fake.FakeKeyedTable, rows: pa.Table) -> fake.FakeKeyedTable:
         if "rows_digest" in rows.column_names:
@@ -504,11 +582,25 @@ def test_failed_registry_bootstrap_names_the_table_and_blocks_adoption(
         project.table("default.later_grid")
 
 
+@pytest.mark.parametrize(
+    ("interrupt", "invalid_notes"),
+    [
+        pytest.param(KeyboardInterrupt, False, id="standard"),
+        pytest.param(_InterruptWithBrokenAddNote, False, id="overridden-add-note"),
+        pytest.param(KeyboardInterrupt, True, id="unwritable-notes"),
+    ],
+)
 def test_create_preserves_table_after_interrupted_registry_publication(
-    spiral: None, monkeypatch: pytest.MonkeyPatch
+    spiral: None,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    interrupt: type[KeyboardInterrupt],
+    invalid_notes: bool,
 ):
     append = fake.FakeKeyedTable.append
-    interrupted = KeyboardInterrupt("schema publication interrupted")
+    interrupted = interrupt("schema publication interrupted")
+    if invalid_notes:
+        monkeypatch.setattr(interrupted, "__notes__", None, raising=False)
 
     def commit_then_interrupt(
         table: fake.FakeKeyedTable, rows: pa.Table
@@ -519,14 +611,12 @@ def test_create_preserves_table_after_interrupted_registry_publication(
         return written
 
     monkeypatch.setattr(fake.FakeKeyedTable, "append", commit_then_interrupt)
-    with pytest.raises(
-        KeyboardInterrupt, match="schema publication interrupted"
-    ) as caught:
+    with pytest.raises(KeyboardInterrupt) as caught:
         _create()
 
     assert caught.value is interrupted
     with _read() as seeded:
-        note = " ".join(interrupted.__notes__)
+        note = caplog.text if invalid_notes else " ".join(interrupted.__notes__)
         assert f"{_PROJECT}/default/{_NAME}" in note
         assert seeded.table_id in note
         assert "verify which writes committed" in note

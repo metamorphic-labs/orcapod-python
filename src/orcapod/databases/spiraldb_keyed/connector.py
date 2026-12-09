@@ -162,6 +162,17 @@ class SpiralDBTableNotFoundError(ValueError):
     """An exact table lookup found no matching table."""
 
 
+def _add_note_best_effort(exc: BaseException, note: str) -> None:
+    """Record error details without letting annotation or logging mask the error."""
+    try:
+        BaseException.add_note(exc, note)
+    except BaseException:
+        try:
+            logger.warning("%s", note)
+        except BaseException:
+            pass
+
+
 @contextmanager
 def _service_call(doing: str, health: _Health | None = None) -> Iterator[None]:
     """Note on a failing SDK call what Orcapod was doing: SpiralDB's errors often hold a
@@ -177,7 +188,7 @@ def _service_call(doing: str, health: _Health | None = None) -> Iterator[None]:
     except Exception as exc:
         # The SDK's own error class is not named here: it may not be installed.
         if not isinstance(exc, (TableSchemaError, NullInNonNullableColumnError)):
-            exc.add_note(f"SpiralDB: could not {doing}")
+            _add_note_best_effort(exc, f"SpiralDB: could not {doing}")
             if health is not None:
                 health.failed = True
         raise
@@ -839,11 +850,12 @@ def note_source_create_recovery(
     exc: BaseException, address: str, table_id: str
 ) -> None:
     """Identify the created table and explain how to recover an interrupted create."""
-    exc.add_note(
+    _add_note_best_effort(
+        exc,
         f"SpiralDB created {address} with table ID {table_id}. "
         "An administrator must verify which writes committed and restore a "
         "complete schema registry, including the declaration if the first rows "
-        "were committed, before retrying."
+        "were committed, before retrying.",
     )
 
 
@@ -2013,6 +2025,7 @@ class SpiralDBKeyedConnector:
                 )
             raise
         table_id = str(table.resource_id)
+        address = self._qualified(table_name)
         try:
             with self._service_call("write the first rows of", table_name):
                 written = table.append(rows)
@@ -2022,12 +2035,20 @@ class SpiralDBKeyedConnector:
             try:
                 self._rollback_source_create(table_name, table_id)
             except BaseException as rollback:
-                exc.add_note(f"Rollback failed: {rollback}")
-                note_source_create_recovery(exc, self._qualified(table_name), table_id)
+                if isinstance(exc, Exception) and not isinstance(rollback, Exception):
+                    note_source_create_recovery(rollback, address, table_id)
+                    raise
+                note_source_create_recovery(exc, address, table_id)
+                try:
+                    note = f"Rollback failed: {rollback}"
+                except BaseException:
+                    note = "Rollback failed: <exception text unavailable>"
+                _add_note_best_effort(exc, note)
             else:
-                exc.add_note(
-                    f"Rolled back creation of {self._qualified(table_name)} "
-                    f"with table ID {table_id} before publishing its schema."
+                _add_note_best_effort(
+                    exc,
+                    f"Rolled back creation of {address} "
+                    f"with table ID {table_id} before publishing its schema.",
                 )
             raise
         try:
@@ -2058,7 +2079,7 @@ class SpiralDBKeyedConnector:
                     pa.Table.from_pylist(values, schema=schema_table.ROW_SCHEMA)
                 )
         except BaseException as exc:
-            note_source_create_recovery(exc, self._qualified(table_name), table_id)
+            note_source_create_recovery(exc, address, table_id)
             raise
         return table_id
 
