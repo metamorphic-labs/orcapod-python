@@ -721,7 +721,8 @@ available and otherwise keeps the recorded settings, with the same credentials
 omitted. A job loaded from a pipeline repository saves its recorded source settings
 the same way, whether or not they could be rebuilt. A read-only view, and a job loaded from a
 pipeline repository, never connects with a credential saved in a source's
-configuration (an older file can hold a PostgreSQL connection string with a password):
+configuration (an older file can hold a PostgreSQL connection string with a password, or
+a cached source's Delta storage options with a secret key):
 such a source is reported unavailable, and the reader supplies credentials from their
 own environment or provider.
 

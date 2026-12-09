@@ -413,19 +413,30 @@ class PipelineRepository:
     def list_pipelines(
         self, *, prefix: str | tuple[str, ...] = ()
     ) -> list[PipelinePublication]:
-        """Return latest publications matching a name-component prefix, sorted by name."""
+        """Return latest publications matching a name-component prefix, sorted by name.
+
+        The latest matching versions are chosen from the metadata alone; only their
+        saved jobs are then read, by record id, to list their source slots.
+        """
         leading = _name_tuple(prefix) if prefix != () else ()
-        latest: dict[tuple[str, ...], dict[str, object]] = {}
-        for row in self._publications(include_saved_job=True):
+        latest: dict[tuple[str, ...], int] = {}
+        for row in self._publications():
             name = tuple(json.loads(cast(str, row[_NAME])))
             if name[: len(leading)] != leading:
                 continue
-            existing = latest.get(name)
-            if existing is None or cast(int, row[_VERSION]) > cast(
-                int, existing[_VERSION]
-            ):
-                latest[name] = row
-        return [_publication_from_row(latest[name]) for name in sorted(latest)]
+            version = cast(int, row[_VERSION])
+            if version > latest.get(name, 0):
+                latest[name] = version
+        publications: list[PipelinePublication] = []
+        for name in sorted(latest):
+            rows = self._publication_rows(name, latest[name])
+            if rows is None or not rows.num_rows:
+                raise RuntimeError(
+                    f"Pipeline {name!r} at version {latest[name]} is listed but "
+                    "its saved job cannot be read."
+                )
+            publications.append(_publication_from_row(rows.to_pylist()[0]))
+        return publications
 
     def list_versions(self, name: str | tuple[str, ...]) -> list[PipelinePublication]:
         """Return publications for the name, sorted by version, or an empty list."""

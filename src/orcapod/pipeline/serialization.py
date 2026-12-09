@@ -592,15 +592,19 @@ class SavedCredentialError(ValueError):
 SAVED_CREDENTIAL_REASON = (
     "the saved source configuration embeds a connection credential, which a reader "
     "view never uses; supply credentials from your own environment or provider "
-    "(for PostgreSQL, PGPASSWORD, a password file or a service file)"
+    "(for PostgreSQL, PGPASSWORD, a password file or a service file; for Delta "
+    "storage, your environment's storage credentials)"
 )
 
 
 def refuse_saved_credentials(config: Any) -> None:
-    """Refuse a saved source config whose connection string carries a secret.
+    """Refuse a saved source config that carries a connection credential.
 
     Every `dsn` entry at any depth (a source's own, a connector's, a nested
-    source's) is checked with ``dsn_may_hold_secret``, before anything connects.
+    source's) is checked with ``dsn_may_hold_secret``, and every
+    `storage_options` mapping (a cached source's Delta cache database) for a
+    credential option the Delta save policy omits, before anything connects.
+    Credential-free storage options, such as a region, are kept.
 
     Args:
         config: A saved source config, or any value nested in one.
@@ -608,11 +612,14 @@ def refuse_saved_credentials(config: Any) -> None:
     Raises:
         SavedCredentialError: If a connection string holds, or may hold, a secret.
     """
+    from orcapod.databases.delta_lake_databases import storage_options_hold_secret
     from orcapod.databases.postgresql_connector import dsn_may_hold_secret
 
     if isinstance(config, dict):
         for key, value in cast("dict[str, Any]", config).items():
             if key == "dsn" and isinstance(value, str) and dsn_may_hold_secret(value):
+                raise SavedCredentialError(SAVED_CREDENTIAL_REASON)
+            if key == "storage_options" and storage_options_hold_secret(value):
                 raise SavedCredentialError(SAVED_CREDENTIAL_REASON)
             refuse_saved_credentials(value)
     elif isinstance(config, list):
