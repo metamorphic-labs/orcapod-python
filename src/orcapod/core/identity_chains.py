@@ -22,9 +22,9 @@ from orcapod.types.argument_groups import SymmetricGroup
 if TYPE_CHECKING:
     from orcapod.protocols.core_protocols import (
         ArgumentGroup,
-        PodProtocol,
         StreamProtocol,
     )
+    from orcapod.protocols.core_protocols.pod import StreamProducerProtocol
     from orcapod.protocols.hashing_protocols import (
         ContentIdentifiableProtocol,
         IdentityChainProtocol,
@@ -276,7 +276,7 @@ def structural_argument_group(
 
 
 def structural_argument_symmetry(
-    pod: PodProtocol, inputs: tuple[StreamProtocol, ...]
+    pod: StreamProducerProtocol, inputs: tuple[StreamProtocol, ...]
 ) -> ArgumentGroup:
     """Read the argument occurrences used by all three identity chains."""
     from orcapod.core.operators.static_output_pod import StaticOutputOperatorPod
@@ -287,14 +287,14 @@ def structural_argument_symmetry(
 
 
 def pipeline_argument_group(
-    pod: PodProtocol, inputs: tuple[StreamProtocol, ...]
+    pod: StreamProducerProtocol, inputs: tuple[StreamProtocol, ...]
 ) -> ArgumentGroup:
     """Keep all input occurrences in the structural preimage."""
     return structural_argument_group(inputs, structural_argument_symmetry(pod, inputs))
 
 
 def argument_occurrences(
-    pod: PodProtocol, inputs: tuple[StreamProtocol, ...]
+    pod: StreamProducerProtocol, inputs: tuple[StreamProtocol, ...]
 ) -> object:
     """Keep input object identities in their declared positional or symmetric groups."""
 
