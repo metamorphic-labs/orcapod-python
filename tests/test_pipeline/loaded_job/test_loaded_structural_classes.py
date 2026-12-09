@@ -1,11 +1,17 @@
 """Stored job results can describe structural classes without the writer's code."""
 
+import importlib
 import json
 from pathlib import Path
 import subprocess
 import sys
+from types import ModuleType, SimpleNamespace
 
+import pyarrow as pa
 import pytest
+
+from orcapod import PipelineJob
+from orcapod.core.nodes.source_node import SourceJobNode
 
 
 _SNAPSHOT = """
@@ -144,3 +150,64 @@ def test_read_only_restores_structural_columns_from_saved_schema(
             text=True,
         )
         assert json.loads(loaded.stdout.splitlines()[-1]) == expected
+
+
+def test_read_only_keeps_other_slot_schemas_when_field_module_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A missing annotation import leaves only its slot's Arrow schemas unavailable."""
+    writer = tmp_path / "writer.py"
+    writer.write_text("""
+from pathlib import Path
+import sys
+
+from numpy import int32
+
+from orcapod import PipelineJob, SourceNode, dataclass, function_pod
+from orcapod.types import Schema
+
+@dataclass
+class Measurement:
+    count: int32
+
+@function_pod(output_keys="count")
+def count(value: Measurement) -> int:
+    return int(value.count)
+
+@function_pod(output_keys="adjusted")
+def adjust(offset: int) -> int:
+    return offset + 1
+
+job = PipelineJob("measurements")
+with job:
+    tags = Schema({"id": int})
+    measurements = SourceNode("measurements", tags, Schema({"value": Measurement}))
+    reference = SourceNode("reference", tags, Schema({"offset": int}))
+    count.pod(measurements, label="count")
+    adjust.pod(reference, label="adjust")
+job.save(Path(sys.argv[1]))
+""")
+    path = tmp_path / "job.json"
+    subprocess.run([sys.executable, str(writer), str(path)], check=True)
+
+    def import_field_module(name: str) -> ModuleType:
+        if name == "numpy":
+            raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+        return importlib.import_module(name)
+
+    # Simulate a missing module for annotation resolution in this fresh reader.
+    monkeypatch.setattr(
+        "orcapod.logical_types.type_utils.importlib",
+        SimpleNamespace(import_module=import_field_module),
+    )
+    view = PipelineJob.load(path, read_only=True)
+    slots = {
+        node.label: node
+        for node in view._dag  # pyright: ignore[reportPrivateUsage]  # the view exposes stored results, not source slots
+        if isinstance(node, SourceJobNode)
+    }
+    with pytest.raises(ValueError, match="SourceNode 'measurements'.*Arrow types"):
+        _ = slots["measurements"].arrow_schemas
+    tags, data = slots["reference"].arrow_schemas
+    assert tags.equals(pa.schema([pa.field("id", pa.int64(), nullable=False)]))
+    assert data.equals(pa.schema([pa.field("offset", pa.int64(), nullable=False)]))
