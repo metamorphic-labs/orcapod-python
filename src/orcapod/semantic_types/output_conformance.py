@@ -193,7 +193,9 @@ def _screen_passes(elements: typing.Iterable[object], declared: object) -> bool:
     if members is not None:
         try:
             return set(zip(map(type, elements), elements, strict=True)) <= members
-        except TypeError:  # An unhashable element: the element walk reports it.
+        except Exception:  # Hashing an element can raise anything
+            # (TypeError for a list, ValueError for a writable memoryview, whatever a
+            # user's __hash__ raises): the element walk then reports the element.
             return False
     accepted = _screened_types(declared)
     return accepted is None or set(map(type, elements)) <= accepted

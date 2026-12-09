@@ -144,6 +144,12 @@ SCREENED = [
         ["yes", ["yes"], *_padding("yes")],
         id="unhashable-for-literal",
     ),
+    pytest.param(
+        list[Literal["a"]],
+        ["a", memoryview(bytearray(b"a"))],
+        ["a", memoryview(bytearray(b"a")), *_padding("a")],
+        id="writable-memoryview-for-literal",
+    ),
 ]
 
 
