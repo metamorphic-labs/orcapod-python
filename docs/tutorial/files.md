@@ -101,7 +101,7 @@ def run_counts():
         )
         count_spikes.pod(files, label="counts")
     job.run()
-    counts = job.nodes["counts"].as_pandas_df()
+    counts = job.counts.as_pandas_df()
     return counts.sort_values(["subject_id", "session", "probe"], ignore_index=True)
 
 
@@ -206,7 +206,7 @@ with job:
     write_summary.pod(files, label="summaries")
 job.run()
 
-summaries = job.nodes["summaries"]
+summaries = job.summaries
 print(summaries.output_schema()[1])
 # Schema({'summary': Path})
 wanted = {"subject_id": "mouse_01", "session": "s1", "probe": "imec0"}

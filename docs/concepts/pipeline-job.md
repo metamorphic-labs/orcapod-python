@@ -42,9 +42,19 @@ with job:
     compute_bmi.pod(mice(cohort_a), label="bmi")
 job.run()
 
-print(job.nodes["bmi"].as_table().sort_by("subject_id").to_pylist())
+print(job.bmi.as_table().sort_by("subject_id").to_pylist())
 # [{'subject_id': 'mouse_01', 'bmi': 1756.9444444444446}, {'subject_id': 'mouse_02', 'bmi': 2209.9999999999995}]
 ```
+
+Use `job.bmi` to reach the node labeled `bmi`. Use `job.nodes[label]` for exact-string
+lookup, including labels held in a variable, labels that cannot be written as
+Python identifiers, labels starting with `_`, and labels that collide with an
+existing attribute such as `run`. Use `sorted(job.nodes)` to list the labels.
+
+Python normalizes identifiers to NFKC when parsing dot expressions, so dot access
+can select a different saved label. For example, `job.K` looks up `K`, while
+`job.nodes["K"]` looks up the exact string `"K"`. The same rule applies to a
+read-only view and its `view.nodes[label]` mapping.
 
 The three stages:
 
@@ -151,7 +161,7 @@ with TemporaryDirectory() as directory:
     # Stored node sources
     #   'mice' (source) — no reader (source slots do not store their original data)
     #   'bmi' (function pod) — reader configured (matching rows checked on read)
-    print(view.nodes["bmi"])
+    print(view.bmi)
     # Stored results from job 'bmi' · 'bmi' (function pod)
     #   Tags (subject_id: str)
     #   Data (bmi: float)
@@ -161,7 +171,7 @@ with TemporaryDirectory() as directory:
     # ['bmi']
     print(sorted(view.unavailable))
     # ['mice']
-    print(view.nodes["bmi"].as_table().sort_by("subject_id").to_pylist())
+    print(view.bmi.as_table().sort_by("subject_id").to_pylist())
     # [{'subject_id': 'mouse_01', 'bmi': 1756.9444444444446}, {'subject_id': 'mouse_02', 'bmi': 2209.9999999999995}]
     print(view.diagram())
     # Job 'bmi': 2 nodes
@@ -173,17 +183,20 @@ In a notebook, put `view` or `view.diagram()` at the end of a cell to see the sa
 graph. Select a node to see its schema and whether a stored-result reader is
 configured. Drawing the diagram uses saved source and schema metadata. Readers
 check for matching rows when used.
-Display a stored source such as `view.nodes["bmi"]` to see its columns and the same
+Display a stored source such as `view.bmi` to see its columns and the same
 stored-row preview as `head()`. For columns with logical types, the notebook shows the
 saved schema and leaves row previews to an explicit `head()` call.
 
-`view.labels` lists every saved label. `view.nodes` holds the stored sources for
+`view.labels` lists every saved label. Use `view.bmi` for dot access or
+`view.nodes[label]` for exact-string lookup. `view.nodes` holds the stored sources for
 function nodes with a saved run key and a result database and operators with an
 existing cache. The sources preserve the identity, Arrow schemas, provenance and
 row selection of `node.as_source()` and can feed another job.
 `view.unavailable` explains excluded labels, such as source slots, functions with
-no saved run key and uncached operators. Looking up an excluded label raises
-`KeyError` with that reason. A source whose database has no matching rows raises
+no saved run key and uncached operators. Dot access to an excluded label raises
+`AttributeError` unless the label collides with an existing attribute such as
+`view.run`, which takes precedence. Looking up an excluded label in `view.nodes`
+raises `KeyError` with the reason. A source whose database has no matching rows raises
 `RuntimeError` when read.
 Pass the original database instance for in-memory results and supply connector
 databases explicitly. A saved Delta database can be reopened from its configuration.
@@ -244,7 +257,7 @@ for study_name in ["study_1", "study_2"]:
     with study:
         shared_bmi.pod(mice(cohort_a), label="bmi")
     study.run()
-    print(study_name, study.nodes["bmi"].as_table().num_rows, len(shared_calls))
+    print(study_name, study.bmi.as_table().num_rows, len(shared_calls))
 # study_1 2 2
 # study_2 2 2
 
@@ -405,7 +418,7 @@ with job:
     compute_bmi.pod(mice(cohort_a), label="bmi")
 job.run()
 
-print(job.nodes["bmi"].as_table().num_rows, len(calls))
+print(job.bmi.as_table().num_rows, len(calls))
 # 3 1
 ```
 
@@ -461,7 +474,7 @@ job_b = PipelineJob.from_pipeline(pipeline, database=database, sources={"mice": 
 job_a.run()
 job_b.run()
 
-print(job_a.nodes["bmi"].as_table().num_rows, job_b.nodes["bmi"].as_table().num_rows)
+print(job_a.bmi.as_table().num_rows, job_b.bmi.as_table().num_rows)
 # 3 1
 ```
 
@@ -493,7 +506,7 @@ also checks its bindings when read before its first run.
 from orcapod.errors import SourceSpecMismatchError
 from orcapod.operators import SelectDataColumns
 
-projection = SelectDataColumns(["weight", "height"])(job_b.nodes["mice"])
+projection = SelectDataColumns(["weight", "height"])(job_b.mice)
 try:
     job_a.bind(sources={"mice": projection})
 except SourceSpecMismatchError as error:
@@ -514,7 +527,7 @@ job_c.bind(sources={"mice": mice(cohort_b)})
 print(job_c.unbound_sources)
 # []
 job_c.run()
-print(job_c.nodes["bmi"].as_table().num_rows)
+print(job_c.bmi.as_table().num_rows)
 # 1
 ```
 
@@ -537,13 +550,13 @@ hash are refused, never told apart. A step's inputs are fixed while a live pipel
 holds it as a captured input, or as an upstream of one: setting its `upstreams` to other
 streams raises `InconsistentSourceError` (following such a change is ITL-1847); build a new
 step for the new inputs. The setter of a pipeline's or job's own compiled step
-(`job.nodes[label].upstreams`) still works as before. The same rule holds wherever nodes reach a compiled graph: adding to `job.dag` a node
+(`job.bmi.upstreams`, for example) still works as before. The same rule holds wherever nodes reach a compiled graph: adding to `job.dag` a node
 whose node hash another of its nodes holds, `job.as_pipeline()` of a job whose steps would
 give two nodes one node hash, and loading a saved file in which two distinct nodes share one
 node hash all raise `InconsistentSourceError`.
 
 The compiled graph is `job.dag` (or `pipeline.dag`), a `CompiledDAG`, which is an `OrcaDAG`;
-`job.dag.nodes()` is a `CompiledNodeView`. `job.nodes[label]` gives a node by its label. A
+`job.dag.nodes()` is a `CompiledNodeView`. `job.bmi` gives the node labeled `bmi`. A
 pipeline or job has no `graph` attribute. `node in job.dag` answers for the
 DAG's own nodes; for any other node, stream or invocation object it raises
 `UndefinedGraphMembershipError`, since membership of a node object is not defined yet
@@ -689,9 +702,9 @@ previews.
 job_a.save("bmi_job.json")
 
 loaded = PipelineJob.load("bmi_job.json", database=database)
-print(loaded.nodes["bmi"].as_table().num_rows)  # not run in this process: empty
+print(loaded.bmi.as_table().num_rows)  # not run in this process: empty
 # 0
-print(loaded.nodes["bmi"].get_all_records().num_rows)
+print(loaded.bmi.get_all_records().num_rows)
 # 4
 ```
 
@@ -711,7 +724,7 @@ function modules and database bindings you trust.
 ```python
 loaded.bind(sources={"mice": mice(cohort_a)})
 summary = loaded.run(load_only=True)
-print(loaded.nodes["bmi"].as_table().num_rows, summary.nodes["bmi"].not_stored)
+print(loaded.bmi.as_table().num_rows, summary.nodes["bmi"].not_stored)
 # 3 0
 ```
 
@@ -772,12 +785,12 @@ print([(entry.name, entry.version) for entry in entries])
 # [(('examples', 'daily'), 1)]
 
 published_job = reader.load(publication.name, ver=publication.version, database=database)
-rows = published_job.nodes["bmi"].as_source().as_table().sort_by("subject_id")
+rows = published_job.bmi.as_source().as_table().sort_by("subject_id")
 print(rows["subject_id"].to_pylist())
 # ['mouse_02', 'mouse_03', 'mouse_11']
 
 published_sources = reader.load(publication.name, read_only=True, database=database)
-rows = published_sources.nodes["bmi"].as_table().sort_by("subject_id")
+rows = published_sources.bmi.as_table().sort_by("subject_id")
 print(rows["subject_id"].to_pylist())
 # ['mouse_02', 'mouse_03', 'mouse_11']
 ```

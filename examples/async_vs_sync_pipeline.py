@@ -127,8 +127,8 @@ def run_case(label: str, use_async_fn: bool, use_async_orchestrator: bool) -> fl
         job.run()
     elapsed = time.perf_counter() - t0
 
-    a = job.nodes["branch_a"].get_all_records()
-    b = job.nodes["branch_b"].get_all_records()
+    a = job.branch_a.get_all_records()
+    b = job.branch_b.get_all_records()
     assert a is not None and b is not None
     total_rows = a.num_rows + b.num_rows
     print(f"  {label:44s} {elapsed:5.2f}s  ({total_rows} rows)")
