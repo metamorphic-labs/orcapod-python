@@ -1049,13 +1049,17 @@ async def test_restored_other_context_warning_names_slot(
     locator = upstream.double.as_source().to_config()["stored_node"]
     database = locator["database"]
     descriptor = locator["node"]
-    table_path = next(
-        path
-        for path in Path(database["root_uri"])
-        .joinpath(*database["base_path"])
-        .rglob("_delta_log")
-        if descriptor["node_uri"][-1] in path.parts and "_result" not in path.parts
-    ).parent
+    # The restored node's own pipeline table, matched by its whole node uri: the
+    # uri's last component (the function type) is shared by every function
+    # node's table, and the filesystem lists them in no set order.
+    base = Path(database["root_uri"]).joinpath(*database["base_path"])
+    node_uri = tuple(descriptor["node_uri"])
+    (table_path,) = (
+        path.parent
+        for path in base.rglob("_delta_log")
+        if path.parent.relative_to(base).parts[: len(node_uri)] == node_uri
+        and "_result" not in path.parts
+    )
     records = DeltaTable(str(table_path)).to_pyarrow_table().slice(0, 1)
     index = records.schema.get_field_index(constants.DATA_CONTEXT_COL)
     field = records.schema.field(index)
