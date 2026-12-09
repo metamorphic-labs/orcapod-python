@@ -3124,6 +3124,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             store_config = bindings.get("database")
             if store_config:
                 try:
+                    if reader_credentials_only:
+                        # A reader connects with their own credentials only.
+                        refuse_saved_credentials(store_config)
                     effective_database = resolve_database_from_config(
                         store_config, create_base_path=False
                     )
@@ -3167,6 +3170,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 )
             elif result_config:
                 try:
+                    if reader_credentials_only:
+                        refuse_saved_credentials(result_config)
                     effective_result_database = resolve_database_from_config(
                         result_config, create_base_path=False
                     )
