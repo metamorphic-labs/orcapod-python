@@ -1289,6 +1289,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         import networkx as nx
 
+        from orcapod.pipeline.serialization import LoadStatus
+
         for h in nx.ancestors(self._hash_graph, target_hash) | {target_hash}:
             node = self._persistent_node_map.get(self._compiled_key(h))
             if node is None:
@@ -1296,8 +1298,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             if isinstance(node, SourceJobNode) and node.bound_source is None:
                 return False
             if (
-                isinstance(node, (FunctionJobNode, OperatorJobNode))
+                isinstance(node, (FunctionJobNode, OperatorJobNode, SideEffectJobNode))
                 and node.producer is None
+            ):
+                return False
+            if (
+                isinstance(node, (FunctionJobNode, OperatorJobNode))
+                and node.load_status == LoadStatus.UNAVAILABLE
             ):
                 return False
         return True

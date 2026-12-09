@@ -1156,8 +1156,10 @@ print(loaded.nodes["bmi"].as_source().as_table().sort_by("subject_id").to_pandas
 ```
 
 The nodes of a loaded job start empty. Each node's stored view, `node.as_source()`,
-reads what the database holds. A full load imports the functions named in the saved file
-and rebuilds their pods. `loaded.run()`, `loaded.run_async()`, and `node.run()` reuse stored
+reads what the database holds. A full load imports each function using its saved Python
+callable reference and rebuilds its pod with the saved logical name. A file without
+that reference loads the function read-only. `loaded.run()`, `loaded.run_async()`, and
+`node.run()` reuse stored
 results and compute missing results where the code is available. A function that cannot be
 restored issues a `FunctionRestorationWarning` and loads read-only. A full run raises when
 that node has an input with no stored result. If the inputs only become known after other
@@ -1181,10 +1183,11 @@ print(loaded.nodes["bmi"].as_table().num_rows, summary.nodes["bmi"].not_stored)
 # 3 0
 ```
 
-**Known limitation (ITL-2076).** Loading uses the saved version and output keys with the
-installed function body and annotations. If the function changed since saving, its rebuilt
-identity can differ from both declarations, and a cache miss runs the installed code. Keep
-published functions stable to reproduce their behavior.
+**Known limitation (ITL-2076).** Loading uses the saved version, output keys, and explicit
+schema overrides with the installed function body and remaining annotations. If the
+function changed since saving, its rebuilt identity can differ from both declarations,
+and a cache miss runs the installed code. Keep published functions stable to reproduce
+their behavior.
 
 The database is the source of truth: a loaded job's stored views show what the database holds for
 it. The job file names each run's rows by the content hash the run stored them under, so a
