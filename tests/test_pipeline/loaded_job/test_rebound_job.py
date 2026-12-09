@@ -19,6 +19,18 @@ def increment(value: int, step: int, offset: int = 0) -> int:
     return value + step + offset
 
 
+@function_pod(output_keys="doubled")
+def double_value(value: int) -> int:
+    """Double the selected value."""
+    return 2 * value
+
+
+@function_pod(output_keys="doubled")
+def double_result(result: int) -> int:
+    """Double the incremented result."""
+    return 2 * result
+
+
 def _source(root: Path, name: str, value: int, *, reverse: bool = False) -> CSVSource:
     path = root / f"{name}.csv"
     columns = {"id": "0", "group": "0", "value": str(value), "step": "1", "offset": "0"}
@@ -28,6 +40,104 @@ def _source(root: Path, name: str, value: int, *, reverse: bool = False) -> CSVS
     return CSVSource(
         path, source_id=name, tag_columns=["id", "group"], tag_only_columns=True
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("origin_kind", ["function", "operator"])
+async def test_committed_run_invalidates_downstream_stored_source_identity(
+    tmp_path: Path, asynchronous: bool, origin_kind: str
+) -> None:
+    database = DeltaTableDatabase(tmp_path / "store")
+    initial = _source(tmp_path, "input", 1)
+    replacement = _source(tmp_path, "replacement", 5, reverse=True)
+    path = tmp_path / "saved.json"
+    with PipelineJob("parent", database=database) as original:
+        if origin_kind == "function":
+            increment.pod(initial, label="origin")
+        else:
+            SelectDataColumns(["value", "step"])(initial, label="origin")
+    cache = database.at("parent")
+    if origin_kind == "operator":
+        original.nodes["origin"].attach_databases(cache, cache_mode=CacheMode.LOG)
+    original.run()
+    original.save(path)
+
+    parent = PipelineJob.load(path, database=database)
+    origin = parent.nodes["origin"]
+    if origin_kind == "operator":
+        origin.attach_databases(cache, cache_mode=CacheMode.LOG)
+    source = origin.as_source()
+    double = double_result if origin_kind == "function" else double_value
+    with PipelineJob("child", database=database) as child:
+        double.pod(source, label="double")
+
+    node = child.nodes["double"]
+    parent.bind(sources={"input": replacement})
+    previous_hash = node.content_hash()
+    previous_source_id = source.source_id
+    if asynchronous:
+        await child.run_async()
+    else:
+        child.run()
+    assert node.as_source().as_table()["doubled"].to_pylist() == [
+        4 if origin_kind == "function" else 2
+    ]
+
+    if asynchronous:
+        await parent.run_async()
+        await child.run_async()
+    else:
+        parent.run()
+        child.run()
+    with PipelineJob("child", database=database) as fresh:
+        double.pod(source, label="double")
+
+    assert source.source_id != previous_source_id
+    expected = [12 if origin_kind == "function" else 10]
+    assert node.as_table()["doubled"].to_pylist() == expected
+    assert node.content_hash() == fresh.nodes["double"].content_hash() != previous_hash
+    assert node.as_source().as_table()["doubled"].to_pylist() == expected
+    assert (
+        fresh.nodes["double"].as_source().as_table()["doubled"].to_pylist() == expected
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_rebound_function_load_only_uses_current_binding(
+    tmp_path: Path, asynchronous: bool
+) -> None:
+    database = DeltaTableDatabase(tmp_path / "store")
+    path = tmp_path / "saved.json"
+    initial = _source(tmp_path, "a", 1)
+    intermediate = _source(tmp_path, "b", 2)
+    current = _source(tmp_path, "c", 3)
+    with PipelineJob("load_only", database=database) as live:
+        increment.pod(initial, label="increment")
+    live.run()
+    live.save(path)
+    live.bind(sources={"a": current})
+    live.run()
+
+    restored = PipelineJob.load(path, database=database)
+    restored.bind(sources={"a": intermediate})
+    restored.run()
+
+    for job in (live, restored):
+        job.bind(sources={"a": current})
+        node = job.nodes["increment"]
+        node.clear_cache()
+        if asynchronous:
+            summary = await job.run_async(load_only=True)
+        else:
+            summary = job.run(load_only=True)
+        assert node.as_table()["result"].to_pylist() == [4]
+        assert summary.nodes["increment"].not_stored == 0
+
+    assert restored.nodes["increment"].as_source().as_table()["result"].to_pylist() == [
+        3
+    ]
 
 
 @pytest.mark.asyncio

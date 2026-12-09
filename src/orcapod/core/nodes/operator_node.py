@@ -1684,8 +1684,13 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
     def _record_committed_run(self) -> None:
         """Select the completed full run for subsequent stored reads."""
         if self._loaded and self._operator is not None:
-            self._committed_run_content_hash = self.content_hash()
-            self._expected_row_count = None
+            with self._identity_lock:
+                previous_hash = self._stored_run_content_hash
+                run_hash = self.content_hash()
+                self._committed_run_content_hash = run_hash
+                self._expected_row_count = None
+                if run_hash != previous_hash:
+                    self._invalidate_identity_chains()
 
     def _account_for_stale_tables(self) -> None:
         """Report operator caches at other layouts once per attached database."""
