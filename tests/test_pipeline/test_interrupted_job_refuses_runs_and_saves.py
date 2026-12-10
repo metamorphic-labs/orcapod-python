@@ -10,6 +10,7 @@ marked by an interrupted compile and wrote a partial graph that a load refuses.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import sys
 from pathlib import Path
 from types import FrameType
@@ -60,13 +61,14 @@ def _compile_stopping_at_line(job: PipelineJob, line: int) -> bool:
                 raise KeyboardInterrupt
         return trace
 
+    previous = sys.gettrace()
     sys.settrace(trace)
     try:
         job.compile()
     except KeyboardInterrupt:
         return True
     finally:
-        sys.settrace(None)
+        sys.settrace(previous)
     return False
 
 
@@ -310,3 +312,157 @@ def _compile_stopping_at_line_of_extension(job: PipelineJob, line: int) -> bool:
     job._auto_compile = False  # pyright: ignore[reportPrivateUsage]  # compile under the tracer
     _extend(job)
     return _compile_stopping_at_line(job, line)
+
+
+def _compile_stopping_after_carrying_slots(job: PipelineJob) -> bool:
+    """Compile ``job``, stopping right after it stores the slots it carries.
+
+    The stop falls after ``_compile_job`` stores the previous slots and before
+    the handler that restores them is active, so nothing is rolled back.
+
+    Returns:
+        Whether the compile was stopped (false: it completed first).
+    """
+    lines, first = inspect.getsourcelines(PipelineJob._compile_job)  # pyright: ignore[reportPrivateUsage]  # the stop is placed in this method
+    stored = first + next(
+        index
+        for index, text in enumerate(lines)
+        if text.strip() == "self._unreleased_slots = previous_slots"
+    )
+    stored_once = False
+
+    def trace(frame: FrameType, event: str, arg: Any) -> Any:
+        nonlocal stored_once
+        if frame.f_code.co_name != "_compile_job":
+            return None
+        if event == "line":
+            if stored_once:
+                raise KeyboardInterrupt
+            stored_once = frame.f_lineno == stored
+        return trace
+
+    previous = sys.gettrace()
+    sys.settrace(trace)
+    try:
+        job.compile()
+    except KeyboardInterrupt:
+        return True
+    finally:
+        sys.settrace(previous)
+    return False
+
+
+def test_retried_interrupted_compiles_carry_each_slot_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Compiles stopped before their rollback carry each replaced slot only once.
+
+    Each retry used to append the slots it carried to those the stopped compile
+    had stored, so five stops left five copies of each. A completed compile then
+    releases every replaced slot once and keeps the current one owned.
+    """
+    job, database = _loaded_view(tmp_path)
+    replaced = job.nodes["input"]
+    assert isinstance(replaced, SourceJobNode)
+    job._auto_compile = False  # pyright: ignore[reportPrivateUsage]  # compile under the tracer
+    _extend(job)
+    for _ in range(5):
+        # The compile marks the job before its first change (ITL-2210), so a
+        # stopped compile leaves the database mark: a completed bind clears it
+        # before each retry.
+        job.bind(database=database)
+        assert _compile_stopping_after_carrying_slots(job)
+    # Read the carried slots: no public view shows them before a compile completes.
+    carried = job._unreleased_slots  # pyright: ignore[reportPrivateUsage]  # the state under test
+    assert len(carried) == len({id(slot) for slot in carried}) == 1
+    job.bind(database=database)
+
+    released: list[SourceJobNode] = []
+    set_owner = SourceJobNode._set_binding_owner  # pyright: ignore[reportPrivateUsage]  # counted, then called
+
+    def counting(self: SourceJobNode, owner: PipelineJob | None) -> None:
+        if owner is None:
+            released.append(self)
+        set_owner(self, owner)
+
+    monkeypatch.setattr(SourceJobNode, "_set_binding_owner", counting)
+    job.compile()
+    assert released == [replaced]
+    assert _owner(replaced) is None
+    assert _owner(job.nodes["input"]) is job  # pyright: ignore[reportArgumentType]  # a slot
+    job.run()
+    assert job.nodes["second"].as_table().num_rows == 2
+
+
+@pytest.mark.parametrize("value", ["unbind", "rebind"])
+def test_a_carried_replaced_slot_refuses_a_binding_change(
+    tmp_path: Path, value: str
+) -> None:
+    """A replaced slot the interrupted compile did not release refuses its setter.
+
+    Review of #752 (ITL-2206): the slot still pointed to the job, so
+    ``slot.bound_source = None`` entered the job's binding transaction, cleared the
+    slot's binding and raised ``KeyError``: the slot is not in the job's graph. The
+    setter now refuses with the interrupted job's message before changing anything,
+    and once a compile completes the released slot binds as a slot outside the job.
+    """
+    line = 0
+    carried = 0
+    while True:
+        line += 1
+        job, database = _loaded_view(tmp_path / str(line))
+        replaced = job.nodes["input"]
+        assert isinstance(replaced, SourceJobNode)
+        source = replaced.bound_source
+        if not _compile_stopping_at_line_of_extension(job, line):
+            break
+        if not (_owner(replaced) is job and job.nodes["input"] is not replaced):
+            continue
+        carried += 1
+        new_value = None if value == "unbind" else _view_source()
+        with pytest.raises(
+            RuntimeError,
+            match="Cannot change the binding of a replaced slot of job [^:]*.*interrupted",
+        ):
+            replaced.bound_source = new_value
+        assert replaced.bound_source is source
+        assert _owner(replaced) is job
+
+        job.bind(database=database)
+        job.compile()
+        assert _owner(replaced) is None
+        replaced.bound_source = new_value
+        assert replaced.bound_source is new_value
+        assert job.nodes["input"].bound_source is source  # pyright: ignore[reportAttributeAccessIssue]  # a slot
+        job.run()
+        assert job.nodes["second"].as_table().num_rows == 2
+    assert carried > 0  # the sweep stopped between publishing and releasing
+
+
+@pytest.mark.parametrize(
+    ("helper", "stops"),
+    [("at_line", True), ("at_line", False), ("after_carrying_slots", True)],
+    ids=["at-line-stopped", "at-line-completed", "after-carrying-slots-stopped"],
+)
+def test_the_compile_helpers_restore_the_previous_trace_hook(
+    tmp_path: Path, helper: str, stops: bool
+) -> None:
+    """Both interruption helpers give back the trace hook they found (review of
+    PR 752): clearing it stopped coverage for later code on the same thread."""
+    job, _ = _loaded_view(tmp_path)
+    job._auto_compile = False  # pyright: ignore[reportPrivateUsage]  # compile under the tracer
+    _extend(job)
+
+    def hook(frame: FrameType, event: str, arg: Any) -> Any:
+        return None
+
+    previous = sys.gettrace()
+    sys.settrace(hook)
+    try:
+        if helper == "at_line":
+            assert _compile_stopping_at_line(job, 1 if stops else 10**6) is stops
+        else:
+            assert _compile_stopping_after_carrying_slots(job) is stops
+        assert sys.gettrace() is hook
+    finally:
+        sys.settrace(previous)

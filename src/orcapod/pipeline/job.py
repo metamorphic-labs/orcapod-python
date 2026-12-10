@@ -749,15 +749,19 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             self._require_original_bindings()
         restored_keys = set(self._restored_step_keys.values())
         # The slots an interrupted compile replaced but did not release are
-        # released by the next compile that completes (ITL-2206).
-        previous_slots = [
+        # released by the next compile that completes (ITL-2206). Each is carried
+        # once, by identity, so retried interrupted compiles never pile up copies.
+        carried: dict[int, SourceJobNode] = {}
+        for slot in (
             *self._unreleased_slots,
             *(
                 node
                 for node in self._persistent_node_map.values()
                 if isinstance(node, SourceJobNode)
             ),
-        ]
+        ):
+            carried.setdefault(id(slot), slot)
+        previous_slots = list(carried.values())
         database_views = None
         if self._database is not None:
             database_views = self._database_views(self._database, self._result_database)
@@ -1331,7 +1335,20 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
     def _replace_source_binding(
         self, slot: SourceJobNode, source: cp.StreamProtocol | None
     ) -> None:
-        """Apply a setter change through the same transaction as bind()."""
+        """Apply a setter change through the same transaction as bind().
+
+        Raises:
+            RuntimeError: If ``slot`` is a slot an interrupted compile replaced and
+                no compile has released yet (ITL-2206); nothing is changed.
+        """
+        if all(node is not slot for node in self._persistent_node_map.values()):
+            # Carried until a compile completes and releases it: not in the graph,
+            # so the job's transaction cannot change it.
+            self._refuse_interrupted_install("change the binding of a replaced slot of")
+            raise RuntimeError(
+                f"Slot {slot.name!r} is not a slot of job {self.name!r}: a compile "
+                "replaced it. Call job.compile() to release it."
+            )
         prepared = self._prepare_source_bindings([(slot, source)])
         # Marked before the first change, as a bind is (ITL-2210).
         self._unfinished_bind_slots |= {slot.name}
