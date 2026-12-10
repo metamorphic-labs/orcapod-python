@@ -97,7 +97,7 @@ _SCRIPT = textwrap.dedent(
             # The schema with every column group: the system-tag names are compared.
             schema = node.as_table(all_info=True).schema
             # A source node stores nothing; a function or operator node has a stored view.
-            stored_view = getattr(node, "as_source", None)
+            stored_view = getattr(node, "stored_source", None)
             out[label] = {
                 "pipeline_hash": node.pipeline_hash().to_string(),
                 "content_hash": node.content_hash().to_string(),

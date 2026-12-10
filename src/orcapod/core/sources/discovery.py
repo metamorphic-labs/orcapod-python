@@ -70,7 +70,7 @@ class StoredFunctionResult:
     pipeline_record_count: int
     _node: FunctionJobNode = field(repr=False, compare=False)
 
-    def as_source(
+    def stored_source(
         self, *, pipeline_name: str | tuple[str, ...] | None = None
     ) -> DerivedSource:
         """Open the provisional derived source over these committed results.
@@ -86,11 +86,11 @@ class StoredFunctionResult:
             if self.pipeline_name is None:
                 raise ValueError(
                     f"Stored pipeline table {self.pipeline_path!r} is unnamed. "
-                    "Pass pipeline_name= to as_source()."
+                    "Pass pipeline_name= to stored_source()."
                 )
-            return self._node.as_source()
+            return self._node.stored_source()
         name = (pipeline_name,) if isinstance(pipeline_name, str) else pipeline_name
-        return self._node.as_source(
+        return self._node.stored_source(
             source_id=derived_source_name(name, self.node_content_hash)
         )
 

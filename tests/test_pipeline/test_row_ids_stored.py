@@ -558,7 +558,7 @@ def test_no_read_of_the_operator_node_shows_the_stored_only_columns(
     tables = {
         "as_table": node.as_table(all_info=True),
         "get_all_records": all_records,
-        "as_source": node.as_source().as_table(all_info=True),
+        "stored_source": node.stored_source().as_table(all_info=True),
         "head": node.head().table,
     }
     for name, table in tables.items():
@@ -697,7 +697,7 @@ def check_pipeline_record_timestamp_tie(
     records = node.get_all_records()
     assert records is not None
     assert sorted(records.column("result").to_pylist()) == historical_values
-    assert node.as_source().as_table().column("result").to_pylist() == [
+    assert node.stored_source().as_table().column("result").to_pylist() == [
         expected[winner]
     ]
 

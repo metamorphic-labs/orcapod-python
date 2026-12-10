@@ -1272,7 +1272,7 @@ def test_rebind_under_nested_composite_bindings(
         projection = job.nodes["projection"]
         assert isinstance(slot, SourceJobNode)
         assert isinstance(projection, OperatorJobNode)
-        stored = projection.as_source(source_id=inner_id)
+        stored = projection.stored_source(source_id=inner_id)
         upstream = CachedSource(stored, database) if wrapped else stored
         stream = select(upstream)
         assert isinstance(stream, StreamProtocol)
@@ -1297,7 +1297,7 @@ def test_rebind_under_nested_composite_bindings(
         outer.bind(sources={"outer_input": live})
     middle_projection = middle.nodes["projection"]
     assert isinstance(middle_projection, OperatorJobNode)
-    outer_bound = middle_projection.as_source(source_id=middle_id)
+    outer_bound = middle_projection.stored_source(source_id=middle_id)
     outer.bind(sources={"outer_input": outer_bound})
     result = outer.nodes["result"]
     assert isinstance(result, OperatorJobNode)
@@ -1334,7 +1334,7 @@ def test_rebind_under_nested_composite_bindings(
     fresh_job.bind(sources={"reading": replacement})
     middle.bind(sources={"middle_input": fresh})
     outer.bind(
-        sources={"outer_input": middle_projection.as_source(source_id=middle_id)}
+        sources={"outer_input": middle_projection.stored_source(source_id=middle_id)}
     )
     assert read() == after
 

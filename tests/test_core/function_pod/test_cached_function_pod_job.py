@@ -320,7 +320,7 @@ def test_saved_job_equals_the_uncached_pods_and_loads(
     # A loaded job's stored results are read through the stored view (its nodes are
     # empty until it runs, ITL-1095); the pod cache is not part of it.
     loaded = PipelineJob.load(tmp_path / "cached.json", database=store)
-    assert loaded.nodes["add"].as_source().as_table().to_pylist() == [
+    assert loaded.nodes["add"].stored_source().as_table().to_pylist() == [
         {"k": 1, "total": 5},
         {"k": 2, "total": 10},
     ]
@@ -364,7 +364,7 @@ def test_function_job_refuses_reserved_stored_result_keys(
         if mode == "records":
             _ = node.get_all_records()
         elif mode == "derived":
-            _ = node.as_source().as_table()
+            _ = node.stored_source().as_table()
         else:
             _ = job.run(
                 orchestrator=ORCHESTRATORS[orchestrator](),

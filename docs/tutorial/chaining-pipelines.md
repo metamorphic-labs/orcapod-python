@@ -1,6 +1,6 @@
 # Chaining pipelines
 
-The results of one pipeline are often the input of the next. `as_source()` turns the stored
+The results of one pipeline are often the input of the next. `stored_source()` turns the stored
 results of a node into a source, so a later stage reads them without running the first stage
 again.
 
@@ -61,7 +61,7 @@ This is the pipeline of [Part 5](05-pipeline-job.md): the first stage.
 ## A source from stored results
 
 ```python
-session_means = job.session_means.as_source()
+session_means = job.session_means.stored_source()
 print(type(session_means).__name__)
 # DerivedSource
 print(session_means.keys())
@@ -72,7 +72,7 @@ A `DerivedSource` is a source like those of Part 1, so it can be joined, filtere
 pods. The first one you build prints a `ProvisionalHashWarning`, once (see
 [Messages you can ignore](00-setup.md#messages-you-can-ignore)).
 
-`as_source()` reads what the database holds, whether or not the node has run in this Python
+`stored_source()` reads what the database holds, whether or not the node has run in this Python
 session. For a node whose results were never stored, it has no rows. It reads every stored
 result of the node, including those of earlier runs over other inputs. When you want only
 this run's output, use `as_table()`.
@@ -114,14 +114,14 @@ stages that can be owned by different people.
 
 ## Key points
 
-- `node.as_source()` makes a source from the stored results of a node.
+- `node.stored_source()` makes a source from the stored results of a node.
 - A stage built on it reads the stored results and does not run the first stage.
-- `as_source()` reads the latest stored result per lineage. `as_table()` returns this run's output.
+- `stored_source()` reads the latest stored result per lineage. `as_table()` returns this run's output.
 - A new job cannot yet use the stored results of a node downstream of a join of two sources.
 
 ## Exercises
 
-**1.** Using `as_source()`, compute the mean of the session means per animal (one row per
+**1.** Using `stored_source()`, compute the mean of the session means per animal (one row per
 `subject_id`). Reuse `group_by` from Part 4.
 
 ??? success "Solution"
@@ -131,7 +131,7 @@ stages that can be owned by different people.
         return sum(mean_rate_hz) / len(mean_rate_hz)
 
 
-    means = job.session_means.as_source()
+    means = job.session_means.stored_source()
     result = mean_of_means.pod(means.group_by(["subject_id"])).as_pandas_df()
     print(result.sort_values("subject_id", ignore_index=True))
     #   subject_id  animal_mean_hz
@@ -142,11 +142,11 @@ stages that can be owned by different people.
     ```
 
 **2.** The `rates` node is also downstream of the join. How many rows and which columns does
-`job.rates.as_source()` have?
+`job.rates.stored_source()` have?
 
 ??? success "Solution"
     ```python
-    rates_source = job.rates.as_source()
+    rates_source = job.rates.stored_source()
     print(rates_source.keys())
     # (('subject_id', 'session', 'probe', 'unit'), ('rate_hz',))
     print(rates_source.as_table().num_rows)

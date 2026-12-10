@@ -57,7 +57,7 @@ EXPECTED_DIFFERENCES = {
 def _discover(database: ArrowDatabaseProtocol) -> list[tuple[str, DerivedSource]]:
     """List the discovery labels and open their stored sources."""
     return [
-        (entry.function_name, entry.as_source())
+        (entry.function_name, entry.stored_source())
         for entry in discover_function_results(database)
     ]
 
@@ -78,7 +78,7 @@ def _open_discovered(
     assert entry.function_major == 0
     assert entry.function_type == "python.function.v1"
     assert entry.pipeline_record_count > 0
-    source = entry.as_source(pipeline_name=pipeline_name)
+    source = entry.stored_source(pipeline_name=pipeline_name)
     assert entry.arrow_schemas == source.arrow_schemas
     return source
 
@@ -228,9 +228,9 @@ def _assert_equivalent(
     data_tags: bool = False,
 ) -> None:
     """Compare with the default source and verify every value under the new name."""
-    expected = node.as_source()
+    expected = node.stored_source()
     _, _, source_name = actual.source_id.partition(":")
-    renamed = node.as_source(source_id=source_name)
+    renamed = node.stored_source(source_id=source_name)
     assert actual.source_id == renamed.source_id
     assert actual.content_hash() == renamed.content_hash()
     assert actual.pipeline_hash() == renamed.pipeline_hash() == expected.pipeline_hash()
@@ -377,7 +377,7 @@ def test_discovery_keeps_the_stored_order_when_a_later_job_reorders_tags() -> No
     source = _open_discovered(database, reference)
 
     assert source.arrow_schemas[0].names == list(_TAGS)
-    assert reference.as_source().arrow_schemas[0].names == list(reversed(_TAGS))
+    assert reference.stored_source().arrow_schemas[0].names == list(reversed(_TAGS))
     assert first.content_hash() == reference.content_hash()
     assert len(_CALLS) == 2
     _assert_equivalent(source, reference, rows=2, stored_column_order=True)
@@ -400,9 +400,9 @@ def test_discovery_recovers_pipeline_folder_relative_to_its_view(
     assert root_entry.pipeline_name == ("shared", name)
     assert scoped_entry.pipeline_name == (name,)
     assert node.job_name == (name,)
-    _assert_equivalent(scoped_entry.as_source(), node, rows=2)
+    _assert_equivalent(scoped_entry.stored_source(), node, rows=2)
     _assert_equivalent(
-        root_entry.as_source(),
+        root_entry.stored_source(),
         node,
         rows=2,
         expected_differences=frozenset(EXPECTED_DIFFERENCES),
@@ -419,8 +419,8 @@ def test_unnamed_pipeline_is_listed_and_requires_a_surrogate_to_open(
     (entry,) = discover_function_results(open_database())
     assert entry.pipeline_name is None
     with pytest.raises(ValueError, match="unnamed.*pipeline_name="):
-        entry.as_source()
-    assert entry.as_source(pipeline_name="from-root").as_table().num_rows == 2
+        entry.stored_source()
+    assert entry.stored_source(pipeline_name="from-root").as_table().num_rows == 2
 
 
 def test_discovery_reads_a_separately_scoped_result_view_under_the_root() -> None:
@@ -433,7 +433,7 @@ def test_discovery_reads_a_separately_scoped_result_view_under_the_root() -> Non
     (entry,) = discover_function_results(database)
     assert entry.pipeline_name == job.name
     assert discover_function_results(results) == ()
-    _assert_equivalent(entry.as_source(), node, rows=2)
+    _assert_equivalent(entry.stored_source(), node, rows=2)
 
 
 def test_named_discovery_can_open_a_job_with_a_separate_result_database(
@@ -450,7 +450,7 @@ def test_named_discovery_can_open_a_job_with_a_separate_result_database(
         open_database(), result_database=open_database("outputs")
     )
     assert entry.pipeline_name == job.name
-    _assert_equivalent(entry.as_source(), node, rows=2)
+    _assert_equivalent(entry.stored_source(), node, rows=2)
 
 
 def test_discovery_ignores_an_unsupported_result_in_the_pipeline_view() -> None:
@@ -467,7 +467,7 @@ def test_discovery_ignores_an_unsupported_result_in_the_pipeline_view() -> None:
             discover_function_results(database, result_database=shared_view)
 
     (entry,) = discover_function_results(database, result_database=results)
-    _assert_equivalent(entry.as_source(), node, rows=2)
+    _assert_equivalent(entry.stored_source(), node, rows=2)
 
 
 def test_discovery_ignores_a_malformed_pipeline_in_the_result_view() -> None:
@@ -486,7 +486,7 @@ def test_discovery_ignores_a_malformed_pipeline_in_the_result_view() -> None:
             discover_function_results(results, result_database=shared_view)
 
     (entry,) = discover_function_results(database, result_database=results)
-    _assert_equivalent(entry.as_source(), node, rows=2)
+    _assert_equivalent(entry.stored_source(), node, rows=2)
 
 
 def test_discovery_preserves_exact_job_and_function_paths(
@@ -511,7 +511,7 @@ def test_discovery_preserves_exact_job_and_function_paths(
     assert entry.function_name == function_name
     assert entry.pipeline_path == (*job_name, *node.node_identity_path, "pdb_v2")
     assert entry.result_path == (*job_name, "_result", *node.node_uri, "rev1", "rdb_v1")
-    _assert_equivalent(entry.as_source(), node, rows=2)
+    _assert_equivalent(entry.stored_source(), node, rows=2)
 
 
 @pytest.mark.parametrize("writable", [True, False], ids=["writable", "plain"])
@@ -550,12 +550,12 @@ def test_spiral_discovery_and_source_reads_do_not_write(
             if writable:
                 (entry,) = discover_function_results(database)
                 assert entry.pipeline_record_count == 2
-                source = entry.as_source()
+                source = entry.stored_source()
                 assert source.head(1).table.num_rows == 1
                 table = source.as_table().sort_by([("trial", "ascending")])
                 assert table["trial"].to_pylist() == [1, 2]
                 assert table["ratio"].null_count == 1
-                assert len(list(entry.as_source().iter_data())) == 2
+                assert len(list(entry.stored_source().iter_data())) == 2
                 assert not source.check_for_new_data()
             else:
                 with pytest.raises(
@@ -739,8 +739,8 @@ def measure(x: int, y: int) -> tuple[int, int]:
             "rev1",
             "rdb_v1",
         )
-        live = node.as_source()
-        opened = entry.as_source()
+        live = node.stored_source()
+        opened = entry.stored_source()
         assert opened.source_id == live.source_id
         assert opened.content_hash() == live.content_hash()
         assert opened.pipeline_hash() == live.pipeline_hash()
@@ -790,7 +790,7 @@ assert importlib.util.find_spec(module_name) is None
 found = {}
 with reopen_discovery_database(*options) as database:
     for entry in discover_function_results(database):
-        source = entry.as_source()
+        source = entry.stored_source()
         table = source.as_table(all_info=True).sort_by([("unit", "ascending"), ("trial", "ascending")])
         found[entry.function_name] = {
             "source_id": source.source_id,
@@ -868,9 +868,9 @@ def test_opened_discovery_source_ignores_rows_queued_after_listing() -> None:
         database.add_records(
             path, table, record_id_column=_ROW_ID, skip_duplicates=True
         )
-    assert entry.as_source().as_table().num_rows == 2
+    assert entry.stored_source().as_table().num_rows == 2
     database.flush()
-    assert entry.as_source().as_table().num_rows == 3
+    assert entry.stored_source().as_table().num_rows == 3
 
 
 def test_discovered_source_keeps_its_first_read_until_rediscovery() -> None:
@@ -878,7 +878,7 @@ def test_discovered_source_keeps_its_first_read_until_rediscovery() -> None:
     job, _ = _job(database, _input("alpha", 10))
     _run(job, asynchronous=False)
     (entry,) = discover_function_results(database)
-    source = entry.as_source()
+    source = entry.stored_source()
     assert source.as_table().num_rows == 2
 
     job.bind({"alpha": _input("alpha", 10, size=3)})
@@ -887,7 +887,7 @@ def test_discovered_source_keeps_its_first_read_until_rediscovery() -> None:
     assert not source.check_for_new_data()
     assert source.as_table().num_rows == 2
     (fresh,) = discover_function_results(database)
-    assert fresh.as_source().as_table().num_rows == 3
+    assert fresh.stored_source().as_table().num_rows == 3
 
 
 @pytest.mark.parametrize("own_rows", [False, True], ids=["other-node", "opened-node"])
@@ -933,9 +933,9 @@ def test_opened_discovery_validates_lineage_of_its_own_rows(
         with pytest.raises(
             InputValidationError, match="null or non-text system-tag pair.*origin row 2"
         ):
-            entry.as_source().as_table()
+            entry.stored_source().as_table()
     else:
-        assert entry.as_source().as_table().num_rows == 2
+        assert entry.stored_source().as_table().num_rows == 2
 
 
 def test_discovery_rejects_an_odd_pipeline_digest_with_its_path() -> None:
@@ -1013,7 +1013,7 @@ def test_discovery_retries_an_index_when_a_missing_result_commits(
     assert "Expected one" not in caplog.text
     assert first_entry.pipeline_name == ("first",)
     assert second_entry.node_content_hash == second_node.content_hash()
-    assert second_entry.as_source().as_table().num_rows == 2
+    assert second_entry.stored_source().as_table().num_rows == 2
 
 
 def test_discovery_reads_a_missing_result_index_once_per_pipeline_table(
@@ -1075,7 +1075,7 @@ def test_result_pairing_requires_a_unique_complete_match(
         assert "Found 2 result tables containing every result ID" in caplog.text
     else:
         (entry,) = entries
-        _assert_equivalent(entry.as_source(), node, rows=2)
+        _assert_equivalent(entry.stored_source(), node, rows=2)
 
 
 @pytest.mark.parametrize("missing", ["lineage", "computed", "result-context"])

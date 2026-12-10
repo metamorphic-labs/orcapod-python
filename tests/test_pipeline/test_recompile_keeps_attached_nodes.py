@@ -446,7 +446,7 @@ def test_stored_results_check_a_kept_node_on_its_own_store(
         )
     consumer.run()
     restored = DerivedSource.from_config(
-        producer.nodes["result"].as_source().to_config()
+        producer.nodes["result"].stored_source().to_config()
     )
 
     with consumer:
@@ -980,7 +980,7 @@ def test_a_relabelled_node_keeps_the_slot_name_of_its_derived_source(
 
     CodeRabbit on #742 (406d8d9): job A's recompile relabelled the kept node the
     derived source held, so job B's next compile derived another slot name and
-    refused it against the slot it had pinned. A new ``as_source()`` takes the
+    refused it against the slot it had pinned. A new ``stored_source()`` takes the
     current label.
     """
     source = _source()
@@ -989,7 +989,7 @@ def test_a_relabelled_node_keeps_the_slot_name_of_its_derived_source(
         counted_total.pod(source, label="z")
     job_a.compile()
     _run(job_a, runner)
-    derived = job_a.nodes["z"].as_source()
+    derived = job_a.nodes["z"].stored_source()
     job_b = PipelineJob("b", InMemoryArrowDatabase(), auto_compile=False)
     with job_b:
         _ = derived.map_data(total="first", label="first")
@@ -997,7 +997,7 @@ def test_a_relabelled_node_keeps_the_slot_name_of_its_derived_source(
     with job_a:
         counted_total.pod(source, label="a")
     job_a.compile()
-    assert job_a.nodes["a"].as_source().default_slot_name == "a"
+    assert job_a.nodes["a"].stored_source().default_slot_name == "a"
 
     with job_b:
         _ = derived.map_data(total="second", label="second")

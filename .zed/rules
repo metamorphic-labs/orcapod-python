@@ -603,7 +603,7 @@ Orcapod pins the hashes it stores or embeds in names in the golden folder of the
   (`core/sources/provisional.py`) is the one list (today `PollingSource`, its identity
   decided by ITL-1316, and `DerivedSource`, plain and `tags_as_data`, by ITL-1317), each
   listed class sets `PROVISIONAL = True` (declared on `RootSource`, which warns when one is
-  constructed, also through `node.as_source()`, `from_config` and a loaded job), and building
+  constructed, also through `node.stored_source()`, `from_config` and a loaded job), and building
   one issues `ProvisionalHashWarning` once per source kind per process. Everything downstream
   of a provisional source is provisional. The warning and the use record are one helper,
   `utils/provisional.warn_provisional_use` (operators use it too); a source notes its use
@@ -1855,16 +1855,16 @@ data. The rules:
   never write a label as a literal; a new root source declares SOURCE_KIND and
   SOURCE_VERSION and builds its default name with one of the two. PollingSource hashes
   impl.identity(), never its repr, and its identity holds its source id (ITL-1425).
-  node.as_source() gives no id of its own; it takes the DerivedSource default. The
+  node.stored_source() gives no id of its own; it takes the DerivedSource default. The
   origin's source id is never written into a default id. SourceStreamBuilder.build needs
   the kind part (kind_part) and takes the name (source_name) or makes the hash default.
 - ArrowTableStream requires at least one data column; raises ValueError otherwise.
-- A job node shows its current run. node.as_source() reads the most recent readable
+- A job node shows its current run. node.stored_source() reads the most recent readable
   stored row for each lineage (ITL-1564). After a run, a FunctionJobNode returns exactly
   the rows of that run's inputs, sync or async (ITL-1093). Before a run in this process (a
   fresh or loaded job), after a run that raised, after clear_cache(), and while stale, every
   function and operator job node reads empty (zero typed rows; head() is not_computed and
-  points to run() and as_source()), in every cache mode: no read touches the database. A
+  points to run() and stored_source()), in every cache mode: no read touches the database. A
   never-run or cleared node has no modified time, so it is stale; a job node is stale also
   when any function or operator job node it depends on is (core/nodes/staleness.py), and a
   SourceJobNode is modified when it is bound or its bound source is. A run skips inputs
@@ -1956,7 +1956,7 @@ data. The rules:
   and run with its replacement bindings. ITL-1559 tracks capture after rebinding.
   As a stopgap pending ITL-1559, a job refuses another job's or a standalone
   SourceJobNode, including through prebuilt streams. Its bound_source can change
-  even if currently unbound. Pass the source itself, or use node.as_source()
+  even if currently unbound. Pass the source itself, or use node.stored_source()
   for another job's stored results. The job's own slots are allowed with their
   original bindings. A schema-only SourceNode declares a new unbound slot.
   The ITL-1559 stopgap also refuses prebuilt streams over the job's own slots.
@@ -1965,7 +1965,7 @@ data. The rules:
   of its own job, including through stored-result sources and other wrappers
   (ITL-1559). Binding, direct reads, and both job and node runs (including
   load-only) report a dependency as SourceSpecMismatchError. Pass the
-  underlying source or use another job's node.as_source() for stored results.
+  underlying source or use another job's node.stored_source() for stored results.
   A stored-result source still uses its origin's schema and keys. Binding checks
   follow the origin's inputs through other jobs and refuse cycles, naming the
   slots involved. A one-way stored-result binding stays supported.

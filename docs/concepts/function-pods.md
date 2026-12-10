@@ -483,18 +483,18 @@ Existing job members take precedence, so use `job.nodes[label]` for exact lookup
 or non-identifier labels (for example, `job.nodes["run"]` retrieves the node labeled `run`
 because `job.run` is the method).
 
-A job node shows the current run. `node.as_source()` reads the most recent readable
+A job node shows the current run. `node.stored_source()` reads the most recent readable
 stored result for each input lineage. After `job.run()`, a function node returns exactly the rows
 of that run's inputs, on either orchestrator. The database may hold more under the same
 node: results of an earlier run over other rows of the source stay stored and are reused
 when those rows come back, but they are not rows of this run. Before a run in this process
 (a job built over a database that already holds results, or a loaded job) every node is empty:
 `as_table()`, `iter_data()`, `head()` and the preview show no rows, and the preview says the
-node has not run and points to `run()` and to `as_source()`. A run fills it, also when every
+node has not run and points to `run()` and to `stored_source()`. A run fills it, also when every
 result is read from the database and nothing is computed. A run that raised defines no rows,
 and so does `clear_cache()`; a node whose input changed since its run (an upstream node ran
 again, or a source was bound again) is stale and empty until it runs again. The stored view,
-`node.as_source()`, works whether or not the node ran in this process. It includes
+`node.stored_source()`, works whether or not the node ran in this process. It includes
 other inputs from earlier runs and selects the most recent readable record per lineage.
 Use `get_all_records()` to inspect all versions stored under the node's key.
 
@@ -890,7 +890,7 @@ cannot be written" below), then a `TypeIdentityError`, and otherwise the error o
 that comes first in the pipeline. A node cancelled by the failure commits the results it
 wrote before it stops. A run that raised defines no rows: afterwards every node the run ran,
 the failing node and every node the run cancelled included, reads as a node that has not
-run (empty; its stored rows are read with `as_source()`), and the next run runs it again.
+run (empty; its stored rows are read with `stored_source()`), and the next run runs it again.
 
 What is stored after such a run:
 
@@ -975,7 +975,7 @@ A node from a job that has run also provides:
   other inputs. It is not an export of everything the function ever computed: results the
   function produced in a job with a different name, or from a source with a different
   `source_id`, are not included
-- **`as_source()`** -- a `DerivedSource` backed by those stored records, usable as the input
+- **`stored_source()`** -- a `DerivedSource` backed by those stored records, usable as the input
   of another pipeline (not yet as a source of a new `PipelineJob` when the node is
   downstream of a join; see [`DerivedSource`](sources.md#derivedsource))
 
@@ -1166,14 +1166,14 @@ job.save(workdir / "bmi_job.json")
 loaded = PipelineJob.load(workdir / "bmi_job.json")  # its nodes are empty until it runs
 print(loaded.bmi.as_table().num_rows)  # not run in this process: empty
 # 0
-print(loaded.bmi.as_source().as_table().sort_by("subject_id").to_pandas())
+print(loaded.bmi.stored_source().as_table().sort_by("subject_id").to_pandas())
 #   subject_id          bmi
 # 0   mouse_01  1756.944444
 # 1   mouse_02  2210.000000
 # 2   mouse_03  2297.520661
 ```
 
-The nodes of a loaded job start empty. Each node's stored view, `node.as_source()`,
+The nodes of a loaded job start empty. Each node's stored view, `node.stored_source()`,
 reads what the database holds. A full load imports each function using its saved Python
 callable reference and rebuilds its pod with the saved logical name. A file without
 that reference loads the function read-only. `loaded.run()`, `loaded.run_async()`, and
@@ -1212,18 +1212,18 @@ it. The job file names each run's rows by the content hash the run stored them u
 loaded node's stored view reads exactly what the same node built from your code would read
 from that database, and no rows under that key is an empty result, not an error.
 
-- A function node's `as_source()` and `get_all_records()` read the saved run when the
+- A function node's `stored_source()` and `get_all_records()` read the saved run when the
   job first loads. Each restored node that completes a full run then reads under
   its latest committed key, including after `clear_cache()`. Saving after a direct
   node run preserves the storage keys of untouched branches. Rows come in the
-  order the database returns them; sort them if order matters. `as_source()` selects
+  order the database returns them; sort them if order matters. `stored_source()` selects
   the most recent readable version per lineage. The node's in-memory views
   (`as_table()`, `iter_data()`, `head()`) start empty.
 - Operators (a join, a filter) store outputs only when caching is enabled, under `odb_v3`.
   The saved file does not record an operator's cache mode (follow-up ITL-977), so attach a
   loaded operator node in `CacheMode.REPLAY` to read the rows its run stored:
   `loaded.joined.attach_databases(pipeline_database=store.at("<job name>"),
-  cache_mode=CacheMode.REPLAY)`, then read its stored view, `as_source()`, which reads
+  cache_mode=CacheMode.REPLAY)`, then read its stored view, `stored_source()`, which reads
   exactly as the same node built from your code would; when the database holds no rows under
   the node's key (no table, or none of its rows), the answer is an empty result, as for that
   node. During execution, REPLAY looks up the cache with the current inputs' content

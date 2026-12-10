@@ -234,7 +234,7 @@ it.
 **Cause.** The loaded job could not restore the named function, and a node has an input
 without a stored result. `FunctionRestorationWarning` reports the reason at load time.
 
-**Fix.** To read the stored results, use `loaded.nodes[label].as_source()`, or
+**Fix.** To read the stored results, use `loaded.nodes[label].stored_source()`, or
 `loaded.run(load_only=True)` to fill the nodes from the database (bind in-memory sources
 first). To compute missing results, make the named module and function importable and reload.
 
@@ -317,7 +317,7 @@ and what the pipeline imports must be there.
   below them do not run.
 
 **Fix.** Call `job.run()`, then read `job.nodes[label]`. To see everything the database
-holds for a node, whatever run it came from, use `job.nodes[label].as_source()`.
+holds for a node, whatever run it came from, use `job.nodes[label].stored_source()`.
 
 ### My file changed but nothing was recomputed
 

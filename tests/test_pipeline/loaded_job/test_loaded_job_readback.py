@@ -185,7 +185,7 @@ def test_datetime_output_feeding_an_operator_loads_with_its_type(
     node = PipelineJob.load(path).nodes["stamp"]
     assert dict(node.output_schema()[1]) == {"t": datetime.datetime}
     # A loaded node is empty until it runs (ITL-1095); its stored view reads the rows.
-    assert node.as_source().as_table().num_rows == 2
+    assert node.stored_source().as_table().num_rows == 2
 
 
 def test_datetime_output_with_nothing_stored_returns_typed_zero_rows(
@@ -234,7 +234,7 @@ def test_logical_type_output_schema_fails_naming_the_column_and_saved_type(
     assert node.output_schema()[1]["p"] is pathlib.Path
     # The stored rows are still readable, with their stored logical type (through the
     # stored view: a loaded node is empty until it runs, ITL-1095).
-    table = node.as_source().as_table()
+    table = node.stored_source().as_table()
     assert table.num_rows == 2
     assert isinstance(table.schema.field("p").type, pa.ExtensionType)
 
@@ -264,7 +264,7 @@ def test_path_output_feeding_join_still_allows_job_load(tmp_path: pathlib.Path) 
         Join()(paths, other, label="joined")
 
     loaded = PipelineJob.load(_save_small_job(tmp_path, record))
-    assert loaded.nodes["paths"].as_source().as_table().num_rows == 2
+    assert loaded.nodes["paths"].stored_source().as_table().num_rows == 2
 
 
 @pytest.mark.parametrize("label", FUNCTION_NODES)
@@ -273,7 +273,7 @@ def test_loaded_function_node_as_table_returns_stored_rows(
 ) -> None:
     """A loaded node's stored view equals the live table: schema and values."""
     expected = pq.read_table(saved / "expected" / f"{label}.parquet")
-    table = _load(saved).nodes[label].as_source().as_table()
+    table = _load(saved).nodes[label].stored_source().as_table()
     assert table.schema == expected.schema
     assert _sorted(table, TAG_OF[label]).equals(_sorted(expected, TAG_OF[label]))
 
@@ -304,7 +304,7 @@ def test_loaded_function_node_iter_data_yields_stored_rows(saved: pathlib.Path) 
     rows = sorted(
         (
             (tag.as_dict(), data.as_dict())
-            for tag, data in _load(saved).nodes["dbl"].as_source().iter_data()
+            for tag, data in _load(saved).nodes["dbl"].stored_source().iter_data()
         ),
         key=lambda row: row[0]["id"],
     )
@@ -440,7 +440,7 @@ def test_other_context_records_do_not_satisfy_saved_expectation(
     # The database is the source of truth (ITL-1043): it holds none of the run's
     # records, so none is read; the job file's count makes it a warning.
     # A loaded node is empty until it runs (ITL-1095): its stored view reads the database.
-    reader = node if read_method == "get_all_records" else node.as_source()
+    reader = node if read_method == "get_all_records" else node.stored_source()
     with pytest.warns(OrcapodDatabaseContentWarning, match="records 2 rows .* holds 0"):
         result = getattr(reader, read_method)()
         rows = list(result) if read_method == "iter_data" else result
@@ -455,7 +455,7 @@ def test_recomputed_entry_is_read_once_with_its_latest_result(
     path = _save_small_job(tmp_path, _record_double)
     node = PipelineJob.load(path).nodes["dbl"]
     # A loaded node is empty until it runs (ITL-1095): read its stored view.
-    entry_id = next(iter(node.as_source().iter_data()))[0].as_dict()["id"]
+    entry_id = next(iter(node.stored_source().iter_data()))[0].as_dict()["id"]
     # The later record is stored before the earlier one, so "last row wins" would
     # pick 111.
     _append_recomputed_record(node, entry_id, minutes_later=2, value=222)
@@ -610,7 +610,7 @@ def test_loaded_function_node_warns_once_on_a_store_without_its_runs_records(
     node = _load(saved, database=InMemoryArrowDatabase()).nodes["dbl"]
     # A loaded node is empty until it runs (ITL-1095): the database is read through its
     # stored view, which warns once.
-    stored = node.as_source()
+    stored = node.stored_source()
     with pytest.warns(OrcapodDatabaseContentWarning) as record:
         table = stored.as_table()
         rows = list(stored.iter_data())
@@ -644,7 +644,7 @@ def test_store_content_warning_names_a_delta_stores_location(
     with pytest.warns(
         OrcapodDatabaseContentWarning, match="the database at '"
     ) as record:
-        _ = node.as_source().as_table()
+        _ = node.stored_source().as_table()
     assert str(other) in str(record[0].message)
 
 
@@ -681,7 +681,7 @@ def test_store_with_only_another_runs_records_reads_none_with_a_warning(
     assert node._pipeline_database is not None
     assert node._pipeline_database.table_exists(node._versioned_pipeline_path)
     with pytest.warns(OrcapodDatabaseContentWarning, match="records 2 rows .* holds 0"):
-        assert node.as_source().as_table().num_rows == 0
+        assert node.stored_source().as_table().num_rows == 0
 
 
 def test_saved_file_records_the_rows_each_node_had_in_the_store(
@@ -711,7 +711,7 @@ def test_saving_a_loaded_job_keeps_the_expected_rows(
     assert run["expected_rows"] == original
     node = PipelineJob.load(str(resaved), database=InMemoryArrowDatabase()).nodes["dbl"]
     with pytest.warns(OrcapodDatabaseContentWarning, match="records 2 rows"):
-        assert node.as_source().as_table().num_rows == 0
+        assert node.stored_source().as_table().num_rows == 0
 
 
 @pytest.mark.parametrize(
@@ -761,7 +761,7 @@ original, target, rebind, *slots = sys.argv[1:]
 job = PipelineJob.load(original)
 assert set(job.unbound_sources) == set(slots) - {"csv"}
 for slot in slots:
-    assert job.nodes[f"double_{slot}"].as_source().as_table().num_rows == 1
+    assert job.nodes[f"double_{slot}"].stored_source().as_table().num_rows == 1
 if rebind == "True":
     job.bind(sources={"xs": ListSource("x", [99], source_id="replacement")})
     assert job.unbound_sources == ["ys"]
@@ -949,8 +949,8 @@ def test_file_without_the_expected_rows_section_reads_without_a_check(
     with warnings.catch_warnings():
         warnings.simplefilter("error", OrcapodDatabaseContentWarning)
         job = PipelineJob.load(path, database=InMemoryArrowDatabase())
-        assert job.nodes["dbl"].as_source().as_table().num_rows == 0
-        stored = PipelineJob.load(path).nodes["dbl"].as_source()
+        assert job.nodes["dbl"].stored_source().as_table().num_rows == 0
+        stored = PipelineJob.load(path).nodes["dbl"].stored_source()
         assert stored.as_table().num_rows == 2
 
 
@@ -1005,7 +1005,7 @@ def test_binding_a_store_makes_a_storeless_loaded_node_readable(
 
     job = PipelineJob.load(_rewrite_job_file(saved, tmp_path, drop_store))
     job.bind(database=DeltaTableDatabase(str(saved / "store")))
-    assert job.nodes["dbl"].as_source().as_table().num_rows == 2
+    assert job.nodes["dbl"].stored_source().as_table().num_rows == 2
 
 
 def test_loaded_job_replays_available_branches(saved: pathlib.Path) -> None:
@@ -1225,7 +1225,7 @@ def test_loaded_operator_node_reads_empty_and_says_it_has_not_run(
     saved: pathlib.Path,
 ) -> None:
     """A loaded operator node, like every node, is empty until it runs (ITL-1095): no
-    read raises, and its head points to ``run()`` and ``as_source()``."""
+    read raises, and its head points to ``run()`` and ``stored_source()``."""
     from orcapod.core.streams import ViewStatus
 
     node = _load(saved).nodes["joined"]
@@ -1233,7 +1233,7 @@ def test_loaded_operator_node_reads_empty_and_says_it_has_not_run(
     assert list(node.iter_data()) == []
     head = node.head()
     assert head.status is ViewStatus.NOT_COMPUTED
-    assert "as_source()" in head.header()
+    assert "stored_source()" in head.header()
 
 
 # ---------------------------------------------------------------------------
@@ -1288,7 +1288,7 @@ def test_unreconstructable_file_source_is_a_warning_with_the_reason(
         "source node 'csrc' itself, bind a source: job.bind(sources={'csrc': <source>})."
     )
     # The stored results downstream of the missing source are still readable.
-    assert job.nodes["inc"].as_source().as_table().num_rows == 2
+    assert job.nodes["inc"].stored_source().as_table().num_rows == 2
 
 
 def test_unreconstructable_store_is_a_warning_with_the_remedy(

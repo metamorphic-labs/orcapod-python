@@ -373,7 +373,7 @@ def test_a_run_with_no_rows_keeps_the_binding(
     assert table.num_rows == 0
     assert table.column_names.count("id") == 1
     assert node.keys() == (("id", "t"), ("id", "x", "z"))
-    source = node.as_source()
+    source = node.stored_source()
     assert source.keys() == (("id", "t"), ("id", "x", "z"))
     assert source.as_table().num_rows == 0
 
@@ -556,7 +556,9 @@ def test_operator_storage_keeps_one_declared_token_schema(
             ).to_prefixed_digest()
             == saved
         )
-    assert node.as_source(source_id="stored").as_table().sort_by("k").to_pylist() == [
+    assert node.stored_source(source_id="stored").as_table().sort_by(
+        "k"
+    ).to_pylist() == [
         {"k": 0, "x": [[1]] if nested else 1},
         {"k": 1, "x": [[2]] if nested else 2},
     ]

@@ -942,7 +942,7 @@ def _upper_job() -> PipelineJob:
 class TestNodeOrigin:
     def test_zero_rows_with_the_full_schema_before_the_node_has_run(self):
         job = _upper_job()
-        derived = job.nodes["upper"].as_source(
+        derived = job.nodes["upper"].stored_source(
             tags_as_data=COPY, source_id="with_tags_as_data"
         )
         assert derived.keys() == (
@@ -956,7 +956,7 @@ class TestNodeOrigin:
 
     def test_rows_appear_on_the_same_object_after_the_run(self):
         job = _upper_job()
-        derived = job.nodes["upper"].as_source(
+        derived = job.nodes["upper"].stored_source(
             tags_as_data=COPY, source_id="with_tags_as_data"
         )
         assert derived.as_table().num_rows == 0
@@ -972,29 +972,29 @@ class TestNodeOrigin:
         # as uint32 shows as int64 until the node has rows. Tracked with ITL-956.
         job = _upper_job()
         node = job.nodes["upper"]
-        empty = node.as_source(
+        empty = node.stored_source(
             tags_as_data=COPY, source_id="with_tags_as_data"
         ).as_table(all_info=True)
         job.run()
-        filled = node.as_source(
+        filled = node.stored_source(
             tags_as_data=COPY, source_id="with_tags_as_data"
         ).as_table(all_info=True)
         assert empty.column_names == filled.column_names
         assert filled.schema.field("experiment_index").type == pa.uint32()
 
-    def test_as_source_uses_the_job_default_with_tags_as_data(self):
+    def test_stored_source_uses_the_job_default_with_tags_as_data(self):
         node = _upper_job().nodes["upper"]
-        copied = node.as_source(tags_as_data=COPY)
-        assert copied.source_id == node.as_source().source_id
+        copied = node.stored_source(tags_as_data=COPY)
+        assert copied.source_id == node.stored_source().source_id
         assert (
             copied.source_id == f"derived_v1:stage1:{node.content_hash().to_string()}"
         )
         assert copied.to_config()["source_name_given"] is False
 
-    def test_as_source_passes_the_source_id_through(self):
+    def test_stored_source_passes_the_source_id_through(self):
         node = _upper_job().nodes["upper"]
         for given in ("upper_with_start", "stage1.upper"):
-            derived = node.as_source(tags_as_data=COPY, source_id=given)
+            derived = node.stored_source(tags_as_data=COPY, source_id=given)
             assert derived.source_id == f"derived_v1:{given}"
 
     def test_feeds_a_second_job(self):
@@ -1002,7 +1002,7 @@ class TestNodeOrigin:
         job.run()
         stage2 = PipelineJob(name="stage2", database=InMemoryArrowDatabase())
         with stage2:
-            derived = job.nodes["upper"].as_source(
+            derived = job.nodes["upper"].stored_source(
                 tags_as_data=COPY, source_id="with_tags_as_data"
             )
             Join()(
@@ -1011,11 +1011,11 @@ class TestNodeOrigin:
         stage2.run()
         assert stage2.nodes["j"].as_table().num_rows == 5
 
-    def test_plain_as_source_reads_the_origin_schema(self):
+    def test_plain_stored_source_reads_the_origin_schema(self):
         job = _upper_job()
         job.run()
         node = job.nodes["upper"]
-        plain = node.as_source()
+        plain = node.stored_source()
         assert plain.keys() == node.keys()
         assert plain.source_id == f"derived_v1:stage1:{node.content_hash().to_string()}"
         assert len(_prefixed(plain.as_table(all_info=True), "_tag_")) == 2
@@ -1144,10 +1144,10 @@ SEVERAL_REVERSED = dict(reversed(list(SEVERAL.items())))
 )
 class TestNamedSourceIdOnNodes:
     @pytest.mark.parametrize("given", ["first_name", "second.name"])
-    def test_as_source_uses_the_source_id_as_given(self, make_node, given):
+    def test_stored_source_uses_the_source_id_as_given(self, make_node, given):
         node = make_node()
         node.run()
-        derived = node.as_source(tags_as_data=SEVERAL, source_id=given)
+        derived = node.stored_source(tags_as_data=SEVERAL, source_id=given)
         full = f"derived_v1:{given}"
         assert derived.source_name == given
         assert derived.source_id == full
@@ -1162,8 +1162,8 @@ class TestNamedSourceIdOnNodes:
     def test_mapping_order_changes_nothing(self, make_node):
         node = make_node()
         node.run()
-        a = node.as_source(tags_as_data=SEVERAL, source_id="copies")
-        b = node.as_source(tags_as_data=SEVERAL_REVERSED, source_id="copies")
+        a = node.stored_source(tags_as_data=SEVERAL, source_id="copies")
+        b = node.stored_source(tags_as_data=SEVERAL_REVERSED, source_id="copies")
         assert a.keys() == b.keys()
         assert a.content_hash() == b.content_hash()
         assert a.as_table(all_info=True).equals(b.as_table(all_info=True))

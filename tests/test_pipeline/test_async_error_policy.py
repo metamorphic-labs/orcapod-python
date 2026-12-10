@@ -204,9 +204,9 @@ def ks(job: PipelineJob, label: str) -> list[str]:
 
 
 def stored(store: Any, build: Callable[[Any, list[int]], PipelineJob], label: str):
-    """Every row ``store`` holds for ``label``: the node's stored view (``as_source()``;
+    """Every row ``store`` holds for ``label``: the node's stored view (``stored_source()``;
     a node itself shows only its current run, ITL-1095)."""
-    return build(store, xs_failing_at(0)).nodes[label].as_source().as_table()
+    return build(store, xs_failing_at(0)).nodes[label].stored_source().as_table()
 
 
 @pytest.fixture(params=list(ORCHESTRATORS))
@@ -379,7 +379,7 @@ def test_fail_fast_leaves_the_nodes_with_no_run(
         assert node.as_table().num_rows == 0, label
         assert node.is_stale, label
         assert len(rows_of(node.get_all_records())) == 2 * N_ROWS - 1, label
-        assert len(rows_of(node.as_source().as_table())) == N_ROWS, label
+        assert len(rows_of(node.stored_source().as_table())) == N_ROWS, label
 
 
 # The row ``sibling`` leaves uncomputed until the run that is cancelled.
@@ -412,7 +412,7 @@ def test_a_node_cancelled_on_another_branch_holds_no_run() -> None:
 
     ``g`` waits at its one uncomputed row until the failure of ``f`` cancels it. Its
     previous run's rows are not held: it reads as a node with no run (ITL-1093), which is
-    empty (ITL-1095); its stored rows stay readable through ``as_source()``.
+    empty (ITL-1095); its stored rows stay readable through ``stored_source()``.
     """
     store = InMemoryArrowDatabase()
     other = [100 + i for i in range(N_ROWS)]
@@ -434,7 +434,7 @@ def test_a_node_cancelled_on_another_branch_holds_no_run() -> None:
     assert g.as_table().num_rows == 0
     assert g.is_stale
     assert len(rows_of(g.get_all_records())) == 2 * N_ROWS - 1
-    assert len(rows_of(g.as_source().as_table())) == N_ROWS
+    assert len(rows_of(g.stored_source().as_table())) == N_ROWS
 
 
 def test_an_observer_failing_at_node_end_is_called_once(orchestrator: str) -> None:

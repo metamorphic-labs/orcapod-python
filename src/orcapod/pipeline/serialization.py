@@ -2865,9 +2865,11 @@ def warn_saved_tags_as_data(config: dict[str, Any]) -> None:
         kind = config.get("source_type")
         if kind == DerivedSource.SOURCE_KIND:
             # A node-backed config has no embedded origin and does not distinguish
-            # as_source() from an explicit DerivedSource over the same node.
+            # stored_source() from an explicit DerivedSource over the same node.
             warn_provisional_tags_as_data(
-                "node.as_source()" if config.get("origin") is None else "DerivedSource"
+                "node.stored_source()"
+                if config.get("origin") is None
+                else "DerivedSource"
             )
         elif kind == SpiralDBTableSource.SOURCE_KIND:
             warn_provisional_tags_as_data("SpiralDBTableSource")

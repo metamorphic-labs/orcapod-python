@@ -95,7 +95,7 @@ def _run_job(
 
 
 def _totals(job: PipelineJob) -> list[int]:
-    table = job.nodes["total"].as_source().as_table().sort_by("trial")
+    table = job.nodes["total"].stored_source().as_table().sort_by("trial")
     return cast(list[int], table["total"].to_pylist())
 
 
@@ -235,7 +235,7 @@ def test_load_source_only_matches_file_loader_for_latest_and_pinned_versions(
         assert list(view.nodes) == list(file_view.nodes) == ["total"]
         for label, source in view.nodes.items():
             actual = source.as_table(all_info=True).sort_by("trial")
-            expected = job.nodes[label].as_source().as_table(all_info=True)
+            expected = job.nodes[label].stored_source().as_table(all_info=True)
             assert actual.num_rows == expected.num_rows > 0
             assert actual.equals(expected.sort_by("trial"), check_metadata=True)
 
@@ -1734,7 +1734,7 @@ assert importlib.util.find_spec(sys.argv[2]) is None
 repository = PipelineRepository(DeltaTableDatabase(sys.argv[1], create_base_path=False))
 job = repository.load(("measurements", "daily"))
 for label, expected in {"total": [8, 6], "double": [16, 12]}.items():
-    rows = job.nodes[label].as_source().as_table().sort_by("trial")
+    rows = job.nodes[label].stored_source().as_table().sort_by("trial")
     assert rows[label].to_pylist() == expected
 """,
             str(path),
@@ -1813,7 +1813,7 @@ job = repository.load("daily")
 loaded_source = job.sources["measurements"]
 assert isinstance(loaded_source, CachedSource)
 check_source(loaded_source.cached_source)
-check_results(job.nodes["total"].as_source())
+check_results(job.nodes["total"].stored_source())
 assert repository.publish(job) == entry
 saved = PipelineJob.load("job.json", read_only=True)
 published = repository.load("daily", ver=entry.version, read_only=True)
@@ -1846,7 +1846,7 @@ def test_repository_load_keeps_operator_lineage_without_exposing_operator_rows()
         database.at(*job.name), cache_mode=CacheMode.LOG
     )
     assert job.run().ok
-    assert job.nodes["projection"].as_source().as_table().num_rows == 1
+    assert job.nodes["projection"].stored_source().as_table().num_rows == 1
     _ = repository.publish(job)
 
     loaded = repository.load(job.name, database=database)
@@ -1858,7 +1858,7 @@ def test_repository_load_keeps_operator_lineage_without_exposing_operator_rows()
         line.startswith("  total (") and line.endswith(" <- projection")
         for line in loaded.diagram().to_text().splitlines()
     )
-    assert loaded.nodes["total"].as_source().as_table()["total"].to_pylist() == [8]
+    assert loaded.nodes["total"].stored_source().as_table()["total"].to_pylist() == [8]
     # A full repository load restores operator results as a file load does; only
     # a read-only view of a publication leaves them out.
     records = operator.get_all_records()
@@ -2059,7 +2059,7 @@ def test_published_join_preserves_identity_of_downstream_job(tmp_path: Path) -> 
         total = cast(FunctionJobNode, upstream.nodes["total"])
         job = PipelineJob("weekly")
         with job:
-            _ = SelectDataColumns(("total",))(total.as_source(), label="projection")
+            _ = SelectDataColumns(("total",))(total.stored_source(), label="projection")
         return cast(OperatorJobNode, job.nodes["projection"])
 
     live_output = downstream_output(job)
@@ -2244,14 +2244,14 @@ def test_publication_missing_sqlite_source_leaves_no_file(
         result = loaded.nodes["total"]
     else:
         assert "input" not in loaded.sources
-        result = loaded.nodes["total"].as_source()
+        result = loaded.nodes["total"].stored_source()
     assert result.as_table()["total"].to_pylist() == [8]
 
 
 def test_publication_reports_unsupported_job_backed_derived_source() -> None:
     database = InMemoryArrowDatabase()
     upstream = _run_job("upstream", database, 10)
-    source = upstream.nodes["total"].as_source(source_id="upstream_results")
+    source = upstream.nodes["total"].stored_source(source_id="upstream_results")
     job = PipelineJob("downstream", database=database)
     with job:
         _ = SelectDataColumns(("total",))(source, label="projection")
@@ -2606,7 +2606,7 @@ def test_read_only_publication_never_reads_operator_rows_through_a_slot(
         cache_mode=CacheMode.LOG,
     )
     assert upstream.run().ok
-    rows = upstream.nodes["projection"].as_source()
+    rows = upstream.nodes["projection"].stored_source()
     if cached:
         rows = rows.cached(cache_database=DeltaTableDatabase(tmp_path / "cache"))
 

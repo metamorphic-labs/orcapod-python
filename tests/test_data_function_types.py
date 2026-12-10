@@ -313,7 +313,7 @@ def test_a_job_reads_and_reuses_results_from_before_output_keys_were_stored(
         (12, "3-4"),
         (30, "5-6"),
     ]
-    derived = loaded.nodes["fn"].as_source().as_table(all_info=True)
+    derived = loaded.nodes["fn"].stored_source().as_table(all_info=True)
     assert sorted(
         zip(derived["product"].to_pylist(), derived["label"].to_pylist())
     ) == [
@@ -374,7 +374,7 @@ def test_a_job_joins_legacy_ephemeral_results_with_current_results(
     job = run_job("new", 5, legacy, write_ephemeral=False)
     node = job.nodes["fn"]
     expected = [("new", 20, "5-4"), ("old", 12, "3-4")]
-    for table in (node.get_all_records(), node.as_source().as_table(all_info=True)):
+    for table in (node.get_all_records(), node.stored_source().as_table(all_info=True)):
         assert table is not None
         assert sorted(
             (r["k"], r["product"], r["label"]) for r in table.to_pylist()
@@ -537,7 +537,7 @@ def test_a_saved_job_names_the_type_and_major_and_loads_with_the_librarys_revisi
     loaded = PipelineJob.load(path, database=DeltaTableDatabase(tmp_path / "store"))
     rows = sorted(
         tuple(data[k] for k in keys)
-        for _, data in loaded.nodes["fn"].as_source().iter_data()
+        for _, data in loaded.nodes["fn"].stored_source().iter_data()
     )
     assert rows == sorted(three(x, y) for x, y in ((3, 4), (5, 6)))
 
@@ -546,7 +546,7 @@ def test_a_saved_job_names_the_type_and_major_and_loads_with_the_librarys_revisi
     rev2 = dataclasses.replace(PYTHON_FUNCTION, revision=2)
     monkeypatch.setitem(data_function.DECLARATIONS, rev2.type_id, rev2)
     reloaded = PipelineJob.load(path, database=DeltaTableDatabase(tmp_path / "store"))
-    assert list(reloaded.nodes["fn"].as_source().iter_data()) == []
+    assert list(reloaded.nodes["fn"].stored_source().iter_data()) == []
 
 
 # ---------------------------------------------------------------------------

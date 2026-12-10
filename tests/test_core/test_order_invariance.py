@@ -1221,7 +1221,7 @@ def test_plain_derived_source_and_rows_agree_on_data_and_token_fields() -> None:
         node = job.nodes["selected"]
         node.attach_databases(pipeline_database=job.database, cache_mode=CacheMode.LOG)
         job.run()
-        _assert_stream_and_row_fields(node.as_source(), native_async=False)
+        _assert_stream_and_row_fields(node.stored_source(), native_async=False)
 
 
 @pytest.mark.parametrize(
@@ -1404,7 +1404,7 @@ def _job(
             the side effect (``False``).
 
     Returns:
-        Each node's hashes and rows, ``as_source`` of a node, every stored table's rows
+        Each node's hashes and rows, ``stored_source`` of a node, every stored table's rows
         (volatile columns left out) and the loaded job's node hashes. A loaded node
         whose hashes differ from the saved job's fails here, in every role (a source
         slot's content hash excepted: a loaded slot over an in-memory table is unbound).
@@ -1443,8 +1443,8 @@ def _job(
             node.node_hash().to_string(),
         )
         out[f"{label}.rows"] = row_identity(list(node.iter_data()))
-    derived = job.nodes["pod" if pod else "join"].as_source()
-    out["as_source"] = (
+    derived = job.nodes["pod" if pod else "join"].stored_source()
+    out["stored_source"] = (
         derived.content_hash().to_string(),
         derived.pipeline_hash().to_string(),
         derived.source_id,
@@ -1509,7 +1509,7 @@ def _jobs_by_arrangement(role: str, tmp: Path, *, pod: bool) -> dict[str, Any]:
 def test_a_jobs_operators_and_side_effect_do_not_depend_on_the_arrangement(
     role: str, tmp_path: Path
 ) -> None:
-    """Node hashes, stored paths and rows, as_source and a loaded job; sync and async.
+    """Node hashes, stored paths and rows, stored_source and a loaded job; sync and async.
 
     The loaded job must have the saved job's pipeline hash at every node and content
     hash at every node but the source slots, which are left out because an in-memory

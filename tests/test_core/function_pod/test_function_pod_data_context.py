@@ -210,7 +210,7 @@ def _routes(
             observe(f"{mode} pipeline cache hit", lambda: run(make_job()))
             observe(f"{mode} result cache hit", lambda: run(make_job("b")))
             observe(f"{mode} load-only", lambda: run(make_job(), load_only=True))
-            observe(f"{mode} as_source rows", lambda: _rows(node.as_source()))
+            observe(f"{mode} stored_source rows", lambda: _rows(node.stored_source()))
             observe(
                 f"{mode} head",
                 lambda: ((view := node.head()).status, _table_snapshot(view.table)),
@@ -230,11 +230,11 @@ def _routes(
 
             observe(f"{mode} load", load)
             observe(
-                f"{mode} loaded as_source rows",
+                f"{mode} loaded stored_source rows",
                 lambda: _rows(
                     output_node(
                         PipelineJob.load(descriptor, database=store)
-                    ).as_source()
+                    ).stored_source()
                 ),
             )
 
@@ -254,19 +254,21 @@ def _routes(
             lambda: _rows(node.execute(source, error_policy="fail_fast")),
         )
         observe("direct node store", lambda: _table_snapshot(node.get_all_records()))
-        observe("direct node as_source rows", lambda: _rows(node.as_source()))
+        observe("direct node stored_source rows", lambda: _rows(node.stored_source()))
         observe(
-            "direct node as_source table",
+            "direct node stored_source table",
             lambda: _table_snapshot(
-                node.as_source().as_table(columns={"context": True})
+                node.stored_source().as_table(columns={"context": True})
             ),
         )
         descriptor = folder / "direct.json"
         job.save(descriptor)
         observe(
-            "direct node loaded as_source rows",
+            "direct node loaded stored_source rows",
             lambda: _rows(
-                output_node(PipelineJob.load(descriptor, database=store)).as_source()
+                output_node(
+                    PipelineJob.load(descriptor, database=store)
+                ).stored_source()
             ),
         )
 

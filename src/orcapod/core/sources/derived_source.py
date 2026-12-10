@@ -308,13 +308,13 @@ class DerivedSource(RootSource):
     Provisional in data context v1, in both forms (ITL-1331, ``PROVISIONAL_SOURCES``):
     its source id and hashes are not frozen and may change in a later release (ITL-1317),
     and so are those of every step downstream of it. Building one, also through
-    ``node.as_source()``, ``from_config`` or a loaded job, issues
+    ``node.stored_source()``, ``from_config`` or a loaded job, issues
     ``ProvisionalHashWarning`` once per process.
 
     There are two forms.
 
-    **Plain** (``tags_as_data`` not given), created by ``FunctionNode.as_source()``
-    or ``OperatorNode.as_source()``: a static stream backed by the computed records
+    **Plain** (``tags_as_data`` not given), created by ``FunctionNode.stored_source()``
+    or ``OperatorNode.stored_source()``: a static stream backed by the computed records
     of a DB-backed stream node. It presents the node's own tag and data columns.
     For each input lineage it reads the most recent readable stored record.
     Function ties in recording time use the greater result UUIDv7. Rows that
@@ -485,7 +485,7 @@ class DerivedSource(RootSource):
         from orcapod.core.nodes.staleness import RunHoldingNode
         from orcapod.pipeline.source_consistency import require_live_source_bindings
 
-        # A direct constructor call can also take a job node. The two as_source
+        # A direct constructor call can also take a job node. The two stored_source
         # methods explicitly identify their route.
         route: TagsAsDataRoute = kwargs.pop("_tags_as_data_route", "DerivedSource")
         source_only = bool(kwargs.pop("_source_only", False))
@@ -664,7 +664,7 @@ class DerivedSource(RootSource):
 
         Embed the origin's own config for a source, or the storage location for
         a job node. A default source ID is recomputed from the origin.
-        A read-only view's stored source saves as ``node.as_source()`` of the normally
+        A read-only view's stored source saves as ``node.stored_source()`` of the normally
         loaded node does, with the dependencies recorded in the saved graph.
 
         Args:
@@ -795,7 +795,9 @@ class DerivedSource(RootSource):
             record_id_columns=config.get("record_id_columns"),
             _stored_origin=from_node,
             _stored_dependencies=dependencies,
-            _tags_as_data_route="node.as_source()" if from_node else "DerivedSource",
+            _tags_as_data_route="node.stored_source()"
+            if from_node
+            else "DerivedSource",
         )
 
     # -------------------------------------------------------------------------
@@ -905,7 +907,7 @@ class DerivedSource(RootSource):
 
         The name is the node's label when this source was made, so it stays stable
         when a later compile of the node's job relabels the node (ITL-2122); a new
-        ``as_source()`` takes the current label.
+        ``stored_source()`` takes the current label.
         """
         if self._explicit_source_id is None and self.live_source_inputs is None:
             return self._origin_label
@@ -928,7 +930,7 @@ class DerivedSource(RootSource):
         """Expose a reopened reader's physical storage to slot binding validation.
 
         A read-only view's result (``_source_only``) is exposed too: it reads the
-        same stored run as the loaded node's ``as_source()``, so it is refused where
+        same stored run as the loaded node's ``stored_source()``, so it is refused where
         that is. Only its stored identity is read, never its live inputs.
         """
         if isinstance(self._origin, RootSource) or not (

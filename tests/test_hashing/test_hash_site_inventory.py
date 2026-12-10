@@ -123,12 +123,12 @@ def test_derived_source_docstring_documents_policy_markers() -> None:
 
 
 def test_job_guide_says_which_stored_records_a_derived_source_reads() -> None:
-    """``as_source()`` reads the latest record per lineage, not every stored record."""
+    """``stored_source()`` reads the latest record per lineage, not every stored record."""
     guide = (PROJECT_ROOT / "docs" / "concepts" / "pipeline-job.md").read_text(
         encoding="utf-8"
     )
     (entry,) = [
-        part for part in guide.split("\n- ") if part.startswith("**`as_source()`**")
+        part for part in guide.split("\n- ") if part.startswith("**`stored_source()`**")
     ]
     entry = " ".join(entry.split())
     assert "the most recent readable stored record per input lineage" in entry

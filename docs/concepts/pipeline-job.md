@@ -121,19 +121,19 @@ Three more things a job node offers:
   rows computed by earlier runs of the same job over the same source with other inputs.
   Pass `columns={"meta": True}` to include the record of each call (function name and
   version, time, Python version).
-- **`as_source()`** returns a `DerivedSource` that selects the most recent readable
+- **`stored_source()`** returns a `DerivedSource` that selects the most recent readable
   stored record per input lineage. You can use it as the input of another pipeline
   even before the node has run in this process.
 - **`upstreams`** and **`label`** let you walk the pipeline backwards.
 
-Saving a job with an `as_source()` input over Delta Lake storage records the
+Saving a job with a `stored_source()` input over Delta Lake storage records the
 upstream node's storage location. `PipelineJob.load()` and
 `PipelineRepository.load()` reconnect such an input when they can open the saved
 Delta tables with their own storage settings. For an S3 location the saved
 location also names the store's endpoint (never its credentials): a reader whose
 settings select another endpoint is not connected to it. If a saved location is
 unavailable, or on another endpoint, loading warns and leaves the slot unbound. Warnings when reading a
-reconnected input identify the receiving slot. An `as_source()` input over
+reconnected input identify the receiving slot. A `stored_source()` input over
 connector-backed storage saves no location: loading leaves its slot unbound, and
 you rebind it by hand (ITL-2079).
 
@@ -141,7 +141,7 @@ As a stopgap pending ITL-1559, a job cannot absorb steps from another job by
 capturing compiled nodes or other streams that depend on the other job's
 bindable source slots (`SourceJobNode`). The same restriction applies to
 standalone `SourceJobNode` objects, even when unbound. Pass the source itself to
-record a new chain, or use `node.as_source()` to read the stored results of an
+record a new chain, or use `node.stored_source()` to read the stored results of an
 earlier job. A job can pass its own slots directly into new steps while their
 original bindings are in place. The ITL-1559 stopgap refuses streams built
 outside the job over one of its own slots. Build the step from the slot inside
@@ -213,9 +213,9 @@ database. A view opened from a job file can also expose operators with an existi
 cache. A view of a publication exposes no operator rows: neither its operators
 nor a source slot bound to an operator's stored results, which it reports
 unavailable. These stored sources preserve the identity, Arrow schemas, provenance and
-row selection of `node.as_source()` and can feed another job. A stored-result
+row selection of `node.stored_source()` and can feed another job. A stored-result
 source whose database has no matching rows raises `RuntimeError` when read. A job
-that uses one saves and publishes as it would with `node.as_source()` of the
+that uses one saves and publishes as it would with `node.stored_source()` of the
 normally loaded job; the saved binding records the upstream job's dependencies as
 its saved graph holds them, for the check against feedback between jobs.
 
@@ -299,7 +299,7 @@ Only function results are shared. What the job's nodes store stays the job's own
 its database and name, whatever `result_database` is: each function node's pipeline records
 (which rows the job read), an operator's cache and a side-effect pod's log. So a job still
 reads only its own rows: two jobs over different sources share one result table, and each
-job's nodes, their `as_source()` and a loaded job show the rows of that job's inputs only.
+job's nodes, their `stored_source()` and a loaded job show the rows of that job's inputs only.
 A `CachedSource` is not a node of the job: its cache is kept in the cache database and at
 the path it was created with, whatever job reads it, so two jobs given one `CachedSource`
 (or one cache database and path) share its cache.
@@ -320,7 +320,7 @@ Every run reads a function node's stored tables (its result table and its pipeli
 records) as they are when the node starts: results that another job, or another handle on
 the same database (a second `DeltaTableDatabase` over the same directory, another
 process), committed before then are reused, not computed again. `get_all_records()` and
-the first read through `as_source()` likewise read the tables as they are at that read.
+the first read through `stored_source()` likewise read the tables as they are at that read.
 After `as_table()` or row iteration caches the results, reads reuse those rows until
 `check_for_new_data()` refreshes them. A downstream job checks its sources at the start
 of each run.
@@ -519,11 +519,11 @@ never changes a node's schema or where its results are stored.
 
 A binding must be independent of every bindable source slot and every node
 of its own job, including dependencies reached through operators,
-`node.as_source()`, or other source wrappers. As a stopgap pending ITL-1559,
+`node.stored_source()`, or other source wrappers. As a stopgap pending ITL-1559,
 Orcapod checks this when binding, when reading the slot directly, and before
 each job or node run, including a load-only run. This also protects the schema
-and hash lookups needed to construct an `as_source()` result. Pass the
-underlying source, or use another job's `node.as_source()` to read stored results.
+and hash lookups needed to construct a `stored_source()` result. Pass the
+underlying source, or use another job's `node.stored_source()` to read stored results.
 The stored-result source still uses its origin's schema and keys, so Orcapod
 checks the origin's inputs across jobs. If those inputs reach another node in
 the receiving job, the error names that node and the receiving slot. If those
@@ -539,7 +539,7 @@ try:
     job_a.bind(sources={"mice": projection})
 except SourceSpecMismatchError as error:
     print(error)
-# Binding source slot 'mice' to a source that depends on source slot 'mice' is not supported yet (ITL-1559). Pass the underlying source, or use a non-slot node's as_source() to read stored results.
+# Binding source slot 'mice' to a source that depends on source slot 'mice' is not supported yet (ITL-1559). Pass the underlying source, or use a non-slot node's stored_source() to read stored results.
 ```
 
 A job made without sources has **unbound** slots. It can still be run: nodes that depend on
@@ -753,7 +753,7 @@ A full load imports the saved functions and rebuilds their pods. Load only jobs 
 function modules and database bindings you trust.
 
 - Its nodes have not run in this process, so they are empty. `get_all_records()` and
-  `as_source()` read what the database holds for the node: here the three rows of cohort A
+  `stored_source()` read what the database holds for the node: here the three rows of cohort A
   and the one of cohort B, because both cohorts were read through a source named `"mice"`.
 - `loaded.run()` reuses stored results and computes missing results where the function
   is available. A function that cannot be restored issues `FunctionRestorationWarning`
@@ -809,7 +809,7 @@ The saved job keeps the configuration of each in-memory source without its data,
 so bind those sources again with `job.bind(sources=...)` before running the loaded job
 with `load_only=True`.
 For a source derived from another job's stored results, rebind it with the
-upstream job's `node.as_source()`.
+upstream job's `node.stored_source()`.
 
 ```python
 from orcapod import PipelineRepository
@@ -828,7 +828,7 @@ print(entries[0].source_slots, entries[0].function_nodes)
 # ('mice',) ('bmi',)
 
 published_job = reader.load(publication.name, ver=publication.version, database=database)
-rows = published_job.bmi.as_source().as_table().sort_by("subject_id")
+rows = published_job.bmi.stored_source().as_table().sort_by("subject_id")
 print(rows["subject_id"].to_pylist())
 # ['mouse_02', 'mouse_03', 'mouse_11']
 
@@ -948,7 +948,7 @@ repository whose database matches the saved result binding.
 ### Publish an operator view that readers can extend
 
 Use a separate job to publish the operators readers can build on. In the view
-job, use `node.as_source()` on the producer's function nodes to read stored
+job, use `node.stored_source()` on the producer's function nodes to read stored
 results. The view needs only those sources and reconstructable operators.
 
 ```python
@@ -963,9 +963,9 @@ producer = repository.publish(job, name="view_inputs")
 
 view_job = PipelineJob("bmi_view", database=database)
 with view_job:
-    metrics = job.bmi.as_source().map_data(bmi="metric", label="metrics")
+    metrics = job.bmi.stored_source().map_data(bmi="metric", label="metrics")
     metrics.map_data(metric="reading", label="readings")
-    job.mass.as_source().map_data(mass="grams", label="weights")
+    job.mass.stored_source().map_data(mass="grams", label="weights")
 view_job.run()
 view_publication = repository.publish(view_job)
 ```
@@ -991,11 +991,11 @@ print(sorted(loaded_view.nodes))
 A stored-result source takes its slot name from the origin node's label.
 Two sources that would take the same slot name raise
 `SourceSlotNameCollisionError`. Pass a distinct `source_id=` to one of the
-producer's `as_source()` calls and use that name when restoring the binding.
+producer's `stored_source()` calls and use that name when restoring the binding.
 Previously saved jobs keep their recorded slot names.
 
 Use the same loaded view to extend its operator steps. A separate
-`PipelineJob` can start from stored function results via `node.as_source()`.
+`PipelineJob` can start from stored function results via `node.stored_source()`.
 Operator outputs are outside this published-view workflow.
 
 An operator job saved with directly captured root sources lists their slot names
@@ -1067,7 +1067,7 @@ authority. A function pod runs the installed implementation, which may have chan
 since publication. Check `job_from_template.unbound_sources` for sources the loader
 could not reconstruct, and provide compatible inputs with `bind(sources=...)`.
 Branches with unbound inputs wait for their sources while independent branches can run.
-A source created with `node.as_source()` can reconnect to an upstream job's stored
+A source created with `node.stored_source()` can reconnect to an upstream job's stored
 results when its saved configuration includes that location and the reader can open it.
 For a blueprint with only declared source slots, use `PipelineJob.from_pipeline`
 with explicit source bindings.

@@ -175,7 +175,7 @@ with (patch.object(DeltaTableDatabase, "__init__", checked_init),
     restored = PipelineJob.load("reader.json")
     assert restored.name == job.name
     assert sorted(restored.nodes) == sorted(job.nodes)
-    assert sorted(restored.nodes["scale"].as_source().as_table()["scaled"].to_pylist()) == [70, 90]
+    assert sorted(restored.nodes["scale"].stored_source().as_table()["scaled"].to_pylist()) == [70, 90]
     publication = repo.publish(restored)
     assert publication.name == job.name
     assert repo.list_versions(("examples", "totals"))[0].job_hash != publication.job_hash
@@ -622,7 +622,7 @@ with warnings.catch_warnings(record=True) as captured:
     assert job.add_from_template(Path("saved.json")) == {"compute": "compute", "rows": "rows"}
 assert sum(w.category is FunctionRestorationWarning for w in captured) == 2
 assert job.nodes["compute"] is existing
-assert existing.as_source().as_table()["y"].to_pylist() == [4]
+assert existing.stored_source().as_table()["y"].to_pylist() == [4]
 """,
     )
 
@@ -840,7 +840,7 @@ def test_template_reconnects_saved_job_result_source(tmp_path: Path) -> None:
 from template_pods import scale
 
 consumer = PipelineJob("consumer", database=DeltaTableDatabase("consumer"))
-results = job.nodes["total"].as_source(source_id="published_results")
+results = job.nodes["total"].stored_source(source_id="published_results")
 with consumer:
     scale.pod(results, label="scale")
 consumer.run()

@@ -60,7 +60,7 @@ def warn_provisional_source(name: str) -> None:
 
 
 TagsAsDataRoute: TypeAlias = Literal[
-    "DerivedSource", "node.as_source()", "SpiralDBTableSource"
+    "DerivedSource", "node.stored_source()", "SpiralDBTableSource"
 ]
 
 

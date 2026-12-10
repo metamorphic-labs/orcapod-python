@@ -261,10 +261,10 @@ def _rename(pairs: list[tuple[str, str]], reverse: bool) -> dict[str, str]:
 
 def _record_view(view: PipelineJob, producer: PipelineJob, reverse: bool) -> None:
     with view:
-        left = producer.measures.as_source().map_data(
+        left = producer.measures.stored_source().map_data(
             _rename([("value", "reading"), ("weight", "mass")], reverse), label="left"
         )
-        right = producer.totals.as_source().map_data(
+        right = producer.totals.stored_source().map_data(
             _rename([("quantity", "count"), ("cost", "price")], reverse), label="right"
         )
         first, second = (right, left) if reverse else (left, right)
@@ -337,8 +337,8 @@ def _extend(
     labels = ("right", "left") if reverse else ("left", "right")
     assert tuple(node.label for node in view.combined.upstreams) == labels
     expected = {
-        "measures": producer.measures.as_source(),
-        "totals": producer.totals.as_source(),
+        "measures": producer.measures.stored_source(),
+        "totals": producer.totals.stored_source(),
     }
     # Saved job-backed bindings over Delta storage reconnect on load (ITL-2072).
     assert view.unbound_sources == []
@@ -348,7 +348,7 @@ def _extend(
     for name, source in slots.items():
         assert source.content_hash() == expected[name].content_hash()
     assert view.is_runnable("combined")
-    wrong_source = producer.measures.as_source(source_id="alternate")
+    wrong_source = producer.measures.stored_source(source_id="alternate")
     view.bind(sources={"measures": wrong_source})
     with view:
         with pytest.raises(
@@ -362,14 +362,16 @@ def _extend(
         with pytest.raises(InconsistentSourceError, match="outside this job"):
             _ = view.right.map_data(price="borrowed", label="borrowed")
     with pytest.raises(SourceSpecMismatchError, match="node 'left' of the same job"):
-        view.bind(sources={"measures": view.left.as_source()})
+        view.bind(sources={"measures": view.left.stored_source()})
     with PipelineJob("dependent", database) as dependent:
-        _ = view.left.as_source().map_data(reading="value", mass="weight", label="back")
+        _ = view.left.stored_source().map_data(
+            reading="value", mass="weight", label="back"
+        )
     with pytest.raises(SourceSpecMismatchError, match="cycle.*ITL-1559"):
-        view.bind(sources={"measures": dependent.back.as_source()})
+        view.bind(sources={"measures": dependent.back.stored_source()})
 
     # A second object with the saved identity is still a replacement binding.
-    twin = producer.measures.as_source()
+    twin = producer.measures.stored_source()
     assert twin.content_hash() == slots["measures"].content_hash()
     view.bind(sources={"measures": twin})
     with view:
@@ -524,7 +526,7 @@ def test_stored_result_label_changes_only_the_consumer_node_hash(
             label="measurements",
         )
     _ = producer.run()
-    original = producer.measurements.as_source()
+    original = producer.measurements.stored_source()
     if read_only:
         repository = PipelineRepository(InMemoryArrowDatabase())
         _ = repository.publish(producer)
@@ -591,8 +593,8 @@ def test_stored_result_slot_collision_offers_explicit_source_id(
         _ = pod(source, label="measurements")
     _ = left.run()
     _ = right.run()
-    a = left.measurements.as_source()
-    b = right.measurements.as_source()
+    a = left.measurements.stored_source()
+    b = right.measurements.stored_source()
     mapping = (
         {"quantity": "right_value", "cost": "right_weight"}
         if different_schemas
@@ -608,7 +610,7 @@ def test_stored_result_slot_collision_offers_explicit_source_id(
             SourceSlotNameCollisionError, match="'measurements'.*source_id="
         ):
             _ = MapData(mapping)(second_input, label="right_view")
-        b = right.measurements.as_source(source_id="right_measurements")
+        b = right.measurements.stored_source(source_id="right_measurements")
         second_input = SourceNode.from_stream(b) if declared else b
         _ = MapData(mapping)(second_input, label="right_view")
     assert set(consumer.nodes) == {

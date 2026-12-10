@@ -127,7 +127,7 @@ class TestIterDatasReadOnly:
 
     def test_run_cache_only_raises_and_points_to_the_stored_view(self):
         """run() on a CACHE_ONLY node computes nothing: its input is unavailable, so it
-        has nothing to run or look up, and it says to read ``as_source()`` (ITL-1095)."""
+        has nothing to run or look up, and it says to read ``stored_source()`` (ITL-1095)."""
         from orcapod.pipeline.serialization import LoadStatus
 
         node = _make_node()
@@ -137,7 +137,7 @@ class TestIterDatasReadOnly:
 
         with patch.object(node, "execute") as mock_exec:
             for load_only in (False, True):
-                with pytest.raises(RuntimeError, match=r"as_source\(\)"):
+                with pytest.raises(RuntimeError, match=r"stored_source\(\)"):
                     node.run(load_only=load_only)
             mock_exec.assert_not_called()
 

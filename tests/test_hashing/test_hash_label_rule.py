@@ -675,7 +675,7 @@ class TestNamesHoldBareDigests:
 
         assert labelled.startswith(f"{CONTENT_HASH_LABEL}:")
 
-        from_node = node.as_source()
+        from_node = node.stored_source()
         assert from_node.source_id == f"derived_v1:label_rule_job:{labelled}"
 
         plain = DerivedSource(origin=node)

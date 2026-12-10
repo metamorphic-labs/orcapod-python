@@ -38,10 +38,10 @@ def binding_dependency_error(
     target = "a source slot" if name is None else f"source slot {name!r}"
     if isinstance(dependency, SourceJobNode):
         detail = f"source slot {dependency.name!r}"
-        remedy = "use a non-slot node's as_source() to read stored results"
+        remedy = "use a non-slot node's stored_source() to read stored results"
     else:
         detail = f"node {dependency.label!r} of the same job"
-        remedy = "use another job's node.as_source() to read stored results"
+        remedy = "use another job's node.stored_source() to read stored results"
     return SourceSpecMismatchError(
         f"Binding {target} to a source that depends on {detail} "
         f"is not supported yet (ITL-1559). Pass the underlying source, or {remedy}."

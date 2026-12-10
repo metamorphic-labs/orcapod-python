@@ -143,7 +143,7 @@ Standalone lazy operators and function pods over a job node discard their
 cached rows after a contributing slot is rebound. The next read uses the
 node's current rows. Run the job again to produce rows for the new binding.
 
-A source created with `node.as_source()` reads the stored results for the
+A source created with `node.stored_source()` reads the stored results for the
 origin's current binding, including when wrapped in a `CachedSource`. The
 rebind makes any job that uses this source stale so it recomputes on the next
 run. If the origin has no stored results for its current binding, the source
@@ -153,7 +153,7 @@ otherwise mix bindings.
 
 As a stopgap pending ITL-1559, a job refuses bindable source slots
 (`SourceJobNode`) from another job or created standalone, including through a
-stream built from one. Pass the source itself, or use `node.as_source()` to read
+stream built from one. Pass the source itself, or use `node.stored_source()` to read
 another job's stored results. A schema-only `SourceNode` declares a new unbound
 slot for each job that captures it.
 
@@ -162,8 +162,8 @@ own slot. Pass that slot directly into a step inside the job, or pass the
 source itself.
 
 Binding through a live input to any bindable slot, or binding to a node of the
-receiving job even through `as_source()`, raises `SourceSpecMismatchError`
-(ITL-1559). Another job's `node.as_source()` can provide stored results when its
+receiving job even through `stored_source()`, raises `SourceSpecMismatchError`
+(ITL-1559). Another job's `node.stored_source()` can provide stored results when its
 inputs are independent of the receiving job's nodes, including through other
 jobs' bindings. The error names the dependency or the slots involved in a
 cycle. A refused batch preserves all existing bindings.
@@ -188,7 +188,7 @@ The same rule applies to wrappers. Each of these pairs raises
 | --- | --- |
 | A source and a `CachedSource` over it | Build the cache once and use it in both places. |
 | Two caches over one source, or a cache and its inner cache | Choose one cache object and reuse it. |
-| Two calls to `node.as_source()` on one node | Call `as_source()` once and reuse the result. |
+| Two calls to `node.stored_source()` on one node | Call `stored_source()` once and reuse the result. |
 | Two `DerivedSource(tags_as_data=...)` objects with the same hash | Build one derived source and reuse it. |
 | A source or its cache paired with a `SourceProxy` restored for it | Choose one source object and reuse it. |
 
@@ -814,7 +814,7 @@ same table, so two sources on one table have the same `source_id` and `content_h
 whatever their restrictions, and a row's result is computed once and shared. One
 consequence: with a shared store, reading a job node's stored records back
 with `get_all_records()` includes rows from all restrictions read by jobs with that
-same pipeline. `node.as_source()` keeps the most recent readable version of each lineage. The rows
+same pipeline. `node.stored_source()` keeps the most recent readable version of each lineage. The rows
 sent downstream during a run are only the rows that run read.
 
 #### Restricting a source versus filtering in the pipeline
@@ -1100,7 +1100,7 @@ print(Condition.of(day=day, started=started, recorded=recorded))
   `RestrictedAggregationWarning` listing each source and step in alphabetical order by slot
   name or direct source label, then by step label.
 - **Stored rows stay.** A run over a restricted source deletes nothing: a job node shows the
-  rows of its current run, and `node.as_source()` reads the latest stored row per lineage.
+  rows of its current run, and `node.stored_source()` reads the latest stored row per lineage.
 
 `where()` copies the source and applies the restriction to the copy. ITL-1219 tracks exposing
 the two steps separately and extending restrictions to other source types.
@@ -1487,8 +1487,8 @@ forms: its identity may change in a later release.
 
 **Reading a job's results.** A `DerivedSource` reads the stored results of a node of a
 [`PipelineJob`](function-pods.md#pipelinejob-database-backed-cached-execution) that has run
-and presents them as a new source. You get one by calling `as_source()` on the node, for
-example `job.bmi.as_source()`. This is useful for chaining pipeline stages: run a
+and presents them as a new source. You get one by calling `stored_source()` on the node, for
+example `job.bmi.stored_source()`. This is useful for chaining pipeline stages: run a
 job, then use one of its outputs as the input of a new pipeline.
 
 The default source id includes the job's name and the node's content hash, for example
@@ -1516,7 +1516,7 @@ Older rows of other lineages still appear. Other selection rules are planned. A 
 origin read must supply complete, non-null source/record pairs.
 
 With the default lineage-based record IDs, a
-`CachedSource` over `node.as_source()` refuses the entire delivery with
+`CachedSource` over `node.stored_source()` refuses the entire delivery with
 `CachedSourceChangedRowError` if a newer stored result changes a lineage the cache already
 holds, so use a new cache path for the updated results.
 
@@ -1529,7 +1529,7 @@ pipeline records and the function results and performs no writes or computation.
 Discovery recovers the pipeline name relative to the database view. A job named
 `"daily"` written through `database.at("shared")` is named `daily` from that view
 and `shared/daily` from the root. Use the same database view as the job to recover
-the identity of `node.as_source()`. Pass `entry.as_source(pipeline_name="alias")`
+the identity of `node.stored_source()`. Pass `entry.stored_source(pipeline_name="alias")`
 to open it under a surrogate name. A surrogate changes the source ID, content hash
 and provenance values that contain the source ID. A job with no enclosing pipeline
 folder is listed with `pipeline_name=None` and needs a surrogate to open.
@@ -1573,7 +1573,7 @@ with TemporaryDirectory() as directory:
 
     (entry,) = discover_function_results(DeltaTableDatabase(directory))
     print(entry.function_name)
-    rows = entry.as_source().as_table().sort_by([("site", "ascending"), ("sample", "ascending")])
+    rows = entry.stored_source().as_table().sort_by([("site", "ascending"), ("sample", "ascending")])
     print(rows.to_pylist())
 # to_metric
 # [{'site': 'north', 'sample': 'a', 'meters': 1.6, 'kilograms': 0.9}, {'site': 'south', 'sample': 'b', 'meters': 1.8, 'kilograms': 1.2}]
@@ -1664,7 +1664,7 @@ Things to know:
 - The copy equals the tag when the source is read. After that it is ordinary data: a function
   may replace it and `map_data` may rename it, while the tag stays as it was.
 - It works on any source (`DerivedSource(source, tags_as_data=...)`) and on a job node
-  (`job.bmi.as_source(tags_as_data=...)`).
+  (`job.bmi.stored_source(tags_as_data=...)`).
 - It is a **new source**, not a step in the origin's pipeline: `upstreams` is empty, and it
   has provenance columns of its own, like the result of handing the same rows to
   `ArrowTableSource`. Use it in place of the origin. Pass `source_id` when deriving from another source
@@ -1722,13 +1722,13 @@ print(sorted(PROVISIONAL_SOURCES))
 | Source | What is still open |
 |---|---|
 | `PollingSource` | Its default source id hashes the implementation's identity. Its provisional content hash holds the source id, implementation identity, sorted tag names and record ID columns. The tag and data schemas, including data-tags, enter the pipeline hash. |
-| `DerivedSource`, both forms | the plain form (`node.as_source()`) hashes its full source id, Arrow schema identity, empty key tuple and record-id policy (ITL-1564); the `tags_as_data` form changed just before this release (ITL-1317) |
+| `DerivedSource`, both forms | the plain form (`node.stored_source()`) hashes its full source id, Arrow schema identity, empty key tuple and record-id policy (ITL-1564); the `tags_as_data` form changed just before this release (ITL-1317) |
 
-So everything built on a `DerivedSource`, whether it came from `node.as_source()` or from
+So everything built on a `DerivedSource`, whether it came from `node.stored_source()` or from
 `DerivedSource(origin, tags_as_data=...)`, is provisional too: every step downstream of it
 keeps its hashes only until its identity is decided.
 
-Building one, directly, through `node.as_source()` on a function or operator node, from a
+Building one, directly, through `node.stored_source()` on a function or operator node, from a
 saved config or by loading a saved job, issues `orcapod.errors.ProvisionalHashWarning` once
 per source kind per process; filter its class to silence it, as for
 [provisional operators](operators.md#provisional-operators).
@@ -1739,10 +1739,10 @@ per source kind per process; filter its class to silence it, as for
     if needed. How to promote a plain tag to a data-tag is still being designed.
 
     A non-empty mapping warns on first use per process for each of
-    `DerivedSource`, `node.as_source()` (shared by function and operator nodes),
+    `DerivedSource`, `node.stored_source()` (shared by function and operator nodes),
     and `SpiralDBTableSource`. Loading a job with such a mapping also warns for
     that route, even if the source stays unbound. Saved node-backed sources use
-    the `node.as_source()` route. The warning about `DerivedSource` identity is
+    the `node.stored_source()` route. The warning about `DerivedSource` identity is
     still issued separately.
 
 ## What a source does at a run

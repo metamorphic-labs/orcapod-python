@@ -502,7 +502,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     raise InconsistentSourceError(
                         f"Capturing source slot {stream.name!r} from outside this job "
                         "is not supported yet (ITL-1559). Pass the source itself, or "
-                        "use node.as_source() to read another job's stored results."
+                        "use node.stored_source() to read another job's stored results."
                     )
                 if prebuilt:
                     raise InconsistentSourceError(
@@ -558,7 +558,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         if slots.keys() | invocations.keys() != self._hash_graph.nodes.keys():
             raise InconsistentSourceError(
                 "Only a loaded job with a fully restored operator graph can be "
-                "extended. Use a function node's as_source() to read its stored "
+                "extended. Use a function node's stored_source() to read its stored "
                 "results in a new job."
             )
 
@@ -2326,7 +2326,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                         f"{len(missing)} of its input nodes: the saved file records a "
                         "node of a kind PipelineJob.load does not restore, so the nodes "
                         "below it cannot run, not even load-only. Read their stored "
-                        "results with node.as_source()."
+                        "results with node.stored_source()."
                     )
 
         # Later bindings can make previously distinct graph vertices equal.
@@ -3503,7 +3503,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         A full load imports the saved functions and rebuilds their pods. When a
         function cannot be restored, its node warns and can only replay results.
         The nodes have not run in this process, so they are empty (ITL-1095): read a node's stored
-        results through its stored view, ``job.nodes[label].as_source()``, or with
+        results through its stored view, ``job.nodes[label].stored_source()``, or with
         ``get_all_records()``. Operators store outputs only when caching is enabled;
         the stored view of a loaded operator whose run's rows cannot be named raises
         ``RuntimeError``.
@@ -3907,7 +3907,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             ):
                 logger.info(
                     "Source %s reads another job's stored results. Bind it again "
-                    "using the upstream job's node.as_source().",
+                    "using the upstream job's node.stored_source().",
                     slot_label,
                 )
                 continue

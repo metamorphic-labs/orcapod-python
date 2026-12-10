@@ -3450,7 +3450,7 @@ def pipeline_default_source_ids_as_source() -> dict[str, Any]:
         golden_adjust.pod(joined, label="adjust")
     job.run()
     for kind, label in (("operator_node", "joined"), ("function_node", "adjust")):
-        source = job.nodes[label].as_source()
+        source = job.nodes[label].stored_source()
         out[f"as_source[{kind}].source_id"] = source.source_id
         out[f"as_source[{kind}].content_hash"] = source.content_hash().to_string()
     return out

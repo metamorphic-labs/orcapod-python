@@ -5,7 +5,7 @@ One class per finding; each test fails without its fix:
 1. a ``CachedSource`` reloaded under a bumped reader version refuses a cache of the
    old id instead of adding the new rows beside the old ones;
 2. two different sources whose names coincide are refused one job slot;
-3. a ``CachedSource`` over a default ``node.as_source()`` reloads with the saved id;
+3. a ``CachedSource`` over a default ``node.stored_source()`` reloads with the saved id;
 4. a job file with a source config saved before ITL-1425 is refused at load, also
    nested in a ``CachedSource`` config;
 5. the stream builder refuses a malformed kind part, and ``SourceProxy.source_name``
@@ -282,7 +282,7 @@ class TestFinding3CachedDefaultDerivedSource:
             with job:
                 ratio.pod(_csv(csv_path, tags, source_id="subjects"), label="calc")
             job.run()
-            derived = job.nodes["calc"].as_source()
+            derived = job.nodes["calc"].stored_source()
             cached = CachedSource(
                 derived, cache_database=DeltaTableDatabase(tmp_path / "cache")
             )
@@ -648,7 +648,7 @@ class TestThirdReview:
             with job:
                 ratio.pod(_csv(csv_path, tags, source_id="subjects"), label="calc")
             job.run()
-            plain = job.nodes["calc"].as_source().to_config()
+            plain = job.nodes["calc"].stored_source().to_config()
             assert plain["source_name"] is None
             assert plain["source_name_given"] is False
 

@@ -249,7 +249,7 @@ def test_a_job_stores_and_reads_back_every_float_bit(orchestrator: str) -> None:
     )
     job.run(orchestrator=run())
     node = job.nodes["kept"]
-    for table in (node.as_table(), node.as_source().as_table()):
+    for table in (node.as_table(), node.stored_source().as_table()):
         order = table.column("i").to_pylist()
         for name, expected in (("x", names), ("y", list(reversed(names)))):
             bits = table.column(name).combine_chunks().view(pa.uint64()).to_pylist()

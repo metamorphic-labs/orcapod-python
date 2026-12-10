@@ -326,7 +326,7 @@ def test_zero_rows_have_the_types_of_rows(tmp_path: pathlib.Path) -> None:
             ),
             label="same",
         )
-    empty = origin.nodes["same"].as_source()  # pyright: ignore[reportAttributeAccessIssue]  # a function job node; as_source before a run has no rows
+    empty = origin.nodes["same"].stored_source()  # pyright: ignore[reportAttributeAccessIssue]  # a function job node; stored_source before a run has no rows
     job = _job(tmp_path)
     job.bind(sources={"src": empty})
     with_rows = _bound_slot(tmp_path / "rows", _arrow_source([1], x_nullable=False))

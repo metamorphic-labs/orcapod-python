@@ -106,7 +106,7 @@ Where a hash appears, and in which form:
 | Labelled value | `__input_data_hash`, `__output_data_hash`, `__node_content_hash`, `__pipeline_instance_id`, the pipeline table's record id (`__pipeline_record_id`), the side-effect log's key and its `entry_id` column, the operator cache's `__pipeline_entry_id`, the record id (`_record_hash`) of operator-node and cached-source tables, the `_content_hash` column, the hashes in a saved job file, `InvocationContext.invocation_hash` |
 | Labelled, inside a hash input | a nested hash in a structure: `{"__type__": "hash", "label": "<label>", "digest": "<hex>"}`; a value-hashed cell in a table: `b"<extension name>;<hex of the extension metadata>::<label>:" + digest` (the logical type's whole identifier, which the hashed field also keeps as its extension name and metadata, so the type is part of the hash of a column with no value too); the input data hash in the entry-id preimage, the entry id in the instance-id preimage and the instance id in the record-id preimage (§3); the node content hash in the operator-node record hash; the sink hashes of the run snapshot (site 13); the ordered Arrow digest in a pandas value hash (§10); a file's hash in a directory entry |
 | Bare digest in a name | the function `uri` (its second component), the path components `schema:<pipeline digest>`, `instance:<content digest>` and `node:<content digest>`, system-tag column names, the operator `uri`, the function `uri` at the start of a function output's source-info token, source-node slot names, the run URI (`<job>@<snapshot>`) |
-| Labelled hash inside a source id | every default source id built from a hash: `<kind part>:<label>:<hex>` for an in-memory source (`arrow_table_v1:`, `dict_v1:`, `list_v1:`, `data_frame_v1:`, then the labelled table hash) and `<kind part>:<job path>:<label>:<hex>` for a `DerivedSource` over a job node given no `source_id`, in both forms (`node.as_source()` and `node.as_source(tags_as_data=...)`). The labelled part for both is built by `hash_source_name` in `core/sources/source_ids.py`; `<fold label>:<hex>` of a folded source id (`fold_system_tag_values`) |
+| Labelled hash inside a source id | every default source id built from a hash: `<kind part>:<label>:<hex>` for an in-memory source (`arrow_table_v1:`, `dict_v1:`, `list_v1:`, `data_frame_v1:`, then the labelled table hash) and `<kind part>:<job path>:<label>:<hex>` for a `DerivedSource` over a job node given no `source_id`, in both forms (`node.stored_source()` and `node.stored_source(tags_as_data=...)`). The labelled part for both is built by `hash_source_name` in `core/sources/source_ids.py`; `<fold label>:<hex>` of a folded source id (`fold_system_tag_values`) |
 
 A function node's table in v0.3, with the values it stores:
 
@@ -201,7 +201,7 @@ IDs and adds a positional-policy marker to its content identity.
 | `DictSource` | `dict_v1` | `dict_v1:arrow_v1:<hex>` of the table |
 | `ListSource` | `list_v1` | `list_v1:arrow_v1:<hex>` of the table |
 | `DataFrameSource` | `data_frame_v1` | `data_frame_v1:arrow_v1:<hex>` of the table |
-| `DerivedSource` (a node's records; `node.as_source()`) | `derived_v1` | `derived_v1:<job path>:content_hash_v1:<hex>` of the job name and the node's content hash |
+| `DerivedSource` (a node's records; `node.stored_source()`) | `derived_v1` | `derived_v1:<job path>:content_hash_v1:<hex>` of the job name and the node's content hash |
 | `DerivedSource` with `tags_as_data` | `derived_v1` | same default as the plain form for a job node. For an origin source, `source_id` is required (ITL-1313) |
 | `CSVSource` | `csv_v1` | `csv_v1:<file path as passed>` |
 | `DeltaTableSource` | `delta_table_v1` | `delta_table_v1:<path or URI of the table folder as passed>` |
@@ -1572,7 +1572,7 @@ For example, a recorded `Join(a, a)` yields the same system-tag columns as
 `Join(a, b)` when `a` and `b` have the same pipeline hash.
 For a self-join written before both positions were retained, load-only replay
 skips affected rows, a normal run recomputes them, and the saved node's
-`as_source()` can still read the original rows.
+`stored_source()` can still read the original rows.
 
 Item fields that differ only in name or metadata between two inputs' declarations are not
 refused: both paths give the first input's type (in the join's canonical input order).
@@ -2080,7 +2080,7 @@ What a schema must therefore agree on to be one identity:
 - **A polled batch** of a `PollingSource` whose declared schema fixed its identity must have
   the declared Arrow types (`impl.schema()` may return a `pa.Schema`); another is refused
   before it is committed.
-- **A stored read** of a `DerivedSource` (`node.as_source()`) must have its origin's Arrow
+- **A stored read** of a `DerivedSource` (`node.stored_source()`) must have its origin's Arrow
   types; a store that gives a column back as another type (Delta reads a `fixed_size_list`
   back as `large_list`, ITL-1275) is refused, naming the column and both types. A column's
   top-level nullability is the stored rows' own.
@@ -2246,7 +2246,7 @@ untouched. LOG computes fresh records for the new layout.
 
 **Rows of the current data context are the current entries.** Key lookups match rows of the
 current data context only, and every read of a whole table (a node's `as_table()`,
-`iter_data()`, `get_all_records()`, `as_source()`, a cached function's
+`iter_data()`, `get_all_records()`, `stored_source()`, a cached function's
 `get_all_cached_outputs()`, a stored operator node, a `CachedSource`) leaves rows of another
 data context out. Those rows are never changed or deleted, and a read that leaves rows out
 logs one warning per table with their number (logger `orcapod.contexts.stored`).

@@ -173,7 +173,7 @@ class TestFunctionJobNode:
         assert records is not None
         assert records.num_rows == 3
 
-    def test_as_source_returns_derived_source(self):
+    def test_stored_source_returns_derived_source(self):
         pf = PythonDataFunction(_double, output_keys="result")
         pod = FunctionPod(data_function=pf)
         stream = _make_stream(3)
@@ -186,7 +186,7 @@ class TestFunctionJobNode:
             result_database=result_db,
         )
         node.run()
-        source = node.as_source(source_id="stored")
+        source = node.stored_source(source_id="stored")
         assert isinstance(source, DerivedSource)
 
     def test_node_identity_path_uses_pipeline_hash(self):
@@ -300,7 +300,7 @@ class TestOperatorJobNode:
         table = node2.as_table()
         assert table.num_rows == 2
 
-    def test_as_source_returns_derived_source(self):
+    def test_stored_source_returns_derived_source(self):
         join = Join()
         s1, s2 = _make_joinable_streams()
         db = InMemoryArrowDatabase()
@@ -311,5 +311,5 @@ class TestOperatorJobNode:
             cache_mode=CacheMode.LOG,
         )
         node.run()
-        source = node.as_source(source_id="stored")
+        source = node.stored_source(source_id="stored")
         assert isinstance(source, DerivedSource)

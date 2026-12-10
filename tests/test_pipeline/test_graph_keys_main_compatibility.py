@@ -391,7 +391,7 @@ def bind_case(directory: Path, mode: str) -> dict[str, Any]:
         caught(run_and_read),
     ]
     steps["own_node"] = caught(
-        lambda: job.bind(sources={"left": job.nodes["right_doubled"].as_source()})
+        lambda: job.bind(sources={"left": job.nodes["right_doubled"].stored_source()})
     )
 
     other = PipelineJob("other", database=InMemoryArrowDatabase())

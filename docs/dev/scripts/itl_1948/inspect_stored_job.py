@@ -73,7 +73,7 @@ def write_job(
             summarize.pod(input_source(cohort, reverse_tags=reverse_tags), label=cohort)
     job.run()
     node = cast(FunctionJobNode, job.nodes["first"])
-    source = node.as_source(source_id=None if name else "explicit")
+    source = node.stored_source(source_id=None if name else "explicit")
     return (
         node.content_hash().to_string(),
         source.source_id,
@@ -227,7 +227,7 @@ def show_case(
     if name is not None:
         assert entries
         for entry in entries:
-            source = entry.as_source(pipeline_name=name)
+            source = entry.stored_source(pipeline_name=name)
             assert source.as_table().num_rows > 0
             print("opened source:", source.source_id)
     print("discovered names:", sorted(discovered, key=repr))

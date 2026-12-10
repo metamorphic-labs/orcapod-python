@@ -292,7 +292,7 @@ class TestJob:
         operator = reloaded.producer
         assert isinstance(operator, Filter)
         assert operator.condition == condition
-        assert _rows(reloaded.as_source()) == expected
+        assert _rows(reloaded.stored_source()) == expected
 
 
 # --- SpiralDB where ------------------------------------------------------------------

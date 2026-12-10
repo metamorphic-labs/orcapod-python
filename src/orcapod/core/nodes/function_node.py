@@ -2024,7 +2024,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         its result tables (persistent and ephemeral), every table its reads and its
         stale-completion check read. Called at the start of every run (``_begin_run``,
         and a load-only run) and at every read of what is stored
-        (``get_all_records``, so ``as_source()``): once per run or per read call and
+        (``get_all_records``, so ``stored_source()``): once per run or per read call and
         per table, never per row. Each node refreshes its own tables, so two nodes
         of one job that share a result table each look at it once in a run.
 
@@ -2456,7 +2456,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         """Clear in-memory output caches, content hash cache, and node identity path cache.
 
         The node then holds no run: it is stale and reads empty, as before its first run
-        in this process (ITL-1095). Its stored results stay stored (``as_source()``).
+        in this process (ITL-1095). Its stored results stay stored (``stored_source()``).
         """
         super().clear_cache()
         self._cached_output_datas.clear()
@@ -4894,7 +4894,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             return "no pipeline and result database binding is available"
         return None
 
-    def as_source(
+    def stored_source(
         self,
         tags_as_data: "Mapping[str, str] | None" = None,
         *,
@@ -4935,7 +4935,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             tags_as_data=tags_as_data,
             data_context=self.data_context_key,
             config=self.orcapod_config,
-            _tags_as_data_route="node.as_source()",
+            _tags_as_data_route="node.stored_source()",
         )
 
     # ------------------------------------------------------------------
@@ -5640,7 +5640,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         After a run (or ``execute``) the rows are the node's results in memory for that
         run's inputs, the first of what ``as_table`` returns. A node that has not run in
         this process, or whose input changed since (stale), shows no rows and says so,
-        pointing to ``run()`` and to ``as_source()`` for its stored results (ITL-1095);
+        pointing to ``run()`` and to ``stored_source()`` for its stored results (ITL-1095);
         the database is not read. The node has all of its rows, so with ``sort_by_tags``
         (or ``all_info``) the head is exactly ``as_table(...).slice(0, n)``, whatever
         order the rows were computed in. See ``StreamBase.head``.
@@ -5688,7 +5688,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         Read-only: never computes and never reads the database. Before a run in this
         process, or once the node is stale, the table has zero rows and the node's
-        columns (ITL-1095); ``as_source()`` reads what the database holds.
+        columns (ITL-1095); ``stored_source()`` reads what the database holds.
 
         Raises:
             RuntimeError: If the node was loaded and no database is attached.
@@ -5709,7 +5709,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         the rows are exactly those of that run's inputs, on either orchestrator, even
         though results of other inputs stay cached and stored (ITL-1093). A node that
         has not run in this process, whose run raised, or that is stale (its input
-        changed since its run) yields nothing (ITL-1095). ``as_source()`` reads the most
+        changed since its run) yields nothing (ITL-1095). ``stored_source()`` reads the most
         recent readable record for each lineage.
 
         Raises:
@@ -5785,7 +5785,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         Raises:
             RuntimeError: If no database is attached (``UNAVAILABLE``); if the node is
                 read-only and a full run requires a missing result; or if its input is unavailable
-                (``CACHE_ONLY``): read its stored rows with ``as_source()``.
+                (``CACHE_ONLY``): read its stored rows with ``stored_source()``.
             InconsistentSourceError: If distinct source objects share a content
                 hash, or sources with one ID differ in schema or key columns.
             SourceSpecMismatchError: If a bound source now depends on a bindable slot
@@ -5799,7 +5799,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         if status == LoadStatus.CACHE_ONLY:
             raise RuntimeError(
                 f"FunctionJobNode {self.label!r}: its input is unavailable, so it has "
-                "no inputs to run or look up; read its stored results with as_source()."
+                "no inputs to run or look up; read its stored results with stored_source()."
             )
         skipped = run_job_node(
             self,

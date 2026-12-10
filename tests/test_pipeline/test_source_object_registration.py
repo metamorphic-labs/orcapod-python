@@ -504,7 +504,15 @@ def test_standalone_slot_run_refuses_cycle_created_by_upstream_replacement() -> 
 
 @pytest.mark.parametrize(
     "entry",
-    ["table", "iteration", "async_iteration", "hash", "head", "preview", "as_source"],
+    [
+        "table",
+        "iteration",
+        "async_iteration",
+        "hash",
+        "head",
+        "preview",
+        "stored_source",
+    ],
 )
 def test_standalone_reads_refuse_slot_cycle_created_by_upstream_replacement(
     entry: str,
@@ -539,7 +547,7 @@ def test_standalone_reads_refuse_slot_cycle_created_by_upstream_replacement(
         "async_iteration": lambda: asyncio.run(read_async()),
         "hash": slot.content_hash,
         "head": slot.head,
-        "as_source": projection.as_source,
+        "stored_source": projection.stored_source,
     }
     with pytest.raises(SourceSpecMismatchError, match=message):
         _ = reads[entry]()
@@ -704,7 +712,7 @@ def test_from_stream_refuses_slot_dependency_before_inferring_name(
     target = r"slot 'a'" if name else r"a source slot"
     with pytest.raises(
         SourceSpecMismatchError,
-        match=rf"{target}.*slot 'b'.*ITL-1559.*Pass the underlying source.*as_source\(\)",
+        match=rf"{target}.*slot 'b'.*ITL-1559.*Pass the underlying source.*stored_source\(\)",
     ):
         _ = SourceJobNode.from_stream(candidate, name=name)
 
@@ -860,8 +868,8 @@ def test_plain_derived_sources_with_different_names_can_be_captured(
 ) -> None:
     job = _job(tmp_path, ("a",))
     job.run()
-    first = job.result_a.as_source(source_id="left")
-    second = job.result_a.as_source(source_id="right")
+    first = job.result_a.stored_source(source_id="left")
+    second = job.result_a.stored_source(source_id="right")
     assert first.content_hash() != second.content_hash()
     assert first.source_id != second.source_id
 
@@ -974,8 +982,8 @@ def wrapper_pair(tmp_path: Path, request: pytest.FixtureRequest):
     if kind == "two-as-source":
         job = _job(tmp_path, ("a",))
         job.run()
-        first = job.result_a.as_source()
-        return first, job.result_a.as_source(), first, "out"
+        first = job.result_a.stored_source()
+        return first, job.result_a.stored_source(), first, "out"
     if kind == "two-tag-copies":
         first = DerivedSource(
             source, tags_as_data={"t1": "tag_value"}, source_id="copied"
@@ -1143,8 +1151,10 @@ def test_cached_derived_sources_with_different_names_can_be_captured(
 ) -> None:
     job = _job(tmp_path, ("a",))
     job.run()
-    first = job.result_a.as_source(source_id="left").cached(InMemoryArrowDatabase())
-    second = job.result_a.as_source(source_id="right").cached(InMemoryArrowDatabase())
+    first = job.result_a.stored_source(source_id="left").cached(InMemoryArrowDatabase())
+    second = job.result_a.stored_source(source_id="right").cached(
+        InMemoryArrowDatabase()
+    )
     assert first.content_hash() != second.content_hash()
     assert first.source_id != second.source_id
     with Pipeline("diagnostics"):
@@ -1438,7 +1448,7 @@ def test_capture_refuses_foreign_source_slots(
 
     assert "'a'" in str(error.value)
     assert "Pass the source itself" in str(error.value)
-    assert "as_source()" in str(error.value)
+    assert "stored_source()" in str(error.value)
     assert "ITL-1559" in str(error.value)
     assert slot.bound_source is expected_binding
     assert set(receiver.nodes) == {"kept", "kept_result"}
@@ -1482,7 +1492,7 @@ def test_capture_accepts_own_slots_and_another_jobs_stored_results(
     def scale(out: int) -> int:
         return out * 10
 
-    stored_source = upstream.before.as_source()
+    stored_source = upstream.before.stored_source()
     with PipelineJob(database=InMemoryArrowDatabase()) as receiver:
         with pytest.raises(InconsistentSourceError, match="not supported yet"):
             scale.pod(upstream.before, label="borrowed")
@@ -1735,7 +1745,7 @@ def test_slot_binding_refuses_its_own_stored_results(
     kind: str, wrapped: bool, route: str
 ) -> None:
     job = _stored_result_job(kind)
-    stored = job.nodes["result"].as_source()
+    stored = job.nodes["result"].stored_source()
     source = stored.cached(InMemoryArrowDatabase()) if wrapped else stored
     if route == "recompiled":
         job.compile()
@@ -1753,7 +1763,7 @@ def test_slot_binding_refuses_its_own_stored_results(
 
 def test_capture_refuses_its_own_stored_results() -> None:
     job = _stored_result_job("operator")
-    stored = job.nodes["result"].as_source()
+    stored = job.nodes["result"].stored_source()
     with job:
         with pytest.raises(
             SourceSpecMismatchError, match=r"slot .*node 'result'.*ITL-1559"
@@ -1777,10 +1787,10 @@ def test_own_stored_results_introduced_by_proxy_rebind_are_refused(
     foreign = _stored_result_job(kind, offset=10, copy=True)
     # Give the two sources a shared, explicit identity so both pass the proxy's
     # identity check even after the jobs change bindings.
-    foreign_results = foreign.nodes["result"].as_source(
+    foreign_results = foreign.nodes["result"].stored_source(
         {"t1": "copy"}, source_id="stored_results"
     )
-    own_results = job.nodes["result"].as_source(
+    own_results = job.nodes["result"].stored_source(
         {"t1": "copy"}, source_id="stored_results"
     )
     assert own_results.content_hash() == foreign_results.content_hash()
@@ -1877,9 +1887,9 @@ def test_transitive_stored_result_capture_leaves_active_graphs_unchanged(
 ) -> None:
     job = _independent_branches_job()
     other = _feedback_job("other")
-    other.bind(sources={"other": job.nodes["left"].as_source()})
+    other.bind(sources={"other": job.nodes["left"].stored_source()})
     _ = other.run()
-    stored = other.nodes["result"].as_source()
+    stored = other.nodes["result"].stored_source()
     source = stored.cached(InMemoryArrowDatabase()) if cached else stored
     with Pipeline("outer", auto_compile=False) as outer:
         _ = total.pod(_shifted_source("outer", 0), label="kept")
@@ -1924,14 +1934,14 @@ def test_slot_binding_refuses_acyclic_stored_results_from_its_own_job(
 ) -> None:
     job = _independent_branches_job()
     other = _feedback_job("other")
-    other.bind(sources={"other": job.nodes["left"].as_source()})
+    other.bind(sources={"other": job.nodes["left"].stored_source()})
     _ = other.run()
     original = job.sources["b"]
 
     with pytest.raises(
         SourceSpecMismatchError, match=r"slot 'b'.*node 'left'.*ITL-1559"
     ):
-        _rebind(job, {"b": other.nodes["result"].as_source()}, setter=setter)
+        _rebind(job, {"b": other.nodes["result"].stored_source()}, setter=setter)
 
     assert job.sources["b"] is original
     assert job.nodes["b"].bound_source is original
@@ -1944,9 +1954,9 @@ def test_run_refuses_acyclic_stored_results_after_other_job_rebinds(
     job = _independent_branches_job()
     other = _feedback_job("other")
     _ = other.run()
-    stored = other.nodes["result"].as_source()
+    stored = other.nodes["result"].stored_source()
     job.bind(sources={"b": stored})
-    other.bind(sources={"other": job.nodes["left"].as_source()})
+    other.bind(sources={"other": job.nodes["left"].stored_source()})
 
     def unexpected_check() -> bool:
         pytest.fail("A source was checked before the invalid binding was refused")
@@ -1981,8 +1991,10 @@ def test_cold_side_effect_held_reads_refuse_rebound_stored_results(
         _ = same_columns.pod(root, label="result")
         _ = deliver.process(root, label="deliver")
     foreign = _feedback_job("a", copy=True)
-    own_rows = job.nodes["result"].as_source({"t1": "copy"}, source_id="stored_rows")
-    foreign_rows = foreign.nodes["result"].as_source(
+    own_rows = job.nodes["result"].stored_source(
+        {"t1": "copy"}, source_id="stored_rows"
+    )
+    foreign_rows = foreign.nodes["result"].stored_source(
         {"t1": "copy"}, source_id="stored_rows"
     )
     assert own_rows.content_hash() == foreign_rows.content_hash()
@@ -2017,13 +2029,13 @@ def test_stored_result_bindings_refuse_cross_job_feedback(
     setter: bool, chain: bool
 ) -> None:
     left, right = _feedback_job("left"), _feedback_job("right")
-    left_rows = left.nodes["result"].as_source()
-    right_rows = right.nodes["result"].as_source()
+    left_rows = left.nodes["result"].stored_source()
+    right_rows = right.nodes["result"].stored_source()
     middle = _feedback_job("middle") if chain else None
     if middle is None:
         left.bind(sources={"left": right_rows})
     else:
-        middle_rows = middle.nodes["result"].as_source()
+        middle_rows = middle.nodes["result"].stored_source()
         middle.bind(sources={"middle": right_rows})
         left.bind(sources={"left": middle_rows.cached(InMemoryArrowDatabase())})
     assert left.nodes["left"].as_table().num_rows == 0
@@ -2065,12 +2077,12 @@ def test_reads_refuse_stored_result_feedback_introduced_by_proxy(entry: str) -> 
         _feedback_job(name, copy=True) for name in ("left", "right", "left")
     )
     result = left.nodes["result"]
-    left_rows = result.as_source({"t1": "copy"}, source_id="left_results")
-    independent_rows = independent.nodes["result"].as_source(
+    left_rows = result.stored_source({"t1": "copy"}, source_id="left_results")
+    independent_rows = independent.nodes["result"].stored_source(
         {"t1": "copy"}, source_id="left_results"
     )
     assert left_rows.content_hash() == independent_rows.content_hash()
-    right_rows = right.nodes["result"].as_source(
+    right_rows = right.nodes["result"].stored_source(
         {"t1": "copy"}, source_id="right_results"
     )
     proxy = SourceProxy(

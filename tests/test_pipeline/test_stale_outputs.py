@@ -354,7 +354,7 @@ def test_job_over_stored_results_refreshes_after_origin_rebind(
     _run(j1, run_async)
     origin = j1.nodes["step"]
     assert isinstance(origin, FunctionJobNode)
-    stored = origin.as_source()
+    stored = origin.stored_source()
     if cache == "none":
         source = stored
     else:
@@ -375,9 +375,9 @@ def test_job_over_stored_results_refreshes_after_origin_rebind(
     j1.bind(sources={"input": b})
     assert node.is_stale
     assert source.content_hash() != old_hash
-    fresh: StreamProtocol = origin.as_source()
+    fresh: StreamProtocol = origin.stored_source()
     if cache != "none":
-        fresh = CachedSource(origin.as_source(), InMemoryArrowDatabase())
+        fresh = CachedSource(origin.stored_source(), InMemoryArrowDatabase())
     db = InMemoryArrowDatabase()
     j3 = PipelineJob.from_pipeline(pipeline, database=db, sources={"stored": fresh})
     assert node.content_hash() == j3.nodes["selected"].content_hash()
@@ -427,7 +427,7 @@ def test_cached_head_after_rebind_discards_warm_view(run_async: bool) -> None:
     _run(job, run_async)
     origin = job.nodes["step"]
     assert isinstance(origin, FunctionJobNode)
-    stored = origin.as_source()
+    stored = origin.stored_source()
     cached = CachedSource(stored, InMemoryArrowDatabase())
     assert cached.as_table()["value"].to_pylist() == [12]
     assert cached.head().table["value"].to_pylist() == [12]
@@ -457,7 +457,7 @@ def test_cold_cached_head_leaves_an_unused_fixed_path_available() -> None:
     origin = job.nodes["step"]
     assert isinstance(origin, FunctionJobNode)
     database = InMemoryArrowDatabase()
-    cached = CachedSource(origin.as_source(), database, cache_path=("fixed",))
+    cached = CachedSource(origin.stored_source(), database, cache_path=("fixed",))
 
     assert cached.head().table.num_rows == 0
     assert not database.table_exists(cached.cache_path)
@@ -580,7 +580,7 @@ def _buffered_stream(job: PipelineJob, kind: str) -> StreamProtocol:
     _run(job, run_async=False)
     origin = job.nodes["step"]
     assert isinstance(origin, FunctionJobNode)
-    stream: StreamProtocol = origin.as_source()
+    stream: StreamProtocol = origin.stored_source()
     if kind == "cached":
         return CachedSource(stream, InMemoryArrowDatabase())
     if kind == "dynamic":
@@ -623,7 +623,7 @@ def test_derived_source_tracks_slot_added_by_upstream_replacement(
     assert isinstance(slot, SourceJobNode)
     origin.upstreams = (a,)
     _run(job, run_async)
-    derived = origin.as_source()
+    derived = origin.stored_source()
     assert derived.as_table()["value"].to_pylist() == [12]
 
     origin.upstreams = (slot,)
@@ -645,7 +645,7 @@ def test_derived_head_reads_stored_results_after_rebound_origin_runs(
     origin = job.nodes["step"]
     assert isinstance(origin, FunctionJobNode)
     _run(job, run_async=False)
-    derived = origin.as_source()
+    derived = origin.stored_source()
     assert derived.as_table()["value"].to_pylist() == [12]
 
     job.bind(sources={"input": b})

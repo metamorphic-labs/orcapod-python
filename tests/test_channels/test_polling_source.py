@@ -2155,7 +2155,7 @@ def test_derived_polling_chains_reuse_bound_source_digest(
     origin = job.nodes["projection"]
     assert isinstance(slot, SourceJobNode)
     assert isinstance(origin, OperatorJobNode)
-    derived = origin.as_source()
+    derived = origin.stored_source()
     before = derived.source_chain()
 
     impl = FakeDynamicSource(

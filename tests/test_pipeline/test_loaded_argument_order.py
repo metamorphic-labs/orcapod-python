@@ -151,12 +151,12 @@ def test_a_loaded_job_gives_the_rows_and_identity_of_the_live_job(
 ) -> None:
     """Live rows (with system tags and source info) equal the rows of the saved and
     loaded job run with ``load_only=True``, and so do its content hash, pipeline hash
-    and stored table (read through ``as_source``, which reads the stored path),
+    and stored table (read through ``stored_source``, which reads the stored path),
     whatever order the steps were recorded in and the arguments given in."""
     job, db_path = _build(tmp_path, case, other_use_first, reverse)
     _run(job, mode)
     live_rows = _rows(job.step.as_table(all_info=True))
-    live_stored = _rows(job.step.as_source().as_table())
+    live_stored = _rows(job.step.stored_source().as_table())
     job.save(tmp_path / "job.json")
     loaded = PipelineJob.load(
         tmp_path / "job.json", database=DeltaTableDatabase(db_path)
@@ -164,7 +164,7 @@ def test_a_loaded_job_gives_the_rows_and_identity_of_the_live_job(
     _run(loaded, mode, load_only=True)
     assert _rows(loaded.step.as_table(all_info=True)) == live_rows
     assert _identity(loaded.step) == _identity(job.step)
-    assert _rows(loaded.step.as_source().as_table()) == live_stored
+    assert _rows(loaded.step.stored_source().as_table()) == live_stored
 
 
 @pytest.mark.parametrize("reverse", [False, True], ids=["a_b", "b_a"])

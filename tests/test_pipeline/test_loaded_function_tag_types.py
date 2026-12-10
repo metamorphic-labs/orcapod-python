@@ -74,7 +74,7 @@ def test_read_only_function_node_retains_saved_tag_types(
     """A stored view reproduces the original derived source's schemas, rows and hashes."""
     job, database, path, tag_schema = saved_job
     _ = job.run(orchestrator=orchestrator_type())
-    expected = job.nodes["transformed"].as_source()
+    expected = job.nodes["transformed"].stored_source()
     if loader == "file":
         job.save(path)
         view = PipelineJob.load(path, database=database, read_only=True)
@@ -110,8 +110,8 @@ def test_load_only_function_node_retains_saved_tag_types(
 
     expected_node = job.nodes["transformed"]
     actual_node = loaded.nodes["transformed"]
-    expected = expected_node.as_source()
-    actual = actual_node.as_source()
+    expected = expected_node.stored_source()
+    actual = actual_node.stored_source()
     assert actual.arrow_schemas == (tag_schema, expected.arrow_schemas[1])
     assert (
         actual.as_table(all_info=True)

@@ -789,7 +789,7 @@ class TestRowsOfAnotherDataContext:
         assert rows_of(node.as_table()) == [2, 4]
         assert rows_of(node.get_all_records()) == [2, 4]
         assert sorted(d.as_dict()["double"] for _, d in node.iter_data()) == [2, 4]
-        assert rows_of(node.as_source().as_table()) == [2, 4]
+        assert rows_of(node.stored_source().as_table()) == [2, 4]
 
     def test_current_rows_are_reused(
         self, new_store: Callable[[], Store], orchestrator: Orchestrator
@@ -1002,7 +1002,10 @@ class TestSideEffects:
         assert delivered == []
         # The function node's stored rows are readable (the stored view: a node shows
         # rows only after a run, ITL-1095).
-        assert rows_of(build_job(store).nodes["dbl"].as_source().as_table()) == [2, 4]
+        assert rows_of(build_job(store).nodes["dbl"].stored_source().as_table()) == [
+            2,
+            4,
+        ]
 
     def test_completions_logged_by_this_version_are_not_delivered_again(
         self, store: Store, orchestrator: Orchestrator

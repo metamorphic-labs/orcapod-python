@@ -1198,7 +1198,7 @@ def test_library_stored_logical_columns_are_still_decoded(
             records.select(["path", "other"]).to_pylist()
             == live.select(["path", "other"]).to_pylist()
         )
-        reader = node.as_source(
+        reader = node.stored_source(
             tags_as_data={"g": "group", "k": "key"}, source_id="copy"
         )
     assert (
@@ -1947,7 +1947,7 @@ def test_derived_source_refuses_stored_null_in_its_direct_table_view(
         .append_column("__unused", pa.nulls(row_count))
     )
     monkeypatch.setattr(node, "_stored_rows_for_source", lambda: stored)
-    derived = node.as_source()
+    derived = node.stored_source()
     with pytest.raises(
         InputValidationError, match=r"'__unused'.*declare a supported nullable type"
     ):
@@ -1985,9 +1985,9 @@ def test_derived_source_checks_reserved_columns_before_filtering_storage(
     node.attach_databases(pipeline_database=store, cache_mode=CacheMode.LOG)
     job.run()
     derived = (
-        node.as_source(tags_as_data={"k": "copied"}, source_id="new")
+        node.stored_source(tags_as_data={"k": "copied"}, source_id="new")
         if copy_tags
-        else node.as_source()
+        else node.stored_source()
     )
     with pytest.raises(
         InputValidationError,
@@ -2382,7 +2382,7 @@ def test_operator_storage_refuses_reserved_user_columns(
         if view == "operator-records":
             node.get_all_records()
         elif view == "derived":
-            node.as_source().as_table()
+            node.stored_source().as_table()
         else:
             node.attach_databases(pipeline_database=store, cache_mode=CacheMode.REPLAY)
             node.run(load_only=True)

@@ -282,7 +282,7 @@ from orcapod.databases import DeltaTableDatabase
 root = pathlib.Path(sys.argv[1])
 job = PipelineJob.load(root / "job.json", database=DeltaTableDatabase(root / "store"))
 print(json.dumps({
-    label: str(job.nodes[label].as_source().as_table().schema.field("k").type)
+    label: str(job.nodes[label].stored_source().as_table().schema.field("k").type)
     for label in ("double", "increment")
 }))
 """

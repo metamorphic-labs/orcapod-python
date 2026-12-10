@@ -965,7 +965,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
     interface (identity, schema, iteration) without any persistence.  When
     databases are provided (either at construction or via ``attach_databases``),
     adds pipeline record storage with per-row deduplication, ``get_all_records()``
-    for retrieving stored results, ``as_source()`` for creating a
+    for retrieving stored results, ``stored_source()`` for creating a
     ``DerivedSource`` from DB records, and three-tier cache mode
     (OFF / LOG / REPLAY).
 
@@ -1107,7 +1107,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         """Clear output caches and node identity path cache.
 
         The node then holds no run: it is stale and reads empty, as before its first run
-        in this process (ITL-1095). Rows it stored stay stored (``as_source()``).
+        in this process (ITL-1095). Rows it stored stay stored (``stored_source()``).
         """
         super().clear_cache()  # clears _node_identity_path_cache + _update_modified_time
         self._cached_output_stream = None
@@ -1538,7 +1538,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         return RuntimeError(
             f"OperatorJobNode {self.label!r} was loaded by PipelineJob.load and "
             "cannot compute; fill it from the database with run(load_only=True), read "
-            "its stored results with as_source(), or create a fresh PipelineJob to "
+            "its stored results with stored_source(), or create a fresh PipelineJob to "
             "run the pipeline again."
         )
 
@@ -2318,7 +2318,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         Read-only: never computes and never reads the database. Yields the rows of the
         latest ``run()``, ``execute()`` or ``async_execute()``; nothing before a run in
         this process, after ``clear_cache()`` or once the node is stale, in every cache
-        mode (ITL-1095). ``as_source()`` reads what the node stored (``LOG``).
+        mode (ITL-1095). ``stored_source()`` reads what the node stored (``LOG``).
         """
         current = self._current_output()
         if current is None:
@@ -2376,7 +2376,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
 
         After a run (or ``execute``) the rows are the node's output in memory. Before a
         run in this process the node shows no rows and says so, pointing to ``run()``
-        and to ``as_source()``, in every cache mode; once stale it says its inputs
+        and to ``stored_source()``, in every cache mode; once stale it says its inputs
         changed (ITL-1095). The database is never read. See ``StreamBase.head``.
         """
         check_head_size(n)
@@ -2430,7 +2430,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
 
         This is the raw records view: a data-tag column keeps the marker the
         stored table states it with (ITL-1019), checked against the node on read.
-        ``as_source()`` reads the binding from it.
+        ``stored_source()`` reads the binding from it.
 
         Raises:
             InputValidationError: If the stored table and the node disagree on which
@@ -2440,7 +2440,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             return None
 
         # A loaded node that cannot name its run's rows raises rather than show the
-        # stored rows as none (ITL-1043): this is the read behind node.as_source().
+        # stored rows as none (ITL-1043): this is the read behind node.stored_source().
         results = self._read_run_records()
         if self._loaded:
             # The advisory check of every read of a loaded node (ITL-1043).
@@ -2503,7 +2503,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             return "no cache table exists for the saved operator"
         return None
 
-    def as_source(
+    def stored_source(
         self,
         tags_as_data: "Mapping[str, str] | None" = None,
         *,
@@ -2546,7 +2546,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             tags_as_data=tags_as_data,
             data_context=self.data_context_key,
             config=self.orcapod_config,
-            _tags_as_data_route="node.as_source()",
+            _tags_as_data_route="node.stored_source()",
         )
 
     # ------------------------------------------------------------------

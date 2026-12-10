@@ -238,23 +238,23 @@ class TestStoredTables:
         first, second = nodes
         assert first.node_identity_path != second.node_identity_path
         for node, x in zip(nodes, DIFFERENT[pair]):
-            stored = node.as_source().as_table().schema.field("z").type
+            stored = node.stored_source().as_table().schema.field("z").type
             # The stored type is the input's exactly: width and sign, and a list
             # item's nullability (CodeRabbit on PR 454: compared directly).
             assert stored == x.type
             assert stored == node.as_table().schema.field("z").type
 
-    def test_as_source_keeps_its_identity_when_rows_arrive(
+    def test_stored_source_keeps_its_identity_when_rows_arrive(
         self, kind: str, tmp_path: Path
     ) -> None:
         database = _databases(tmp_path)[kind]
         job = PipelineJob(name="j", database=database)
         with job:
             _total.pod(_source(_table(pa.array([1, 2], pa.int8()))), label="total")
-        before = job.nodes["total"].as_source()
+        before = job.nodes["total"].stored_source()
         assert before.as_table().num_rows == 0
         job.run()
-        after = job.nodes["total"].as_source()
+        after = job.nodes["total"].stored_source()
         assert after.as_table().num_rows == 2
         assert before.pipeline_hash() == after.pipeline_hash()
         assert before.as_table().schema.field("k").type == pa.large_string()
@@ -277,7 +277,7 @@ def test_a_stored_read_of_another_type_is_refused(tmp_path: Path) -> None:
     fixed, _ = DIFFERENT["fixed_size_list/large_list"]
     node = _logged_map(DeltaTableDatabase(tmp_path / "delta"), _source(_table(fixed)))
     with pytest.raises(InputValidationError, match=r"'z' reads back as large_list"):
-        node.as_source().as_table()
+        node.stored_source().as_table()
 
 
 class TestBind:
@@ -493,7 +493,7 @@ def test_the_async_run_stores_where_and_as_the_sync_run_does(
                 job.run()
             else:
                 asyncio.run(job.run_async())
-            stored = node.as_source().as_table().schema.field("z").type
+            stored = node.stored_source().as_table().schema.field("z").type
             seen.append((tuple(node.node_identity_path), stored))
         results[path] = seen
     assert results["sync"] == results["async"]
@@ -502,7 +502,7 @@ def test_the_async_run_stores_where_and_as_the_sync_run_does(
     assert (first_type, second_type) == tuple(x.type for x in DIFFERENT[pair])
 
 
-# ITL-1280: ``node.as_source()`` rebuilt its Arrow schema from Python types before a run,
+# ITL-1280: ``node.stored_source()`` rebuilt its Arrow schema from Python types before a run,
 # widening narrow ints and floats, giving a timestamp UTC microseconds and raising on a
 # decimal. Its types now are its origin's, before and after rows are stored.
 AS_SOURCE_TYPES: dict[str, pa.Array[Any]] = {
@@ -523,7 +523,7 @@ def _plus_one(w: float) -> float:
     return w + 1
 
 
-def _as_source_cases() -> list[Any]:
+def _stored_source_cases() -> list[Any]:
     cases = []
     for type_name in AS_SOURCE_TYPES:
         for role, node_kind in (
@@ -550,9 +550,9 @@ def _as_source_cases() -> list[Any]:
 
 
 @pytest.mark.parametrize(
-    ("type_name", "role", "node_kind", "kind", "path"), _as_source_cases()
+    ("type_name", "role", "node_kind", "kind", "path"), _stored_source_cases()
 )
-def test_as_source_has_its_origins_types_before_and_after_a_run(
+def test_stored_source_has_its_origins_types_before_and_after_a_run(
     type_name: str, role: str, node_kind: str, kind: str, path: str, tmp_path: Path
 ) -> None:
     """Tag ``g`` or data ``x`` of the type, beside a second tag and data column."""
@@ -585,13 +585,13 @@ def test_as_source_has_its_origins_types_before_and_after_a_run(
             pipeline_database=database.at("j"), cache_mode=CacheMode.LOG
         )
     name = "g" if role == "tag" else "z"
-    before = node.as_source()
+    before = node.stored_source()
     before_type = before.as_table().schema.field(name).type
     if path == "sync":
         job.run()
     else:
         asyncio.run(job.run_async())
-    after = node.as_source()
+    after = node.stored_source()
     after_table = after.as_table()
     assert after_table.num_rows == 2
     assert before_type == after_table.schema.field(name).type == column.type

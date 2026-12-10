@@ -1,6 +1,6 @@
 """A derived source carries the bindings of what it reads (ITL-1019, gap audit S1 and Q7).
 
-``node.as_source()`` over a function or operator node whose stored records hold data-tags presents the bindings the stored table states (the marker of ``data_tags``),
+``node.stored_source()`` over a function or operator node whose stored records hold data-tags presents the bindings the stored table states (the marker of ``data_tags``),
 checked against the node's keys, in the plain form and the ``tags_as_data`` form. Nothing is
 added to the identity for the binding: it is in the origin's content hash and in the output
 schema, where a data-tag is in both halves.
@@ -125,14 +125,14 @@ def _by_unit(table: pa.Table) -> list[dict[str, object]]:
 
 @STORES
 @ORCHESTRATORS
-def test_as_source_of_a_function_node_keeps_its_bindings(
+def test_stored_source_of_a_function_node_keeps_its_bindings(
     tmp_path: Path,
     make_store: Callable[[Path], ArrowDatabaseProtocol],
     orchestrator: Orchestrator,
 ) -> None:
     job = _function_job(make_store(tmp_path), orchestrator)
     node = job.nodes["double"]
-    source = node.as_source()
+    source = node.stored_source()
     assert source.keys() == node.keys() == DATA_TAG_KEYS
     assert source.output_schema() == node.output_schema()
     table = source.as_table(all_info=True)
@@ -145,7 +145,7 @@ def test_as_source_of_a_function_node_keeps_its_bindings(
     assert head.table.column_names.count("unit") == 1
 
 
-def test_as_source_keeps_the_bindings_when_results_are_ephemeral() -> None:
+def test_stored_source_keeps_the_bindings_when_results_are_ephemeral() -> None:
     """No persistent result row exists: the pipeline table's marker still holds."""
     store = InMemoryArrowDatabase()
     job = PipelineJob(name=JOB, database=store)
@@ -157,14 +157,14 @@ def test_as_source_keeps_the_bindings_when_results_are_ephemeral() -> None:
     job.run()
     records = node.get_all_records()
     assert records is not None and records.num_rows == 2
-    source = node.as_source()
+    source = node.stored_source()
     assert source.keys() == DATA_TAG_KEYS
     assert sorted(source.as_table().column("y").to_pylist()) == [1.0, 3.0]
 
 
 @STORES
 @ORCHESTRATORS
-def test_as_source_of_an_operator_node_keeps_its_bindings(
+def test_stored_source_of_an_operator_node_keeps_its_bindings(
     tmp_path: Path,
     make_store: Callable[[Path], ArrowDatabaseProtocol],
     orchestrator: Orchestrator,
@@ -173,7 +173,7 @@ def test_as_source_of_an_operator_node_keeps_its_bindings(
         warnings.simplefilter("ignore", DataTagMaterializationWarning)
         job = _operator_job(make_store(tmp_path), orchestrator)
     node = job.nodes["joined"]
-    source = node.as_source()
+    source = node.stored_source()
     assert source.keys() == node.keys()
     assert "unit" in source.keys()[0] and "unit" in source.keys()[1]
     assert _by_unit(source.as_table()) == _by_unit(node.as_table())
@@ -182,7 +182,7 @@ def test_as_source_of_an_operator_node_keeps_its_bindings(
 
 def test_a_derived_source_before_its_node_ran_has_the_binding_and_no_rows() -> None:
     job = _function_job(InMemoryArrowDatabase(), run=False)
-    source = job.nodes["double"].as_source()
+    source = job.nodes["double"].stored_source()
     assert source.keys() == DATA_TAG_KEYS
     assert source.as_table().num_rows == 0
     assert source.as_table().column_names.count("unit") == 1
@@ -201,7 +201,7 @@ def test_a_derived_source_refuses_records_that_disagree_with_the_node() -> None:
             record_id_column="__copy_id",
             flush=True,
         )
-    source = _function_job(tampered, run=False).nodes["double"].as_source()
+    source = _function_job(tampered, run=False).nodes["double"].stored_source()
     # The node checks its own table first and names it.
     with pytest.raises(
         InputValidationError,
@@ -226,7 +226,7 @@ def test_a_derived_source_checks_the_records_it_reads_itself(
         match=r"the stored records mark the data-tags \['time', 'unit'\], but "
         r"the node declares \['unit'\]",
     ):
-        _ = node.as_source().as_table()
+        _ = node.stored_source().as_table()
 
 
 # ---------------------------------------------------------------------------
@@ -238,7 +238,7 @@ def test_a_derived_source_checks_the_records_it_reads_itself(
 def test_tags_as_data_over_a_data_tag_node(orchestrator: Orchestrator) -> None:
     job = _function_job(InMemoryArrowDatabase(), orchestrator)
     node = job.nodes["double"]
-    source = node.as_source(
+    source = node.stored_source(
         tags_as_data={"time": "start", "unit": "unit_copy"},
         source_id="with_tags_as_data",
     )
@@ -274,12 +274,12 @@ def test_the_binding_enters_the_content_and_pipeline_identity_through_the_schema
     with_data_tags = (
         _function_job(InMemoryArrowDatabase())
         .nodes["double"]
-        .as_source(source_id="stored")
+        .stored_source(source_id="stored")
     )
     plain = (
         _function_job(InMemoryArrowDatabase(), tag_only=True)
         .nodes["double"]
-        .as_source(source_id="stored")
+        .stored_source(source_id="stored")
     )
     assert plain.keys() == (("unit", "time"), ("y",))
     tag_schema, data_schema = with_data_tags.arrow_schemas
@@ -301,8 +301,8 @@ def test_the_binding_enters_the_content_and_pipeline_identity_through_the_schema
 
 
 def test_equal_origins_give_equal_derived_sources() -> None:
-    first = _function_job(InMemoryArrowDatabase()).nodes["double"].as_source()
-    second = _function_job(InMemoryArrowDatabase()).nodes["double"].as_source()
+    first = _function_job(InMemoryArrowDatabase()).nodes["double"].stored_source()
+    second = _function_job(InMemoryArrowDatabase()).nodes["double"].stored_source()
     assert first.content_hash() == second.content_hash()
     assert first.pipeline_hash() == second.pipeline_hash()
 
@@ -317,7 +317,7 @@ def test_a_job_over_a_derived_source_reads_the_data_tag(
     orchestrator: Orchestrator,
 ) -> None:
     upstream = _function_job(InMemoryArrowDatabase(), orchestrator)
-    derived = upstream.nodes["double"].as_source()
+    derived = upstream.nodes["double"].stored_source()
     job = PipelineJob(name="downstream", database=InMemoryArrowDatabase())
     with job:
         scale.pod(derived, label="scale")

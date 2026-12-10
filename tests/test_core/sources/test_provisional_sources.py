@@ -269,14 +269,14 @@ DERIVED_FORMS: dict[str, Any] = {
         tags_as_data=dict(reversed(list(AS_DATA.items()))),
         source_id="copied",
     ),
-    "plain over the function node": lambda job: job.nodes["total"].as_source(),
-    "plain over the operator node": lambda job: job.nodes["picked"].as_source(),
-    "tags_as_data over the function node": lambda job: job.nodes["total"].as_source(
+    "plain over the function node": lambda job: job.nodes["total"].stored_source(),
+    "plain over the operator node": lambda job: job.nodes["picked"].stored_source(),
+    "tags_as_data over the function node": lambda job: job.nodes["total"].stored_source(
         tags_as_data=AS_DATA, source_id="total_copied"
     ),
-    "tags_as_data over the operator node": lambda job: job.nodes["picked"].as_source(
-        tags_as_data=AS_DATA, source_id="picked_copied"
-    ),
+    "tags_as_data over the operator node": lambda job: job.nodes[
+        "picked"
+    ].stored_source(tags_as_data=AS_DATA, source_id="picked_copied"),
 }
 
 
@@ -294,7 +294,7 @@ def test_derived_source_warns_once_for_every_form_and_node_kind() -> None:
     assert len(messages) == 3, messages
     assert messages[0].startswith("DerivedSource is provisional")
     assert messages[1].endswith("Used via DerivedSource.")
-    assert messages[2].endswith("Used via node.as_source().")
+    assert messages[2].endswith("Used via node.stored_source().")
 
 
 @pytest.mark.parametrize("form", sorted(DERIVED_FORMS))
@@ -313,7 +313,7 @@ def test_each_derived_form_warns_in_a_new_process(form: str) -> None:
     if form.startswith("tags_as_data"):
         (message,) = feature
         assert message.startswith("tags_as_data is provisional")
-        route = "node.as_source()" if " node" in form else "DerivedSource"
+        route = "node.stored_source()" if " node" in form else "DerivedSource"
         assert message.endswith(f"Used via {route}.")
     else:
         assert feature == []
@@ -325,7 +325,7 @@ def test_an_empty_mapping_does_not_warn_about_tags_as_data() -> None:
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         _ = DerivedSource(_origin(), tags_as_data={}, source_id="empty")
-        _ = job.nodes["total"].as_source(tags_as_data={}, source_id="empty_node")
+        _ = job.nodes["total"].stored_source(tags_as_data={}, source_id="empty_node")
     (identity,) = _provisional_warnings(caught)
     assert identity.startswith("DerivedSource is provisional")
 
@@ -492,17 +492,17 @@ def test_reading_a_polling_sources_identity_structure_is_a_use() -> None:
 # no origin, so the loader cannot rebuild it (the slot stays unbound) and never reaches
 # the constructor. Both forms, both node kinds.
 NODE_BACKED: dict[str, Any] = {
-    "plain over the function node": lambda job: job.nodes["total"].as_source(),
-    "plain over the operator node": lambda job: job.nodes["picked"].as_source(),
-    "empty mapping over the function node": lambda job: job.nodes["total"].as_source(
-        tags_as_data={}, source_id="total_empty"
-    ),
-    "tags_as_data over the function node": lambda job: job.nodes["total"].as_source(
+    "plain over the function node": lambda job: job.nodes["total"].stored_source(),
+    "plain over the operator node": lambda job: job.nodes["picked"].stored_source(),
+    "empty mapping over the function node": lambda job: job.nodes[
+        "total"
+    ].stored_source(tags_as_data={}, source_id="total_empty"),
+    "tags_as_data over the function node": lambda job: job.nodes["total"].stored_source(
         tags_as_data=AS_DATA, source_id="total_copied"
     ),
-    "tags_as_data over the operator node": lambda job: job.nodes["picked"].as_source(
-        tags_as_data=AS_DATA, source_id="picked_copied"
-    ),
+    "tags_as_data over the operator node": lambda job: job.nodes[
+        "picked"
+    ].stored_source(tags_as_data=AS_DATA, source_id="picked_copied"),
 }
 
 
@@ -548,7 +548,7 @@ def test_a_loaded_job_over_an_unbound_derived_source_warns(
     else:
         (message,) = feature
         assert message.startswith("tags_as_data is provisional")
-        route = "node.as_source()" if "node" in form else "DerivedSource"
+        route = "node.stored_source()" if "node" in form else "DerivedSource"
         assert message.endswith(f"Used via {route}.")
     assert used == {"DerivedSource"}
     assert loaded.sources == {}
@@ -568,7 +568,7 @@ def test_loading_an_unbound_job_honors_the_tags_as_data_error_filter(
         warnings.filterwarnings(
             "error", "^tags_as_data is provisional", ProvisionalHashWarning
         )
-        with pytest.raises(ProvisionalHashWarning, match="Used via node.as_source"):
+        with pytest.raises(ProvisionalHashWarning, match="Used via node.stored_source"):
             _ = PipelineJob.load(path, database=InMemoryArrowDatabase())
 
 

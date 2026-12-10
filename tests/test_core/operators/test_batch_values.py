@@ -218,7 +218,7 @@ def test_a_job_stores_and_reads_back_every_value(
     job.run(orchestrator=orchestrator())
     assert _batches(list(job.nodes["batched"].iter_data())) == expected
     # The stored records are a new source: their source info names it, not ``src``.
-    stored = job.nodes["batched"].as_source()
+    stored = job.nodes["batched"].stored_source()
     assert [
         {k: v for k, v in row.items() if k != "source_x"}
         for row in _batches(list(stored.iter_data()))

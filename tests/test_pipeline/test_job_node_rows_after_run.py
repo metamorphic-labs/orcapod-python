@@ -6,7 +6,7 @@ the rows of that run's inputs through ``as_table``, ``iter_data``, ``head`` and 
 and so does a consumer built over the node afterwards; the two orchestrators agree row for
 row. Stored results of other inputs stay stored and reusable. A run that raised defines no
 rows: the node then reads as a node with no run in this process, which is empty (ITL-1095);
-what was stored stays readable through ``as_source()``.
+what was stored stays readable through ``stored_source()``.
 """
 
 from __future__ import annotations
@@ -478,7 +478,7 @@ class TestRefusedOrFailedRunAfterAGoodRun:
             job.run(orchestrator=_orchestrator(kind), observer=FailsAtNodeEnd())
         # The node holds no run (it reads empty, ITL-1095); the database keeps every row.
         assert _values(node, lambda r: r["k"]) == []
-        stored = node.as_source().as_table().to_pylist()
+        stored = node.stored_source().as_table().to_pylist()
         assert sorted(r["k"] for r in stored) == [0, 1, 2, 3, 4, 5]
 
 

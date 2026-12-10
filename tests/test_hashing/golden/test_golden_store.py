@@ -1664,7 +1664,7 @@ def _plain_derived() -> Any:
     with job:
         SelectDataColumns(["age", "weight"])(_derived_origin(), label="picked")
     job.run()
-    return job.nodes["picked"].as_source()
+    return job.nodes["picked"].stored_source()
 
 
 _AS_DATA = {"session": "session_value", "subject": "subject_value"}

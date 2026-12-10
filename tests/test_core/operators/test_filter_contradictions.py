@@ -147,4 +147,4 @@ def test_a_saved_job_keeps_the_contradiction(tmp_path: Path):
         reloaded.producer.condition.canonical_form() == contradiction.canonical_form()
     )
     assert reloaded.pipeline_hash() == node.pipeline_hash()
-    assert reloaded.as_source().as_table().num_rows == 0
+    assert reloaded.stored_source().as_table().num_rows == 0

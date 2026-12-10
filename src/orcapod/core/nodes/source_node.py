@@ -624,7 +624,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         self._default_source_name = False
         # Whether the slot's binding, or its missing binding, reads another job's
         # stored results: set from a concrete binding and kept while unbound, so a
-        # report can name the ``node.as_source()`` remedy.
+        # report can name the ``node.stored_source()`` remedy.
         self._job_backed_binding = False
         self._tag_schema = tag_schema
         self._data_schema = data_schema

@@ -705,8 +705,8 @@ def test_spiral_database_job_round_trip_records_the_concrete_backend(
     )
     _ = loaded.run(load_only=True)
     for label in ("combine", "select"):
-        original = job.nodes[label].as_source().as_table()
-        restored = loaded.nodes[label].as_source().as_table()
+        original = job.nodes[label].stored_source().as_table()
+        restored = loaded.nodes[label].stored_source().as_table()
         assert restored.num_rows == 3
         assert _comparable(restored) == _comparable(original)
     saved_again = root / "loaded.json"
@@ -731,7 +731,7 @@ def test_a_loaded_job_reads_and_runs_load_only(root: Path) -> None:
     assert not any(word in text.lower() for word in ("secret", "token", "private"))
     loaded = PipelineJob.load(saved, database=_database())
     for label in ("combine", "select"):
-        stored = loaded.nodes[label].as_source().as_table()
+        stored = loaded.nodes[label].stored_source().as_table()
         assert stored.num_rows == 3, label
     # Loading a saved job does not rebuild its cached source over the connector.
     _ = loaded.run(load_only=True)
@@ -1088,7 +1088,7 @@ def test_a_wrapped_database_of_the_same_kind_loads(root: Path) -> None:
     _ = _job(_database()).run()
     _job(_database()).save(saved)
     loaded = PipelineJob.load(saved, database=_wrapped(_database()))
-    assert loaded.nodes["combine"].as_source().as_table().num_rows == 3
+    assert loaded.nodes["combine"].stored_source().as_table().num_rows == 3
 
 
 @pytest.mark.usefixtures("root")
@@ -3096,7 +3096,7 @@ def test_a_cache_path_set_aside_by_a_rebind_is_not_checked_by_the_preflight(
         else:
             cache = _database("cache")
         cached = CachedSource(
-            origin.nodes["combine"].as_source(),
+            origin.nodes["combine"].stored_source(),
             cache_database=cache,
             cache_path=("stored",),
             label="cached results",
@@ -3138,7 +3138,7 @@ def test_a_cache_path_set_aside_by_a_rebind_is_not_checked_by_the_preflight(
     _ = _run(job, entry)
     # Both bindings share the same upstream lineage. The derived source selects
     # the latest stored result for each row (ITL-1564).
-    stored = origin.nodes["combine"].as_source().as_table()["total"].to_pylist()
+    stored = origin.nodes["combine"].stored_source().as_table()["total"].to_pylist()
     totals = job.nodes["selected"].as_table()["total"].to_pylist()
     assert sorted(totals) == sorted(stored) == [15, 26, 37]
     assert cache.list_table_paths() == []
