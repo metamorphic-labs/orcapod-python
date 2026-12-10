@@ -947,8 +947,10 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
           and used by ``is_runnable()``, ``run()``, and ``save()``.
         - ``_compiled`` is set to ``True``.
 
-        This method always rebuilds from scratch; it does NOT perform
-        incremental compilation.
+        A node whose step is unchanged (the same pod object over the same
+        upstream objects, in order) is kept as the same object, with its settings;
+        every other node is built anew. The whole graph is still validated and
+        published on every compile.
 
         Raises:
             ValueError: If one source is read under two different restrictions

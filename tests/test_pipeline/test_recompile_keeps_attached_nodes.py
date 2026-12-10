@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import gc
-import itertools
 import weakref
 from pathlib import Path
 from typing import Any
@@ -534,78 +533,6 @@ def test_a_refused_compile_goes_through_after_the_advice_it_gives() -> None:
     assert _paths_naming(own, "_total_of") != []
 
 
-@pytest.mark.parametrize("when", ["first", "extension"])
-def test_a_compile_interrupted_before_attaching_gives_the_views_on_retry(
-    when: str,
-) -> None:
-    """A node published without its views gets them from the next compile.
-
-    CodeRabbit on #742 (architecture): a compile stopped after publishing the graph
-    but before attaching the job's views left a node that the retry kept, and so
-    never attached. The interruption is simulated at the attach step.
-    """
-    default = InMemoryArrowDatabase()
-    source = _source()
-    job = PipelineJob("job", default, auto_compile=False)
-    if when == "extension":
-        with job:
-            counted_product.pod(source, label="product")
-        job.compile()
-    with job:
-        counted_total.pod(source, label="total")
-    with mock.patch.object(
-        PipelineJob, "_attach_database_views", side_effect=KeyboardInterrupt
-    ):
-        with pytest.raises(KeyboardInterrupt):
-            job.compile()
-    published = job.nodes["total"]
-
-    job.compile()
-
-    assert job.nodes["total"] is published
-    job.run()
-    assert _paths_naming(default, "counted_total") != []
-    assert sorted(job.nodes["total"].as_table()["total"].to_pylist()) == [5, 7, 9]
-
-
-def test_a_compile_interrupted_at_the_second_node_attaches_every_node_on_retry() -> (
-    None
-):
-    """Stopped after the first new node got its views, the retry finishes the rest.
-
-    CodeRabbit on #742 (architecture): the installation is interrupted on the second
-    node, so one node holds the job's views and the other none.
-    """
-    default = InMemoryArrowDatabase()
-    source = _source()
-    job = PipelineJob("job", default, auto_compile=False)
-    with job:
-        counted_total.pod(source, label="total")
-        counted_product.pod(source, label="product")
-    install = FunctionJobNode._attach_databases  # pyright: ignore[reportPrivateUsage]  # the install step interrupted
-    calls: list[str] = []
-
-    def interrupted(node: FunctionJobNode, *args: Any, **kwargs: Any) -> None:
-        if "pipeline_database" in kwargs:  # the job's install, not construction
-            calls.append(node.label)
-            if len(calls) == 2:
-                raise KeyboardInterrupt
-        install(node, *args, **kwargs)
-
-    with mock.patch.object(FunctionJobNode, "_attach_databases", interrupted):
-        with pytest.raises(KeyboardInterrupt):
-            job.compile()
-    assert len(calls) == 2  # one node holds the job's views, the other none
-    published = dict(job.nodes)
-
-    job.compile()
-
-    assert all(job.nodes[label] is node for label, node in published.items())
-    job.run()
-    assert _paths_naming(default, "counted_total") != []
-    assert _paths_naming(default, "counted_product") != []
-
-
 def _interrupt_install_at(call: int) -> Any:
     """Patch the job's install of a function node's views to stop at ``call``."""
     install = FunctionJobNode._attach_databases  # pyright: ignore[reportPrivateUsage]  # the install step interrupted
@@ -621,92 +548,148 @@ def _interrupt_install_at(call: int) -> Any:
     return mock.patch.object(FunctionJobNode, "_attach_databases", interrupted), calls
 
 
-def test_a_retry_keeps_a_database_attached_to_a_waiting_node() -> None:
-    """A database attached to a node left waiting for the job's views is kept.
+def _stops_at_call(target: str, call: int) -> Any:
+    """Patch ``target`` to raise ``KeyboardInterrupt`` on its ``call``-th call."""
+    original = mock.patch(target).get_original()[0]
+    calls = [0]
 
-    CodeRabbit on #742 (145eb0b): the retry gave the node the job's views over a
-    database the caller had attached to it in between.
-    """
-    default = InMemoryArrowDatabase()
-    own = InMemoryArrowDatabase()
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        calls[0] += 1
+        if calls[0] == call:
+            raise KeyboardInterrupt
+        return original(*args, **kwargs)
+
+    return mock.patch(target, counted), calls
+
+
+INTERRUPTED = "interrupted.*job.bind\\(database=\\.\\.\\.\\) again"
+
+
+def _two_step_job(database: InMemoryArrowDatabase) -> PipelineJob:
     source = _source()
-    job = PipelineJob("job", default, auto_compile=False)
-    with job:
-        counted_total.pod(source, label="total")
-    patch, _ = _interrupt_install_at(1)
-    with patch, pytest.raises(KeyboardInterrupt):
-        job.compile()
-    node = job.nodes["total"]
-    node.attach_databases(pipeline_database=own, result_database=own)
-
-    job.compile()
-
-    assert job.nodes["total"] is node
-    job.run()
-    assert _paths_naming(own, "counted_total") != []
-    assert _paths_naming(default, "counted_total") == []
-
-
-def _product_of(x: int, y: int) -> int:
-    """Multiply the inputs."""
-    return x * y
-
-
-def test_a_node_installed_before_an_interruption_can_be_rebuilt() -> None:
-    """A node that got the job's views before the interruption holds the job's.
-
-    CodeRabbit on #742 (145eb0b): its views were recorded only after every node was
-    installed, so rebuilding it was refused as if it held a database of its own.
-    """
-    default = InMemoryArrowDatabase()
-    source = _source()
-    functions = {"total": _total_of, "product": _product_of}
-    job = PipelineJob("job", default, auto_compile=False)
-    with job:
-        for label, function in functions.items():
-            function_pod(output_keys=label)(function).pod(source, label=label)
-    patch, calls = _interrupt_install_at(2)
-    with patch, pytest.raises(KeyboardInterrupt):
-        job.compile()
-    assert len(calls) == 2
-    installed = calls[0]
-    again = function_pod(output_keys=installed)(functions[installed])
-    with job:
-        again.pod(source, label=installed)
-
-    job.compile()
-
-    assert job.nodes[installed].producer is again.pod
-    job.run()
-    assert _paths_naming(default, "_total_of") != []
-    assert _paths_naming(default, "_product_of") != []
-
-
-def test_a_bind_interrupted_part_way_is_finished_by_the_next_compile() -> None:
-    """Nodes a database-changing bind did not reach take the new views on compile.
-
-    CodeRabbit on #742 (145eb0b, architecture): the compile kept them on the former
-    database's views, so a run wrote there.
-    """
-    former = InMemoryArrowDatabase()
-    replacement = InMemoryArrowDatabase()
-    source = _source()
-    job = PipelineJob("job", former, auto_compile=False)
+    job = PipelineJob("job", database, auto_compile=False)
     with job:
         counted_total.pod(source, label="total")
         counted_product.pod(source, label="product")
+        _ = source.map_data(x="reading", y="mass", label="renamed")
     job.compile()
+    return job
+
+
+def _refuses_every_run(job: PipelineJob) -> None:
+    """Compiling, every run kind and every job node's run are refused."""
+    with pytest.raises(RuntimeError, match=INTERRUPTED):
+        job.compile()
+    for runner in ("sync", "async", "run_async"):
+        with pytest.raises(RuntimeError, match=INTERRUPTED):
+            _run(job, runner)
+    with pytest.raises(RuntimeError, match=INTERRUPTED):
+        job.run(load_only=True)
+    for label in ("total", "product", "renamed"):
+        for load_only in (False, True):
+            with pytest.raises(RuntimeError, match=INTERRUPTED):
+                job.nodes[label].run(load_only=load_only)
+
+
+def _writes_only_to(
+    job: PipelineJob, database: InMemoryArrowDatabase, *others: Any
+) -> None:
+    for name in ("counted_total", "counted_product"):
+        assert _paths_naming(database, name) != [], name
+        for other in others:
+            assert _paths_naming(other, name) == [], name
+
+
+@pytest.mark.parametrize("runner", ["sync", "async", "run_async"])
+@pytest.mark.parametrize("again", ["same", "another"])
+def test_an_interrupted_bind_refuses_compiles_and_runs_until_a_bind_completes(
+    again: str, runner: str
+) -> None:
+    """A bind stopped part way leaves the job refusing until a bind completes.
+
+    Developer decision on #742 (ITL-2122): no recovery from an interrupted
+    database-changing bind. Compile, every run and every node's run name the
+    interrupted bind; a completed bind, with the same database or another,
+    gives every node the job's databases.
+    """
+    former = InMemoryArrowDatabase()
+    replacement = InMemoryArrowDatabase()
+    job = _two_step_job(former)
     patch, calls = _interrupt_install_at(2)
     with patch, pytest.raises(KeyboardInterrupt):
         job.bind(database=replacement)
     assert len(calls) == 2
 
-    job.compile()
+    _refuses_every_run(job)
 
+    final = replacement if again == "same" else InMemoryArrowDatabase()
+    job.bind(database=final)
+    job.compile()
+    _run(job, runner)
+    _writes_only_to(
+        job,
+        final,
+        *{id(d): d for d in (former, replacement) if d is not final}.values(),
+    )
+
+
+def test_a_bind_interrupted_at_any_install_is_refused_until_a_bind_completes() -> None:
+    """Wherever a database-changing bind stops while installing, the job refuses.
+
+    CodeRabbit on #742 (214d182) found a bind stopped while recording a node's
+    wait; under the developer decision every such stop is refused until a bind
+    completes. Every install of the bind is tried in turn.
+    """
+    call = 0
+    while True:
+        call += 1
+        former = InMemoryArrowDatabase()
+        replacement = InMemoryArrowDatabase()
+        job = _two_step_job(former)
+        patch, _ = _stops_at_call(
+            "orcapod.pipeline.job.PipelineJob._install_job_views", call
+        )
+        stopped = False
+        with patch:
+            try:
+                job.bind(database=replacement)
+            except KeyboardInterrupt:
+                stopped = True
+        if not stopped:
+            assert call > 3
+            break
+        with pytest.raises(RuntimeError, match=INTERRUPTED):
+            job.compile()
+        with pytest.raises(RuntimeError, match=INTERRUPTED):
+            job.run()
+        job.bind(database=replacement)
+        job.run()
+        _writes_only_to(job, replacement, former)
+
+
+def test_an_interrupted_compile_refuses_until_a_bind_completes() -> None:
+    """A compile stopped after publishing, before its new nodes have the job's
+    databases, is refused the same way until a bind completes.
+    """
+    database = InMemoryArrowDatabase()
+    source = _source()
+    job = PipelineJob("job", database, auto_compile=False)
+    with job:
+        counted_total.pod(source, label="total")
+    job.compile()
+    with job:
+        counted_product.pod(source, label="product")
+    with _interrupt_install_of("product"), pytest.raises(KeyboardInterrupt):
+        job.compile()
+    with pytest.raises(RuntimeError, match="compile was interrupted"):
+        job.compile()
+    with pytest.raises(RuntimeError, match="compile was interrupted"):
+        job.run()
+
+    job.bind(database=database)
+    job.compile()
     job.run()
-    assert former.list_table_paths() == []
-    assert _paths_naming(replacement, "counted_total") != []
-    assert _paths_naming(replacement, "counted_product") != []
+    _writes_only_to(job, database)
 
 
 def _interrupt_install_of(label: str) -> Any:
@@ -721,299 +704,70 @@ def _interrupt_install_of(label: str) -> Any:
     return mock.patch.object(FunctionJobNode, "_attach_databases", interrupted)
 
 
-@pytest.mark.parametrize("target", ["total", "product"])
-def test_an_interrupted_bind_replaces_an_attachment_it_had_not_reached(
-    target: str,
-) -> None:
-    """A bind interrupted before a node with its own database still replaces it.
+def test_a_compile_stopped_before_publishing_lets_its_nodes_go() -> None:
+    """A node a stopped compile built but never published is not held.
 
-    CodeRabbit on #742 (8aef9b6): the next compile took the attachment the node
-    had before the bind for one the caller made after the interruption, kept it,
-    and so never finished the bind. Without the interruption the bind replaces it.
+    CodeRabbit on #742 (214d182): the compile listed its new nodes as waiting
+    for their views before publishing them, and a compile stopped in between kept
+    them listed. The step stays pending, and the next compile builds it.
+    """
+    source = _source()
+    database = InMemoryArrowDatabase()
+    job = PipelineJob("job", database, auto_compile=False)
+    with job:
+        counted_total.pod(source, label="total")
+    job.compile()
+    with job:
+        counted_product.pod(source, label="product")
+    built: list[Any] = []
+
+    def stopped(self: Any, node_map: dict[str, Any], graph_keys: Any) -> None:
+        built.extend(
+            weakref.ref(node) for node in node_map.values() if node.label == "product"
+        )
+        raise KeyboardInterrupt
+
+    try:
+        with mock.patch.object(PipelineJob, "_publish_compiled_nodes", stopped):
+            job.compile()
+    except KeyboardInterrupt:
+        pass
+    assert len(built) == 1
+    gc.collect()
+    assert built[0]() is None
+
+    job.compile()
+    job.run()
+    assert _paths_naming(database, "counted_product") != []
+
+
+def test_a_loaded_job_refuses_after_an_interrupted_bind(tmp_path: Path) -> None:
+    """A loaded job with nothing to rebuild refuses after an interrupted bind too.
+
+    CodeRabbit on #742 (214d182): a loaded job's compile returned at once and left
+    the bind unfinished; under the developer decision it refuses until a bind
+    completes.
     """
     former = InMemoryArrowDatabase()
-    own = InMemoryArrowDatabase()
     replacement = InMemoryArrowDatabase()
     source = _source()
-    job = PipelineJob("job", former, auto_compile=False)
-    with job:
+    with PipelineJob("job", former) as original:
         counted_total.pod(source, label="total")
         counted_product.pod(source, label="product")
-    job.compile()
-    job.nodes[target].attach_databases(pipeline_database=own, result_database=own)
-    with _interrupt_install_of(target), pytest.raises(KeyboardInterrupt):
-        job.bind(database=replacement)
+    path = tmp_path / "job.json"
+    original.save(path)
+    restored = PipelineJob.load(path, former)
+    restored.bind(sources={"input": source})
+    patch, calls = _interrupt_install_at(2)
+    with patch, pytest.raises(KeyboardInterrupt):
+        restored.bind(database=replacement)
+    assert len(calls) == 2
 
-    job.compile()
+    with pytest.raises(RuntimeError, match=INTERRUPTED):
+        restored.compile()
+    with pytest.raises(RuntimeError, match=INTERRUPTED):
+        restored.run()
 
-    job.run()
-    assert own.list_table_paths() == []
-    assert former.list_table_paths() == []
-    assert _paths_naming(replacement, "counted_total") != []
-    assert _paths_naming(replacement, "counted_product") != []
-
-
-def test_a_replaced_waiting_node_is_not_kept_alive() -> None:
-    """A node waiting for its views and then replaced is let go.
-
-    CodeRabbit on #742 (8aef9b6, architecture): the waiting list kept a replaced
-    node, and its former databases, alive after a successful compile.
-    """
-    source = _source()
-    job = PipelineJob("job", InMemoryArrowDatabase(), auto_compile=False)
-    with job:
-        function_pod(output_keys="total")(_total_of).pod(source, label="total")
-    job.compile()
-    with _interrupt_install_of("total"), pytest.raises(KeyboardInterrupt):
-        job.bind(database=InMemoryArrowDatabase())
-    replaced = weakref.ref(job.nodes["total"])
-    again = function_pod(output_keys="total")(_total_of)
-    with job:
-        again.pod(source, label="total")
-
-    job.compile()
-
-    assert job.nodes["total"].producer is again.pod
-    gc.collect()
-    assert replaced() is None
-
-
-def test_a_wait_superseded_by_a_caller_attachment_lets_the_former_database_go() -> None:
-    """After the compile keeps a caller's database, the node no longer waits.
-
-    CodeRabbit on #742 (12f9917): the wait of a node the caller attached a new
-    database to stayed listed, with the database the node stored in before, which
-    was then kept alive.
-    """
-    source = _source()
-    job = PipelineJob("job", InMemoryArrowDatabase(), auto_compile=False)
-    with job:
-        counted_total.pod(source, label="total")
-    job.compile()
-    node = job.nodes["total"]
-    before = InMemoryArrowDatabase()
-    node.attach_databases(pipeline_database=before, result_database=before)
-    former = weakref.ref(before)
-    with _interrupt_install_of("total"), pytest.raises(KeyboardInterrupt):
-        job.bind(database=InMemoryArrowDatabase())
-    own = InMemoryArrowDatabase()
-    node.attach_databases(pipeline_database=own, result_database=own)
-    del before
-
-    job.compile()
-
-    assert job.nodes["total"] is node
-    gc.collect()
-    assert former() is None
-    job.run()
-    assert _paths_naming(own, "counted_total") != []
-
-
-def test_a_later_bind_replaces_an_attachment_made_after_an_earlier_one() -> None:
-    """A second database-changing bind replaces what the caller attached before it.
-
-    CodeRabbit on #742 (12f9917, architecture): a second bind interrupted before a
-    node kept the first bind's record, so the next compile took the attachment the
-    second bind was to replace for one made after it, and kept it.
-    """
-    source = _source()
-    job = PipelineJob("job", InMemoryArrowDatabase(), auto_compile=False)
-    with job:
-        counted_total.pod(source, label="total")
-    job.compile()
-    with _interrupt_install_of("total"), pytest.raises(KeyboardInterrupt):
-        job.bind(database=InMemoryArrowDatabase())
-    caller = InMemoryArrowDatabase()
-    job.nodes["total"].attach_databases(
-        pipeline_database=caller, result_database=caller
-    )
-    latest = InMemoryArrowDatabase()
-    with _interrupt_install_of("total"), pytest.raises(KeyboardInterrupt):
-        job.bind(database=latest)
-
-    job.compile()
-
-    job.run()
-    assert caller.list_table_paths() == []
-    assert _paths_naming(latest, "counted_total") != []
-
-
-# Every sequence of up to three steps over two nodes, then a compile and a run,
-# checked against the stated rule: the latest database-changing bind decides
-# which nodes wait and what each stored in when it began to wait; a compile
-# gives the job's views to its new nodes and to every waiting node that does not
-# now store elsewhere (a database the caller attached since), and leaves no node
-# waiting when it completes; a compile that would rebuild a node holding a
-# database of the caller's is refused, and changes nothing.
-_NODES: tuple[str, ...] = ("total", "product")
-_STEPS = (
-    ("bind", None),
-    *(("bind", label) for label in _NODES),
-    *(("compile", label) for label in _NODES),
-    *(("attach", label) for label in _NODES),
-    *(("record", label) for label in _NODES),
-)
-
-
-def _sequence_id(sequence: tuple[tuple[str, str | None], ...]) -> str:
-    return "-".join(
-        f"{kind}{'' if label is None else '@' + label}" for kind, label in sequence
-    )
-
-
-_SEQUENCES = [
-    pytest.param(sequence, runner, id=f"{runner}-{_sequence_id(sequence)}")
-    for length in (1, 2, 3)
-    for sequence in itertools.product(_STEPS, repeat=length)
-    for runner in ("sync", "async")
-]
-
-
-@pytest.fixture(scope="module")
-def equal_pods() -> dict[str, list[Any]]:
-    """Per node, four distinct pod objects of one identity: one per recording.
-
-    Built once: making a function pod reads its git information, which is most of
-    a sequence's time.
-    """
-    functions = {"total": _total_of, "product": _product_of}
-    return {
-        label: [function_pod(output_keys=label)(functions[label]) for _ in range(4)]
-        for label in _NODES
-    }
-
-
-@pytest.mark.parametrize(("sequence", "runner"), _SEQUENCES)
-def test_interrupted_binds_and_attachments_follow_one_rule(
-    sequence: tuple[tuple[str, str | None], ...],
-    runner: str,
-    equal_pods: dict[str, list[Any]],
-) -> None:
-    """Interruptions, rebinds, attachments and re-recorded steps end where the rule says.
-
-    The coordinator's check of #742 after CodeRabbit's reviews of 8aef9b6 and
-    12f9917, with the cases of the earlier rounds: a compile interrupted after
-    publishing, and a step recorded again with an equal pod.
-    """
-    functions = {"total": _total_of, "product": _product_of}
-    source = _source()
-    job_database = InMemoryArrowDatabase()
-    job = PipelineJob("job", job_database, auto_compile=False)
-
-    unused = {label: iter(pods) for label, pods in equal_pods.items()}
-
-    def record(label: str) -> None:
-        with job:
-            next(unused[label]).pod(source, label=label)
-
-    for label in _NODES:
-        record(label)
-    job.compile()
-    databases = [job_database]
-    job_views = {id(job_database)}
-    # The model: where each node stores, the nodes waiting, the steps recorded
-    # again and not compiled yet, and the job's current database.
-    stores = dict.fromkeys(_NODES, job_database)
-    waiting: set[str] = set()
-    recorded: set[str] = set()
-    target = job_database
-    install = FunctionJobNode._attach_databases  # pyright: ignore[reportPrivateUsage]  # the install step interrupted
-
-    def compile_job(stop: str | None) -> bool:
-        """Compile, stopping at ``stop``; whether the compile was refused."""
-        nonlocal waiting, recorded
-        refused = any(id(stores[label]) not in job_views for label in recorded)
-        receivers = recorded | waiting
-        installed: list[str] = []
-
-        def interrupted(node: FunctionJobNode, *args: Any, **kwargs: Any) -> None:
-            if "pipeline_database" in kwargs and node.label == stop:
-                raise KeyboardInterrupt
-            install(node, *args, **kwargs)
-            if "pipeline_database" in kwargs:
-                installed.append(node.label)
-
-        stopped = False
-        with mock.patch.object(FunctionJobNode, "_attach_databases", interrupted):
-            if refused:
-                with pytest.raises(ValueError, match="ITL-2122"):
-                    job.compile()
-                return True
-            try:
-                job.compile()
-            except KeyboardInterrupt:
-                stopped = True
-        assert stopped == (stop in receivers)
-        # Completed, it installs exactly the nodes the rule names; stopped, the
-        # ones before the stop, in the job's order.
-        if stopped:
-            assert set(installed) < receivers
-        else:
-            assert set(installed) == receivers
-        for label in installed:
-            stores[label] = target
-        waiting = receivers - set(installed) if stopped else set()
-        recorded = set()
-        return False
-
-    for kind, label in sequence:
-        if kind == "record":
-            assert label is not None
-            record(label)
-            recorded.add(label)
-        elif kind == "compile":
-            _ = compile_job(label)
-        elif kind == "attach":
-            assert label is not None
-            database = InMemoryArrowDatabase()
-            databases.append(database)
-            job.nodes[label].attach_databases(
-                pipeline_database=database, result_database=database
-            )
-            stores[label] = database
-            waiting.discard(label)
-        else:
-            database = InMemoryArrowDatabase()
-            databases.append(database)
-            job_views.add(id(database))
-            installed: list[str] = []
-
-            def interrupted(
-                node: FunctionJobNode,
-                *args: Any,
-                stop: str | None = label,
-                done: list[str] = installed,
-                **kwargs: Any,
-            ) -> None:
-                if "pipeline_database" in kwargs and node.label == stop:
-                    raise KeyboardInterrupt
-                install(node, *args, **kwargs)
-                if "pipeline_database" in kwargs:
-                    done.append(node.label)
-
-            with mock.patch.object(FunctionJobNode, "_attach_databases", interrupted):
-                if label is None:
-                    job.bind(database=database)
-                else:
-                    with pytest.raises(KeyboardInterrupt):
-                        job.bind(database=database)
-            if label is None:
-                assert set(installed) == set(_NODES)
-            else:
-                assert label not in installed
-            target = database
-            waiting = set(_NODES) - set(installed)
-            for name in installed:
-                stores[name] = database
-
-    if compile_job(None):
-        return  # refused, as the rule says: the recording stays pending
-
-    _run(job, runner)
-    for name, function in functions.items():
-        holding = [
-            index
-            for index, database in enumerate(databases)
-            if _paths_naming(database, function.__name__)
-        ]
-        assert holding == [databases.index(stores[name])], name
+    restored.bind(database=replacement)
+    restored.run()
+    _writes_only_to(restored, replacement, former)
