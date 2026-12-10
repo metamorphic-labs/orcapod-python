@@ -531,10 +531,14 @@ def test_loaded_node_with_ephemeral_results_does_not_crash(
     assert loaded.nodes["dbl"].as_table().num_rows == 0
 
 
-def test_newer_unavailable_result_does_not_expose_old_persistent_result(
+def test_newer_unavailable_result_does_not_hide_old_persistent_result(
     tmp_path: pathlib.Path,
 ) -> None:
-    """A later ephemeral recomputation wins even after its ephemeral database is gone."""
+    """A newer ephemeral record whose result is gone hides no stored result (ITL-2217).
+
+    A load-only run serves the newest record whose result the selected result
+    database holds: here the older persistent record, with its stored values.
+    """
     from orcapod.system_constants import constants
 
     path = _save_small_job(tmp_path, _record_double)
@@ -584,13 +588,16 @@ def test_newer_unavailable_result_does_not_expose_old_persistent_result(
         records = records.set_column(index, field, pa.array(values, type=field.type))
     store.add_records(table_path, records, record_id_column="__rid", flush=True)
 
-    # The newest result of each entry is gone with its ephemeral database: a load-only run
-    # counts the entry as not stored and never shows the older persistent result.
+    # The newest result of each entry is gone with its ephemeral database. The older
+    # persistent record's result is still stored: a load-only run serves it (ITL-2217).
     loaded = PipelineJob.load(path)
     loaded.bind(sources={"dsrc": _dict_source()})
     summary = loaded.run(load_only=True)
-    assert summary.nodes["dbl"].not_stored == 2
-    assert loaded.nodes["dbl"].as_table().num_rows == 0
+    node = summary.nodes["dbl"]
+    assert (node.computed, node.reused, node.not_stored) == (0, 2, 0)
+    served = loaded.nodes["dbl"].as_table().sort_by("id")
+    assert served.column("id").to_pylist() == [0, 1]
+    assert served.column("dbl").to_pylist() == [10, 20]
 
 
 # ---------------------------------------------------------------------------

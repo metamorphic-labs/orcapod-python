@@ -5448,8 +5448,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         The stream is built over the stored Arrow records with the internal
         columns dropped, so every column keeps the type it was stored with.
-        An instance with several records contributes only the one with the latest
-        ``__recorded_at``, breaking ties by the greater result id.
+        An instance with several matched records contributes only the one with the
+        latest ``__recorded_at``, breaking ties by the greater result id. A newer
+        record whose result the selected result database does not hold never hides
+        an older matched one (ITL-2217): the matched record is served, in ephemeral
+        mode as in persistent mode (ITL-1525).
 
         Returns:
             The instance id of each row, in stream order, the stream, and the
@@ -5474,13 +5477,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 recorded_at[row], result_ids[row]
             ) > _pipeline_record_order(recorded_at[current], result_ids[current]):
                 chosen_row[instance_id] = row
-        chosen_row = {
-            instance: row
-            for instance, row in chosen_row.items()
-            if instance not in fetched.empty_taginfo_rows
-            or recorded_at[row]
-            >= fetched.empty_taginfo_rows[instance][PIPELINE_RECORDED_AT_COL]
-        }
         if not chosen_row:
             return None
         instance_ids = list(chosen_row)
@@ -5554,7 +5550,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         # --- Process EmptyData tokens (ephemeral misses) ---
         for instance, empty_data in fetched.empty_data_tokens.items():
             if instance in loaded:
-                # A matched result at least as recent as the missing one wins.
+                # A matched result wins, however recent the missing one (ITL-2217).
                 continue
             # The stored row with its stored Arrow types, never Python values: a
             # type inferred again (int8 as int64) would give the tag another hash,

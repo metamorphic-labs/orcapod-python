@@ -268,14 +268,19 @@ def test_ephemeral_result_is_served_silently_when_persistent_result_is_gone(
 @BACKEND
 @USE_ASYNC
 @ARRANGEMENT
-def test_ephemeral_load_only_run_skips_and_counts(
+def test_ephemeral_load_only_run_serves_the_stored_result(
     backend: str,
     use_async: bool,
     arrangement: str,
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Ephemeral mode is unchanged: a load-only run skips these inputs."""
+    """A load-only run in ephemeral mode serves the matched older record (ITL-2217).
+
+    The newer record's result is in another ephemeral database; it no longer hides
+    the older record, whose result the selected database holds. The run serves it
+    as an ephemeral full run and a persistent load-only run do (ITL-1525).
+    """
     fixture = Fixture(backend, tmp_path, arrangement, use_async, ephemeral=True)
     reader = fixture.job(fixture.older_results)
 
@@ -285,12 +290,13 @@ def test_ephemeral_load_only_run_skips_and_counts(
         summary = fixture.run(reader, load_only=True)
 
     assert summary.ok
-    assert _rows(reader) == []
+    assert _rows(reader) == SERVED
     assert fixture.calls == []
     assert fixture.record_count() == 4
     node = summary.nodes["compute"]
-    assert (node.computed, node.reused, node.not_stored) == (0, 0, 2)
+    assert (node.computed, node.reused, node.not_stored) == (0, 2, 0)
     assert not any("recomputed" in r.getMessage() for r in caplog.records)
+    assert [r for r in _node_log(caplog) if r.levelno >= logging.WARNING] == []
 
 
 @BACKEND
