@@ -151,6 +151,28 @@ def caught(action: Callable[[], Any]) -> Any:
         return [type(error).__name__, str(error)]
 
 
+def stored_source_of(node: Any) -> Any:
+    """The node's stored source, under its name in each interpreter.
+
+    ``MAIN`` predates ITL-2219, which renamed ``as_source()`` to ``stored_source()``;
+    the case calls the method each checkout defines.
+    """
+    method = getattr(node, "stored_source", None)
+    if method is None:
+        method = node.as_source
+    return method()
+
+
+def renamed_remedy(outcome: Any) -> Any:
+    """An outcome with ``MAIN``'s remedy text in the name ITL-2219 gives it."""
+    return [
+        part.replace("as_source()", "stored_source()")
+        if isinstance(part, str)
+        else part
+        for part in outcome
+    ]
+
+
 def run(job: PipelineJob, mode: str, *, load_only: bool = False) -> dict[str, Any]:
     """Run the job; the summary's counts per node."""
     if mode == "async":
@@ -390,8 +412,12 @@ def bind_case(directory: Path, mode: str) -> dict[str, Any]:
         caught(recompile),
         caught(run_and_read),
     ]
-    steps["own_node"] = caught(
-        lambda: job.bind(sources={"left": job.nodes["right_doubled"].stored_source()})
+    steps["own_node"] = renamed_remedy(
+        caught(
+            lambda: job.bind(
+                sources={"left": stored_source_of(job.nodes["right_doubled"])}
+            )
+        )
     )
 
     other = PipelineJob("other", database=InMemoryArrowDatabase())
