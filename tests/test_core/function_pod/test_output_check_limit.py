@@ -579,20 +579,56 @@ def test_a_list_that_contains_itself_is_refused_with_its_path(
     assert "'y'" in str(error)
 
 
-def _two_outputs_pod(counts: list[Any]) -> Any:
-    """A pod over two data columns returning two outputs, ``counts`` first."""
+def _two_outputs_pod(counts: list[Any], keys: str, role: str) -> Any:
+    """A pod returning two outputs, ``counts`` and ``label``, in the given key order.
 
-    def fn(x: int, z: str) -> tuple[list[int], str]:
-        return counts, z
+    ``keys`` is ``"counts-first"`` or ``"label-first"``: the function returns its
+    values in the matching order. With ``role="data-tag"`` the function also reads
+    the data-tag ``b``.
+    """
+    fn: Any
+    if role == "data-tag":
+        if keys == "counts-first":
 
-    return function_pod(output_keys=["counts", "label"])(fn)
+            def fn_tag(b: int, x: int, z: str) -> tuple[list[int], str]:
+                return counts, z
+
+            fn = fn_tag
+        else:
+
+            def fn_tag_reversed(b: int, x: int, z: str) -> tuple[str, list[int]]:
+                return z, counts
+
+            fn = fn_tag_reversed
+    elif keys == "counts-first":
+
+        def fn_plain(x: int, z: str) -> tuple[list[int], str]:
+            return counts, z
+
+        fn = fn_plain
+    else:
+
+        def fn_plain_reversed(x: int, z: str) -> tuple[str, list[int]]:
+            return z, counts
+
+        fn = fn_plain_reversed
+    output_keys = ["counts", "label"] if keys == "counts-first" else ["label", "counts"]
+    return function_pod(output_keys=output_keys)(fn)
 
 
-def _two_column_source(order: tuple[str, ...]) -> DictSource:
-    """Two tags and two data columns, in the given tag order."""
-    rows = [{"a": "r1", "b": 1, "x": 1, "z": "one"}]
+def _two_column_source(order: tuple[str, ...], layout: str, role: str) -> DictSource:
+    """Two tags and two data columns, in the given tag order and table layout.
+
+    ``layout`` is ``"tags-first"`` or ``"data-first"`` (the column order of the
+    rows). With ``role="data-tag"`` the tag ``b`` is also a data column; otherwise
+    both tags are plain.
+    """
+    row = {"a": "r1", "b": 1, "x": 1, "z": "one"}
+    names = ["a", "b", "x", "z"] if layout == "tags-first" else ["z", "x", "b", "a"]
+    rows = [{name: row[name] for name in names}]
+    tag_only: Any = True if role == "plain" else ("a",)
     return DictSource(
-        data=rows, tag_columns=list(order), tag_only_columns=True, source_id="src2"
+        data=rows, tag_columns=list(order), tag_only_columns=tag_only, source_id="src2"
     )
 
 
@@ -611,14 +647,23 @@ def _rows_on(path: str, stream: Any) -> None:
 
 @pytest.mark.parametrize("path", ["sync", "async"])
 @pytest.mark.parametrize("order", [("a", "b"), ("b", "a")])
+@pytest.mark.parametrize("keys", ["counts-first", "label-first"])
+@pytest.mark.parametrize("layout", ["tags-first", "data-first"])
+@pytest.mark.parametrize("role", ["plain", "data-tag"])
 def test_the_limit_is_inclusive_at_ten_elements(
-    path: str, order: tuple[str, ...], monkeypatch: pytest.MonkeyPatch
+    path: str,
+    order: tuple[str, ...],
+    keys: str,
+    layout: str,
+    role: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """At exactly ten elements a flat list is walked; at eleven it is screened, with
-    two outputs, two tags and two data columns, on both stream paths. The full
-    check is called for the list and each element at ten, and not for the list at
-    eleven (the label output is checked once each time); a ``float`` among ten
-    ``int`` is refused naming its output, and among eleven too."""
+    two outputs in either key order, two tags in either order (plain, or one a
+    data-tag the function reads), two data columns in either table layout, on both
+    stream paths. The full check is called for the list and each element at ten,
+    and not for the list at eleven (the label output is checked once each time); a
+    ``float`` among ten ``int`` is refused naming its output, and among eleven too."""
     calls = 0
     original = output_conformance._Checker.check  # pyright: ignore[reportPrivateUsage]
 
@@ -627,16 +672,19 @@ def test_the_limit_is_inclusive_at_ten_elements(
         calls += 1
         return original(self, value, declared)
 
+    def source() -> DictSource:
+        return _two_column_source(order, layout, role)
+
     monkeypatch.setattr(output_conformance._Checker, "check", counting)  # pyright: ignore[reportPrivateUsage]
     ten = [1] * ELEMENT_CHECK_LIMIT
-    _rows_on(path, _two_outputs_pod(ten).pod(_two_column_source(order)))
+    _rows_on(path, _two_outputs_pod(ten, keys, role).pod(source()))
     assert calls == 1 + ELEMENT_CHECK_LIMIT + 1
     calls = 0
-    _rows_on(path, _two_outputs_pod([*ten, 1]).pod(_two_column_source(order)))
+    _rows_on(path, _two_outputs_pod([*ten, 1], keys, role).pod(source()))
     assert calls == 1
     for size in (ELEMENT_CHECK_LIMIT, ELEMENT_CHECK_LIMIT + 1):
         wrong = [1.5, *[1] * (size - 1)]
-        error = _refusal_on(path, _two_outputs_pod(wrong), _two_column_source(order))
+        error = _refusal_on(path, _two_outputs_pod(wrong, keys, role), source())
         assert "'counts'" in str(error)
         assert "[0] is float, expected int" in str(error)
 
