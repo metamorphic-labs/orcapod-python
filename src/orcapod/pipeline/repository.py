@@ -15,7 +15,7 @@ import pyarrow as pa
 from orcapod.contexts import get_default_context_key
 from orcapod.contexts.stored import keep_rows_of_data_context, with_data_context
 from orcapod.databases._pending_commits import PendingCommit, observe_records
-from orcapod.errors import SpiralDBWritePermissionError
+from orcapod.errors import SpiralDBWritePermissionError, UnboundSourceError
 from orcapod.hashing.labelled_hash import canonical_json
 from orcapod.pipeline.graph import saved_slot_name
 from orcapod.pipeline.job import PipelineJob
@@ -61,7 +61,7 @@ _PUBLICATION_SCHEMA = pa.schema(
     ]
 )
 
-PIPELINE_JSON_HASH_LABEL = "pipeline_json_v1"
+PIPELINE_IDENTITY_HASH_LABEL = "pipeline_identity_v1"
 
 
 def _source_slots(document: dict[str, Any]) -> tuple[str, ...]:
@@ -75,9 +75,44 @@ def _source_slots(document: dict[str, Any]) -> tuple[str, ...]:
     )
 
 
-def _publication_hash(document: dict[str, Any]) -> ContentHash:
-    """Hash the saved document's graph, bindings and bound node identities."""
-    snapshot = document.copy()
+def _publication_hash(job: PipelineJob) -> ContentHash:
+    """Hash the identity chains of the job's leaf nodes, in no order.
+
+    A leaf is a compiled node that no other node reads, including a bound
+    source that nothing reads. Each leaf enters as the labelled text of its
+    content hash (null while a contributing source slot is unbound), pipeline
+    hash and node hash, and the leaves are sorted. Through the Merkle chains
+    the leaves commit to every node upstream of them. Node labels, the
+    publication's description and author, database bindings and run state do
+    not enter.
+    """
+    upstream_hashes = {upstream for upstream, _ in job._graph_edges}
+    leaves: list[list[str | None]] = []
+    for node_hash, node in job._persistent_node_map.items():
+        if node_hash in upstream_hashes:
+            continue
+        try:
+            content: str | None = node.content_hash().to_string()
+        except UnboundSourceError:
+            content = None
+        leaves.append(
+            [content, node.pipeline_hash().to_string(), node.node_hash().to_string()]
+        )
+    leaves.sort(key=lambda leaf: json.dumps(leaf))
+    return ContentHash(
+        method=PIPELINE_IDENTITY_HASH_LABEL,
+        digest=hashlib.sha256(canonical_json(leaves)).digest(),
+    )
+
+
+def _comparable_document(saved_text: str) -> bytes:
+    """Return the saved document in the form publications are compared in.
+
+    Two publications of one identity are one publication only when their
+    saved documents agree outside package versions, the run id and status,
+    the unbound source list, advisory row counts and edge order.
+    """
+    snapshot = json.loads(saved_text)
     snapshot.pop("orcapod_version", None)
     blueprint = dict(snapshot["pipeline"])
     blueprint.pop("orcapod_version", None)
@@ -86,10 +121,21 @@ def _publication_hash(document: dict[str, Any]) -> ContentHash:
     for field in ("run_id", "expected_rows", "status", "unbound_sources"):
         run.pop(field, None)
     snapshot.update(pipeline=blueprint, run=run)
-    return ContentHash(
-        method=PIPELINE_JSON_HASH_LABEL,
-        digest=hashlib.sha256(canonical_json(snapshot)).digest(),
-    )
+    return canonical_json(snapshot)
+
+
+_RetryKey = tuple[tuple[str, ...], str, bytes]
+
+
+def _committed(row: dict[str, object]) -> tuple[str, bytes]:
+    """Return a committed row's job hash and comparable saved document."""
+    return cast(str, row[_JOB_HASH]), _comparable_document(cast(str, row[_SAVED_JOB]))
+
+
+def _disproves(committed: tuple[str, bytes | None], key: _RetryKey) -> bool:
+    """Whether a committed version is another publication than a retry key's."""
+    job_hash, document = committed
+    return job_hash != key[1] or (document is not None and document != key[2])
 
 
 def _name_tuple(name: object) -> tuple[str, ...]:
@@ -115,7 +161,10 @@ class PipelinePublication:
         name: The publication's repository name components.
         version: The publication number for this name, starting at 1.
         published_at: The publication time in UTC.
-        job_hash: The labelled whole-job hash.
+        job_hash: The labelled identity hash of the job's leaf nodes
+            (`pipeline_identity_v1`): what the job computes from which sources.
+            Labels, description, author and database bindings do not enter it;
+            publishing compares the saved document, which records them.
         function_nodes: Sorted labels of the saved function nodes.
         source_slots: Sorted names of the saved input source slots.
         author: The supplied author or authenticated identity, if available.
@@ -178,12 +227,11 @@ class PipelineRepository:
         """Open a repository relative to the supplied database view."""
         self._database: ArrowDatabaseProtocol = database
         self._context_key: str = get_default_context_key()
-        self._retries: dict[
-            tuple[tuple[str, ...], str], tuple[PipelinePublication, str]
-        ] = {}
+        # Candidates are keyed by name, job hash and comparable saved document.
+        self._retries: dict[_RetryKey, tuple[PipelinePublication, str]] = {}
         # A refused restage can need verification while the accepted candidate
         # remains eligible for another attempt.
-        self._refused_versions: dict[tuple[tuple[str, ...], str], int] = {}
+        self._refused_versions: dict[_RetryKey, int] = {}
 
     def _record_id(self, name: tuple[str, ...], version: int) -> bytes:
         """Encode a unique key across data contexts, names and versions."""
@@ -223,8 +271,10 @@ class PipelineRepository:
     ) -> PipelinePublication:
         """Publish a saved snapshot and return its publication.
 
-        Identical job content to the latest publication returns that publication
-        and preserves its version, timestamp, author and description.
+        A saved document identical to the latest publication's returns that
+        publication and preserves its version, timestamp, author and
+        description. The job hash is the job's identity alone, so a new version
+        can share it with an earlier one when only the saved document differs.
 
         Args:
             job: The compiled job to publish.
@@ -246,10 +296,15 @@ class PipelineRepository:
             raise ValueError("Publishing requires a database that stores records.")
         saved_text = job._saved_text()
         document = json.loads(saved_text)
-        job_hash = _publication_hash(document).to_string()
+        job_hash = _publication_hash(job).to_string()
+        comparable = _comparable_document(saved_text)
         latest = self._latest(name, for_publish=True)
-        retry_key = (name, job_hash)
-        if latest is not None and latest[_JOB_HASH] == job_hash:
+        retry_key = (name, job_hash, comparable)
+        if (
+            latest is not None
+            and latest[_JOB_HASH] == job_hash
+            and self._saved_document(latest) == comparable
+        ):
             _ = self._retries.pop(retry_key, None)
             _ = self._refused_versions.pop(retry_key, None)
             return _publication_from_row(latest, source_slots=_source_slots(document))
@@ -263,9 +318,9 @@ class PipelineRepository:
             rows = self._publication_rows(name, attempted_version)
             if rows is not None and rows.num_rows:
                 row = rows.to_pylist()[0]
-                committed_hash = cast(str, row[_JOB_HASH])
-                self._retire_refused_retries(name, {attempted_version: committed_hash})
-                if committed_hash == job_hash:
+                committed = _committed(row)
+                self._retire_refused_retries(name, {attempted_version: committed})
+                if committed == (job_hash, comparable):
                     _ = self._retries.pop(retry_key, None)
                     _ = self._refused_versions.pop(retry_key, None)
                     return _publication_from_row(row)
@@ -302,7 +357,8 @@ class PipelineRepository:
     ) -> PipelinePublication:
         """Stage one candidate and resolve its outcome from committed storage."""
         record_id = self._record_id(publication.name, publication.version)
-        retry_key = (publication.name, publication.job_hash)
+        comparable = _comparable_document(saved_text)
+        retry_key = (publication.name, publication.job_hash, comparable)
         row = pa.Table.from_pylist(
             [
                 {
@@ -381,14 +437,16 @@ class PipelineRepository:
                 raise write_error from read_error
             raise
         row = rows.to_pylist()[0] if rows is not None and rows.num_rows else None
-        matches = row is not None and row[_JOB_HASH] == publication.job_hash
+        committed = None if row is None else _committed(row)
+        matches = committed == (publication.job_hash, comparable)
         location = f"Pipeline {publication.name!r} at version {publication.version}"
         if row is None:
             if write_error is not None:
                 raise write_error
             raise RuntimeError(f"{location} is missing after publication.")
         self._retire_refused_retries(
-            publication.name, {publication.version: cast(str, row[_JOB_HASH])}
+            publication.name,
+            {publication.version: cast(tuple[str, bytes], committed)},
         )
         if accepted or matches:
             _ = self._retries.pop(retry_key, None)
@@ -400,20 +458,36 @@ class PipelineRepository:
         return _publication_from_row(row)
 
     def _retire_refused_retries(
-        self, name: tuple[str, ...], committed_hashes: Mapping[int, str]
+        self,
+        name: tuple[str, ...],
+        committed: Mapping[int, tuple[str, bytes | None]],
     ) -> None:
-        """Discard verification entries disproved by committed version hashes."""
+        """Discard verification entries disproved by committed versions.
+
+        A committed version is given by its job hash and, when it was read, its
+        comparable saved document. Another job hash disproves an entry without
+        the document; an equal one disproves it only by another document.
+        """
         obsolete = [
-            (retry_name, retry_hash)
-            for (retry_name, retry_hash), version in list(
-                self._refused_versions.items()
-            )
-            if retry_name == name
-            and version in committed_hashes
-            and retry_hash != committed_hashes[version]
+            key
+            for key, version in list(self._refused_versions.items())
+            if key[0] == name
+            and version in committed
+            and _disproves(committed[version], key)
         ]
         for key in obsolete:
             _ = self._refused_versions.pop(key, None)
+
+    def _saved_document(self, row: dict[str, object]) -> bytes | None:
+        """Return a listed publication's saved document in comparable form."""
+        text = row.get(_SAVED_JOB)
+        if text is None:
+            name = tuple(json.loads(cast(str, row[_NAME])))
+            rows = self._publication_rows(name, cast(int, row[_VERSION]))
+            if rows is None or not rows.num_rows:
+                return None
+            text = rows[_SAVED_JOB][0].as_py()
+        return _comparable_document(cast(str, text))
 
     def _publication_rows(self, name: tuple[str, ...], version: int) -> pa.Table | None:
         rows = self._database.get_record_by_id(
@@ -479,7 +553,7 @@ class PipelineRepository:
             self._retire_refused_retries(
                 name,
                 {
-                    cast(int, row[_VERSION]): cast(str, row[_JOB_HASH])
+                    cast(int, row[_VERSION]): (cast(str, row[_JOB_HASH]), None)
                     for row in publications
                 },
             )
