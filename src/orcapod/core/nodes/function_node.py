@@ -2888,12 +2888,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         self, database: "ArrowDatabaseProtocol | None"
     ) -> None:
         """Put the writer and the reference on *database*, the checks done."""
-        previous = self.ephemeral_result_database
-        if previous is not None and previous is not database:
-            # What the node holds (its run, its in-memory results) may have come
-            # from the previous database: it is dropped, as ``clear_cache()``
-            # drops it, so the next run computes or loads from *database* only,
-            # and a source over the node reads again (ITL-2184).
+        if self.ephemeral_result_database is not database:
+            # What the node holds (its run, its in-memory results) was read with
+            # the previous database, or with none: it is dropped, as
+            # ``clear_cache()`` drops it, so the next run computes or loads from
+            # *database* only, and a source over the node reads again (ITL-2184).
             self.clear_cache()
         # Another database has its own tables of other generations to account for,
         # as in ``attach_databases``.

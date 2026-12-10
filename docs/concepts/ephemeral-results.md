@@ -99,7 +99,7 @@ database given to one node (`node.set_ephemeral_database(database)`) is that nod
 later steps or an imported template give the job its ephemeral database, the node keeps its
 own, so the results it holds stay readable.
 
-A function node given another ephemeral database drops the run it holds, as `clear_cache()`
+A function node given another ephemeral database, or its first one, drops the run it holds, as `clear_cache()`
 does: its next run computes, or loads, from the new database only, and a source over it
 (`node.as_source()`) reads again at its next check. If a switch is interrupted part way, the
 job refuses every run, compile, template import and save: build it again.
