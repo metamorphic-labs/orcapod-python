@@ -1,0 +1,302 @@
+"""An interrupted bind or compile is refused by every run kind, save and publish.
+
+ITL-2206: a compile released every slot of the previous graph before owning the
+slots of the new one, kept slots included. Stopped between the two, a kept slot
+had no owner, so its own ``run()`` and ``run(load_only=True)`` ran while the job
+refused every run. ITL-2208: ``job.save`` and repository publish accepted a job
+marked by an interrupted compile and wrote a partial graph that a load refuses.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from pathlib import Path
+from types import FrameType
+from typing import Any
+
+import pytest
+
+from orcapod import PipelineJob
+from orcapod.core.nodes.source_node import SourceJobNode
+from orcapod.databases import InMemoryArrowDatabase
+from orcapod.pipeline import PipelineRepository
+from tests.test_pipeline.test_loaded_extension_refused_database import (
+    _source as _view_source,  # pyright: ignore[reportPrivateUsage]  # shared fixture
+)
+from tests.test_pipeline.test_recompile_keeps_attached_nodes import (
+    CALLS,
+    PUBLISH_STOPS,
+    _interrupt_publishing,  # pyright: ignore[reportPrivateUsage]  # shared fixture
+    _job_with_pending_steps,  # pyright: ignore[reportPrivateUsage]  # shared fixture
+    _run,  # pyright: ignore[reportPrivateUsage]  # shared fixture
+    _stops_at_call,  # pyright: ignore[reportPrivateUsage]  # shared fixture
+)
+
+INTERRUPTED = "Cannot {action} job [^:]*.*interrupted"
+LABELS = ("input", "other", "total", "doubled", "product")
+
+
+def _compile_stopping_at_line(job: PipelineJob, line: int) -> bool:
+    """Compile ``job``, stopping at the ``line``-th line ``_compile_job`` runs.
+
+    Args:
+        job: The job to compile.
+        line: Which line event of ``PipelineJob._compile_job`` raises
+            ``KeyboardInterrupt``, counted from 1.
+
+    Returns:
+        Whether the compile was stopped (false: it completed first).
+    """
+    seen = 0
+
+    def trace(frame: FrameType, event: str, arg: Any) -> Any:
+        nonlocal seen
+        if frame.f_code.co_name != "_compile_job":
+            return None
+        if event == "line":
+            seen += 1
+            if seen == line:
+                raise KeyboardInterrupt
+        return trace
+
+    sys.settrace(trace)
+    try:
+        job.compile()
+    except KeyboardInterrupt:
+        return True
+    finally:
+        sys.settrace(None)
+    return False
+
+
+def _marked(job: PipelineJob) -> bool:
+    """Whether an interrupted bind or compile marks ``job``."""
+    return job._interrupted_install is not None or job._interrupted_compile  # pyright: ignore[reportPrivateUsage]  # the state under test
+
+
+def _refuses_every_run_save_and_publish(job: PipelineJob, tmp_path: Path) -> None:
+    """Every run kind, every node's run, save and publish refuse; nothing is written."""
+    _refuses_every_run(job)
+    _refuses_save_and_publish(job, tmp_path)
+
+
+def _refuses_every_run(job: PipelineJob) -> None:
+    """Every run kind and every node's run, load-only too, refuse; nothing runs."""
+    run = INTERRUPTED.format(action="run")
+    for runner in ("sync", "run_async"):
+        with pytest.raises(RuntimeError, match=run):
+            _run(job, runner)
+    with pytest.raises(RuntimeError, match=run):
+        job.run(load_only=True)
+    for label in LABELS:
+        for load_only in (False, True):
+            with pytest.raises(RuntimeError, match=run):
+                job.nodes[label].run(load_only=load_only)
+    assert CALLS == []
+
+
+def _refuses_save_and_publish(job: PipelineJob, tmp_path: Path) -> None:
+    """Save and publish refuse; nothing is written."""
+    saved = tmp_path / "job.json"
+    with pytest.raises(RuntimeError, match=INTERRUPTED.format(action="save")):
+        job.save(saved)
+    assert not saved.exists()
+    repository_db = InMemoryArrowDatabase()
+    repository = PipelineRepository(repository_db)
+    with pytest.raises(RuntimeError, match=INTERRUPTED.format(action="publish")):
+        repository.publish(job)
+    assert repository.list_pipelines() == []
+    assert CALLS == []
+
+
+def _recovers(job: PipelineJob, database: InMemoryArrowDatabase, runner: str) -> None:
+    """A completed bind and compile finish the graph; the run and save work."""
+    job.bind(database=database)
+    job.compile()
+    _run(job, runner)
+    doubled = job.nodes["doubled"].as_table().sort_by([("site", "ascending")])
+    assert sorted(doubled.column("doubled").to_pylist()) == [10, 14, 18]
+    for label in ("input", "other"):
+        slot = job.nodes[label]
+        assert isinstance(slot, SourceJobNode)
+        assert slot._get_binding_owner() is job  # pyright: ignore[reportPrivateUsage]  # every published slot is the job's
+
+
+@pytest.mark.parametrize("refused", ["runs", "save-and-publish"])
+@pytest.mark.parametrize("runner", ["sync", "run_async"])
+def test_a_compile_stopped_at_any_line_refuses_every_run_save_and_publish(
+    runner: str, refused: str, tmp_path: Path
+) -> None:
+    """Wherever the compile stops, a marked job refuses every run, save and publish.
+
+    Review of #749 (ITL-2206): stopped after the previous slots were released, the
+    kept slot ``input`` had no owner and its own ``run()`` and load-only run went
+    ahead. ITL-2208: save and publish wrote the partial graph.
+    """
+    line = 0
+    marked_stops = 0
+    while True:
+        line += 1
+        CALLS.clear()
+        database = InMemoryArrowDatabase()
+        job = _job_with_pending_steps(database)
+        if not _compile_stopping_at_line(job, line):
+            break
+        if not _marked(job):
+            continue  # stopped before the compile began publishing
+        marked_stops += 1
+        if refused == "runs":
+            _refuses_every_run(job)
+        else:
+            _refuses_save_and_publish(job, tmp_path / str(line))
+        _recovers(job, database, runner)
+    assert marked_stops > 10  # the sweep reached past the end of publication
+
+
+@pytest.mark.parametrize("stop", sorted(PUBLISH_STOPS))
+def test_save_and_publish_refuse_until_a_compile_completes(
+    stop: str, tmp_path: Path
+) -> None:
+    """ITL-2208: after a compile stopped while publishing and a completed bind,
+    save and publish still refuse, naming the compile to finish; after the
+    compile, the saved job loads and runs."""
+    database = InMemoryArrowDatabase()
+    job = _job_with_pending_steps(database)
+    _interrupt_publishing(job, stop)
+    job.bind(database=database)
+
+    _refuses_every_run_save_and_publish(job, tmp_path)
+    with pytest.raises(RuntimeError, match=r"Call job\.compile\(\)"):
+        job.save(tmp_path / "job.json")
+
+    job.compile()
+    job.save(tmp_path / "job.json")
+    restored = PipelineJob.load(tmp_path / "job.json", database)
+    assert set(restored.nodes) == set(LABELS)
+    repository = PipelineRepository(InMemoryArrowDatabase())
+    assert repository.publish(job).version == 1
+
+
+def test_save_and_publish_refuse_after_an_interrupted_bind(tmp_path: Path) -> None:
+    """A bind stopped while giving nodes another database refuses save and publish."""
+    database = InMemoryArrowDatabase()
+    job = _job_with_pending_steps(database)
+    job.compile()
+    patch, _ = _stops_at_call("orcapod.pipeline.job.PipelineJob._install_job_views", 1)
+    with patch, pytest.raises(KeyboardInterrupt):
+        job.bind(database=InMemoryArrowDatabase())
+
+    with pytest.raises(RuntimeError, match=r"Cannot save job [^:]*.*bind"):
+        job.save(tmp_path / "job.json")
+    with pytest.raises(RuntimeError, match=r"Cannot publish job [^:]*.*bind"):
+        PipelineRepository(InMemoryArrowDatabase()).publish(job)
+    assert not (tmp_path / "job.json").exists()
+
+    job.bind(database=database)
+    job.save(tmp_path / "job.json")
+
+
+def _loaded_view(tmp_path: Path) -> tuple[PipelineJob, InMemoryArrowDatabase]:
+    """A loaded operator view, bound again to its source.
+
+    Returns:
+        The loaded job and its database.
+    """
+    database = InMemoryArrowDatabase()
+    source = _view_source()
+    with PipelineJob("view", database) as original:
+        _ = source.map_data(x="signal", y="load", label="first")
+    _ = original.run()
+    original.save(tmp_path / "view.json")
+    job = PipelineJob.load(tmp_path / "view.json", database)
+    job.bind(sources={"input": source})
+    return job, database
+
+
+def _extend(job: PipelineJob) -> None:
+    """Record a second operator step over the job's bound source."""
+    source = job.nodes["input"].bound_source  # pyright: ignore[reportAttributeAccessIssue]  # a slot
+    assert source is not None
+    with job:
+        _ = source.map_data(x="renamed", label="second")
+
+
+def _owner(slot: SourceJobNode) -> PipelineJob | None:
+    return slot._get_binding_owner()  # pyright: ignore[reportPrivateUsage]  # the state under test
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "run_async"])
+def test_a_slot_a_completed_compile_replaced_is_released(
+    tmp_path: Path, use_async: bool
+) -> None:
+    """Extending a loaded job rebuilds its slot; the replaced slot leaves the job.
+
+    Its own run then does not follow the job: a later interrupted bind marks the
+    job, and the replaced slot still runs as a slot outside any job.
+    """
+    job, database = _loaded_view(tmp_path)
+    replaced = job.nodes["input"]
+    assert isinstance(replaced, SourceJobNode)
+    _extend(job)
+
+    current = job.nodes["input"]
+    assert current is not replaced
+    assert _owner(replaced) is None
+    assert _owner(current) is job
+
+    patch, _ = _stops_at_call("orcapod.pipeline.job.PipelineJob._install_job_views", 1)
+    with patch, pytest.raises(KeyboardInterrupt):
+        job.bind(database=InMemoryArrowDatabase())
+    with pytest.raises(RuntimeError, match="Cannot run job [^:]*"):
+        current.run()
+    assert replaced.run().as_table().num_rows == 2
+
+    job.bind(database=database)
+    if use_async:
+        asyncio.run(job.run_async())
+    else:
+        job.run()
+    assert job.nodes["second"].as_table().num_rows == 2
+
+
+def test_a_compile_stopped_before_releasing_leaves_no_stale_owner(
+    tmp_path: Path,
+) -> None:
+    """At every stop of an extension's compile, recovery releases the replaced slot.
+
+    A compile stopped after publishing its new slot but before releasing the old
+    one kept the old slot owned; the recovery compile no longer saw it, so it kept
+    a stale owner. The next completed compile releases it.
+    """
+    line = 0
+    released_late = 0
+    while True:
+        line += 1
+        job, database = _loaded_view(tmp_path / str(line))
+        replaced = job.nodes["input"]
+        assert isinstance(replaced, SourceJobNode)
+        if not _compile_stopping_at_line_of_extension(job, line):
+            break
+        if not _marked(job):
+            continue
+        if _owner(replaced) is job and job.nodes["input"] is not replaced:
+            released_late += 1
+            with pytest.raises(RuntimeError, match="Cannot run job [^:]*"):
+                replaced.run()
+        job.bind(database=database)
+        job.compile()
+        assert job.nodes["input"] is not replaced
+        assert _owner(replaced) is None
+        assert _owner(job.nodes["input"]) is job  # pyright: ignore[reportArgumentType]  # a slot
+        job.run()
+        assert job.nodes["second"].as_table().num_rows == 2
+    assert released_late > 0  # the sweep stopped between publishing and releasing
+
+
+def _compile_stopping_at_line_of_extension(job: PipelineJob, line: int) -> bool:
+    """Extend ``job``, stopping its compile at the ``line``-th line of
+    ``_compile_job``; see ``_compile_stopping_at_line``."""
+    job._auto_compile = False  # pyright: ignore[reportPrivateUsage]  # compile under the tracer
+    _extend(job)
+    return _compile_stopping_at_line(job, line)

@@ -365,6 +365,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # completes: a bind gives every node the job's databases but does not finish
         # the graph, so runs still refuse (ITL-2202).
         self._interrupted_compile = False
+        # Slots a compile replaced, held until a compile completes and releases
+        # them, so one interrupted before releasing them leaves no stale owner
+        # (ITL-2206).
+        self._unreleased_slots: list[SourceJobNode] = []
         self._retry_attachment_flushes: dict[int, _AttachmentRetry] = {}
         # For a loaded job whose file names a separate result database that is not
         # available (it could not be rebuilt, or it was in memory) and none was given:
@@ -738,10 +742,15 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         if self._loaded:
             self._require_original_bindings()
         restored_keys = set(self._restored_step_keys.values())
+        # The slots an interrupted compile replaced but did not release are
+        # released by the next compile that completes (ITL-2206).
         previous_slots = [
-            node
-            for node in self._persistent_node_map.values()
-            if isinstance(node, SourceJobNode)
+            *self._unreleased_slots,
+            *(
+                node
+                for node in self._persistent_node_map.values()
+                if isinstance(node, SourceJobNode)
+            ),
         ]
         database_views = None
         if self._database is not None:
@@ -798,6 +807,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         previous_map = self._persistent_node_map
         compile_interrupted_before = self._interrupted_compile
+        unreleased_before = self._unreleased_slots
+        self._unreleased_slots = previous_slots
         try:
             self._compile_nodes(validate, initial_nodes=self._initial_nodes)
         except BaseException:
@@ -805,6 +816,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 # Nothing was published: the job is as it was.
                 self._interrupted_install = None
                 self._interrupted_compile = compile_interrupted_before
+                self._unreleased_slots = unreleased_before
             raise
         self._has_uncompiled_invocations = False
         self._restored_step_keys = {
@@ -822,8 +834,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             for node in self._persistent_node_map.values()
             if isinstance(node, SourceJobNode)
         )
-        for slot in previous_slots:
-            slot._set_binding_owner(None)  # pyright: ignore[reportPrivateUsage]  # the replaced slot no longer belongs to this job
         self._sources = {}
         for key, node in self._persistent_node_map.items():
             if isinstance(node, RunHoldingNode):
@@ -835,6 +845,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 node._set_binding_owner(self)  # pyright: ignore[reportPrivateUsage]  # setters participate in this job's binding transaction
                 if node.bound_source is not None:
                     self._sources[node.name] = node.bound_source
+        # Only now, with every published slot owned, release the slots the new
+        # graph replaced: a kept slot never loses its owner, so an interruption
+        # here leaves its own run() refused while the job is marked (ITL-2206).
+        published = {id(node) for node in self._persistent_node_map.values()}
+        for slot in previous_slots:
+            if id(slot) not in published:
+                slot._set_binding_owner(None)  # pyright: ignore[reportPrivateUsage]  # the replaced slot no longer belongs to this job
+        self._unreleased_slots = []
         # Invalidate the lazy compiled_pipeline cache.
         self._compiled_pipeline = None
 
@@ -2713,6 +2731,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             ValueError: If no compiled pipeline exists, or a source cannot save its
                 configuration exactly (a ``CSVSource`` whose explicit schema holds
                 Arrow metadata); nothing is written then.
+            RuntimeError: If a bind that changes the job's databases, or a
+                compile, was interrupted and the job has not recovered (as
+                ``run`` refuses; ITL-2208); nothing is written then.
         """
         from pathlib import Path as _Path
 
@@ -2722,7 +2743,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         path.write_text(text, encoding="utf-8", newline="\n")
 
     def _saved_text(self) -> str:
-        """Encode the job in its saved-job format."""
+        """Encode the job in its saved-job format.
+
+        Raises:
+            RuntimeError: If the job is marked by an interrupted bind or compile
+                (ITL-2208): its graph or databases may be partial.
+        """
+        self._refuse_interrupted_install("save")
         import json as _json
         import os
         import tempfile
