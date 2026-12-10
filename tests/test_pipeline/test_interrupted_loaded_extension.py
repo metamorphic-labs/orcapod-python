@@ -18,6 +18,7 @@ non-public entry point they use.
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from pathlib import Path
 from types import FrameType
@@ -237,3 +238,76 @@ def test_a_step_recorded_after_the_interruption_keeps_the_cache_mode(
             2,
             5,
         ]
+
+
+def _saved_job_scoped_by_content(tmp_path: Path) -> Path:
+    """The saved job with each operator's table scoped by its content hash.
+
+    A job compiles its operators with the default ``pipeline_hash`` scope; the
+    saved file is the public way to give a loaded operator another scope.
+    """
+    path = _saved_job(tmp_path, InMemoryArrowDatabase())
+    saved = json.loads(path.read_text())
+    for descriptor in saved["pipeline"]["nodes"].values():
+        if descriptor["node_type"] == "operator":
+            descriptor["table_scope"] = "content_hash"
+    path.write_text(json.dumps(saved))
+    return path
+
+
+def _table_scope(node: Any) -> str:
+    # No public member reports an operator node's table scope.
+    return node._table_scope  # pyright: ignore[reportPrivateUsage]
+
+
+def _restoration_lines(path: Path) -> int:
+    """How many lines of ``_restore_operator_recording`` a complete extension runs."""
+    lines = 0
+
+    def count(frame: FrameType) -> bool:
+        nonlocal lines
+        lines += 1
+        return False
+
+    job = _loaded_job(path, InMemoryArrowDatabase())
+    assert not _compile_stopping(job, "given", "_restore_operator_recording", count)
+    return lines
+
+
+@pytest.mark.parametrize("runner", ["sync", "run_async"])
+@pytest.mark.parametrize("order", ["given", "reversed"])
+def test_a_loaded_operator_keeps_its_cache_mode_after_an_interrupted_restoration(
+    tmp_path: Path, order: str, runner: str
+) -> None:
+    """Stopped at any line of the restoration, the next extension keeps the
+    operators' cache mode and table scope (review of PR 751).
+
+    The restoration published the operator lookup before the restored step
+    keys; stopped between the two, the next extension found the lookup filled,
+    did not restore again, and rebuilt the operators with ``CacheMode.OFF`` and
+    the default table scope.
+    """
+    path = _saved_job_scoped_by_content(tmp_path)
+    total = _restoration_lines(path)
+    assert total > 10  # the sweep reaches past every publication
+    for stop_line in range(1, total + 1):
+        database = InMemoryArrowDatabase()
+        job = _loaded_job(path, database)
+        for label in OPERATORS:
+            assert _table_scope(job.nodes[label]) == "content_hash"
+        seen = 0
+
+        def at_line(frame: FrameType, target: int = stop_line) -> bool:
+            nonlocal seen
+            seen += 1
+            return seen == target
+
+        assert _compile_stopping(job, order, "_restore_operator_recording", at_line), (
+            stop_line
+        )
+        # The interrupted block compiled nothing: extend again; its exit compiles.
+        _record_pending(job, order)
+        for label in OPERATORS:
+            assert _table_scope(job.nodes[label]) == "content_hash", (stop_line, label)
+        _run(job, runner)
+        _logs_and_computes(job, database)
