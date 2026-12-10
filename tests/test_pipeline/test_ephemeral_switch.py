@@ -1112,3 +1112,57 @@ def test_an_import_keeps_the_ephemeral_database_attached_to_a_retained_node(
         node = job.nodes[label]
         assert isinstance(node, FunctionJobNode)
         assert node.ephemeral_result_database is default
+
+
+# ---------------------------------------------------------------------------
+# CodeRabbit finding (PR 745 head 171e2c6)
+# ---------------------------------------------------------------------------
+
+
+def _unbound_proxy() -> Any:
+    """An unbound proxy of ``_doubling`` and the function it stands for."""
+    from orcapod.core.data_function import PythonDataFunction
+    from orcapod.core.data_function_proxy import DataFunctionProxy
+
+    function = PythonDataFunction(_doubling, output_keys="doubled", version="v1.0")
+    proxy = DataFunctionProxy(
+        config=function.to_config(),
+        content_hash_str=function.content_hash().to_string(),
+        pipeline_hash_str=function.pipeline_hash().to_string(),
+    )
+    return proxy, function
+
+
+@pytest.mark.parametrize("orchestrator", list(ORCHESTRATORS))
+def test_a_proxy_used_ephemeral_refuses_a_later_binding_with_its_own_database(
+    orchestrator: str,
+) -> None:
+    """A proxy recorded unbound in an ephemeral step cannot later be bound to a
+    function with its own result database (which would keep the results); a plain
+    function binds, and the step's results stay in the ephemeral database only."""
+    from orcapod.core.data_function import CachedDataFunction
+
+    proxy, function = _unbound_proxy()
+    pod = FunctionPod(
+        proxy  # pyright: ignore[reportArgumentType]  # DataFunctionProxy is not yet typed as matching DataFunctionProtocol; it works at runtime
+    )
+    database = InMemoryArrowDatabase()
+    job = PipelineJob(name="ephemeral_switch", database=database)
+    with job:
+        pod(_source(), label="proxied", ephemeral=True)
+
+    owned = InMemoryArrowDatabase()
+    cached = CachedDataFunction(
+        function,  # pyright: ignore[reportArgumentType]  # PythonDataFunction is not yet typed as matching DataFunctionProtocol; it works at runtime
+        result_database=owned,
+    )
+    with pytest.raises(ValueError, match=OWN_DATABASE_REFUSAL):
+        proxy.bind(cached)
+    assert proxy._bound_function is None  # pyright: ignore[reportPrivateUsage]  # nothing was bound
+
+    proxy.bind(function)
+    assert _run(job, orchestrator).ok
+    assert owned.list_table_paths() == []
+    assert _result_tables(database) == set()
+    assert job.ephemeral_database is not None
+    assert len(_result_tables(job.ephemeral_database)) == 1

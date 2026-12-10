@@ -13,6 +13,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from orcapod.core.data_function import DataFunctionBase
+from orcapod.core.pod_result_databases import function_result_databases
 from orcapod.errors import DataFunctionUnavailableError
 from orcapod.protocols.core_protocols import DataFunctionProtocol
 from orcapod.types import ContentHash, Schema
@@ -88,6 +89,9 @@ class DataFunctionProxy(DataFunctionBase):
 
         # Late-binding slot
         self._bound_function: DataFunctionProtocol | None = None
+        # Set once a step that uses this proxy is ephemeral (ITL-2184): a function
+        # with its own result database would keep the results, so it is refused.
+        self._used_in_ephemeral_step = False
 
     # ==================== Identity properties ====================
 
@@ -317,7 +321,23 @@ class DataFunctionProxy(DataFunctionBase):
         if mismatches:
             raise ValueError(f"Cannot bind data function: {', '.join(mismatches)}")
 
+        if self._used_in_ephemeral_step and function_result_databases(data_function):
+            raise ValueError(
+                "Cannot bind data function: a step that uses this proxy is ephemeral, "
+                "and the function declares its own result database, which would "
+                "store the step's results; ephemeral means nothing of them persists. "
+                "Bind the function without its result database."
+            )
+
         self._bound_function = data_function
+
+    def mark_used_in_ephemeral_step(self) -> None:
+        """Record that an ephemeral step uses this proxy (ITL-2184).
+
+        From then on ``bind`` refuses a function that declares its own result
+        database.
+        """
+        self._used_in_ephemeral_step = True
 
     def unbind(self) -> None:
         """Detach the bound function, reverting to proxy mode."""
