@@ -339,3 +339,55 @@ def test_load_only_run_after_a_full_run_serves_what_a_fresh_job_serves(
     assert summary.ok and fresh_summary.ok
     assert _rows(job) == _rows(fresh)
     assert pipeline.calls == []
+
+
+LOOKUP = pytest.mark.parametrize("lookup", ["held_id", "absent_id"])
+FIRST_RUN = pytest.mark.parametrize("first_run", ["job", "node"])
+
+
+@USE_ASYNC
+@ARRANGEMENT
+@LOOKUP
+@FIRST_RUN
+def test_a_lookup_after_a_load_only_run_changes_no_held_row(
+    use_async: bool, arrangement: str, lookup: str, first_run: str, tmp_path: Path
+) -> None:
+    """A public lookup never changes the rows a load-only run holds (PR 754 review).
+
+    Looking up one held instance id, or one the node holds nothing for, leaves every
+    held row as it was; the next load-only run holds the same rows, and a later full
+    run still selects as before.
+    """
+    pipeline = Pipeline("memory", tmp_path, arrangement, use_async)
+    first = _linked_older_newer_missing_and_unlinked_newest(pipeline)
+    job = pipeline.job(first)
+    node = job.nodes["compute"]
+    if first_run == "job":
+        assert pipeline.run(job, load_only=True).ok
+    else:
+        _ = node.run(load_only=True)
+    assert _rows(job) == _served(10)
+
+    held_ids = node.held_instance_ids()
+    requested = held_ids[:1] if lookup == "held_id" else [b"\x00" * 32]
+    found = node.get_cached_results(requested)
+
+    if lookup == "held_id":
+        ((_, data),) = found.values()
+        assert data.as_dict()["result"] in {10, 11, 12}
+    else:
+        assert found == {}
+    assert node.held_instance_ids() == held_ids
+    assert _rows(job) == _served(10)
+
+    summary = pipeline.run(job, load_only=True)
+
+    assert summary.ok
+    assert summary.nodes["compute"].held == 3
+    assert _rows(job) == _served(10)
+
+    summary = pipeline.run(job)
+
+    assert summary.ok
+    assert _rows(job) == _served(30)
+    assert pipeline.calls == []

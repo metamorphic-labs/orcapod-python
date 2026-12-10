@@ -2637,6 +2637,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             load_only: Whether the run is load-only, which selects among an
                 instance's records as ``_stored_rows_stream`` describes.
         """
+        if not load_only:
+            # A full run selects as it always has, also on a node without a function
+            # (ITL-2217); ``_begin_run`` does the same for a computing run.
+            self._drop_load_only_choices()
         entries = [eid for _, _, eid in inputs if isinstance(eid, bytes)]
         _ = self.get_cached_results(instance_ids=entries, load_only=load_only)
 
@@ -4236,10 +4240,12 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             instance_ids: Stable instance ids (from ``compute_instance_id``)
                 to look up.
             load_only: Select as a load-only run does (``_stored_rows_stream``,
-                ITL-2217). A placeholder held in memory is looked up again then, since
-                a load-only run may serve a matched record for it. Otherwise the
-                entries a load-only run chose are dropped first, so the lookup
-                selects as a full run always has.
+                ITL-2217). A requested placeholder held in memory is looked up again
+                then, since a load-only run may serve a matched record for it. A
+                lookup never drops an entry held in memory: a full run drops the
+                entries a load-only run chose when it starts
+                (``_drop_load_only_choices``), so it selects as it always has. Only
+                the requested ids are added to the in-memory cache.
 
         Returns:
             Mapping from instance_id to ``(tag, output_data)`` for found entries.
@@ -4257,12 +4263,20 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 or isinstance(self._cached_output_datas[eid][1], EmptyData)
             ]
         else:
-            self._drop_load_only_choices()
             missing = [
                 eid for eid in instance_ids if eid not in self._cached_output_datas
             ]
         if missing:
-            loaded = self._load_cached_entries(missing, load_only=load_only)
+            requested = set(missing)
+            # The loader may return placeholders of ids outside the request; a lookup
+            # changes no held row it was not asked for.
+            loaded = {
+                eid: entry
+                for eid, entry in self._load_cached_entries(
+                    missing, load_only=load_only
+                ).items()
+                if eid in requested
+            }
             self._cached_output_datas.update(loaded)
             if loaded:
                 self._cached_output_table = None
