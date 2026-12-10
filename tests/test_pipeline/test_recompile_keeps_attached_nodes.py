@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import Any
+from unittest import mock
 
 import pyarrow as pa
 import pytest
 
 from orcapod import Pipeline, PipelineJob, function_pod
+from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.errors import SourceSpecMismatchError
 from orcapod.pipeline import AsyncPipelineOrchestrator
@@ -526,3 +529,75 @@ def test_a_refused_compile_goes_through_after_the_advice_it_gives() -> None:
     job.run()
     assert replacement.list_table_paths() == []
     assert _paths_naming(own, "_total_of") != []
+
+
+@pytest.mark.parametrize("when", ["first", "extension"])
+def test_a_compile_interrupted_before_attaching_gives_the_views_on_retry(
+    when: str,
+) -> None:
+    """A node published without its views gets them from the next compile.
+
+    CodeRabbit on #742 (architecture): a compile stopped after publishing the graph
+    but before attaching the job's views left a node that the retry kept, and so
+    never attached. The interruption is simulated at the attach step.
+    """
+    default = InMemoryArrowDatabase()
+    source = _source()
+    job = PipelineJob("job", default, auto_compile=False)
+    if when == "extension":
+        with job:
+            counted_product.pod(source, label="product")
+        job.compile()
+    with job:
+        counted_total.pod(source, label="total")
+    with mock.patch.object(
+        PipelineJob, "_attach_database_views", side_effect=KeyboardInterrupt
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            job.compile()
+    published = job.nodes["total"]
+
+    job.compile()
+
+    assert job.nodes["total"] is published
+    job.run()
+    assert _paths_naming(default, "counted_total") != []
+    assert sorted(job.nodes["total"].as_table()["total"].to_pylist()) == [5, 7, 9]
+
+
+def test_a_compile_interrupted_at_the_second_node_attaches_every_node_on_retry() -> (
+    None
+):
+    """Stopped after the first new node got its views, the retry finishes the rest.
+
+    CodeRabbit on #742 (architecture): the installation is interrupted on the second
+    node, so one node holds the job's views and the other none.
+    """
+    default = InMemoryArrowDatabase()
+    source = _source()
+    job = PipelineJob("job", default, auto_compile=False)
+    with job:
+        counted_total.pod(source, label="total")
+        counted_product.pod(source, label="product")
+    install = FunctionJobNode._attach_databases  # pyright: ignore[reportPrivateUsage]  # the install step interrupted
+    calls: list[str] = []
+
+    def interrupted(node: FunctionJobNode, *args: Any, **kwargs: Any) -> None:
+        if "pipeline_database" in kwargs:  # the job's install, not construction
+            calls.append(node.label)
+            if len(calls) == 2:
+                raise KeyboardInterrupt
+        install(node, *args, **kwargs)
+
+    with mock.patch.object(FunctionJobNode, "_attach_databases", interrupted):
+        with pytest.raises(KeyboardInterrupt):
+            job.compile()
+    assert len(calls) == 2  # one node holds the job's views, the other none
+    published = dict(job.nodes)
+
+    job.compile()
+
+    assert all(job.nodes[label] is node for label, node in published.items())
+    job.run()
+    assert _paths_naming(default, "counted_total") != []
+    assert _paths_naming(default, "counted_product") != []

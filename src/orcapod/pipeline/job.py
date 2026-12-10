@@ -352,6 +352,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # The views the job installed that a node still stores in, by role and id: a
         # database the job gave in one role is not the job's in another (ITL-2122).
         self._attached_views: "dict[tuple[str, int], ArrowDatabaseProtocol]" = {}
+        # The nodes a compile published and has not yet given the job's views, by
+        # id; held, so an id is never reused while it is listed (ITL-2122).
+        self._awaiting_views: dict[int, JobNode] = {}
         self._retry_attachment_flushes: dict[int, _AttachmentRetry] = {}
         # For a loaded job whose file names a separate result database that is not
         # available (it could not be rebuilt, or it was in memory) and none was given:
@@ -725,9 +728,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             if database_views is None:
                 return
             # A node kept from the last compile keeps what is attached to it
-            # (ITL-2122): the job's databases go to new nodes only.
+            # (ITL-2122): the job's databases go to new nodes only, and to a kept
+            # node an interrupted compile published before giving it its views.
             self._require_attachable_databases(
-                (node for node in nodes if id(node) not in self._kept_node_ids),
+                (node for node in nodes if self._receives_job_views(node)),
                 *database_views,
             )
             # Check stored feedback with the views the compiled nodes will have: a
@@ -738,7 +742,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 pipeline_db,
                 attach_functions=self._unresolved_result_database is None,
                 new_nodes=nodes,
-                kept=self._kept_node_ids,
+                kept=frozenset(
+                    id(node) for node in nodes if not self._receives_job_views(node)
+                ),
             ):
                 for node in nodes:
                     if isinstance(node, SourceJobNode):
@@ -747,6 +753,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                         )
                         if dependency is not None:
                             raise binding_dependency_error(dependency, node.name)
+            # Held until the views are installed below: a compile interrupted after
+            # publishing gives them on the next compile, which keeps these nodes.
+            for node in nodes:
+                if self._receives_job_views(node):
+                    self._awaiting_views[id(node)] = node
 
         self._compile_nodes(validate)
         self._has_uncompiled_invocations = False
@@ -789,9 +800,17 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 nodes=[
                     node
                     for node in self._persistent_node_map.values()
-                    if id(node) not in self._kept_node_ids
+                    if self._receives_job_views(node)
                 ],
             )
+
+    def _receives_job_views(self, node: JobNode) -> bool:
+        """Whether this compile gives ``node`` the job's views (ITL-2122).
+
+        A new node does, and so does a kept node a compile published but stopped
+        before giving it its views.
+        """
+        return id(node) not in self._kept_node_ids or id(node) in self._awaiting_views
 
     def _keeps_compiled_nodes(self) -> bool:
         """A loaded job's first extension rebuilds its restored nodes as live ones."""
@@ -1329,8 +1348,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         nodes: Iterable[JobNode] | None = None,
     ) -> None:
         """Install the validated views on ``nodes``, by default every job node."""
-        if nodes is None:
-            nodes = (self._persistent_node_map or {}).values()
+        nodes = tuple(
+            (self._persistent_node_map or {}).values() if nodes is None else nodes
+        )
         for node in nodes:
             if isinstance(node, FunctionJobNode):
                 if self._unresolved_result_database is not None:
@@ -1348,6 +1368,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             elif isinstance(node, SideEffectJobNode):
                 node._attach_database(pipeline_db)  # pyright: ignore[reportPrivateUsage]  # checked for all nodes before attaching any
         self._node_database_views = (pipeline_db, result_db)
+        for node in nodes:
+            self._awaiting_views.pop(id(node), None)
         # Keep only the views a node of the job still stores in: a compile makes new
         # views, and the earlier ones are the job's only while a kept node holds one.
         held = {
