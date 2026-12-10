@@ -3590,7 +3590,12 @@ class DeltaTableDatabase:
     def _require_stored_id_type(
         self, record_path: tuple[str, ...], incoming: "pa.Field[Any]"
     ) -> None:
-        """Refuse a mismatched ID only after checking the current Delta log."""
+        """Check the incoming ID type against the handle's last loaded schema.
+
+        Reload before refusing a mismatch. An independent schema overwrite can
+        leave a live handle accepting rows against its previous schema. Flush
+        checks the current schema and refuses incompatible rows before writing.
+        """
         try:
             delta_table = self._get_delta_table(record_path)
         except OrcapodDatabaseReadError:

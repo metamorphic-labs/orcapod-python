@@ -28,6 +28,7 @@ from deltalake.exceptions import CommitFailedError
 
 from orcapod.databases import DeltaTableDatabase
 from orcapod.databases import delta_lake_databases
+from orcapod.errors import InputValidationError
 
 PATH = ("t",)
 
@@ -491,6 +492,38 @@ def test_a_row_is_skipped_as_stored_only_if_the_table_holds_it_now(
     if change == "row deleted":
         new.append((b"\x02", 22))
     assert _stored(tmp_path) == sorted(kept + new)
+
+
+def test_flush_refuses_queued_ids_after_an_independent_schema_overwrite(
+    tmp_path: Path,
+) -> None:
+    """A warm handle's queued writes must satisfy the schema loaded at flush."""
+    db = DeltaTableDatabase(tmp_path)
+    db.add_records(PATH, pa.table({"id": [1], "value": [10]}), flush=True)
+    initial = db.get_all_records(PATH)
+    assert initial is not None and initial["value"].to_pylist() == [10]
+
+    uri = str(tmp_path.joinpath(*PATH))
+    replacement = pa.table({"__record_id": ["replacement"], "value": [90]})
+    deltalake.write_deltalake(
+        uri, replacement, mode="overwrite", schema_mode="overwrite"
+    )
+    overwritten_version = deltalake.DeltaTable(uri).version()
+
+    db.add_records(
+        PATH,
+        pa.table({"id": [2, 3], "value": [20, 30]}),
+        skip_duplicates=True,
+        schema_handling="coerce",
+    )
+    with pytest.raises(
+        InputValidationError, match="__record_id.*string.*int64.*no longer queued"
+    ):
+        db.flush()
+    assert deltalake.DeltaTable(uri).version() == overwritten_version
+    current = db.get_all_records(PATH, record_id_column="id")
+    assert current is not None
+    assert current.to_pylist() == [{"id": "replacement", "value": 90}]
 
 
 @pytest.mark.parametrize("replaced", [True, False], ids=["replaced", "own table"])
