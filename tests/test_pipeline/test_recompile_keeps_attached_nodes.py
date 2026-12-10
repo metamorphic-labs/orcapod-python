@@ -1005,3 +1005,167 @@ def test_a_relabelled_node_keeps_the_slot_name_of_its_derived_source(
     _run(job_b, runner)
     assert job_b.nodes["first"].as_table().num_rows == 3
     assert job_b.nodes["second"].as_table().num_rows == 3
+
+
+# ITL-2202: a compile interrupted while publishing its graph is finished only by a
+# compile. A bind gives every node the job's databases but leaves the graph as the
+# interrupted compile left it: its node map published, its edges not (or not
+# re-keyed), so every step had no inputs and job.run() crashed.
+
+# Where publishing stops: before the node graph and edges are built, and inside
+# the re-keying of the compiled maps, after the node map and before the edges.
+PUBLISH_STOPS = {
+    "before-edges": "orcapod.pipeline.base.CompiledDAG._from_checked",
+    "while-rekeying": "orcapod.pipeline.base.rekeyed_edges",
+}
+COMPILE_NEEDED = "compile was interrupted.*Call job\\.compile\\(\\)"
+
+
+def _job_with_pending_steps(database: InMemoryArrowDatabase) -> PipelineJob:
+    """A compiled job over two slots, with steps recorded but not compiled.
+
+    The slot ``input`` is bound and feeds ``total``; the pending steps are
+    ``doubled`` over ``total`` and ``product`` over the new, unbound slot ``other``.
+
+    Args:
+        database: The job's database.
+
+    Returns:
+        The job, with its pending steps recorded.
+    """
+    from orcapod.core.nodes import SourceNode
+
+    source = _source()
+    job = PipelineJob("job", database, auto_compile=False)
+    with job:
+        total = counted_total.pod(source, label="total")
+    job.compile()
+    other = SourceNode(
+        "other",
+        tag_schema=pa.schema(
+            [
+                pa.field("site", pa.large_string(), nullable=False),
+                pa.field("trial", pa.int64(), nullable=False),
+            ]
+        ),
+        data_schema=pa.schema(
+            [
+                pa.field("x", pa.int64(), nullable=False),
+                pa.field("y", pa.int64(), nullable=False),
+            ]
+        ),
+    )
+    with job:
+        counted_doubled.pod(total, label="doubled")
+        counted_product.pod(other, label="product")
+    return job
+
+
+def _interrupt_publishing(job: PipelineJob, stop: str) -> None:
+    """Compile ``job``, stopping with ``KeyboardInterrupt`` while it publishes.
+
+    Args:
+        job: The job with pending steps.
+        stop: A key of ``PUBLISH_STOPS``.
+    """
+    with (
+        mock.patch(PUBLISH_STOPS[stop], side_effect=KeyboardInterrupt),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        job.compile()
+    assert "doubled" in job.nodes  # the node map was published
+
+
+def _refuses_every_run_until_compiled(job: PipelineJob) -> None:
+    """Every run kind and every job node's run name the compile to finish."""
+    for runner in ("sync", "async", "run_async"):
+        with pytest.raises(RuntimeError, match=COMPILE_NEEDED):
+            _run(job, runner)
+    with pytest.raises(RuntimeError, match=COMPILE_NEEDED):
+        job.run(load_only=True)
+    for label in ("input", "other", "total", "doubled", "product"):
+        for load_only in (False, True):
+            with pytest.raises(RuntimeError, match=COMPILE_NEEDED):
+                job.nodes[label].run(load_only=load_only)
+
+
+def _runs_the_whole_graph(job: PipelineJob, runner: str) -> None:
+    """The run computes ``total`` and ``doubled`` and leaves out ``product``."""
+    _run(job, runner)
+    assert sorted(CALLS) == ["doubled"] * 3 + ["total"] * 3
+    doubled = (
+        job.nodes["doubled"]
+        .as_table()
+        .sort_by([("site", "ascending"), ("trial", "ascending")])
+    )
+    assert doubled.column("doubled").to_pylist() == [10, 18, 14]
+    assert job.nodes["product"].as_table().num_rows == 0
+
+
+@pytest.mark.parametrize("runner", ["sync", "async", "run_async"])
+@pytest.mark.parametrize("stop", sorted(PUBLISH_STOPS))
+def test_a_bind_does_not_finish_an_interrupted_compile(stop: str, runner: str) -> None:
+    """After a compile stopped while publishing, a bind leaves runs refused.
+
+    CodeRabbit on #742 (ITL-2202): the completed bind cleared the interruption,
+    and every run then raised ``ValueError`` (a step with no inputs), the steps
+    already compiled included. Only a compile that completes finishes the graph.
+    """
+    database = InMemoryArrowDatabase()
+    job = _job_with_pending_steps(database)
+    _interrupt_publishing(job, stop)
+
+    job.bind(database=database)
+    _refuses_every_run_until_compiled(job)
+    with pytest.raises(RuntimeError, match=COMPILE_NEEDED):
+        job.add_from_template(Path("unused.json"))
+    assert CALLS == []
+
+    job.compile()
+    _runs_the_whole_graph(job, runner)
+
+
+@pytest.mark.parametrize("stop", sorted(PUBLISH_STOPS))
+def test_an_interrupted_compile_needs_a_bind_then_a_compile(stop: str) -> None:
+    """Before the bind, compile is refused and the message names both steps."""
+    database = InMemoryArrowDatabase()
+    job = _job_with_pending_steps(database)
+    _interrupt_publishing(job, stop)
+
+    both = "job\\.bind\\(database=\\.\\.\\.\\) again.*Then call job\\.compile\\(\\)"
+    with pytest.raises(RuntimeError, match=both):
+        job.compile()
+    with pytest.raises(RuntimeError, match=both):
+        job.run()
+
+    job.bind(database=database)
+    job.compile()
+    _runs_the_whole_graph(job, "sync")
+    _writes_only_to_job_database(database)
+
+
+def _writes_only_to_job_database(database: InMemoryArrowDatabase) -> None:
+    """Both function steps that ran store their tables in the job's database."""
+    for name in ("counted_total", "counted_doubled"):
+        assert _paths_naming(database, name) != [], name
+
+
+def test_a_compile_that_publishes_nothing_keeps_the_interrupted_compile() -> None:
+    """A compile stopped before publishing does not finish an interrupted one."""
+    database = InMemoryArrowDatabase()
+    job = _job_with_pending_steps(database)
+    _interrupt_publishing(job, "before-edges")
+    job.bind(database=database)
+    with (
+        mock.patch.object(
+            PipelineJob, "_publish_compiled_nodes", side_effect=KeyboardInterrupt
+        ),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        job.compile()
+
+    with pytest.raises(RuntimeError, match=COMPILE_NEEDED):
+        job.run()
+
+    job.compile()
+    _runs_the_whole_graph(job, "sync")

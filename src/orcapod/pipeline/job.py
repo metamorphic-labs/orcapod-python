@@ -361,6 +361,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # "compile"), until a bind gives every node the job's databases; compile and
         # every run refuse meanwhile (developer decision, ITL-2122).
         self._interrupted_install: str | None = None
+        # A compile interrupted after it began publishing its nodes, until a compile
+        # completes: a bind gives every node the job's databases but does not finish
+        # the graph, so runs still refuse (ITL-2202).
+        self._interrupted_compile = False
         self._retry_attachment_flushes: dict[int, _AttachmentRetry] = {}
         # For a loaded job whose file names a separate result database that is not
         # available (it could not be rebuilt, or it was in memory) and none was given:
@@ -697,7 +701,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         If a bind that changes the job's databases, or a compile, is interrupted
         before every node it reached has them, compiling and running are refused
         until a bind completes (``job.bind(database=...)``), which gives every node
-        the job's databases.
+        the job's databases. After an interrupted compile, running is refused until
+        a compile completes too (ITL-2202): a bind does not finish its graph.
 
         A node is rebuilt when a loaded job is first extended, and when its step is
         recorded again with another pod object of the same identity. A rebuilt node
@@ -723,8 +728,12 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self, validate_nodes: Callable[[Iterable[JobNode]], None] | None = None
     ) -> None:
         """Rebuild the graph and wire the compiled job's bindings and databases."""
-        self._refuse_interrupted_install("compile")
-        if self._loaded and not self._has_uncompiled_invocations:
+        self._refuse_interrupted_install("compile", compile_finishes=True)
+        if (
+            self._loaded
+            and not self._has_uncompiled_invocations
+            and not self._interrupted_compile
+        ):
             return
         if self._loaded:
             self._require_original_bindings()
@@ -785,14 +794,17 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 ):
                     node._set_binding_owner(self)  # pyright: ignore[reportPrivateUsage]  # owner before publication (ITL-2122)
             self._interrupted_install = "compile"
+            self._interrupted_compile = True
 
         previous_map = self._persistent_node_map
+        compile_interrupted_before = self._interrupted_compile
         try:
             self._compile_nodes(validate, initial_nodes=self._initial_nodes)
         except BaseException:
             if self._persistent_node_map is previous_map:
                 # Nothing was published: the job is as it was.
                 self._interrupted_install = None
+                self._interrupted_compile = compile_interrupted_before
             raise
         self._has_uncompiled_invocations = False
         self._restored_step_keys = {
@@ -838,19 +850,35 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 ],
             )
         self._interrupted_install = None
+        self._interrupted_compile = False
 
-    def _refuse_interrupted_install(self, action: str) -> None:
-        """Refuse ``action`` while nodes may lack the job's databases (ITL-2122).
+    def _refuse_interrupted_install(
+        self, action: str, *, compile_finishes: bool = False
+    ) -> None:
+        """Refuse ``action`` while nodes may lack the job's databases (ITL-2122),
+        or while an interrupted compile has left the graph unfinished (ITL-2202).
 
         Args:
             action: What is refused, as the message says it ("compile", "run").
+            compile_finishes: Whether ``action`` is the compile that finishes an
+                interrupted compile's graph: only lacking databases refuse it.
 
         Raises:
             RuntimeError: If a bind that changes the job's databases, or a compile,
-                was interrupted before every node it reached received them.
+                was interrupted before every node it reached received them, or a
+                compile was interrupted and none has completed since.
         """
-        if self._interrupted_install is None:
+        if self._interrupted_install is None and (
+            compile_finishes or not self._interrupted_compile
+        ):
             return
+        if self._interrupted_install is None:
+            raise RuntimeError(
+                f"Cannot {action} job {self.name!r}: a compile was interrupted "
+                "before its graph was complete, and a bind does not complete it "
+                "(ITL-2202). Call job.compile(): a compile that completes finishes "
+                "the graph. Or build the job again."
+            )
         what = (
             "a bind that changes its databases was interrupted before every node "
             "received them"
@@ -858,12 +886,19 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             else "a compile was interrupted before its new nodes received the job's "
             "databases"
         )
+        then_compile = (
+            " Then call job.compile(): a compile was interrupted, and only a "
+            "compile that completes finishes its graph (ITL-2202)."
+            if self._interrupted_compile
+            else ""
+        )
         raise RuntimeError(
             f"Cannot {action} job {self.name!r}: {what} (ITL-2122). Call "
             "job.bind(database=...) again: a bind that completes gives every node "
             "the job's databases. A loaded job whose separate result database could "
             "not be restored also needs result_database=... (or result_database=None "
             "for the job's default result store) before its function nodes get one."
+            f"{then_compile}"
         )
 
     def _keeps_compiled_nodes(self) -> bool:
@@ -1920,7 +1955,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             RuntimeError: If no pipeline has been compiled, a read-only function
                 node has an input that requires computation, or a bind that changes
                 the job's databases (or a compile) was interrupted and no bind has
-                completed since (ITL-2122).
+                completed since (ITL-2122), or a compile was interrupted and no
+                compile has completed since (ITL-2202).
             OrcapodDatabaseWriteError: If a node's results or records could not be written
                 to the database, whatever the orchestrator's ``error_policy``. The run
                 stops at the first failed write. Writes that succeeded before it
@@ -2924,7 +2960,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 or loading fails. A template slot cannot reuse a source this job
                 captured directly under a different slot name (ITL-1559).
             RuntimeError: If a bind that changes the job's databases (or a compile)
-                was interrupted and no bind has completed since (ITL-2122).
+                was interrupted and no bind has completed since (ITL-2122), or a
+                compile was interrupted and no compile has completed since
+                (ITL-2202).
         """
         from pathlib import Path
 
