@@ -635,7 +635,7 @@ class CachedFunctionPod(WrappedFunctionPod):
         active trackers (so a ``PipelineJob`` records this pod).
         """
         require_ephemeral_recorded(self.tracker_manager, ephemeral)
-        require_ephemeral_allowed(self.ctx_arg_name, ephemeral)
+        require_ephemeral_allowed(self, self.ctx_arg_name, ephemeral)
         input_stream = self.handle_input_streams(*streams)
         self._validate_input(*input_stream.output_schema())
         # The pod has no ``from_config`` (it cannot be rebuilt without its cache

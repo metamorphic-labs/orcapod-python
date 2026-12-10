@@ -834,7 +834,7 @@ class FunctionNodeBase(StreamBase):
             )
         self._table_scope = table_scope
         self._node_identity_path_cache: tuple[str, ...] | None = None
-        require_ephemeral_allowed(function_pod.ctx_arg_name, ephemeral)
+        require_ephemeral_allowed(function_pod, function_pod.ctx_arg_name, ephemeral)
         self._ephemeral = ephemeral
 
     @property

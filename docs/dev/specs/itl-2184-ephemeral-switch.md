@@ -42,10 +42,10 @@ What is wrong with it:
   `_persistent_result_in_ephemeral_mode`); a downstream node handed an `EmptyData` placeholder
   for a result that is gone looks its own result up by input hash
   (`_empty_data_cache_hit`), and raises `EphemeralResultMissingError` when it has none.
-  A result database the function declares itself (`function_pod(result_database=db)`) is the
-  function's own store, a layer inside the job's (ITL-1503): it is still written, ephemeral or
-  not, since the flag governs the job's databases only. The user documentation says so. The
-  defects listed on ITL-2183 (ITL-1199, ITL-923, ITL-814,
+  A function pod that declares its own result database (`function_pod(result_database=db)` or
+  `pod_cache_database=db`) would still write the step's results there, so such a step cannot be
+  ephemeral (developer decision ITL-2184-FUNCTION-DB, 2026-12-10: refuse; see the refusal
+  table). Revisiting the refusal is ITL-2192. The defects listed on ITL-2183 (ITL-1199, ITL-923, ITL-814,
   ITL-1541, ITL-1514, ITL-1475) have their own issues and are not touched here.
 - Operator nodes: not concerned (ITL-509). Side-effect pods: not concerned (they keep no result
   table; ITL-1147 made `set_ephemeral_database` skip them).
@@ -135,6 +135,7 @@ job = PipelineJob(name="workshop", database=database, ephemeral={"frames", "filt
 |---|---|
 | `ephemeral=True` on a function pod whose function takes the invocation context (`ctx_arg`): its results key delivered actions, and losing them would deliver again in a later session | at the call (recording), `ValueError` |
 | `ephemeral=True` outside a recording context (option A only) | at the call, `ValueError` |
+| `ephemeral=True` on a function pod that declares its own result database (`result_database=` or `pod_cache_database=`, or a `CachedFunctionPod`): it would store the results ephemeral promises not to keep (decision ITL-2184-FUNCTION-DB) | at the call (recording), `ValueError` naming both remedies; and when a node is built (compile, load) |
 | One step recorded twice in a pipeline (one node hash) with different flags | at the second recording, `ValueError` naming the label (a node hash names one node, so the two cannot both hold) |
 | An ephemeral database that cannot store a node's result table (ITL-1162) | `set_ephemeral_database`, or compile for the default (cannot happen for `InMemoryArrowDatabase`, checked anyway) |
 | `set_ephemeral_database(None)` with an ephemeral node | at the call |
@@ -231,8 +232,9 @@ rows present).
   left is for a read-only node, loaded without its function pod, asked to compute.
 - `set_ephemeral_database(None)` is refused on a job with an ephemeral node and on an
   ephemeral node itself.
-- The context-taking refusal is one helper, `function_pod.require_ephemeral_allowed`, used by
-  every pod's call and `process` and by `FunctionNodeBase.__init__` (so a hand-built or loaded
-  node is refused too); the recording check is `require_ephemeral_recorded`.
+- The context-taking refusal and the own-result-database refusal are one helper,
+  `function_pod.require_ephemeral_allowed`, used by every pod's call and `process` and by
+  `FunctionNodeBase.__init__` (so a hand-built, compiled or loaded node is refused too); the
+  recording check is `require_ephemeral_recorded`.
 - A stored-result source's node descriptor (`pipeline/stored_source.py`) carries the flag too,
   and refuses a descriptor without it.

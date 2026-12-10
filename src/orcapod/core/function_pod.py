@@ -132,24 +132,43 @@ _dispatched_row_override: ContextVar[_FunctionPodBase | None] = ContextVar(
 )
 
 
-def require_ephemeral_allowed(ctx_arg_name: str | None, ephemeral: bool) -> None:
-    """Refuse an ephemeral step whose function takes the invocation context.
+def require_ephemeral_allowed(
+    pod: object, ctx_arg_name: str | None, ephemeral: bool
+) -> None:
+    """Refuse an ephemeral step that something would keep beyond the session.
 
-    Such a function's stored results key the actions it delivered: held for one
-    session only, a later session would deliver them again (ITL-2184).
+    Two kinds of function pod cannot be ephemeral (ITL-2184):
+
+    - one whose function takes the invocation context: its stored results key the
+      actions it delivered, so held for one session only, a later session would
+      deliver them again;
+    - one that declares its own result database (``@function_pod(result_database=...)``
+      or ``pod_cache_database=...``): that database would store the step's results,
+      while ephemeral means nothing of them persists (developer decision
+      ITL-2184-FUNCTION-DB, December 10, 2026).
 
     Args:
+        pod: The function pod of the step.
         ctx_arg_name: The pod's invocation-context parameter, or ``None``.
         ephemeral: The step's ``ephemeral`` flag.
 
     Raises:
-        ValueError: If *ephemeral* is true and the pod takes the invocation context.
+        ValueError: If *ephemeral* is true and the pod is of either kind.
     """
-    if ephemeral and ctx_arg_name is not None:
+    if not ephemeral:
+        return
+    if ctx_arg_name is not None:
         raise ValueError(
             f"A function pod that takes the invocation context ({ctx_arg_name!r}) "
             "cannot be ephemeral: its stored results record the actions it "
             "delivered, which a later session would deliver again."
+        )
+    if any(database is not None for database in result_databases_of_pods(pod)):
+        raise ValueError(
+            "A function pod that declares its own result database (result_database= "
+            "or pod_cache_database=) cannot be ephemeral: ephemeral means nothing of "
+            "the step's results persists, and that database would store them. Drop "
+            "ephemeral=True, or build the function pod without its result database."
         )
 
 
@@ -1052,7 +1071,7 @@ class _FunctionPodBase(TraceableBase):
         """
         # Checked before an automatic select is recorded (ITL-2184).
         require_ephemeral_recorded(self.tracker_manager, ephemeral)
-        require_ephemeral_allowed(self.ctx_arg_name, ephemeral)
+        require_ephemeral_allowed(self, self.ctx_arg_name, ephemeral)
         logger.debug("Invoking pod %s on streams through __call__: %s", self, streams)
         # A function that accepts arbitrary keywords takes every column, so
         # nothing is unused and no select is added (developer, November 12, 2026,
@@ -1240,7 +1259,7 @@ class FunctionPod(_FunctionPodBase):
                 pipeline, or for a function that takes the invocation context.
         """
         require_ephemeral_recorded(self.tracker_manager, ephemeral)
-        require_ephemeral_allowed(self.ctx_arg_name, ephemeral)
+        require_ephemeral_allowed(self, self.ctx_arg_name, ephemeral)
         if self._ctx_arg_name is not None:
             note_provisional_use(CONTEXT_FUNCTION_POD)
         logger.debug("Invoking kernel %s on streams: %s", self, streams)
@@ -2588,7 +2607,7 @@ class FallThroughPod(WrappedFunctionPod):
         ephemeral: bool = False,
     ) -> FunctionPodStream:
         require_ephemeral_recorded(self.tracker_manager, ephemeral)
-        require_ephemeral_allowed(self.ctx_arg_name, ephemeral)
+        require_ephemeral_allowed(self, self.ctx_arg_name, ephemeral)
         input_stream = self.handle_input_streams(*streams)
         tag_keys, _ = input_stream.keys()
         self._validate_input_schema(input_stream.output_schema()[1])

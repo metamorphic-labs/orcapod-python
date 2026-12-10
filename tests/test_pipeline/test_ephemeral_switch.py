@@ -518,24 +518,108 @@ def test_a_stored_result_source_saves_the_flag_of_its_node(
 # ---------------------------------------------------------------------------
 
 
-def test_a_result_database_the_function_declares_is_still_written() -> None:
-    """The flag governs the job's databases only: a function's own result database is
-    its own store and is written, ephemeral or not."""
-    owned = InMemoryArrowDatabase()
+@function_pod(output_keys="doubled", result_database=InMemoryArrowDatabase())
+def double_with_result_database(x: int) -> int:
+    return 2 * x
 
-    @function_pod(output_keys="y", result_database=owned)
-    def inc_owned(x: int) -> int:
-        return x + 1
 
+@function_pod(output_keys="doubled", pod_cache_database=InMemoryArrowDatabase())
+def double_with_pod_cache(x: int) -> int:
+    return 2 * x
+
+
+OWN_DATABASE_POD_KINDS = ["result_database", "pod_cache_database", "cached_pod"]
+
+
+def _own_database_pod(kind: str) -> Any:
+    from orcapod.core.cached_function_pod import CachedFunctionPod
+
+    if kind == "result_database":
+        return double_with_result_database.pod
+    if kind == "pod_cache_database":
+        return double_with_pod_cache.pod
+    pod = double.pod
+    assert isinstance(pod, FunctionPod)
+    return CachedFunctionPod(pod, result_database=InMemoryArrowDatabase())
+
+
+OWN_DATABASE_REFUSAL = "declares its own result database"
+
+
+@pytest.mark.parametrize("orchestrator", list(ORCHESTRATORS))
+@pytest.mark.parametrize("kind", OWN_DATABASE_POD_KINDS)
+@pytest.mark.parametrize("position", ["first", "middle", "last"])
+def test_an_ephemeral_step_whose_pod_declares_its_own_database_is_refused(
+    orchestrator: str, kind: str, position: str
+) -> None:
+    """Refused at the call, among other ephemeral and persistent steps recorded
+    before and after it (developer decision ITL-2184-FUNCTION-DB); the steps that
+    were accepted run unchanged."""
+    offending = _own_database_pod(kind)
     database = InMemoryArrowDatabase()
     job = PipelineJob(name="ephemeral_switch", database=database)
+    source = _source()
+
+    def offend() -> None:
+        with pytest.raises(ValueError, match=OWN_DATABASE_REFUSAL):
+            offending(source, label="offending", ephemeral=True)
+
     with job:
-        inc_owned.pod(_source(), label="inc", ephemeral=True)
-    assert job.run().ok
-    assert job.ephemeral_database is not None
-    assert {p[0] for p in _result_tables(owned)} == {"inc_owned"}
-    assert {p[0] for p in _result_tables(job.ephemeral_database)} == {"inc_owned"}
-    assert _result_tables(database) == set()
+        if position == "first":
+            offend()
+        doubled = double.pod(source, label="double", ephemeral=True)
+        if position == "middle":
+            offend()
+        joined = Join()(doubled, source.select_data_columns(["w"]))
+        shifted = shift.pod(joined, label="shift")
+        total.pod(shifted, label="total", ephemeral=True)
+        if position == "last":
+            offend()
+    assert "offending" not in job.nodes
+    assert {
+        label: job.nodes[label].ephemeral for label in ("double", "shift", "total")
+    } == {
+        "double": True,
+        "shift": False,
+        "total": True,
+    }
+    assert _run(job, orchestrator).ok
+    assert [
+        {k: row[k] for k in ("unit", "trial", "total")} for row in _rows(job, "total")
+    ] == EXPECTED_TOTAL
+
+
+@pytest.mark.parametrize("kind", OWN_DATABASE_POD_KINDS)
+@pytest.mark.parametrize("form", ["call", "process"])
+def test_own_database_refusal_in_a_blueprint_and_without_the_flag(
+    kind: str, form: str
+) -> None:
+    offending = _own_database_pod(kind)
+    pipeline = Pipeline(name="ephemeral_switch")
+    with pipeline:
+        source = _source()
+        with pytest.raises(ValueError, match=OWN_DATABASE_REFUSAL):
+            if form == "call":
+                offending(source, label="offending", ephemeral=True)
+            else:
+                offending.process(
+                    source.select_data_columns(["x"]), label="offending", ephemeral=True
+                )
+        # The same pod, not ephemeral, is accepted: its own database is its choice.
+        offending(source, label="offending")
+    assert pipeline.nodes["offending"].ephemeral is False
+
+
+@pytest.mark.parametrize("kind", OWN_DATABASE_POD_KINDS)
+def test_own_database_refusal_when_a_node_is_built(kind: str) -> None:
+    """The node refuses it too, so compile and load paths cannot bypass the call."""
+    with pytest.raises(ValueError, match=OWN_DATABASE_REFUSAL):
+        FunctionJobNode(
+            function_pod=_own_database_pod(kind),
+            input_stream=_source().select_data_columns(["x"]),
+            pipeline_database=InMemoryArrowDatabase(),
+            ephemeral=True,
+        )
 
 
 def test_a_given_ephemeral_database_outlives_the_job() -> None:

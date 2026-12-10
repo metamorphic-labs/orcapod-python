@@ -89,9 +89,9 @@ What an ephemeral step still writes to the job's database:
   earlier, non-ephemeral run of the step) is used instead of computing; no new result is
   written there.
 
-The flag governs the job's databases only. A result database the function declares itself
-(`@function_pod(..., result_database=db)`) is the function's own store, and is written as
-always.
+A function pod that declares its own result database (`@function_pod(..., result_database=db)`
+or `pod_cache_database=db`) would store the step's results there, so it cannot be ephemeral
+(below).
 
 ## A later session
 
@@ -128,7 +128,10 @@ Do not use it for
 - a result that is expensive to compute: every new session computes it again;
 - a result you want to inspect, trace or share after the session: it is not stored;
 - a function that takes the invocation context (`ctx_arg`): its stored results record
-  the actions it delivered, so `ephemeral=True` on such a step is refused.
+  the actions it delivered, so `ephemeral=True` on such a step is refused;
+- a function pod that declares its own result database: it would keep the results, so
+  `ephemeral=True` on such a step is refused too. Drop one or the other. Whether to allow
+  the combination is to be revisited in ITL-2192.
 
 ## What the flag does not change
 
@@ -147,6 +150,7 @@ Each is refused when the step is recorded or the job is built, never in the midd
 |---|---|
 | `ephemeral=True` on a pod applied to a stream outside `with job:` or `with pipeline:` | `ValueError` (nothing is kept there anyway) |
 | `ephemeral=True` on a function that takes the invocation context | `ValueError` |
+| `ephemeral=True` on a function pod that declares its own result database | `ValueError` |
 | Recorded one step twice, once ephemeral and once not | `ValueError` |
 | `job.set_ephemeral_database(None)` with an ephemeral step | `ValueError` |
 
