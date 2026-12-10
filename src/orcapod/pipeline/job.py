@@ -655,9 +655,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
     ) -> OperatorJobNode:
         """Restore the table scope and cache mode of an existing operator."""
         previous = self._persistent_node_map.get(self._compiled_key(key))
+        # A restored step is known by its key: a compile interrupted after it
+        # published its nodes leaves new node objects under the same keys (ITL-2207).
         if (
             isinstance(previous, OperatorJobNode)
-            and id(previous) in self._restored_step_keys
+            and key in self._restored_step_keys.values()
         ):
             node = self.operator_node_class(
                 operator=invocation.pod,
