@@ -338,6 +338,57 @@ def test_a_constant_built_by_a_warning_handler_is_the_one_object() -> None:
     assert Constant(x=771) is outer
 
 
+def test_a_warning_handler_building_a_constant_sees_one_warning() -> None:
+    # Re-check of review item 3 on PR 753: the once-per-process record was written
+    # after warnings.warn returned, so a handler building a Constant ran twice.
+    reset_provisional_use_warnings()
+    calls: list[str] = []
+    held: list[Constant] = []
+
+    def handler(message: Any, category: type, *args: Any, **kwargs: Any) -> None:
+        calls.append(category.__name__)
+        if len(calls) == 1:
+            held.append(Constant(x=772))
+
+    gc.collect()
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        warnings.showwarning = handler
+        outer = Constant(x=772)
+    assert calls == ["ProvisionalHashWarning"]
+    assert held == [outer]
+    assert held[0] is outer
+
+
+def test_a_warning_handler_building_a_constant_every_time_does_not_recurse() -> None:
+    # Re-check of review item 3 on PR 753: a handler building a Constant on every
+    # call recursed until RecursionError.
+    reset_provisional_use_warnings()
+    held: list[Constant] = []
+
+    def handler(*args: Any, **kwargs: Any) -> None:
+        held.append(Constant(x=773))
+
+    gc.collect()
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        warnings.showwarning = handler
+        outer = Constant(x=773)
+    assert len(held) == 1
+    assert held[0] is outer
+    assert Constant(x=773) is outer
+
+
+def test_an_error_filter_raises_on_every_use() -> None:
+    reset_provisional_use_warnings()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ProvisionalHashWarning)
+        with pytest.raises(ProvisionalHashWarning):
+            _ = Constant(x=774)
+        with pytest.raises(ProvisionalHashWarning):
+            _ = Constant(x=774)
+
+
 def test_a_shared_constant_records_its_use_when_built_again() -> None:
     # Review item 6 on PR 753: an equal construction skipped the provisional record.
     source = Constant(x=1)

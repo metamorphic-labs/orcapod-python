@@ -86,8 +86,10 @@ def warn_provisional_use(
     """Warn once per feature per process and optionally record identity use.
 
     With ``record_identity``, the use is noted every time (``note_provisional_use``).
-    ``ProvisionalHashWarning`` is issued the first time ``name`` is used in the process,
-    and recorded as issued only after ``warnings.warn`` returns, so under an error filter
+    ``ProvisionalHashWarning`` is issued the first time ``name`` is used in the process.
+    ``name`` is recorded as issued before ``warnings.warn`` runs, so a use made by a
+    warning handler (``warnings.showwarning``) during that call does not warn again;
+    the record is taken back when ``warnings.warn`` raises, so under an error filter
     every use raises. It is attributed to the first frame outside Orcapod, the code that
     used the feature.
 
@@ -104,10 +106,16 @@ def warn_provisional_use(
     with _lock:
         if name in _issued:
             return
-        warnings.warn(
-            message, ProvisionalHashWarning, stacklevel=outside_orcapod_stacklevel()
-        )
+        # Recorded first: a warning handler that uses the feature again on this thread
+        # (the lock is reentrant) finds it issued instead of warning, or recursing.
         _issued.add(name)
+        try:
+            warnings.warn(
+                message, ProvisionalHashWarning, stacklevel=outside_orcapod_stacklevel()
+            )
+        except BaseException:
+            _issued.discard(name)
+            raise
 
 
 def reset_provisional_use_warnings() -> None:
