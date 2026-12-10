@@ -10,6 +10,7 @@ marked by an interrupted compile and wrote a partial graph that a load refuses.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import sys
 from pathlib import Path
 from types import FrameType
@@ -307,3 +308,78 @@ def _compile_stopping_at_line_of_extension(job: PipelineJob, line: int) -> bool:
     job._auto_compile = False  # pyright: ignore[reportPrivateUsage]  # compile under the tracer
     _extend(job)
     return _compile_stopping_at_line(job, line)
+
+
+def _compile_stopping_after_carrying_slots(job: PipelineJob) -> bool:
+    """Compile ``job``, stopping right after it stores the slots it carries.
+
+    The stop falls after ``_compile_job`` stores the previous slots and before
+    the handler that restores them is active, so nothing is rolled back.
+
+    Returns:
+        Whether the compile was stopped (false: it completed first).
+    """
+    lines, first = inspect.getsourcelines(PipelineJob._compile_job)  # pyright: ignore[reportPrivateUsage]  # the stop is placed in this method
+    stored = first + next(
+        index
+        for index, text in enumerate(lines)
+        if text.strip() == "self._unreleased_slots = previous_slots"
+    )
+    stored_once = False
+
+    def trace(frame: FrameType, event: str, arg: Any) -> Any:
+        nonlocal stored_once
+        if frame.f_code.co_name != "_compile_job":
+            return None
+        if event == "line":
+            if stored_once:
+                raise KeyboardInterrupt
+            stored_once = frame.f_lineno == stored
+        return trace
+
+    sys.settrace(trace)
+    try:
+        job.compile()
+    except KeyboardInterrupt:
+        return True
+    finally:
+        sys.settrace(None)
+    return False
+
+
+def test_retried_interrupted_compiles_carry_each_slot_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Compiles stopped before their rollback carry each replaced slot only once.
+
+    Each retry used to append the slots it carried to those the stopped compile
+    had stored, so five stops left five copies of each. A completed compile then
+    releases every replaced slot once and keeps the current one owned.
+    """
+    job, database = _loaded_view(tmp_path)
+    replaced = job.nodes["input"]
+    assert isinstance(replaced, SourceJobNode)
+    job._auto_compile = False  # pyright: ignore[reportPrivateUsage]  # compile under the tracer
+    _extend(job)
+    for _ in range(5):
+        assert _compile_stopping_after_carrying_slots(job)
+    # Read the carried slots: no public view shows them before a compile completes.
+    carried = job._unreleased_slots  # pyright: ignore[reportPrivateUsage]  # the state under test
+    assert len(carried) == len({id(slot) for slot in carried}) == 1
+
+    released: list[SourceJobNode] = []
+    set_owner = SourceJobNode._set_binding_owner  # pyright: ignore[reportPrivateUsage]  # counted, then called
+
+    def counting(self: SourceJobNode, owner: PipelineJob | None) -> None:
+        if owner is None:
+            released.append(self)
+        set_owner(self, owner)
+
+    monkeypatch.setattr(SourceJobNode, "_set_binding_owner", counting)
+    job.compile()
+    assert released == [replaced]
+    assert _owner(replaced) is None
+    assert _owner(job.nodes["input"]) is job  # pyright: ignore[reportArgumentType]  # a slot
+    job.bind(database=database)
+    job.run()
+    assert job.nodes["second"].as_table().num_rows == 2

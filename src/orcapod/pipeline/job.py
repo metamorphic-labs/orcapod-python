@@ -744,15 +744,19 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             self._require_original_bindings()
         restored_keys = set(self._restored_step_keys.values())
         # The slots an interrupted compile replaced but did not release are
-        # released by the next compile that completes (ITL-2206).
-        previous_slots = [
+        # released by the next compile that completes (ITL-2206). Each is carried
+        # once, by identity, so retried interrupted compiles never pile up copies.
+        carried: dict[int, SourceJobNode] = {}
+        for slot in (
             *self._unreleased_slots,
             *(
                 node
                 for node in self._persistent_node_map.values()
                 if isinstance(node, SourceJobNode)
             ),
-        ]
+        ):
+            carried.setdefault(id(slot), slot)
+        previous_slots = list(carried.values())
         database_views = None
         if self._database is not None:
             database_views = self._database_views(self._database, self._result_database)
