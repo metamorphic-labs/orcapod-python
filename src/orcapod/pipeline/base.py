@@ -994,6 +994,8 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 and compiled_graph_key(prev, key) == compiled_graph_key(candidate, key)
             ):
                 kept[id(prev)] = prev
+                # The label it would have if built now, before the suffix pass.
+                recorded_labels[key] = candidate._label
                 return prev
             return candidate
 
@@ -1015,13 +1017,14 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
         # 1. Resolve source nodes in hash order, then insert them by their slot
         # labels. The original stream hash breaks ties between identical labels.
-        sources = [
-            (h, kept_source(h, self._source_node_from_recording(h)))
-            for h in sorted(self._source_streams.keys() - self._invocation_lut.keys())
-        ]
-        node_map: dict[str, Any] = dict(
-            sorted(sources, key=lambda item: (item[1].label, item[0]))
-        )
+        sources: list[tuple[str, Any, str]] = []
+        for h in sorted(self._source_streams.keys() - self._invocation_lut.keys()):
+            candidate = self._source_node_from_recording(h)
+            sources.append((h, kept_source(h, candidate), candidate.label))
+        node_map: dict[str, Any] = {
+            h: node
+            for h, node, _ in sorted(sources, key=lambda item: (item[2], item[0]))
+        }
 
         # 2. Validate source-node name uniqueness.
         # Source node names are identity-forming (used as bind() keys and

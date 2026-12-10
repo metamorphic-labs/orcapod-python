@@ -280,13 +280,15 @@ def _warn_run_completion(summary: RunSummary) -> None:
         raise row_error
 
 
-def _stored_in(node: JobNode) -> "list[ArrowDatabaseProtocol]":
-    """The databases a job node stores in: its pipeline and, for a function, results."""
-    databases: list[Any] = [getattr(node, "_pipeline_database", None)]
+def _stored_in(node: JobNode) -> "list[tuple[str, ArrowDatabaseProtocol]]":
+    """Where a job node stores, by role: its pipeline and, for a function, results."""
+    databases: list[tuple[str, Any]] = [
+        ("pipeline", getattr(node, "_pipeline_database", None))
+    ]
     if isinstance(node, FunctionJobNode):
         cached = node._cached_function_pod  # pyright: ignore[reportPrivateUsage]  # where the node's results are stored
-        databases.append(getattr(cached, "result_database", None))
-    return [database for database in databases if database is not None]
+        databases.append(("result", getattr(cached, "result_database", None)))
+    return [(role, database) for role, database in databases if database is not None]
 
 
 class PipelineJob(AbstractPipelineBase[JobNode]):
@@ -347,7 +349,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._node_database_views: "tuple[ArrowDatabaseProtocol, ...]" = ()
         # Every view the job has attached to a node: a node kept by a recompile
         # holds the views of the compile that built it (ITL-2122).
-        self._attached_views: "list[ArrowDatabaseProtocol]" = []
+        # The views the job installed that a node still stores in, by role and id: a
+        # database the job gave in one role is not the job's in another (ITL-2122).
+        self._attached_views: "dict[tuple[str, int], ArrowDatabaseProtocol]" = {}
         self._retry_attachment_flushes: dict[int, _AttachmentRetry] = {}
         # For a loaded job whose file names a separate result database that is not
         # available (it could not be rebuilt, or it was in memory) and none was given:
@@ -668,12 +672,27 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         The lazy ``compiled_pipeline`` cache is invalidated.
 
-        If ``_database`` is set, distributes databases to all function and
-        operator job nodes.
+        A compile after the first keeps every node whose step is recorded as before
+        (the same pod object over the same inputs; a slot with the same binding),
+        with everything attached to it: a database given to
+        ``node.attach_databases``, an operator's cache mode, a node config and an
+        ephemeral database (ITL-2122). If ``_database`` is set, the job's views go
+        to the new nodes only. A kept node holds no run until the job runs again.
+
+        A node is rebuilt when a loaded job is first extended, and when its step is
+        recorded again with another pod object of the same identity. A rebuilt node
+        would lose a database of its own, so the compile is refused instead. The
+        recording stays pending, and compiling again is refused until the node
+        stores only in the job's databases: remove an ephemeral database with
+        ``node.set_ephemeral_database(None)``, and give the job's views back with
+        ``job.bind(database=...)`` and a database other than the current one, which
+        applies to every node of the job. Then compile, and attach the database
+        again.
 
         Raises:
             ValueError: If distinct steps would share a vertex in the job graph
-                and one would lose its current-run rows (ITL-1767).
+                and one would lose its current-run rows (ITL-1767), or if a rebuilt
+                node would lose a database of its own (ITL-2122).
         """
         self._compile_job(_refuse_shadowed_steps)
 
@@ -711,13 +730,15 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 (node for node in nodes if id(node) not in self._kept_node_ids),
                 *database_views,
             )
-            # Check stored feedback with the pipeline view compilation will attach.
+            # Check stored feedback with the views the compiled nodes will have: a
+            # kept node its own, a new one the job's pipeline view.
             pipeline_db, _ = database_views
             with prospective_stored_source_database_views(
                 self,
                 pipeline_db,
                 attach_functions=self._unresolved_result_database is None,
                 new_nodes=nodes,
+                kept=self._kept_node_ids,
             ):
                 for node in nodes:
                     if isinstance(node, SourceJobNode):
@@ -793,7 +814,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 changes.
         """
         new = {id(node) for node in nodes}
-        job_views = {id(view) for view in self._attached_views}
+        job_views = self._attached_views
         for prev in self._persistent_node_map.values():
             if id(prev) in new:
                 continue
@@ -805,13 +826,20 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 else None
             )
             if ephemeral is not None or any(
-                id(database) not in job_views for database in _stored_in(prev)
+                (role, id(database)) not in job_views
+                for role, database in _stored_in(prev)
             ):
                 raise ValueError(
                     f"Cannot compile the job: node {prev.label!r} has a database "
                     "attached with attach_databases or set_ephemeral_database, and "
-                    "compiling would rebuild the node without it (ITL-2122). Attach "
-                    "it again after the job is extended."
+                    "compiling would rebuild the node without it (ITL-2122). A node "
+                    "is rebuilt when a loaded job is first extended, or when its step "
+                    "is recorded again with another pod object. The recording stays "
+                    "pending: remove an ephemeral database with "
+                    "node.set_ephemeral_database(None), and give the job's databases "
+                    "back with job.bind(database=...) and a database other than the "
+                    "current one, which applies to every node of the job. Then "
+                    "compile, and attach the database again."
                 )
 
     # ------------------------------------------------------------------
@@ -1323,15 +1351,18 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # Keep only the views a node of the job still stores in: a compile makes new
         # views, and the earlier ones are the job's only while a kept node holds one.
         held = {
-            id(database)
+            (role, id(database))
             for node in (self._persistent_node_map or {}).values()
-            for database in _stored_in(node)
+            for role, database in _stored_in(node)
         }
-        kept: dict[int, ArrowDatabaseProtocol] = {}
-        for view in (*self._attached_views, pipeline_db, result_db):
-            if id(view) in held:
-                kept.setdefault(id(view), view)
-        self._attached_views = list(kept.values())
+        installed = {
+            **self._attached_views,
+            ("pipeline", id(pipeline_db)): pipeline_db,
+            ("result", id(result_db)): result_db,
+        }
+        self._attached_views = {
+            key: view for key, view in installed.items() if key in held
+        }
 
     # ------------------------------------------------------------------
     # _iter_function_job_nodes() / apply_node_config()

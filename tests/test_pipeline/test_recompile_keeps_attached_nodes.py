@@ -14,10 +14,11 @@ import pyarrow as pa
 import pytest
 
 from orcapod import Pipeline, PipelineJob, function_pod
-from orcapod.databases import InMemoryArrowDatabase
+from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
+from orcapod.errors import SourceSpecMismatchError
 from orcapod.pipeline import AsyncPipelineOrchestrator
 from orcapod.side_effects import SideEffectPod, tap_pod
-from orcapod.sources import ArrowTableSource
+from orcapod.sources import ArrowTableSource, DerivedSource, DictSource
 from orcapod.types import CacheMode, NodeConfig
 
 CALLS: list[str] = []
@@ -293,3 +294,235 @@ def test_an_ephemeral_database_shared_with_the_job_is_not_dropped() -> None:
             again.pod(source, label="total")
         job.compile()
     assert node.ephemeral_result_database is results
+
+
+def _labelled(job: PipelineJob) -> dict[str, str]:
+    """Each node's label, with what the node is: a slot's name or a step's pod."""
+    return {
+        label: f"slot {node.name}"
+        if node.producer is None
+        else f"step {node.producer.uri[0]}"
+        for label, node in job.nodes.items()
+    }
+
+
+def test_a_recompile_labels_its_nodes_as_a_fresh_compile_does() -> None:
+    """A kept slot takes its label again before the suffix pass.
+
+    Codex review of #742 (P2): a slot kept with its suffixed label ``input_1`` took
+    that label away from a new step that asked for it.
+    """
+    source = _source()
+    job = PipelineJob("job", InMemoryArrowDatabase(), auto_compile=False)
+    with job:
+        counted_total.pod(source, label="input")
+    job.compile()
+    with job:
+        counted_product.pod(source, label="input_1")
+    job.compile()
+
+    fresh = PipelineJob("job", InMemoryArrowDatabase(), auto_compile=False)
+    with fresh:
+        counted_total.pod(source, label="input")
+        counted_product.pod(source, label="input_1")
+    fresh.compile()
+
+    assert _labelled(job) == _labelled(fresh)
+    assert sorted(job.nodes) == ["input", "input_1", "input_2"]
+
+
+def test_the_jobs_result_database_attached_as_a_pipeline_database_is_not_dropped() -> (
+    None
+):
+    """A database the job gives in one role is the node's own in another.
+
+    Codex review of #742 (P2): the job's result database attached as a node's
+    pipeline database counted as the job's, so a rebuild dropped it silently and the
+    next run wrote the node's pipeline table to the default store.
+    """
+    default = InMemoryArrowDatabase()
+    results = InMemoryArrowDatabase()
+    job = PipelineJob("job", default, result_database=results, auto_compile=False)
+    source = _source()
+    with job:
+        function_pod(output_keys="total")(_total_of).pod(source, label="total")
+    job.compile()
+    node = job.nodes["total"]
+    node.attach_databases(pipeline_database=results, result_database=results)
+    job.run()
+    assert default.list_table_paths() == []
+
+    again = function_pod(output_keys="total")(_total_of)
+    with pytest.raises(ValueError, match="'total'.*attach"):
+        with job:
+            again.pod(source, label="total")
+        job.compile()
+    assert job.nodes["total"] is node
+    job.run()
+    assert default.list_table_paths() == []
+
+
+@function_pod(output_keys="doubled")
+def doubled_value(value: int) -> int:
+    """Double a value."""
+    return 2 * value
+
+
+@function_pod(output_keys="tripled")
+def tripled_doubled(doubled: int) -> int:
+    """Triple a doubled value."""
+    return 3 * doubled
+
+
+def _values(name: str, first: int) -> DictSource:
+    return DictSource(
+        [{"id": 1, "value": first}, {"id": 2, "value": first + 1}],
+        tag_columns=["id"],
+        tag_only_columns=True,
+        source_id=name,
+    )
+
+
+@pytest.mark.filterwarnings("ignore::orcapod.errors.ProvisionalHashWarning")
+@pytest.mark.parametrize("attached", [True, False], ids=["own-store", "default"])
+def test_stored_results_check_a_kept_node_on_its_own_store(
+    tmp_path: Path, attached: bool
+) -> None:
+    """The stored-source check sees a kept node where it stores, not on the default.
+
+    Codex review of #742 (P2): a kept step attached to its own Delta store was
+    checked as if on the job's default store, which holds another job's results
+    under the same name and label, so a source over those results was refused as
+    reading the job's own node. On the default store the refusal stands.
+    """
+    with PipelineJob(
+        name="j", database=DeltaTableDatabase(tmp_path / "default")
+    ) as producer:
+        doubled_value.pod(_values("producer", 1), label="result")
+    producer.run()
+    consumer = PipelineJob(
+        name="j", database=DeltaTableDatabase(tmp_path / "default"), auto_compile=False
+    )
+    with consumer:
+        doubled_value.pod(_values("consumer", 10), label="result")
+    consumer.compile()
+    if attached:
+        own = DeltaTableDatabase(tmp_path / "own")
+        consumer.nodes["result"].attach_databases(
+            pipeline_database=own.at("j"), result_database=own.at("j", "_result")
+        )
+    consumer.run()
+    restored = DerivedSource.from_config(
+        producer.nodes["result"].as_source().to_config()
+    )
+
+    with consumer:
+        tripled_doubled.pod(restored, label="new")
+    if not attached:
+        with pytest.raises(SourceSpecMismatchError, match="node 'result'"):
+            consumer.compile()
+        return
+    consumer.compile()
+    consumer.run()
+    assert sorted(consumer.nodes["new"].as_table()["tripled"].to_pylist()) == [6, 12]
+
+
+def _source_laid_out(layout: str) -> ArrowTableSource:
+    """The input with its tags and data in one of two arrangements."""
+    if layout == "given":
+        return _source()
+    schema = pa.schema(
+        [
+            pa.field("y", pa.int64(), nullable=False),
+            pa.field("trial", pa.int64(), nullable=False),
+            pa.field("x", pa.int64(), nullable=False),
+            pa.field("site", pa.large_string(), nullable=False),
+        ]
+    )
+    table = pa.table(
+        {"y": [4, 5, 6], "trial": [1, 1, 2], "x": [1, 2, 3], "site": ["a", "b", "a"]},
+        schema=schema,
+    )
+    return ArrowTableSource(
+        table, tag_columns=["site", "trial"], tag_only_columns=True, source_id="input"
+    )
+
+
+def _operator_tables(database: InMemoryArrowDatabase) -> list[tuple[str, ...]]:
+    return [path for path in database.list_table_paths() if path[-1] == "odb_v3"]
+
+
+@pytest.mark.parametrize("runner", ["sync", "async"])
+@pytest.mark.parametrize("columns", [("x", "y"), ("y", "x")], ids=["xy", "yx"])
+@pytest.mark.parametrize("layout", ["given", "reversed"])
+def test_an_attached_operator_logs_to_its_own_store_after_a_compile(
+    runner: str, columns: tuple[str, str], layout: str
+) -> None:
+    """A kept operator logs to its own store, whatever the column and tag order.
+
+    Codex review of #742 (P3): several selection orders and source layouts, on the
+    sync and the async orchestrator.
+    """
+    default = InMemoryArrowDatabase()
+    attached = InMemoryArrowDatabase()
+    source = _source_laid_out(layout)
+    job = PipelineJob("job", default, auto_compile=False)
+    with job:
+        source.select_data_columns(list(columns), label="selected")
+    job.compile()
+    operator = job.nodes["selected"]
+    operator.attach_databases(pipeline_database=attached, cache_mode=CacheMode.LOG)
+    with job:
+        source.select_data_columns(["x"], label="only_x")
+    job.compile()
+
+    assert job.nodes["selected"] is operator
+    assert operator.cache_mode == CacheMode.LOG
+    _run(job, runner)
+    assert len(_operator_tables(attached)) == 1
+    # The new step does not log, and nothing of the kept operator reaches the default.
+    assert default.list_table_paths() == []
+    rows = operator.as_table()
+    assert sorted(zip(rows["x"].to_pylist(), rows["y"].to_pylist(), strict=True)) == [
+        (1, 4),
+        (2, 5),
+        (3, 6),
+    ]
+
+
+def test_a_refused_compile_goes_through_after_the_advice_it_gives() -> None:
+    """The refusal says how to resolve it, and following that lets the compile pass.
+
+    Codex review of #742 (P3): the error and the changelog said to attach the
+    database again after extending, but compiling again was refused again.
+    """
+    own = InMemoryArrowDatabase()
+    ephemeral = InMemoryArrowDatabase()
+    job = PipelineJob("job", InMemoryArrowDatabase(), auto_compile=False)
+    source = _source()
+    with job:
+        function_pod(output_keys="total")(_total_of).pod(source, label="total")
+    job.compile()
+    node = job.nodes["total"]
+    node.attach_databases(pipeline_database=own, result_database=own)
+    node.set_ephemeral_database(ephemeral)
+
+    again = function_pod(output_keys="total")(_total_of)
+    with job:
+        again.pod(source, label="total")
+    advice = r"set_ephemeral_database\(None\).*job\.bind\(database=\.\.\.\)"
+    with pytest.raises(ValueError, match=advice):
+        job.compile()
+    with pytest.raises(ValueError, match=advice):
+        job.compile()  # still pending, still refused
+
+    node.set_ephemeral_database(None)
+    replacement = InMemoryArrowDatabase()
+    job.bind(database=replacement)
+    job.compile()
+    rebuilt = job.nodes["total"]
+    assert rebuilt.producer is again.pod
+    rebuilt.attach_databases(pipeline_database=own, result_database=own)
+    job.run()
+    assert replacement.list_table_paths() == []
+    assert _paths_naming(own, "_total_of") != []

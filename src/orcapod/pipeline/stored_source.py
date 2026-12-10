@@ -44,6 +44,8 @@ class _PendingDatabaseView:
     database: ArrowDatabaseProtocol
     nodes: tuple[StoredNode, ...]
     compiling: bool
+    # Nodes a compile keeps with the views they already have (ITL-2122), by id.
+    kept: frozenset[int] = frozenset()
 
 
 _prospective_database_views: ContextVar[dict[int, _PendingDatabaseView]] = ContextVar(
@@ -215,8 +217,17 @@ def prospective_stored_source_database_views(
     *,
     attach_functions: bool,
     new_nodes: Iterable[JobNode] | None = None,
+    kept: frozenset[int] = frozenset(),
 ) -> Iterator[None]:
-    """Check stored binding ancestry against the views a bind would install."""
+    """Check stored binding ancestry against the views a bind would install.
+
+    Args:
+        job: The job whose views are proposed.
+        database: The pipeline view the bind or compile would install.
+        attach_functions: Whether function nodes receive that view.
+        new_nodes: The nodes a compile would publish; every job node when ``None``.
+        kept: The ids of the nodes a compile keeps with their own views.
+    """
     nodes = tuple(
         node
         for node in (
@@ -225,7 +236,9 @@ def prospective_stored_source_database_views(
         if isinstance(node, OperatorJobNode)
         or (attach_functions and isinstance(node, FunctionJobNode))
     )
-    views = {id(job): _PendingDatabaseView(database, nodes, new_nodes is not None)}
+    views = {
+        id(job): _PendingDatabaseView(database, nodes, new_nodes is not None, kept)
+    }
     token = _prospective_database_views.set(_prospective_database_views.get() | views)
     try:
         yield
@@ -245,7 +258,9 @@ def _stored_job_nodes(job: PipelineJob) -> Iterator[tuple[StoredNode, JobScope]]
     if pending is not None:
         prospective_ids = {id(node) for node in pending.nodes}
         for node in pending.nodes:
-            if (scope := stored_node_job_scope(node, pending.database)) is not None:
+            # A kept node stays on its own view; a new one gets the proposed view.
+            view = None if id(node) in pending.kept else pending.database
+            if (scope := stored_node_job_scope(node, view)) is not None:
                 yield node, scope.resolved()
         if pending.compiling:
             return
