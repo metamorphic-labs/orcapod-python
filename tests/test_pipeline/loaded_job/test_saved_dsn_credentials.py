@@ -209,3 +209,37 @@ def test_repository_load_refuses_reader_owned_source_parameter(
         loaded = repository.load(entry.name, database=database)
         assert "input" not in loaded.sources
     _never_connected_with(postgres, parameter)
+
+
+@pytest.mark.parametrize("from_repository", [False, True], ids=["file", "repository"])
+@pytest.mark.parametrize("parameter", ["passfile", "service", "sslkey", "password"])
+def test_template_import_refuses_reader_owned_source_parameter(
+    tmp_path: Path,
+    postgres: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+    parameter: str,
+    from_repository: bool,
+) -> None:
+    """Adding a saved job as a template (ITL-2074) applies the same refusal."""
+    database = InMemoryArrowDatabase()
+    document = json.loads(_job(_source(), database)._saved_text())
+    _edit_source_dsn(document, _with(parameter), cached=False)
+    target = PipelineJob("recipient", database=InMemoryArrowDatabase())
+    postgres.reset_mock()
+
+    with caplog.at_level(logging.WARNING):
+        if from_repository:
+            repository = PipelineRepository(database)
+            with patch.object(
+                PipelineJob, "_saved_text", return_value=json.dumps(document)
+            ):
+                entry = repository.publish(_job(_source(), database))
+            postgres.reset_mock()
+            _ = target.add_from_template(repository, entry.name)
+        else:
+            path = tmp_path / "template.json"
+            _ = path.write_text(json.dumps(document))
+            _ = target.add_from_template(path)
+    assert "input" not in target.sources
+    _never_connected_with(postgres, parameter)
+    assert _placeholder(parameter) not in caplog.text
