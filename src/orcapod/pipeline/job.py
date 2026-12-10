@@ -363,6 +363,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # "compile"), until a bind gives every node the job's databases; compile and
         # every run refuse meanwhile (developer decision, ITL-2122).
         self._interrupted_install: str | None = None
+        # The ids of the nodes an interrupted compile published before giving them
+        # the job's ephemeral database, until a compile completes that attachment.
+        # Every run and template import refuses meanwhile; a bind never completes
+        # it, only a compile does (ITL-2184, the rule of ITL-2202). Kept apart from
+        # _interrupted_install, which a bind clears and an interrupted bind
+        # overwrites.
+        self._ephemeral_attachment_owed: frozenset[int] | None = None
         self._retry_attachment_flushes: dict[int, _AttachmentRetry] = {}
         # For a loaded job whose file names a separate result database that is not
         # available (it could not be rebuilt, or it was in memory) and none was given:
@@ -703,7 +710,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         If a bind that changes the job's databases, or a compile, is interrupted
         before every node it reached has them, compiling and running are refused
         until a bind completes (``job.bind(database=...)``), which gives every node
-        the job's databases.
+        the job's databases. A compile interrupted before its new nodes have the
+        job's ephemeral database is finished only by a compile that completes: every
+        run and template import is refused until then, a bind notwithstanding
+        (ITL-2184).
 
         A node is rebuilt when a loaded job is first extended, and when its step is
         recorded again with another pod object of the same identity. A rebuilt node
@@ -798,14 +808,21 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 ):
                     node._set_binding_owner(self)  # pyright: ignore[reportPrivateUsage]  # owner before publication (ITL-2122)
             self._interrupted_install = "compile"
+            self._ephemeral_attachment_owed = (
+                previous_owed or frozenset()
+            ) | frozenset(
+                id(node) for node in nodes if id(node) not in self._kept_node_ids
+            )
 
         previous_map = self._persistent_node_map
+        previous_owed = self._ephemeral_attachment_owed
         try:
             self._compile_nodes(validate, initial_nodes=self._initial_nodes)
         except BaseException:
             if self._persistent_node_map is previous_map:
                 # Nothing was published: the job is as it was.
                 self._interrupted_install = None
+                self._ephemeral_attachment_owed = previous_owed
             raise
         self._has_uncompiled_invocations = False
         self._restored_step_keys = {
@@ -850,8 +867,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     if id(node) not in self._kept_node_ids
                 ],
             )
-        self._attach_ephemeral_database(kept=self._kept_node_ids)
+        # Every node has the job's databases: from here only the ephemeral
+        # attachment is owed, which the next compile completes (ITL-2184).
         self._interrupted_install = None
+        # A node an interrupted compile published is not kept here: it still takes
+        # the job's ephemeral database in place of the one it was built with.
+        owed = self._ephemeral_attachment_owed or frozenset()
+        self._attach_ephemeral_database(kept=self._kept_node_ids - owed)
+        self._ephemeral_attachment_owed = None
 
     def _refuse_interrupted_install(self, action: str) -> None:
         """Refuse ``action`` while nodes may lack the job's databases (ITL-2122).
@@ -861,10 +884,20 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         Raises:
             RuntimeError: If a bind that changes the job's databases, or a compile,
-                was interrupted before every node it reached received them.
+                was interrupted before every node it reached received them; or, for
+                any action but a compile, if a compile was interrupted before its
+                nodes received the job's ephemeral database and no compile has
+                completed since (ITL-2184).
         """
         if self._interrupted_install is None:
-            return
+            if action == "compile" or self._ephemeral_attachment_owed is None:
+                return
+            raise RuntimeError(
+                f"Cannot {action} job {self.name!r}: a compile was interrupted before "
+                "its new nodes received the job's ephemeral database (ITL-2184). Call "
+                "job.compile(): a compile that completes gives them the job's "
+                "ephemeral database."
+            )
         what = (
             "a bind that changes its databases was interrupted before every node "
             "received them"
@@ -2024,7 +2057,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             RuntimeError: If no pipeline has been compiled, a read-only function
                 node has an input that requires computation, or a bind that changes
                 the job's databases (or a compile) was interrupted and no bind has
-                completed since (ITL-2122).
+                completed since (ITL-2122), or a compile was interrupted before its
+                new nodes received the job's ephemeral database and no compile has
+                completed since (ITL-2184).
             OrcapodDatabaseWriteError: If a node's results or records could not be written
                 to the database, whatever the orchestrator's ``error_policy``. The run
                 stops at the first failed write. Writes that succeeded before it
@@ -3031,7 +3066,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 or loading fails. A template slot cannot reuse a source this job
                 captured directly under a different slot name (ITL-1559).
             RuntimeError: If a bind that changes the job's databases (or a compile)
-                was interrupted and no bind has completed since (ITL-2122).
+                was interrupted and no bind has completed since (ITL-2122), or a
+                compile was interrupted before its new nodes received the job's
+                ephemeral database and no compile has completed since (ITL-2184).
         """
         from pathlib import Path
 

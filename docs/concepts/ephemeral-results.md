@@ -69,8 +69,10 @@ blueprint, and a job made from the blueprint keeps it.
 
 The job holds ephemeral results in its **ephemeral database**, an `InMemoryArrowDatabase` it
 makes itself when it is compiled with an ephemeral step. A job compiles when its
-`with job:` block ends, so the database is there right after it; a job made with
-`auto_compile=False` has none (`job.ephemeral_database` is `None`) until `job.compile()`:
+`with job:` block ends, so the database is there right after it. A job made with
+`auto_compile=False` has none (`job.ephemeral_database` is `None`) until `job.compile()`,
+unless it was given one with `job.set_ephemeral_database` or an import of an ephemeral step
+(`job.add_from_template`) made one:
 
 ```python
 print(type(job.ephemeral_database).__name__)
