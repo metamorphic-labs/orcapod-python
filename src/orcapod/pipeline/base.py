@@ -961,8 +961,17 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         validate_nodes: Callable[[Iterable[NodeT]], None] | None = None,
         *,
         initial_nodes: Mapping[str, NodeT] | None = None,
+        clear_initial_runs: bool = True,
     ) -> None:
-        """Build and publish compiled nodes, optionally checking them first."""
+        """Build and publish compiled nodes, optionally checking them first.
+
+        Args:
+            validate_nodes: Checks the nodes before anything is published.
+            initial_nodes: Nodes given as they are, by capture key (a job's
+                template nodes); they are neither rebuilt nor relabelled.
+            clear_initial_runs: Whether the given nodes drop their held runs, as a
+                kept node does; a template import keeps them.
+        """
         import networkx as _nx
 
         from orcapod.pipeline.restrictions import require_one_restriction
@@ -1147,7 +1156,11 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         # A kept job step holds no run afterwards, as a rebuilt one would not: the
         # next run reads its stored results again (state rule, ITL-1095). A blueprint
         # node holds no run, and a source keeps its binding.
-        for node in kept.values():
+        retained: list[Any] = [
+            *kept.values(),
+            *(initial_nodes.values() if clear_initial_runs else ()),
+        ]
+        for node in retained:
             # Every run-holding kind clears its run; a test of the class keeps the
             # node's own type, which declares the method.
             if issubclass(type(node), RunHoldingNode):

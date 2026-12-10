@@ -601,3 +601,106 @@ def test_a_compile_interrupted_at_the_second_node_attaches_every_node_on_retry()
     job.run()
     assert _paths_naming(default, "counted_total") != []
     assert _paths_naming(default, "counted_product") != []
+
+
+def _interrupt_install_at(call: int) -> Any:
+    """Patch the job's install of a function node's views to stop at ``call``."""
+    install = FunctionJobNode._attach_databases  # pyright: ignore[reportPrivateUsage]  # the install step interrupted
+    calls: list[str] = []
+
+    def interrupted(node: FunctionJobNode, *args: Any, **kwargs: Any) -> None:
+        if "pipeline_database" in kwargs:  # the job's install, not construction
+            calls.append(node.label)
+            if len(calls) == call:
+                raise KeyboardInterrupt
+        install(node, *args, **kwargs)
+
+    return mock.patch.object(FunctionJobNode, "_attach_databases", interrupted), calls
+
+
+def test_a_retry_keeps_a_database_attached_to_a_waiting_node() -> None:
+    """A database attached to a node left waiting for the job's views is kept.
+
+    CodeRabbit on #742 (145eb0b): the retry gave the node the job's views over a
+    database the caller had attached to it in between.
+    """
+    default = InMemoryArrowDatabase()
+    own = InMemoryArrowDatabase()
+    source = _source()
+    job = PipelineJob("job", default, auto_compile=False)
+    with job:
+        counted_total.pod(source, label="total")
+    patch, _ = _interrupt_install_at(1)
+    with patch, pytest.raises(KeyboardInterrupt):
+        job.compile()
+    node = job.nodes["total"]
+    node.attach_databases(pipeline_database=own, result_database=own)
+
+    job.compile()
+
+    assert job.nodes["total"] is node
+    job.run()
+    assert _paths_naming(own, "counted_total") != []
+    assert _paths_naming(default, "counted_total") == []
+
+
+def _product_of(x: int, y: int) -> int:
+    """Multiply the inputs."""
+    return x * y
+
+
+def test_a_node_installed_before_an_interruption_can_be_rebuilt() -> None:
+    """A node that got the job's views before the interruption holds the job's.
+
+    CodeRabbit on #742 (145eb0b): its views were recorded only after every node was
+    installed, so rebuilding it was refused as if it held a database of its own.
+    """
+    default = InMemoryArrowDatabase()
+    source = _source()
+    functions = {"total": _total_of, "product": _product_of}
+    job = PipelineJob("job", default, auto_compile=False)
+    with job:
+        for label, function in functions.items():
+            function_pod(output_keys=label)(function).pod(source, label=label)
+    patch, calls = _interrupt_install_at(2)
+    with patch, pytest.raises(KeyboardInterrupt):
+        job.compile()
+    assert len(calls) == 2
+    installed = calls[0]
+    again = function_pod(output_keys=installed)(functions[installed])
+    with job:
+        again.pod(source, label=installed)
+
+    job.compile()
+
+    assert job.nodes[installed].producer is again.pod
+    job.run()
+    assert _paths_naming(default, "_total_of") != []
+    assert _paths_naming(default, "_product_of") != []
+
+
+def test_a_bind_interrupted_part_way_is_finished_by_the_next_compile() -> None:
+    """Nodes a database-changing bind did not reach take the new views on compile.
+
+    CodeRabbit on #742 (145eb0b, architecture): the compile kept them on the former
+    database's views, so a run wrote there.
+    """
+    former = InMemoryArrowDatabase()
+    replacement = InMemoryArrowDatabase()
+    source = _source()
+    job = PipelineJob("job", former, auto_compile=False)
+    with job:
+        counted_total.pod(source, label="total")
+        counted_product.pod(source, label="product")
+    job.compile()
+    patch, calls = _interrupt_install_at(2)
+    with patch, pytest.raises(KeyboardInterrupt):
+        job.bind(database=replacement)
+    assert len(calls) == 2
+
+    job.compile()
+
+    job.run()
+    assert former.list_table_paths() == []
+    assert _paths_naming(replacement, "counted_total") != []
+    assert _paths_naming(replacement, "counted_product") != []

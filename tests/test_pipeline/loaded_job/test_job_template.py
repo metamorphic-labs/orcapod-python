@@ -1273,3 +1273,32 @@ def test_a_compile_after_a_template_import_keeps_attached_nodes(
     assert own.list_table_paths() != []
     assert any("increment" in path for path in imported_own.list_table_paths())
     assert not any("increment" in path for path in default.list_table_paths())
+
+
+def test_a_compile_after_a_template_import_clears_held_runs(tmp_path: Path) -> None:
+    """An ordinary compile drops the held runs of imported nodes, as of kept nodes.
+
+    CodeRabbit on #742 (145eb0b): imported nodes bypassed the kept-node cleanup,
+    so an imported function kept showing its previous rows after a compile, while
+    a kept function read empty until the next run.
+    """
+    job = PipelineJob("recipient", database=InMemoryArrowDatabase(), auto_compile=False)
+    with job:
+        _ = SelectDataColumns("x")(_csv(tmp_path / "a.csv", "a", 2), label="picked")
+    job.compile()
+    _ = job.add_from_template(
+        _named_template(tmp_path, _csv(tmp_path / "t.csv", "t", 7))
+    )
+    _ = job.run()
+    compute = job.nodes["compute"]
+    assert compute.as_table()["y"].to_pylist() == [8]
+
+    with job:
+        _ = SelectDataColumns("x")(_csv(tmp_path / "b.csv", "b", 5), label="later")
+    job.compile()
+
+    assert job.nodes["compute"] is compute
+    assert compute.as_table().num_rows == 0
+    assert job.nodes["picked"].as_table().num_rows == 0
+    _ = job.run()
+    assert compute.as_table()["y"].to_pylist() == [8]
