@@ -818,7 +818,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     if self._receives_job_views(node)
                 ],
             )
-        self._forget_replaced_waiting_nodes()
+        # Every waiting node is settled now: given the job's views, kept with a
+        # database the caller attached since, or replaced (ITL-2122).
+        self._awaiting_views = {}
 
     def _forget_replaced_waiting_nodes(self) -> None:
         """Keep only waiting nodes still in the graph, after a compile or bind."""
@@ -827,9 +829,20 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             key: entry for key, entry in self._awaiting_views.items() if key in current
         }
 
-    def _await_job_views(self, node: JobNode) -> None:
-        """List ``node`` as waiting for the job's views, with where it stores now."""
-        self._awaiting_views.setdefault(id(node), (node, tuple(_stored_in(node))))
+    def _await_job_views(self, node: JobNode, *, again: bool = False) -> None:
+        """List ``node`` as waiting for the job's views, with where it stores now.
+
+        Args:
+            node: The node to list.
+            again: Whether this starts a new installation that replaces a pending
+                one (a bind), so where the node stores now is what it replaces; a
+                retry keeps the earlier record.
+        """
+        entry = (node, tuple(_stored_in(node)))
+        if again:
+            self._awaiting_views[id(node)] = entry
+        else:
+            self._awaiting_views.setdefault(id(node), entry)
 
     def _receives_job_views(self, node: JobNode) -> bool:
         """Whether this compile gives ``node`` the job's views (ITL-2122).
@@ -1390,6 +1403,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         nodes: Iterable[JobNode] | None = None,
     ) -> None:
         """Install the validated views on ``nodes``, by default every job node."""
+        # A job-wide installation (a bind) supersedes any pending one.
+        supersedes = nodes is None
         nodes = tuple(
             (self._persistent_node_map or {}).values() if nodes is None else nodes
         )
@@ -1404,7 +1419,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             }
         )
         for node in nodes:
-            self._await_job_views(node)
+            self._await_job_views(node, again=supersedes)
         for node in nodes:
             self._install_job_views(node, pipeline_db, result_db)
             self._awaiting_views.pop(id(node), None)

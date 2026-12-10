@@ -775,3 +775,63 @@ def test_a_replaced_waiting_node_is_not_kept_alive() -> None:
     assert job.nodes["total"].producer is again.pod
     gc.collect()
     assert replaced() is None
+
+
+def test_a_wait_superseded_by_a_caller_attachment_lets_the_former_database_go() -> None:
+    """After the compile keeps a caller's database, the node no longer waits.
+
+    CodeRabbit on #742 (12f9917): the wait of a node the caller attached a new
+    database to stayed listed, with the database the node stored in before, which
+    was then kept alive.
+    """
+    source = _source()
+    job = PipelineJob("job", InMemoryArrowDatabase(), auto_compile=False)
+    with job:
+        counted_total.pod(source, label="total")
+    job.compile()
+    node = job.nodes["total"]
+    before = InMemoryArrowDatabase()
+    node.attach_databases(pipeline_database=before, result_database=before)
+    former = weakref.ref(before)
+    with _interrupt_install_of("total"), pytest.raises(KeyboardInterrupt):
+        job.bind(database=InMemoryArrowDatabase())
+    own = InMemoryArrowDatabase()
+    node.attach_databases(pipeline_database=own, result_database=own)
+    del before
+
+    job.compile()
+
+    assert job.nodes["total"] is node
+    gc.collect()
+    assert former() is None
+    job.run()
+    assert _paths_naming(own, "counted_total") != []
+
+
+def test_a_later_bind_replaces_an_attachment_made_after_an_earlier_one() -> None:
+    """A second database-changing bind replaces what the caller attached before it.
+
+    CodeRabbit on #742 (12f9917, architecture): a second bind interrupted before a
+    node kept the first bind's record, so the next compile took the attachment the
+    second bind was to replace for one made after it, and kept it.
+    """
+    source = _source()
+    job = PipelineJob("job", InMemoryArrowDatabase(), auto_compile=False)
+    with job:
+        counted_total.pod(source, label="total")
+    job.compile()
+    with _interrupt_install_of("total"), pytest.raises(KeyboardInterrupt):
+        job.bind(database=InMemoryArrowDatabase())
+    caller = InMemoryArrowDatabase()
+    job.nodes["total"].attach_databases(
+        pipeline_database=caller, result_database=caller
+    )
+    latest = InMemoryArrowDatabase()
+    with _interrupt_install_of("total"), pytest.raises(KeyboardInterrupt):
+        job.bind(database=latest)
+
+    job.compile()
+
+    job.run()
+    assert caller.list_table_paths() == []
+    assert _paths_naming(latest, "counted_total") != []
