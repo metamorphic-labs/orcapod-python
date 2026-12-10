@@ -1000,6 +1000,19 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         recorded_labels: dict[str, str | None] = {}
 
         def kept_source(key: str, candidate: Any) -> Any:
+            """Return the previous slot for ``key`` when it can be kept, else ``candidate``.
+
+            A slot is kept when its class, name, bound source, origin and graph key
+            are unchanged. A kept slot is recorded in ``kept``, and the label the
+            candidate would have is recorded in ``recorded_labels``.
+
+            Args:
+                key: The slot's capture key.
+                candidate: The slot built from the recording now.
+
+            Returns:
+                The previous slot when kept; otherwise ``candidate``.
+            """
             prev = previous.get(key)
             if prev is None or prev is candidate:
                 return candidate
@@ -1021,6 +1034,19 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         def kept_step(
             key: str, invocation: PodInvocation, upstream_nodes: list[Any]
         ) -> Any | None:
+            """Return the previous step for ``key`` when it can be kept, else ``None``.
+
+            A step is kept when it has the same pod object over the same upstream
+            node objects, in order; a kept step is recorded in ``kept``.
+
+            Args:
+                key: The step's capture key.
+                invocation: The recorded invocation.
+                upstream_nodes: The step's upstream nodes in this compile.
+
+            Returns:
+                The previous step when kept; otherwise ``None``.
+            """
             prev = previous.get(key)
             if (
                 prev is not None

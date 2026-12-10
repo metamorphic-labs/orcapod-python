@@ -55,10 +55,16 @@ def counted_doubled(total: int) -> int:
 
 @pytest.fixture(autouse=True)
 def _reset_calls() -> None:
+    """Start every test with no recorded function calls."""
     CALLS.clear()
 
 
 def _source() -> ArrowTableSource:
+    """A three-row source with tags ``trial`` and ``site`` and data ``x`` and ``y``.
+
+    Returns:
+        The source, with source id ``input``.
+    """
     schema = pa.schema(
         [
             pa.field("site", pa.large_string(), nullable=False),
@@ -77,6 +83,14 @@ def _source() -> ArrowTableSource:
 
 
 def _run(job: PipelineJob, runner: str) -> None:
+    """Run ``job`` through one entry point.
+
+    Args:
+        job: The job to run.
+        runner: ``"sync"`` for ``job.run()`` on the sync orchestrator, ``"async"``
+            for ``job.run()`` with an ``AsyncPipelineOrchestrator``, ``"run_async"``
+            for ``job.run_async()``.
+    """
     if runner == "run_async":
         asyncio.run(job.run_async())
     else:
@@ -85,6 +99,15 @@ def _run(job: PipelineJob, runner: str) -> None:
 
 
 def _paths_naming(database: InMemoryArrowDatabase, name: str) -> list[tuple[str, ...]]:
+    """The table paths of ``database`` that have ``name`` as a component.
+
+    Args:
+        database: The database to list.
+        name: A path component, such as a function's name.
+
+    Returns:
+        The matching paths.
+    """
     return [path for path in database.list_table_paths() if name in path]
 
 
@@ -537,7 +560,17 @@ def test_a_refused_compile_goes_through_after_the_advice_it_gives() -> None:
 
 
 def _interrupt_install_at(call: int) -> Any:
-    """Patch the job's install of a function node's views to stop at ``call``."""
+    """Patch the job's install of a function node's views to stop at ``call``.
+
+    Only the job's installs are counted (keyword ``pipeline_database``), not the
+    call a node's constructor makes, so the interruption falls in the install.
+
+    Args:
+        call: Which install raises ``KeyboardInterrupt``, counted from 1.
+
+    Returns:
+        The patch, and the list of labels whose install was attempted.
+    """
     install = FunctionJobNode._attach_databases  # pyright: ignore[reportPrivateUsage]  # the install step interrupted
     calls: list[str] = []
 
@@ -552,7 +585,15 @@ def _interrupt_install_at(call: int) -> Any:
 
 
 def _stops_at_call(target: str, call: int) -> Any:
-    """Patch ``target`` to raise ``KeyboardInterrupt`` on its ``call``-th call."""
+    """Patch ``target`` to raise ``KeyboardInterrupt`` on its ``call``-th call.
+
+    Args:
+        target: The dotted path of the callable to patch.
+        call: Which call raises, counted from 1.
+
+    Returns:
+        The patch, and a one-item list holding the number of calls made.
+    """
     original = mock.patch(target).get_original()[0]
     calls = [0]
 
@@ -714,7 +755,17 @@ def test_an_interrupted_compile_refuses_until_a_bind_completes() -> None:
 
 
 def _interrupt_install_of(label: str) -> Any:
-    """Patch the job's install of a function node's views to stop at ``label``."""
+    """Patch the job's install of a function node's views to stop at ``label``.
+
+    Only the job's installs (keyword ``pipeline_database``) are interrupted, not
+    the call a node's constructor makes.
+
+    Args:
+        label: The node whose install raises ``KeyboardInterrupt``.
+
+    Returns:
+        The patch.
+    """
     install = FunctionJobNode._attach_databases  # pyright: ignore[reportPrivateUsage]  # the install step interrupted
 
     def interrupted(node: FunctionJobNode, *args: Any, **kwargs: Any) -> None:
@@ -917,3 +968,40 @@ def test_a_bind_that_leaves_functions_without_a_result_database_still_refuses(
     loaded.bind(result_database=results)
     _run(loaded, runner)
     assert _paths_naming(replacement, "counted_total") != []
+
+
+@pytest.mark.parametrize("runner", ["sync", "async"])
+def test_a_relabelled_node_keeps_the_slot_name_of_its_derived_source(
+    runner: str,
+) -> None:
+    """A derived source keeps the slot name it was made under when its node is relabelled.
+
+    CodeRabbit on #742 (406d8d9): job A's recompile relabelled the kept node the
+    derived source held, so job B's next compile derived another slot name and
+    refused it against the slot it had pinned. A new ``as_source()`` takes the
+    current label.
+    """
+    source = _source()
+    job_a = PipelineJob("a", InMemoryArrowDatabase(), auto_compile=False)
+    with job_a:
+        counted_total.pod(source, label="z")
+    job_a.compile()
+    _run(job_a, runner)
+    derived = job_a.nodes["z"].as_source()
+    job_b = PipelineJob("b", InMemoryArrowDatabase(), auto_compile=False)
+    with job_b:
+        _ = derived.map_data(total="first", label="first")
+    job_b.compile()
+    with job_a:
+        counted_total.pod(source, label="a")
+    job_a.compile()
+    assert job_a.nodes["a"].as_source().default_slot_name == "a"
+
+    with job_b:
+        _ = derived.map_data(total="second", label="second")
+    job_b.compile()
+
+    assert "z" in job_b.sources
+    _run(job_b, runner)
+    assert job_b.nodes["first"].as_table().num_rows == 3
+    assert job_b.nodes["second"].as_table().num_rows == 3
