@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import shutil
+from abc import ABC
+from collections.abc import Callable
 from dataclasses import replace
 from importlib import resources
 from pathlib import Path
@@ -31,6 +33,7 @@ from orcapod.hashing.directory_hashers import DIRECTORY_HASH_LABEL
 from orcapod.hashing.semantic_hashing.type_handler_registry import (
     PythonTypeHandlerRegistry,
 )
+from orcapod.protocols.hashing_protocols import ArrowHasherProtocol
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.sources import ArrowTableSource
 from orcapod.types import ContentHash, PathLike
@@ -490,6 +493,14 @@ def test_a_context_requires_arrow_hash_input_validation() -> None:
         )
 
 
+def test_an_explicit_arrow_hasher_subclass_must_implement_validation() -> None:
+    class LegacyHasher(ArrowHasherProtocol, ABC):
+        pass
+
+    with pytest.raises(TypeError, match="abstract method.*validate_table_for_hashing"):
+        LegacyHasher()  # pyright: ignore[reportAbstractUsage]  # legacy subclass under test
+
+
 class _NoBinaryArrowHasher(StarfixArrowHasher):
     """A custom hasher whose table inputs may not carry binary fields."""
 
@@ -505,9 +516,9 @@ class _NoBinaryArrowHasher(StarfixArrowHasher):
         self._require_supported_columns(table.schema)
         return super().hash_table(table)
 
-    def validate_table_for_hashing(self, table: pa.Table) -> None:
+    def validate_table_for_hashing(self, table: pa.Table) -> Callable[[], ContentHash]:
         self._require_supported_columns(table.schema)
-        super().validate_table_for_hashing(table)
+        return super().validate_table_for_hashing(table)
 
 
 @pytest.mark.parametrize("source_id", [None, "sample"], ids=["default", "named"])

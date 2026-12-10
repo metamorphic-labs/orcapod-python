@@ -766,7 +766,7 @@ def _unhashable_table_error(
     table or at its schema, and names the first such column only.
 
     Args:
-        check: The hash or schema-only check to repeat for each column.
+        check: The hash or input validation to repeat for each column.
         table: The table whose hash, or whose schema's hash, failed.
         exc: The hasher's error.
 
@@ -810,8 +810,9 @@ class SourceStreamResult:
 
     @cached_property
     def table_hash(self) -> ContentHash | None:
-        """Return the raw table's hash, deferred when the source has a given name.
+        """Return the hash of the inputs at construction.
 
+        A given source name defers the final digest over the validated inputs.
         Returns ``None`` for a table whose hash would require prefetching (ITL-1789).
         """
         digest = self._table_digest
@@ -1004,20 +1005,6 @@ class SourceStreamBuilder:
                 "a column of their own."
             )
 
-        def hash_table() -> ContentHash:
-            hashed = (
-                arrow_utils.key_row_order(table, key_columns)
-                if hash_in_key_order
-                else table
-            )
-            try:
-                return hasher.hash_table(hashed)
-            except ValueError as exc:
-                error = _unhashable_table_error(hasher.hash_table, table, exc)
-                if error is None:
-                    raise
-                raise error from exc
-
         # 6. A default name uses the table hash in the requested row order. A given
         # name needs only the hash input checks. Tables whose hashing would fetch
         # skip these checks, as they skip the table hash itself.
@@ -1030,21 +1017,30 @@ class SourceStreamBuilder:
                     "has no default source id, so building it fetches nothing. Give "
                     "the source a source_id."
                 )
-            table_digest = hash_table()
+            hashed = (
+                arrow_utils.key_row_order(table, key_columns)
+                if hash_in_key_order
+                else table
+            )
+            try:
+                table_digest = hasher.hash_table(hashed)
+            except ValueError as exc:
+                error = _unhashable_table_error(hasher.hash_table, table, exc)
+                if error is None:
+                    raise
+                raise error from exc
             source_name = hash_source_name(table_digest)
         elif fetching:
             table_digest = None
         else:
             check = hasher.validate_table_for_hashing
             try:
-                check(table)
+                table_digest = check(table)
             except ValueError as exc:
                 error = _unhashable_table_error(check, table, exc)
                 if error is None:
                     raise
                 raise error from exc
-            table_digest = hash_table
-
         if kind_part is None:
             raise ValueError(
                 "build() needs the kind part of the source id (kind_part, "

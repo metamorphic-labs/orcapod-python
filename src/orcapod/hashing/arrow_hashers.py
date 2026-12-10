@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
@@ -259,16 +260,22 @@ class StarfixArrowHasher:
         digest = digest_schema(schema, include_metadata=include_meta)
         return ContentHash(method=ARROW_SCHEMA_HASH_LABEL, digest=digest)
 
-    def validate_table_for_hashing(self, table: "pa.Table") -> None:
-        """Apply the hash path's input checks without digesting the table values.
+    def validate_table_for_hashing(
+        self, table: "pa.Table"
+    ) -> Callable[[], ContentHash]:
+        """Apply the hash path's input checks and return the deferred table hash.
 
         Reuse preprocessing to validate values that hash through Python, including
         logical types with handlers whose errors can only be observed by calling
         them. The zero-row digest applies Starfix's rules for types and metadata.
         Null counts and nested validity enforce the declared nullability.
 
-        Subclasses that change which inputs ``hash_table`` accepts must also override
-        this method and enforce the same acceptance and refusal rules.
+        Subclasses that change the accepted inputs or digest of ``hash_table`` must
+        apply the same changes here.
+
+        Returns:
+            A callable that hashes the validated inputs. Logical value hashes were
+            captured at validation, so computing the digest uses those same values.
         """
         processed = self._process_table_columns(table)
         self._digest_processed_table(
@@ -290,6 +297,19 @@ class StarfixArrowHasher:
                             f"A non-nullable field {field.name + path!r} contains null values"
                         )
 
+        def hash_validated_table() -> ContentHash:
+            return ContentHash(
+                method=self._hasher_id,
+                digest=self._digest_processed_table(
+                    processed,
+                    ordered_columns=False,
+                    ordered_struct_fields=False,
+                    orcapod_table=True,
+                ),
+            )
+
+        return hash_validated_table
+
     def hash_table(self, table: "pa.Table | pa.RecordBatch") -> ContentHash:
         """Hash an Arrow table (or ``RecordBatch``) that Orcapod built, using starfix.
 
@@ -300,8 +320,8 @@ class StarfixArrowHasher:
         library value inside a cell keeps its own strict value digest, which replaces
         the cell before the table is hashed.
 
-        Subclasses that change input acceptance must apply the same rules in
-        ``validate_table_for_hashing``.
+        Subclasses that change input acceptance or the resulting digest must apply
+        the same rules in ``validate_table_for_hashing``.
         """
         return ContentHash(
             method=self._hasher_id,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from abc import abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, runtime_checkable
@@ -263,12 +264,20 @@ class ArrowHasherProtocol(Protocol):
         """Hash a schema: the hash of every schema that enters an identity (ITL-640)."""
         ...
 
-    def validate_table_for_hashing(self, table: "pa.Table") -> None:
-        """Check input for ``hash_table`` without computing its table content hash.
+    @abstractmethod
+    def validate_table_for_hashing(
+        self, table: "pa.Table"
+    ) -> Callable[[], ContentHash]:
+        """Apply the same input acceptance and refusal rules as ``hash_table``.
 
-        Accept and refuse exactly the same tables as this hasher's ``hash_table``.
-        An implementation that changes the accepted inputs of ``hash_table`` must
-        apply the same changes here so named sources enforce those rules at construction.
+        Named sources use this method at construction. Implementations must keep it
+        consistent with changes to either the accepted inputs or the digest of
+        ``hash_table``.
+
+        Returns:
+            A callable yielding the digest ``hash_table`` would have produced when
+            validation ran. Capture logical values used for the digest at validation
+            and defer the final table digest until the callable is invoked.
         """
         ...
 
