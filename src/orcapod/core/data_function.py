@@ -194,10 +194,6 @@ def parse_function_outputs(
 
 E = TypeVar("E", bound=DataFunctionExecutorProtocol)
 
-OUTPUT_TENSOR_WALK_LIMIT = 100_000
-"""The most containers and objects the walk for converted tensors enters in one output
-before every element is checked (``_output_tensor_conversions``, ITL-2132)."""
-
 
 class DataFunctionBase(TraceableBase, Generic[E]):
     """Abstract base class for DataFunctionProtocol.
@@ -1142,7 +1138,7 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
                     mismatch.describe(),
                     mismatch.hint,
                 )
-            conversions = self._output_tensor_conversions(key, value, output_schema)
+            conversions = tensor_conversions(value)
             if conversions:
                 warn_once(
                     self._reported_conversions,
@@ -1183,55 +1179,6 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
             record_uuid=new_record_uuid,
             data_context=self.data_context,
         )
-
-    def _output_tensor_conversions(
-        self, key: str, value: DataValue, output_schema: Schema
-    ) -> tuple[str, ...]:
-        """Return what storing one checked output converts in its torch tensors.
-
-        The output check leaves the elements of some large containers unwalked
-        (ITL-2132), so the walk for converted tensors may meet a value the check would
-        have refused: one nested deeper than declared, or one whose parts are shared
-        so often that the walk enters far more containers than the value holds. The
-        walk is limited to ``OUTPUT_TENSOR_WALK_LIMIT`` containers and objects; when
-        it exceeds the limit or fails, every element is checked (``walk_all=True``),
-        and a mismatch is refused as for a short container. A value that conforms is
-        then walked without a limit, as every conforming value was before ITL-2132.
-
-        Args:
-            key: The output's name.
-            value: The returned value, already checked.
-            output_schema: The declared output types.
-
-        Returns:
-            The conversions (``tensor_conversions``).
-
-        Raises:
-            OutputTypeError: If the walk could not finish and the value does not
-                conform to its declared type.
-        """
-        try:
-            return tensor_conversions(value, max_visits=OUTPUT_TENSOR_WALK_LIMIT)
-        except Exception:
-            mismatch = check_conformance(
-                value,
-                output_schema[key],
-                typing.cast(
-                    "LogicalTypeConverterProtocol",
-                    typing.cast(object, self.data_context.type_converter),
-                ),
-                walk_all=True,
-            )
-            if mismatch is not None:
-                raise OutputTypeError(
-                    self.canonical_function_name,
-                    key,
-                    output_schema[key],
-                    value,
-                    mismatch.describe(),
-                    mismatch.hint,
-                ) from None
-        return tensor_conversions(value)
 
     def _output_container_error(
         self, error: UnexpectedOutputContainer
@@ -1296,27 +1243,6 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
                         failure.hint,
                     ) from None
                 except Exception as failure:
-                    # A large container's elements were not walked before storage
-                    # (ITL-2132): walk them now, so a refused value is reported as
-                    # in a short container.
-                    mismatch = check_conformance(
-                        value,
-                        output_schema[key],
-                        typing.cast(
-                            "LogicalTypeConverterProtocol",
-                            typing.cast(object, converter),
-                        ),
-                        walk_all=True,
-                    )
-                    if mismatch is not None:
-                        raise OutputTypeError(
-                            self.canonical_function_name,
-                            key,
-                            output_schema[key],
-                            value,
-                            mismatch.describe(),
-                            mismatch.hint,
-                        ) from None
                     raise OutputTypeError(
                         self.canonical_function_name,
                         key,

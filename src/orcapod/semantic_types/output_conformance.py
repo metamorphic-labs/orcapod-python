@@ -29,66 +29,101 @@ if typing.TYPE_CHECKING:
 
 
 ELEMENT_CHECK_LIMIT = 10
-"""The most elements of a list, set or dict whose elements the output check walks.
+"""The most elements of a returned flat list that the output check walks one by one.
 
-The output check is a convenience: it gives a specific error and hint for a returned
-value that does not match its declared type, and it must stay cheap (developer
-decision, ITL-2132). A container with more elements than this is checked as a
-container (a list is a list, a set a set, a dict a dict), and its elements are not
-walked one by one when their declared type allows it:
-
-- Elements declared a plain scalar type (``_screened_types``) are screened at C speed
-  (``set(map(id, map(type, ...)))``), and elements declared a ``Literal`` by type and
-  value (``_literal_members``): when every element passes, nothing more is done;
-  otherwise the elements are walked as for a short container, so a wrong element gets
-  the same error and hint.
-- Elements declared a type of ``_left_to_storage`` (a list or dict of plain scalars,
-  at any depth) are left to storage, which refuses a wrong element or converts it as
-  pyarrow does (``1.5`` given for an ``int`` is stored as ``1``).
-- Elements of every other declared type (a user class, ``File``, ``Path``, a tensor,
-  a set, anything with a logical type) are always walked: their storage relies on the
-  Python instance check, and a value that skips it can be stored in a form that
-  cannot be read back.
+The output check is a convenience and must stay cheap (developer decisions
+ITL-2132-OUTPUT-CHECK-LIMIT and ITL-2132-NARROW). One case only takes a fast path: a
+returned value that is itself an exact ``list`` (``type(value) is list``) with more
+than this many elements, declared ``list[T]`` (optionally ``| None``) where ``T`` is an
+exact builtin scalar type (``_FAST_PATH_SCALAR_TYPES``, optionally ``| None``) or a
+``Literal`` of builtin members (``_LITERAL_SCREEN_CLASS_IDS``, optionally ``| None``).
+Its elements are screened at C speed by their exact classes (and, for a ``Literal``,
+their values) instead of walked. When an element does not pass, or anything else
+fails, the full check runs as before ITL-2132, so the error and hint are those of a
+short list. Every other value (a nested list, a dict, a set, a tuple, a subclass, a
+user class, a logical type, a tensor, any other ``Literal``) takes the full check,
+unchanged. Widening the fast path is ITL-2181.
 """
 
-_PLAIN_SCALAR_TYPES: frozenset[type] = frozenset(
-    {bool, int, float, str, bytes, dt.date, dt.datetime, dt.time, dt.timedelta}
-)
-
-
-def _left_to_storage(declared: object) -> bool:
-    """Whether elements declared ``declared`` may be left to storage in a large container.
-
-    The one allowlist of element types a large container's elements are not walked
-    for (ITL-2132): a plain scalar type (``_PLAIN_SCALAR_TYPES``, a NumPy scalar type),
-    ``T | None`` of an allowed ``T``, and ``list[T]`` or ``dict[K, V]`` of allowed
-    types, at any depth. pyarrow stores these from the Python value alone: it refuses
-    a value it cannot convert, and converts the rest (``1.5`` given for an ``int`` is
-    stored as ``1``, a tuple as a list). Every other type, any type with a logical type
-    (a user class, ``File``, ``Path``, a tensor), a set, a ``Literal`` and an
-    unparameterized container, is walked: its storage relies on the instance check.
-    """
-    origin = typing.get_origin(declared)
-    args = typing.get_args(declared)
-    if origin in (typing.Union, types.UnionType):
-        non_none = [a for a in args if a is not type(None)]
-        return (
-            len(non_none) == 1
-            and len(non_none) < len(args)
-            and _left_to_storage(non_none[0])
-        )
-    if origin in (list, dict):
-        return bool(args) and all(map(_left_to_storage, args))
-    return declared in _PLAIN_SCALAR_TYPES or _numpy_type(declared) is not None
-
+_FAST_PATH_SCALAR_TYPES: frozenset[type] = frozenset({bool, int, float, str, bytes})
+"""Exact element classes the fast path screens, compared by identity (``id``)."""
 
 # The exact classes of ``Literal`` members the ``Literal`` screen accepts: builtin
 # immutable types whose hash and equality run no user code. A ``Literal`` with any
-# other member (an enum member, a subclass of one of these) is walked. Floats are left
-# out: a ``Literal`` cannot name one. Classes are compared by identity (``id``).
+# other member (an enum member, a subclass of one of these) takes the full check.
+# Floats are left out: a ``Literal`` cannot name one.
 _LITERAL_SCREEN_CLASS_IDS: frozenset[int] = frozenset(
     map(id, (str, int, bool, bytes, type(None)))
 )
+
+
+def _without_none(declared: object) -> tuple[object, bool] | None:
+    """Split ``T`` or ``T | None`` into ``(T, accepts None)``; ``None`` for other unions."""
+    if typing.get_origin(declared) in (typing.Union, types.UnionType):
+        args = typing.get_args(declared)
+        non_none = [a for a in args if a is not type(None)]
+        if len(non_none) != 1 or len(non_none) == len(args):
+            return None
+        return non_none[0], True
+    return declared, False
+
+
+def _flat_list_passes(value: object, declared: object) -> bool:
+    """Return whether a returned flat list needs no element walk (the fast path).
+
+    True only for an exact ``list`` of more than ``ELEMENT_CHECK_LIMIT`` elements,
+    declared ``list[T]`` (optionally ``| None``), whose elements all pass the screen:
+    for an exact builtin scalar ``T`` (optionally ``| None``), each element's class is
+    exactly one accepted (compared by identity, so no element is hashed and a
+    metaclass's equality is never consulted; ``True`` is not an ``int`` here, and is
+    walked); for a ``Literal`` of builtin members (optionally ``| None``), each
+    element's class, then its ``(class, value)`` pair, is a member's, in one pass that
+    stops at the first miss, so an element of another class is never hashed. False
+    for everything else, and when any exception is raised: the full check then runs.
+    """
+    try:
+        if type(value) is not list:
+            return False
+        outer = _without_none(declared)
+        if outer is None or typing.get_origin(outer[0]) is not list:
+            return False
+        args = typing.get_args(outer[0])
+        if len(args) != 1:
+            return False
+        elements = typing.cast("list[object]", value)
+        if len(elements) <= ELEMENT_CHECK_LIMIT:
+            return False
+        inner = _without_none(args[0])
+        if inner is None:
+            return False
+        element_type, optional = inner
+        if typing.get_origin(element_type) is typing.Literal:
+            members = typing.get_args(element_type)
+            if not all(id(type(m)) in _LITERAL_SCREEN_CLASS_IDS for m in members):
+                return False
+            pairs_accepted: set[object] = {(id(type(m)), m) for m in members}
+            if optional:
+                pairs_accepted.add((id(type(None)), None))
+            # One pass: each element's class id, then its (class id, value) pair. A
+            # class id is checked before the pair is hashed, and ``all`` stops at the
+            # first miss, so an element of another class is never hashed. Class ids
+            # are ints and pairs tuples, so the two never match each other.
+            accepted_steps = pairs_accepted | {
+                pair[0]
+                for pair in typing.cast("set[tuple[int, object]]", pairs_accepted)
+            }
+            class_ids = map(id, map(type, elements))
+            pairs = zip(map(id, map(type, elements)), elements, strict=True)
+            steps = itertools.chain.from_iterable(zip(class_ids, pairs, strict=True))
+            return all(map(accepted_steps.__contains__, steps))
+        if not any(element_type is cls for cls in _FAST_PATH_SCALAR_TYPES):
+            return False
+        accepted = (
+            {id(element_type), id(type(None))} if optional else {id(element_type)}
+        )
+        return set(map(id, map(type, elements))) <= accepted
+    except Exception:  # Any failure: the full check reports the element.
+        return False
 
 
 class Treatment(enum.Enum):
@@ -182,111 +217,12 @@ def _declared_ndarray_type(declared: object) -> type | None:
     return None
 
 
-def _screened_types(declared: object) -> frozenset[type] | None:
-    """Return the exact element types a type screen accepts for ``declared``.
-
-    Only a plain scalar type (``_PLAIN_SCALAR_TYPES``, a NumPy scalar type), optionally
-    ``| None``, is screened; ``None`` for any other type. Every type returned is one
-    ``_Checker.check`` accepts for ``declared`` without a mismatch, so an element of
-    one of these exact types needs no further check.
-    """
-    if typing.get_origin(declared) in (typing.Union, types.UnionType):
-        args = typing.get_args(declared)
-        non_none = [a for a in args if a is not type(None)]
-        if len(non_none) != 1 or len(non_none) == len(args):
-            return None
-        inner = _screened_types(non_none[0])
-        return None if inner is None else inner | {type(None)}
-    if declared in _PLAIN_SCALAR_TYPES or _numpy_type(declared) is not None:
-        return frozenset({typing.cast(type, declared)})
-    return None
-
-
-def _literal_members(declared: object) -> frozenset[tuple[int, object]] | None:
-    """Return the ``(id(type), value)`` pairs a ``Literal`` (optionally ``| None``) names.
-
-    ``None`` when ``declared`` is not such a type. A literal member matches by exact
-    type and value (``_Checker.check``), which a pair compares: ``(id(bool), True)`` is
-    not ``(id(int), 1)``. A class enters by its identity, never by its equality, which a
-    metaclass can override. An empty set when a member's class is not in
-    ``_LITERAL_SCREEN_CLASS_IDS`` (an enum member, a ``str`` subclass): its hash could
-    run user code, so no element is screened and the container is walked.
-    """
-    origin = typing.get_origin(declared)
-    if origin in (typing.Union, types.UnionType):
-        args = typing.get_args(declared)
-        non_none = [a for a in args if a is not type(None)]
-        if len(non_none) != 1 or len(non_none) == len(args):
-            return None
-        inner = _literal_members(non_none[0])
-        if not inner:
-            return inner
-        return inner | {(id(type(None)), None)}
-    if origin is typing.Literal:
-        members = typing.get_args(declared)
-        if not all(id(type(member)) in _LITERAL_SCREEN_CLASS_IDS for member in members):
-            return frozenset()
-        return frozenset((id(type(member)), member) for member in members)
-    return None
-
-
-def _screen_passes(elements: typing.Iterable[object], declared: object) -> bool:
-    """Return whether the elements of a large exact container need no element walk.
-
-    The caller screens only an exact ``list``, ``set`` or ``dict``, tested with
-    ``type(value) is ...`` before its length or any view is read: a subclass can show
-    other elements through another view (a ``dict`` subclass's ``values()`` against its
-    ``items()``, which storage reads) or raise from one, so it is always walked.
-
-    True when ``declared`` is not screened but its elements are left to storage
-    (``_left_to_storage``), when every element's type is exactly one the screen
-    accepts, or, for a ``Literal`` of
-    builtin members (``_LITERAL_SCREEN_CLASS_IDS``), when every element is one of its
-    members by type and value. Element classes are compared by identity (``id``), as
-    the walk does (``type(x) is ...``), never by equality, which a metaclass can
-    override. The scalar screen hashes no element. The ``Literal`` screen takes the
-    elements in one pass, each element's class before its value, and stops at the
-    first element of another class or value: an element of another class is never
-    hashed, so no user ``__hash__`` runs, and the elements hashed are of a builtin
-    member class. Any exception raised while screening gives False, so the element
-    walk reports the element. ``elements`` is iterated twice in step, so it must be a
-    collection or a view.
-    """
-    try:
-        members = _literal_members(declared)
-        if members is not None:
-            if not members:  # A member's hash could run user code: walk.
-                return False
-            # One pass: for each element, its class id, then its (class id, value)
-            # pair. A class id is checked against the member classes before the pair
-            # is hashed, and ``all`` stops at the first miss, so an element of another
-            # class is never hashed. Class ids are ints and pairs are tuples, so the
-            # two never match each other in the combined set.
-            accepted_steps = members | {class_id for class_id, _ in members}
-            class_ids = map(id, map(type, elements))
-            pairs = zip(map(id, map(type, elements)), elements, strict=True)
-            steps = itertools.chain.from_iterable(zip(class_ids, pairs, strict=True))
-            return all(map(accepted_steps.__contains__, steps))
-        accepted = _screened_types(declared)
-        if accepted is None:
-            return _left_to_storage(declared)
-        return set(map(id, map(type, elements))) <= {id(cls) for cls in accepted}
-    except Exception:  # Any failure: the element walk reports the element.
-        return False
-
-
 class _Checker:
     """Apply the output policy recursively using the active logical-type converter."""
 
-    def __init__(self, converter: TypeConverterProtocol, *, walk_all: bool) -> None:
-        """Use the active converter for user-class compatibility.
-
-        Args:
-            converter: The active logical-type converter.
-            walk_all: Walk every element of every container, whatever its size.
-        """
+    def __init__(self, converter: TypeConverterProtocol) -> None:
+        """Use the active converter for user-class compatibility."""
         self.converter = converter
-        self.walk_all = walk_all
 
     def near(
         self, case: NearMiss, value: object, declared: object
@@ -367,13 +303,6 @@ class _Checker:
         if origin is list:
             if not isinstance(value, list):
                 return self.near(NearMiss.ITERABLE_FOR_LIST, value, declared)
-            if (
-                not self.walk_all
-                and type(value) is list
-                and len(value) > ELEMENT_CHECK_LIMIT
-                and _screen_passes(value, args[0] if args else object)
-            ):
-                return None
             for index, item in enumerate(value):
                 mismatch = self.check(item, args[0] if args else object)
                 if mismatch:
@@ -384,13 +313,6 @@ class _Checker:
                 return Nonconformance(
                     "", declared, value, "Return a set instead: set(value)"
                 )
-            if (
-                not self.walk_all
-                and type(value) is set
-                and len(value) > ELEMENT_CHECK_LIMIT
-                and _screen_passes(value, args[0])
-            ):
-                return None
             for item in value:
                 mismatch = self.check(item, args[0])
                 if mismatch:
@@ -402,14 +324,6 @@ class _Checker:
                     "", declared, value, "Return a dict instead: dict(value)"
                 )
             key_type, value_type = args if len(args) == 2 else (object, object)
-            if (
-                not self.walk_all
-                and type(value) is dict
-                and len(value) > ELEMENT_CHECK_LIMIT
-                and _screen_passes(value.keys(), key_type)
-                and _screen_passes(value.values(), value_type)
-            ):
-                return None
             for key, item in value.items():
                 mismatch = _at(self.check(key, key_type), ".keys()") or _at(
                     self.check(item, value_type), "[*]"
@@ -510,27 +424,17 @@ class _Checker:
 
 
 def check_conformance(
-    value: object,
-    declared: object,
-    converter: TypeConverterProtocol,
-    *,
-    walk_all: bool = False,
+    value: object, declared: object, converter: TypeConverterProtocol
 ) -> Nonconformance | None:
     """Check one returned value using its declared type and active logical-type rules.
 
-    Args:
-        value: The returned value.
-        declared: Its declared type.
-        converter: The active logical-type converter.
-        walk_all: Walk every element of a container with more than
-            ``ELEMENT_CHECK_LIMIT`` elements too. The output check leaves it off; a
-            value storage refuses is checked again with it on, so the refusal names
-            the element as for a short container.
-
-    Returns:
-        The first mismatch, or None.
+    A large flat list of builtin scalars is screened instead of walked
+    (``_flat_list_passes``, ``ELEMENT_CHECK_LIMIT``); every other value, and a list
+    whose screen fails, gets the full check.
     """
-    return _Checker(converter, walk_all=walk_all).check(value, declared)
+    if _flat_list_passes(value, declared):
+        return None
+    return _Checker(converter).check(value, declared)
 
 
 def normalize_output_numbers(value: object, declared: object) -> object:

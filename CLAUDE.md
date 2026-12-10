@@ -1596,33 +1596,23 @@ data. The rules:
   Something that used to complete may be changed to a refusal when the behaviour that let it complete was erroneous: a result reached through a bug (a silently changed type, a value that is not what it claims to be) is not protected by "nothing that completes may stop completing". The refusal stands until a proper fix exists, and is often the proper permanent answer. (Developer, November 27, 2026.)
   Function-output rule (developer, November 12, 2026): the returned value must be an instance of the declared type, or an exact numeric equivalent; a subclass stands in for its base.
   The output check is a convenience and must stay cheap (developer, December 9, 2026,
-  ITL-2132): a list, set or dict with more than `ELEMENT_CHECK_LIMIT` (10) elements
-  (`semantic_types/output_conformance.py`) is checked as a container, and its elements are
-  not walked one by one. Elements declared a plain scalar type (optionally `| None`) are
-  screened by exact type at C speed (class identities, `set(map(id, map(type, ...)))`,
-  never class equality, which a metaclass can override; no element is hashed), a
-  `Literal` by exact type and value in one pass, class before value (`_literal_members`), only when every member is of an
-  exact builtin type whose hash runs no user code (`_LITERAL_SCREEN_CLASS_IDS`: `str`,
-  `int`, `bool`, `bytes`, `None`; any other `Literal`, such as one of enum members, is
-  walked); a mismatch, or any exception while screening, falls back to
-  the element walk, so the error and hint are those of a short container. Only an exact
-  `list`, `set` or `dict` is screened or skipped, tested with `type(value) is ...` before
-  its length or any view is read: a subclass is always walked (its views may disagree
-  with the `items()` storage reads, or raise). The only other elements left to
-  storage are those of the one allowlist, `_left_to_storage` (a plain scalar, `T | None`,
-  `list[T]` or `dict[K, V]` of allowed types, at any depth), which pyarrow stores from
-  the value alone. Every other element (a user class, `File`, `Path`, a tensor, a set,
-  anything with a logical type) is always walked: its storage relies on the instance
-  check (a raw string for a `File` would be stored and fail to read back; review of
-  5c5dc5bef). When storage refuses the output, it is checked again with
-  `walk_all=True` (`_convert_outputs`), so the error names the element as for a short
-  container. Storage may also truncate silently (`1.5` in a `list[int]` inside a list of
-  11 is stored as `1`; documented and pinned by `test_output_check_limit.py`). The walk
-  for converted tensors (`tensor_conversions`) keeps its own stack (no recursion) and,
-  for a function output, enters at most `OUTPUT_TENSOR_WALK_LIMIT` containers and
-  objects; past that limit, or on any failure, the output is checked with
-  `walk_all=True` and refused on a mismatch, and a conforming value is then walked
-  without a limit (`_output_tensor_conversions`). Never walk every element again.
+  ITL-2132; narrowed by developer decision ITL-2132-NARROW, December 10, 2026). One case
+  only takes a fast path (`semantic_types/output_conformance.py`, `_flat_list_passes`):
+  a returned value that is itself an exact `list` (`type(value) is list`) with more than
+  `ELEMENT_CHECK_LIMIT` (10) elements, declared `list[T]` (optionally `| None`), where `T`
+  is an exact builtin scalar (`_FAST_PATH_SCALAR_TYPES`: `bool`, `int`, `float`, `str`,
+  `bytes`, optionally `| None`) or a `Literal` whose members are all of an exact builtin
+  type whose hash runs no user code (`_LITERAL_SCREEN_CLASS_IDS`: `str`, `int`, `bool`,
+  `bytes`, `None`). Its elements are screened at C speed by class identity
+  (`set(map(id, map(type, ...)))`, never class equality; no element hashed), a `Literal`
+  by class then value in one pass that stops at the first miss. A miss, or any exception,
+  runs the full check, so the error and hint are those of a short list. Every other value
+  (nested lists, dicts, sets, tuples, subclasses, user classes, logical types, tensors,
+  NumPy scalars, dates, any other `Literal`) takes the full check unchanged: nothing a
+  full check refuses reaches storage (earlier, broader fast paths let storage truncate
+  `1.5` to `1`, merge distinct float keys of a `dict[int, ...]`, and store a raw string
+  for a `File`). The walk for converted tensors is unchanged. Widening the fast path is
+  ITL-2181, which lists each case as a required test; never widen it without them.
   What is stored for a subclass instance is decided by the logical type of the declared
   class (developer, November 12, 2026, ITL-871): a plain user class is stored as the base
   (the declared class's fields only; subclass-only fields are omitted and do not enter the

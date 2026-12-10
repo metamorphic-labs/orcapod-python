@@ -275,30 +275,20 @@ before standalone iteration, table materialization, or sync/async storage can di
 Errors name the function, output, declared type and returned type; nested locations show
 structure without including returned dictionary keys or converter messages.
 
-!!! note "Large containers are checked cheaply"
+!!! note "Large flat lists are checked cheaply"
     The output check is a convenience: it says precisely what is wrong and how to convert
-    it, and it must stay cheap, so a function that returns large lists does not spend
-    its time in a Python loop over every element. A list, set or dictionary with more
-    than 10 elements is checked as a container (a list must be a list), and its elements
-    are not checked one by one. When the elements are declared a plain scalar type
-    (`int`, `float`, `bool`, `str`, `bytes`, a date or time type, a NumPy scalar type,
-    each optionally `| None`), their types are compared at C speed instead; for a
-    `Literal` whose values are all `str`, `int`, `bool`, `bytes` or `None`, their types
-    and values (a `Literal` of enum members is checked element by element, since their
-    hash can run your code). A wrong element is reported exactly as in a short list. A
-    subclass of `list`, `set` or `dict` is always checked element by element.
-
-    Only one other kind of element is left unchecked in a large container: a list or
-    dictionary of the plain scalar types above (`list[int]`, `dict[str, float]`, at any
-    depth, each optionally `| None`), which Arrow stores from the value alone. Every
-    other element (an object of your class, a `File`, a `Path`, a tensor, an array, a
-    `set`, anything with a logical type) is always checked one by one, because its
-    storage relies on that check: a plain string given for a `File` could otherwise be
-    stored and then fail to read back. When storage refuses the output, its elements are
-    checked then, so the error names the element as for a short list. But storage does
-    not refuse every wrong value: Arrow stores `1.5` given for an `int` as `1`. So
-    `[[1.5]]` declared `list[list[int]]` is refused, while the same inner list in a list
-    of 11 is stored as `[1]`.
+    it, and it must stay cheap, so a function that returns a large list of numbers or
+    strings does not spend its time in a Python loop over every element. One case takes a
+    fast path: an output that is itself a `list` (exactly `list`, not a subclass) with
+    more than 10 elements, declared a list of `int`, `float`, `bool`, `str` or `bytes`
+    (each optionally `| None`), or of a `Literal` whose values are all `str`, `int`,
+    `bool`, `bytes` or `None`. Its elements' exact types (and, for a `Literal`, their
+    values) are compared at C speed instead; a `bool` in a list of `int` is not on that
+    path and is checked element by element. When an element does not pass, the list is
+    checked element by element as before, so a wrong element is reported exactly as in a
+    short list. Every other value (a nested list, a dictionary, a set, an object of your
+    class, a `File`, a NumPy scalar, a date, a `Literal` of enum members) is checked
+    element by element at any size.
 
 A declared type that storage cannot keep is refused when the pod is defined, before any value
 is returned. A dictionary is stored as a list of key/value structs, and Arrow cannot hold a

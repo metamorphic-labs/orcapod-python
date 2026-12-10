@@ -23,10 +23,6 @@ import torch  # noqa: E402
 from orcapod import function_pod  # noqa: E402
 from orcapod.errors import ValueConversionWarning  # noqa: E402
 from orcapod.sources import ArrowTableSource, DictSource, ListSource  # noqa: E402
-from orcapod.utils.tensor_conversions import (  # noqa: E402
-    TensorWalkLimitError,
-    tensor_conversions,
-)
 
 
 def _accelerator() -> str | None:
@@ -326,9 +322,9 @@ class _FreshListPerGetter:
 
 
 def test_a_tensor_in_a_later_fresh_value_is_reported() -> None:
-    """The walk for converted tensors remembers only the values on its current path,
-    so a later field's new list, which may reuse an earlier list's id, is still
-    walked and its tensor with autograd history is reported."""
+    """The walk for converted tensors keeps no record of the values it has left, so
+    a later field's new list, which may reuse an earlier list's id, is still walked
+    and its tensor with autograd history is reported (review of a6d39f99e)."""
 
     @function_pod(output_keys="y")
     def fresh(x: int) -> _FreshListPerGetter:
@@ -338,22 +334,3 @@ def test_a_tensor_in_a_later_fresh_value_is_reported() -> None:
         warnings.simplefilter("error", ValueConversionWarning)
         with pytest.raises(ValueConversionWarning, match="autograd history"):
             fresh.pod(source_of([1])).as_table()
-
-
-def test_a_tensor_deeper_than_the_recursion_limit_is_reported() -> None:
-    """The walk for converted tensors keeps its own stack: a tensor with autograd
-    history under 5,000 nested lists is reported, without a ``RecursionError``."""
-    value: Any = _WITH_HISTORY
-    for _ in range(5000):
-        value = [value]
-    assert tensor_conversions(value) == ("with autograd history (a grad_fn)",)
-
-
-def test_the_tensor_walk_stops_at_its_visit_limit() -> None:
-    """With ``max_visits``, a value whose shared parts would be entered once per path
-    stops the walk with ``TensorWalkLimitError``."""
-    node: Any = [_PLAIN]
-    for _ in range(25):
-        node = [node, node]
-    with pytest.raises(TensorWalkLimitError):
-        tensor_conversions(node, max_visits=1000)
