@@ -627,30 +627,75 @@ assert existing.as_source().as_table()["y"].to_pylist() == [4]
     )
 
 
+_SYMMETRY_ROWS = {
+    "left": [
+        {"id": 1, "k": "a", "x1": 2, "x2": 20},
+        {"id": 2, "k": "b", "x1": 4, "x2": 40},
+    ],
+    "right": [
+        {"id": 1, "k": "a", "y1": 3, "y2": 30},
+        {"id": 2, "k": "c", "y1": 5, "y2": 50},
+    ],
+}
+"""Two tag and two data columns per side; only (1, "a") matches."""
+
+_SYMMETRY_LAYOUTS = {
+    # Table column order and declared tag order of each side.
+    "declared": {
+        "left": (["id", "k", "x1", "x2"], ["id", "k"]),
+        "right": (["id", "k", "y1", "y2"], ["id", "k"]),
+    },
+    "permuted": {
+        "left": (["x2", "k", "x1", "id"], ["k", "id"]),
+        "right": (["y1", "id", "y2", "k"], ["id", "k"]),
+    },
+}
+
+
+def _symmetry_source(tmp_path: Path, side: str, layout: str) -> CSVSource:
+    columns, tags = _SYMMETRY_LAYOUTS[layout][side]
+    path = tmp_path / f"{side}.csv"
+    lines = [",".join(columns)] + [
+        ",".join(str(row[name]) for name in columns) for row in _SYMMETRY_ROWS[side]
+    ]
+    _ = path.write_text("\n".join(lines) + "\n")
+    return CSVSource(path, source_id=side, tag_columns=tags, tag_only_columns=True)
+
+
+def _user_rows(table: pa.Table, columns: list[str]) -> list[dict[str, object]]:
+    rows = table.select(columns).to_pylist()
+    return sorted(rows, key=lambda row: (row["id"], row["k"]))
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("layout", ["declared", "permuted"])
 @pytest.mark.parametrize("operator_type", [Join, SemiJoin, MergeJoin])
 @pytest.mark.parametrize("reverse", [False, True])
 def test_template_step_reuse_respects_join_argument_symmetry(
     tmp_path: Path,
     operator_type: type[Join] | type[SemiJoin] | type[MergeJoin],
     reverse: bool,
+    layout: str,
+    asynchronous: bool,
 ) -> None:
-    left_path = tmp_path / "left.csv"
-    _ = left_path.write_text("id,x\n1,2\n")
-    left = CSVSource(
-        left_path, source_id="left", tag_columns=["id"], tag_only_columns=True
-    )
-    right_path = tmp_path / "right.csv"
-    _ = right_path.write_text("id,y\n1,3\n")
-    right = CSVSource(
-        right_path, source_id="right", tag_columns=["id"], tag_only_columns=True
-    )
+    """Importing a join step saved with its inputs in one order, then in the
+    other, reuses the step only for a commutative operator (Join); SemiJoin and
+    MergeJoin keep both orders as two steps with two identities. Every input has
+    two tags and two data columns, in two layouts, on the sync and async paths
+    (Codex final check on PR 733)."""
+    left = _symmetry_source(tmp_path, "left", layout)
+    right = _symmetry_source(tmp_path, "right", layout)
     paths = (tmp_path / "ordered.json", tmp_path / "swapped.json")
     for path, streams in zip(paths, ((left, right), (right, left)), strict=True):
         template = PipelineJob("publisher")
         with template:
             _ = operator_type()(*streams, label="joined")
         template.save(path)
+    saved_hashes = [
+        PipelineJob.load(path).nodes["joined"].node_hash() for path in paths
+    ]
     first, second = paths[::-1] if reverse else paths
+    first_inputs = ("right", "left") if reverse else ("left", "right")
     job = PipelineJob("recipient", database=InMemoryArrowDatabase())
     _ = job.add_from_template(first)
     retained = job.nodes["joined"]
@@ -658,14 +703,49 @@ def test_template_step_reuse_respects_join_argument_symmetry(
     labels = job.add_from_template(second)
 
     assert job.nodes["joined"] is retained
+    if asynchronous:
+        _ = asyncio.run(job.run_async())
+    else:
+        _ = job.run()
+    keys = ["id", "k"]
+    data = {"left": ["x1", "x2"], "right": ["y1", "y2"]}
+    joined_rows = [
+        {"id": 1, "k": "a", "x1": 2, "x2": 20, "y1": 3, "y2": 30},
+    ]
     if operator_type is Join:
+        assert saved_hashes[0] == saved_hashes[1]
         assert labels["joined"] == "joined"
         assert "joined_2" not in job.nodes
-        _ = job.run()
-        assert retained.as_table().to_pylist() == [{"id": 1, "x": 2, "y": 3}]
+        assert (
+            _user_rows(retained.as_table(), keys + data["left"] + data["right"])
+            == joined_rows
+        )
+        return
+    assert saved_hashes[0] != saved_hashes[1]
+    assert labels["joined"] == "joined_2"
+    added = job.nodes["joined_2"]
+    assert added.node_hash() != retained.node_hash()
+    assert {retained.node_hash(), added.node_hash()} == set(saved_hashes)
+    if operator_type is SemiJoin:
+        # The result is the first argument's rows that match the second.
+        for node, side in ((retained, first_inputs[0]), (added, first_inputs[1])):
+            assert set(node.as_table().column_names) >= set(keys + data[side])
+            assert not set(node.as_table().column_names) & set(
+                data["right" if side == "left" else "left"]
+            )
+            assert _user_rows(node.as_table(), keys + data[side]) == [
+                {name: row[name] for name in keys + data[side]} for row in joined_rows
+            ]
     else:
-        assert labels["joined"] == "joined_2"
-        assert job.nodes["joined_2"].node_hash() != retained.node_hash()
+        # MergeJoin: one row either way, its system tags named by argument index.
+        for node in (retained, added):
+            assert (
+                _user_rows(node.as_table(), keys + data["left"] + data["right"])
+                == joined_rows
+            )
+        assert set(retained.as_table().column_names) == set(
+            added.as_table().column_names
+        )
 
 
 def test_template_adds_beside_pending_steps(tmp_path: Path) -> None:

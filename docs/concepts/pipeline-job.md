@@ -983,11 +983,12 @@ from orcapod.sources import CSVSource
 
 with TemporaryDirectory() as directory:
     measurements = Path(directory) / "measurements.csv"
-    measurements.write_text("subject_id,weight\nmouse_01,25.0\n")
+    measurements.write_text("subject_id,session,weight,length\nmouse_01,1,25.0,9.5\n")
     cohorts = Path(directory) / "cohorts.csv"
-    cohorts.write_text("subject_id,cohort\nmouse_01,A\n")
-    measured = CSVSource(str(measurements), tag_columns=["subject_id"], tag_only_columns=True)
-    assigned = CSVSource(str(cohorts), tag_columns=["subject_id"], tag_only_columns=True)
+    cohorts.write_text("session,subject_id,cohort,site\n1,mouse_01,A,north\n")
+    tags = ["subject_id", "session"]
+    measured = CSVSource(str(measurements), tag_columns=tags, tag_only_columns=True)
+    assigned = CSVSource(str(cohorts), tag_columns=tags, tag_only_columns=True)
     original = PipelineJob(name="reference-measurements", database=database)
     with original:
         Join()(measured, assigned, label="measurements")
