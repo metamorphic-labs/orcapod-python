@@ -50,6 +50,15 @@ _PLAIN_SCALAR_TYPES: frozenset[type] = frozenset(
 )
 
 
+# The exact classes of ``Literal`` members the ``Literal`` screen accepts: builtin
+# immutable types whose hash and equality run no user code. A ``Literal`` with any
+# other member (an enum member, a subclass of one of these) is walked. Floats are left
+# out: a ``Literal`` cannot name one. Classes are compared by identity (``id``).
+_LITERAL_SCREEN_CLASS_IDS: frozenset[int] = frozenset(
+    map(id, (str, int, bool, bytes, type(None)))
+)
+
+
 class Treatment(enum.Enum):
     """Whether a classified near miss is accepted or rejected."""
 
@@ -167,7 +176,9 @@ def _literal_members(declared: object) -> frozenset[tuple[int, object]] | None:
     ``None`` when ``declared`` is not such a type. A literal member matches by exact
     type and value (``_Checker.check``), which a pair compares: ``(id(bool), True)`` is
     not ``(id(int), 1)``. A class enters by its identity, never by its equality, which a
-    metaclass can override.
+    metaclass can override. An empty set when a member's class is not in
+    ``_LITERAL_SCREEN_CLASS_IDS`` (an enum member, a ``str`` subclass): its hash could
+    run user code, so no element is screened and the container is walked.
     """
     origin = typing.get_origin(declared)
     if origin in (typing.Union, types.UnionType):
@@ -176,11 +187,14 @@ def _literal_members(declared: object) -> frozenset[tuple[int, object]] | None:
         if len(non_none) != 1 or len(non_none) == len(args):
             return None
         inner = _literal_members(non_none[0])
-        return None if inner is None else inner | {(id(type(None)), None)}
+        if not inner:
+            return inner
+        return inner | {(id(type(None)), None)}
     if origin is typing.Literal:
-        return frozenset(
-            (id(type(member)), member) for member in typing.get_args(declared)
-        )
+        members = typing.get_args(declared)
+        if not all(id(type(member)) in _LITERAL_SCREEN_CLASS_IDS for member in members):
+            return frozenset()
+        return frozenset((id(type(member)), member) for member in members)
     return None
 
 
@@ -208,6 +222,8 @@ def _screen_passes(elements: typing.Iterable[object], declared: object) -> bool:
         if members is not None:
             # Every element's exact class first, by identity: an element of another
             # class is never hashed, so no user ``__hash__`` runs.
+            if not members:  # A member's hash could run user code: walk.
+                return False
             literal_class_ids = {class_id for class_id, _ in members}
             if not all(
                 map(literal_class_ids.__contains__, map(id, map(type, elements)))

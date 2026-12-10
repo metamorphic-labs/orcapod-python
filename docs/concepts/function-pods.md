@@ -283,8 +283,11 @@ structure without including returned dictionary keys or converter messages.
     are not checked one by one. When the elements are declared a plain scalar type
     (`int`, `float`, `bool`, `str`, `bytes`, a date or time type, a NumPy scalar type,
     each optionally `| None`), their types are compared at C speed instead; for a
-    `Literal`, their types and values. A wrong element is reported exactly as in a short
-    list. A subclass of `list`, `set` or `dict` is always checked element by element. Elements of any other type in a
+    `Literal` whose values are all `str`, `int`, `bool`, `bytes` or `None`, their types
+    and values (a `Literal` of enum members is checked element by element, since their
+    hash can run your code). A wrong element is reported exactly as in a short list. A
+    subclass of `list`, `set` or `dict` is always checked element by element. Elements
+    of any other type in a
     large container, such as objects or inner lists, are left to storage. Storage
     refuses many wrong values with a less specific error, but not all: Arrow stores
     `1.5` given for an `int` field as `1`. So `[Count(count=1.5)]` declared

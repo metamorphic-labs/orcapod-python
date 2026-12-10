@@ -12,6 +12,7 @@ silently are pinned here, as documented.
 from __future__ import annotations
 
 import datetime as dt
+import enum
 import random
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -448,3 +449,35 @@ def test_the_literal_screen_never_hashes_an_element_of_another_type() -> None:
     assert len(value) == ELEMENT_CHECK_LIMIT + 1
     assert text is not None
     assert text.endswith("expected Literal['yes']")
+
+
+_ENUM_HASH_TARGET: list[Any] = []
+
+
+class _HashMutates(enum.Enum):
+    """An enum whose members' ``__hash__`` records the call and changes a list."""
+
+    A = "a"
+    B = "b"
+
+    def __hash__(self) -> int:  # pyright: ignore[reportImplicitOverride]
+        _ENUM_HASH_TARGET.append("hashed")
+        return 0
+
+
+def test_a_literal_of_non_builtin_members_is_walked_without_hashing() -> None:
+    """The ``Literal`` screen applies only to members of exact builtin types whose hash
+    runs no user code; a ``Literal`` of enum members is walked, so a member's own
+    ``__hash__`` never runs, at 11 elements as at 10."""
+    declared = list[Literal[_HashMutates.A]]
+    for size in (ELEMENT_CHECK_LIMIT, ELEMENT_CHECK_LIMIT + 1):
+        _ENUM_HASH_TARGET.clear()
+        assert _mismatch_text([_HashMutates.A] * size, declared) is None
+        assert _ENUM_HASH_TARGET == []
+        bad = [_HashMutates.B, *[_HashMutates.A] * (size - 1)]
+        assert _mismatch_text(bad, declared) == (
+            "[0] is "
+            "tests.test_core.function_pod.test_output_check_limit._HashMutates, "
+            "expected Literal[<_HashMutates.A: 'a'>]"
+        )
+        assert _ENUM_HASH_TARGET == []
