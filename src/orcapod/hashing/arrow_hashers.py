@@ -19,7 +19,10 @@ from orcapod.logical_types.identifier import LogicalTypeIdentifierError
 from orcapod.hashing.prefetch import prefetched_table
 from orcapod.hashing.visitors import SemanticHashingVisitor
 from orcapod.logical_types.canonical_form import storage_form_schema
-from orcapod.utils.arrow_utils import normalize_extension_columns
+from orcapod.utils.arrow_utils import (
+    normalize_extension_columns,
+    null_under_non_nullable,
+)
 from orcapod.types import ContentHash
 
 if TYPE_CHECKING:
@@ -256,19 +259,33 @@ class StarfixArrowHasher:
         digest = digest_schema(schema, include_metadata=include_meta)
         return ContentHash(method=ARROW_SCHEMA_HASH_LABEL, digest=digest)
 
-    def validate_table_schema(self, table: "pa.Table") -> None:
-        """Check the table's hashability by type without reading its values.
+    def validate_table_for_hashing(self, table: "pa.Table") -> None:
+        """Apply the hash path's input checks without digesting the table values.
 
-        The schema digest accepts some types the table digest rejects. Use the
-        table digest on a zero-row slice to apply its type rules, including the
-        semantic preprocessing of declared logical types.
+        Reuse preprocessing to validate values that hash through Python, including
+        logical types with handlers whose errors can only be observed by calling
+        them. The zero-row digest applies Starfix's rules for types and metadata.
+        Null counts and nested validity enforce the declared nullability.
         """
-        self._digest(
-            table.slice(0, 0),
+        processed = self._process_table_columns(table)
+        self._digest_processed_table(
+            processed.slice(0, 0),
             ordered_columns=False,
             ordered_struct_fields=False,
             orcapod_table=True,
         )
+        processed.validate()
+        for field, column in zip(processed.schema, processed.columns, strict=True):
+            if not field.nullable and column.null_count:
+                raise ValueError(
+                    f"Column {field.name!r} is declared as non-nullable but contains null values"
+                )
+            if field.type.num_fields:
+                for chunk in column.chunks:
+                    if path := null_under_non_nullable(chunk, field.type):
+                        raise ValueError(
+                            f"A non-nullable field {field.name + path!r} contains null values"
+                        )
 
     def hash_table(self, table: "pa.Table | pa.RecordBatch") -> ContentHash:
         """Hash an Arrow table (or ``RecordBatch``) that Orcapod built, using starfix.
@@ -364,18 +381,29 @@ class StarfixArrowHasher:
         if isinstance(table, pa.RecordBatch):
             table = pa.Table.from_batches([table])
 
-        processed_table = self._process_table_columns(table)
-        include_meta = includes_metadata_in_hash(processed_table.schema)
+        return self._digest_processed_table(
+            self._process_table_columns(table),
+            ordered_columns=ordered_columns,
+            ordered_struct_fields=ordered_struct_fields,
+            orcapod_table=orcapod_table,
+        )
+
+    def _digest_processed_table(
+        self,
+        table: "pa.Table",
+        *,
+        ordered_columns: bool,
+        ordered_struct_fields: bool,
+        orcapod_table: bool,
+    ) -> bytes:
+        """Apply the Starfix digest to an already preprocessed table or schema probe."""
+        include_meta = includes_metadata_in_hash(table.schema)
         if include_meta:
-            clean_schema = clean_schema_for_hashing(processed_table.schema)
-            clean_table = pa.Table.from_arrays(
-                processed_table.columns, schema=clean_schema
-            )
-        else:
-            clean_table = processed_table
+            clean_schema = clean_schema_for_hashing(table.schema)
+            table = pa.Table.from_arrays(table.columns, schema=clean_schema)
         digest = digest_orcapod_table if orcapod_table else digest_library_value
         return digest(
-            clean_table,
+            table,
             include_metadata=include_meta,
             ordered_columns=ordered_columns,
             ordered_struct_fields=ordered_struct_fields,

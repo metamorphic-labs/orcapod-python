@@ -965,9 +965,6 @@ class SourceStreamBuilder:
         tag_schema = table.select(list(tag_columns_tuple)).schema
         data_schema = table.drop(list(tag_only_tuple)).schema
         hasher = self._data_context.arrow_hasher
-        validate_table_schema: Callable[[pa.Table], None] | None = getattr(
-            hasher, "validate_table_schema", None
-        )
         try:
             schema_hash = compute_schema_hash(
                 tag_schema,
@@ -975,11 +972,11 @@ class SourceStreamBuilder:
                 self._data_context,
             )
         except ValueError as exc:
-            # Hashers with a schema-only table check can name every refused column.
-            if validate_table_schema is not None:
-                error = _unhashable_table_error(validate_table_schema, table, exc)
-                if error is not None:
-                    raise error from exc
+            error = _unhashable_table_error(
+                hasher.validate_table_for_hashing, table.slice(0, 0), exc
+            )
+            if error is not None:
+                raise error from exc
             raise
 
         # 5. A table whose hash would fetch values (ITL-1789) needs a given name.
@@ -1022,8 +1019,8 @@ class SourceStreamBuilder:
                 raise error from exc
 
         # 6. A default name uses the table hash in the requested row order. A given
-        # name needs only type checks here. Errors that depend on a row's values are
-        # reported when those values are hashed.
+        # name needs only the hash input checks. Tables whose hashing would fetch
+        # skip these checks, as they skip the table hash itself.
         table_digest: ContentHash | Callable[[], ContentHash] | None
         if source_name is None:
             if fetching:
@@ -1035,16 +1032,18 @@ class SourceStreamBuilder:
                 )
             table_digest = hash_table()
             source_name = hash_source_name(table_digest)
+        elif fetching:
+            table_digest = None
         else:
-            if validate_table_schema is not None:
-                try:
-                    validate_table_schema(table)
-                except ValueError as exc:
-                    error = _unhashable_table_error(validate_table_schema, table, exc)
-                    if error is None:
-                        raise
-                    raise error from exc
-            table_digest = None if fetching else hash_table
+            check = hasher.validate_table_for_hashing
+            try:
+                check(table)
+            except ValueError as exc:
+                error = _unhashable_table_error(check, table, exc)
+                if error is None:
+                    raise
+                raise error from exc
+            table_digest = hash_table
 
         if kind_part is None:
             raise ValueError(

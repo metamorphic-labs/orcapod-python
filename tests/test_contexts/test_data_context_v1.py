@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import json
 import shutil
+from dataclasses import replace
 from importlib import resources
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -460,6 +462,18 @@ def test_a_context_refuses_an_arrow_hasher_without_hash_schema() -> None:
         semantic_hasher=default.semantic_hasher,
     )
     assert rebuilt.arrow_hasher is default.arrow_hasher
+
+
+def test_a_context_requires_arrow_hash_input_validation() -> None:
+    default = contexts.get_default_context()
+    without_validation = SimpleNamespace(hash_schema=default.arrow_hasher.hash_schema)
+    with pytest.raises(
+        ContextValidationError, match="has no validate_table_for_hashing"
+    ):
+        replace(
+            default,
+            arrow_hasher=without_validation,  # pyright: ignore[reportArgumentType]  # invalid hasher under test
+        )
 
 
 class FixedLabelFileHasher(CustomFileHasher):

@@ -89,19 +89,6 @@ class TestSourceStreamBuilder:
         assert result.table_hash == expected
         hash_table.assert_called_once_with(table)
 
-    def test_named_result_checks_data_nullability_when_hashed(self, builder):
-        table = pa.Table.from_arrays(
-            [pa.array([None], pa.int64())],
-            schema=pa.schema([pa.field("x", pa.int64(), nullable=False)]),
-        )
-
-        result = builder.build(
-            table, source_name="named", tag_columns=[], kind_part="arrow_table_v1"
-        )
-
-        with pytest.raises(ValueError, match="cannot hash column 'x'"):
-            _ = result.table_hash
-
     def test_build_schema_hash_is_string(self, builder):
         table = pa.table({"id": pa.array([1]), "x": pa.array([10])})
         result = builder.build(table, tag_columns=["id"], kind_part="arrow_table_v1")

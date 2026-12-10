@@ -263,6 +263,10 @@ class ArrowHasherProtocol(Protocol):
         """Hash a schema: the hash of every schema that enters an identity (ITL-640)."""
         ...
 
+    def validate_table_for_hashing(self, table: "pa.Table") -> None:
+        """Apply table-hash input checks without producing a table content hash."""
+        ...
+
 
 K = TypeVar("K")
 V = TypeVar("V")
