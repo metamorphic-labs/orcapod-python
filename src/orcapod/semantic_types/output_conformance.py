@@ -196,18 +196,25 @@ def _screen_passes(elements: typing.Iterable[object], declared: object) -> bool:
     every element's type is exactly one the screen accepts, or, for a ``Literal``,
     when every element is one of its members by type and value. Element classes are
     compared by identity (``id``), as the walk does (``type(x) is ...``), never by
-    equality, which a metaclass can override. Any exception raised
-    while screening (hashing an element or its class can raise anything: a list, a
-    writable memoryview, a class with an unhashable metaclass, a user's ``__hash__``)
-    gives False, so the element walk reports the element. ``elements`` is iterated
+    equality, which a metaclass can override. A ``Literal`` screen checks every
+    element's exact class before it hashes any element, so an element of another
+    class is never hashed and no user ``__hash__`` runs. Any exception raised while
+    screening (hashing an element of a member's class can still raise: a writable
+    memoryview) gives False, so the element walk reports the element. ``elements`` is iterated
     more than once, so it must be a collection or a view.
     """
     try:
         members = _literal_members(declared)
         if members is not None:
-            class_ids = map(id, map(type, elements))
+            # Every element's exact class first, by identity: an element of another
+            # class is never hashed, so no user ``__hash__`` runs.
+            literal_class_ids = {class_id for class_id, _ in members}
+            if not all(
+                map(literal_class_ids.__contains__, map(id, map(type, elements)))
+            ):
+                return False
             # Stops at the first pair outside the domain, holding no set of pairs.
-            pairs = zip(class_ids, elements, strict=True)
+            pairs = zip(map(id, map(type, elements)), elements, strict=True)
             return all(map(members.__contains__, pairs))
         accepted = _screened_types(declared)
         return accepted is None or set(map(id, map(type, elements))) <= {

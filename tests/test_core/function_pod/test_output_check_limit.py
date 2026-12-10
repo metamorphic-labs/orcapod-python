@@ -414,8 +414,37 @@ class _CountsHashes:
 def test_the_literal_screen_stops_at_the_first_element_outside_the_domain() -> None:
     """The ``Literal`` screen stops at the first element outside the declared domain:
     an invalid large output costs one element, not work and memory over all of
-    them, before the walk reports it."""
+    them, before the walk reports it. An element of another class is refused by its
+    class, before any element is hashed."""
     _CountsHashes.hashed = 0
     elements = [_CountsHashes() for _ in range(1000)]
     assert not output_conformance._screen_passes(elements, Literal["yes"])  # pyright: ignore[reportPrivateUsage]
-    assert _CountsHashes.hashed == 1
+    assert _CountsHashes.hashed == 0
+
+
+class _MutatesOnHash:
+    """An element whose ``__hash__`` records the call and changes its list."""
+
+    def __init__(self, owner: list[Any]) -> None:
+        self.owner = owner
+        self.hashed = 0
+
+    def __hash__(self) -> int:  # pyright: ignore[reportImplicitOverride]
+        self.hashed += 1
+        self.owner.append("mutated")
+        return 0
+
+
+def test_the_literal_screen_never_hashes_an_element_of_another_type() -> None:
+    """The ``Literal`` screen checks every element's exact type before it hashes any,
+    so a returned object's ``__hash__`` never runs (the walk calls no user method)
+    and the output is refused as a short list is."""
+    value: list[Any] = ["yes"] * ELEMENT_CHECK_LIMIT
+    odd = _MutatesOnHash(value)
+    value.append(odd)
+    declared = list[Literal["yes"]]
+    text = _mismatch_text(value, declared)
+    assert odd.hashed == 0
+    assert len(value) == ELEMENT_CHECK_LIMIT + 1
+    assert text is not None
+    assert text.endswith("expected Literal['yes']")
