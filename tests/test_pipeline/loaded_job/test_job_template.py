@@ -1225,3 +1225,80 @@ def test_loaded_direct_capture_extended_before_an_import_still_refuses_a_named_s
     with pytest.raises(ValueError, match="(?s)alias.*shared.*ITL-1559.*named slot"):
         _ = loaded.add_from_template(alias)
     assert loaded.nodes == before
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_a_compile_after_a_template_import_keeps_attached_nodes(
+    tmp_path: Path, asynchronous: bool
+) -> None:
+    """A compile after an import keeps what is attached to the existing nodes.
+
+    ITL-2122: the import gives every node to later compiles as it is; those compiles
+    then attached the job's databases to every node, dropping a node's own database.
+    Both a node from before the import and one the import added keep theirs, and a
+    step recorded later takes the job's.
+    """
+    from orcapod.types import CacheMode
+
+    default = InMemoryArrowDatabase()
+    own = InMemoryArrowDatabase()
+    imported_own = InMemoryArrowDatabase()
+    job = PipelineJob("recipient", database=default, auto_compile=False)
+    with job:
+        _ = SelectDataColumns("x")(_csv(tmp_path / "a.csv", "a", 2), label="picked")
+    job.compile()
+    picked = job.nodes["picked"]
+    picked.attach_databases(own, CacheMode.LOG)
+    _ = job.add_from_template(
+        _named_template(tmp_path, _csv(tmp_path / "t.csv", "t", 7))
+    )
+    compute = job.nodes["compute"]
+    compute.attach_databases(
+        pipeline_database=imported_own, result_database=imported_own
+    )
+
+    with job:
+        _ = SelectDataColumns("x")(_csv(tmp_path / "b.csv", "b", 5), label="later")
+    job.compile()
+
+    assert job.nodes["picked"] is picked and job.nodes["compute"] is compute
+    assert picked._pipeline_database is own  # pyright: ignore[reportPrivateUsage]  # the attachment under test
+    assert picked.cache_mode == CacheMode.LOG
+    if asynchronous:
+        _ = asyncio.run(job.run_async())
+    else:
+        _ = job.run()
+    assert compute.as_table()["y"].to_pylist() == [8]
+    assert job.nodes["later"].as_table()["x"].to_pylist() == [5]
+    assert own.list_table_paths() != []
+    assert any("increment" in path for path in imported_own.list_table_paths())
+    assert not any("increment" in path for path in default.list_table_paths())
+
+
+def test_a_compile_after_a_template_import_clears_held_runs(tmp_path: Path) -> None:
+    """An ordinary compile drops the held runs of imported nodes, as of kept nodes.
+
+    CodeRabbit on #742 (145eb0b): imported nodes bypassed the kept-node cleanup,
+    so an imported function kept showing its previous rows after a compile, while
+    a kept function read empty until the next run.
+    """
+    job = PipelineJob("recipient", database=InMemoryArrowDatabase(), auto_compile=False)
+    with job:
+        _ = SelectDataColumns("x")(_csv(tmp_path / "a.csv", "a", 2), label="picked")
+    job.compile()
+    _ = job.add_from_template(
+        _named_template(tmp_path, _csv(tmp_path / "t.csv", "t", 7))
+    )
+    _ = job.run()
+    compute = job.nodes["compute"]
+    assert compute.as_table()["y"].to_pylist() == [8]
+
+    with job:
+        _ = SelectDataColumns("x")(_csv(tmp_path / "b.csv", "b", 5), label="later")
+    job.compile()
+
+    assert job.nodes["compute"] is compute
+    assert compute.as_table().num_rows == 0
+    assert job.nodes["picked"].as_table().num_rows == 0
+    _ = job.run()
+    assert compute.as_table()["y"].to_pylist() == [8]

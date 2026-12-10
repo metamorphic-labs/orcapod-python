@@ -2145,7 +2145,10 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             SourceSpecMismatchError: If a bound source now depends on a bindable slot
                 or the live inputs contain a cycle (ITL-1559).
         """
-        from orcapod.pipeline.node_run import database_write_scope
+        from orcapod.pipeline.node_run import (
+            database_write_scope,
+            refuse_interrupted_job_install,
+        )
         from orcapod.pipeline.restrictions import refuse_restriction_conflicts
         from orcapod.pipeline.source_consistency import (
             require_consistent_sources,
@@ -2156,6 +2159,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             raise self._cannot_compute_error()
         require_live_source_bindings([self])
         require_consistent_sources([(f"node {self.label!r}", self)])
+        refuse_interrupted_job_install(self)
         # A source read under two restrictions, or a caching operator over a restricted
         # source, is refused before any source is checked and before anything is
         # computed or written (ITL-1218).

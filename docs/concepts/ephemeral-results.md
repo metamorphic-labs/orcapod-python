@@ -81,6 +81,11 @@ Whatever the database, the job never saves it, and `set_ephemeral_database(None)
 while a step is ephemeral. Only the default ends with the job: a database you give lives as
 long as you keep it, and the job deletes nothing from it.
 
+`job.set_ephemeral_database` gives the database to every function node of the job. A
+database given to one node (`node.set_ephemeral_database(database)`) is that node's own: when
+later steps or an imported template give the job its ephemeral database, the node keeps its
+own, so the results it holds stay readable.
+
 What an ephemeral step still writes to the job's database:
 
 - Its **pipeline rows**: which input rows the step saw, and a mark that their results are

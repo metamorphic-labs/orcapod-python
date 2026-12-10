@@ -1166,3 +1166,68 @@ def test_a_proxy_used_ephemeral_refuses_a_later_binding_with_its_own_database(
     assert _result_tables(database) == set()
     assert job.ephemeral_database is not None
     assert len(_result_tables(job.ephemeral_database)) == 1
+
+
+# ---------------------------------------------------------------------------
+# After #742 (ITL-2122): a compile keeps the job's nodes and what is attached
+# ---------------------------------------------------------------------------
+
+
+def _doubled(x: int) -> int:
+    """Double ``x``: a function wrapped in two pod objects below."""
+    return 2 * x
+
+
+@pytest.mark.parametrize("orchestrator", list(ORCHESTRATORS))
+def test_an_ephemeral_step_recorded_again_with_another_pod_object_compiles(
+    orchestrator: str,
+) -> None:
+    """A step recorded again with another pod object rebuilds its node. The node
+    holds the job's ephemeral database, which the rebuilt node is given again, so
+    the compile goes through and the results stay in that database only."""
+    database = InMemoryArrowDatabase()
+    job = PipelineJob(name="ephemeral_switch", database=database)
+    source = _source()
+    with job:
+        function_pod(output_keys="doubled")(_doubled).pod(
+            source.select_data_columns(["x"]), label="doubled", ephemeral=True
+        )
+    default = job.ephemeral_database
+    assert default is not None
+
+    again = function_pod(output_keys="doubled")(_doubled)
+    with job:
+        again.pod(source.select_data_columns(["x"]), label="doubled", ephemeral=True)
+    rebuilt = job.nodes["doubled"]
+    assert isinstance(rebuilt, FunctionJobNode)
+    assert rebuilt.producer is again.pod
+    assert rebuilt.ephemeral_result_database is default
+    assert _run(job, orchestrator).ok
+    assert _result_tables(database) == set()
+    assert len(_result_tables(default)) == 1
+
+
+def test_a_recompile_keeps_the_ephemeral_database_attached_to_a_kept_node() -> None:
+    """New nodes take the job's ephemeral database; a kept node keeps one attached
+    to it directly, so the results it holds stay readable (as on an import)."""
+    job = PipelineJob(name="ephemeral_switch", database=InMemoryArrowDatabase())
+    source = _source()
+    with job:
+        doubled = double.pod(source, label="double")
+    kept = job.nodes["double"]
+    assert isinstance(kept, FunctionJobNode)
+    scratch = InMemoryArrowDatabase()
+    kept.set_ephemeral_database(scratch)
+
+    with job:
+        joined = Join()(doubled, source.select_data_columns(["w"]))
+        shift.pod(joined, label="shift", ephemeral=True)
+
+    default = job.ephemeral_database
+    assert isinstance(default, InMemoryArrowDatabase)
+    assert default is not scratch
+    assert job.nodes["double"] is kept
+    assert kept.ephemeral_result_database is scratch
+    added = job.nodes["shift"]
+    assert isinstance(added, FunctionJobNode)
+    assert added.ephemeral_result_database is default
