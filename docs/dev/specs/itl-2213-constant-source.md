@@ -187,7 +187,11 @@ registry of `pipeline/serialization.py` (and its saved display name). Neither
 4. Rebinding the slot to another value (same given name) recomputes every row; binding
    back to the first value serves the stored results (no function call, counted).
 5. Two equal Constants in one job: one object, the job runs. Two with different
-   values under one given name in one job: `SourceSlotNameCollisionError`.
+   values under one given name in one job: one source id, so one slot, held by two
+   objects: refused by the one-source-object rule (`InconsistentSourceError`; with
+   values of one type the two have one content hash, with another type two schemas).
+   `SourceSlotNameCollisionError` is what two kinds under one name give (a `Constant`
+   and a `DictSource` named `params`), since their source ids differ.
 6. Every refused value type (`None`, `Decimal`, `datetime`, `date`, `list`, a `str`
    subclass, an `int` subclass, `int` out of range, NaN, infinities, `-0.0`); refused
    names (`_x`, `a::b`, `""`, non-`str`); an empty Constant; a mapping with keywords.
