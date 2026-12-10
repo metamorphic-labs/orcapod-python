@@ -869,6 +869,91 @@ def _assert_input_batch_scans(
         _assert_entry_scan_groups(scans, drains)
 
 
+@pytest.mark.parametrize("orchestrator", ["sync", "async"])
+def test_a_fetching_fall_through_column_is_prefetched_before_recording(
+    stored: dict[str, Any], monkeypatch: pytest.MonkeyPatch, orchestrator: str
+) -> None:
+    """Batch the reads for output hashing when only a fall-through value is a reference."""
+    from collections.abc import Sequence
+
+    from orcapod import PipelineJob
+    from orcapod.core.nodes import function_node
+    from orcapod.core.sources import spiraldb_entries
+    from orcapod.databases import InMemoryArrowDatabase
+    from orcapod.hashing.prefetch import ExtensionLookupProtocol
+    from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
+    from orcapod.sources import DictSource
+    from orcapod.types import DataValue, NodeConfig
+
+    entries = _entries(_table(_source()), "vector")
+    source = DictSource(
+        [
+            {
+                "ref": cast(DataValue, cast(object, entry)),
+                "site": f"s{i}",
+                "x": i,
+                "w": i + 10,
+            }
+            for i, entry in enumerate(entries)
+        ],
+        tag_columns=["ref", "site"],
+        tag_only_columns=(),
+        source_id="references",
+    )
+
+    @function_pod(output_keys=["y", "v"])
+    def scalar(x: int, w: int) -> tuple[int, int]:
+        """Return two scalar values and leave the reference to fall through."""
+        return x + 1, w + 1
+
+    database = InMemoryArrowDatabase()
+    job = PipelineJob(name="referenced_tags", database=database)
+    with job:
+        scalar.pod(source, label="producer")
+    job.set_ephemeral_database(InMemoryArrowDatabase())
+    job.apply_node_config(NodeConfig(is_result_ephemeral=True))
+
+    output_keys: list[str] = []
+    prefetch = function_node.prefetched_rows
+
+    def observe_prefetch(
+        rows: Sequence[DataProtocol],
+        type_converter: ExtensionLookupProtocol,
+        semantic_hasher: SemanticHasherProtocol,
+    ) -> contextlib.AbstractContextManager[None]:
+        """Track output batches separately from input batches, then fetch normally."""
+        for row in rows:
+            if "y" in row:
+                entry = cast(object, row["ref"])
+                assert isinstance(entry, SpiralDBEntry)
+                output_keys.append(entry.key)
+        return prefetch(rows, type_converter, semantic_hasher)
+
+    monkeypatch.setattr(function_node, "prefetched_rows", observe_prefetch)
+    # With the shared cache disabled, both input and output hashing read the entries.
+    monkeypatch.setattr(spiraldb_entries, "sign_in_scope", lambda: None)
+    fake_spiral_sdk.count_log.clear()
+    _run(job, orchestrator)
+    assert Counter(output_keys) == Counter(entry.key for entry in entries)
+    sizes = [len(scan.key_ranges or ()) for scan in _entry_scans()]
+    assert sum(sizes) == 2 * len(entries)
+    if orchestrator == "sync":
+        assert sizes == [len(entries), len(entries)]
+
+    node = job.nodes["producer"]
+    hashes = {
+        tag["site"]: row.content_hash().to_prefixed_digest()
+        for tag, row in node.iter_data()
+    }
+    (path,) = [p for p in database.list_table_paths() if p[-1] == "pdb_v2"]
+    records = database.get_all_records(path)
+    assert records is not None
+    assert len(hashes) == records.num_rows == len(entries)
+    assert {
+        row["site"]: row[constants.OUTPUT_DATA_HASH_COL] for row in records.to_pylist()
+    } == hashes
+
+
 @pytest.mark.parametrize(
     "batched", [False, True], ids=["single-scan", "batch-prefetch"]
 )

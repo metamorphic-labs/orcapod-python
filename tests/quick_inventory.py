@@ -91,10 +91,16 @@ QUICK_FILES = frozenset(
 
 # Per-file selections where importing the file is cheap but the whole matrix is large.
 QUICK_FUNCTIONS = {
+    "tests/test_core/sources/test_spiraldb_table_source_encoded.py": frozenset(
+        {"test_a_fetching_fall_through_column_is_prefetched_before_recording"}
+    ),
     "tests/test_databases/test_delta_table_database_s3.py": frozenset(
         {
             "test_s3_flush_and_read",
         }
+    ),
+    "tests/test_pipeline/test_row_ids_stored.py": frozenset(
+        {"test_a_fall_through_placeholder_finds_the_stored_downstream_result"}
     ),
 }
 

@@ -312,7 +312,7 @@ needs a turn to pass a row on)."""
 
 
 class _DeferredRecord(NamedTuple):
-    """A pipeline record waiting for its result's hash (``FunctionJobNode._record_result``)."""
+    """A pipeline record waiting for its emitted result's hash."""
 
     output_data: DataProtocol
     record: Callable[..., None]
@@ -4013,36 +4013,57 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             self._deferred_records = None
         return failed
 
-    def _record_result(
+    def _record_cached_result(
         self,
-        output_data: DataProtocol,
-        record: Callable[..., None],
-    ) -> None:
-        """Record a result's pipeline row: now, or, while a sync run holds a batch
-        whose outputs fetch, once the batch's outputs are fetched together: ``finish``
-        inside ``_execute_fetching_outputs`` records the held rows and empties the
-        list.
+        tag: TagProtocol,
+        input_data: DataProtocol,
+        instance_id: bytes,
+        stored_result: DataProtocol,
+        *,
+        is_ephemeral: bool,
+        run_id: str | None = None,
+    ) -> DataProtocol:
+        """Restore fall-through columns and record the emitted row's hash.
 
-        Args:
-            output_data: The result, as hashed into the row (before fall-through).
-            record: ``_add_pipeline_record`` with every argument but
-                ``output_data_hash``.
+        The stored function output supplies the result ID and computed flag.
+        A sync run that batches output hashing queues the record until its batch is ready.
         """
-        if self._deferred_records is None:
-            record(output_data_hash=output_data.content_hash())
-        else:
-            self._deferred_records.append(_DeferredRecord(output_data, record))
+        emitted = cast(
+            DataProtocol,
+            with_fall_through(self._function_pod, input_data, stored_result),
+        )
+        if self._pipeline_database is not None:
+            record = functools.partial(
+                self._add_pipeline_record,
+                tag,
+                input_data,
+                instance_id,
+                data_record_id=stored_result.datagram_uuid,
+                computed=bool(
+                    stored_result.get_meta_value(
+                        CachedFunctionPod.RESULT_COMPUTED_FLAG, False
+                    )
+                ),
+                is_ephemeral=is_ephemeral,
+                run_id=run_id,
+            )
+            if self._deferred_records is None:
+                record(output_data_hash=emitted.content_hash())
+            else:
+                self._deferred_records.append(_DeferredRecord(emitted, record))
+        return emitted
 
     def _outputs_fetch(self) -> bool:
-        """Whether hashing this node's results fetches what an output's values name (a
-        SpiralDB entry), from the function's declared outputs (``prefetched_columns``);
-        no graph is walked. A loaded node with no function computes nothing."""
+        """Whether hashing the emitted rows needs to fetch values they reference."""
         if self._function_pod is None:
             return False
         converter = self.data_context.type_converter
-        schema = converter.python_schema_to_arrow_schema(
-            self._function_pod.data_function.output_data_schema
-        )
+        output_schema = self._function_pod.data_function.output_data_schema
+        if fall_through_tags(self._function_pod):
+            output_schema = result_data_schema(
+                self._function_pod, self._input_stream.output_schema()[1]
+            )
+        schema = converter.python_schema_to_arrow_schema(output_schema)
         return bool(
             prefetched_columns(schema, converter, self.data_context.semantic_hasher)
         )
@@ -4100,6 +4121,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         self._preflight_pipeline_write_schema()
         ephemeral_result = bool(self._node_config.is_result_ephemeral)
         records_before = len(self._deferred_records or ())
+        from_persistent = False
 
         if ephemeral_result:
             if self._ephemeral_cached_pod is None:
@@ -4126,26 +4148,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         logger=logger,
                         run_id=run_id,
                     )
-            if output_data is not None:
-                result_computed = bool(
-                    output_data.get_meta_value(
-                        self._ephemeral_cached_pod.RESULT_COMPUTED_FLAG, False
-                    )
-                )
-                if self._pipeline_database is not None:
-                    self._record_result(
-                        output_data,
-                        functools.partial(
-                            self._add_pipeline_record,
-                            tag,
-                            data,
-                            instance_id,
-                            data_record_id=output_data.datagram_uuid,
-                            computed=result_computed,
-                            is_ephemeral=not from_persistent,
-                            run_id=run_id,
-                        ),
-                    )
         elif self._cached_function_pod is not None:
             with self._invocation_write_database():
                 tag_out, output_data = self._cached_function_pod._process_data(  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
@@ -4155,24 +4157,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     else projected_input,
                     logger=logger,
                     run_id=run_id,
-                )
-            if output_data is not None:
-                result_computed = bool(
-                    output_data.get_meta_value(
-                        self._cached_function_pod.RESULT_COMPUTED_FLAG, False
-                    )
-                )
-                self._record_result(
-                    output_data,
-                    functools.partial(
-                        self._add_pipeline_record,
-                        tag,
-                        data,
-                        instance_id,
-                        data_record_id=output_data.datagram_uuid,
-                        computed=result_computed,
-                        run_id=run_id,
-                    ),
                 )
         else:
             with self._invocation_write_database():
@@ -4184,10 +4168,17 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 )
                 tag_out, output_data = process(tag, data, logger=logger, run_id=run_id)
 
-        if ephemeral_result or self._cached_function_pod is not None:
-            # The stored result is the function's; the row's data-tag columns fall
-            # through onto it, as the pod does (ITL-1023).
-            output_data = with_fall_through(self._function_pod, data, output_data)
+        if output_data is not None and (
+            ephemeral_result or self._cached_function_pod is not None
+        ):
+            output_data = self._record_cached_result(
+                tag,
+                data,
+                instance_id,
+                output_data,
+                is_ephemeral=ephemeral_result and not from_persistent,
+                run_id=run_id,
+            )
 
         if len(self._deferred_records or ()) == records_before:
             self._cache_output_data(instance_id, tag_out, output_data)
@@ -4271,6 +4262,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         self._preflight_pipeline_write_schema()
         ephemeral_result = bool(self._node_config.is_result_ephemeral)
+        from_persistent = False
 
         if ephemeral_result:
             if self._ephemeral_cached_pod is None:
@@ -4293,22 +4285,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     ) = await self._ephemeral_cached_pod._async_process_data(  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
                         tag, projected, logger=logger
                     )
-            if output_data is not None:
-                result_computed = bool(
-                    output_data.get_meta_value(
-                        self._ephemeral_cached_pod.RESULT_COMPUTED_FLAG, False
-                    )
-                )
-                if self._pipeline_database is not None:
-                    self._add_pipeline_record(
-                        tag,
-                        data,
-                        instance_id,
-                        data_record_id=output_data.datagram_uuid,
-                        computed=result_computed,
-                        is_ephemeral=not from_persistent,
-                        output_data_hash=output_data.content_hash(),
-                    )
         elif self._cached_function_pod is not None:
             with self._invocation_write_database():
                 (
@@ -4316,20 +4292,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     output_data,
                 ) = await self._cached_function_pod._async_process_data(  # pyright: ignore[reportPrivateUsage]  # delegated work in the same execution
                     tag, function_input(self._function_pod, data), logger=logger
-                )
-            if output_data is not None:
-                result_computed = bool(
-                    output_data.get_meta_value(
-                        self._cached_function_pod.RESULT_COMPUTED_FLAG, False
-                    )
-                )
-                self._add_pipeline_record(
-                    tag,
-                    data,
-                    instance_id,
-                    data_record_id=output_data.datagram_uuid,
-                    computed=result_computed,
-                    output_data_hash=output_data.content_hash(),
                 )
         else:
             with self._invocation_write_database():
@@ -4343,15 +4305,18 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     tag, data, logger=logger, run_id=None
                 )
 
-        if ephemeral_result or self._cached_function_pod is not None:
-            # The stored result is the function's; the row's data-tag columns fall
-            # through onto it, as the pod does (ITL-1023).
-            output_data = with_fall_through(self._function_pod, data, output_data)
+        if output_data is not None and (
+            ephemeral_result or self._cached_function_pod is not None
+        ):
+            output_data = self._record_cached_result(
+                tag,
+                data,
+                instance_id,
+                output_data,
+                is_ephemeral=ephemeral_result and not from_persistent,
+            )
 
-        # Store by instance id (the same for every result of one instance) and invalidate caches
-        self._cached_output_datas[instance_id] = (tag_out, output_data)
-        self._cached_output_table = None
-        self._cached_content_hash_column = None
+        self._cache_output_data(instance_id, tag_out, output_data)
 
         return tag_out, output_data
 
@@ -6142,19 +6107,54 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 outputs_fetch = self._outputs_fetch()
                 # Keep fetched hash outcomes with the node's pending rows. The
                 # record task's prefetch can close before node cleanup runs.
-                result_hashes: dict[bytes, ContentHash | Exception] = {}
+                prepared_results: dict[
+                    bytes, tuple[DataProtocol, ContentHash] | Exception
+                ] = {}
                 retained_hashes = RetainedOutputHashes()
 
-                def take_result_hash(
-                    key: bytes, output_data: DataProtocol
-                ) -> ContentHash:
-                    """Consume a saved outcome, or hash a result that was never prefetched."""
-                    outcome = result_hashes.pop(key, None)
+                def restore_output(
+                    input_data: DataProtocol, stored: DataProtocol
+                ) -> DataProtocol:
+                    """Restore the fall-through columns from the correlated input."""
+                    return cast(
+                        DataProtocol,
+                        with_fall_through(self._function_pod, input_data, stored),
+                    )
+
+                def take_result(
+                    key: bytes, input_data: DataProtocol, stored: DataProtocol
+                ) -> tuple[DataProtocol, ContentHash]:
+                    """Take a prepared result, or restore and hash a single row."""
+                    outcome = prepared_results.pop(key, None)
                     if isinstance(outcome, Exception):
                         raise outcome
                     if outcome is not None:
                         return outcome
-                    return output_data.content_hash()
+                    emitted = restore_output(input_data, stored)
+                    return emitted, emitted.content_hash()
+
+                def restore_unhashed(
+                    pending: Iterable[tuple[bytes, DataProtocol]],
+                ) -> dict[bytes, DataProtocol]:
+                    """Restore rows before prefetching the values their hashes need."""
+                    unhashed: dict[bytes, DataProtocol] = {}
+                    for key, stored in pending:
+                        if key not in prepared_results:
+                            try:
+                                unhashed[key] = restore_output(
+                                    input_store[key][1], stored
+                                )
+                            except Exception as exc:
+                                prepared_results[key] = exc
+                    return unhashed
+
+                def hash_restored(unhashed: dict[bytes, DataProtocol]) -> None:
+                    """Save each hash or error before writing records in row order."""
+                    for key, emitted in unhashed.items():
+                        try:
+                            prepared_results[key] = emitted, emitted.content_hash()
+                        except Exception as exc:
+                            prepared_results[key] = exc
 
                 def write_result_record(
                     key: bytes,
@@ -6198,30 +6198,32 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         for key, (out, _) in held_ends.items()
                         if key in input_store
                     ]
-                    unhashed = [out for key, out in pending if key not in result_hashes]
-                    with (
-                        keep_run_error(error, "Recovering held records"),
-                        _recovery_output_hashes(
-                            retained_hashes, unhashed, self.data_context, error
-                        ),
-                    ):
-                        for key, out in pending:
-                            original_tag, inp, instance = input_store.pop(key)
-                            with keep_run_error(
-                                error, "Recording a held row after failure"
-                            ):
-                                try:
-                                    output_hash = take_result_hash(key, out)
-                                except SpiralDBEntryMissingError:
-                                    continue
-                                write_result_record(
-                                    key,
-                                    original_tag,
-                                    inp,
-                                    instance,
-                                    out,
-                                    output_hash,
-                                )
+                    with keep_run_error(error, "Recovering held records"):
+                        unhashed = restore_unhashed(pending)
+                        with _recovery_output_hashes(
+                            retained_hashes,
+                            list(unhashed.values()),
+                            self.data_context,
+                            error,
+                        ):
+                            hash_restored(unhashed)
+                            for key, out in pending:
+                                original_tag, inp, instance = input_store.pop(key)
+                                with keep_run_error(
+                                    error, "Recording a held row after failure"
+                                ):
+                                    try:
+                                        _, output_hash = take_result(key, inp, out)
+                                    except SpiralDBEntryMissingError:
+                                        continue
+                                    write_result_record(
+                                        key,
+                                        original_tag,
+                                        inp,
+                                        instance,
+                                        out,
+                                        output_hash,
+                                    )
 
                 batch_observer = (
                     _BatchObserver(ctx_obs, recover_pending) if outputs_fetch else None
@@ -6452,7 +6454,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     held_end = held_ends.pop(correlation_key, None)
                     report = correlated_reports.pop(correlation_key, None)
                     try:
-                        output_hash = take_result_hash(correlation_key, output_data)
+                        emitted, output_hash = take_result(
+                            correlation_key, input_data, output_data
+                        )
                     except Exception as exc:
                         # A result that names a missing entry: a failed row under
                         # the row failure policy, as on the sync path; any other
@@ -6486,27 +6490,20 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         output_data,
                         output_hash,
                     )
-                    # The row's data-tag columns fall through onto the stored
-                    # result, as on the sync path (ITL-1023).
-                    # Not None: the result channel carries only results.
-                    output_data = cast(
-                        DataProtocol,
-                        with_fall_through(self._function_pod, input_data, output_data),
-                    )
                     # Update in-memory cache so iter_data() sees the result.
                     clean_tag = output_tag.drop_meta_columns(
                         _TAG_NODE_INPUT_REF, ignore_missing=True
                     )
                     self._cached_output_datas[instance_id] = (
                         clean_tag,
-                        output_data,
+                        emitted,
                     )
                     self._cached_output_table = None
                     self._cached_content_hash_column = None
                     # Commits every commit_every_rows rows inside a job (ITL-919);
                     # no await in between, so no other row interleaves.
                     self._row_processed()
-                    await output.send((clean_tag, output_data))
+                    await output.send((clean_tag, emitted))
                     # Recorded once the output took the row (see route_inputs).
                     run_entry_ids.append(instance_id)
 
@@ -6522,24 +6519,19 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         batch = await _with_waiting_rows(
                             result_channel.reader, (output_tag, output_data)
                         )
+                        unhashed = restore_unhashed(
+                            (cast(bytes, tag.get_meta_value(_TAG_NODE_INPUT_REF)), data)
+                            for tag, data in batch
+                        )
                         with (
                             retained_hashes.active(),
                             prefetched_rows(
-                                [data for _, data in batch],
+                                list(unhashed.values()),
                                 self.data_context.type_converter,
                                 self.data_context.semantic_hasher,
                             ),
                         ):
-                            # Save the whole batch before any record write or observer
-                            # can fail. Report hash errors in the original row order.
-                            for batch_tag, batch_data in batch:
-                                key = cast(
-                                    bytes, batch_tag.get_meta_value(_TAG_NODE_INPUT_REF)
-                                )
-                                try:
-                                    result_hashes[key] = batch_data.content_hash()
-                                except Exception as exc:
-                                    result_hashes[key] = exc
+                            hash_restored(unhashed)
                         for batch_tag, batch_data in batch:
                             await record_one(batch_tag, batch_data)
                         retained_hashes.clear()
