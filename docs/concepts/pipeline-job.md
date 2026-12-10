@@ -845,6 +845,10 @@ publish the same saved job under another name. The loaded job keeps its
 original pipeline name. Publish a changed job under the same repository name
 to create the next version. If the job's saved document matches the latest
 publication's, `publish` returns that publication with its original metadata.
+Each publication stores a document hash (`pipeline_document_v1`) beside its job
+hash, so this comparison reads no saved job. The document hash covers the saved
+job except the Orcapod package versions, the run's `run_id`, `status`,
+`unbound_sources` and `expected_rows`, and the order of the blueprint edges.
 Use `list_versions(name)` for the history and `load(name, ver=...)` for a
 specific version. Omitting `ver` loads the latest version.
 A change confined to the run ID, status, unbound-source list, or advisory row
@@ -855,7 +859,7 @@ document, such as a node label or a database binding, creates a new version.
 A publication's job hash (`pipeline_identity_v1`) says what the pipeline
 computes from which sources. The database bindings (the job database and the
 result database) are not part of it: they are compared for deduplication,
-through the saved document, so publishing the same pipeline with other database
+through the document hash, so publishing the same pipeline with other database
 bindings creates a new version with the same job hash. The job hash is built
 from the identity chains of the job's leaf nodes, the nodes no other node
 reads: each leaf's content hash, pipeline hash and node hash, in no order.
@@ -875,7 +879,7 @@ When the backend cannot report an identity, the default is `None`.
 Publish to each repository name from one writer at a time. If two writers
 choose the same version, `publish` checks the committed row whether the
 duplicate is detected during the add or at commit. A matching job hash and
-saved document return the stored publication with its original metadata,
+document hash return the stored publication with its original metadata,
 including when the saved run IDs differ. Anything else raises
 `PipelinePublicationConflictError`. The losing writer can publish again
 against the current version.

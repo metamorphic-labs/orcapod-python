@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import logging
 from collections.abc import Callable
 from typing import Any
 from unittest.mock import patch
@@ -19,7 +21,10 @@ from orcapod import (
 )
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.databases import InMemoryArrowDatabase
-from orcapod.pipeline.repository import PIPELINE_IDENTITY_HASH_LABEL
+from orcapod.pipeline.repository import (
+    PIPELINE_DOCUMENT_HASH_LABEL,
+    PIPELINE_IDENTITY_HASH_LABEL,
+)
 from orcapod.sources import ArrowTableSource, DictSource
 from orcapod.types import ContentHash, Schema
 
@@ -281,3 +286,69 @@ def test_a_race_winner_of_one_identity_and_another_document_is_a_conflict() -> N
     assert loser.list_versions("daily") == won
     second = loser.publish(losing)
     assert (second.version, second.job_hash) == (2, won[0].job_hash)
+
+
+def _stored_hashes(store: InMemoryArrowDatabase) -> list[tuple[int, str, str]]:
+    """Read each stored publication's version, job hash and document hash."""
+    table = store.get_all_records(("_pipeline_repository", "prdb_v2"))
+    assert table is not None
+    rows = table.select(["version", "job_hash", "document_hash"]).to_pylist()
+    return sorted(
+        (row["version"], row["job_hash"], row["document_hash"]) for row in rows
+    )
+
+
+def test_a_relabel_or_database_binding_changes_the_document_hash_only() -> None:
+    store = InMemoryArrowDatabase()
+    repository = PipelineRepository(store)
+    _ = repository.publish(_job(lambda: add.pod(_source(), label="total")))
+    _ = repository.publish(_job(lambda: add.pod(_source(), label="sum")))
+    elsewhere = PipelineJob(name="daily", database=InMemoryArrowDatabase().at("x"))
+    with elsewhere:
+        _ = add.pod(_source(), label="sum")
+    _ = repository.publish(elsewhere)
+    stored = _stored_hashes(store)
+    assert [version for version, _, _ in stored] == [1, 2, 3]
+    assert len({job_hash for _, job_hash, _ in stored}) == 1
+    assert len({document for _, _, document in stored}) == 3
+    assert all(
+        document.startswith(f"{PIPELINE_DOCUMENT_HASH_LABEL}:")
+        for _, _, document in stored
+    )
+
+
+def test_the_document_hash_ignores_versions_run_fields_and_edge_order() -> None:
+    """The comparable document leaves out exactly the advisory fields."""
+    job = _job(lambda: add.pod(_source(), label="total"))
+    store = InMemoryArrowDatabase()
+    repository = PipelineRepository(store)
+    first = repository.publish(job)
+    document = json.loads(job._saved_text())  # pyright: ignore[reportPrivateUsage]
+    document["orcapod_version"] = "0.0.0"
+    document["pipeline"]["orcapod_version"] = "0.0.0"
+    document["pipeline"]["edges"] = list(reversed(document["pipeline"]["edges"]))
+    document["run"].update(
+        run_id="another", status="pending", unbound_sources=[], expected_rows={}
+    )
+    with patch.object(job, "_saved_text", return_value=json.dumps(document)):
+        assert repository.publish(job) == first
+    document["run"]["node_job_content_hashes"] = {}
+    with patch.object(job, "_saved_text", return_value=json.dumps(document)):
+        second = repository.publish(job)
+    assert (second.version, second.job_hash) == (2, first.job_hash)
+
+
+def test_a_repository_table_of_the_earlier_layout_is_reported_not_read(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = InMemoryArrowDatabase()
+    old = pa.table({"__record_id": [b"old"], "pipeline_name": ['["daily"]']})
+    store.add_records(("_pipeline_repository", "prdb_v1"), old, "__record_id")
+    store.flush()
+    repository = PipelineRepository(store)
+    with caplog.at_level(logging.WARNING):
+        assert repository.list_pipelines() == []
+        assert repository.list_versions("daily") == []
+    reports = [r for r in caplog.records if "prdb_v1" in r.getMessage()]
+    assert len(reports) == 1
+    assert repository.publish(_job(lambda: add.pod(_source()))).version == 1

@@ -172,7 +172,7 @@ def test_publish_list_and_load_from_a_fresh_repository(
     assert _totals(reader.load(second.name, database=results)) == [21, 22]
 
     update.save(saved_path)
-    stored = reader_store.get_all_records(("_pipeline_repository", "prdb_v1"))
+    stored = reader_store.get_all_records(("_pipeline_repository", "prdb_v2"))
     assert stored is not None
     latest_text = stored.filter(stored["version"].to_numpy() == 2)["saved_job"][0]
     assert (
@@ -494,7 +494,7 @@ def test_publish_under_multiple_names_preserves_job_name_and_saved_text(
         assert isinstance(loaded, PipelineJob)
         assert loaded.name == job.name
         assert _totals(loaded) == [11, 12]
-    stored = store.get_all_records(("_pipeline_repository", "prdb_v1"))
+    stored = store.get_all_records(("_pipeline_repository", "prdb_v2"))
     assert stored is not None
     assert stored["saved_job"].to_pylist() == [path.read_text()] * 4
 
@@ -1272,17 +1272,17 @@ def test_retry_retirement_tolerates_map_changes_during_sweep(
     """Mutate retry state after the sweep starts comparing committed hashes."""
     repository = PipelineRepository(InMemoryArrowDatabase())
     name = ("daily",)
-    obsolete = (name, "refused", b"refused document")
-    unrelated = (("weekly",), "other", b"other document")
+    obsolete = (name, "refused", "refused document")
+    unrelated = (("weekly",), "other", "other document")
     repository._refused_versions[obsolete] = 1
 
-    def read_committed_hash(version: int) -> tuple[str, bytes | None]:
+    def read_committed_hash(version: int) -> tuple[str, str]:
         assert version == 1
         if remove_obsolete:
             del repository._refused_versions[obsolete]
         else:
             repository._refused_versions[unrelated] = 1
-        return ("winner", None)
+        return ("winner", "winner document")
 
     committed_hashes = MagicMock(spec=dict)
     committed_hashes.__contains__.return_value = True
@@ -1457,9 +1457,9 @@ def test_exact_spiral_load_filters_by_record_key(tmp_path: Path) -> None:
                 reason="ITL-1968: SQL payload predicates",
             ),
         )
-        # A repeat reads the latest saved document to compare it (ITL-2168).
-        for operation in ("load", "publish", "repeat")
-    ],
+        for operation in ("load", "publish")
+    ]
+    + ["repeat"],
 )
 def test_sql_saved_text_reads_use_record_key(tmp_path: Path, operation: str) -> None:
     results = InMemoryArrowDatabase()
@@ -1492,8 +1492,12 @@ def test_sql_saved_text_reads_use_record_key(tmp_path: Path, operation: str) -> 
             if query.startswith("SELECT")
             and ("SELECT *" in query or '"saved_job"' in query)
         ]
-        assert payload_reads
-        assert all(" WHERE " in query and params for query, params in payload_reads)
+        if operation == "repeat":
+            # The document hash is stored with the metadata (ITL-2168).
+            assert not payload_reads
+        else:
+            assert payload_reads
+            assert all(" WHERE " in query and params for query, params in payload_reads)
 
 
 @pytest.mark.xfail(
