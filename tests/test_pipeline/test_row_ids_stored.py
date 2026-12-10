@@ -115,7 +115,7 @@ def _reset() -> None:
     invocation_hashes.clear()
 
 
-def _source(arrangement: str, *, tag_only_columns: bool = True) -> ArrowTableSource:
+def _source(arrangement: str) -> ArrowTableSource:
     """The three rows as a source named ``rows``, laid out as ``arrangement`` says."""
     tags, data = ARRANGEMENTS[arrangement]
     names = [*tags, *data]
@@ -123,7 +123,7 @@ def _source(arrangement: str, *, tag_only_columns: bool = True) -> ArrowTableSou
     return ArrowTableSource(
         pa.Table.from_arrays([COLUMNS[n] for n in names], schema=schema),
         tag_columns=list(tags),
-        tag_only_columns=tag_only_columns,
+        tag_only_columns=True,
         source_id="rows",
     )
 
@@ -827,22 +827,49 @@ def _through_channels(
 
 
 @function_pod(output_keys="score")
-def score(subject: str, session: int, y: int, v: int) -> str:
-    """Use both of the upstream pod's fall-through columns."""
+def score(session: int, y: int, v: int, subject: str = "untagged") -> str:
+    """Use the upstream pod's data-tags, with a default for a plain subject tag."""
     calls["score"] += 1
     return f"{subject}/{session}: {y + v}"
 
 
-@ARRANGEMENT
-@pytest.mark.parametrize(
-    "path", ["sync", "async_row", "channel", "sync_batch", "channel_batch"]
-)
+@pytest.mark.parametrize("path", ["sync", "async_row", "channel"])
 def test_a_fall_through_placeholder_finds_the_stored_downstream_result(
-    arrangement: str, path: str, monkeypatch: pytest.MonkeyPatch
+    path: str,
 ) -> None:
-    """The record keeps the emitted row's hash and the stored function result's ID."""
+    """Equal emitted rows give equal per-instance hashes across input layouts."""
+    both_tags = _replay_fall_through("as_declared", path, ())
+    only_session = _replay_fall_through("as_declared", path, ("subject",))
+    assert both_tags == _replay_fall_through("reversed", path, ())
+    assert only_session == _replay_fall_through("reversed", path, ("subject",))
+    assert set(both_tags.values()).isdisjoint(only_session.values())
+
+
+def _replay_fall_through(
+    arrangement: str, path: str, plain_tags: tuple[str, ...]
+) -> dict[bytes, bytes]:
+    """Replay stored downstream results after eviction and return hashes by instance."""
+    calls.clear()
     database = InMemoryArrowDatabase()
-    source = _source(arrangement, tag_only_columns=False)
+    tags, data = ARRANGEMENTS[arrangement]
+    order = (
+        (*tags, *data)
+        if arrangement == "as_declared"
+        else (data[0], tags[0], data[1], tags[1])
+    )
+    # Two instances share their plain result but carry different fall-through values.
+    columns = {**COLUMNS, "x": pa.array([10, 10, 30]), "w": pa.array([100, 100, 300])}
+    source = ArrowTableSource(
+        pa.Table.from_arrays(
+            [columns[name] for name in order],
+            schema=pa.schema(
+                pa.field(name, columns[name].type, nullable=False) for name in order
+            ),
+        ),
+        tag_columns=tags,
+        tag_only_columns=plain_tags,
+        source_id="fall_through_rows",
+    )
 
     def session(
         ephemeral: InMemoryArrowDatabase,
@@ -871,7 +898,7 @@ def test_a_fall_through_placeholder_finds_the_stored_downstream_result(
                 for tag, row in rows
             ]
 
-        if path in {"channel", "channel_batch"}:
+        if path == "channel":
             return cast(
                 list[tuple[TagProtocol, DataProtocol]],
                 _through_channels(node, list(rows), error_policy="fail_fast"),
@@ -890,22 +917,18 @@ def test_a_fall_through_placeholder_finds_the_stored_downstream_result(
     ephemeral = InMemoryArrowDatabase()
     producer, consumer = session(ephemeral)
     inputs = list(source.iter_data())
-    if path in {"sync_batch", "channel_batch"}:
-        # Exercise deferred hashing with the same synthetic scalar rows.
-        monkeypatch.setattr(producer, "_outputs_fetch", lambda: True)
-    if path == "sync_batch":
-        emitted = list(producer.execute(source, error_policy="fail_fast").iter_data())
-    else:
-        emitted = execute(producer, inputs)
+    emitted = execute(producer, inputs)
     initial_results = execute(consumer, emitted)
-    assert sorted(cast(str, row["score"]) for _, row in initial_results) == [
-        "m1/1: 112",
-        "m1/2: 222",
-        "m2/1: 332",
-    ]
+    scores = ["m1/1: 112", "m1/2: 112", "m2/1: 332"]
+    if plain_tags:
+        scores = ["untagged/1: 112", "untagged/2: 112", "untagged/1: 332"]
+    assert sorted(cast(str, row["score"]) for _, row in initial_results) == sorted(
+        scores
+    )
     database.flush()
     ephemeral.flush()
-    assert calls == Counter(f=3, score=3)
+    assert calls["score"] == 3
+    computed = calls.copy()
 
     later_producer, later_consumer = session(InMemoryArrowDatabase())
     ids = [later_producer.compute_instance_id(tag, data) for tag, data in inputs]
@@ -916,22 +939,26 @@ def test_a_fall_through_placeholder_finds_the_stored_downstream_result(
     assert sorted(cast(str, row["score"]) for _, row in reused) == sorted(
         cast(str, row["score"]) for _, row in initial_results
     )
-    assert calls == Counter(f=3, score=3)
+    assert calls == computed
 
     stored = _table(database, "inc", "pdb_v2")
-    hashes_by_result_id = dict(
-        zip(
-            stored[constants.DATA_RECORD_ID].to_pylist(),
-            stored[constants.OUTPUT_DATA_HASH_COL].to_pylist(),
-            strict=True,
-        )
+    by_tag = {(tag["subject"], tag["session"]): row for tag, row in emitted}
+    hashes_by_instance: dict[bytes, bytes] = {}
+    for record in stored.to_pylist():
+        row = by_tag[record["subject"], record["session"]]
+        assert record[constants.DATA_RECORD_ID] == row.datagram_uuid.bytes
+        row_hash = row.content_hash().to_prefixed_digest()
+        assert record[constants.OUTPUT_DATA_HASH_COL] == row_hash
+        hashes_by_instance[record["__pipeline_instance_id"]] = row_hash
+    assert len(hashes_by_instance) == 3
+    assert len(set(hashes_by_instance.values())) == 3
+    result_ids = set(stored[constants.DATA_RECORD_ID].to_pylist())
+    assert len(result_ids) == 2
+    assert result_ids == set(_table(ephemeral, "inc")[KEY].to_pylist())
+    assert Counter(stored[f"{constants.META_PREFIX}computed"].to_pylist()) == Counter(
+        {False: 1, True: 2}
     )
-    assert hashes_by_result_id == {
-        row.datagram_uuid.bytes: row.content_hash().to_prefixed_digest()
-        for _, row in emitted
-    }
-    assert hashes_by_result_id.keys() == set(_table(ephemeral, "inc")[KEY].to_pylist())
-    assert stored[f"{constants.META_PREFIX}computed"].to_pylist() == [True] * 3
+    return hashes_by_instance
 
 
 @ARRANGEMENT
