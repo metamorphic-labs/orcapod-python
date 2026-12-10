@@ -264,7 +264,12 @@ class ArrowHasherProtocol(Protocol):
         ...
 
     def validate_table_for_hashing(self, table: "pa.Table") -> None:
-        """Apply table-hash input checks without producing a table content hash."""
+        """Check input for ``hash_table`` without computing its table content hash.
+
+        Accept and refuse exactly the same tables as this hasher's ``hash_table``.
+        An implementation that changes the accepted inputs of ``hash_table`` must
+        apply the same changes here so named sources enforce those rules at construction.
+        """
         ...
 
 

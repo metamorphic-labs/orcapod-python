@@ -266,6 +266,9 @@ class StarfixArrowHasher:
         logical types with handlers whose errors can only be observed by calling
         them. The zero-row digest applies Starfix's rules for types and metadata.
         Null counts and nested validity enforce the declared nullability.
+
+        Subclasses that change which inputs ``hash_table`` accepts must also override
+        this method and enforce the same acceptance and refusal rules.
         """
         processed = self._process_table_columns(table)
         self._digest_processed_table(
@@ -296,6 +299,9 @@ class StarfixArrowHasher:
         every NaN as the ordinary NaN (``starfix_digest.digest_orcapod_table``). A
         library value inside a cell keeps its own strict value digest, which replaces
         the cell before the table is hashed.
+
+        Subclasses that change input acceptance must apply the same rules in
+        ``validate_table_for_hashing``.
         """
         return ContentHash(
             method=self._hasher_id,

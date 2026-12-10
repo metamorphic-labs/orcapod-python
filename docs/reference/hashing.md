@@ -1242,6 +1242,10 @@ run their value handlers so conversion and handler errors surface at constructio
 whose hash would fetch entry references keeps its existing path and skips table-hash
 validation. Such a table requires a name.
 
+Custom Arrow hashers must implement `validate_table_for_hashing(table)` with the same
+input acceptance rules as `hash_table(table)`. A `StarfixArrowHasher` subclass that
+changes which inputs `hash_table` accepts must override the validation method as well.
+
 ---
 
 ### Site 5 — Per-row `record_id` (system tag value)

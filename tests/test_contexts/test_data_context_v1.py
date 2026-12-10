@@ -19,17 +19,20 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pyarrow as pa
 import pytest
 
 import orcapod
 from orcapod import contexts
 from orcapod.contexts.core import ContextValidationError
 from orcapod.contexts.registry import JSONDataContextRegistry
+from orcapod.hashing.arrow_hashers import StarfixArrowHasher
 from orcapod.hashing.directory_hashers import DIRECTORY_HASH_LABEL
 from orcapod.hashing.semantic_hashing.type_handler_registry import (
     PythonTypeHandlerRegistry,
 )
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
+from orcapod.sources import ArrowTableSource
 from orcapod.types import ContentHash, PathLike
 from tests.test_hashing.golden import store
 from tests.test_hashing.golden.generate_golden_hashes import main
@@ -466,13 +469,79 @@ def test_a_context_refuses_an_arrow_hasher_without_hash_schema() -> None:
 
 def test_a_context_requires_arrow_hash_input_validation() -> None:
     default = contexts.get_default_context()
-    without_validation = SimpleNamespace(hash_schema=default.arrow_hasher.hash_schema)
+    hasher = default.arrow_hasher
+    without_validation = SimpleNamespace(
+        hasher_id=hasher.hasher_id,
+        hash_schema=hasher.hash_schema,
+        hash_table=hasher.hash_table,
+        hash_table_ordered=hasher.hash_table_ordered,
+        hash_table_strict=hasher.hash_table_strict,
+    )
+    assert isinstance(
+        without_validation.hash_table(pa.table({"value": [1]})), ContentHash
+    )
     with pytest.raises(
-        ContextValidationError, match="has no validate_table_for_hashing"
+        ContextValidationError,
+        match=r"SimpleNamespace has no callable validate_table_for_hashing method.*Implement it",
     ):
         replace(
             default,
             arrow_hasher=without_validation,  # pyright: ignore[reportArgumentType]  # invalid hasher under test
+        )
+
+
+class _NoBinaryArrowHasher(StarfixArrowHasher):
+    """A custom hasher whose table inputs may not carry binary fields."""
+
+    @staticmethod
+    def _require_supported_columns(schema: pa.Schema) -> None:
+        for field in schema:
+            if pa.types.is_binary(field.type) or pa.types.is_large_binary(field.type):
+                raise ValueError(
+                    f"custom Arrow hasher refuses binary column {field.name!r}"
+                )
+
+    def hash_table(self, table: pa.Table | pa.RecordBatch) -> ContentHash:
+        self._require_supported_columns(table.schema)
+        return super().hash_table(table)
+
+    def validate_table_for_hashing(self, table: pa.Table) -> None:
+        self._require_supported_columns(table.schema)
+        super().validate_table_for_hashing(table)
+
+
+@pytest.mark.parametrize("source_id", [None, "sample"], ids=["default", "named"])
+def test_source_construction_preserves_a_custom_arrow_hasher_refusal(
+    source_id: str | None,
+) -> None:
+    default = contexts.get_default_context()
+    converter = default.type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    context = replace(
+        default, arrow_hasher=_NoBinaryArrowHasher(converter, default.semantic_hasher)
+    )
+    good = pa.table(
+        {"site": ["a", "b"], "trial": [1, 2], "value": [10, 20], "payload": ["x", "y"]}
+    )
+    source = ArrowTableSource(
+        good,
+        tag_columns=["site", "trial"],
+        tag_only_columns=True,
+        source_id=source_id,
+        data_context=context,
+    )
+    assert source.as_table().num_rows == 2
+
+    bad = good.set_column(3, "payload", pa.array([b"x", b"y"], pa.large_binary()))
+    with pytest.raises(
+        ValueError, match="custom Arrow hasher refuses binary column 'payload'"
+    ):
+        ArrowTableSource(
+            bad,
+            tag_columns=["site", "trial"],
+            tag_only_columns=True,
+            source_id=source_id,
+            data_context=context,
         )
 
 

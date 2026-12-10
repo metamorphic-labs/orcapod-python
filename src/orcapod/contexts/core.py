@@ -52,8 +52,9 @@ class DataContext:
         if not callable(getattr(self.arrow_hasher, "validate_table_for_hashing", None)):
             raise ContextValidationError(
                 f"Data context {self.context_key!r}: its Arrow hasher "
-                f"{type(self.arrow_hasher).__qualname__} has no validate_table_for_hashing "
-                "method, required when building a named source (ArrowHasherProtocol)."
+                f"{type(self.arrow_hasher).__qualname__} has no callable "
+                "validate_table_for_hashing method. Implement it with the same input "
+                "acceptance rules as hash_table (ArrowHasherProtocol)."
             )
 
 
