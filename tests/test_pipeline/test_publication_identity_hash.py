@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from collections.abc import Callable
@@ -23,6 +24,7 @@ from orcapod import (
 )
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.databases import InMemoryArrowDatabase
+from orcapod.hashing.labelled_hash import canonical_json
 from orcapod.pipeline.repository import (
     PIPELINE_DOCUMENT_HASH_LABEL,
     PIPELINE_IDENTITY_HASH_LABEL,
@@ -34,6 +36,11 @@ from orcapod.types import ContentHash, Schema
 @function_pod(output_keys="total")
 def add(x: int, y: int) -> int:
     return x + y
+
+
+@function_pod(output_keys="total")
+def add_nullable(x: int | None, y: int | None) -> int:
+    return (x or 0) + (y or 0)
 
 
 @function_pod(output_keys="difference")
@@ -529,3 +536,56 @@ def test_a_loaded_job_with_a_slot_it_cannot_rebuild_hashes_as_saved() -> None:
     loaded = repository.load(published.name, database=database)
     assert loaded.nodes["measurements"].bound_source is None
     assert repository.publish(loaded) == published
+
+
+def test_the_recipe_enters_null_for_a_never_bound_slot() -> None:
+    """The preimage, spelled out: a slot never bound enters with null content."""
+
+    def build() -> None:
+        slot = SourceNode(
+            name="measurements",
+            tag_schema=Schema({}),
+            data_schema=Schema({"x": int, "y": int}),
+        )
+        _ = add.pod(slot, label="total")
+
+    job = _job(build)
+    slot, total = job.nodes["measurements"], job.nodes["total"]
+    expected = sorted(
+        (
+            [None, node.pipeline_hash().to_string(), node.node_hash().to_string()]
+            for node in (slot, total)
+        ),
+        key=json.dumps,
+    )
+    digest = hashlib.sha256(canonical_json(expected)).hexdigest()
+    assert _hash(job) == f"{PIPELINE_IDENTITY_HASH_LABEL}:{digest}"
+
+
+def test_rebinding_a_rebuildable_slot_of_a_loaded_job_changes_the_hash(
+    tmp_path: Path,
+) -> None:
+    first_csv, second_csv = tmp_path / "first.csv", tmp_path / "second.csv"
+    for path in (first_csv, second_csv):
+        _ = path.write_text("group,trial,x,y\na,1,1,2\n", encoding="utf-8")
+
+    def csv(path: Path, record_id_columns: tuple[str, ...]) -> CSVSource:
+        return CSVSource(
+            str(path),
+            tag_columns=["group", "trial"],
+            tag_only_columns=True,
+            source_id="measurements",
+            record_id_columns=record_id_columns,
+        )
+
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    job = PipelineJob(name="daily", database=database)
+    with job:
+        _ = add_nullable.pod(csv(first_csv, ()), label="total")
+    published = repository.publish(job)
+    loaded = repository.load(published.name, database=database)
+    assert loaded.nodes["measurements"].bound_source is not None
+    assert _hash(loaded) == published.job_hash
+    loaded.bind(sources={"measurements": csv(second_csv, ("group", "trial"))})
+    assert _hash(loaded) != published.job_hash

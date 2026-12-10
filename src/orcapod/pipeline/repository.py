@@ -91,7 +91,7 @@ def _source_content(job: PipelineJob, node: SourceNodeBase) -> str | None:
 
     A live binding answers for itself. A slot that a loaded job could not
     rebuild answers with the content hash its saved binding records, so a
-    loaded job hashes as the job that was saved. Null when neither is known.
+    loaded job hashes as the job that was saved. Null for a slot never bound.
     """
     bound = getattr(node, "bound_source", None)
     if bound is not None:

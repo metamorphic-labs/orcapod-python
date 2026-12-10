@@ -865,14 +865,14 @@ from the identity chains of every compiled node of the job: each node's content
 hash, pipeline hash and node hash, in no order. A source node enters with the
 content hash of its bound source; when a loaded job cannot rebuild a source
 (such as an in-memory one), its saved binding's content hash stands in, so the
-loaded job keeps the job hash it was saved with. A node fed by an unbound slot
-has no content hash and enters with its pipeline and node hash only;
-the bound nodes above it still enter with theirs, so binding another source to
-a bound slot changes the job hash even when the pipeline's last step reads an
-unbound slot. Node labels,
-the pipeline name, the description, the author, database bindings and run
-state do not enter it, so two versions that differ only in
-a label or a database binding share one job hash. Any change to a node's
+loaded job keeps the job hash it was saved with. A slot that was never bound
+enters with no content hash, and so does every node it feeds: they enter with
+their pipeline and node hash only. The bound nodes above such a node still
+enter with theirs, so binding another source to a bound slot changes the job
+hash even when the pipeline's last step reads an unbound slot. Node labels, the
+pipeline name, the description, the author, database bindings and run state do
+not enter it, so two versions that differ only in a label or a database binding
+share one job hash. Any change to a node's
 content, pipeline or node identity changes it.
 
 `list_pipelines(prefix=("measurements",))` matches whole leading name components.
