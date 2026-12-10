@@ -119,6 +119,15 @@ def _source_content(job: PipelineJob, node: SourceNodeBase) -> str | None:
     return hashes[0] if hashes else None
 
 
+def _warn_layouts_unchecked(reason: str) -> None:
+    """Warn that the repository could not look for tables of another layout."""
+    logger.warning(
+        "Could not check the pipeline repository for tables of another "
+        "layout (%s); reading the current layout only.",
+        reason,
+    )
+
+
 def _defined_node_hash(node: Any) -> str | None:
     """Return a node's node hash, or null where identity leaves it undefined.
 
@@ -353,12 +362,11 @@ class PipelineRepository:
         except OrcapodDatabaseReadError as exc:
             # The report is advisory: a store that lets this repository read
             # its own table but not list its neighbours still serves reads.
-            logger.warning(
-                "Could not check the pipeline repository for tables of another "
-                "layout (%s); reading the current layout only.",
-                exc,
-            )
+            _warn_layouts_unchecked(str(exc))
             return
+        if found.unlisted:
+            # A store that cannot list at all (TableListingNotSupportedError).
+            _warn_layouts_unchecked(found.unlisted[0].reason)
         account_for_stale_tables(
             found, delivers_side_effects=False, current_context=self._context_key
         )

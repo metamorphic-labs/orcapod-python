@@ -24,7 +24,7 @@ from orcapod import (
 )
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.databases import InMemoryArrowDatabase
-from orcapod.errors import OrcapodDatabaseReadError
+from orcapod.errors import OrcapodDatabaseReadError, TableListingNotSupportedError
 from orcapod.hashing.labelled_hash import canonical_json
 from orcapod.operators import Join
 from orcapod.pipeline.repository import (
@@ -695,3 +695,23 @@ def test_two_custom_operators_are_told_apart_without_a_node_hash() -> None:
     published = [repository.publish(job) for job in (first, second)]
     assert published[0].job_hash != published[1].job_hash
     assert [entry.version for entry in published] == [1, 2]
+
+
+def test_a_store_that_cannot_list_at_all_warns_once_and_serves_reads(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = InMemoryArrowDatabase()
+    published = PipelineRepository(store).publish(
+        _job(lambda: add.pod(_source(), label="total"))
+    )
+    reader = PipelineRepository(store)
+    refusal = TableListingNotSupportedError("no listing on this store")
+    with (
+        patch.object(store, "list_table_paths", side_effect=refusal),
+        caplog.at_level(logging.WARNING),
+    ):
+        assert reader.list_versions("daily") == [published]
+        _ = reader.load("daily", ver=1, database=InMemoryArrowDatabase())
+    warned = [r for r in caplog.records if "another layout" in r.getMessage()]
+    assert len(warned) == 1
+    assert "no listing on this store" in warned[0].getMessage()
