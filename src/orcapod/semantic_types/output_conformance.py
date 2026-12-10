@@ -161,12 +161,13 @@ def _screened_types(declared: object) -> frozenset[type] | None:
     return None
 
 
-def _literal_members(declared: object) -> frozenset[tuple[type, object]] | None:
-    """Return the ``(type, value)`` pairs a ``Literal`` (optionally ``| None``) names.
+def _literal_members(declared: object) -> frozenset[tuple[int, object]] | None:
+    """Return the ``(id(type), value)`` pairs a ``Literal`` (optionally ``| None``) names.
 
     ``None`` when ``declared`` is not such a type. A literal member matches by exact
-    type and value (``_Checker.check``), which a pair compares: ``(bool, True)`` is not
-    ``(int, 1)``.
+    type and value (``_Checker.check``), which a pair compares: ``(id(bool), True)`` is
+    not ``(id(int), 1)``. A class enters by its identity, never by its equality, which a
+    metaclass can override.
     """
     origin = typing.get_origin(declared)
     if origin in (typing.Union, types.UnionType):
@@ -175,9 +176,11 @@ def _literal_members(declared: object) -> frozenset[tuple[type, object]] | None:
         if len(non_none) != 1 or len(non_none) == len(args):
             return None
         inner = _literal_members(non_none[0])
-        return None if inner is None else inner | {(type(None), None)}
+        return None if inner is None else inner | {(id(type(None)), None)}
     if origin is typing.Literal:
-        return frozenset((type(member), member) for member in typing.get_args(declared))
+        return frozenset(
+            (id(type(member)), member) for member in typing.get_args(declared)
+        )
     return None
 
 
@@ -191,7 +194,9 @@ def _screen_passes(elements: typing.Iterable[object], declared: object) -> bool:
 
     True when ``declared`` is not screened (its elements are left unchecked), when
     every element's type is exactly one the screen accepts, or, for a ``Literal``,
-    when every element is one of its members by type and value. Any exception raised
+    when every element is one of its members by type and value. Element classes are
+    compared by identity (``id``), as the walk does (``type(x) is ...``), never by
+    equality, which a metaclass can override. Any exception raised
     while screening (hashing an element or its class can raise anything: a list, a
     writable memoryview, a class with an unhashable metaclass, a user's ``__hash__``)
     gives False, so the element walk reports the element. ``elements`` is iterated
@@ -200,9 +205,12 @@ def _screen_passes(elements: typing.Iterable[object], declared: object) -> bool:
     try:
         members = _literal_members(declared)
         if members is not None:
-            return set(zip(map(type, elements), elements, strict=True)) <= members
+            class_ids = map(id, map(type, elements))
+            return set(zip(class_ids, elements, strict=True)) <= members
         accepted = _screened_types(declared)
-        return accepted is None or set(map(type, elements)) <= accepted
+        return accepted is None or set(map(id, map(type, elements))) <= {
+            id(cls) for cls in accepted
+        }
     except Exception:  # Any failure: the element walk reports the element.
         return False
 

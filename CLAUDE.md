@@ -1599,7 +1599,8 @@ data. The rules:
   ITL-2132): a list, set or dict with more than `ELEMENT_CHECK_LIMIT` (10) elements
   (`semantic_types/output_conformance.py`) is checked as a container, and its elements are
   not walked one by one. Elements declared a plain scalar type (optionally `| None`) are
-  screened by exact type at C speed (`set(map(type, ...))`), a `Literal` by exact type and
+  screened by exact type at C speed (class identities, `set(map(id, map(type, ...)))`,
+  never class equality, which a metaclass can override), a `Literal` by exact type and
   value (`_literal_members`); a mismatch, or any exception while screening, falls back to
   the element walk, so the error and hint are those of a short container. Only an exact
   `list`, `set` or `dict` is screened or skipped, tested with `type(value) is ...` before

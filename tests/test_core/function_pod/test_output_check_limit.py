@@ -361,3 +361,41 @@ def test_a_list_or_set_subclass_is_walked_without_taking_its_length(
     text = _mismatch_text(bad, declared)
     assert text is not None
     assert text.endswith("is float, expected int")
+
+
+class _EqualToIntMeta(type):
+    """A metaclass whose classes compare and hash equal to ``int`` and ``str``."""
+
+    def __eq__(cls, other: object) -> bool:
+        return other in (int, str) or type.__eq__(cls, other)
+
+    def __hash__(cls) -> int:
+        return hash(int)
+
+
+class _LooksLikeInt(metaclass=_EqualToIntMeta):
+    """A class that compares equal to ``int`` but is not ``int``."""
+
+    def __eq__(self, other: object) -> bool:
+        return other == "yes" or other == 1
+
+    def __hash__(self) -> int:
+        return hash(1)
+
+
+@pytest.mark.parametrize(
+    ("declared", "padding"),
+    [
+        pytest.param(list[int], 1, id="scalar-screen"),
+        pytest.param(list[Literal[1]], 1, id="literal-screen"),
+    ],
+)
+def test_the_screen_compares_element_classes_by_identity(
+    declared: Any, padding: Any
+) -> None:
+    """An element whose class only compares equal to the declared class is not
+    passed by the screen: it is walked and refused, as in a short list."""
+    short = _mismatch_text([padding, _LooksLikeInt()], declared)
+    long = _mismatch_text([padding, _LooksLikeInt(), *_padding(padding)], declared)
+    assert short is not None
+    assert long == short
