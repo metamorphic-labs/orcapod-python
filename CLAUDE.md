@@ -1596,6 +1596,24 @@ data. The rules:
   every execution path (sync and async).
   Something that used to complete may be changed to a refusal when the behaviour that let it complete was erroneous: a result reached through a bug (a silently changed type, a value that is not what it claims to be) is not protected by "nothing that completes may stop completing". The refusal stands until a proper fix exists, and is often the proper permanent answer. (Developer, November 27, 2026.)
   Function-output rule (developer, November 12, 2026): the returned value must be an instance of the declared type, or an exact numeric equivalent; a subclass stands in for its base.
+  The output check is a convenience and must stay cheap (developer, December 9, 2026,
+  ITL-2132; narrowed by developer decision ITL-2132-NARROW, December 10, 2026). One case
+  only takes a fast path (`semantic_types/output_conformance.py`, `_flat_list_passes`):
+  a returned value that is itself an exact `list` (`type(value) is list`) with more than
+  `ELEMENT_CHECK_LIMIT` (10) elements, declared `list[T]` (optionally `| None`), where `T`
+  is an exact builtin scalar (`_FAST_PATH_SCALAR_TYPES`: `bool`, `int`, `float`, `str`,
+  `bytes`, optionally `| None`) or a `Literal` whose members are all of an exact builtin
+  type whose hash runs no user code (`_LITERAL_SCREEN_CLASS_IDS`: `str`, `int`, `bool`,
+  `bytes`, `None`). Its elements are screened at C speed by class identity
+  (`set(map(id, map(type, ...)))`, never class equality; no element hashed), a `Literal`
+  by class then value in one pass that stops at the first miss. A miss, or any exception,
+  runs the full check, so the error and hint are those of a short list. Every other value
+  (nested lists, dicts, sets, tuples, subclasses, user classes, logical types, tensors,
+  NumPy scalars, dates, any other `Literal`) takes the full check unchanged: nothing a
+  full check refuses reaches storage (earlier, broader fast paths let storage truncate
+  `1.5` to `1`, merge distinct float keys of a `dict[int, ...]`, and store a raw string
+  for a `File`). The walk for converted tensors is unchanged. Widening the fast path is
+  ITL-2181, which lists each case as a required test; never widen it without them.
   What is stored for a subclass instance is decided by the logical type of the declared
   class (developer, November 12, 2026, ITL-871): a plain user class is stored as the base
   (the declared class's fields only; subclass-only fields are omitted and do not enter the

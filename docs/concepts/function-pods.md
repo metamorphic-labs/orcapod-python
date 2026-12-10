@@ -275,6 +275,21 @@ before standalone iteration, table materialization, or sync/async storage can di
 Errors name the function, output, declared type and returned type; nested locations show
 structure without including returned dictionary keys or converter messages.
 
+!!! note "Large flat lists are checked cheaply"
+    The output check is a convenience: it says precisely what is wrong and how to convert
+    it, and it must stay cheap, so a function that returns a large list of numbers or
+    strings does not spend its time in a Python loop over every element. One case takes a
+    fast path: an output that is itself a `list` (exactly `list`, not a subclass) with
+    more than 10 elements, declared a list of `int`, `float`, `bool`, `str` or `bytes`
+    (each optionally `| None`), or of a `Literal` whose values are all `str`, `int`,
+    `bool`, `bytes` or `None`. Its elements' exact types (and, for a `Literal`, their
+    values) are compared at C speed instead; a `bool` in a list of `int` is not on that
+    path and is checked element by element. When an element does not pass, the list is
+    checked element by element as before, so a wrong element is reported exactly as in a
+    short list. Every other value (a nested list, a dictionary, a set, an object of your
+    class, a `File`, a NumPy scalar, a date, a `Literal` of enum members) is checked
+    element by element at any size.
+
 A declared type that storage cannot keep is refused when the pod is defined, before any value
 is returned. A dictionary is stored as a list of key/value structs, and Arrow cannot hold a
 logical type inside a struct field, so a logical type or native container (`Path`, `UUID`, a
