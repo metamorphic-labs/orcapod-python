@@ -10,8 +10,10 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
+import sys
 import weakref
 from pathlib import Path
+from types import FrameType
 from typing import Any
 from unittest import mock
 
@@ -1005,3 +1007,515 @@ def test_a_relabelled_node_keeps_the_slot_name_of_its_derived_source(
     _run(job_b, runner)
     assert job_b.nodes["first"].as_table().num_rows == 3
     assert job_b.nodes["second"].as_table().num_rows == 3
+
+
+# ITL-2202: a compile interrupted while publishing its graph is finished only by a
+# compile. A bind gives every node the job's databases but leaves the graph as the
+# interrupted compile left it: its node map published, its edges not (or not
+# re-keyed), so every step had no inputs and job.run() crashed.
+
+# Where publishing stops (ITL-2202): the compile builds everything first, then
+# publishes the key translation, the node map (by graph key), the label map, the
+# node graph, the step and slot lookups and the edges, in that order. Each stop
+# names the job attribute and the local value it is published from: publishing
+# stops at the first line after that attribute holds that value. A stop is found
+# by name, never by line number.
+PUBLISHED = "_publish_compiled_nodes"
+PUBLISH_STOPS = {
+    "after-labels": ("_nodes", None),
+    "after-node-graph": ("_node_graph", "node_dag"),
+    "after-upstreams": ("_upstreams", "upstreams"),
+    "after-edges": ("_graph_edges", "keyed_edges"),
+}
+COMPILE_NEEDED = "compile was interrupted.*Call job\\.compile\\(\\)"
+
+
+def _job_with_pending_steps(database: InMemoryArrowDatabase | None) -> PipelineJob:
+    """A compiled job over two slots, with steps recorded but not compiled.
+
+    The slot ``input`` is bound and feeds ``total``; the pending steps are
+    ``doubled`` over ``total`` and ``product`` over the new, unbound slot ``other``.
+
+    Args:
+        database: The job's database, or ``None`` for a job without one.
+
+    Returns:
+        The job, with its pending steps recorded.
+    """
+    from orcapod.core.nodes import SourceNode
+
+    source = _source()
+    job = PipelineJob("job", database, auto_compile=False)
+    with job:
+        total = counted_total.pod(source, label="total")
+    job.compile()
+    other = SourceNode(
+        "other",
+        tag_schema=pa.schema(
+            [
+                pa.field("site", pa.large_string(), nullable=False),
+                pa.field("trial", pa.int64(), nullable=False),
+            ]
+        ),
+        data_schema=pa.schema(
+            [
+                pa.field("x", pa.int64(), nullable=False),
+                pa.field("y", pa.int64(), nullable=False),
+            ]
+        ),
+    )
+    with job:
+        counted_doubled.pod(total, label="doubled")
+        counted_product.pod(other, label="product")
+    return job
+
+
+def _published(frame: FrameType, stop: str) -> bool:
+    """Whether the publishing frame has published what ``stop`` names."""
+    attribute, local = PUBLISH_STOPS[stop]
+    job = frame.f_locals["self"]
+    if local is None:  # the label map, published as a new dict of the new nodes
+        node_map = frame.f_locals["node_map"]
+        held = getattr(job, attribute)
+        return set(map(id, held.values())) == set(map(id, node_map.values()))
+    return local in frame.f_locals and getattr(job, attribute) is frame.f_locals[local]
+
+
+def _compile_stopping(job: PipelineJob, stop_at: Any) -> bool:
+    """Compile ``job``, raising ``KeyboardInterrupt`` where ``stop_at`` says.
+
+    Args:
+        job: The job to compile.
+        stop_at: Called with the publishing frame at each of its lines; the
+            compile stops at the first line where it returns true.
+
+    Returns:
+        Whether the compile was stopped (false: it completed).
+    """
+
+    def trace(frame: FrameType, event: str, arg: Any) -> Any:
+        if frame.f_code.co_name != PUBLISHED:
+            return trace if event == "call" else None
+        if event == "line" and stop_at(frame):
+            raise KeyboardInterrupt
+        return trace
+
+    sys.settrace(trace)
+    try:
+        job.compile()
+    except KeyboardInterrupt:
+        return True
+    finally:
+        sys.settrace(None)
+    return False
+
+
+def _interrupt_publishing(job: PipelineJob, stop: str) -> None:
+    """Compile ``job``, stopping with ``KeyboardInterrupt`` while it publishes.
+
+    Args:
+        job: The job with pending steps.
+        stop: A key of ``PUBLISH_STOPS``.
+    """
+    assert _compile_stopping(job, lambda frame: _published(frame, stop))
+    assert "doubled" in job.nodes  # the node map was published
+
+
+def _refuses_every_run_until_compiled(job: PipelineJob) -> None:
+    """Every run kind and every job node's run name the compile to finish."""
+    for runner in ("sync", "async", "run_async"):
+        with pytest.raises(RuntimeError, match=COMPILE_NEEDED):
+            _run(job, runner)
+    with pytest.raises(RuntimeError, match=COMPILE_NEEDED):
+        job.run(load_only=True)
+    for label in ("input", "other", "total", "doubled", "product"):
+        for load_only in (False, True):
+            with pytest.raises(RuntimeError, match=COMPILE_NEEDED):
+                job.nodes[label].run(load_only=load_only)
+
+
+def _runs_the_whole_graph(job: PipelineJob, runner: str) -> None:
+    """The run computes ``total`` and ``doubled`` and leaves out ``product``."""
+    _run(job, runner)
+    assert sorted(CALLS) == ["doubled"] * 3 + ["total"] * 3
+    doubled = (
+        job.nodes["doubled"]
+        .as_table()
+        .sort_by([("site", "ascending"), ("trial", "ascending")])
+    )
+    assert doubled.column("doubled").to_pylist() == [10, 18, 14]
+    assert job.nodes["product"].as_table().num_rows == 0
+
+
+@pytest.mark.parametrize("runner", ["sync", "async", "run_async"])
+@pytest.mark.parametrize("stop", sorted(PUBLISH_STOPS))
+def test_a_bind_does_not_finish_an_interrupted_compile(stop: str, runner: str) -> None:
+    """After a compile stopped while publishing, a bind leaves runs refused.
+
+    CodeRabbit on #742 (ITL-2202): the completed bind cleared the interruption,
+    and every run then raised ``ValueError`` (a step with no inputs), the steps
+    already compiled included. Only a compile that completes finishes the graph.
+    """
+    database = InMemoryArrowDatabase()
+    job = _job_with_pending_steps(database)
+    _interrupt_publishing(job, stop)
+
+    job.bind(database=database)
+    _refuses_every_run_until_compiled(job)
+    with pytest.raises(RuntimeError, match=COMPILE_NEEDED):
+        job.add_from_template(Path("unused.json"))
+    assert CALLS == []
+
+    job.compile()
+    _runs_the_whole_graph(job, runner)
+
+
+@pytest.mark.parametrize("stop", sorted(PUBLISH_STOPS))
+def test_an_interrupted_compile_needs_a_bind_then_a_compile(stop: str) -> None:
+    """Before the bind, compile is refused and the message names both steps."""
+    database = InMemoryArrowDatabase()
+    job = _job_with_pending_steps(database)
+    _interrupt_publishing(job, stop)
+
+    both = "job\\.bind\\(database=\\.\\.\\.\\) again.*Then call job\\.compile\\(\\)"
+    with pytest.raises(RuntimeError, match=both):
+        job.compile()
+    with pytest.raises(RuntimeError, match=both):
+        job.run()
+
+    job.bind(database=database)
+    job.compile()
+    _runs_the_whole_graph(job, "sync")
+    _writes_only_to_job_database(database)
+
+
+def _writes_only_to_job_database(database: InMemoryArrowDatabase) -> None:
+    """Both function steps that ran store their tables in the job's database."""
+    for name in ("counted_total", "counted_doubled"):
+        assert _paths_naming(database, name) != [], name
+
+
+def test_a_compile_that_publishes_nothing_keeps_the_interrupted_compile() -> None:
+    """A compile stopped before publishing does not finish an interrupted one."""
+    database = InMemoryArrowDatabase()
+    job = _job_with_pending_steps(database)
+    _interrupt_publishing(job, "after-labels")
+    job.bind(database=database)
+    with (
+        mock.patch.object(
+            PipelineJob, "_publish_compiled_nodes", side_effect=KeyboardInterrupt
+        ),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        job.compile()
+
+    with pytest.raises(RuntimeError, match=COMPILE_NEEDED):
+        job.run()
+
+    job.compile()
+    _runs_the_whole_graph(job, "sync")
+
+
+# ITL-2202, Codex review of #749: the compile published its node map keyed by
+# capture key and re-keyed it to graph keys afterwards, while a slot's binding was
+# looked up by graph key. A compile interrupted in between, then bind and compile,
+# rebuilt a rebound slot from its first source and computed from it, silently. The
+# compile now publishes every map by graph key, after the key translation.
+
+
+def _one_row(source_id: str, site: str, trial: int, x: int, y: int) -> ArrowTableSource:
+    """A one-row source shaped like ``_source()``, under ``source_id``."""
+    schema = pa.schema(
+        [
+            pa.field("site", pa.large_string(), nullable=False),
+            pa.field("trial", pa.int64(), nullable=False),
+            pa.field("x", pa.int64(), nullable=False),
+            pa.field("y", pa.int64(), nullable=False),
+        ]
+    )
+    table = pa.table(
+        {"site": [site], "trial": [trial], "x": [x], "y": [y]}, schema=schema
+    )
+    return ArrowTableSource(
+        table, tag_columns=["trial", "site"], tag_only_columns=True, source_id=source_id
+    )
+
+
+def _job_over_two_slots(database: InMemoryArrowDatabase | None) -> PipelineJob:
+    """A compiled job over the bound slots ``input`` and ``extra``, a step pending.
+
+    ``total`` reads ``input`` and ``product`` reads ``extra``; ``doubled`` over
+    ``total`` is recorded but not compiled.
+    """
+    job = PipelineJob("job", database, auto_compile=False)
+    with job:
+        total = counted_total.pod(_source(), label="total")
+        counted_product.pod(_one_row("extra", "z", 9, 5, 5), label="product")
+    job.compile()
+    with job:
+        counted_doubled.pod(total, label="doubled")
+    return job
+
+
+def _rebind_both(job: PipelineJob, order: str) -> dict[str, ArrowTableSource]:
+    """Bind both slots to new sources, one bind each, in ``order``."""
+    new = {
+        "input": _one_row("input", "c", 1, 100, 2),
+        "extra": _one_row("extra", "d", 2, 7, 3),
+    }
+    names = ["input", "extra"] if order == "input-first" else ["extra", "input"]
+    for name in names:
+        job.bind(sources={name: new[name]})
+    return new
+
+
+def _computes_from(job: PipelineJob, new: dict[str, ArrowTableSource]) -> None:
+    """Every step computed from the slots' new sources only."""
+    for name, source in new.items():
+        assert job.nodes[name].bound_source is source
+    assert job.nodes["doubled"].as_table().column("doubled").to_pylist() == [204]
+    assert job.nodes["product"].as_table().column("product").to_pylist() == [21]
+
+
+@pytest.mark.parametrize("runner", ["sync", "async", "run_async"])
+@pytest.mark.parametrize("order", ["input-first", "extra-first"])
+@pytest.mark.parametrize("rebound", ["before", "after"])
+@pytest.mark.parametrize("stop", sorted(PUBLISH_STOPS))
+def test_recovery_from_an_interrupted_compile_uses_the_current_bindings(
+    stop: str, rebound: str, order: str, runner: str
+) -> None:
+    """Bind and compile after an interrupted compile read each slot's new source.
+
+    Codex review of #749 (high): with ``input`` rebound before the interruption,
+    the recovery computed ``doubled`` as [10, 14, 18] from the first source instead
+    of [204]; with it rebound after, the same. Both slots, in both orders.
+    """
+    database = InMemoryArrowDatabase()
+    job = _job_over_two_slots(database)
+    new = _rebind_both(job, order) if rebound == "before" else {}
+    _interrupt_publishing(job, stop)
+    if rebound == "after":
+        new = _rebind_both(job, order)
+
+    job.bind(database=database)
+    job.compile()
+    _run(job, runner)
+    _computes_from(job, new)
+
+
+def _publishing_lines() -> int:
+    """How many lines a complete publication of ``_job_over_two_slots`` runs."""
+    lines = 0
+
+    def count(frame: FrameType) -> bool:
+        nonlocal lines
+        lines += 1
+        return False
+
+    assert not _compile_stopping(_job_over_two_slots(InMemoryArrowDatabase()), count)
+    return lines
+
+
+@pytest.mark.parametrize("rebound", ["before", "after"])
+def test_a_compile_interrupted_at_any_line_of_its_publication_recovers(
+    rebound: str,
+) -> None:
+    """Stopped at each line it publishes, bind and compile give the new values."""
+    total = _publishing_lines()
+    assert total > 20  # the sweep reaches past every publication
+    for stop_line in range(1, total + 1):
+        CALLS.clear()
+        database = InMemoryArrowDatabase()
+        job = _job_over_two_slots(database)
+        new = _rebind_both(job, "input-first") if rebound == "before" else {}
+        seen = 0
+
+        def at_line(frame: FrameType, target: int = stop_line) -> bool:
+            nonlocal seen
+            seen += 1
+            return seen == target
+
+        assert _compile_stopping(job, at_line), stop_line
+        if rebound == "after":
+            new = _rebind_both(job, "input-first")
+        job.bind(database=database)
+        job.compile()
+        job.run()
+        _computes_from(job, new)
+
+
+@pytest.mark.parametrize("runner", ["sync", "run_async"])
+@pytest.mark.parametrize("rebound", ["before", "after"])
+@pytest.mark.parametrize(
+    "stopped_in",
+    [
+        "orcapod.pipeline.base.CompiledDAG._from_checked",
+        "orcapod.pipeline.base.rekeyed_edges",
+    ],
+)
+def test_the_reviewed_interruptions_keep_a_rebound_slot(
+    stopped_in: str, rebound: str, runner: str
+) -> None:
+    """The two points the Codex review of #749 traced: building the node graph and
+    re-keying the edges. On 9fd6872 the first had published a capture-keyed node
+    map, and the recovery computed [10, 14, 18]; now both stop before publishing.
+    """
+    database = InMemoryArrowDatabase()
+    job = _job_over_two_slots(database)
+    new = _rebind_both(job, "extra-first") if rebound == "before" else {}
+    with (
+        mock.patch(stopped_in, side_effect=KeyboardInterrupt),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        job.compile()
+    if rebound == "after":
+        new = _rebind_both(job, "extra-first")
+
+    job.bind(database=database)
+    job.compile()
+    _run(job, runner)
+    _computes_from(job, new)
+
+
+# ITL-2202, second review of #749 (high): a compile interrupted while it published
+# set no mark when the job had no database (the database checks returned before
+# the marks were set and the new nodes given their job). The job then ran its
+# half-published graph: once a first database was bound, every job run raised
+# ``ValueError`` (a step with no inputs), and a node run and a template import
+# went ahead. Now the compile mark is set with or without a database, and a job
+# without one recovers with a compile alone: no node lacks a database it does not
+# have. (A job run and a template import need a database in any case.)
+
+
+def _doubled_values(job: PipelineJob) -> list[int]:
+    """The values of ``doubled``, by site then trial."""
+    doubled = (
+        job.nodes["doubled"]
+        .as_table()
+        .sort_by([("site", "ascending"), ("trial", "ascending")])
+    )
+    return doubled.column("doubled").to_pylist()
+
+
+@pytest.mark.parametrize("runner", ["sync", "async", "run_async"])
+@pytest.mark.parametrize("stop", sorted(PUBLISH_STOPS))
+def test_a_job_without_a_database_recovers_with_a_compile(
+    stop: str, runner: str
+) -> None:
+    """Interrupted without a database, every run is refused until a compile, which
+    is all the recovery needs: a node runs, and a job run needs only a database."""
+    job = _job_with_pending_steps(None)
+    _interrupt_publishing(job, stop)
+
+    _refuses_every_run_until_compiled(job)
+    with pytest.raises(RuntimeError, match=COMPILE_NEEDED):
+        job.add_from_template(Path("unused.json"))
+    with pytest.raises(RuntimeError) as refused:
+        job.run()
+    assert "bind(" not in str(refused.value)  # no database is needed
+    assert CALLS == []
+
+    job.compile()
+    job.nodes["doubled"].run()
+    assert _doubled_values(job) == [10, 18, 14]
+    assert sorted(CALLS) == ["doubled"] * 3 + ["total"] * 3
+    with pytest.raises(ValueError, match="requires a database"):
+        job.run()  # the job's own refusal without a database, not the mark's
+
+    job.bind(database=InMemoryArrowDatabase())
+    _run(job, runner)
+    assert _doubled_values(job) == [10, 18, 14]
+    assert job.nodes["product"].as_table().num_rows == 0
+
+
+@pytest.mark.parametrize("runner", ["sync", "async", "run_async"])
+@pytest.mark.parametrize("stop", sorted(PUBLISH_STOPS))
+def test_a_first_database_bound_after_the_interruption_needs_a_compile(
+    stop: str, runner: str
+) -> None:
+    """Interrupted without a database, then given its first: runs wait for a
+    compile, and the steps then store in that database only."""
+    job = _job_with_pending_steps(None)
+    _interrupt_publishing(job, stop)
+    database = InMemoryArrowDatabase()
+
+    job.bind(database=database)
+    _refuses_every_run_until_compiled(job)
+    with pytest.raises(RuntimeError, match=COMPILE_NEEDED):
+        job.add_from_template(Path("unused.json"))
+    assert CALLS == []
+
+    job.compile()
+    _runs_the_whole_graph(job, runner)
+    _writes_only_to_job_database(database)
+
+
+def test_a_valid_template_waits_for_the_compile_without_a_database(
+    tmp_path: Path,
+) -> None:
+    """A template that would import is refused too, then imports after a compile."""
+    template = tmp_path / "template.json"
+    empty = PipelineJob("empty", InMemoryArrowDatabase())
+    empty.compile()
+    empty.save(template)
+    job = _job_with_pending_steps(None)
+    _interrupt_publishing(job, "after-labels")
+
+    with pytest.raises(RuntimeError, match=COMPILE_NEEDED):
+        job.add_from_template(template)
+
+    job.compile()
+    job.bind(database=InMemoryArrowDatabase())  # a template needs a database
+    job.add_from_template(template)
+    _runs_the_whole_graph(job, "sync")
+
+
+@pytest.mark.parametrize("recovery", ["compile", "first-database"])
+@pytest.mark.parametrize("rebound", ["before", "after"])
+def test_a_job_without_a_database_recovers_from_any_line_of_its_publication(
+    rebound: str, recovery: str
+) -> None:
+    """Stopped at each line it publishes, a job without a database refuses to run
+    its published graph, and recovers by a compile, or by its first database and a
+    compile, with the new values."""
+    lines = 0
+
+    def count(frame: FrameType) -> bool:
+        nonlocal lines
+        lines += 1
+        return False
+
+    assert not _compile_stopping(_job_over_two_slots(None), count)
+    assert lines > 20  # the sweep reaches past every publication
+    for stop_line in range(1, lines + 1):
+        CALLS.clear()
+        job = _job_over_two_slots(None)
+        new = _rebind_both(job, "input-first") if rebound == "before" else {}
+        seen = 0
+
+        def at_line(frame: FrameType, target: int = stop_line) -> bool:
+            nonlocal seen
+            seen += 1
+            return seen == target
+
+        assert _compile_stopping(job, at_line), stop_line
+        if "doubled" in job.nodes:  # the node map was published
+            for load_only in (False, True):
+                with pytest.raises(RuntimeError, match=COMPILE_NEEDED):
+                    job.run(load_only=load_only)
+                with pytest.raises(RuntimeError, match=COMPILE_NEEDED):
+                    job.nodes["doubled"].run(load_only=load_only)
+        if rebound == "after":
+            new = _rebind_both(job, "input-first")
+        if recovery == "compile":
+            job.compile()
+            for label in ("doubled", "product"):
+                job.nodes[label].run()
+            _computes_from(job, new)
+        else:
+            database = InMemoryArrowDatabase()
+            job.bind(database=database)
+            job.compile()
+            job.run()
+            _computes_from(job, new)
+            assert _paths_naming(database, "counted_doubled") != [], stop_line
