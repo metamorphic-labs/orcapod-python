@@ -661,6 +661,7 @@ def run_job_node(
     from orcapod.pipeline.node_run import (
         check_sources,
         database_write_scope,
+        refuse_interrupted_job_install,
         depends_on_job_nodes,
         refuse_unloadable_inputs,
         run_with_dependencies,
@@ -674,6 +675,7 @@ def run_job_node(
 
     require_live_source_bindings([node])
     require_consistent_sources([(f"node {node.label!r}", node)])
+    refuse_interrupted_job_install(node)
     # A source read under two restrictions, or a caching operator over a restricted
     # source, is refused before any source is checked and before anything is
     # computed or written (ITL-1218).

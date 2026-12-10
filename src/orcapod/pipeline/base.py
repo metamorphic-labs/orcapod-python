@@ -15,6 +15,7 @@ from weakref import ReferenceType, ref
 from orcapod.core.base import ContentIdentifiableBase
 from orcapod.core.identity_chains import graph_hash
 from orcapod.core.nodes.function_node import FunctionNodeBase
+from orcapod.core.nodes.staleness import RunHoldingNode
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
 from orcapod.errors import (
     InconsistentSourceError,
@@ -237,6 +238,8 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         self._graph_key_of: dict[str, str] = {}  # capture key -> graph key
         self._capture_key_of: dict[str, str] = {}  # graph key -> capture key
         self._pinned_slot_names: dict[str, str] = {}  # capture key -> slot name
+        # The nodes the last compile kept from the compile before it (ITL-2122).
+        self._kept_node_ids: frozenset[int] = frozenset()
         # Leaves recorded so far, by capture key, checked at each new capture. A
         # key holds one leaf per origin: declarations of one slot from several
         # streams share the key, and each origin is kept.
@@ -944,8 +947,10 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
           and used by ``is_runnable()``, ``run()``, and ``save()``.
         - ``_compiled`` is set to ``True``.
 
-        This method always rebuilds from scratch; it does NOT perform
-        incremental compilation.
+        A node whose step is unchanged (the same pod object over the same
+        upstream objects, in order) is kept as the same object, with its settings;
+        every other node is built anew. The whole graph is still validated and
+        published on every compile.
 
         Raises:
             ValueError: If one source is read under two different restrictions
@@ -958,8 +963,17 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         validate_nodes: Callable[[Iterable[NodeT]], None] | None = None,
         *,
         initial_nodes: Mapping[str, NodeT] | None = None,
+        clear_initial_runs: bool = True,
     ) -> None:
-        """Build and publish compiled nodes, optionally checking them first."""
+        """Build and publish compiled nodes, optionally checking them first.
+
+        Args:
+            validate_nodes: Checks the nodes before anything is published.
+            initial_nodes: Nodes given as they are, by capture key (a job's
+                template nodes); they are neither rebuilt nor relabelled.
+            clear_initial_runs: Whether the given nodes drop their held runs, as a
+                kept node does; a template import keeps them.
+        """
         import networkx as _nx
 
         from orcapod.pipeline.restrictions import require_one_restriction
@@ -974,19 +988,94 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
         source_node_cls = self.source_node_class
 
+        # A recompile keeps each node whose recording is unchanged, with everything
+        # attached to it (databases, cache mode, node config): a node rebuilt on the
+        # job's defaults would drop them silently (ITL-2122).
+        previous: dict[str, Any] = (
+            self._capture_keyed(self._persistent_node_map)
+            if self._compiled and self._keeps_compiled_nodes()
+            else {}
+        )
+        kept: dict[int, Any] = {}
+        recorded_labels: dict[str, str | None] = {}
+
+        def kept_source(key: str, candidate: Any) -> Any:
+            """Return the previous slot for ``key`` when it can be kept, else ``candidate``.
+
+            A slot is kept when its class, name, bound source, origin and graph key
+            are unchanged. A kept slot is recorded in ``kept``, and the label the
+            candidate would have is recorded in ``recorded_labels``.
+
+            Args:
+                key: The slot's capture key.
+                candidate: The slot built from the recording now.
+
+            Returns:
+                The previous slot when kept; otherwise ``candidate``.
+            """
+            prev = previous.get(key)
+            if prev is None or prev is candidate:
+                return candidate
+            if (
+                type(prev) is type(candidate)
+                and prev.name == candidate.name
+                and getattr(prev, "bound_source", None)
+                is getattr(candidate, "bound_source", None)
+                and getattr(prev, "_built_by_compile", False)
+                == getattr(candidate, "_built_by_compile", False)
+                and compiled_graph_key(prev, key) == compiled_graph_key(candidate, key)
+            ):
+                kept[id(prev)] = prev
+                # The label it would have if built now, before the suffix pass.
+                recorded_labels[key] = candidate._label
+                return prev
+            return candidate
+
+        def kept_step(
+            key: str, invocation: PodInvocation, upstream_nodes: list[Any]
+        ) -> Any | None:
+            """Return the previous step for ``key`` when it can be kept, else ``None``.
+
+            A step is kept when it has the same pod object over the same upstream
+            node objects, in order; a kept step is recorded in ``kept``.
+
+            Args:
+                key: The step's capture key.
+                invocation: The recorded invocation.
+                upstream_nodes: The step's upstream nodes in this compile.
+
+            Returns:
+                The previous step when kept; otherwise ``None``.
+            """
+            prev = previous.get(key)
+            if (
+                prev is not None
+                and prev.producer is invocation.pod
+                and len(prev.upstreams) == len(upstream_nodes)
+                and all(
+                    a is b for a, b in zip(prev.upstreams, upstream_nodes, strict=True)
+                )
+            ):
+                kept[id(prev)] = prev
+                return prev
+            return None
+
         # 1. Resolve source nodes in hash order, then insert them by their slot
         # labels. The original stream hash breaks ties between identical labels.
         initial_nodes = initial_nodes or {}
-        sources = [
-            (h, self._source_node_from_recording(h))
-            for h in sorted(
-                self._source_streams.keys()
-                - self._invocation_lut.keys()
-                - initial_nodes.keys()
-            )
-        ]
+        sources: list[tuple[str, Any, str]] = []
+        for h in sorted(
+            self._source_streams.keys()
+            - self._invocation_lut.keys()
+            - initial_nodes.keys()
+        ):
+            candidate = self._source_node_from_recording(h)
+            sources.append((h, kept_source(h, candidate), candidate.label))
         node_map: dict[str, Any] = dict(initial_nodes)
-        node_map.update(sorted(sources, key=lambda item: (item[1].label, item[0])))
+        node_map.update(
+            (h, node)
+            for h, node, _ in sorted(sources, key=lambda item: (item[2], item[0]))
+        )
 
         # 2. Validate source-node name uniqueness.
         # Source node names are identity-forming (used as bind() keys and
@@ -1049,7 +1138,10 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 continue  # vertex with no invocation (e.g. pure source hash)
             inv = self._invocation_lut[key]
             upstream_nodes = [node_map[up] for up in self._invocation_input_keys[key]]
-            if isinstance(inv, FunctionInvocation):
+            recorded_labels[key] = inv.label
+            if (node := kept_step(key, inv, upstream_nodes)) is not None:
+                node_map[key] = node
+            elif isinstance(inv, FunctionInvocation):
                 node_map[key] = self.function_node_class(
                     function_pod=inv.pod,
                     input_stream=upstream_nodes[0],
@@ -1066,6 +1158,55 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                     key, inv, tuple(upstream_nodes)
                 )
 
+        # A kept step takes its recorded label (no hash holds a label), so the
+        # suffixes below are those of a compile from scratch; restored if anything
+        # is refused.
+        kept_labels = {id(node): node._label for node in kept.values()}
+        for key, label in recorded_labels.items():
+            if id(node_map[key]) in kept:
+                node_map[key]._label = label
+        # Read by a job's checks of the databases it would attach to new nodes: the
+        # nodes kept here and the ones given as they are (a job's template nodes),
+        # which keep what is attached to them too.
+        self._kept_node_ids = frozenset(kept) | frozenset(
+            id(node) for node in initial_nodes.values()
+        )
+        try:
+            node_map = self._suffixed_and_checked(
+                node_map, validate_nodes, initial_nodes
+            )
+            graph_keys = self._graph_keys_for(node_map)
+            self._publish_compiled_nodes(node_map, graph_keys)
+        except BaseException:
+            # Until the new graph is published, the previous one shows its labels.
+            if self._persistent_node_map is not node_map:
+                for node in kept.values():
+                    node._label = kept_labels[id(node)]
+            raise
+        # A kept job step holds no run afterwards, as a rebuilt one would not: the
+        # next run reads its stored results again (state rule, ITL-1095). A blueprint
+        # node holds no run, and a source keeps its binding.
+        retained: list[Any] = [
+            *kept.values(),
+            *(initial_nodes.values() if clear_initial_runs else ()),
+        ]
+        for node in retained:
+            # Every run-holding kind clears its run; a test of the class keeps the
+            # node's own type, which declares the method.
+            if issubclass(type(node), RunHoldingNode):
+                node.clear_cache()
+
+    def _keeps_compiled_nodes(self) -> bool:
+        """Whether a recompile may keep the nodes of the previous compile."""
+        return True
+
+    def _suffixed_and_checked(
+        self,
+        node_map: dict[str, Any],
+        validate_nodes: Callable[[Iterable[NodeT]], None] | None,
+        initial_nodes: Mapping[str, NodeT],
+    ) -> dict[str, Any]:
+        """Give colliding labels their suffixes, order the nodes and check them."""
         # 4. Reserve every original label before generating any suffixes.
         name_candidates: dict[str, list] = {}
         for node in node_map.values():
@@ -1100,8 +1241,13 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         node_map = self._ordered_node_map(node_map, self._hash_graph)
         if validate_nodes is not None:
             validate_nodes(node_map.values())
-        # Every refusal comes before anything is published (ITL-1848).
-        graph_keys = self._graph_keys_for(node_map)
+        return node_map
+
+    def _publish_compiled_nodes(
+        self, node_map: dict[str, Any], graph_keys: Mapping[str, str]
+    ) -> None:
+        """Publish checked nodes; every refusal came before (ITL-1848)."""
+        source_node_cls = self.source_node_class
         self._persistent_node_map = node_map
         self._nodes.clear()
         self._nodes.update((node.label, node) for node in node_map.values())

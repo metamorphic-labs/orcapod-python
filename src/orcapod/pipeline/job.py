@@ -285,6 +285,17 @@ def _warn_run_completion(summary: RunSummary) -> None:
         raise row_error
 
 
+def _stored_in(node: JobNode) -> "list[tuple[str, ArrowDatabaseProtocol]]":
+    """Where a job node stores, by role: its pipeline and, for a function, results."""
+    databases: list[tuple[str, Any]] = [
+        ("pipeline", getattr(node, "_pipeline_database", None))
+    ]
+    if isinstance(node, FunctionJobNode):
+        cached = node._cached_function_pod  # pyright: ignore[reportPrivateUsage]  # where the node's results are stored
+        databases.append(("result", getattr(cached, "result_database", None)))
+    return [(role, database) for role, database in databases if database is not None]
+
+
 class PipelineJob(AbstractPipelineBase[JobNode]):
     """Pipeline + source bindings + execution context.
 
@@ -341,6 +352,15 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._database = database
         self._result_database: "ArrowDatabaseProtocol | None" = result_database
         self._node_database_views: "tuple[ArrowDatabaseProtocol, ...]" = ()
+        # Every view the job has attached to a node: a node kept by a recompile
+        # holds the views of the compile that built it (ITL-2122).
+        # The views the job installed that a node still stores in, by role and id: a
+        # database the job gave in one role is not the job's in another (ITL-2122).
+        self._attached_views: "dict[tuple[str, int], ArrowDatabaseProtocol]" = {}
+        # What was interrupted while giving nodes the job's databases ("bind" or
+        # "compile"), until a bind gives every node the job's databases; compile and
+        # every run refuse meanwhile (developer decision, ITL-2122).
+        self._interrupted_install: str | None = None
         self._retry_attachment_flushes: dict[int, _AttachmentRetry] = {}
         # For a loaded job whose file names a separate result database that is not
         # available (it could not be rebuilt, or it was in memory) and none was given:
@@ -668,12 +688,34 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         The lazy ``compiled_pipeline`` cache is invalidated.
 
-        If ``_database`` is set, distributes databases to all function and
-        operator job nodes.
+        A compile after the first keeps every node whose step is recorded as before
+        (the same pod object over the same inputs; a slot with the same binding),
+        with everything attached to it: a database given to
+        ``node.attach_databases``, an operator's cache mode, a node config and an
+        ephemeral database (ITL-2122). If ``_database`` is set, the job's views go
+        to the new nodes only. A kept node holds no run until the job runs again.
+        If a bind that changes the job's databases, or a compile, is interrupted
+        before every node it reached has them, compiling and running are refused
+        until a bind completes (``job.bind(database=...)``), which gives every node
+        the job's databases.
+
+        A node is rebuilt when a loaded job is first extended, and when its step is
+        recorded again with another pod object of the same identity. A rebuilt node
+        would lose a database of its own, so the compile is refused instead. The
+        recording stays pending, and compiling again is refused until the node
+        stores only in the job's databases: remove an ephemeral database with
+        ``node.set_ephemeral_database(None)``, and give the job's views back with
+        ``job.bind(database=...)`` and a database other than the current one, which
+        applies to every node of the job. Then compile, and attach the database
+        again.
 
         Raises:
             ValueError: If distinct steps would share a vertex in the job graph
-                and one would lose its current-run rows (ITL-1767).
+                and one would lose its current-run rows (ITL-1767), or if a rebuilt
+                node would lose a database of its own (ITL-2122).
+            RuntimeError: If a bind that changes the job's databases, or a compile,
+                was interrupted before every node it reached received them, and no
+                bind has completed since (developer decision, ITL-2122).
         """
         self._compile_job(_refuse_shadowed_steps)
 
@@ -681,6 +723,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self, validate_nodes: Callable[[Iterable[JobNode]], None] | None = None
     ) -> None:
         """Rebuild the graph and wire the compiled job's bindings and databases."""
+        self._refuse_interrupted_install("compile")
         if self._loaded and not self._has_uncompiled_invocations:
             return
         if self._loaded:
@@ -702,16 +745,26 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             nodes = tuple(nodes)
             if validate_nodes is not None:
                 validate_nodes(nodes)
+            self._refuse_dropped_attachments(nodes)
             if database_views is None:
                 return
-            self._require_attachable_databases(nodes, *database_views)
-            # Check stored feedback with the pipeline view compilation will attach.
+            # A node kept from the last compile keeps what is attached to it
+            # (ITL-2122): the job's databases go to new nodes only.
+            self._require_attachable_databases(
+                (node for node in nodes if id(node) not in self._kept_node_ids),
+                *database_views,
+            )
+            # Check stored feedback with the views the compiled nodes will have: a
+            # kept node its own, a new one the job's pipeline view.
             pipeline_db, _ = database_views
             with prospective_stored_source_database_views(
                 self,
                 pipeline_db,
                 attach_functions=self._unresolved_result_database is None,
                 new_nodes=nodes,
+                kept=frozenset(
+                    id(node) for node in nodes if id(node) in self._kept_node_ids
+                ),
             ):
                 for node in nodes:
                     if isinstance(node, SourceJobNode):
@@ -720,8 +773,27 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                         )
                         if dependency is not None:
                             raise binding_dependency_error(dependency, node.name)
+            # From here to the end of the installation below, an interruption
+            # leaves published nodes without the job's databases. Each node knows
+            # its job before it is published, so its own run() sees the mark.
+            for node in nodes:
+                if isinstance(node, RunHoldingNode):
+                    node._set_pipeline_job(self)  # pyright: ignore[reportPrivateUsage]  # owner before publication (ITL-2122)
+                elif (
+                    isinstance(node, SourceJobNode)
+                    and id(node) not in self._kept_node_ids
+                ):
+                    node._set_binding_owner(self)  # pyright: ignore[reportPrivateUsage]  # owner before publication (ITL-2122)
+            self._interrupted_install = "compile"
 
-        self._compile_nodes(validate, initial_nodes=self._initial_nodes)
+        previous_map = self._persistent_node_map
+        try:
+            self._compile_nodes(validate, initial_nodes=self._initial_nodes)
+        except BaseException:
+            if self._persistent_node_map is previous_map:
+                # Nothing was published: the job is as it was.
+                self._interrupted_install = None
+            raise
         self._has_uncompiled_invocations = False
         self._restored_step_keys = {
             id(self._persistent_node_map[self._compiled_key(key)]): key
@@ -754,9 +826,94 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # Invalidate the lazy compiled_pipeline cache.
         self._compiled_pipeline = None
 
-        # Wire databases if a database is already set (checked above).
+        # Wire databases if a database is already set (checked above), to the new
+        # nodes only: a kept node keeps its own (ITL-2122).
         if database_views is not None:
-            self._attach_database_views(*database_views)
+            self._attach_database_views(
+                *database_views,
+                nodes=[
+                    node
+                    for node in self._persistent_node_map.values()
+                    if id(node) not in self._kept_node_ids
+                ],
+            )
+        self._interrupted_install = None
+
+    def _refuse_interrupted_install(self, action: str) -> None:
+        """Refuse ``action`` while nodes may lack the job's databases (ITL-2122).
+
+        Args:
+            action: What is refused, as the message says it ("compile", "run").
+
+        Raises:
+            RuntimeError: If a bind that changes the job's databases, or a compile,
+                was interrupted before every node it reached received them.
+        """
+        if self._interrupted_install is None:
+            return
+        what = (
+            "a bind that changes its databases was interrupted before every node "
+            "received them"
+            if self._interrupted_install == "bind"
+            else "a compile was interrupted before its new nodes received the job's "
+            "databases"
+        )
+        raise RuntimeError(
+            f"Cannot {action} job {self.name!r}: {what} (ITL-2122). Call "
+            "job.bind(database=...) again: a bind that completes gives every node "
+            "the job's databases. A loaded job whose separate result database could "
+            "not be restored also needs result_database=... (or result_database=None "
+            "for the job's default result store) before its function nodes get one."
+        )
+
+    def _keeps_compiled_nodes(self) -> bool:
+        """A loaded job's first extension rebuilds its restored nodes as live ones."""
+        return not self._loaded
+
+    def _refuse_dropped_attachments(self, nodes: tuple[JobNode, ...]) -> None:
+        """Refuse a compile that would replace a node carrying its own settings.
+
+        A recompile keeps every unchanged node. The first extension of a loaded job
+        rebuilds its restored nodes, and a step recorded again with another pod object
+        under the same identity is rebuilt too. A database attached to such a node
+        (``node.attach_databases``) that is not the job's, or an ephemeral database,
+        would be dropped silently, so the compile is refused instead (ITL-2122).
+
+        Args:
+            nodes: The nodes the compile would publish.
+
+        Raises:
+            ValueError: Naming the node whose attachment would be dropped; nothing
+                changes.
+        """
+        new = {id(node) for node in nodes}
+        job_views = self._attached_views
+        for prev in self._persistent_node_map.values():
+            if id(prev) in new:
+                continue
+            # The job never sets an ephemeral database, so one is always the node's
+            # own, even when it is the job's separately given result database.
+            ephemeral = (
+                prev.ephemeral_result_database
+                if isinstance(prev, FunctionJobNode)
+                else None
+            )
+            if ephemeral is not None or any(
+                (role, id(database)) not in job_views
+                for role, database in _stored_in(prev)
+            ):
+                raise ValueError(
+                    f"Cannot compile the job: node {prev.label!r} has a database "
+                    "attached with attach_databases or set_ephemeral_database, and "
+                    "compiling would rebuild the node without it (ITL-2122). A node "
+                    "is rebuilt when a loaded job is first extended, or when its step "
+                    "is recorded again with another pod object. The recording stays "
+                    "pending: remove an ephemeral database with "
+                    "node.set_ephemeral_database(None), and give the job's databases "
+                    "back with job.bind(database=...) and a database other than the "
+                    "current one, which applies to every node of the job. Then "
+                    "compile, and attach the database again."
+                )
 
     # ------------------------------------------------------------------
     # compiled_pipeline — lazy cache
@@ -985,8 +1142,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         from orcapod.core.nodes.source_node import SourceNodeBase
 
         result_database_given = not isinstance(result_database, _Unchanged)
+        # After an interrupted installation, a bind with a database gives every
+        # node the job's databases again, even the same ones (ITL-2122).
         database_changed = (
-            database is not None and database is not self._database
+            database is not None
+            and (
+                database is not self._database or self._interrupted_install is not None
+            )
         ) or (
             result_database_given
             and (
@@ -1044,7 +1206,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     self._require_storable_tables(*database_views)
 
         # Every source is validated before anything changes: a refused source leaves
-        # the job as it was, its database included (ITL-1112).
+        # the job as it was, its database included (ITL-1112). From here until every
+        # node has the new databases, an interruption leaves the job refusing to
+        # compile or run until a bind completes (developer decision, ITL-2122).
+        if database_views is not None:
+            self._interrupted_install = "bind"
         self._database = new_database
         self._result_database = new_result_database
         if database is not None:
@@ -1059,6 +1225,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         if database_views is not None:
             self._attach_database_views(*database_views)
+            self._interrupted_install = None
 
     def _replace_source_binding(
         self, slot: SourceJobNode, source: cp.StreamProtocol | None
@@ -1247,26 +1414,53 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         *,
         nodes: Iterable[JobNode] | None = None,
     ) -> None:
-        """Install the validated views on the job's nodes."""
-        if nodes is None:
-            nodes = self._persistent_node_map.values()
+        """Install the validated views on ``nodes``, by default every job node."""
+        nodes = tuple(
+            (self._persistent_node_map or {}).values() if nodes is None else nodes
+        )
+        # The views are the job's as soon as a node may hold one (ITL-2122).
+        self._attached_views.update(
+            {
+                ("pipeline", id(pipeline_db)): pipeline_db,
+                ("result", id(result_db)): result_db,
+            }
+        )
         for node in nodes:
-            if isinstance(node, FunctionJobNode):
-                if self._unresolved_result_database is not None:
-                    # Left without a database (see ``load``), never given ``_result``.
-                    continue
-                node._attach_databases(  # pyright: ignore[reportPrivateUsage]  # checked for all nodes before attaching any
-                    pipeline_database=pipeline_db,
-                    result_database=result_db,
-                )
-            elif isinstance(node, OperatorJobNode):
-                node._attach_databases(  # pyright: ignore[reportPrivateUsage]  # checked for all nodes before attaching any
-                    pipeline_database=pipeline_db,
-                    cache_mode=node.cache_mode,
-                )
-            elif isinstance(node, SideEffectJobNode):
-                node._attach_database(pipeline_db)  # pyright: ignore[reportPrivateUsage]  # checked for all nodes before attaching any
+            self._install_job_views(node, pipeline_db, result_db)
         self._node_database_views = (pipeline_db, result_db)
+        # Keep only the views a node of the job still stores in: a compile makes new
+        # views, and the earlier ones are the job's only while a kept node holds one.
+        held = {
+            (role, id(database))
+            for node in (self._persistent_node_map or {}).values()
+            for role, database in _stored_in(node)
+        }
+        self._attached_views = {
+            key: view for key, view in self._attached_views.items() if key in held
+        }
+
+    def _install_job_views(
+        self,
+        node: JobNode,
+        pipeline_db: "ArrowDatabaseProtocol",
+        result_db: "ArrowDatabaseProtocol",
+    ) -> None:
+        """Give one node the job's views."""
+        if isinstance(node, FunctionJobNode):
+            if self._unresolved_result_database is not None:
+                # Left without a database (see ``load``), never given ``_result``.
+                return
+            node._attach_databases(  # pyright: ignore[reportPrivateUsage]  # checked for all nodes before attaching any
+                pipeline_database=pipeline_db,
+                result_database=result_db,
+            )
+        elif isinstance(node, OperatorJobNode):
+            node._attach_databases(  # pyright: ignore[reportPrivateUsage]  # checked for all nodes before attaching any
+                pipeline_database=pipeline_db,
+                cache_mode=node.cache_mode,
+            )
+        elif isinstance(node, SideEffectJobNode):
+            node._attach_database(pipeline_db)  # pyright: ignore[reportPrivateUsage]  # checked for all nodes before attaching any
 
     # ------------------------------------------------------------------
     # _iter_function_job_nodes() / apply_node_config()
@@ -1723,8 +1917,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 or the live inputs contain a cycle (ITL-1559).
             ValueError: If no database is set, or ``commit_every_rows`` is not a
                 positive integer smaller than the database's ``batch_size``.
-            RuntimeError: If no pipeline has been compiled or a read-only function
-                node has an input that requires computation.
+            RuntimeError: If no pipeline has been compiled, a read-only function
+                node has an input that requires computation, or a bind that changes
+                the job's databases (or a compile) was interrupted and no bind has
+                completed since (ITL-2122).
             OrcapodDatabaseWriteError: If a node's results or records could not be written
                 to the database, whatever the orchestrator's ``error_policy``. The run
                 stops at the first failed write. Writes that succeeded before it
@@ -1944,6 +2140,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             OrcapodDatabaseError: If writes still pending from before the run cannot be committed.
         """
         import hashlib
+
+        self._refuse_interrupted_install("run")
 
         if (
             isinstance(commit_every_rows, bool)
@@ -2725,9 +2923,12 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             ValueError: If source slot names conflict, this job has no database,
                 or loading fails. A template slot cannot reuse a source this job
                 captured directly under a different slot name (ITL-1559).
+            RuntimeError: If a bind that changes the job's databases (or a compile)
+                was interrupted and no bind has completed since (ITL-2122).
         """
         from pathlib import Path
 
+        self._refuse_interrupted_install("add a template to")
         if self._database is None:
             raise ValueError(
                 "Adding a pipeline job template requires a job with a database."
@@ -2783,6 +2984,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         staged._capture_leaves = self._capture_leaves.copy()
         staged._unresolved_sources = self._unresolved_sources.copy()
         staged._saved_direct_source_slots = self._saved_direct_source_slots.copy()
+        staged._attached_views = self._attached_views.copy()
         if self._has_uncompiled_invocations:
             # Compiling the pending steps keeps every compiled node as it is, with
             # its attached databases and held run: an import never rebuilds or
@@ -2792,6 +2994,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 initial_nodes=self._capture_keyed(self._persistent_node_map)
                 if self._compiled
                 else self._initial_nodes,
+                clear_initial_runs=False,
             )
             staged._compiled_pipeline = None
 
@@ -2830,6 +3033,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._capture_key_of = staged._capture_key_of
         self._pinned_slot_names = staged._pinned_slot_names
         self._initial_nodes = self._capture_keyed(self._persistent_node_map)
+        self._attached_views = staged._attached_views
         self._capture_leaves = staged._capture_leaves
         self._sources = {
             node.name: node.bound_source

@@ -534,6 +534,10 @@ class DerivedSource(RootSource):
         if self._tags_as_data:
             warn_provisional_tags_as_data(route)
         self._origin = origin
+        # The label the origin had when this source was made names its implicit
+        # slot: a later compile of the origin's job may relabel the kept node, and a
+        # job that captured this source has pinned the slot under this name.
+        self._origin_label = origin.label
         self._source_only = source_only
         self._detached_origin = detached_origin
         self._record_id_columns = key_columns
@@ -897,9 +901,14 @@ class DerivedSource(RootSource):
 
     @property
     def default_slot_name(self) -> str | None:
-        """Name an implicit slot after its result node unless given a source ID."""
+        """Name an implicit slot after its result node unless given a source ID.
+
+        The name is the node's label when this source was made, so it stays stable
+        when a later compile of the node's job relabels the node (ITL-2122); a new
+        ``as_source()`` takes the current label.
+        """
         if self._explicit_source_id is None and self.live_source_inputs is None:
-            return self._origin.label
+            return self._origin_label
         return None
 
     @property
