@@ -230,3 +230,112 @@ def test_newest_record_the_selected_database_holds_wins(
     assert pipeline.calls == []
     node = summary.nodes["compute"]
     assert (node.computed, node.reused, node.not_stored) == (0, 3, 0)
+
+
+def _linked_older_newer_missing_and_unlinked_newest(
+    pipeline: Pipeline,
+) -> ArrowDatabaseProtocol:
+    """Build the case of the PR 754 review: return the database A to read.
+
+    Runs into A (adding 10), then B (adding 20) over the pipeline database, so A's
+    records are linked and B's, newer, have their results only in B. A third run
+    (adding 30) over another pipeline database writes into C, whose result rows alone
+    are then copied into A: A holds C's results, which no record of the pipeline
+    database links.
+    """
+    first = pipeline.database()
+    pipeline.full_run(pipeline.job(first), 10)
+    pipeline.full_run(pipeline.job(pipeline.database()), 20)
+    shared_pipeline_db = pipeline.pipeline_db
+    pipeline.pipeline_db = pipeline.database()
+    third = pipeline.database()
+    pipeline.full_run(pipeline.job(third), 30)
+    pipeline.pipeline_db = shared_pipeline_db
+    (path,) = third.list_table_paths()
+    records = third.get_all_records(path, record_id_column=DATA_RECORD_ID)
+    assert records is not None
+    first.add_records(path, records, record_id_column=DATA_RECORD_ID, flush=True)
+    return first
+
+
+@USE_ASYNC
+@ARRANGEMENT
+def test_full_run_selects_as_before_when_a_newer_record_is_missing(
+    use_async: bool, arrangement: str, tmp_path: Path
+) -> None:
+    """A full run is unchanged by ITL-2217 (PR 754 review).
+
+    The newer record, its result missing from A, hides the older linked one, so the
+    run looks the input up by its hash and reuses C's results, which A also holds.
+    """
+    pipeline = Pipeline("memory", tmp_path, arrangement, use_async)
+    first = _linked_older_newer_missing_and_unlinked_newest(pipeline)
+    job = pipeline.job(first)
+
+    summary = pipeline.run(job)
+
+    assert summary.ok
+    assert _rows(job) == _served(30)
+    assert pipeline.calls == []
+    node = summary.nodes["compute"]
+    assert (node.computed, node.reused, node.not_stored) == (0, 3, 0)
+
+
+@USE_ASYNC
+@ARRANGEMENT
+def test_load_only_run_serves_the_linked_record_when_a_newer_one_is_missing(
+    use_async: bool, arrangement: str, tmp_path: Path
+) -> None:
+    """A load-only run serves the matched record A links (ITL-2217)."""
+    pipeline = Pipeline("memory", tmp_path, arrangement, use_async)
+    first = _linked_older_newer_missing_and_unlinked_newest(pipeline)
+    job = pipeline.job(first)
+
+    summary = pipeline.run(job, load_only=True)
+
+    assert summary.ok
+    assert _rows(job) == _served(10)
+    assert pipeline.calls == []
+    node = summary.nodes["compute"]
+    assert (node.computed, node.reused, node.not_stored) == (0, 3, 0)
+
+
+@USE_ASYNC
+@ARRANGEMENT
+def test_full_run_after_a_load_only_run_selects_as_before(
+    use_async: bool, arrangement: str, tmp_path: Path
+) -> None:
+    """A load-only run's choices held in memory never reach a later full run."""
+    pipeline = Pipeline("memory", tmp_path, arrangement, use_async)
+    first = _linked_older_newer_missing_and_unlinked_newest(pipeline)
+    job = pipeline.job(first)
+    assert pipeline.run(job, load_only=True).ok
+    assert _rows(job) == _served(10)
+
+    summary = pipeline.run(job)
+
+    assert summary.ok
+    assert _rows(job) == _served(30)
+    assert pipeline.calls == []
+    node = summary.nodes["compute"]
+    assert (node.computed, node.reused, node.not_stored) == (0, 3, 0)
+
+
+@USE_ASYNC
+@ARRANGEMENT
+def test_load_only_run_after_a_full_run_serves_what_a_fresh_job_serves(
+    use_async: bool, arrangement: str, tmp_path: Path
+) -> None:
+    """A load-only run after a full run on one job selects as on a fresh job."""
+    pipeline = Pipeline("memory", tmp_path, arrangement, use_async)
+    first = _linked_older_newer_missing_and_unlinked_newest(pipeline)
+    job = pipeline.job(first)
+    assert pipeline.run(job).ok
+
+    summary = pipeline.run(job, load_only=True)
+    fresh = pipeline.job(first)
+    fresh_summary = pipeline.run(fresh, load_only=True)
+
+    assert summary.ok and fresh_summary.ok
+    assert _rows(job) == _rows(fresh)
+    assert pipeline.calls == []

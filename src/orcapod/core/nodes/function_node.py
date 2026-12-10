@@ -1843,6 +1843,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
     # Rows of the last completed run whose function raised (error_policy "continue"):
     # such a run is never current, so the next run retries them (ITL-1095).
     _run_failed: int = 0
+    # Instance ids whose in-memory entry a load-only run chose differently from a full
+    # run: an older matched record that a newer record, its result missing from the
+    # selected result database, would hide in a full run (ITL-2217). A full run drops
+    # these entries before it looks anything up, so it selects as it always has.
+    _load_only_choices: frozenset[bytes] = frozenset()
     # A restored node's latest committed run, independent of held output and
     # of later bindings. Its path can differ from the descriptor's path.
     _committed_run: tuple[ContentHash, tuple[str, ...]] | None = None
@@ -2005,6 +2010,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         """
         self._pipeline_preflight_checked = False
         self._token_column_types = None
+        self._drop_load_only_choices()
         self._refresh_stored_tables()
         if self._delivers_side_effects:
             self._stale_tables_checked = False
@@ -2467,6 +2473,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         self._run_load_only = False
         self._run_not_stored = 0
         self._run_failed = 0
+        self._load_only_choices = frozenset()
         # No content established: the node, and every node downstream, is stale.
         self._set_modified_time(None)
 
@@ -2620,10 +2627,18 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         inputs: Iterable[
             tuple[TagProtocol, DataProtocol, bytes | SpiralDBEntryMissingError]
         ],
+        *,
+        load_only: bool,
     ) -> None:
-        """Load the stored entries of inputs with a valid instance ID."""
+        """Load the stored entries of inputs with a valid instance ID.
+
+        Args:
+            inputs: The input rows with their instance ids.
+            load_only: Whether the run is load-only, which selects among an
+                instance's records as ``_stored_rows_stream`` describes.
+        """
         entries = [eid for _, _, eid in inputs if isinstance(eid, bytes)]
-        _ = self.get_cached_results(instance_ids=entries)
+        _ = self.get_cached_results(instance_ids=entries, load_only=load_only)
 
     def _execute_stored_results(
         self,
@@ -2668,7 +2683,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             tag_schema = input_stream.output_schema(columns={"system_tags": True})[0]
             ctx_obs.on_node_start(node_label, node_hash, tag_schema=tag_schema)
             with self._input_entries(input_stream.iter_data()) as (inputs, _):
-                self._lookup_stored_inputs(inputs)
+                self._lookup_stored_inputs(inputs, load_only=load_only)
             if not load_only and self._has_missing_stored_inputs(inputs):
                 raise self._cannot_compute_error()
             for tag, data, entry_id in inputs:
@@ -2727,7 +2742,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             )[0]
             ctx_obs.on_node_start(node_label, node_hash, tag_schema=tag_schema)
             inputs = await self._input_entries_of_channel(input_channel)
-            self._lookup_stored_inputs(inputs)
+            self._lookup_stored_inputs(inputs, load_only=load_only)
             if not load_only and self._has_missing_stored_inputs(inputs):
                 raise self._cannot_compute_error()
             loaded_ids: list[bytes] = []
@@ -4193,8 +4208,18 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         self._cached_output_table = None
         self._cached_content_hash_column = None
 
+    def _drop_load_only_choices(self) -> None:
+        """Drop the in-memory entries a load-only run chose differently (ITL-2217)."""
+        if not self._load_only_choices:
+            return
+        for instance_id in self._load_only_choices:
+            _ = self._cached_output_datas.pop(instance_id, None)
+        self._load_only_choices = frozenset()
+        self._cached_output_table = None
+        self._cached_content_hash_column = None
+
     def get_cached_results(
-        self, instance_ids: list[bytes]
+        self, instance_ids: list[bytes], *, load_only: bool = False
     ) -> dict[bytes, tuple[TagProtocol, DataProtocol]]:
         """Public cache façade: return already-computed results for the given instance ids.
 
@@ -4210,6 +4235,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         Args:
             instance_ids: Stable instance ids (from ``compute_instance_id``)
                 to look up.
+            load_only: Select as a load-only run does (``_stored_rows_stream``,
+                ITL-2217). A placeholder held in memory is looked up again then, since
+                a load-only run may serve a matched record for it. Otherwise the
+                entries a load-only run chose are dropped first, so the lookup
+                selects as a full run always has.
 
         Returns:
             Mapping from instance_id to ``(tag, output_data)`` for found entries.
@@ -4219,9 +4249,20 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         if self._cached_function_pod is None or not instance_ids:
             return {}
 
-        missing = [eid for eid in instance_ids if eid not in self._cached_output_datas]
+        if load_only:
+            missing = [
+                eid
+                for eid in instance_ids
+                if eid not in self._cached_output_datas
+                or isinstance(self._cached_output_datas[eid][1], EmptyData)
+            ]
+        else:
+            self._drop_load_only_choices()
+            missing = [
+                eid for eid in instance_ids if eid not in self._cached_output_datas
+            ]
         if missing:
-            loaded = self._load_cached_entries(missing)
+            loaded = self._load_cached_entries(missing, load_only=load_only)
             self._cached_output_datas.update(loaded)
             if loaded:
                 self._cached_output_table = None
@@ -5442,17 +5483,24 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         )
 
     def _stored_rows_stream(
-        self, fetched: _JoinedRecords
+        self, fetched: _JoinedRecords, *, load_only: bool
     ) -> tuple[list[bytes], ArrowTableStream, list[uuid.UUID]] | None:
         """Return the persistent stored rows of *fetched* as a stream.
 
         The stream is built over the stored Arrow records with the internal
         columns dropped, so every column keeps the type it was stored with.
         An instance with several matched records contributes only the one with the
-        latest ``__recorded_at``, breaking ties by the greater result id. A newer
-        record whose result the selected result database does not hold never hides
-        an older matched one (ITL-2217): the matched record is served, in ephemeral
-        mode as in persistent mode (ITL-1525).
+        latest ``__recorded_at``, breaking ties by the greater result id.
+
+        In a full run, a newer record whose result the selected result database does
+        not hold hides the older matched one: the instance is left to the placeholder
+        and the lookup by input hash. In a load-only run it never does (ITL-2217): the
+        matched record is served, in ephemeral mode as in persistent mode (ITL-1525),
+        and the instance is noted in ``_load_only_choices``.
+
+        Args:
+            fetched: The joined pipeline and result records.
+            load_only: Whether the run is load-only.
 
         Returns:
             The instance id of each row, in stream order, the stream, and the
@@ -5477,6 +5525,21 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 recorded_at[row], result_ids[row]
             ) > _pipeline_record_order(recorded_at[current], result_ids[current]):
                 chosen_row[instance_id] = row
+        hidden = {
+            instance
+            for instance, row in chosen_row.items()
+            if instance in fetched.empty_taginfo_rows
+            and recorded_at[row]
+            < fetched.empty_taginfo_rows[instance][PIPELINE_RECORDED_AT_COL]
+        }
+        if load_only:
+            self._load_only_choices = self._load_only_choices | hidden
+        else:
+            chosen_row = {
+                instance: row
+                for instance, row in chosen_row.items()
+                if instance not in hidden
+            }
         if not chosen_row:
             return None
         instance_ids = list(chosen_row)
@@ -5502,6 +5565,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
     def _load_cached_entries(
         self,
         instance_ids: list[bytes] | None = None,
+        *,
+        load_only: bool = False,
     ) -> "dict[bytes, tuple[TagProtocol, DataProtocol]]":
         """DB loader: fetch ``(tag, data)`` pairs from the pipeline and result databases.
 
@@ -5521,6 +5586,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         Args:
             instance_ids: If provided, load only these specific instance ids.
                 If ``None``, load all records for this node.
+            load_only: Select among an instance's records as a load-only run does
+                (``_stored_rows_stream``, ITL-2217).
 
         Returns:
             dict mapping instance_id → ``(tag, data)``. Empty dict when either
@@ -5537,7 +5604,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         loaded: dict[bytes, tuple[TagProtocol, DataProtocol]] = {}
 
         # --- Process normal (fully matched) rows ---
-        stored = self._stored_rows_stream(fetched)
+        stored = self._stored_rows_stream(fetched, load_only=load_only)
         if stored is not None:
             instance_ids_col, stream, data_ids = stored
             for instance, data_id, (tag, data) in zip(
@@ -5550,7 +5617,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         # --- Process EmptyData tokens (ephemeral misses) ---
         for instance, empty_data in fetched.empty_data_tokens.items():
             if instance in loaded:
-                # A matched result wins, however recent the missing one (ITL-2217).
+                # A matched result served here wins over the placeholder; in a full
+                # run a newer missing result has already hidden it (ITL-2217).
                 continue
             # The stored row with its stored Arrow types, never Python values: a
             # type inferred again (int8 as int64) would give the tag another hash,
