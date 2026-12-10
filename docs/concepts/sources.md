@@ -1704,6 +1704,83 @@ Only a source can do this. An operator rearranges rows and columns, and every da
 emits was already a data value of its input; turning a tag value into a data value creates
 new data, which is what a source is for.
 
+### `Constant`: values every row receives
+
+A function sometimes needs a value that is the same for every row: a threshold, a mode, a
+scale. `Constant` is a source of one row with no tag column and one data column per value.
+Given to a function pod beside a stream with tags, the pod's automatic join is a cross
+product, so every row receives the values. A value is data like any other: it enters each
+row's hash, so stored results stay correct when it changes.
+
+```python
+import pyarrow as pa
+
+from orcapod import function_pod
+from orcapod.sources import ArrowTableSource, Constant
+
+
+@function_pod(output_keys="score")
+def score(brightness: float, threshold: float, mode: str) -> float:
+    factor = 2.0 if mode == "fast" else 1.0
+    return (brightness - threshold) * factor
+
+
+images = ArrowTableSource(
+    pa.table(
+        {
+            "subject": ["m1", "m1", "m2"],
+            "session": [1, 2, 1],
+            "brightness": [0.75, 1.25, 1.5],
+            "exposure": [10, 20, 30],
+        }
+    ),
+    tag_columns=["subject", "session"],
+    tag_only_columns=True,
+    infer_nullable=True,
+    source_id="images",
+)
+settings = Constant(threshold=0.5, mode="fast")
+scores = score.pod(images, settings)
+print(scores.as_table().sort_by([("subject", "ascending"), ("session", "ascending")]).to_pylist())
+# [{'subject': 'm1', 'session': 1, 'score': 0.5}, {'subject': 'm1', 'session': 2, 'score': 1.5}, {'subject': 'm2', 'session': 1, 'score': 2.0}]
+print(settings.keys())
+# ((), ('mode', 'threshold'))
+print(settings.source_id.startswith("constant_v1:arrow_v1:"))
+# True
+```
+
+The rules:
+
+- A value is exactly a `bool`, `int`, `float`, `str` or `bytes` (Arrow `bool`, `int64`,
+  `double`, `large_string`, `large_binary`), and every column is non-nullable. Anything
+  else is refused when the `Constant` is built, as are an `int` outside the `int64` range,
+  a NaN or infinite `float`, and `-0.0`: Orcapod hashes `-0.0` as `0.0`, so it would have
+  the source id and hashes of `0.0` while storing other bits; write `0.0`.
+- The columns are in name order, whatever order the values are given in, so the order of
+  the keywords changes no hash and no source id. The row's record id is its position,
+  `row_0`.
+- The default name is the hash of the row, so the values enter the default source id. A
+  given `source_id` is the name. Values are given as keywords or as one mapping, never
+  both; the mapping form is for a name a keyword cannot spell, such as a column named
+  `source_id`.
+- Equal `Constant`s (the same values, of the same types, and the same given name or none)
+  are one object while one is alive, so one value written twice in a job is one source.
+  `True`, `1` and `1.0` are three values.
+
+```python
+named = Constant({"source_id": "camera-2", "gain": 1.5}, source_id="camera_settings")
+print(named.source_id)
+# constant_v1:camera_settings
+print(named.as_table().to_pylist())
+# [{'gain': 1.5, 'source_id': 'camera-2'}]
+print(Constant(mode="fast", threshold=0.5) is settings)
+# True
+```
+
+A given name is a job slot like any source, so `job.bind(sources={"camera_settings":
+Constant({"source_id": "camera-3", "gain": 2.0}, source_id="camera_settings")})` runs the
+job with other values. `Constant` is provisional (below).
+
 ### Provisional sources
 
 Data context v1 freezes the hashes of Orcapod at the 0.4.0 release. A provisional source is
@@ -1716,12 +1793,13 @@ of its rows and of every step downstream of it, which then compute their results
 from orcapod.sources import PROVISIONAL_SOURCES
 
 print(sorted(PROVISIONAL_SOURCES))
-# ['DerivedSource', 'PollingSource']
+# ['Constant', 'DerivedSource', 'PollingSource']
 ```
 
 | Source | What is still open |
 |---|---|
 | `PollingSource` | Its default source id hashes the implementation's identity. Its provisional content hash holds the source id, implementation identity, sorted tag names and record ID columns. The tag and data schemas, including data-tags, enter the pipeline hash. |
+| `Constant` | Its identity, its value types and the sharing of equal `Constant`s (ITL-2213) |
 | `DerivedSource`, both forms | the plain form (`node.as_source()`) hashes its full source id, Arrow schema identity, empty key tuple and record-id policy (ITL-1564); the `tags_as_data` form changed just before this release (ITL-1317) |
 
 So everything built on a `DerivedSource`, whether it came from `node.as_source()` or from

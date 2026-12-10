@@ -36,6 +36,10 @@ PROVISIONAL_SOURCES: Mapping[str, str] = MappingProxyType(
         # node both forms default to the job-qualified source id; over another
         # source the tags_as_data form requires an explicit source id (ITL-1313).
         "DerivedSource": "ITL-1317",
+        # A source of one row of constant values (ITL-2213): the values enter its
+        # default source id and every row's data hash; its identity and the sharing
+        # of equal Constants are not frozen.
+        "Constant": "ITL-2213",
     }
 )
 """The provisional sources: class name to the issue that decides its identity."""
