@@ -861,9 +861,15 @@ computes from which sources. The database bindings (the job database and the
 result database) are not part of it: they are compared for deduplication,
 through the document hash, so publishing the same pipeline with other database
 bindings creates a new version with the same job hash. The job hash is built
-from the identity chains of the job's leaf nodes, the nodes no other node
-reads: each leaf's content hash, pipeline hash and node hash, in no order.
-Through those chains the leaves commit to every node above them. Node labels,
+from the identity chains of every compiled node of the job: each node's content
+hash, pipeline hash and node hash, in no order. A source node enters with the
+content hash of its bound source; when a loaded job cannot rebuild a source
+(such as an in-memory one), its saved binding's content hash stands in, so the
+loaded job keeps the job hash it was saved with. A node fed by an unbound slot
+has no content hash and enters with its pipeline and node hash only;
+the bound nodes above it still enter with theirs, so binding another source to
+a bound slot changes the job hash even when the pipeline's last step reads an
+unbound slot. Node labels,
 the pipeline name, the description, the author, database bindings and run
 state do not enter it, so two versions that differ only in
 a label or a database binding share one job hash. Any change to a node's
@@ -886,8 +892,8 @@ against the current version.
 If a flush fails before committing, retry the same publication on the same
 repository instance to reuse its original saved text and publication metadata.
 If readback fails and a newer job has a different hash, the retry can
-still return the originally attempted version if its committed job hash
-matches. When the add is refused and readback fails, the repository keeps
+still return the originally attempted version if its committed job hash and
+document hash both match. When the add is refused and readback fails, the repository keeps
 the attempted version for verification. If the retry finds no matching
 publication, it uses an earlier accepted candidate if one exists. Otherwise,
 it publishes using the new call's saved state, author, description, and

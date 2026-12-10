@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable
+from contextlib import ExitStack
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -25,7 +27,7 @@ from orcapod.pipeline.repository import (
     PIPELINE_DOCUMENT_HASH_LABEL,
     PIPELINE_IDENTITY_HASH_LABEL,
 )
-from orcapod.sources import ArrowTableSource, DictSource
+from orcapod.sources import ArrowTableSource, CSVSource, DictSource
 from orcapod.types import ContentHash, Schema
 
 
@@ -70,7 +72,6 @@ def _hash(job: PipelineJob) -> str:
 def test_the_job_hash_carries_the_identity_label() -> None:
     job = _job(lambda: add.pod(_source(), label="total"))
     assert _hash(job).startswith(f"{PIPELINE_IDENTITY_HASH_LABEL}:")
-    assert PIPELINE_IDENTITY_HASH_LABEL == "pipeline_identity_v1"
 
 
 def test_relabelling_a_node_leaves_the_hash_unchanged() -> None:
@@ -100,24 +101,22 @@ def test_building_after_other_pipelines_leaves_the_hash_unchanged() -> None:
     assert _hash(first) == _hash(later)
 
 
-@pytest.mark.parametrize("order", [("add", "subtract"), ("subtract", "add")])
-def test_several_leaves_in_any_order_give_one_hash(order: tuple[str, str]) -> None:
-    pods = {"add": add, "subtract": subtract}
+def test_several_nodes_in_any_encounter_order_give_one_hash() -> None:
+    """The hash sorts the nodes: reversing the compiled node order changes nothing."""
 
-    def build_in(sequence: tuple[str, ...]) -> Callable[[], object]:
-        def build() -> None:
-            source = _source()
-            for key in sequence:
-                _ = pods[key].pod(source, label=key)
+    def build() -> None:
+        source = _source()
+        _ = add.pod(source, label="add")
+        _ = subtract.pod(source, label="subtract")
 
-        return build
-
-    reference = _job(build_in(("add", "subtract")))
-    ordered = _job(build_in(order))
-    upstream = {u for u, _ in ordered._graph_edges}
-    leaves = [h for h in ordered._persistent_node_map if h not in upstream]
-    assert len(leaves) == 2
-    assert _hash(ordered) == _hash(reference)
+    job = _job(build)
+    before = _hash(job)
+    compiled = job._persistent_node_map  # pyright: ignore[reportPrivateUsage]
+    assert len(compiled) == 3
+    reversed_map = dict(reversed(list(compiled.items())))
+    assert list(reversed_map) != list(compiled)
+    with patch.object(job, "_persistent_node_map", reversed_map):
+        assert _hash(job) == before
 
 
 def test_a_second_leaf_changes_the_hash() -> None:
@@ -230,13 +229,99 @@ def test_an_unbound_leaf_publishes_with_a_defined_hash() -> None:
     assert _hash(_job(build)) == _hash(_job(build))
 
 
-def test_an_unread_bound_source_is_a_leaf() -> None:
-    def with_unread() -> None:
-        _ = add.pod(_source(), label="total")
-        _ = _source("unused").map_data(x="z", label="ignored")
+def _without_operator(job: PipelineJob, label: str, path: Path) -> PipelineJob:
+    """Save the job, remove one operator node from the document, load it again.
 
-    plain = _job(lambda: add.pod(_source(), label="total"))
-    assert _hash(plain) != _hash(_job(with_unread))
+    No job built in a session holds a source that nothing reads; a saved job can.
+    """
+    document = json.loads(job._saved_text())  # pyright: ignore[reportPrivateUsage]
+    nodes = document["pipeline"]["nodes"]
+    removed = next(key for key, node in nodes.items() if node["label"] == label)
+    del nodes[removed]
+    document["pipeline"]["edges"] = [
+        edge for edge in document["pipeline"]["edges"] if removed not in edge
+    ]
+    for field in ("node_job_content_hashes", "expected_rows"):
+        if isinstance(document["run"].get(field), dict):
+            _ = document["run"][field].pop(label, None)
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return PipelineJob.load(path, database=InMemoryArrowDatabase())
+
+
+def test_a_bound_source_that_nothing_reads_enters_the_hash(tmp_path: Path) -> None:
+    csv = tmp_path / "extra.csv"
+    _ = csv.write_text("group,trial,z\na,1,3\n", encoding="utf-8")
+
+    def build(extra_id: str) -> Callable[[], object]:
+        def inner() -> None:
+            _ = add.pod(_source(), label="total")
+            extra = CSVSource(
+                str(csv),
+                tag_columns=["group", "trial"],
+                tag_only_columns=True,
+                source_id=extra_id,
+            )
+            _ = extra.map_data(z="w", label="reader")
+
+        return inner
+
+    first = _without_operator(_job(build("extra")), "reader", tmp_path / "a.json")
+    other = _without_operator(_job(build("other")), "reader", tmp_path / "b.json")
+    assert sorted(first.nodes) == ["extra", "measurements", "total"]
+    assert len(first._graph_edges) == 1  # pyright: ignore[reportPrivateUsage]
+    baseline = _hash(_job(lambda: add.pod(_source(), label="total")))
+    assert len({baseline, _hash(first), _hash(other)}) == 3
+
+
+def test_a_bound_slot_upstream_of_an_unbound_leaf_enters_the_hash() -> None:
+    """A join of a bound and an unbound slot: the bound source still counts."""
+    table = pa.table(
+        {"group": ["a"], "trial": [1], "x": [1]},
+        schema=pa.schema(
+            [
+                pa.field("group", pa.large_string(), nullable=False),
+                pa.field("trial", pa.int64(), nullable=False),
+                pa.field("x", pa.int64(), nullable=False),
+            ]
+        ),
+    )
+
+    def left_source(record_id_columns: tuple[str, ...]) -> ArrowTableSource:
+        return ArrowTableSource(
+            table,
+            tag_columns=["group", "trial"],
+            tag_only_columns=True,
+            source_id="left",
+            record_id_columns=record_id_columns,
+        )
+
+    def build(record_id_columns: tuple[str, ...]) -> Callable[[], object]:
+        def inner() -> None:
+            left = left_source(record_id_columns)
+            right = SourceNode(
+                name="right",
+                tag_schema=Schema({"group": str, "trial": int}),
+                data_schema=Schema({"y": int}),
+            )
+            _ = left.join(right, label="joined")
+
+        return inner
+
+    by_position = _job(build(()))
+    by_key = _job(build(("group", "trial")))
+    joined = (by_position.nodes["joined"], by_key.nodes["joined"])
+    assert joined[0].pipeline_hash() == joined[1].pipeline_hash()
+    assert joined[0].node_hash() == joined[1].node_hash()
+    assert (
+        by_position.nodes["left"].content_hash() != by_key.nodes["left"].content_hash()
+    )
+    assert _hash(by_position) != _hash(by_key)
+
+    # Rebinding the bound slot of one job to the other source changes it too.
+    before = _hash(by_position)
+    by_position.bind(sources={"left": left_source(("group", "trial"))})
+    assert _hash(by_position) != before
+    assert _hash(by_position) == _hash(by_key)
 
 
 def test_same_identity_with_another_saved_document_is_a_new_version() -> None:
@@ -317,38 +402,130 @@ def test_a_relabel_or_database_binding_changes_the_document_hash_only() -> None:
     )
 
 
+def _joined_rows(source_id: str, column: str) -> DictSource:
+    return DictSource(
+        data=[{"group": "a", "trial": 1, column: 1}],
+        tag_columns=["group", "trial"],
+        tag_only_columns=True,
+        source_id=source_id,
+    )
+
+
 def test_the_document_hash_ignores_versions_run_fields_and_edge_order() -> None:
     """The comparable document leaves out exactly the advisory fields."""
-    job = _job(lambda: add.pod(_source(), label="total"))
+
+    def build() -> None:
+        joined = _joined_rows("left", "x").join(_joined_rows("right", "y"))
+        _ = add.pod(joined, label="total")
+
+    job = _job(build)
+    job.run()
     store = InMemoryArrowDatabase()
     repository = PipelineRepository(store)
     first = repository.publish(job)
-    document = json.loads(job._saved_text())  # pyright: ignore[reportPrivateUsage]
-    document["orcapod_version"] = "0.0.0"
-    document["pipeline"]["orcapod_version"] = "0.0.0"
-    document["pipeline"]["edges"] = list(reversed(document["pipeline"]["edges"]))
-    document["run"].update(
-        run_id="another", status="pending", unbound_sources=[], expected_rows={}
+    original = json.loads(job._saved_text())  # pyright: ignore[reportPrivateUsage]
+    edges = original["pipeline"]["edges"]
+    assert len(edges) == 3
+    changed = json.loads(json.dumps(original))
+    changed["orcapod_version"] = "0.0.0"
+    changed["pipeline"]["orcapod_version"] = "0.0.0"
+    changed["pipeline"]["edges"] = list(reversed(edges))
+    slot = sorted(original["bindings"]["sources"])[0]
+    changed["run"].update(
+        run_id="another",
+        status="pending",
+        unbound_sources=[slot],
+        expected_rows={"total": 99},
     )
-    with patch.object(job, "_saved_text", return_value=json.dumps(document)):
+    for field in ("run_id", "status", "unbound_sources", "expected_rows"):
+        assert changed["run"][field] != original["run"].get(field), field
+    assert changed["pipeline"]["edges"] != edges
+    with patch.object(job, "_saved_text", return_value=json.dumps(changed)):
         assert repository.publish(job) == first
-    document["run"]["node_job_content_hashes"] = {}
-    with patch.object(job, "_saved_text", return_value=json.dumps(document)):
+    changed["run"]["node_job_content_hashes"] = {}
+    with patch.object(job, "_saved_text", return_value=json.dumps(changed)):
         second = repository.publish(job)
     assert (second.version, second.job_hash) == (2, first.job_hash)
 
 
+_READS = ("get_all_records", "get_record_by_id", "get_records_with_column_value")
+
+
+@pytest.mark.parametrize(
+    "access", ["list", "versions", "load_latest", "load_pinned", "publish"]
+)
 def test_a_repository_table_of_the_earlier_layout_is_reported_not_read(
-    caplog: pytest.LogCaptureFixture,
+    caplog: pytest.LogCaptureFixture, access: str
 ) -> None:
     store = InMemoryArrowDatabase()
+    old_path = ("_pipeline_repository", "prdb_v1")
     old = pa.table({"__record_id": [b"old"], "pipeline_name": ['["daily"]']})
-    store.add_records(("_pipeline_repository", "prdb_v1"), old, "__record_id")
+    store.add_records(old_path, old, "__record_id")
     store.flush()
     repository = PipelineRepository(store)
-    with caplog.at_level(logging.WARNING):
-        assert repository.list_pipelines() == []
-        assert repository.list_versions("daily") == []
-    reports = [r for r in caplog.records if "prdb_v1" in r.getMessage()]
-    assert len(reports) == 1
-    assert repository.publish(_job(lambda: add.pod(_source()))).version == 1
+    read_paths: list[tuple[str, ...]] = []
+
+    def spy(method: str) -> Callable[..., Any]:
+        original = getattr(store, method)
+
+        def read(path: tuple[str, ...], *args: Any, **kwargs: Any) -> Any:
+            read_paths.append(path)
+            return original(path, *args, **kwargs)
+
+        return read
+
+    with ExitStack() as stack:
+        for method in _READS:
+            _ = stack.enter_context(patch.object(store, method, spy(method)))
+        _ = stack.enter_context(caplog.at_level(logging.WARNING))
+        if access == "list":
+            assert repository.list_pipelines() == []
+        elif access == "versions":
+            assert repository.list_versions("daily") == []
+        elif access in ("load_latest", "load_pinned"):
+            with pytest.raises(KeyError):
+                _ = repository.load("daily", ver=1 if access == "load_pinned" else None)
+        else:
+            assert repository.publish(_job(lambda: add.pod(_source()))).version == 1
+        # The first access reports the table; later ones do not report it again.
+        assert sum("prdb_v1" in r.getMessage() for r in caplog.records) == 1
+        _ = repository.list_pipelines()
+    assert sum("prdb_v1" in r.getMessage() for r in caplog.records) == 1
+    assert read_paths
+    assert old_path not in read_paths
+
+
+def test_a_refused_version_is_retired_by_a_winner_of_one_identity() -> None:
+    """A committed row with the same job hash but another document is not ours."""
+    store = InMemoryArrowDatabase()
+    repository = PipelineRepository(store)
+    other = PipelineRepository(store)
+    refused = _job(lambda: add.pod(_source(), label="total"))
+    with (
+        patch.object(store, "add_records", side_effect=ValueError("refused")),
+        patch.object(store, "get_record_by_id", side_effect=OSError("readback")),
+        pytest.raises(ValueError, match="refused"),
+    ):
+        _ = repository.publish(refused)
+    assert len(repository._refused_versions) == 1  # pyright: ignore[reportPrivateUsage]
+
+    winner = other.publish(_job(lambda: add.pod(_source(), label="sum")))
+    assert winner.version == 1
+    published = repository.publish(refused)
+    assert (published.version, published.job_hash) == (2, winner.job_hash)
+    assert published.function_nodes == ("total",)
+    assert not repository._refused_versions  # pyright: ignore[reportPrivateUsage]
+    assert repository.list_versions("daily") == [winner, published]
+
+
+def test_a_loaded_job_with_a_slot_it_cannot_rebuild_hashes_as_saved() -> None:
+    """An in-memory source is not rebuilt; its saved binding answers for it."""
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    job = PipelineJob(name="daily", database=database)
+    with job:
+        _ = add.pod(_source(), label="total")
+    published = repository.publish(job)
+    loaded = repository.load(published.name, database=database)
+    assert loaded.nodes["measurements"].bound_source is None
+    assert repository.publish(loaded) == published

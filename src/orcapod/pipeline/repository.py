@@ -22,8 +22,10 @@ from orcapod.contexts.stored import (
 from orcapod.databases._pending_commits import PendingCommit, observe_records
 from orcapod.errors import SpiralDBWritePermissionError, UnboundSourceError
 from orcapod.hashing.labelled_hash import canonical_json
+from orcapod.core.nodes.source_node import SourceNodeBase
 from orcapod.pipeline.graph import saved_slot_name
 from orcapod.pipeline.job import PipelineJob
+from orcapod.pipeline.serialization import saved_source_identifiers
 from orcapod.pipeline.source_only_job import SourceOnlyPipelineJob
 from orcapod.protocols.database_protocols import PublisherIdentityProtocol
 from orcapod.system_constants import PIPELINE_REPOSITORY_SCHEMA_VERSION, constants
@@ -84,33 +86,62 @@ def _source_slots(document: dict[str, Any]) -> tuple[str, ...]:
     )
 
 
-def _publication_hash(job: PipelineJob) -> ContentHash:
-    """Hash the identity chains of the job's leaf nodes, in no order.
+def _source_content(job: PipelineJob, node: SourceNodeBase) -> str | None:
+    """Return the content hash of the source bound to a source node, as text.
 
-    A leaf is a compiled node that no other node reads, including a bound
-    source that nothing reads. Each leaf enters as the labelled text of its
-    content hash (null while a contributing source slot is unbound), pipeline
-    hash and node hash, and the leaves are sorted. Through the Merkle chains
-    the leaves commit to every node upstream of them. Node labels, the
+    A live binding answers for itself. A slot that a loaded job could not
+    rebuild answers with the content hash its saved binding records, so a
+    loaded job hashes as the job that was saved. Null when neither is known.
+    """
+    bound = getattr(node, "bound_source", None)
+    if bound is not None:
+        try:
+            return bound.content_hash().to_string()
+        except UnboundSourceError:
+            return None
+    saved = job._unresolved_sources.get(node.name)
+    if saved is None:
+        return None
+    hashes = [
+        value
+        for kind, value in saved_source_identifiers(saved)
+        if kind == "content_hash"
+    ]
+    return hashes[0] if hashes else None
+
+
+def _publication_hash(job: PipelineJob) -> ContentHash:
+    """Hash the identity chains of every compiled node of the job, in no order.
+
+    Each node enters as `[content, pipeline hash, node hash]`, as labelled
+    text, and the nodes are sorted. For a source node the content is the
+    content hash of its bound source (for a slot a loaded job could not
+    rebuild, the one its saved binding records); for every other node it is
+    the node's content hash, null while a contributing source slot is unbound.
+    Every node enters, not only the leaves (developer, ITL-2168): a node fed
+    by an unbound slot has no content hash, and the bound nodes above it must
+    still contribute theirs. When every slot is bound this is partly redundant
+    through the Merkle chains. Node labels, the pipeline name, the
     publication's description and author, database bindings and run state do
     not enter.
     """
-    upstream_hashes = {upstream for upstream, _ in job._graph_edges}
-    leaves: list[list[str | None]] = []
-    for node_hash, node in job._persistent_node_map.items():
-        if node_hash in upstream_hashes:
-            continue
-        try:
-            content: str | None = node.content_hash().to_string()
-        except UnboundSourceError:
-            content = None
-        leaves.append(
+    nodes: list[list[str | None]] = []
+    for node in job._persistent_node_map.values():
+        content: str | None
+        if isinstance(node, SourceNodeBase):
+            content = _source_content(job, node)
+        else:
+            try:
+                content = node.content_hash().to_string()
+            except UnboundSourceError:
+                content = None
+        nodes.append(
             [content, node.pipeline_hash().to_string(), node.node_hash().to_string()]
         )
-    leaves.sort(key=lambda leaf: json.dumps(leaf))
+    nodes.sort(key=lambda entry: json.dumps(entry))
     return ContentHash(
         method=PIPELINE_IDENTITY_HASH_LABEL,
-        digest=hashlib.sha256(canonical_json(leaves)).digest(),
+        digest=hashlib.sha256(canonical_json(nodes)).digest(),
     )
 
 
@@ -172,10 +203,11 @@ class PipelinePublication:
         name: The publication's repository name components.
         version: The publication number for this name, starting at 1.
         published_at: The publication time in UTC.
-        job_hash: The labelled identity hash of the job's leaf nodes
+        job_hash: The labelled identity hash of the job's compiled nodes
             (`pipeline_identity_v1`): what the job computes from which sources.
-            Labels, description, author and database bindings do not enter it;
-            publishing compares the saved document, which records them.
+            Node labels and database bindings do not enter it; they are in the
+            saved document, compared through its document hash. The author and
+            description are publication metadata and enter neither hash.
         function_nodes: Sorted labels of the saved function nodes.
         source_slots: Sorted names of the saved input source slots.
         author: The supplied author or authenticated identity, if available.
@@ -252,7 +284,11 @@ class PipelineRepository:
         ).encode("utf-8")
 
     def _report_old_layouts(self) -> None:
-        """Report, once, repository tables of another layout found by name."""
+        """Report, once, repository tables of another layout found by name.
+
+        Every read of the repository table (metadata or one publication) calls
+        this first, so any first access reports a table of another layout.
+        """
         if self._old_layouts_reported:
             return
         self._old_layouts_reported = True
@@ -496,6 +532,7 @@ class PipelineRepository:
             _ = self._refused_versions.pop(key, None)
 
     def _publication_rows(self, name: tuple[str, ...], version: int) -> pa.Table | None:
+        self._report_old_layouts()
         rows = self._database.get_record_by_id(
             _TABLE_PATH, self._record_id(name, version), committed_only=True
         )
