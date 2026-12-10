@@ -706,7 +706,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         before every node it reached has them, compiling and running are refused
         until a bind completes (``job.bind(database=...)``), which gives every node
         the job's databases. After an interrupted compile, running is refused until
-        a compile completes too (ITL-2202): a bind does not finish its graph.
+        a compile completes too (ITL-2202): a bind does not finish its graph. In a
+        job without a database, an interrupted compile needs only that compile.
 
         A node is rebuilt when a loaded job is first extended, and when its step is
         recorded again with another pod object of the same identity. A rebuilt node
@@ -764,36 +765,36 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             if validate_nodes is not None:
                 validate_nodes(nodes)
             self._refuse_dropped_attachments(nodes)
-            if database_views is None:
-                return
-            # A node kept from the last compile keeps what is attached to it
-            # (ITL-2122): the job's databases go to new nodes only.
-            self._require_attachable_databases(
-                (node for node in nodes if id(node) not in self._kept_node_ids),
-                *database_views,
-            )
-            # Check stored feedback with the views the compiled nodes will have: a
-            # kept node its own, a new one the job's pipeline view.
-            pipeline_db, _ = database_views
-            with prospective_stored_source_database_views(
-                self,
-                pipeline_db,
-                attach_functions=self._unresolved_result_database is None,
-                new_nodes=nodes,
-                kept=frozenset(
-                    id(node) for node in nodes if id(node) in self._kept_node_ids
-                ),
-            ):
-                for node in nodes:
-                    if isinstance(node, SourceJobNode):
-                        dependency = independent_source_dependency(
-                            node.bound_source, self
-                        )
-                        if dependency is not None:
-                            raise binding_dependency_error(dependency, node.name)
-            # From here to the end of the installation below, an interruption
-            # leaves published nodes without the job's databases. Each node knows
-            # its job before it is published, so its own run() sees the mark.
+            if database_views is not None:
+                # A node kept from the last compile keeps what is attached to it
+                # (ITL-2122): the job's databases go to new nodes only.
+                self._require_attachable_databases(
+                    (node for node in nodes if id(node) not in self._kept_node_ids),
+                    *database_views,
+                )
+                # Check stored feedback with the views the compiled nodes will have: a
+                # kept node its own, a new one the job's pipeline view.
+                pipeline_db, _ = database_views
+                with prospective_stored_source_database_views(
+                    self,
+                    pipeline_db,
+                    attach_functions=self._unresolved_result_database is None,
+                    new_nodes=nodes,
+                    kept=frozenset(
+                        id(node) for node in nodes if id(node) in self._kept_node_ids
+                    ),
+                ):
+                    for node in nodes:
+                        if isinstance(node, SourceJobNode):
+                            dependency = independent_source_dependency(
+                                node.bound_source, self
+                            )
+                            if dependency is not None:
+                                raise binding_dependency_error(dependency, node.name)
+            # From here to the end of the compile, an interruption leaves an
+            # unfinished graph, and, when the job has databases, published nodes
+            # without them. Each node knows its job before it is published, so its
+            # own run() sees the marks, with or without a database (ITL-2202).
             for node in nodes:
                 if isinstance(node, RunHoldingNode):
                     node._set_pipeline_job(self)  # pyright: ignore[reportPrivateUsage]  # owner before publication (ITL-2122)
@@ -802,7 +803,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     and id(node) not in self._kept_node_ids
                 ):
                     node._set_binding_owner(self)  # pyright: ignore[reportPrivateUsage]  # owner before publication (ITL-2122)
-            self._interrupted_install = "compile"
+            if database_views is not None:
+                # Without a database no node lacks one: a compile that completes
+                # recovers the job without a bind (ITL-2202).
+                self._interrupted_install = "compile"
             self._interrupted_compile = True
 
         previous_map = self._persistent_node_map
