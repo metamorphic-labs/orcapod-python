@@ -86,6 +86,40 @@ def saved_constant_value(token: str, saved: object) -> ConstantValue:
     return CONSTANT_VALUE_TYPES[token](saved)
 
 
+def exact_saved_constant_value(token: str, saved: object) -> ConstantValue:
+    """Rebuild a constant value from its saved type token, converting nothing.
+
+    The saved value, as JSON decodes it, must already be of the form the token names:
+    a ``bool`` a JSON boolean, an ``int`` a JSON integer (not a boolean), a ``float`` a
+    JSON number with a fraction or exponent (a Python ``float``), a ``str`` a string and
+    a ``bytes`` value hex text. Anything else is refused, never coerced.
+
+    Args:
+        token: The saved type token (a key of ``CONSTANT_VALUE_TYPES``).
+        saved: The saved value.
+
+    Returns:
+        The value, of the type the token names.
+
+    Raises:
+        ValueError: When the token names no accepted type, or saved hex text is not
+            hex.
+        TypeError: When the saved value is not of the form the token names.
+    """
+    if token not in CONSTANT_VALUE_TYPES:
+        raise ValueError(f"unknown saved value type {token!r}")
+    expected = str if token == "bytes" else CONSTANT_VALUE_TYPES[token]
+    if type(saved) is not expected:
+        form = "hex text" if token == "bytes" else f"a {expected.__name__}"
+        raise TypeError(
+            f"a saved {token} value must be {form}, got {type(saved).__name__} "
+            f"{saved!r}"
+        )
+    if token == "bytes":
+        return bytes.fromhex(saved)  # pyright: ignore[reportArgumentType]  # checked above
+    return saved  # pyright: ignore[reportReturnType]  # checked above
+
+
 def saved_form(value: ConstantValue) -> ConstantValue:
     """The saved form of a constant value: a ``bytes`` value as hex text."""
     return value.hex() if isinstance(value, bytes) else value

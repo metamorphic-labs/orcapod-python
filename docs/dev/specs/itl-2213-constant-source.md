@@ -125,10 +125,15 @@ Constants with different values are different objects.
   and not refused: a name given equal to the default's text (`source_id="arrow_v1:<hex>"`)
   gives a second object with the same id; a job holding both refuses them as one hash
   with two objects, as for any source.
-- **Where**: in `Constant.__new__`, under a lock; `__init__` returns at once on an
-  object it already built (a marker attribute), so the second call does not rebuild or
-  re-check anything. Validation happens before the lookup (the key needs checked values),
-  so a refused value is refused on every call.
+- **Where**: in `Constant.__new__`, under a reentrant lock; `__init__` does nothing,
+  so the second call does not rebuild or re-check anything. Validation happens before
+  the lookup (the key needs checked values), so a refused value is refused on every call.
+  Building can run user code (a warning handler) on the same thread, which may build an
+  equal `Constant` through the reentrant lock; after building, the map is checked again
+  and an object published meanwhile is returned, so there is still one object. An equal
+  construction that returns the shared object records the provisional use, as a new one
+  does (the warning stays once per process). `copy.copy` and `copy.deepcopy` return the
+  object itself.
 - **Weak map** (`weakref.WeakValueDictionary`), not a strong one. The rule needs one
   object per hash among the objects a pipeline or job can hold; a job holds its
   sources, so while any job (or variable) holds a `Constant` it stays in the map and the
@@ -143,7 +148,8 @@ Constants with different values are different objects.
   implementation; this cannot happen within `constant_v1`). A given name is passed as
   `source_id`.
 - Sharing has no other effect: nothing on a `Constant` can be changed after it is built
-  (no label, no restriction, no `where()`).
+  (no restriction, no `where()`); setting `label` or `data_context` raises `TypeError`
+  (a Constant is shared by every equal construction; build another one instead).
 
 ## Saved config
 
@@ -159,7 +165,11 @@ Constants with different values are different objects.
 
 Values in name order, each with its type token; a `bytes` value as hex text, as
 `AddTags` saves it. `from_config` rebuilds each value from its token (an unknown token
-is a `ValueError`) and checks it like a new value. `Constant` is added to the source
+is a `ValueError`) and checks it like a new value. A saved value must already be of the
+form its token names, as JSON decodes it, and is never converted: a `bool` a JSON
+boolean, an `int` a JSON integer (not a boolean), a `float` a JSON number with a fraction
+or exponent, a `str` a string, a `bytes` value hex text; anything else is a `TypeError`
+naming the column (`constant_values.exact_saved_constant_value`). `Constant` is added to the source
 registry of `pipeline/serialization.py` (and its saved display name). Neither
 `pipeline/job.py` nor `pipeline/base.py` is touched.
 

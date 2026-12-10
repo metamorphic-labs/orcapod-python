@@ -7,8 +7,11 @@ interface: the source's constructor, its stream methods, a function pod over it,
 
 from __future__ import annotations
 
+import copy
 import datetime
 import decimal
+import json
+import threading
 import gc
 import logging
 import pathlib
@@ -36,7 +39,10 @@ from orcapod.sources import (
     DictSource,
 )
 from orcapod.utils.schema_utils import ReservedColumnNameError
-from orcapod.utils.provisional import reset_provisional_use_warnings
+from orcapod.utils.provisional import (
+    recording_provisional_uses,
+    reset_provisional_use_warnings,
+)
 
 pytestmark = pytest.mark.filterwarnings("ignore::orcapod.errors.ProvisionalHashWarning")
 
@@ -161,8 +167,7 @@ def test_keyword_order_changes_no_hash_or_source_id() -> None:
         Constant({"flag": False, "threshold": 0.5, "mode": "fast"}),
     ]
     first = forms[0]
-    for other in forms[1:]:
-        assert other is first
+    assert all(form is first for form in forms[1:])
     # A given name, in several orders, is one source too.
     named = [
         Constant(threshold=0.5, mode="fast", source_id="n"),
@@ -177,8 +182,11 @@ def test_keyword_order_changes_no_hash_or_source_id() -> None:
         first.pipeline_hash(),
         first.as_table(columns={"all_info": True}),
     )
+    gone = weakref.ref(first)
     del forms, first
     gc.collect()
+    # The second half is cold: no reference keeps the first object alive.
+    assert gone() is None
     again = Constant(mode="fast", flag=False, threshold=0.5)
     assert again.source_id == identity[0]
     assert again.content_hash() == identity[1]
@@ -269,6 +277,74 @@ def test_the_shared_map_does_not_keep_a_discarded_constant_alive() -> None:
     assert ref() is None
     fresh = Constant(threshold=0.875, source_id="discarded")
     assert fresh.values == {"threshold": 0.875}
+
+
+@pytest.mark.parametrize(
+    ("attribute", "value"),
+    [
+        ("label", "renamed"),
+        ("label", None),
+        ("data_context", "std:v1:default"),
+        ("data_context", None),
+    ],
+)
+def test_a_constant_cannot_be_changed(attribute: str, value: Any) -> None:
+    # Review item 2 on PR 753: a setter on a shared Constant changed every equal one.
+    source = Constant(x=101, source_id="immutable")
+    before = (source.label, source.data_context, source.data_context_key)
+    with pytest.raises(TypeError, match="shared by every equal construction"):
+        setattr(source, attribute, value)
+    again = Constant(x=101, source_id="immutable")
+    assert again is source
+    assert (again.label, again.data_context, again.data_context_key) == before
+    assert again.label == "Constant"
+    assert again.as_table().column("x").to_pylist() == [101]
+
+
+def test_copies_of_a_constant_are_the_constant() -> None:
+    # Review item 5 on PR 753: copy and deepcopy raised.
+    source = Constant(x=1, mode="fast")
+    assert copy.copy(source) is source
+    assert copy.deepcopy(source) is source
+    assert copy.deepcopy({"s": source})["s"] is source
+
+
+def test_a_constant_built_by_a_warning_handler_is_the_one_object() -> None:
+    # Review item 3 on PR 753: a warning handler building an equal Constant during
+    # the first construction got another object with the same source id.
+    reset_provisional_use_warnings()
+    held: list[Constant] = []
+    original = warnings.showwarning
+    busy = threading.local()
+
+    def handler(*args: Any, **kwargs: Any) -> None:
+        if not getattr(busy, "on", False):
+            busy.on = True
+            try:
+                held.append(Constant(x=771))
+            finally:
+                busy.on = False
+
+    gc.collect()
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        warnings.showwarning = handler
+        try:
+            outer = Constant(x=771)
+        finally:
+            warnings.showwarning = original
+    assert len(held) == 1
+    assert held[0] is outer
+    assert Constant(x=771) is outer
+
+
+def test_a_shared_constant_records_its_use_when_built_again() -> None:
+    # Review item 6 on PR 753: an equal construction skipped the provisional record.
+    source = Constant(x=1)
+    with recording_provisional_uses() as used:
+        again = Constant(x=1)
+    assert again is source
+    assert used == {"Constant"}
 
 
 # ---------------------------------------------------------------------------
@@ -591,3 +667,48 @@ def test_from_config_refuses_an_unknown_type_and_a_changed_default() -> None:
     changed = {**config, "values": [{"name": "x", "type": "int", "value": 2}]}
     with pytest.raises(ValueError, match="default name"):
         Constant.from_config(changed)
+
+
+@pytest.mark.parametrize(
+    ("token", "saved"),
+    [
+        ("bool", "false"),
+        ("bool", 0),
+        ("bool", 1.0),
+        ("int", True),
+        ("int", 1.0),
+        ("int", "1"),
+        ("float", 1),
+        ("float", True),
+        ("float", "0.5"),
+        ("str", 1),
+        ("str", b"x"),
+        ("str", None),
+        ("bytes", 255),
+        ("bytes", ["ff"]),
+        ("bytes", None),
+    ],
+)
+@pytest.mark.parametrize("given_name", [True, False])
+def test_from_config_refuses_a_saved_value_of_another_form(
+    token: str, saved: Any, given_name: bool
+) -> None:
+    # Review item 4 on PR 753: a saved "false" under the bool token was read as True.
+    source = Constant(flag=False, other=1, source_id="params" if given_name else None)
+    config = json.loads(json.dumps(source.to_config()))
+    config["values"] = [
+        {"name": "flag", "type": token, "value": saved},
+        {"name": "other", "type": "int", "value": 1},
+    ]
+    with pytest.raises(TypeError, match=f"saved value 'flag': a saved {token} value"):
+        Constant.from_config(config)
+
+
+@pytest.mark.parametrize(
+    "value", [False, True, 0, -5, 0.5, 1.0, "", "false", b"", b"\x00\xff"]
+)
+def test_from_config_through_json_gives_the_value_back(value: Any) -> None:
+    source = Constant(v=value, source_id="through_json")
+    loaded = Constant.from_config(json.loads(json.dumps(source.to_config())))
+    assert loaded is source
+    assert type(loaded.values["v"]) is type(value)

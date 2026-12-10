@@ -1765,7 +1765,8 @@ The rules:
   `source_id`.
 - Equal `Constant`s (the same values, of the same types, and the same given name or none)
   are one object while one is alive, so one value written twice in a job is one source.
-  `True`, `1` and `1.0` are three values.
+  `True`, `1` and `1.0` are three values. So a `Constant` cannot be changed: setting its
+  `label` or `data_context` raises `TypeError`; build another `Constant` instead.
 
 ```python
 named = Constant({"source_id": "camera-2", "gain": 1.5}, source_id="camera_settings")

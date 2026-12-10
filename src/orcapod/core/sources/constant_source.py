@@ -15,7 +15,7 @@ from orcapod import contexts
 from orcapod.core.constant_values import (
     ConstantValue,
     checked_constant_value,
-    saved_constant_value,
+    exact_saved_constant_value,
     saved_form,
 )
 from orcapod.core.sources.base import RootSource
@@ -97,6 +97,14 @@ def _checked_values(
     return tuple(checked)
 
 
+def _immutable(attribute: str) -> TypeError:
+    """The error for setting ``attribute`` on a Constant."""
+    return TypeError(
+        f"Constant: cannot set {attribute!r}: a Constant is shared by every equal "
+        "construction and cannot be changed; build another Constant instead"
+    )
+
+
 class Constant(RootSource):
     """A source of one row holding constant values, to give a function pod a value.
 
@@ -170,11 +178,46 @@ class Constant(RootSource):
         with cls._shared_lock:
             existing = cls._shared.get(key)
             if existing is not None:
+                # A use, as a construction is: recorded every time; the warning
+                # stays once per process.
+                existing._note_provisional_identity_use()  # pyright: ignore[reportPrivateUsage]  # its own construction
                 return existing
             source = super().__new__(cls)
             source._build(checked, source_id)  # pyright: ignore[reportPrivateUsage]  # its own construction
+            # Building can run user code (a warning handler) on this thread, which
+            # can build an equal Constant through the reentrant lock: that one was
+            # published first, so it is the one object for the key.
+            existing = cls._shared.get(key)
+            if existing is not None:
+                return existing
             cls._shared[key] = source
             return source
+
+    def __copy__(self) -> Constant:
+        """Return this Constant itself: it is immutable and shared."""
+        return self
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Constant:
+        """Return this Constant itself: it is immutable and shared."""
+        return self
+
+    @property
+    def label(self) -> str:
+        """The label: the class name, ``Constant``; a Constant cannot be relabelled."""
+        return super().label
+
+    @label.setter
+    def label(self, label: str | None) -> None:
+        raise _immutable("label")
+
+    @property
+    def data_context(self) -> contexts.DataContext:
+        """The data context the Constant was built in; it cannot be changed."""
+        return self._data_context
+
+    @data_context.setter
+    def data_context(self, context: str | contexts.DataContext | None) -> None:
+        raise _immutable("data_context")
 
     def __init__(  # pyright: ignore[reportMissingSuperCall]  # built once, in __new__
         self,
@@ -262,12 +305,20 @@ class Constant(RootSource):
         Raises:
             ValueError: When a saved value names an unknown type, or the default name
                 computed again differs from the saved one.
+            TypeError: When a saved value is not exactly of the form its type token
+                names (never converted).
         """
         cls.require_saved_name_fields(config)
-        values = {
-            entry["name"]: saved_constant_value(entry["type"], entry["value"])
-            for entry in config["values"]
-        }
+        values: dict[str, ConstantValue] = {}
+        for entry in config["values"]:
+            try:
+                values[entry["name"]] = exact_saved_constant_value(
+                    entry["type"], entry["value"]
+                )
+            except (TypeError, ValueError) as error:
+                raise type(error)(
+                    f"Constant: saved value {entry['name']!r}: {error}"
+                ) from None
         name = cls.saved_source_name(config)
         if config.get("source_name_given", True):
             return cls(values, source_id=name)
