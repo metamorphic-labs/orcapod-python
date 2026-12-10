@@ -1883,11 +1883,12 @@ order: pass `hash_in_key_order=True` (`ArrowTableSource`, `DictSource`, `DataFra
 `ListSource`; ITL-1272). The table is hashed sorted by the key columns, in the order you list
 them, so the same rows in any order give one default `source_id` and one content hash; the
 rows are still presented in the order you gave. It is off by default, because the order you
-gave may matter to you. It is refused without key columns (there is no key order) and with a
-`source_id`: the table hash is still computed then, but it does not determine a given
-`source_id` and enters no identity, so the argument would change nothing. The order of the key
-columns is part of the content hash either way; it changes the default `source_id` only when
-the two orders sort the table differently.
+gave may matter to you. It requires key columns and a hash-derived source ID. With a
+supplied `source_id`, construction skips the full table digest and still checks Arrow types,
+nullability and value-handler errors. Tables whose hashes would fetch entry references
+continue to require a supplied name and skip the table-hash checks. The order of the key
+columns is part of the content hash either way. It changes the default `source_id` only
+when the two orders sort the table differently.
 
 ```python
 from orcapod.sources import DictSource

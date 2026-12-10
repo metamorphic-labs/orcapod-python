@@ -2020,12 +2020,17 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             result_database=result_database,
             ephemeral_database=ephemeral_database,
         )
+        # The in-memory database the node made for itself, if any: a job replaces
+        # it with its own ephemeral database, as one that no caller attached
+        # (ITL-2184).
+        self._built_ephemeral_database: ArrowDatabaseProtocol | None = None
         if ephemeral and ephemeral_database is None:
             # An ephemeral node always has somewhere to hold its results (ITL-2184):
             # its own in-memory database, until a job or the caller gives another.
             from orcapod.databases import InMemoryArrowDatabase
 
-            self.set_ephemeral_database(InMemoryArrowDatabase())
+            self._built_ephemeral_database = InMemoryArrowDatabase()
+            self.set_ephemeral_database(self._built_ephemeral_database)
         # A node that has not run in this process holds nothing and is stale (ITL-1095).
         self._set_modified_time(None)
 
@@ -2518,6 +2523,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         # _fetch_joined_records reads it to resolve ephemeral pipeline records.
         node.ephemeral_result_database = None
         node._ephemeral_cached_pod = None
+        node._built_ephemeral_database = None
 
         # Wire databases if provided
         pipeline_db = (databases or {}).get("pipeline")
@@ -2894,6 +2900,17 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         else:
             self._ephemeral_cached_pod = None
         self.ephemeral_result_database = database
+
+    @property
+    def holds_built_ephemeral_database(self) -> bool:
+        """Whether the node's ephemeral database is the one it made for itself.
+
+        An ephemeral node built without one makes its own ``InMemoryArrowDatabase``
+        (ITL-2184). That database is attached by no caller, so a job gives the
+        node its own ephemeral database in its place, a kept node included.
+        """
+        current = self.ephemeral_result_database
+        return current is not None and current is self._built_ephemeral_database
 
     def _require_ephemeral_pod(self) -> CachedFunctionPod:
         """Return the pod that computes and stores this ephemeral node's results.

@@ -33,11 +33,12 @@ class DataContext:
     semantic_hasher: SemanticHasherProtocol
 
     def __post_init__(self) -> None:
-        """Refuse an Arrow hasher without ``hash_schema`` (ITL-640).
+        """Require the Arrow hasher's schema hash and table validation methods.
 
         Every schema that enters an identity is hashed by ``arrow_hasher.hash_schema``
         (a member of ``ArrowHasherProtocol``), so a hasher without it would fail only
         when an identity is first computed, far from the context that holds it.
+        ``validate_table_for_hashing`` is used to build sources with a given name.
 
         Raises:
             ContextValidationError: Naming the hasher's class.
@@ -47,6 +48,14 @@ class DataContext:
                 f"Data context {self.context_key!r}: its Arrow hasher "
                 f"{type(self.arrow_hasher).__qualname__} has no hash_schema method; "
                 "every schema in an identity is hashed by it (ArrowHasherProtocol)."
+            )
+        if not callable(getattr(self.arrow_hasher, "validate_table_for_hashing", None)):
+            raise ContextValidationError(
+                f"Data context {self.context_key!r}: its Arrow hasher "
+                f"{type(self.arrow_hasher).__qualname__} has no callable "
+                "validate_table_for_hashing method. Implement it with hash_table's "
+                "input rules and return a callable for the digest of the validated "
+                "inputs (ArrowHasherProtocol)."
             )
 
 

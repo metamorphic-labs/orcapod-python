@@ -2287,6 +2287,8 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             InconsistentSourceError: If the replacement introduces conflicting sources.
             SourceSpecMismatchError: If *value* does not fit the declared schema or
                 depends on a bindable source slot or on this job's own node (ITL-1559).
+            RuntimeError: If an interrupted compile replaced this slot and no
+                compile has completed since to release it (ITL-2206).
         """
         from orcapod.pipeline.source_consistency import (
             require_live_source_bindings,

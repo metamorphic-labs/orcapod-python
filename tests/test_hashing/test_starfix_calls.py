@@ -90,6 +90,7 @@ class _Spy:
     def __init__(self, real: Any) -> None:
         self.real = real
         self.calls: list[tuple[str, bool | None, bool | None]] = []
+        self.table_row_counts: list[int] = []
 
     def _record(self, entry: str, kwargs: dict[str, Any]) -> None:
         self.calls.append(
@@ -98,6 +99,7 @@ class _Spy:
 
     def hash_table(self, table: Any, **kwargs: Any) -> bytes:
         self._record("hash_table", kwargs)
+        self.table_row_counts.append(table.num_rows)
         return self.real.hash_table(table, **kwargs)
 
     def hash_schema(self, schema: Any, **kwargs: Any) -> bytes:
@@ -224,6 +226,17 @@ class TestEachUseGetsItsOptions:
         assert isinstance(hasher, StarfixArrowHasher)
         hasher.hash_schema(_orcapod_table().schema)
         assert {(z, n) for e, z, n in spy.calls if e == "hash_schema"} == {(True, True)}
+
+
+def test_named_source_uses_only_a_zero_row_starfix_probe(spy: _Spy) -> None:
+    ArrowTableSource(
+        _orcapod_table(),
+        tag_columns=["k", "j"],
+        tag_only_columns=["k"],
+        source_id="named",
+    )
+    assert spy.table_row_counts == [0]
+    assert spy.table_calls() == {(True, True)}
 
 
 def test_numpy_values_do_not_call_starfix(spy: _Spy) -> None:

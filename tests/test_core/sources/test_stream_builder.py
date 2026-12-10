@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
+from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import pyarrow as pa
 import pytest
 
+from orcapod import File, PipelineJob
+from orcapod.contexts import resolve_context
 from orcapod.core.sources.stream_builder import SourceStreamBuilder, SourceStreamResult
 from orcapod.core.sources.arrow_table_source import ArrowTableSource
+from orcapod.databases import InMemoryArrowDatabase
 from orcapod.errors import InputValidationError, RowIdentifierError
+from orcapod.hashing import arrow_hashers
+from orcapod.types import Schema
 
 
 class TestSourceStreamBuilder:
@@ -71,6 +79,102 @@ class TestSourceStreamBuilder:
         )
         assert result.source_id == "dict_v1:my_source"
         assert result.source_name == "my_source"
+
+    def test_named_result_hashes_only_when_read(self, builder, monkeypatch):
+        table = pa.table({"id": [1], "x": [10]})
+        hasher = resolve_context(None).arrow_hasher
+        expected = hasher.hash_table(table)
+        digest = MagicMock(wraps=arrow_hashers.digest_orcapod_table)
+        monkeypatch.setattr(arrow_hashers, "digest_orcapod_table", digest)
+
+        result = builder.build(
+            table, tag_columns=["id"], source_name="named", kind_part="arrow_table_v1"
+        )
+        assert [call.args[0].num_rows for call in digest.call_args_list] == [0]
+        assert result.table_hash == expected
+        assert result.table_hash == expected
+        assert [call.args[0].num_rows for call in digest.call_args_list] == [0, 1]
+
+    @pytest.mark.parametrize("mode", ["sync", "async"])
+    @pytest.mark.parametrize(
+        "reverse", [False, True], ids=["tags_first", "interleaved"]
+    )
+    @pytest.mark.parametrize("replace_file", [False, True], ids=["removed", "replaced"])
+    def test_named_result_keeps_validated_file_content(
+        self,
+        builder: SourceStreamBuilder,
+        tmp_path: Path,
+        replace_file: bool,
+        reverse: bool,
+        mode: str,
+    ) -> None:
+        context = resolve_context(None)
+        path = tmp_path / "payload.txt"
+        path.write_text("original")
+        other = tmp_path / "other.txt"
+        other.write_text("other contents")
+        table = context.type_converter.python_dicts_to_arrow_table(
+            [
+                {
+                    "site": "a",
+                    "visit": 1,
+                    "left": File(path),
+                    "right": File(other),
+                    "count": 10,
+                    "reading": 100,
+                },
+                {
+                    "site": "b",
+                    "visit": 2,
+                    "left": File(other),
+                    "right": File(other),
+                    "count": 20,
+                    "reading": 200,
+                },
+            ],
+            python_schema=Schema(
+                {
+                    "site": str,
+                    "visit": int,
+                    "left": File,
+                    "right": File,
+                    "count": int,
+                    "reading": int,
+                }
+            ),
+        )
+        tags = ["visit", "site"] if reverse else ["site", "visit"]
+        tag_only = ["visit"] if reverse else True
+        if reverse:
+            table = table.select(["right", "visit", "reading", "left", "site", "count"])
+
+        expected = context.arrow_hasher.hash_table(table)
+        result = builder.build(
+            table, tag_columns=tags, source_name="named", kind_part="arrow_table_v1"
+        )
+        source = ArrowTableSource(
+            table, tag_columns=tags, tag_only_columns=tag_only, source_id="named"
+        )
+        job = PipelineJob(name="file_projection", database=InMemoryArrowDatabase())
+        with job:
+            projected = source.select_data_columns(
+                ["reading", "count"] if reverse else ["count", "reading"],
+                label="projected",
+            )
+
+        path.unlink()
+        if replace_file:
+            path.write_text("different contents")
+
+        if mode == "async":
+            asyncio.run(job.run_async())
+        else:
+            job.run()
+        assert projected.as_table().sort_by("count").column("count").to_pylist() == [
+            10,
+            20,
+        ]
+        assert result.table_hash == expected
 
     def test_build_schema_hash_is_string(self, builder):
         table = pa.table({"id": pa.array([1]), "x": pa.array([10])})
@@ -444,6 +548,21 @@ class TestUnhashableColumnTypes:
         assert "'tags'" in message
         assert "'attrs'" in message
         assert "'v'" not in message
+
+    def test_a_given_id_refuses_unhashable_types_without_hashing_data(
+        self, monkeypatch
+    ):
+        table = self._table(
+            attrs=pa.array([[[("x", 1)]], []], pa.list_(self._MAP)),
+            view=pa.array([b"x", b"y"], pa.binary_view()),
+        )
+        hasher = resolve_context(None).arrow_hasher
+        hash_table = MagicMock(wraps=hasher.hash_table)
+        monkeypatch.setattr(hasher, "hash_table", hash_table)
+
+        with pytest.raises(ValueError, match=r"cannot hash columns 'attrs'.*'view'"):
+            ArrowTableSource(table, source_id="named")
+        hash_table.assert_not_called()
 
     def test_hashable_table_is_hashed_once(self, monkeypatch):
         # Counts calls on the data context's hasher: the per-column probe must run only

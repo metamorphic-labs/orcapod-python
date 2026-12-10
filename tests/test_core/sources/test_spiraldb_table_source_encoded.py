@@ -29,7 +29,7 @@ import pytest
 
 from orcapod import function_pod
 from orcapod.channels import ReadableChannel
-from orcapod.core.sources import SpiralDBTableSource
+from orcapod.core.sources import ArrowTableSource, SpiralDBTableSource
 from orcapod.errors import (
     InputValidationError,
     ProvisionalHashWarning,
@@ -3586,6 +3586,48 @@ def test_a_reference_that_cannot_be_read_names_its_column(rows: int):
     table = pa.table({"refs": pa.ExtensionArray.from_storage(ext, storage)})
     with pytest.raises(RuntimeError, match="Failed to process column 'refs'"):
         get_default_context().arrow_hasher.hash_table(table)
+
+
+def test_named_arrow_source_projects_ordinary_data_without_validating_reference_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from orcapod.contexts import get_default_context
+
+    def hash_unexpectedly(*args: object, **kwargs: object) -> Never:
+        pytest.fail("construction and projection must not hash or fetch entry values")
+
+    monkeypatch.setattr(
+        get_default_context().arrow_hasher, "hash_table", hash_unexpectedly
+    )
+    ext = LogicalSpiralDBEntry().get_arrow_extension_type()
+    reference = {
+        "table_id": "table",
+        "version": 1,
+        "key": '{"key":1}',
+        "column": "value",
+        "service": "https://api.fake.invalid",
+    }
+    table = pa.table(
+        {
+            "region": ["north", "south"],
+            "sample": [1, 2],
+            "refs": pa.ExtensionArray.from_storage(
+                ext, pa.array([reference] * 2, ext.storage_type)
+            ),
+            "attrs": pa.array([[("a", 1)], []], pa.map_(pa.string(), pa.int64())),
+            "value": [10, 20],
+        }
+    )
+
+    source = ArrowTableSource(
+        table,
+        tag_columns=["region", "sample"],
+        tag_only_columns=True,
+        source_id="named",
+    )
+    assert source.select_data_columns(["value"]).as_table().column(
+        "value"
+    ).to_pylist() == [10, 20]
 
 
 def test_a_reference_column_declared_stored_is_not_prefetched():

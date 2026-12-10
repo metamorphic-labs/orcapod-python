@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
@@ -19,7 +20,10 @@ from orcapod.logical_types.identifier import LogicalTypeIdentifierError
 from orcapod.hashing.prefetch import prefetched_table
 from orcapod.hashing.visitors import SemanticHashingVisitor
 from orcapod.logical_types.canonical_form import storage_form_schema
-from orcapod.utils.arrow_utils import normalize_extension_columns
+from orcapod.utils.arrow_utils import (
+    normalize_extension_columns,
+    null_under_non_nullable,
+)
 from orcapod.types import ContentHash
 
 if TYPE_CHECKING:
@@ -256,6 +260,56 @@ class StarfixArrowHasher:
         digest = digest_schema(schema, include_metadata=include_meta)
         return ContentHash(method=ARROW_SCHEMA_HASH_LABEL, digest=digest)
 
+    def validate_table_for_hashing(
+        self, table: "pa.Table"
+    ) -> Callable[[], ContentHash]:
+        """Apply the hash path's input checks and return the deferred table hash.
+
+        Reuse preprocessing to validate values that hash through Python, including
+        logical types with handlers whose errors can only be observed by calling
+        them. The zero-row digest applies Starfix's rules for types and metadata.
+        Null counts and nested validity enforce the declared nullability.
+
+        Subclasses that change the accepted inputs or digest of ``hash_table`` must
+        apply the same changes here.
+
+        Returns:
+            A callable that hashes the validated inputs. Logical value hashes were
+            captured at validation, so computing the digest uses those same values.
+        """
+        processed = self._process_table_columns(table)
+        self._digest_processed_table(
+            processed.slice(0, 0),
+            ordered_columns=False,
+            ordered_struct_fields=False,
+            orcapod_table=True,
+        )
+        processed.validate()
+        for field, column in zip(processed.schema, processed.columns, strict=True):
+            if not field.nullable and column.null_count:
+                raise ValueError(
+                    f"Column {field.name!r} is declared as non-nullable but contains null values"
+                )
+            if field.type.num_fields:
+                for chunk in column.chunks:
+                    if path := null_under_non_nullable(chunk, field.type):
+                        raise ValueError(
+                            f"A non-nullable field {field.name + path!r} contains null values"
+                        )
+
+        def hash_validated_table() -> ContentHash:
+            return ContentHash(
+                method=self._hasher_id,
+                digest=self._digest_processed_table(
+                    processed,
+                    ordered_columns=False,
+                    ordered_struct_fields=False,
+                    orcapod_table=True,
+                ),
+            )
+
+        return hash_validated_table
+
     def hash_table(self, table: "pa.Table | pa.RecordBatch") -> ContentHash:
         """Hash an Arrow table (or ``RecordBatch``) that Orcapod built, using starfix.
 
@@ -265,6 +319,9 @@ class StarfixArrowHasher:
         every NaN as the ordinary NaN (``starfix_digest.digest_orcapod_table``). A
         library value inside a cell keeps its own strict value digest, which replaces
         the cell before the table is hashed.
+
+        Subclasses that change input acceptance or the resulting digest must apply
+        the same rules in ``validate_table_for_hashing``.
         """
         return ContentHash(
             method=self._hasher_id,
@@ -350,18 +407,29 @@ class StarfixArrowHasher:
         if isinstance(table, pa.RecordBatch):
             table = pa.Table.from_batches([table])
 
-        processed_table = self._process_table_columns(table)
-        include_meta = includes_metadata_in_hash(processed_table.schema)
+        return self._digest_processed_table(
+            self._process_table_columns(table),
+            ordered_columns=ordered_columns,
+            ordered_struct_fields=ordered_struct_fields,
+            orcapod_table=orcapod_table,
+        )
+
+    def _digest_processed_table(
+        self,
+        table: "pa.Table",
+        *,
+        ordered_columns: bool,
+        ordered_struct_fields: bool,
+        orcapod_table: bool,
+    ) -> bytes:
+        """Apply the Starfix digest to an already preprocessed table or schema probe."""
+        include_meta = includes_metadata_in_hash(table.schema)
         if include_meta:
-            clean_schema = clean_schema_for_hashing(processed_table.schema)
-            clean_table = pa.Table.from_arrays(
-                processed_table.columns, schema=clean_schema
-            )
-        else:
-            clean_table = processed_table
+            clean_schema = clean_schema_for_hashing(table.schema)
+            table = pa.Table.from_arrays(table.columns, schema=clean_schema)
         digest = digest_orcapod_table if orcapod_table else digest_library_value
         return digest(
-            clean_table,
+            table,
             include_metadata=include_meta,
             ordered_columns=ordered_columns,
             ordered_struct_fields=ordered_struct_fields,

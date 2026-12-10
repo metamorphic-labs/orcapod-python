@@ -1223,6 +1223,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         self._kept_node_ids = frozenset(kept) | frozenset(
             id(node) for node in initial_nodes.values()
         )
+        previous_map = self._persistent_node_map
         try:
             node_map = self._suffixed_and_checked(
                 node_map, validate_nodes, initial_nodes
@@ -1231,7 +1232,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             self._publish_compiled_nodes(node_map, graph_keys)
         except BaseException:
             # Until the new graph is published, the previous one shows its labels.
-            if self._persistent_node_map is not node_map:
+            if self._persistent_node_map is previous_map:
                 for node in kept.values():
                     node._label = kept_labels[id(node)]
             raise
@@ -1298,11 +1299,15 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
     def _publish_compiled_nodes(
         self, node_map: dict[str, Any], graph_keys: Mapping[str, str]
     ) -> None:
-        """Publish checked nodes; every refusal came before (ITL-1848)."""
+        """Publish checked nodes; every refusal came before (ITL-1848).
+
+        Everything is built before anything is published, and every map is
+        published by graph key, after the key translation that reads it (ITL-2202):
+        a compile interrupted at any point leaves either the previous node map or the
+        new one, both keyed by graph keys, so the next compile finds every slot and
+        step, and its binding, under the key it looks up.
+        """
         source_node_cls = self.source_node_class
-        self._persistent_node_map = node_map
-        self._nodes.clear()
-        self._nodes.update((node.label, node) for node in node_map.values())
 
         # 5. Build node_graph (OrcaDAG with node objects as vertices).
         graph_edges = sorted(self._hash_graph.edges())
@@ -1315,7 +1320,6 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 if up_hash in node_map and down_hash in node_map
             ),
         )
-        self._node_graph = node_dag
 
         # 6. Enrich hash_graph node attributes (used by serialization).
         for node_hash, node in node_map.items():
@@ -1333,15 +1337,34 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             if not attrs.get("pipeline_hash"):
                 attrs["pipeline_hash"] = node.pipeline_hash().to_string()
 
-        # 7. Populate fields used by is_runnable(), run(), and save().
-        self._node_lut = {
-            h: n for h, n in node_map.items() if not isinstance(n, source_node_cls)
+        # 7. The fields used by is_runnable(), run(), and save(), by graph key.
+        persistent_node_map = rekeyed(node_map, graph_keys)
+        node_lut = {
+            h: n
+            for h, n in persistent_node_map.items()
+            if not isinstance(n, source_node_cls)
         }
-        self._upstreams = {
-            h: n for h, n in node_map.items() if isinstance(n, source_node_cls)
+        upstreams = {
+            h: n
+            for h, n in persistent_node_map.items()
+            if isinstance(n, source_node_cls)
         }
-        self._graph_edges = graph_edges
-        self._publish_graph_keys(graph_keys)
+        keyed_edges = rekeyed_edges(graph_edges, graph_keys)
+        capture_key_of = {
+            **self._capture_key_of,
+            **{graph: capture for capture, graph in graph_keys.items()},
+        }
+
+        # Publish: the key translation first, then the node map, which a compile
+        # interrupted from here on has published (the caller checks its identity).
+        self._graph_key_of.update(graph_keys)
+        self._capture_key_of = capture_key_of
+        self._persistent_node_map = persistent_node_map
+        self._nodes = {node.label: node for node in node_map.values()}
+        self._node_graph = node_dag
+        self._node_lut = node_lut
+        self._upstreams = upstreams
+        self._graph_edges = keyed_edges
         self._pinned_slot_names.update(
             (key, node.name)
             for key, node in node_map.items()
