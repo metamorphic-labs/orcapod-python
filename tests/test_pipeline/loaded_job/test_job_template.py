@@ -704,9 +704,12 @@ def test_template_installs_matching_pending_step(tmp_path: Path) -> None:
     assert job.nodes[labels["pending"]].label == "pending"
 
 
-def test_template_detaches_source_slot_replaced_by_pending_capture(
+def test_template_keeps_source_slot_recaptured_by_a_pending_step(
     tmp_path: Path,
 ) -> None:
+    """An import that compiles a pending capture of an existing source keeps the
+    compiled slot (an import never rebuilds an existing node), and the slot stays
+    owned by the job: unbinding it removes the job's binding."""
     existing = _csv(tmp_path / "existing.csv", "existing", 3)
     incoming = _csv(tmp_path / "incoming.csv", "incoming", 8)
     path = _named_template(tmp_path, incoming)
@@ -719,15 +722,11 @@ def test_template_detaches_source_slot_replaced_by_pending_capture(
     with job:
         _ = increment.pod(existing, label="pending")
     _ = job.add_from_template(path)
-    current = job.nodes["existing"]
-    assert isinstance(current, SourceJobNode)
-    assert current is not previous
 
+    assert job.nodes["existing"] is previous
+    assert "pending" in job.nodes
+    assert previous.bound_source is job.sources["existing"] is existing
     previous.bound_source = None
-
-    assert previous.bound_source is None
-    assert current.bound_source is job.sources["existing"] is existing
-    current.bound_source = None
     assert "existing" not in job.sources
 
 
