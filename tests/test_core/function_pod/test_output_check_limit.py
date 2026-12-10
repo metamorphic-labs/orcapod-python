@@ -15,6 +15,7 @@ import asyncio
 import datetime as dt
 import enum
 import random
+import tracemalloc
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -25,6 +26,7 @@ from orcapod import errors, function_pod
 from orcapod.contexts import get_default_context
 from orcapod.semantic_types import output_conformance
 from orcapod.sources import DictSource
+from orcapod.utils.tensor_conversions import tensor_conversions
 from orcapod.semantic_types.output_conformance import (
     ELEMENT_CHECK_LIMIT,
     check_conformance,
@@ -576,3 +578,17 @@ def test_the_literal_screen_stops_at_an_early_wrong_value_of_a_member_class() ->
     elements = _CountsIterations(["no", *["yes"] * 999])
     assert not output_conformance._screen_passes(elements, Literal["yes"])  # pyright: ignore[reportPrivateUsage]
     assert elements.given <= 4
+
+
+def test_the_tensor_walk_holds_no_scalar_ids() -> None:
+    """The walk for converted tensors holds the ids of the containers on its path
+    only, never one per scalar: a million distinct floats are walked in bounded
+    memory."""
+    values = [float(i) for i in range(1_000_000)]
+    tracemalloc.start()
+    try:
+        assert tensor_conversions(values) == ()
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 1_000_000

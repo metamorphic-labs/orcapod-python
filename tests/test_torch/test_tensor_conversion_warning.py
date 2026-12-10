@@ -296,3 +296,41 @@ def test_a_tensor_inside_a_user_class_field_warns() -> None:
 
     with pytest.warns(ValueConversionWarning, match="'fit' output 'fit'.*autograd"):
         run(fit, source_of([torch.ones(2)]))
+
+
+_PLAIN = torch.zeros(2)
+_WITH_HISTORY = torch.ones(2, requires_grad=True) * 2
+
+
+@dataclasses.dataclass
+class _FreshListPerGetter:
+    """An object whose fields each give a new list on every read.
+
+    The first list is released before the second is made, so Python can give the
+    second the first's id.
+    """
+
+    a: list[torch.Tensor]
+    b: list[torch.Tensor]
+
+    def __getattribute__(self, name: str) -> Any:  # pyright: ignore[reportImplicitOverride]
+        if name == "a":
+            return [_PLAIN]
+        if name == "b":
+            return [_WITH_HISTORY]
+        return object.__getattribute__(self, name)
+
+
+def test_a_tensor_in_a_later_fresh_value_is_reported() -> None:
+    """The walk for converted tensors remembers only the values on its current path,
+    so a later field's new list, which may reuse an earlier list's id, is still
+    walked and its tensor with autograd history is reported."""
+
+    @function_pod(output_keys="y")
+    def fresh(x: int) -> _FreshListPerGetter:
+        return _FreshListPerGetter(a=[], b=[])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ValueConversionWarning)
+        with pytest.raises(ValueConversionWarning, match="autograd history"):
+            fresh.pod(source_of([1])).as_table()

@@ -60,32 +60,41 @@ def tensor_conversions(value: Any) -> tuple[str, ...]:
     return tuple(found)
 
 
-def _collect(value: Any, found: dict[str, None], seen: set[int]) -> None:
+def _collect(value: Any, found: dict[str, None], ancestors: set[int]) -> None:
     """Add the conversions of ``value`` and the values it contains to ``found``.
 
-    ``seen`` holds the ids of the containers and objects already walked, so a value
-    that contains itself (``cycle.append(cycle)``) is walked once and never recursed
-    into again; storage refuses such a value.
+    ``ancestors`` holds the ids of the containers and objects on the current path
+    from the outer value down to ``value``: one is added on entry and removed on exit,
+    so a value that contains itself (``cycle.append(cycle)``) is not recursed into
+    again, and storage refuses it. Only ancestors are held, never a value already left
+    or a scalar: an ancestor is alive while it is walked, so its id is not reused by
+    another value (a getter's fresh list), and the set grows with depth only.
     """
-    if isinstance(value, (list, tuple, dict)) or not _is_tensor_type(type(value)):
-        if id(value) in seen:
-            return
-        seen.add(id(value))
-    if isinstance(value, (list, tuple)):
-        for item in value:
-            _collect(item, found, seen)
-    elif isinstance(value, dict):
-        for item in value.values():
-            _collect(item, found, seen)
-    elif _is_tensor_type(type(value)):
+    if _is_tensor_type(type(value)):
         device = value.device
         if device.type not in ("cpu", "meta"):
             found[f"on device '{device}'"] = None
         if value.grad_fn is not None:
             found[_HAS_HISTORY] = None
+        return
+    if isinstance(value, (list, tuple, dict)):
+        items: Iterable[Any] = value.values() if isinstance(value, dict) else value
+        fields: list[str] = []
     elif type(value).__module__ != "builtins" and class_kind(type(value)) is not None:
-        for name in stored_field_names(type(value)):
-            _collect(getattr(value, name), found, seen)
+        items = ()
+        fields = stored_field_names(type(value))
+    else:
+        return
+    if id(value) in ancestors:
+        return
+    ancestors.add(id(value))
+    try:
+        for item in items:
+            _collect(item, found, ancestors)
+        for name in fields:
+            _collect(getattr(value, name), found, ancestors)
+    finally:
+        ancestors.discard(id(value))
 
 
 def describe(conversions: Iterable[str]) -> str:
