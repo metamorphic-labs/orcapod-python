@@ -849,6 +849,11 @@ Each publication stores a document hash (`pipeline_document_v1`) beside its job
 hash, so this comparison reads no saved job. The document hash covers the saved
 job except the Orcapod package versions, the run's `run_id`, `status`,
 `unbound_sources` and `expected_rows`, and the order of the blueprint edges.
+The repository's table layout is `prdb_v2`. The first read of a repository
+reports a table of an earlier layout (`prdb_v1`, written by a release
+candidate) and never reads it: publish those jobs again, and note that their
+versions start again at 1. A database that cannot list its tables gives a
+warning instead, and the read goes on.
 Use `list_versions(name)` for the history and `load(name, ver=...)` for a
 specific version. Omitting `ver` loads the latest version.
 A change confined to the run ID, status, unbound-source list, or advisory row
@@ -865,9 +870,11 @@ from the identity chains of every compiled node of the job: each node's content
 hash, pipeline hash and node hash, in no order. A source node enters with the
 content hash of its bound source; when a loaded job cannot rebuild a source
 (such as an in-memory one), its saved binding's content hash stands in, so the
-loaded job keeps the job hash it was saved with. A slot that was never bound
-enters with no content hash, and so does every node it feeds: they enter with
-their pipeline and node hash only. The bound nodes above such a node still
+loaded job keeps the job hash it was saved with. A slot that is not bound
+(never bound, or unbound by setting the slot's `bound_source` to `None`, which
+discards its saved binding) enters with no content hash, and so does every node
+it feeds: they enter with their pipeline and node hash only. A custom operator, and every
+node below it, has no node hash, and enters with its content and pipeline hash. The bound nodes above such a node still
 enter with theirs, so binding another source to a bound slot changes the job
 hash even when the pipeline's last step reads an unbound slot. Node labels, the
 pipeline name, the description, the author, database bindings and run state do

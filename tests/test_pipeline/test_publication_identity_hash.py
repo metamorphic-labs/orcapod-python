@@ -24,7 +24,9 @@ from orcapod import (
 )
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.databases import InMemoryArrowDatabase
+from orcapod.errors import OrcapodDatabaseReadError
 from orcapod.hashing.labelled_hash import canonical_json
+from orcapod.operators import Join
 from orcapod.pipeline.repository import (
     PIPELINE_DOCUMENT_HASH_LABEL,
     PIPELINE_IDENTITY_HASH_LABEL,
@@ -589,3 +591,81 @@ def test_rebinding_a_rebuildable_slot_of_a_loaded_job_changes_the_hash(
     assert _hash(loaded) == published.job_hash
     loaded.bind(sources={"measurements": csv(second_csv, ("group", "trial"))})
     assert _hash(loaded) != published.job_hash
+
+
+class _CustomJoin(Join):
+    """A user's operator: Orcapod defines no node hash for it (ITL-1848)."""
+
+
+def test_a_job_with_a_custom_operator_publishes() -> None:
+    """A custom operator has no node hash; publication still succeeds, as on main."""
+
+    def build(left_id: str) -> Callable[[], object]:
+        def inner() -> None:
+            left, right = _joined_rows(left_id, "x"), _joined_rows("right", "y")
+            _ = add.pod(_CustomJoin()(left, right, label="joined"), label="total")
+
+        return inner
+
+    first, again, other = _job(build("left")), _job(build("left")), _job(build("other"))
+    with pytest.raises(ValueError, match="custom operator"):
+        _ = first.nodes["joined"].node_hash()
+    published = PipelineRepository(InMemoryArrowDatabase()).publish(first)
+    assert published.job_hash == _hash(again)
+    assert published.job_hash != _hash(other)
+
+
+def test_an_unbound_slot_of_a_loaded_job_hashes_as_never_bound(
+    tmp_path: Path,
+) -> None:
+    """Unbinding drops the saved binding: the nodes it feeds enter null content."""
+    path = tmp_path / "measurements.csv"
+    _ = path.write_text("group,trial,x,y\na,1,1,2\n", encoding="utf-8")
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    job = PipelineJob(name="daily", database=database)
+    with job:
+        source = CSVSource(
+            str(path),
+            tag_columns=["group", "trial"],
+            tag_only_columns=True,
+            source_id="measurements",
+        )
+        _ = add_nullable.pod(source, label="total")
+    job.run()
+    published = repository.publish(job)
+    loaded = repository.load(published.name, database=database)
+    loaded.nodes["measurements"].bound_source = None
+    # The node keeps its loaded run hash; the job hash must not use it.
+    _ = loaded.nodes["total"].content_hash()
+    nodes = [loaded.nodes["measurements"], loaded.nodes["total"]]
+    expected = sorted(
+        (
+            [None, node.pipeline_hash().to_string(), node.node_hash().to_string()]
+            for node in nodes
+        ),
+        key=json.dumps,
+    )
+    digest = hashlib.sha256(canonical_json(expected)).hexdigest()
+    assert _hash(loaded) == f"{PIPELINE_IDENTITY_HASH_LABEL}:{digest}"
+    assert _hash(loaded) != published.job_hash
+
+
+def test_a_store_that_cannot_list_its_tables_still_serves_reads(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = InMemoryArrowDatabase()
+    published = PipelineRepository(store).publish(
+        _job(lambda: add.pod(_source(), label="total"))
+    )
+    reader = PipelineRepository(store)
+    refusal = OrcapodDatabaseReadError("listing denied", ("_pipeline_repository",))
+    with (
+        patch.object(store, "list_table_paths", side_effect=refusal),
+        caplog.at_level(logging.WARNING),
+    ):
+        assert reader.list_versions("daily") == [published]
+        _ = reader.load("daily", ver=1, database=InMemoryArrowDatabase())
+    warned = [r for r in caplog.records if "another layout" in r.getMessage()]
+    assert len(warned) == 1
+    assert "listing denied" in warned[0].getMessage()

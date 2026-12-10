@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections.abc import Mapping, Set
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -20,7 +21,12 @@ from orcapod.contexts.stored import (
     with_data_context,
 )
 from orcapod.databases._pending_commits import PendingCommit, observe_records
-from orcapod.errors import SpiralDBWritePermissionError, UnboundSourceError
+from orcapod.core.identity_chains import noting_undefined_identity
+from orcapod.errors import (
+    OrcapodDatabaseReadError,
+    SpiralDBWritePermissionError,
+    UnboundSourceError,
+)
 from orcapod.hashing.labelled_hash import canonical_json
 from orcapod.core.nodes.source_node import SourceNodeBase
 from orcapod.pipeline.graph import saved_slot_name
@@ -34,6 +40,8 @@ from orcapod.types import ContentHash
 if TYPE_CHECKING:
     from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 
+
+logger = logging.getLogger(__name__)
 
 _TABLE_PATH = ("_pipeline_repository", PIPELINE_REPOSITORY_SCHEMA_VERSION)
 _RECORD_ID = "__record_id"
@@ -91,7 +99,8 @@ def _source_content(job: PipelineJob, node: SourceNodeBase) -> str | None:
 
     A live binding answers for itself. A slot that a loaded job could not
     rebuild answers with the content hash its saved binding records, so a
-    loaded job hashes as the job that was saved. Null for a slot never bound.
+    loaded job hashes as the job that was saved. Null for a slot that is not
+    bound: never bound, or unbound (which discards the saved binding).
     """
     bound = getattr(node, "bound_source", None)
     if bound is not None:
@@ -110,14 +119,36 @@ def _source_content(job: PipelineJob, node: SourceNodeBase) -> str | None:
     return hashes[0] if hashes else None
 
 
+def _defined_node_hash(node: Any) -> str | None:
+    """Return a node's node hash, or null where identity leaves it undefined.
+
+    A custom operator, and every node below it, has no node hash (ITL-1848);
+    its slot names still enter through the source nodes above it. Any other
+    ``ValueError`` is raised, as `compiled_graph_key` does.
+    """
+    with noting_undefined_identity() as undefined:
+        try:
+            return node.node_hash().to_string()
+        except ValueError:
+            if not undefined:
+                raise
+    return None
+
+
 def _publication_hash(job: PipelineJob) -> ContentHash:
     """Hash the identity chains of every compiled node of the job, in no order.
 
     Each node enters as `[content, pipeline hash, node hash]`, as labelled
-    text, and the nodes are sorted. For a source node the content is the
-    content hash of its bound source (for a slot a loaded job could not
-    rebuild, the one its saved binding records); for every other node it is
-    the node's content hash, null while a contributing source slot is unbound.
+    text, and the nodes are sorted.
+
+    - For a source node the content is the content hash of its bound source;
+      for a slot a loaded job could not rebuild, the one its saved binding
+      records; null for a slot that is not bound (never bound, or unbound).
+    - For any other node the content is null when a source node above it has
+      null content, and otherwise the node's content hash.
+    - The node hash is null where identity leaves it undefined (a custom
+      operator and the nodes below it).
+
     Every node enters, not only the leaves (developer, ITL-2168): a node fed
     by an unbound slot has no content hash, and the bound nodes above it must
     still contribute theirs. When every slot is bound this is partly redundant
@@ -125,18 +156,43 @@ def _publication_hash(job: PipelineJob) -> ContentHash:
     publication's description and author, database bindings and run state do
     not enter.
     """
+    compiled = job._persistent_node_map
+    parents: dict[str, list[str]] = {}
+    for upstream, downstream in job._graph_edges:
+        parents.setdefault(downstream, []).append(upstream)
+    sources = {
+        key: _source_content(job, node)
+        for key, node in compiled.items()
+        if isinstance(node, SourceNodeBase)
+    }
+
+    def fed_by_an_unbound_slot(key: str) -> bool:
+        seen: set[str] = set()
+        pending = list(parents.get(key, ()))
+        while pending:
+            upstream = pending.pop()
+            if upstream in seen:
+                continue
+            seen.add(upstream)
+            if upstream in sources and sources[upstream] is None:
+                return True
+            pending.extend(parents.get(upstream, ()))
+        return False
+
     nodes: list[list[str | None]] = []
-    for node in job._persistent_node_map.values():
+    for key, node in compiled.items():
         content: str | None
-        if isinstance(node, SourceNodeBase):
-            content = _source_content(job, node)
+        if key in sources:
+            content = sources[key]
+        elif fed_by_an_unbound_slot(key):
+            content = None
         else:
             try:
                 content = node.content_hash().to_string()
             except UnboundSourceError:
                 content = None
         nodes.append(
-            [content, node.pipeline_hash().to_string(), node.node_hash().to_string()]
+            [content, node.pipeline_hash().to_string(), _defined_node_hash(node)]
         )
     nodes.sort(key=lambda entry: json.dumps(entry))
     return ContentHash(
@@ -292,10 +348,19 @@ class PipelineRepository:
         if self._old_layouts_reported:
             return
         self._old_layouts_reported = True
+        try:
+            found = find_stale_tables(self._database, name_path=_TABLE_PATH[:-1])
+        except OrcapodDatabaseReadError as exc:
+            # The report is advisory: a store that lets this repository read
+            # its own table but not list its neighbours still serves reads.
+            logger.warning(
+                "Could not check the pipeline repository for tables of another "
+                "layout (%s); reading the current layout only.",
+                exc,
+            )
+            return
         account_for_stale_tables(
-            find_stale_tables(self._database, name_path=_TABLE_PATH[:-1]),
-            delivers_side_effects=False,
-            current_context=self._context_key,
+            found, delivers_side_effects=False, current_context=self._context_key
         )
 
     def _publications(
