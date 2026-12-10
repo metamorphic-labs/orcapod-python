@@ -13,9 +13,10 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 
-from orcapod import PipelineJob, function_pod
+from orcapod import Pipeline, PipelineJob, function_pod
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.pipeline import AsyncPipelineOrchestrator
+from orcapod.side_effects import SideEffectPod, tap_pod
 from orcapod.sources import ArrowTableSource
 from orcapod.types import CacheMode, NodeConfig
 
@@ -206,3 +207,89 @@ def test_extending_a_loaded_job_refuses_to_drop_an_attachment(tmp_path: Path) ->
 
     assert restored.nodes["left"] is node
     assert node.cache_mode == CacheMode.LOG
+
+
+def _noted(x: int, y: int) -> None:
+    """A side effect that does nothing."""
+
+
+@pytest.mark.filterwarnings("ignore::orcapod.errors.ProvisionalHashWarning")
+def test_a_blueprint_with_a_side_effect_step_compiles_again() -> None:
+    """A blueprint keeps its side-effect node across compiles and recording blocks.
+
+    CodeRabbit on #742: a kept blueprint ``SideEffectNode`` has no ``clear_cache()``.
+    """
+    tap = tap_pod(_noted)
+    assert isinstance(tap, SideEffectPod)
+    source = _source()
+    pipeline = Pipeline("blueprint", auto_compile=False)
+    with pipeline:
+        tap.process(source, label="noted")
+    pipeline.compile()
+    noted = pipeline.nodes["noted"]
+    pipeline.compile()
+    assert pipeline.nodes["noted"] is noted
+
+    with pipeline:
+        counted_total.pod(source, label="total")
+    pipeline.compile()
+    assert pipeline.nodes["noted"] is noted
+    assert sorted(pipeline.nodes) == ["input", "noted", "total"]
+
+
+def test_repeated_compiles_keep_only_the_views_a_node_holds() -> None:
+    """Views no node holds any more are dropped; a kept node's are still the job's.
+
+    CodeRabbit on #742: every compile used to add two views to the job's list.
+    """
+    job = PipelineJob("job", InMemoryArrowDatabase(), auto_compile=False)
+    source = _source()
+    with job:
+        function_pod(output_keys="total")(_total_of).pod(source, label="total")
+    job.compile()
+    for _ in range(5):
+        job.compile()
+    with job:
+        counted_product.pod(source, label="product")
+    job.compile()
+    for _ in range(5):
+        job.compile()
+
+    # The views of the first compile (held by "total") and the second ("product").
+    assert len(job._attached_views) == 4  # pyright: ignore[reportPrivateUsage]  # the list under test
+    # A node rebuilt under another pod object still finds its views the job's own.
+    again = function_pod(output_keys="total")(_total_of)
+    with job:
+        again.pod(source, label="total")
+    job.compile()
+    assert job.nodes["total"].producer is again.pod
+
+
+def _total_of(x: int, y: int) -> int:
+    """Add the inputs."""
+    return x + y
+
+
+def test_an_ephemeral_database_shared_with_the_job_is_not_dropped() -> None:
+    """An ephemeral database is the node's own, even the job's own result database.
+
+    CodeRabbit on #742: one that is the job's separately given result database
+    counted as the job's, so a rebuild dropped it silently.
+    """
+    results = InMemoryArrowDatabase()
+    job = PipelineJob(
+        "job", InMemoryArrowDatabase(), result_database=results, auto_compile=False
+    )
+    source = _source()
+    with job:
+        function_pod(output_keys="total")(_total_of).pod(source, label="total")
+    job.compile()
+    node = job.nodes["total"]
+    job.set_ephemeral_database(results)
+
+    again = function_pod(output_keys="total")(_total_of)
+    with pytest.raises(ValueError, match="'total'.*attach"):
+        with job:
+            again.pod(source, label="total")
+        job.compile()
+    assert node.ephemeral_result_database is results

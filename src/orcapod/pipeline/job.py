@@ -280,6 +280,15 @@ def _warn_run_completion(summary: RunSummary) -> None:
         raise row_error
 
 
+def _stored_in(node: JobNode) -> "list[ArrowDatabaseProtocol]":
+    """The databases a job node stores in: its pipeline and, for a function, results."""
+    databases: list[Any] = [getattr(node, "_pipeline_database", None)]
+    if isinstance(node, FunctionJobNode):
+        cached = node._cached_function_pod  # pyright: ignore[reportPrivateUsage]  # where the node's results are stored
+        databases.append(getattr(cached, "result_database", None))
+    return [database for database in databases if database is not None]
+
+
 class PipelineJob(AbstractPipelineBase[JobNode]):
     """Pipeline + source bindings + execution context.
 
@@ -784,18 +793,19 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 changes.
         """
         new = {id(node) for node in nodes}
-        job_views = self._attached_views
+        job_views = {id(view) for view in self._attached_views}
         for prev in self._persistent_node_map.values():
             if id(prev) in new:
                 continue
-            attached: list[Any] = [getattr(prev, "_pipeline_database", None)]
-            if isinstance(prev, FunctionJobNode):
-                cached = prev._cached_function_pod  # pyright: ignore[reportPrivateUsage]  # where the node's results are stored
-                attached.append(getattr(cached, "result_database", None))
-                attached.append(prev.ephemeral_result_database)
-            if any(
-                database is not None and not any(database is view for view in job_views)
-                for database in attached
+            # The job never sets an ephemeral database, so one is always the node's
+            # own, even when it is the job's separately given result database.
+            ephemeral = (
+                prev.ephemeral_result_database
+                if isinstance(prev, FunctionJobNode)
+                else None
+            )
+            if ephemeral is not None or any(
+                id(database) not in job_views for database in _stored_in(prev)
             ):
                 raise ValueError(
                     f"Cannot compile the job: node {prev.label!r} has a database "
@@ -1310,11 +1320,18 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             elif isinstance(node, SideEffectJobNode):
                 node._attach_database(pipeline_db)  # pyright: ignore[reportPrivateUsage]  # checked for all nodes before attaching any
         self._node_database_views = (pipeline_db, result_db)
-        self._attached_views.extend(
-            view
-            for view in (pipeline_db, result_db)
-            if not any(view is held for held in self._attached_views)
-        )
+        # Keep only the views a node of the job still stores in: a compile makes new
+        # views, and the earlier ones are the job's only while a kept node holds one.
+        held = {
+            id(database)
+            for node in (self._persistent_node_map or {}).values()
+            for database in _stored_in(node)
+        }
+        kept: dict[int, ArrowDatabaseProtocol] = {}
+        for view in (*self._attached_views, pipeline_db, result_db):
+            if id(view) in held:
+                kept.setdefault(id(view), view)
+        self._attached_views = list(kept.values())
 
     # ------------------------------------------------------------------
     # _iter_function_job_nodes() / apply_node_config()

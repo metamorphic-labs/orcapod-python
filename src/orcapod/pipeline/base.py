@@ -15,6 +15,7 @@ from weakref import ReferenceType, ref
 from orcapod.core.base import ContentIdentifiableBase
 from orcapod.core.identity_chains import graph_hash
 from orcapod.core.nodes.function_node import FunctionNodeBase
+from orcapod.core.nodes.staleness import RunHoldingNode
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
 from orcapod.errors import (
     InconsistentSourceError,
@@ -1112,11 +1113,13 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 node._label = kept_labels[id(node)]
             raise
         self._publish_compiled_nodes(node_map, graph_keys)
-        # A kept step holds no run afterwards, as a rebuilt one would not: the next
-        # run reads its stored results again (state rule, ITL-1095).
-        source_node_cls = self.source_node_class
+        # A kept job step holds no run afterwards, as a rebuilt one would not: the
+        # next run reads its stored results again (state rule, ITL-1095). A blueprint
+        # node holds no run, and a source keeps its binding.
         for node in kept.values():
-            if not isinstance(node, source_node_cls):
+            # Every run-holding kind clears its run; a test of the class keeps the
+            # node's own type, which declares the method.
+            if issubclass(type(node), RunHoldingNode):
                 node.clear_cache()
 
     def _keeps_compiled_nodes(self) -> bool:
