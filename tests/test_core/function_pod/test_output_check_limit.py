@@ -399,3 +399,23 @@ def test_the_screen_compares_element_classes_by_identity(
     long = _mismatch_text([padding, _LooksLikeInt(), *_padding(padding)], declared)
     assert short is not None
     assert long == short
+
+
+class _CountsHashes:
+    """An element that counts how often it is hashed."""
+
+    hashed = 0
+
+    def __hash__(self) -> int:  # pyright: ignore[reportImplicitOverride]
+        _CountsHashes.hashed += 1
+        return 0
+
+
+def test_the_literal_screen_stops_at_the_first_element_outside_the_domain() -> None:
+    """The ``Literal`` screen stops at the first element outside the declared domain:
+    an invalid large output costs one element, not work and memory over all of
+    them, before the walk reports it."""
+    _CountsHashes.hashed = 0
+    elements = [_CountsHashes() for _ in range(1000)]
+    assert not output_conformance._screen_passes(elements, Literal["yes"])  # pyright: ignore[reportPrivateUsage]
+    assert _CountsHashes.hashed == 1

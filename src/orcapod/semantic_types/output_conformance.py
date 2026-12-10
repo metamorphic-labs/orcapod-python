@@ -206,7 +206,9 @@ def _screen_passes(elements: typing.Iterable[object], declared: object) -> bool:
         members = _literal_members(declared)
         if members is not None:
             class_ids = map(id, map(type, elements))
-            return set(zip(class_ids, elements, strict=True)) <= members
+            # Stops at the first pair outside the domain, holding no set of pairs.
+            pairs = zip(class_ids, elements, strict=True)
+            return all(map(members.__contains__, pairs))
         accepted = _screened_types(declared)
         return accepted is None or set(map(id, map(type, elements))) <= {
             id(cls) for cls in accepted
