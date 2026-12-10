@@ -569,7 +569,10 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 *(leaf for leaf in staged if leaf.capture_key == key),
             ]
             if (
-                same_key or key in self._invocation_lut or key in self._source_streams
+                same_key
+                or key in self._invocation_lut
+                or key in self._source_streams
+                or key in self._graph_key_of
             ) and not self._declared_from_new_origin(stream, same_key):
                 continue
             leaf = self._describe_capture_leaf(stream, key)
@@ -954,7 +957,10 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         self._compile_nodes()
 
     def _compile_nodes(
-        self, validate_nodes: Callable[[Iterable[NodeT]], None] | None = None
+        self,
+        validate_nodes: Callable[[Iterable[NodeT]], None] | None = None,
+        *,
+        initial_nodes: Mapping[str, NodeT] | None = None,
     ) -> None:
         """Build and publish compiled nodes, optionally checking them first."""
         import networkx as _nx
@@ -968,6 +974,8 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         require_live_source_bindings(stream for _, stream in uses)
         require_consistent_sources(uses)
         require_one_restriction(stream for _, stream in uses)
+
+        source_node_cls = self.source_node_class
 
         # A recompile keeps each node whose recording is unchanged, with everything
         # attached to it (databases, cache mode, node config): a node rebuilt on the
@@ -1017,14 +1025,20 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
         # 1. Resolve source nodes in hash order, then insert them by their slot
         # labels. The original stream hash breaks ties between identical labels.
+        initial_nodes = initial_nodes or {}
         sources: list[tuple[str, Any, str]] = []
-        for h in sorted(self._source_streams.keys() - self._invocation_lut.keys()):
+        for h in sorted(
+            self._source_streams.keys()
+            - self._invocation_lut.keys()
+            - initial_nodes.keys()
+        ):
             candidate = self._source_node_from_recording(h)
             sources.append((h, kept_source(h, candidate), candidate.label))
-        node_map: dict[str, Any] = {
-            h: node
+        node_map: dict[str, Any] = dict(initial_nodes)
+        node_map.update(
+            (h, node)
             for h, node, _ in sorted(sources, key=lambda item: (item[2], item[0]))
-        }
+        )
 
         # 2. Validate source-node name uniqueness.
         # Source node names are identity-forming (used as bind() keys and
@@ -1037,10 +1051,18 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         # schemas and colliding label:hash names, are left as they are.
         name_to_hashes: dict[str, list[str]] = {}
         for h, node in node_map.items():
-            name_to_hashes.setdefault(node._name, []).append(h)
+            if isinstance(node, source_node_cls):
+                name_to_hashes.setdefault(node._name, []).append(h)
         for node_name, hashes in name_to_hashes.items():
             if len(hashes) <= 1:
                 continue
+            if any(key in initial_nodes for key in hashes):
+                from orcapod.errors import InconsistentSourceError
+
+                raise InconsistentSourceError(
+                    f"Source slot {node_name!r} already exists in the pipeline job "
+                    "template. Use that slot or give the new source its own name."
+                )
             nodes = [node_map[h] for h in hashes]
             first = nodes[0]
             schemas_differ = any(
@@ -1106,10 +1128,16 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         for key, label in recorded_labels.items():
             if id(node_map[key]) in kept:
                 node_map[key]._label = label
-        # Read by a job's checks of the databases it would attach to new nodes.
-        self._kept_node_ids = frozenset(kept)
+        # Read by a job's checks of the databases it would attach to new nodes: the
+        # nodes kept here and the ones given as they are (a job's template nodes),
+        # which keep what is attached to them too.
+        self._kept_node_ids = frozenset(kept) | frozenset(
+            id(node) for node in initial_nodes.values()
+        )
         try:
-            node_map = self._suffixed_and_checked(node_map, validate_nodes)
+            node_map = self._suffixed_and_checked(
+                node_map, validate_nodes, initial_nodes
+            )
             graph_keys = self._graph_keys_for(node_map)
         except BaseException:
             for node in kept.values():
@@ -1133,6 +1161,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         self,
         node_map: dict[str, Any],
         validate_nodes: Callable[[Iterable[NodeT]], None] | None,
+        initial_nodes: Mapping[str, NodeT],
     ) -> dict[str, Any]:
         """Give colliding labels their suffixes, order the nodes and check them."""
         # 4. Reserve every original label before generating any suffixes.
@@ -1141,12 +1170,20 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             name_candidates.setdefault(node.label, []).append(node)
 
         reserved_names = set(name_candidates)
+        initial_node_ids = {id(node) for node in initial_nodes.values()}
         for label, nodes in name_candidates.items():
             if len(nodes) > 1:
-                explicitly_named = [node for node in nodes if node._label is not None]
-                if len(explicitly_named) == 1:
-                    # A computed label can coincide with an otherwise unique explicit one.
-                    nodes = [node for node in nodes if node is not explicitly_named[0]]
+                if any(id(node) in initial_node_ids for node in nodes):
+                    nodes = [node for node in nodes if id(node) not in initial_node_ids]
+                else:
+                    explicitly_named = [
+                        node for node in nodes if node._label is not None
+                    ]
+                    if len(explicitly_named) == 1:
+                        # A computed label can coincide with an otherwise unique explicit one.
+                        nodes = [
+                            node for node in nodes if node is not explicitly_named[0]
+                        ]
                 sorted_nodes = sorted(nodes, key=lambda n: graph_hash(n).to_string())
                 i = 1
                 for node in sorted_nodes:

@@ -640,3 +640,84 @@ def test_a_float_sqlite_does_not_keep_is_refused_naming_the_column(
     back = db.get_all_records(("u",), record_id_column="id")
     assert back is not None
     assert back.sort_by("id").column("d").to_pylist() == [1.5, None]
+
+
+def test_read_only_opens_an_existing_file_and_refuses_writes_and_missing_files(
+    tmp_path: Path,
+) -> None:
+    """``read_only=True`` reads an existing file, refuses every write, and never
+    creates a missing file (the mode a SQLite table source opens its file in)."""
+    import sqlite3
+
+    path = tmp_path / "rows.db"
+    with sqlite3.connect(path) as setup:
+        _ = setup.execute('CREATE TABLE "rows" ("k" INTEGER PRIMARY KEY, "v" TEXT)')
+        _ = setup.execute("INSERT INTO \"rows\" VALUES (1, 'a'), (2, 'b')")
+    setup.close()
+    connector = SQLiteConnector(path, read_only=True)
+    try:
+        assert connector.get_table_names() == ["rows"]
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            connector._require_open().execute(  # pyright: ignore[reportPrivateUsage]
+                "INSERT INTO \"rows\" VALUES (3, 'c')"
+            )
+    finally:
+        connector.close()
+
+    missing = tmp_path / "missing.db"
+    with pytest.raises(FileNotFoundError):
+        _ = SQLiteConnector(missing, read_only=True)
+    assert not missing.exists()
+
+
+def test_read_only_survives_a_config_round_trip(tmp_path: Path) -> None:
+    """``to_config``/``from_config`` keep ``read_only``: the rebuilt connector refuses
+    writes and never creates a missing file; an older config without the key
+    opens writable (CodeRabbit on PR 733)."""
+    import sqlite3
+
+    path = tmp_path / "rows.db"
+    with sqlite3.connect(path) as setup:
+        _ = setup.execute('CREATE TABLE "rows" ("k" INTEGER PRIMARY KEY)')
+    setup.close()
+    connector = SQLiteConnector(path, read_only=True)
+    config = connector.to_config()
+    connector.close()
+    assert config["read_only"] is True
+
+    rebuilt = SQLiteConnector.from_config(config)
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            _ = rebuilt._require_open().execute(  # pyright: ignore[reportPrivateUsage]
+                'INSERT INTO "rows" VALUES (1)'
+            )
+    finally:
+        rebuilt.close()
+
+    path.unlink()
+    with pytest.raises(FileNotFoundError):
+        _ = SQLiteConnector.from_config(config)
+    assert not path.exists()
+
+    writable = SQLiteConnector.from_config(
+        {"connector_type": "sqlite", "db_path": str(path)}
+    )
+    writable.close()
+    assert path.exists()
+
+
+@pytest.mark.parametrize("value", [[], "false", 0, 1, None])
+def test_config_refuses_a_read_only_that_is_not_a_bool(
+    tmp_path: Path, value: object
+) -> None:
+    """A config whose ``read_only`` is present and not a bool is refused, naming the
+    field, before any file is opened or created: ``[]`` must not open read-write
+    nor ``"false"`` read-only (Codex final check on PR 733)."""
+    path = tmp_path / "missing.db"
+    config = {"connector_type": "sqlite", "db_path": str(path), "read_only": value}
+
+    with pytest.raises(ValueError, match="read_only.*bool") as raised:
+        _ = SQLiteConnector.from_config(config)
+
+    assert str(path) not in str(raised.value)
+    assert not path.exists()

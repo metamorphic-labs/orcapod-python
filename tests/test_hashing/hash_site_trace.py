@@ -250,6 +250,35 @@ def library_sites() -> set[str]:
     return {site for site in sites if not site.startswith("<")}
 
 
+def _save_and_import_a_template(root: Any) -> None:
+    """Save a job and import it as a template into a job that already holds a slot.
+
+    Reaches the hash sites of a saved job's node descriptors and of a template
+    import's source assignments and merge (Codex final check on PR 733).
+    """
+    from orcapod import PipelineJob
+    from orcapod.databases import InMemoryArrowDatabase
+    from orcapod.operators import SelectDataColumns
+    from orcapod.sources import CSVSource
+
+    def source(name: str, value: int) -> CSVSource:
+        path = root / f"{name}.csv"
+        path.write_text(f"id,x,y\n1,{value},{value}\n")
+        return CSVSource(
+            path, source_id=name, tag_columns=["id"], tag_only_columns=True
+        )
+
+    template = PipelineJob("template", database=InMemoryArrowDatabase())
+    with template:
+        _ = SelectDataColumns("x")(source("incoming", 1), label="picked")
+    template.save(root / "template.json")
+    recipient = PipelineJob("recipient", database=InMemoryArrowDatabase())
+    with recipient:
+        _ = SelectDataColumns("y")(source("existing", 2), label="kept")
+    _ = recipient.add_from_template(root / "template.json")
+    recipient.save(root / "recipient.json")
+
+
 def run_scenario() -> None:
     """Compute every golden value, plus the hash sites no golden case reaches."""
     import tempfile
@@ -301,6 +330,7 @@ def run_scenario() -> None:
             [pa.field("id", pa.int32(), nullable=False), pa.field("value", pa.int32())]
         )
         rows = pa.Table.from_pylist([{"id": 1, "value": 2}], schema=schema)
+        _save_and_import_a_template(root)
         with fake_spiral_sdk.install(root / "spiral"):
             SpiralDBTableSource.create(
                 "example-project",
