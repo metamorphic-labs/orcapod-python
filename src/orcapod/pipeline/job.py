@@ -391,6 +391,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._saved_operator_invocation_labels: dict[str, str | None] = {}
         # Record the capture keys of rebuilt operator nodes as they are recompiled.
         self._restored_step_keys: dict[int, str] = {}
+        # The same keys as a set, for membership tests per compiled step.
+        self._restored_key_set: frozenset[str] = frozenset()
         self._has_run: bool = False
         # True only while the last run started has finished and committed its writes:
         # what the database then holds for each node is what that run left (ITL-1043).
@@ -607,6 +609,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             for identity, key in keys.items()
             if key in invocations
         }
+        self._restored_key_set = frozenset(self._restored_step_keys.values())
 
     def _source_uses(self, extra: PodInvocation | None = None) -> Iterator[SourceUse]:
         """Validate actual graph leaves after a binding replaces a captured input."""
@@ -657,10 +660,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         previous = self._persistent_node_map.get(self._compiled_key(key))
         # A restored step is known by its key: a compile interrupted after it
         # published its nodes leaves new node objects under the same keys (ITL-2207).
-        if (
-            isinstance(previous, OperatorJobNode)
-            and key in self._restored_step_keys.values()
-        ):
+        if isinstance(previous, OperatorJobNode) and key in self._restored_key_set:
             node = self.operator_node_class(
                 operator=invocation.pod,
                 input_streams=inputs,
@@ -817,6 +817,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             id(self._persistent_node_map[self._compiled_key(key)]): key
             for key in restored_keys
         }
+        self._restored_key_set = frozenset(self._restored_step_keys.values())
         if self._loaded:
             self._loaded = False
             self._saved_run = None
