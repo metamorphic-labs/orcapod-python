@@ -8,6 +8,8 @@ silently, and later runs wrote that node's results to the job's default store.
 from __future__ import annotations
 
 import asyncio
+import gc
+import weakref
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -704,3 +706,72 @@ def test_a_bind_interrupted_part_way_is_finished_by_the_next_compile() -> None:
     assert former.list_table_paths() == []
     assert _paths_naming(replacement, "counted_total") != []
     assert _paths_naming(replacement, "counted_product") != []
+
+
+def _interrupt_install_of(label: str) -> Any:
+    """Patch the job's install of a function node's views to stop at ``label``."""
+    install = FunctionJobNode._attach_databases  # pyright: ignore[reportPrivateUsage]  # the install step interrupted
+
+    def interrupted(node: FunctionJobNode, *args: Any, **kwargs: Any) -> None:
+        if "pipeline_database" in kwargs and node.label == label:
+            raise KeyboardInterrupt
+        install(node, *args, **kwargs)
+
+    return mock.patch.object(FunctionJobNode, "_attach_databases", interrupted)
+
+
+@pytest.mark.parametrize("target", ["total", "product"])
+def test_an_interrupted_bind_replaces_an_attachment_it_had_not_reached(
+    target: str,
+) -> None:
+    """A bind interrupted before a node with its own database still replaces it.
+
+    CodeRabbit on #742 (8aef9b6): the next compile took the attachment the node
+    had before the bind for one the caller made after the interruption, kept it,
+    and so never finished the bind. Without the interruption the bind replaces it.
+    """
+    former = InMemoryArrowDatabase()
+    own = InMemoryArrowDatabase()
+    replacement = InMemoryArrowDatabase()
+    source = _source()
+    job = PipelineJob("job", former, auto_compile=False)
+    with job:
+        counted_total.pod(source, label="total")
+        counted_product.pod(source, label="product")
+    job.compile()
+    job.nodes[target].attach_databases(pipeline_database=own, result_database=own)
+    with _interrupt_install_of(target), pytest.raises(KeyboardInterrupt):
+        job.bind(database=replacement)
+
+    job.compile()
+
+    job.run()
+    assert own.list_table_paths() == []
+    assert former.list_table_paths() == []
+    assert _paths_naming(replacement, "counted_total") != []
+    assert _paths_naming(replacement, "counted_product") != []
+
+
+def test_a_replaced_waiting_node_is_not_kept_alive() -> None:
+    """A node waiting for its views and then replaced is let go.
+
+    CodeRabbit on #742 (8aef9b6, architecture): the waiting list kept a replaced
+    node, and its former databases, alive after a successful compile.
+    """
+    source = _source()
+    job = PipelineJob("job", InMemoryArrowDatabase(), auto_compile=False)
+    with job:
+        function_pod(output_keys="total")(_total_of).pod(source, label="total")
+    job.compile()
+    with _interrupt_install_of("total"), pytest.raises(KeyboardInterrupt):
+        job.bind(database=InMemoryArrowDatabase())
+    replaced = weakref.ref(job.nodes["total"])
+    again = function_pod(output_keys="total")(_total_of)
+    with job:
+        again.pod(source, label="total")
+
+    job.compile()
+
+    assert job.nodes["total"].producer is again.pod
+    gc.collect()
+    assert replaced() is None

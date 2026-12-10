@@ -357,9 +357,12 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # The views the job installed that a node still stores in, by role and id: a
         # database the job gave in one role is not the job's in another (ITL-2122).
         self._attached_views: "dict[tuple[str, int], ArrowDatabaseProtocol]" = {}
-        # The nodes a compile published and has not yet given the job's views, by
-        # id; held, so an id is never reused while it is listed (ITL-2122).
-        self._awaiting_views: dict[int, JobNode] = {}
+        # The nodes a compile or bind is giving the job's views and that do not have
+        # them yet, by id, each with where it stored when it began to wait; held, so
+        # an id is never reused while it is listed (ITL-2122).
+        self._awaiting_views: dict[
+            int, tuple[JobNode, tuple[tuple[str, ArrowDatabaseProtocol], ...]]
+        ] = {}
         self._retry_attachment_flushes: dict[int, _AttachmentRetry] = {}
         # For a loaded job whose file names a separate result database that is not
         # available (it could not be rebuilt, or it was in memory) and none was given:
@@ -769,7 +772,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             # publishing gives them on the next compile, which keeps these nodes.
             for node in nodes:
                 if self._receives_job_views(node):
-                    self._awaiting_views[id(node)] = node
+                    self._await_job_views(node)
 
         self._compile_nodes(validate, initial_nodes=self._initial_nodes)
         self._has_uncompiled_invocations = False
@@ -815,20 +818,36 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     if self._receives_job_views(node)
                 ],
             )
+        self._forget_replaced_waiting_nodes()
+
+    def _forget_replaced_waiting_nodes(self) -> None:
+        """Keep only waiting nodes still in the graph, after a compile or bind."""
+        current = {id(node) for node in self._persistent_node_map.values()}
+        self._awaiting_views = {
+            key: entry for key, entry in self._awaiting_views.items() if key in current
+        }
+
+    def _await_job_views(self, node: JobNode) -> None:
+        """List ``node`` as waiting for the job's views, with where it stores now."""
+        self._awaiting_views.setdefault(id(node), (node, tuple(_stored_in(node))))
 
     def _receives_job_views(self, node: JobNode) -> bool:
         """Whether this compile gives ``node`` the job's views (ITL-2122).
 
         A new node does, and so does a kept node an interrupted compile or bind
-        left waiting for its views, unless a database that is not the job's has
-        been attached to it since: a kept node keeps its own attachments.
+        left waiting for its views, as long as it stores only where it did when it
+        began to wait or in the job's views: a database attached to it since is
+        the caller's, and a kept node keeps its own attachments.
         """
         if id(node) not in self._kept_node_ids:
             return True
-        if id(node) not in self._awaiting_views:
+        entry = self._awaiting_views.get(id(node))
+        if entry is None:
             return False
+        before = {(role, id(database)) for role, database in entry[1]}
         return all(
-            (role, id(database)) in self._attached_views
+            (role, id(database)) in before
+            or (role, id(database)) in self._attached_views
             for role, database in _stored_in(node)
         )
 
@@ -1385,10 +1404,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             }
         )
         for node in nodes:
-            self._awaiting_views.setdefault(id(node), node)
+            self._await_job_views(node)
         for node in nodes:
             self._install_job_views(node, pipeline_db, result_db)
             self._awaiting_views.pop(id(node), None)
+        self._forget_replaced_waiting_nodes()
         self._node_database_views = (pipeline_db, result_db)
         # Keep only the views a node of the job still stores in: a compile makes new
         # views, and the earlier ones are the job's only while a kept node holds one.
