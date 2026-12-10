@@ -1070,3 +1070,19 @@ def test_imported_direct_capture_keeps_refusing_a_named_slot_over_it(
     with pytest.raises(ValueError, match="(?s)alias.*shared.*ITL-1559.*named slot"):
         _ = reloaded.add_from_template(alias)
     assert reloaded.nodes == reloaded_before
+
+
+def test_empty_template_import_leaves_an_empty_dag(tmp_path: Path) -> None:
+    """Importing an empty template gives the recipient the empty DAG an ordinary
+    load of the same file has (Codex final check on PR 733)."""
+    original = PipelineJob("empty", database=InMemoryArrowDatabase())
+    with original:
+        pass
+    original.save(tmp_path / "empty.json")
+    loaded = PipelineJob.load(tmp_path / "empty.json")
+    recipient = PipelineJob("recipient", database=InMemoryArrowDatabase())
+
+    assert recipient.add_from_template(tmp_path / "empty.json") == {}
+
+    assert len(recipient.dag) == len(loaded.dag) == 0
+    assert recipient.nodes == {}

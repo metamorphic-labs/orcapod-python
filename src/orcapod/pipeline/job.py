@@ -2798,6 +2798,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         labels, added = staged._merge_template_graph(restored)
         if not added and self._compiled and not self._has_uncompiled_invocations:
             return labels
+        if staged._node_graph is None:
+            # An empty template into a job never compiled: the job is compiled
+            # with the empty DAG, as an ordinary load of the same file is.
+            staged._node_graph = _checked_compiled_dag(staged._persistent_node_map, ())
 
         destination_views = self._database_views(database, self._result_database)
         nodes = tuple(staged._persistent_node_map.values())
