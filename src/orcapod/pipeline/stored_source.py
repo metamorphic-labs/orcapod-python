@@ -15,7 +15,11 @@ from urllib.parse import urlsplit
 from weakref import finalize
 
 from orcapod.contexts import resolve_saved_context
-from orcapod.core.nodes.function_node import FunctionJobNode, StoredFunctionTables
+from orcapod.core.nodes.function_node import (
+    EPHEMERAL_KEY,
+    FunctionJobNode,
+    StoredFunctionTables,
+)
 from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.streams.base import typed_arrow_schemas
 from orcapod.databases.delta_lake_databases import DeltaTableDatabase
@@ -438,6 +442,7 @@ def stored_node_config(
                 "result_path": list(tables.result_path),
             }
         descriptor[FALL_THROUGH_TAGS_KEY] = list(node.declared_data_tags())
+        descriptor[EPHEMERAL_KEY] = node.ephemeral
     else:
         descriptor["cache_mode"] = node.cache_mode.value
     # A reopened node saves the locations it was loaded from, as given.
@@ -484,8 +489,9 @@ def _require_descriptor_fields(descriptor: object) -> None:
         fields.get("output_schema"), dict
     ):
         raise InvalidStoredNodeError("invalid stored node descriptor")
-    if fields["node_type"] != "operator" and not isinstance(
-        fields.get("result_record_path"), list
+    if fields["node_type"] != "operator" and not (
+        isinstance(fields.get("result_record_path"), list)
+        and isinstance(fields.get(EPHEMERAL_KEY), bool)
     ):
         raise InvalidStoredNodeError("invalid stored node descriptor")
 
@@ -540,6 +546,7 @@ def stored_node_config_for_resave(config: dict[str, Any]) -> dict[str, Any] | No
             "cache_mode",
             "result_record_path",
             FALL_THROUGH_TAGS_KEY,
+            EPHEMERAL_KEY,
         )
         if key in descriptor
     }

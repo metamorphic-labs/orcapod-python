@@ -100,6 +100,37 @@ def _refuse_sources_sharing_a_slot_name(
     )
 
 
+def _require_one_ephemeral_flag(
+    previous: PodInvocation | None, invocation: PodInvocation
+) -> None:
+    """Refuse one step recorded twice with two ``ephemeral`` flags (ITL-2184).
+
+    Identical invocations share one node, and a node either holds its new results
+    for the session or stores them: the two recordings cannot both hold.
+
+    Args:
+        previous: The invocation already recorded under the same graph key, if any.
+        invocation: The invocation being recorded.
+
+    Raises:
+        ValueError: If both are function invocations with different flags.
+    """
+    if not (
+        isinstance(previous, FunctionInvocation)
+        and isinstance(invocation, FunctionInvocation)
+    ):
+        return
+    if previous.ephemeral == invocation.ephemeral:
+        return
+    label = invocation.label or previous.label or invocation.pod.label
+    raise ValueError(
+        f"Step {label!r} was already recorded with ephemeral={previous.ephemeral}; "
+        f"recording the same step with ephemeral={invocation.ephemeral} is refused. "
+        "One step is one node, and its results are either stored or held for the "
+        "session: pass the same ephemeral flag to every recording of the step."
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class CaptureLeaf:
     """A leaf a pipeline captured: the slot its compiled graph will hold (ITL-1848).
@@ -356,6 +387,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         pod: "cp.FunctionPodProtocol",
         input_stream: "cp.StreamProtocol",
         label: str | None = None,
+        ephemeral: bool = False,
     ) -> None:
         """Record a function pod invocation into the graph.
 
@@ -363,9 +395,20 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             pod: The function pod being invoked.
             input_stream: The upstream stream.
             label: Optional display label for the resulting compiled node.
+            ephemeral: Whether the step's new results are held for the session
+                only (ITL-2184).
+
+        Raises:
+            ValueError: If the same step was recorded before with the other
+                ``ephemeral`` flag.
         """
         self._record_invocation(
-            FunctionInvocation(pod=pod, input_streams=(input_stream,), label=label)
+            FunctionInvocation(
+                pod=pod,
+                input_streams=(input_stream,),
+                label=label,
+                ephemeral=ephemeral,
+            )
         )
 
     def record_operator_pod_invocation(
@@ -474,6 +517,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         # slot rebound since the last invocation changes what they read).
         require_consistent_sources(uses)
         require_one_restriction(stream for _, stream in uses)
+        _require_one_ephemeral_flag(self._invocation_lut.get(key), invocation)
         # The rules of a compiled graph keyed by node hash (ITL-1848), checked after
         # main's own checks so that their refusals come first.
         leaves = self._new_capture_leaves(inputs, input_keys)
@@ -1054,6 +1098,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                     function_pod=inv.pod,
                     input_stream=upstream_nodes[0],
                     label=inv.label,
+                    ephemeral=inv.ephemeral,
                 )
             elif isinstance(inv, SideEffectInvocation):
                 node_map[key] = self.side_effect_node_class(
@@ -1329,6 +1374,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                     pod=node._function_pod,
                     input_streams=(node.upstreams[0],),
                     label=node._label,
+                    ephemeral=node.ephemeral,
                 )
             elif isinstance(node, SideEffectNode):
                 side_effect_pod = node.producer

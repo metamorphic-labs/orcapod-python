@@ -65,14 +65,15 @@ class BasicTrackerManager:
         pod: cp.FunctionPodProtocol,
         input_stream: cp.StreamProtocol,
         label: str | None = None,
+        ephemeral: bool = False,
     ) -> None:
         """Record the invocation of a data function to the tracker."""
         from orcapod.pipeline.pod_invocation import FunctionInvocation
 
         self._record(
-            partial(FunctionInvocation, pod, (input_stream,), label),
+            partial(FunctionInvocation, pod, (input_stream,), label, ephemeral),
             lambda tracker: tracker.record_function_pod_invocation(
-                pod, input_stream, label=label
+                pod, input_stream, label=label, ephemeral=ephemeral
             ),
         )
 
@@ -153,6 +154,7 @@ class AutoRegisteringContextBasedTracker(ABC):
         pod: cp.FunctionPodProtocol,
         input_stream: cp.StreamProtocol,
         label: str | None = None,
+        ephemeral: bool = False,
     ) -> None: ...
 
     def __enter__(self):

@@ -78,9 +78,12 @@ def test_capture_calls_existing_tracker_callbacks_in_registration_order() -> Non
             pod: cp.FunctionPodProtocol,
             input_stream: cp.StreamProtocol,
             label: str | None = None,
+            ephemeral: bool = False,
         ) -> None:
             callbacks.append((self.name[0], label))
-            super().record_function_pod_invocation(pod, input_stream, label=label)
+            super().record_function_pod_invocation(
+                pod, input_stream, label=label, ephemeral=ephemeral
+            )
 
         def record_side_effect_pod_invocation(
             self,
@@ -144,6 +147,7 @@ class InvocationLog:
         pod: cp.FunctionPodProtocol,
         input_stream: cp.StreamProtocol,
         label: str | None = None,
+        ephemeral: bool = False,
     ) -> None:
         """Log a function notification."""
         self.events.append(("function", label))

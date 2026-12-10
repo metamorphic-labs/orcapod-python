@@ -93,7 +93,6 @@ from orcapod.pipeline.source_only_job import SourceOnlyPipelineJob
 from orcapod.pipeline.stored_source import prospective_stored_source_database_views
 from orcapod.protocols import core_protocols as cp
 from orcapod.side_effects import SideEffectJobNode, SideEffectNode
-from orcapod.types import NodeConfig
 from orcapod.utils.database_errors import (
     commit_best_effort,
     database_write_path,
@@ -351,6 +350,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # The same for the job's own database: the saved configuration of one that
         # could not be rebuilt, written back by a save until one is given (ITL-1391).
         self._unresolved_database: dict[str, Any] | None = None
+        # The ephemeral result database: the one given to set_ephemeral_database, or
+        # the job's own in-memory one, made when a node first needs it (ITL-2184).
+        # Never saved: a loaded job starts a new session.
+        self._ephemeral_database: "ArrowDatabaseProtocol | None" = None
         self._execution_context = execution_context
         self._auto_compile = auto_compile
         self._has_uncompiled_invocations = False
@@ -757,6 +760,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # Wire databases if a database is already set (checked above).
         if database_views is not None:
             self._attach_database_views(*database_views)
+        self._attach_ephemeral_database()
 
     # ------------------------------------------------------------------
     # compiled_pipeline — lazy cache
@@ -1269,7 +1273,70 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._node_database_views = (pipeline_db, result_db)
 
     # ------------------------------------------------------------------
-    # _iter_function_job_nodes() / apply_node_config()
+    # Ephemeral results (ITL-2184)
+    # ------------------------------------------------------------------
+
+    @property
+    def ephemeral_database(self) -> "ArrowDatabaseProtocol | None":
+        """The database that holds ephemeral function results for this session.
+
+        The one given to ``set_ephemeral_database``, or, once a function node of
+        the job is ephemeral, the job's own ``InMemoryArrowDatabase``. ``None``
+        while neither exists. It is never saved: a loaded job starts with a new one.
+        """
+        return self._ephemeral_database
+
+    def set_ephemeral_database(self, database: "ArrowDatabaseProtocol | None") -> None:
+        """Replace the database that holds ephemeral function results.
+
+        A job holds the results of its ephemeral steps (``pod(stream,
+        ephemeral=True)``) in its own ``InMemoryArrowDatabase`` unless another is
+        given here. Every function node is given the database, so a node that is
+        not ephemeral can still read the results the session holds.
+
+        Args:
+            database: The database to hold ephemeral results, or ``None`` to detach
+                it from a job that has no ephemeral step.
+
+        Raises:
+            ValueError: If *database* is ``None`` and a function node of the job is
+                ephemeral; no node is changed.
+            UnstorableColumnError: If *database* cannot store a function node's
+                result table (ITL-1162); no node is changed.
+        """
+        if database is None:
+            ephemeral = sorted(
+                node.label for node in self._iter_function_job_nodes() if node.ephemeral
+            )
+            if ephemeral:
+                raise ValueError(
+                    "set_ephemeral_database(None) is refused: the job's function "
+                    f"nodes {ephemeral} are ephemeral and need an ephemeral database. "
+                    "Give another database to replace the current one."
+                )
+        super().set_ephemeral_database(database)
+        self._ephemeral_database = database
+
+    def _attach_ephemeral_database(self) -> None:
+        """Give every function node the job's ephemeral database (ITL-2184).
+
+        When a node is ephemeral and no database was given, the job makes its own
+        ``InMemoryArrowDatabase`` first. A job with neither leaves its nodes as
+        they are.
+        """
+        nodes = tuple(self._iter_function_job_nodes())
+        if self._ephemeral_database is None:
+            if not any(node.ephemeral for node in nodes):
+                return
+            from orcapod.databases import InMemoryArrowDatabase
+
+            self._ephemeral_database = InMemoryArrowDatabase()
+        for node in nodes:
+            if node.ephemeral_result_database is not self._ephemeral_database:
+                node.set_ephemeral_database(self._ephemeral_database)
+
+    # ------------------------------------------------------------------
+    # _iter_function_job_nodes()
     # ------------------------------------------------------------------
 
     def _iter_function_job_nodes(self) -> Iterator[FunctionJobNode]:
@@ -1283,37 +1350,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             for node in (self._persistent_node_map or {}).values()
             if isinstance(node, FunctionJobNode)
         )
-
-    def apply_node_config(
-        self,
-        node_config: NodeConfig,
-        replace_existing: bool = False,
-    ) -> None:
-        """Apply a ``NodeConfig`` to all ``FunctionJobNode``s in this pipeline.
-
-        Args:
-            node_config: The config to apply.
-            replace_existing: If ``False``, directly sets ``node_config`` on
-                every node, replacing whatever config each node currently holds.
-                If ``True``, merges ``node_config`` into each node's existing
-                config — non-``None`` fields in ``node_config`` override the
-                node's current values, while ``None`` fields leave existing
-                values unchanged.
-
-        Raises:
-            RuntimeError: If the job has not been compiled yet (use ``with job:``
-                to record a DAG before applying node config).
-        """
-        if not self._compiled:
-            raise RuntimeError(
-                "No compiled pipeline — use 'with job:' to record a DAG before "
-                "calling apply_node_config()."
-            )
-        for node in self._iter_function_job_nodes():
-            if replace_existing:
-                node.node_config = node.node_config.merge(node_config)
-            else:
-                node.node_config = node_config
 
     # ------------------------------------------------------------------
     # as_pipeline()
@@ -1376,7 +1412,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 upstream = cast("cp.StreamProtocol", node_map[upstream_bp_hash])
                 if self._initial_nodes and job_node._descriptor:
                     node_map[node_hash] = FunctionNode.from_descriptor(
-                        {**job_node._descriptor, "label": job_node.label},
+                        {
+                            **job_node._descriptor,
+                            "label": job_node.label,
+                            "ephemeral": job_node.ephemeral,
+                        },
                         function_pod=job_node.producer,
                         input_stream=upstream,
                         databases={},
@@ -1392,6 +1432,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                             job_node._table_scope,
                         ),
                         tracker_manager=job_node.tracker_manager,
+                        ephemeral=job_node.ephemeral,
                     )
 
             elif isinstance(job_node, OperatorJobNode):
@@ -3994,6 +4035,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 )
             else:
                 job._distribute_databases()
+
+        job._attach_ephemeral_database()
 
         if read_only:
             saved_descriptors = {

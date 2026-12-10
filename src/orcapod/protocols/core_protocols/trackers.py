@@ -79,6 +79,7 @@ class TrackerProtocol(Protocol):
         pod: FunctionPodProtocol,
         input_stream: StreamProtocol,
         label: str | None = None,
+        ephemeral: bool = False,
     ) -> None:
         """
         Record a function pod invocation in the computational graph.
@@ -93,6 +94,8 @@ class TrackerProtocol(Protocol):
         Args:
             pod: The function pod that was invoked
             input_stream: The input stream used for this invocation
+            label: Optional display label for the recorded step.
+            ephemeral: Whether the step's new results are held for the session only.
         """
         ...
 
@@ -195,6 +198,7 @@ class TrackerManagerProtocol(Protocol):
         pod: FunctionPodProtocol,
         input_stream: StreamProtocol,
         label: str | None = None,
+        ephemeral: bool = False,
     ) -> None:
         """
         Record a function pod invocation in all active trackers.
@@ -207,6 +211,7 @@ class TrackerManagerProtocol(Protocol):
             pod: The function pod to record in all active trackers
             input_stream: The input stream to record in all active trackers
             label: The label to associate with the recording
+            ephemeral: Whether the step's new results are held for the session only.
         """
         ...
 

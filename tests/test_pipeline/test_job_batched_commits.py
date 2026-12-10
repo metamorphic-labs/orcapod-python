@@ -38,7 +38,7 @@ from orcapod.pipeline.observer import NoOpObserver
 from orcapod.pipeline.sync_orchestrator import SyncPipelineOrchestrator
 from orcapod.databases.utils import as_table_committing
 from orcapod.sources import DictSource
-from orcapod.types import NodeConfig, PodConfig
+from orcapod.types import PodConfig
 
 ORCHESTRATORS: dict[str, Callable[..., Any]] = {
     "sync": SyncPipelineOrchestrator,
@@ -70,7 +70,9 @@ def counted_double(x: int) -> int:
     return 2 * x
 
 
-def build_job(store: Any, n_rows: int, pod: Any = double) -> PipelineJob:
+def build_job(
+    store: Any, n_rows: int, pod: Any = double, *, ephemeral: bool = False
+) -> PipelineJob:
     """A job with one function node ``dbl`` over ``n_rows`` rows."""
     job = PipelineJob(name="batched", database=store)
     with job:
@@ -80,7 +82,7 @@ def build_job(store: Any, n_rows: int, pod: Any = double) -> PipelineJob:
             tag_only_columns=True,
             source_id="src",
         )
-        pod.pod(source, label="dbl")
+        pod.pod(source, label="dbl", ephemeral=ephemeral)
     return job
 
 
@@ -261,9 +263,10 @@ def test_a_node_failing_on_a_row_commits_its_ephemeral_results(
     tmp_path: Path, orchestrator: str
 ) -> None:
     """A function error under ``fail_fast``: rows computed before it are in the ephemeral database."""
-    job = build_job(DeltaTableDatabase(tmp_path / "store"), 10, pod=double_until_7)
+    job = build_job(
+        DeltaTableDatabase(tmp_path / "store"), 10, pod=double_until_7, ephemeral=True
+    )
     job.set_ephemeral_database(DeltaTableDatabase(tmp_path / "ephemeral"))
-    job.apply_node_config(NodeConfig(is_result_ephemeral=True))
     with pytest.raises(ValueError, match="x is 7"):
         job.run(
             orchestrator=ORCHESTRATORS[orchestrator](error_policy="fail_fast"),
@@ -334,11 +337,11 @@ def test_a_node_cancelled_by_a_failure_commits_its_ephemeral_results(
             output_keys="y",
             pod_config=PodConfig(max_concurrency=1),
         )
-        plus_one.pod(upstream(source, label="dbl"), label="inc")
+        # Only the cancelled node keeps its results in the ephemeral database, so the
+        # failing node's own commit after its failure does not flush that database
+        # for it.
+        plus_one.pod(upstream(source, label="dbl"), label="inc", ephemeral=True)
     job.set_ephemeral_database(DeltaTableDatabase(tmp_path / "ephemeral"))
-    # Only the cancelled node keeps its results in the ephemeral database, so the failing
-    # node's own commit after its failure does not flush that database for it.
-    job.nodes["inc"].node_config = NodeConfig(is_result_ephemeral=True)
 
     with pytest.raises(ValueError, match="last row"):
         job.run(
@@ -381,9 +384,8 @@ def test_a_failing_observer_does_not_skip_the_failed_nodes_commit(
             output_keys="y",
             pod_config=PodConfig(max_concurrency=1),
         )
-        pod(source, label="dbl")
+        pod(source, label="dbl", ephemeral=True)
     job.set_ephemeral_database(DeltaTableDatabase(tmp_path / "ephemeral"))
-    job.apply_node_config(NodeConfig(is_result_ephemeral=True))
 
     with pytest.raises(ValueError, match="last row") as raised:
         job.run(
@@ -432,9 +434,8 @@ def test_a_node_failing_on_a_store_write_commits_its_ephemeral_results(
     store = FailPipelineRecords(
         DeltaTableDatabase(tmp_path / "store"), {"n": 0, "ok": 5}
     )
-    job = build_job(store, 50)
+    job = build_job(store, 50, ephemeral=True)
     job.set_ephemeral_database(DeltaTableDatabase(tmp_path / "ephemeral"))
-    job.apply_node_config(NodeConfig(is_result_ephemeral=True))
     with pytest.raises(OrcapodDatabaseWriteError) as info:
         job.run(orchestrator=ORCHESTRATORS[orchestrator](), commit_every_rows=100)
     assert info.value.node_label == "dbl"
@@ -518,8 +519,7 @@ def test_rerun_of_an_ephemeral_node_recomputes_and_records_every_row(
                 tag_only_columns=True,
                 source_id="src",
             )
-            counted_double.pod(source, label="dbl")
-        job.apply_node_config(NodeConfig(is_result_ephemeral=True))
+            counted_double.pod(source, label="dbl", ephemeral=True)
         job.set_ephemeral_database(InMemoryArrowDatabase())
         job.run(orchestrator=ORCHESTRATORS[orchestrator]())
     assert len(_DOUBLE_CALLS) - calls_before == 10

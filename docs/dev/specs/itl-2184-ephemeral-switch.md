@@ -2,7 +2,11 @@
 
 **Date:** 2026-12-09
 **Issue:** ITL-2184 (part of ITL-2183)
-**Status:** Proposal, awaiting the developer's choice (public API)
+**Status:** Approved. Developer decision ITL-2184-SWITCH, 2026-12-10: "Q1 = A (keyword
+ephemeral=True where the step is recorded, beside label, same in a job and a blueprint
+Pipeline); Q2 = REFUSE ephemeral=True outside a recording context; Q3 = REFUSE a saved
+function node without the ephemeral key." Implemented in PR 745; "As implemented" below
+records where the implementation is more specific than the proposal.
 
 ## Why
 
@@ -37,7 +41,11 @@ What is wrong with it:
   a persistent result for the same input is still served first (the ITL-1503 stopgap,
   `_persistent_result_in_ephemeral_mode`); a downstream node handed an `EmptyData` placeholder
   for a result that is gone looks its own result up by input hash
-  (`_empty_data_cache_hit`). The defects listed on ITL-2183 (ITL-1199, ITL-923, ITL-814,
+  (`_empty_data_cache_hit`), and raises `EphemeralResultMissingError` when it has none.
+  A result database the function declares itself (`function_pod(result_database=db)`) is the
+  function's own store, a layer inside the job's (ITL-1503): it is still written, ephemeral or
+  not, since the flag governs the job's databases only. The user documentation says so. The
+  defects listed on ITL-2183 (ITL-1199, ITL-923, ITL-814,
   ITL-1541, ITL-1514, ITL-1475) have their own issues and are not touched here.
 - Operator nodes: not concerned (ITL-509). Side-effect pods: not concerned (they keep no result
   table; ITL-1147 made `set_ephemeral_database` skip them).
@@ -76,13 +84,13 @@ job.run()
 - Cost: one more keyword on the pod call path (`__call__`, `process`, the tracker's record
   method), which is a public signature.
 
-### Option B: a property of the job node, set after recording
+### Option B: a property of the job node, set after recording (not chosen)
 
 ```python
 with job:
-    load_frames.pod(sessions, label="frames")
-    bandpass.pod(job.frames, label="filtered")
-    summary.pod(job.filtered, label="summary")
+    frames = load_frames.pod(sessions, label="frames")
+    filtered = bandpass.pod(frames, label="filtered")
+    summary.pod(filtered, label="summary")
 job.frames.ephemeral = True
 job.filtered.ephemeral = True
 job.run()
@@ -116,7 +124,9 @@ job = PipelineJob(name="workshop", database=database, ephemeral={"frames", "filt
 - `job.set_ephemeral_database(None)` is refused while any node is ephemeral (`ValueError`
   naming the ephemeral nodes): detaching would bring back the mid-run failure. With no
   ephemeral node it stays allowed (a no-op in practice).
-- The ephemeral database is never saved, given or default. A loaded job gets a fresh default
+- The ephemeral database is never saved, given or default. Its lifetime is the job object's
+  only for the default: a database given with `set_ephemeral_database` (a Delta table, say)
+  lives as long as its owner keeps it, and the job deletes nothing from it. A loaded job gets a fresh default
   (a new session); a user who wants another calls `set_ephemeral_database` after loading.
 
 ## Refusal points: when the job is built or compiled, never mid-run
@@ -131,8 +141,8 @@ job = PipelineJob(name="workshop", database=database, ephemeral={"frames", "filt
 
 The two `RuntimeError("... has is_result_ephemeral=True but no ephemeral database ...")`
 branches in `FunctionJobNode` become unreachable from the public API: the compile step
-guarantees a database. They stay as an internal assertion for a node built and driven by hand
-(no job), worded as such.
+guarantees a database. (As implemented: a node built by hand makes its own database, so they
+are gone; see below.)
 
 ## Identity: the flag moves nothing
 
@@ -180,8 +190,10 @@ so it is removed, with no alias (pre-0.4.0, greenfield):
 
 - Concepts page `docs/concepts/ephemeral-results.md`: what ephemeral means (pipeline row kept,
   result held for the session); what a later session sees (rows recorded as ephemeral whose
-  result is gone; a downstream node serves its own stored result by input hash, otherwise the
-  step computes again); when to use it (bulky intermediates whose downstream results are what
+  result is gone; in a full run the ephemeral step computes them again, and a load-only run,
+  which computes nothing, loads nothing for them; a downstream node handed a placeholder for
+  a result that is gone (a stored view's rows) serves its own stored result by input hash, and
+  raises `EphemeralResultMissingError` when it has none); when to use it (bulky intermediates whose downstream results are what
   you keep) and when not (anything expensive to recompute, anything you will inspect later,
   context-taking functions); the default database and `set_ephemeral_database`.
 - A short how-to on the workshop dataset (`docs/tutorial/`, `from workshop_data import
@@ -207,3 +219,20 @@ rows present).
    ignore it?
 3. Refuse a saved function node without the `ephemeral` key (recommended, pre-0.4.0), or read it
    as `false`?
+
+## As implemented
+
+- The answers are the recommended ones: option A, refusal outside a recording context,
+  refusal of a saved function node without the key.
+- A `FunctionJobNode` built with `ephemeral=True` and no ephemeral database makes its own
+  `InMemoryArrowDatabase`, so a node built by hand also always has one; the job replaces it
+  with its shared default when it compiles (`PipelineJob._attach_ephemeral_database`, also
+  run after a load). The mid-run `RuntimeError` for a missing database is removed; the one
+  left is for a read-only node, loaded without its function pod, asked to compute.
+- `set_ephemeral_database(None)` is refused on a job with an ephemeral node and on an
+  ephemeral node itself.
+- The context-taking refusal is one helper, `function_pod.require_ephemeral_allowed`, used by
+  every pod's call and `process` and by `FunctionNodeBase.__init__` (so a hand-built or loaded
+  node is refused too); the recording check is `require_ephemeral_recorded`.
+- A stored-result source's node descriptor (`pipeline/stored_source.py`) carries the flag too,
+  and refuses a descriptor without it.

@@ -17,6 +17,7 @@ from orcapod.core.nodes import (
     OperatorNode,
     SourceNode,
 )
+from orcapod.core.nodes.function_node import EPHEMERAL_KEY
 from orcapod.side_effects import SideEffectNode
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
 from orcapod.pipeline.base import AbstractPipelineBase
@@ -311,6 +312,8 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                     descriptor["table_scope"] = node._table_scope
                     # Written for every function node, also a plain one (ITL-1019).
                     descriptor[FALL_THROUGH_TAGS_KEY] = list(node.declared_data_tags())
+                    # Written for every function node, true or false (ITL-2184).
+                    descriptor[EPHEMERAL_KEY] = node.ephemeral
 
                 case OperatorNode():
                     # The inputs in argument order (ITL-1417): an ordered operator

@@ -20,6 +20,8 @@ from orcapod.core.function_pod import (
     FunctionPodStream,
     WrappedFunctionPod,
     function_zero_row_table,
+    require_ephemeral_allowed,
+    require_ephemeral_recorded,
 )
 from orcapod.core.streams.view import StreamView
 from orcapod.system_constants import constants
@@ -620,7 +622,10 @@ class CachedFunctionPod(WrappedFunctionPod):
         return self._function_pod.to_config()
 
     def process(
-        self, *streams: StreamProtocol, label: str | None = None
+        self,
+        *streams: StreamProtocol,
+        label: str | None = None,
+        ephemeral: bool = False,
     ) -> StreamProtocol:
         """Invoke the inner pod but with pod-level caching on process_data.
 
@@ -629,6 +634,8 @@ class CachedFunctionPod(WrappedFunctionPod):
         it joins the inputs once, validates them and records the invocation with the
         active trackers (so a ``PipelineJob`` records this pod).
         """
+        require_ephemeral_recorded(self.tracker_manager, ephemeral)
+        require_ephemeral_allowed(self.ctx_arg_name, ephemeral)
         input_stream = self.handle_input_streams(*streams)
         self._validate_input(*input_stream.output_schema())
         # The pod has no ``from_config`` (it cannot be rebuilt without its cache
@@ -638,6 +645,7 @@ class CachedFunctionPod(WrappedFunctionPod):
             self,  # pyright: ignore[reportArgumentType]
             input_stream,
             label=label,
+            ephemeral=ephemeral,
         )
         return _CachedFunctionPodStream(
             function_pod=self,
