@@ -994,6 +994,73 @@ and one bound to a same-name slot declaration can have identical saved schemas
 and bindings. Jobs with no directly captured root sources omit the field. For a
 job saved without this field, build new branches from its loaded nodes.
 
+### Using a publication as a pipeline job template
+
+A pipeline job template carries the published job's steps and source assignments.
+Add it to a `PipelineJob` with your own name and database, then run the job.
+An imported function pod computes into your job's storage. View steps such as
+`Explode` and `Join` carry their definitions and run over the assigned inputs.
+
+```python
+from orcapod.operators import Join
+from orcapod.sources import CSVSource
+
+with TemporaryDirectory() as directory:
+    measurements = Path(directory) / "measurements.csv"
+    measurements.write_text("subject_id,session,weight,length\nmouse_01,1,25.0,9.5\n")
+    cohorts = Path(directory) / "cohorts.csv"
+    cohorts.write_text("session,subject_id,cohort,site\n1,mouse_01,A,north\n")
+    tags = ["subject_id", "session"]
+    measured = CSVSource(str(measurements), tag_columns=tags, tag_only_columns=True)
+    assigned = CSVSource(str(cohorts), tag_columns=tags, tag_only_columns=True)
+    original = PipelineJob(name="reference-measurements", database=database)
+    with original:
+        Join()(measured, assigned, label="measurements")
+    template = repository.publish(original, name=("examples", "measurements-template"))
+
+    job_from_template = PipelineJob(name="my-bmi-run", database=InMemoryArrowDatabase())
+    with job_from_template:
+        compute_bmi.pod(mice(cohort_a), label="measurements")
+    labels = job_from_template.add_from_template(reader, template.name, ver=template.version)
+    job_from_template.run()
+    print(labels["measurements"])
+    # measurements_2
+    print(job_from_template.nodes[labels["measurements"]].as_table()["cohort"].to_pylist())
+    # ['A']
+```
+
+Omit `ver` to use the latest publication. For a file written by `PipelineJob.save`,
+pass the path directly as `job_from_template.add_from_template(path)`.
+Choose output storage that is separate from the original job's database scopes.
+The method returns a mapping from every template node's label to its label in your
+job. Steps with the same node hash and saved definition are reused. Incompatible
+definitions with one node hash raise an error identifying the differing settings.
+A new step whose label is already in use gets the first available numeric suffix
+beginning with `_2`. You can add more steps with `with job_from_template:`, save the
+job, or publish it under its new name.
+
+A template slot reuses an existing slot with the same name, source content hash,
+and saved source configuration. Conflicting slots are reported together before the
+template is added, including conflicts between assignments whose sources are
+unavailable. Assignments with the same source ID must agree on known record key
+columns. When you save a job with a template, each unbound slot keeps its source
+configuration. Distinct named slots can share a source object with the same saved
+configuration. If you previously captured the source directly, declare it as a
+named slot in your job before adding a template that needs it under a different
+slot name. If you compile the job with an unbound slot and bind it later, additive
+capture from that job can be refused. Both limits also apply to template slots
+(ITL-1559).
+
+The loader imports the saved function modules and opens input sources under your
+authority. A function pod runs the installed implementation, which may have changed
+since publication. Check `job_from_template.unbound_sources` for sources the loader
+could not reconstruct, and provide compatible inputs with `bind(sources=...)`.
+Branches with unbound inputs wait for their sources while independent branches can run.
+A source created with `node.as_source()` can reconnect to an upstream job's stored
+results when its saved configuration includes that location and the reader can open it.
+For a blueprint with only declared source slots, use `PipelineJob.from_pipeline`
+with explicit source bindings.
+
 ## How it connects to other concepts
 
 - A job records applications of [Function Pods](function-pods.md) and

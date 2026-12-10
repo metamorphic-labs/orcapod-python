@@ -184,9 +184,13 @@ def _source(
     if kind == "sqlite":
         if any(field.metadata for field in table.schema):
             # SQLite cannot store Arrow field metadata. Supply it at the reader boundary.
+            def connector(_path: object, *, read_only: bool) -> _Connector:
+                # The source opens its file in SQLite's read-only mode.
+                assert read_only
+                return _Connector(table)
+
             monkeypatch.setattr(
-                "orcapod.core.sources.sqlite_table_source.SQLiteConnector",
-                lambda *_: _Connector(table),
+                "orcapod.core.sources.sqlite_table_source.SQLiteConnector", connector
             )
             return SQLiteTableSource(path / "rows.db", "rows", **options, **kwargs)
         file = path / "rows.db"

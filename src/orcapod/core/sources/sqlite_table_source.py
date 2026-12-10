@@ -230,7 +230,7 @@ class SQLiteTableSource(DBTableSource):
     def _connect(self) -> SQLiteConnector:
         """Open the source file in SQLite's existing-only, read-only mode."""
         return SQLiteConnector(
-            self._access_path, _read_only=self._access_path != ":memory:"
+            self._access_path, read_only=self._access_path != ":memory:"
         )
 
     def to_config(self, db_registry=None) -> dict[str, Any]:
