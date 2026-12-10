@@ -21,6 +21,7 @@ import pyarrow as pa
 import pytest
 
 from orcapod.databases import DeltaTableDatabase
+from orcapod.errors import InputValidationError
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 
 
@@ -212,13 +213,31 @@ class TestDuplicateHandling:
     def test_skip_duplicates_false_raises_on_pending_duplicate(self, db):
         record = make_table(value=[1])
         db.add_record(self.PATH, b"dup-id2", record)
-        with pytest.raises(ValueError):
+        # The pending batch stores binary ids, so the duplicate is sent as a
+        # binary id too: this checks the duplicate, not the id type.
+        with pytest.raises(ValueError, match="already exist in the pending batch"):
             db.add_records(
                 self.PATH,
-                make_table(__record_id=["dup-id2"], value=[99]),
+                make_table(__record_id=[b"dup-id2"], value=[99]),
                 record_id_column="__record_id",
                 skip_duplicates=False,
             )
+
+    def test_id_of_another_type_than_the_pending_batch_is_refused(self, db):
+        # ITL-923: an id is never coerced to the table's id type. A string id
+        # sent where the pending batch stores binary ids is refused before it
+        # is queued, naming the column, whether or not its text matches.
+        db.add_record(self.PATH, b"dup-id3", make_table(value=[1]))
+        with pytest.raises(InputValidationError, match="'__record_id' has type string"):
+            db.add_records(
+                self.PATH,
+                make_table(__record_id=["dup-id3"], value=[99]),
+                record_id_column="__record_id",
+                skip_duplicates=False,
+            )
+        result = db.get_all_records(self.PATH, retrieve_pending=True)
+        assert result is not None
+        assert result.num_rows == 1
 
     def test_within_batch_deduplication_keeps_last(self, db):
         # Two rows with the same ID in one add_records call
