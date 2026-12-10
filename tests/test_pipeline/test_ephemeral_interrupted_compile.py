@@ -6,9 +6,10 @@ which gives the nodes the job's databases but not its ephemeral database. A new
 ephemeral node then kept the private in-memory database it was built with, so its
 results went there instead of to ``job.ephemeral_database``.
 
-The rule (that of ITL-2202): only a completed compile finishes an interrupted
-compile's work. Until one completes, every kind of run and a template import are
-refused; a bind does not lift the refusal.
+The rule (developer decision INTERRUPT-B; ITL-2202 for the mark, ITL-2210 for the
+whole rule): an interrupted compile leaves the job marked, and every kind of run, a
+template import, a save and a publish are refused, a bind notwithstanding. Recovery
+is not part of this PR (ITL-2212).
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from unittest import mock
 
 import pytest
 
-from orcapod import PipelineJob, function_pod
+from orcapod import PipelineJob, PipelineRepository, function_pod
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
@@ -99,10 +100,6 @@ INTERRUPTIONS: dict[str, Callable[[], Any]] = {
     "ephemeral-attachment": lambda: _interrupt_ephemeral_of("product"),
 }
 
-# The interruptions after which every node already has the job's databases: only
-# the ephemeral attachment is owed, so a compile alone recovers.
-AFTER_THE_VIEWS = ("before-ephemeral-attachment", "ephemeral-attachment")
-
 
 def _interrupted_job(interruption: str, given: bool) -> tuple[PipelineJob, Any]:
     """A job whose compile of an ephemeral step ``product`` was interrupted.
@@ -137,25 +134,9 @@ def _run(job: PipelineJob, how: str) -> None:
         asyncio.run(job.run_async(orchestrator=AsyncPipelineOrchestrator()))
 
 
-def _results_in_the_ephemeral_database(job: PipelineJob, database: Any) -> None:
-    """Both ephemeral steps hold their results in the job's ephemeral database."""
-    ephemeral = job.ephemeral_database
-    assert ephemeral is not None
-    for label in ("total", "product"):
-        node = job.nodes[label]
-        assert isinstance(node, FunctionJobNode)
-        assert node.ephemeral_result_database is ephemeral, label
-    for name in ("add", "multiply"):
-        assert any(name in path for path in ephemeral.list_table_paths()), name
-    assert not any(
-        "multiply" in path and "rdb_v1" in path for path in database.list_table_paths()
-    )
-    assert job.nodes["product"].as_table().num_rows == 3
-
-
 def _refuses_every_run(job: PipelineJob, tmp_path: Path) -> None:
-    """Every kind of run, and a template import, is refused until a compile."""
-    refused = pytest.raises(RuntimeError, match="job.compile\\(\\)")
+    """Every kind of run, a template import, a save and a publish are refused."""
+    refused = pytest.raises(RuntimeError, match="interrupted")
     with refused:
         job.run()
     with refused:
@@ -168,85 +149,30 @@ def _refuses_every_run(job: PipelineJob, tmp_path: Path) -> None:
         job.nodes["product"].run(load_only=True)
     with refused:
         job.add_from_template(tmp_path / "template.json")
+    with refused:
+        job.save(tmp_path / "job.json")
+    with refused:
+        PipelineRepository(InMemoryArrowDatabase()).publish(job)
+    assert not (tmp_path / "job.json").exists()
 
 
 @pytest.mark.parametrize("interruption", list(INTERRUPTIONS))
 @pytest.mark.parametrize("given", [False, True], ids=["default", "given"])
-def test_a_bind_alone_does_not_finish_an_interrupted_compile(
+def test_an_interrupted_compile_leaves_the_job_marked(
     interruption: str, given: bool, tmp_path: Path
 ) -> None:
-    """(a) After a bind, every kind of run is still refused."""
-    job, database = _interrupted_job(interruption, given)
-    job.bind(database=database)
-    _refuses_every_run(job, tmp_path)
-
-
-@pytest.mark.parametrize("how", ["sync", "async"])
-@pytest.mark.parametrize("interruption", list(INTERRUPTIONS))
-@pytest.mark.parametrize("given", [False, True], ids=["default", "given"])
-def test_a_bind_then_a_compile_gives_the_ephemeral_database(
-    interruption: str, given: bool, how: str
-) -> None:
-    """(b) A bind, then a compile: the run holds its results in the job's database."""
-    job, database = _interrupted_job(interruption, given)
-    job.bind(database=database)
-    job.compile()
-    _run(job, how)
-    _results_in_the_ephemeral_database(job, database)
-
-
-@pytest.mark.parametrize("how", ["sync", "async"])
-@pytest.mark.parametrize("interruption", AFTER_THE_VIEWS)
-@pytest.mark.parametrize("given", [False, True], ids=["default", "given"])
-def test_a_compile_alone_finishes_an_interrupted_ephemeral_attachment(
-    interruption: str, given: bool, how: str, tmp_path: Path
-) -> None:
-    """(c) Interrupted after the views: a compile alone recovers, with no bind."""
+    """Every kind of run is refused, and still refused after a bind."""
     job, database = _interrupted_job(interruption, given)
     _refuses_every_run(job, tmp_path)
-    job.compile()
-    _run(job, how)
-    _results_in_the_ephemeral_database(job, database)
-
-
-@pytest.mark.parametrize("given", [False, True], ids=["default", "given"])
-def test_a_compile_alone_is_refused_while_the_views_are_missing(given: bool) -> None:
-    """Interrupted before every node had the job's databases, a bind is needed first
-    (ITL-2122)."""
-    job, _ = _interrupted_job("database-views", given)
-    with pytest.raises(RuntimeError, match="compile was interrupted"):
-        job.compile()
-
-
-@pytest.mark.parametrize("how", ["sync", "async"])
-@pytest.mark.parametrize("interruption", list(INTERRUPTIONS))
-@pytest.mark.parametrize("given", [False, True], ids=["default", "given"])
-def test_an_interrupted_bind_after_an_interrupted_compile_keeps_the_attachment_owed(
-    interruption: str, given: bool, how: str, tmp_path: Path
-) -> None:
-    """(d) A bind stopped in turn, then one that completes: still refused until a
-    compile, which then gives the ephemeral database."""
-    job, database = _interrupted_job(interruption, given)
-    # A bind to another database installs views on every node, so it can be
-    # stopped whatever the compile left; the next bind completes.
-    with _interrupt_views_of("total"), pytest.raises(KeyboardInterrupt):
-        job.bind(database=InMemoryArrowDatabase())
     job.bind(database=database)
     _refuses_every_run(job, tmp_path)
-    job.compile()
-    _run(job, how)
-    _results_in_the_ephemeral_database(job, database)
 
 
 # --- Review of f5f0a21: every line of the attachment, with or without a database -----
 #
-# (1) A job with no database marked nothing owed: the compile's checks returned
-# before the mark, so after an interrupted attachment and a bind the runs were
-# allowed and the new node kept the private database it was built with.
-# (2) The node's setter published its database before replacing its writer: an
-# interruption between the two left the node naming the job's ephemeral database
-# while writing to the previous one, and the next attachment, seeing the name,
-# skipped it.
+# A job with no database marked nothing: the compile's checks returned before the
+# mark, so after an interrupted attachment and a bind the runs were allowed and the
+# new node kept the private database it was built with.
 
 
 class _LineInterruption:
@@ -358,15 +284,14 @@ def _results_only_in_the_ephemeral_database(job: PipelineJob) -> None:
         )
 
 
-@pytest.mark.parametrize("how", ["sync", "async"])
 @pytest.mark.parametrize("with_database", [False, True], ids=["no-db", "db"])
 @pytest.mark.parametrize("given", [False, True], ids=["default", "given"])
 @pytest.mark.parametrize("swept", list(SWEPT))
-def test_an_attachment_stopped_at_any_line_stores_results_in_the_ephemeral_database(
-    swept: str, given: bool, with_database: bool, how: str, tmp_path: Path
+def test_an_attachment_stopped_at_any_line_leaves_the_job_marked(
+    swept: str, given: bool, with_database: bool, tmp_path: Path
 ) -> None:
-    """Stopped at every line: runs are refused, also after a bind, until a compile;
-    then every result goes to the job's ephemeral database."""
+    """Stopped at every line of the attachment: every kind of run is refused, also
+    after a bind."""
     at = 1
     while True:
         job, fired = _job_interrupted_at(swept, at, given, with_database)
@@ -375,8 +300,31 @@ def test_an_attachment_stopped_at_any_line_stores_results_in_the_ephemeral_datab
         _refuses_every_run(job, tmp_path)
         job.bind(database=InMemoryArrowDatabase())
         _refuses_every_run(job, tmp_path)
-        job.compile()
-        _run(job, how)
-        _results_only_in_the_ephemeral_database(job)
         at += 1
-    assert at > 1, "the sweep never reached the swept code"
+    assert at > 2, "the sweep never reached the swept code"
+
+
+@pytest.mark.parametrize("how", ["sync", "async"])
+@pytest.mark.parametrize("with_database", [False, True], ids=["no-db", "db"])
+@pytest.mark.parametrize("given", [False, True], ids=["default", "given"])
+def test_a_compile_adding_an_ephemeral_step_stores_its_results_in_the_ephemeral_database(
+    given: bool, with_database: bool, how: str
+) -> None:
+    """Uninterrupted, the new step names and writes to the job's ephemeral database."""
+    source = _source()
+    job = PipelineJob(
+        "job", InMemoryArrowDatabase() if with_database else None, auto_compile=False
+    )
+    if given:
+        job.set_ephemeral_database(InMemoryArrowDatabase())
+    with job:
+        add.pod(source, label="total", ephemeral=True)
+    job.compile()
+    with job:
+        multiply.pod(source, label="product", ephemeral=True)
+    job.compile()
+    if not with_database:
+        # A run needs a regular database; the ephemeral results never go there.
+        job.bind(database=InMemoryArrowDatabase())
+    _run(job, how)
+    _results_only_in_the_ephemeral_database(job)
