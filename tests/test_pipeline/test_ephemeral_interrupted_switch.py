@@ -124,6 +124,7 @@ class _LineInterruption:
 SWEPT = (
     PipelineJob.set_ephemeral_database.__code__,
     FunctionJobNode.set_ephemeral_database.__code__,
+    FunctionJobNode._switch_ephemeral_database.__code__,  # pyright: ignore[reportPrivateUsage]  # the switch the node setter runs
 )
 
 
@@ -170,8 +171,11 @@ def _all_on(job: PipelineJob, database: Any) -> None:
 
 
 def _refuses_everything(job: PipelineJob, tmp_path: Path) -> None:
-    """Every kind of run, a template import, a save and a publish are refused."""
+    """Every kind of run, a compile, a template import, a save and a publish are
+    refused; a compile clears nothing (CodeRabbit, 55316be, ``job.py:1621``)."""
     refused = pytest.raises(RuntimeError, match="interrupted")
+    with refused:
+        job.compile()
     with refused:
         job.run()
     with refused:

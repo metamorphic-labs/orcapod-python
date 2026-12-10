@@ -2876,6 +2876,25 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             # A database that cannot store the result table refuses it now, before
             # anything runs or changes (ITL-1162).
             self.require_storable_results(database)
+        # A node a job owns changes its job: the job is marked first and unmarked
+        # only when this setter ends normally, so an interruption at any later line
+        # leaves the job refusing every run and save (ITL-2184; INTERRUPT-B).
+        job = self._pipeline_job() if self._pipeline_job is not None else None
+        marked_change = getattr(job, "_marked_change", None)
+        with marked_change() if marked_change is not None else contextlib.nullcontext():
+            self._switch_ephemeral_database(database)
+
+    def _switch_ephemeral_database(
+        self, database: "ArrowDatabaseProtocol | None"
+    ) -> None:
+        """Put the writer and the reference on *database*, the checks done."""
+        previous = self.ephemeral_result_database
+        if previous is not None and previous is not database:
+            # What the node holds (its run, its in-memory results) may have come
+            # from the previous database: it is dropped, as ``clear_cache()``
+            # drops it, so the next run computes or loads from *database* only,
+            # and a source over the node reads again (ITL-2184).
+            self.clear_cache()
         # Another database has its own tables of other generations to account for,
         # as in ``attach_databases``.
         self._stale_tables_checked = False

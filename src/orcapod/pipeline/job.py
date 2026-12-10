@@ -367,6 +367,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # completes: a bind gives every node the job's databases but does not finish
         # the graph, so runs still refuse (ITL-2202).
         self._interrupted_compile = False
+        # A change of the function nodes' ephemeral database (the job's setter, a
+        # node's setter on a node of this job, a template import) interrupted before
+        # it ended: every run, compile, import, save and publish refuse, and nothing
+        # clears it; build the job again (ITL-2184; the decision INTERRUPT-B).
+        self._interrupted_switch = False
         # Slots a compile replaced, held until a compile completes and releases
         # them, so one interrupted before releasing them leaves no stale owner
         # (ITL-2206).
@@ -915,6 +920,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 was interrupted before every node it reached received them, or a
                 compile was interrupted and none has completed since.
         """
+        if self._interrupted_switch:
+            raise RuntimeError(
+                f"Cannot {action} job {self.name!r}: a change of its ephemeral "
+                "database was interrupted before every function node had it "
+                "(ITL-2184). Nothing completes it, a compile or a bind included: "
+                "build the job again."
+            )
         if self._interrupted_install is None and (
             compile_finishes or not self._interrupted_compile
         ):
@@ -1585,8 +1597,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         not ephemeral can still read the results the session holds.
 
         The job is marked before any node changes. If the setter is interrupted,
-        every run, template import, save and publish of the job is refused
-        (ITL-2184); build the job again.
+        every run, compile, template import, save and publish of the job is
+        refused, a compile or a bind clearing nothing (ITL-2184); build the job
+        again.
 
         Args:
             database: The database to hold ephemeral results, or ``None`` to detach
@@ -1614,15 +1627,31 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             self._require_storable_ephemeral_results(
                 self._iter_function_job_nodes(), database
             )
-        # The job is marked first, with the interruption mark main has (ITL-2202):
-        # an interruption before every node has the database leaves the job
-        # refusing every run (ITL-2184; the decision INTERRUPT-B, ITL-2210).
-        marked_before = self._interrupted_compile
-        self._interrupted_compile = True
-        self._ephemeral_database = database
-        for node in self._iter_function_job_nodes():
-            node.set_ephemeral_database(database)
-        self._interrupted_compile = marked_before
+        # The job is marked first: an interruption before every node has the
+        # database leaves the job refusing every run, compile and save (ITL-2184;
+        # the decision INTERRUPT-B, ITL-2210).
+        with self._marked_change():
+            self._ephemeral_database = database
+            for node in self._iter_function_job_nodes():
+                node.set_ephemeral_database(database)
+
+    @contextlib.contextmanager
+    def _marked_change(self) -> Iterator[None]:
+        """Mark the job for the length of a change to its nodes (ITL-2184).
+
+        The job is marked (``_interrupted_switch``) and given back the mark it had
+        on entry only when the change ends normally: an exception or an
+        interruption inside leaves the job marked, refusing every run, compile,
+        template import, save and publish (the decision INTERRUPT-B; the whole
+        rule is ITL-2210). Unlike an interrupted compile's mark (ITL-2202), no
+        compile or bind clears it. Used by every setter that changes the ephemeral
+        database of the job's nodes: the job's, a node's own on a node the job
+        owns, and a template import's attachment.
+        """
+        marked_before = self._interrupted_switch
+        self._interrupted_switch = True
+        yield
+        self._interrupted_switch = marked_before
 
     def _require_storable_ephemeral_results(
         self, nodes: Iterable[JobNode], database: "ArrowDatabaseProtocol | None" = None
@@ -3251,6 +3280,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         staged_ids = {id(node) for node in nodes}
         previous_nodes = self._persistent_node_map
+        # From here the job itself changes: it is marked first and given back its
+        # entry mark only at the normal end, so an interruption (between two
+        # retained nodes taking the ephemeral database, or part way through
+        # publishing the merged graph) leaves the job refusing every run, import,
+        # save and publish (ITL-2184; the decision INTERRUPT-B, ITL-2210).
+        marked_before = self._interrupted_switch
+        self._interrupted_switch = True
         if ephemeral_database is not None and self._ephemeral_database is None:
             # The default made for an ephemeral imported node. A retained function
             # node with no ephemeral database takes it too; one with a database
@@ -3310,6 +3346,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 node._set_binding_owner(None)  # pyright: ignore[reportPrivateUsage]  # detach replaced slots
         self._set_restored_node_owners()
         self._compiled = True
+        self._interrupted_switch = marked_before
         return labels
 
     def _template_source_matches(
