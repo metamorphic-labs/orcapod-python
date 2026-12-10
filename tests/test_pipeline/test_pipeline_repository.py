@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import logging
 import sqlite3
 import subprocess
 import sys
@@ -36,6 +37,8 @@ from orcapod.databases import (
     SpiralDBKeyedConnector,
     SQLiteConnector,
 )
+from orcapod.databases.spiraldb_keyed import identity as spiral_identity
+from orcapod.databases.spiraldb_keyed.identity import SpiralTableCollisionError
 from orcapod.errors import SpiralDBWritePermissionError
 from orcapod.operators import Join, SelectDataColumns
 from orcapod.pipeline.repository import PIPELINE_IDENTITY_HASH_LABEL, _publication_hash
@@ -2621,3 +2624,65 @@ def test_read_only_publication_never_reads_operator_rows_through_a_slot(
     with pytest.raises(KeyError):
         _ = view.nodes[slot]
     assert view.unavailable[slot] == PUBLISHED_OPERATOR_ROWS_REASON
+
+
+def _spiral_table_with_record(name: str, path: tuple[str, ...]) -> None:
+    """Create a keyed SpiralDB table under *name* whose identity record names *path*."""
+    key = pa.schema([pa.field("__record_id", pa.large_binary(), nullable=False)])
+    table = (
+        fake_spiral_sdk.FakeClient()
+        .project("p")
+        .create_keyed_table("published", name, key)
+    )
+    table.set_metadata(spiral_identity.table_identity_metadata(path, "std:v1:default"))
+    _ = table.append(
+        pa.table(
+            {
+                "__record_id": pa.array([b"x"], pa.large_binary()),
+                "v": pa.array([1]),
+            }
+        )
+    )
+
+
+def test_a_broken_neighbouring_spiral_table_does_not_fail_a_repository_read(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A neighbour whose record names another table's path fails the advisory scan only."""
+    with fake_spiral_sdk.install(tmp_path):
+        writer = SpiralDBKeyedConnector("p", "published", writable=True)
+        publication = PipelineRepository(ConnectorArrowDatabase(writer)).publish(
+            _run_job("daily", InMemoryArrowDatabase(), 10)
+        )
+        writer.close()
+        # Under the repository prefix, a table whose name is not its record's path.
+        neighbour = spiral_identity.spiral_table_name(
+            ("_pipeline_repository", "prdb_v1")
+        )
+        _spiral_table_with_record(neighbour, ("_pipeline_repository", "other"))
+
+        connector = SpiralDBKeyedConnector("p", "published", writable=True)
+        try:
+            reader = PipelineRepository(ConnectorArrowDatabase(connector))
+            with caplog.at_level(logging.WARNING):
+                assert reader.list_versions("daily") == [publication]
+        finally:
+            connector.close()
+    warned = [r for r in caplog.records if "another layout" in r.getMessage()]
+    assert len(warned) == 1
+
+
+def test_a_repository_table_whose_own_spiral_record_is_wrong_is_still_refused(
+    tmp_path: Path,
+) -> None:
+    """The scan is advisory; the requested table's own identity check is not."""
+    with fake_spiral_sdk.install(tmp_path):
+        own = spiral_identity.spiral_table_name(("_pipeline_repository", "prdb_v2"))
+        _spiral_table_with_record(own, ("_pipeline_repository", "other"))
+        connector = SpiralDBKeyedConnector("p", "published", writable=True)
+        try:
+            reader = PipelineRepository(ConnectorArrowDatabase(connector))
+            with pytest.raises(SpiralTableCollisionError):
+                _ = reader.list_pipelines()
+        finally:
+            connector.close()

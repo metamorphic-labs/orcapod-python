@@ -22,8 +22,9 @@ from orcapod.contexts.stored import (
 )
 from orcapod.databases._pending_commits import PendingCommit, observe_records
 from orcapod.core.identity_chains import noting_undefined_identity
+from orcapod.databases.spiraldb_keyed.identity import SpiralTableCollisionError
 from orcapod.errors import (
-    OrcapodDatabaseReadError,
+    OrcapodDatabaseError,
     SpiralDBWritePermissionError,
     UnboundSourceError,
 )
@@ -359,9 +360,12 @@ class PipelineRepository:
         self._old_layouts_reported = True
         try:
             found = find_stale_tables(self._database, name_path=_TABLE_PATH[:-1])
-        except OrcapodDatabaseReadError as exc:
-            # The report is advisory: a store that lets this repository read
-            # its own table but not list its neighbours still serves reads.
+        except (OrcapodDatabaseError, SpiralTableCollisionError) as exc:
+            # The report is advisory: a store that cannot list the neighbours
+            # of this repository's table, or holds a neighbour it refuses (a
+            # SpiralDB table whose record names another path), still serves
+            # reads. The requested table's own identity is checked when it is
+            # read, as before.
             _warn_layouts_unchecked(str(exc))
             return
         if found.unlisted:
