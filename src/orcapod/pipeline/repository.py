@@ -731,6 +731,23 @@ class PipelineRepository:
             KeyError: If the name or requested version has no publication.
             ValueError: If the name or version is invalid, or the job cannot be loaded.
         """
+        name, ver, saved_text = self._saved_publication(name, ver)
+        try:
+            return PipelineJob._load_saved_job(
+                StringIO(saved_text),
+                database=database,
+                result_database=result_database,
+                read_only=read_only,
+                repository_database=self._database,
+            )
+        except ValueError as exc:
+            exc.add_note(f"Loading pipeline {name!r} at version {ver}.")
+            raise
+
+    def _saved_publication(
+        self, name: str | tuple[str, ...], ver: int | None
+    ) -> tuple[tuple[str, ...], int, str]:
+        """Return the name, version, and saved job text of a publication."""
         name = _name_tuple(name)
         if ver is None:
             latest = self._latest(name)
@@ -745,15 +762,4 @@ class PipelineRepository:
         rows = self._publication_rows(name, ver)
         if rows is None or not rows.num_rows:
             raise KeyError(f"Pipeline {name!r} has no publication at version {ver}.")
-        saved_text = cast(str, rows[_SAVED_JOB][0].as_py())
-        try:
-            return PipelineJob._load_saved_job(
-                StringIO(saved_text),
-                database=database,
-                result_database=result_database,
-                read_only=read_only,
-                repository_database=self._database,
-            )
-        except ValueError as exc:
-            exc.add_note(f"Loading pipeline {name!r} at version {ver}.")
-            raise
+        return name, ver, cast(str, rows[_SAVED_JOB][0].as_py())
