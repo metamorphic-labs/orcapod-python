@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from typing import Any
+from unittest.mock import MagicMock
 
 import pyarrow as pa
 import pytest
 
+from orcapod.contexts import resolve_context
 from orcapod.core.sources.stream_builder import SourceStreamBuilder, SourceStreamResult
 from orcapod.core.sources.arrow_table_source import ArrowTableSource
 from orcapod.errors import InputValidationError, RowIdentifierError
@@ -71,6 +73,34 @@ class TestSourceStreamBuilder:
         )
         assert result.source_id == "dict_v1:my_source"
         assert result.source_name == "my_source"
+
+    def test_named_result_hashes_only_when_read(self, builder, monkeypatch):
+        table = pa.table({"id": [1], "x": [10]})
+        hasher = resolve_context(None).arrow_hasher
+        expected = hasher.hash_table(table)
+        hash_table = MagicMock(wraps=hasher.hash_table)
+        monkeypatch.setattr(hasher, "hash_table", hash_table)
+
+        result = builder.build(
+            table, tag_columns=["id"], source_name="named", kind_part="arrow_table_v1"
+        )
+        hash_table.assert_not_called()
+        assert result.table_hash == expected
+        assert result.table_hash == expected
+        hash_table.assert_called_once_with(table)
+
+    def test_named_result_checks_data_nullability_when_hashed(self, builder):
+        table = pa.Table.from_arrays(
+            [pa.array([None], pa.int64())],
+            schema=pa.schema([pa.field("x", pa.int64(), nullable=False)]),
+        )
+
+        result = builder.build(
+            table, source_name="named", tag_columns=[], kind_part="arrow_table_v1"
+        )
+
+        with pytest.raises(ValueError, match="cannot hash column 'x'"):
+            _ = result.table_hash
 
     def test_build_schema_hash_is_string(self, builder):
         table = pa.table({"id": pa.array([1]), "x": pa.array([10])})
@@ -444,6 +474,21 @@ class TestUnhashableColumnTypes:
         assert "'tags'" in message
         assert "'attrs'" in message
         assert "'v'" not in message
+
+    def test_a_given_id_refuses_unhashable_types_without_hashing_data(
+        self, monkeypatch
+    ):
+        table = self._table(
+            attrs=pa.array([[[("x", 1)]], []], pa.list_(self._MAP)),
+            view=pa.array([b"x", b"y"], pa.binary_view()),
+        )
+        hasher = resolve_context(None).arrow_hasher
+        hash_table = MagicMock(wraps=hasher.hash_table)
+        monkeypatch.setattr(hasher, "hash_table", hash_table)
+
+        with pytest.raises(ValueError, match=r"cannot hash columns 'attrs'.*'view'"):
+            ArrowTableSource(table, source_id="named")
+        hash_table.assert_not_called()
 
     def test_hashable_table_is_hashed_once(self, monkeypatch):
         # Counts calls on the data context's hasher: the per-column probe must run only

@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import datetime
 import json
-from collections.abc import Collection, Iterator, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Iterator, Sequence
+from dataclasses import dataclass, field as dataclass_field
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, cast
 
 import pyarrow as pa
@@ -50,7 +51,6 @@ if TYPE_CHECKING:
 
     from orcapod.contexts import DataContext
     from orcapod.core.streams.arrow_table_stream import ArrowTableStream
-    from orcapod.protocols.hashing_protocols import ArrowHasherProtocol
     from orcapod.protocols.semantic_types_protocols import TypeConverterProtocol
 
 
@@ -730,9 +730,8 @@ def require_hash_in_key_order_usable(
 
     It orders the rows of the table a default source name is hashed from, so it needs
     key columns (there is no key order without them) and no given ``source_id``: the
-    table hash is still computed then, but it does not determine a given name and
-    enters no identity, so the argument would change nothing. Whole-argument checks,
-    made before the table is read.
+    table hash does not determine a given name and enters no identity, so the argument
+    would change nothing. Whole-argument checks, made before the table is read.
 
     Args:
         hash_in_key_order: The argument as given.
@@ -758,34 +757,8 @@ def require_hash_in_key_order_usable(
         )
 
 
-def _unhashable_columns(
-    hasher: ArrowHasherProtocol, table: pa.Table
-) -> list[tuple[str, pa.DataType]]:
-    """Return the columns of ``table`` that ``hasher`` cannot hash, with their types.
-
-    Each column is hashed on its own. A zero-row slice is not enough, because the hasher
-    rejects a type only when it visits a value, so the whole column is probed. This runs
-    only after hashing the whole table has failed.
-
-    Args:
-        hasher: The data context's Arrow hasher.
-        table: The table whose hash failed.
-
-    Returns:
-        ``(column name, Arrow type)`` for every column whose hash raises
-        ``ValueError``, in column order.
-    """
-    failing: list[tuple[str, pa.DataType]] = []
-    for name in table.column_names:
-        try:
-            hasher.hash_table(table.select([name]))
-        except ValueError:
-            failing.append((name, table.schema.field(name).type))
-    return failing
-
-
 def _unhashable_table_error(
-    hasher: ArrowHasherProtocol, table: pa.Table, exc: ValueError
+    check: Callable[[pa.Table], object], table: pa.Table, exc: ValueError
 ) -> ValueError | None:
     """Return the error for a table the Arrow hasher refused, naming every column.
 
@@ -793,7 +766,7 @@ def _unhashable_table_error(
     table or at its schema, and names the first such column only.
 
     Args:
-        hasher: The data context's Arrow hasher.
+        check: The hash or schema-only check to repeat for each column.
         table: The table whose hash, or whose schema's hash, failed.
         exc: The hasher's error.
 
@@ -805,10 +778,15 @@ def _unhashable_table_error(
     """
     if isinstance(exc, LogicalTypeIdentifierError):
         return None
-    unhashable = _unhashable_columns(hasher, table)
+    unhashable: list[str] = []
+    for index, column in enumerate(table.schema):
+        try:
+            check(table.select([index]))
+        except ValueError:
+            unhashable.append(f"{column.name!r} of type {column.type}")
     if not unhashable:
         return None
-    described = ", ".join(f"{name!r} of type {kind}" for name, kind in unhashable)
+    described = ", ".join(unhashable)
     noun = "column" if len(unhashable) == 1 else "columns"
     return ValueError(
         f"cannot hash {noun} {described}: the Arrow hasher refused "
@@ -822,12 +800,22 @@ class SourceStreamResult:
 
     stream: ArrowTableStream
     schema_hash: str
-    # ``None`` for a table whose hash would fetch values (ITL-1789): it is not hashed.
-    table_hash: ContentHash | None
     source_id: str
     source_name: str
     tag_columns: tuple[str, ...]
+    _table_digest: ContentHash | Callable[[], ContentHash] | None = dataclass_field(
+        repr=False, compare=False
+    )
     data_tags: tuple[str, ...] = ()
+
+    @cached_property
+    def table_hash(self) -> ContentHash | None:
+        """Return the raw table's hash, deferred when the source has a given name.
+
+        Returns ``None`` for a table whose hash would require prefetching (ITL-1789).
+        """
+        digest = self._table_digest
+        return digest() if callable(digest) else digest
 
 
 class SourceStreamBuilder:
@@ -976,6 +964,10 @@ class SourceStreamBuilder:
         # set them correctly before calling build().
         tag_schema = table.select(list(tag_columns_tuple)).schema
         data_schema = table.drop(list(tag_only_tuple)).schema
+        hasher = self._data_context.arrow_hasher
+        validate_table_schema: Callable[[pa.Table], None] | None = getattr(
+            hasher, "validate_table_schema", None
+        )
         try:
             schema_hash = compute_schema_hash(
                 tag_schema,
@@ -983,19 +975,14 @@ class SourceStreamBuilder:
                 self._data_context,
             )
         except ValueError as exc:
-            # A type the Arrow hasher cannot hash fails here first, at its schema
-            # (ITL-640): refused as the table hash below refuses it.
-            error = _unhashable_table_error(self._data_context.arrow_hasher, table, exc)
-            if error is None:
-                raise
-            raise error from exc
+            # Hashers with a schema-only table check can name every refused column.
+            if validate_table_schema is not None:
+                error = _unhashable_table_error(validate_table_schema, table, exc)
+                if error is not None:
+                    raise error from exc
+            raise
 
-        # 5. Compute table hash for data identity: the rows in the order given, or,
-        # with ``hash_in_key_order``, in key order (ITL-1272). The stream keeps the
-        # rows in the order given either way. A table whose hash would fetch values
-        # from elsewhere (SpiralDB entry references, ITL-1789) is not hashed: building
-        # a source fetches nothing, so such a table needs a given name.
-        hasher = self._data_context.arrow_hasher
+        # 5. A table whose hash would fetch values (ITL-1789) needs a given name.
         fetching = fetching_columns(
             table.schema,
             self._data_context.type_converter,
@@ -1019,40 +1006,52 @@ class SourceStreamBuilder:
                 "which is fetched for a column's references). Hold the references in "
                 "a column of their own."
             )
-        table_hash: ContentHash | None = None
-        if fetching:
-            if source_name is None:
-                raise ValueError(
-                    f"column(s) {fetching} hold SpiralDB entry references, whose hash "
-                    "is their entries' content, read from SpiralDB: a source over them "
-                    "has no default source id, so building it fetches nothing. Give "
-                    "the source a source_id."
-                )
-        else:
+
+        def hash_table() -> ContentHash:
             hashed = (
                 arrow_utils.key_row_order(table, key_columns)
                 if hash_in_key_order
                 else table
             )
             try:
-                table_hash = hasher.hash_table(hashed)
+                return hasher.hash_table(hashed)
             except ValueError as exc:
-                error = _unhashable_table_error(hasher, table, exc)
+                error = _unhashable_table_error(hasher.hash_table, table, exc)
                 if error is None:
                     raise
                 raise error from exc
 
-        # 6. Default name: the labelled table hash, at full length, after the kind
-        # part (ITL-1425). A default built from a hash says which algorithm made it.
+        # 6. A default name uses the table hash in the requested row order. A given
+        # name needs only type checks here. Errors that depend on a row's values are
+        # reported when those values are hashed.
+        table_digest: ContentHash | Callable[[], ContentHash] | None
+        if source_name is None:
+            if fetching:
+                raise ValueError(
+                    f"column(s) {fetching} hold SpiralDB entry references, whose hash "
+                    "is their entries' content, read from SpiralDB: a source over them "
+                    "has no default source id, so building it fetches nothing. Give "
+                    "the source a source_id."
+                )
+            table_digest = hash_table()
+            source_name = hash_source_name(table_digest)
+        else:
+            if validate_table_schema is not None:
+                try:
+                    validate_table_schema(table)
+                except ValueError as exc:
+                    error = _unhashable_table_error(validate_table_schema, table, exc)
+                    if error is None:
+                        raise
+                    raise error from exc
+            table_digest = None if fetching else hash_table
+
         if kind_part is None:
             raise ValueError(
                 "build() needs the kind part of the source id (kind_part, "
                 "'<kind>_v<N>'): every source id is '<kind part>:<name>'"
             )
         kind, version = parse_kind_part(kind_part)
-        if source_name is None:
-            assert table_hash is not None  # a table without fetching columns
-            source_name = hash_source_name(table_hash)
         source_id = build_source_id(kind, version, source_name)
 
         # 7. Attach the source-info tokens and the system tags.
@@ -1068,7 +1067,7 @@ class SourceStreamBuilder:
         return SourceStreamResult(
             stream=stream,
             schema_hash=schema_hash,
-            table_hash=table_hash,
+            _table_digest=table_digest,
             source_id=source_id,
             source_name=source_name,
             tag_columns=tag_columns_tuple,

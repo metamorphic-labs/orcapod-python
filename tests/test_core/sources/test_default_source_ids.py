@@ -18,6 +18,7 @@ import pyarrow as pa
 import pytest
 
 from orcapod import PipelineJob
+from orcapod.contexts import resolve_context
 from orcapod.core.function_pod import FunctionPod
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
@@ -116,6 +117,17 @@ def _source_id_values(source: RootSource) -> set[str]:
     ("cls", "kind", "make", "data_column"), IN_MEMORY_SOURCES, ids=IDS
 )
 class TestInMemoryDefaultSourceId:
+    def test_a_given_id_skips_table_hashing(
+        self, cls, kind, make, data_column, monkeypatch
+    ):
+        hasher = resolve_context(None).arrow_hasher
+        with monkeypatch.context() as patch:
+            hash_table = MagicMock(wraps=hasher.hash_table)
+            patch.setattr(hasher, "hash_table", hash_table)
+            source = make(source_id="given")
+            hash_table.assert_not_called()
+        assert source.source_id == f"{kind}_v1:given"
+
     def test_default_is_kind_label_hex(self, cls, kind, make, data_column):
         source = make()
         parts = source.source_id.split(":")

@@ -256,6 +256,20 @@ class StarfixArrowHasher:
         digest = digest_schema(schema, include_metadata=include_meta)
         return ContentHash(method=ARROW_SCHEMA_HASH_LABEL, digest=digest)
 
+    def validate_table_schema(self, table: "pa.Table") -> None:
+        """Check the table's hashability by type without reading its values.
+
+        The schema digest accepts some types the table digest rejects. Use the
+        table digest on a zero-row slice to apply its type rules, including the
+        semantic preprocessing of declared logical types.
+        """
+        self._digest(
+            table.slice(0, 0),
+            ordered_columns=False,
+            ordered_struct_fields=False,
+            orcapod_table=True,
+        )
+
     def hash_table(self, table: "pa.Table | pa.RecordBatch") -> ContentHash:
         """Hash an Arrow table (or ``RecordBatch``) that Orcapod built, using starfix.
 
