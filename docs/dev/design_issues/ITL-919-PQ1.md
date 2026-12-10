@@ -36,10 +36,12 @@ pod: 0.09 ms).
   commit reveals now surface at the next commit point and name no row (developer decision,
   November 11, 2026). Found on the way: an async run hung on any node failure with more rows
   in flight than the channel buffers (ITL-932, fixed: closing a channel never blocks), and an
-  async rerun of an ephemeral-result node skipped its rows (ITL-923, fixed). Remaining
-  (ITL-923 item 3): a pending row written with `skip_duplicates=False` whose id is already
-  stored is still dropped by the commit (Delta keeps the stored row; the in-memory store
-  overwrites it). Memory: a database object keeps the committed rows of each table it looks rows
+  async rerun of an ephemeral-result node skipped its rows (ITL-923, fixed).
+  Delta rejects a strict add whose id is already stored at add time. If another writer
+  commits the id after that check, the MERGE deliberately keeps the first committed row.
+  **Fix (ITL-923):** duplicate checks and pending reads compare ids against the committed
+  index in Delta's physical layout, including nanosecond timestamps stored as ticks.
+  Memory: a database object keeps the committed rows of each table it looks rows
   up in for as long as it lives, all of them at once (main read one whole table per lookup
   and released it), so memory is cumulative over the tables: measured for an `int -> int`
   pod, about 820 bytes per stored row for the result table and 746 for the pipeline-record

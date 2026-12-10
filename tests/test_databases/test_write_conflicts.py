@@ -269,13 +269,7 @@ def test_delta_duplicate_policy_for_primitive_id_storage(
     writer.add_records(PATH, first, skip_duplicates=skip_duplicates, flush=True)
     db = DeltaTableDatabase(tmp_path) if reopen else writer
     if skip_duplicates:
-        if pa.types.is_float16(storage_type):
-            # Main's Arrow lookup has no half-float kernel. The first write
-            # succeeds, and a repeat without coercion still reports that error.
-            with pytest.raises(pa.ArrowNotImplementedError, match="is_in"):
-                db.add_records(PATH, repeat, skip_duplicates=True, flush=True)
-        else:
-            db.add_records(PATH, repeat, skip_duplicates=True, flush=True)
+        db.add_records(PATH, repeat, skip_duplicates=True, flush=True)
     else:
         with pytest.raises(ValueError, match="already exist.*stored"):
             db.add_records(PATH, repeat)

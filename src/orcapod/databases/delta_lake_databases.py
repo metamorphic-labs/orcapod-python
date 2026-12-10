@@ -3485,13 +3485,22 @@ class DeltaTableDatabase:
         ids = self._id_storage(table)
         id_keys = self._id_keys(ids)
         input_ids = set(id_keys)
+        stored_layout_ids = self._stored_layout_ids(table, ids)
+        stored_layout_keys = (
+            id_keys if stored_layout_ids is ids else self._id_keys(stored_layout_ids)
+        )
+        stored_layout_key_set = (
+            input_ids if stored_layout_ids is ids else set(stored_layout_keys)
+        )
         record_key = self._get_record_key(record_path)
 
         # Get IDs that already exist in pending batch or Delta table
         existing_in_pending = input_ids.intersection(
             self._pending_record_ids[record_key]
         )
-        existing_in_delta = input_ids.intersection(self._stored_ids(record_path))
+        existing_in_delta = stored_layout_key_set.intersection(
+            self._stored_ids(record_path)
+        )
         if existing_in_delta:
             # A row is dropped as stored only if the table at the path holds its id
             # now: the cached handle may describe a table another writer has since
@@ -3500,7 +3509,9 @@ class DeltaTableDatabase:
             # table loaded again, so an id another writer added meanwhile is skipped
             # too. An add with no stored id costs no reload.
             self._delta_table_cache.pop(record_key, None)
-            existing_in_delta = input_ids.intersection(self._stored_ids(record_path))
+            existing_in_delta = stored_layout_key_set.intersection(
+                self._stored_ids(record_path)
+            )
             if (
                 existing_in_delta
                 and pa.types.is_nested(ids.type)
@@ -3517,9 +3528,16 @@ class DeltaTableDatabase:
             return table, durable  # No duplicates found
 
         # Filter out existing records
-        if pa.types.is_nested(ids.type):
+        if stored_layout_ids is not ids or pa.types.is_nested(ids.type):
             mask = pa.array(
-                [key not in all_existing for key in id_keys], type=pa.bool_()
+                [
+                    pending_key not in existing_in_pending
+                    and stored_key not in existing_in_delta
+                    for pending_key, stored_key in zip(
+                        id_keys, stored_layout_keys, strict=True
+                    )
+                ],
+                type=pa.bool_(),
             )
         elif isinstance(
             table.schema.field(self.RECORD_ID_COLUMN).type, pa.BaseExtensionType
@@ -3616,16 +3634,15 @@ class DeltaTableDatabase:
         self, record_path: tuple[str, ...], table: pa.Table
     ) -> None:
         """Check for conflicts with both pending batch and Delta table."""
-        input_ids = set(self._id_keys(self._id_storage(table)))
+        ids = self._id_storage(table)
+        input_ids = set(self._id_keys(ids))
         record_key = self._get_record_key(record_path)
         pending_conflicts = input_ids.intersection(
             self._pending_record_ids.get(record_key, ())
         )
         if pending_conflicts and self._has_primitive_extension_id(table):
             pending_ids = self._id_storage(self._pending_batches[record_key])
-            matches = self._match_primitive_ids(
-                self._id_storage(table), pending_ids, set()
-            )
+            matches = self._match_primitive_ids(ids, pending_ids, set())
             if matches is not None and not pc.any(matches).as_py():
                 pending_conflicts.clear()
         if pending_conflicts:
@@ -3642,18 +3659,12 @@ class DeltaTableDatabase:
             return
         if not stored_ids:
             return
-        field = table.schema.field(self.RECORD_ID_COLUMN)
-        if not field.type.equals(written_field(field).type):
-            # The ID cache holds the values in the physical Delta layout, e.g.
-            # integer ticks for a nanosecond timestamp.
-            input_ids = self._non_null_ids(
-                to_delta_layout(table.select([self.RECORD_ID_COLUMN]))
-            )
+        stored_layout_ids = self._stored_layout_ids(table, ids)
+        if stored_layout_ids is not ids:
+            input_ids = set(self._id_keys(stored_layout_ids))
         delta_conflicts = input_ids.intersection(stored_ids)
         if delta_conflicts and self._has_primitive_extension_id(table):
-            matches = self._match_primitive_ids(
-                self._id_storage(table), None, delta_conflicts
-            )
+            matches = self._match_primitive_ids(ids, None, delta_conflicts)
             if matches is not None and not pc.any(matches).as_py():
                 delta_conflicts.clear()
         if delta_conflicts:
@@ -3820,9 +3831,10 @@ class DeltaTableDatabase:
             # cost follows the pending rows, not the stored table. A null id is
             # never matched by the merge (``null = null`` is not true), so its row
             # is kept.
+            ids = self._stored_layout_ids(pending, self._id_storage(pending))
             keep = [
                 record_id is None or record_id not in stored_ids
-                for record_id in self._id_keys(self._id_storage(pending))
+                for record_id in self._id_keys(ids)
             ]
             if not all(keep):
                 pending = pending.filter(pa.array(keep, type=pa.bool_()))
@@ -4864,6 +4876,20 @@ class DeltaTableDatabase:
             else:
                 arrow_type = arrow_type.value_type
         return arrow_type
+
+    @classmethod
+    def _stored_layout_ids(
+        cls, table: pa.Table, ids: pa.ChunkedArray[Any]
+    ) -> pa.ChunkedArray[Any]:
+        """Match the committed ID index's physical Delta layout.
+
+        Pending rows and their index retain the input layout. Delta stores some
+        types as integers, such as nanosecond timestamps as ticks.
+        """
+        field = table.schema.field(cls.RECORD_ID_COLUMN)
+        if field.type.equals(written_field(field).type):
+            return ids
+        return cls._id_storage(to_delta_layout(table.select([field.name])))
 
     @staticmethod
     def _id_keys(ids: pa.ChunkedArray[Any]) -> Sequence[Hashable]:

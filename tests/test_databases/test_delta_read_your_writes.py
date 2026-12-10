@@ -198,6 +198,25 @@ def test_pending_row_with_stored_id_reads_as_flush_keeps_it(
         db.flush()
 
 
+def test_pending_timestamp_id_matches_the_committed_id(tmp_path: Path) -> None:
+    """A raced pending ID compares to a committed ID in Delta's physical layout."""
+    db = DeltaTableDatabase(tmp_path)
+    timestamp = pa.timestamp("ns")
+    db.add_records(
+        PATH, pa.table({"id": pa.array([1, 2], type=timestamp), "v": [10, 20]})
+    )
+    DeltaTableDatabase(tmp_path).add_records(
+        PATH, pa.table({"id": pa.array([1], type=timestamp), "v": [1]}), flush=True
+    )
+    db.refresh_table(PATH)
+
+    for _ in range(2):
+        assert _values(db.get_all_records(PATH)) == [1, 20]
+        assert db.get_records_with_column_value(PATH, {"v": 10}) is None
+        assert db.get_records_with_column_value(PATH, {"v": 10}, columns=["v"]) is None
+        db.flush()
+
+
 @pytest.fixture
 def fail_id_refresh_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """Make the next stored-ID refresh fail once, as a transient storage error would.
