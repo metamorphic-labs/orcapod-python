@@ -774,7 +774,16 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                         if dependency is not None:
                             raise binding_dependency_error(dependency, node.name)
             # From here to the end of the installation below, an interruption
-            # leaves published nodes without the job's databases.
+            # leaves published nodes without the job's databases. Each node knows
+            # its job before it is published, so its own run() sees the mark.
+            for node in nodes:
+                if isinstance(node, RunHoldingNode):
+                    node._set_pipeline_job(self)  # pyright: ignore[reportPrivateUsage]  # owner before publication (ITL-2122)
+                elif (
+                    isinstance(node, SourceJobNode)
+                    and id(node) not in self._kept_node_ids
+                ):
+                    node._set_binding_owner(self)  # pyright: ignore[reportPrivateUsage]  # owner before publication (ITL-2122)
             self._interrupted_install = "compile"
 
         previous_map = self._persistent_node_map
@@ -852,7 +861,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         raise RuntimeError(
             f"Cannot {action} job {self.name!r}: {what} (ITL-2122). Call "
             "job.bind(database=...) again: a bind that completes gives every node "
-            "the job's databases."
+            "the job's databases. A loaded job whose separate result database could "
+            "not be restored also needs result_database=... (or result_database=None "
+            "for the job's default result store) before its function nodes get one."
         )
 
     def _keeps_compiled_nodes(self) -> bool:

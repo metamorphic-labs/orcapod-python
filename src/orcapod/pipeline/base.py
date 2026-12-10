@@ -1150,11 +1150,13 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 node_map, validate_nodes, initial_nodes
             )
             graph_keys = self._graph_keys_for(node_map)
+            self._publish_compiled_nodes(node_map, graph_keys)
         except BaseException:
-            for node in kept.values():
-                node._label = kept_labels[id(node)]
+            # Until the new graph is published, the previous one shows its labels.
+            if self._persistent_node_map is not node_map:
+                for node in kept.values():
+                    node._label = kept_labels[id(node)]
             raise
-        self._publish_compiled_nodes(node_map, graph_keys)
         # A kept job step holds no run afterwards, as a rebuilt one would not: the
         # next run reads its stored results again (state rule, ITL-1095). A blueprint
         # node holds no run, and a source keeps its binding.

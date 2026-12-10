@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import json
 import weakref
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,8 @@ import pytest
 
 from orcapod import Pipeline, PipelineJob, function_pod
 from orcapod.core.nodes.function_node import FunctionJobNode
+from orcapod.core.nodes.operator_node import OperatorJobNode
+from orcapod.core.operators import SelectDataColumns
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.errors import SourceSpecMismatchError
 from orcapod.pipeline import AsyncPipelineOrchestrator
@@ -566,6 +569,14 @@ INTERRUPTED = "interrupted.*job.bind\\(database=\\.\\.\\.\\) again"
 
 
 def _two_step_job(database: InMemoryArrowDatabase) -> PipelineJob:
+    """A job over one source with two function steps and an operator step.
+
+    Args:
+        database: The job's database.
+
+    Returns:
+        The job, already compiled.
+    """
     source = _source()
     job = PipelineJob("job", database, auto_compile=False)
     with job:
@@ -585,7 +596,7 @@ def _refuses_every_run(job: PipelineJob) -> None:
             _run(job, runner)
     with pytest.raises(RuntimeError, match=INTERRUPTED):
         job.run(load_only=True)
-    for label in ("total", "product", "renamed"):
+    for label in ("input", "total", "product", "renamed"):
         for load_only in (False, True):
             with pytest.raises(RuntimeError, match=INTERRUPTED):
                 job.nodes[label].run(load_only=load_only)
@@ -594,6 +605,16 @@ def _refuses_every_run(job: PipelineJob) -> None:
 def _writes_only_to(
     job: PipelineJob, database: InMemoryArrowDatabase, *others: Any
 ) -> None:
+    """Check where the two function steps' tables are.
+
+    Checks the presence of table paths naming each function, whatever their role
+    (pipeline or result): present in ``database``, absent from every other.
+
+    Args:
+        job: The job whose function steps are checked.
+        database: The database that must hold both steps' tables.
+        *others: Databases that must hold none of them.
+    """
     for name in ("counted_total", "counted_product"):
         assert _paths_naming(database, name) != [], name
         for other in others:
@@ -771,3 +792,128 @@ def test_a_loaded_job_refuses_after_an_interrupted_bind(tmp_path: Path) -> None:
     restored.bind(database=replacement)
     restored.run()
     _writes_only_to(restored, replacement, former)
+
+
+def test_a_compile_stopped_at_publishing_keeps_the_labels_shown() -> None:
+    """A kept node shows its label until the compile that relabels it publishes.
+
+    CodeRabbit on #742 (3e00902): a compile stopped at the start of publishing
+    left the kept node relabelled while the previous graph still showed it under
+    its former label.
+    """
+    source = _source()
+    job = PipelineJob("job", InMemoryArrowDatabase(), auto_compile=False)
+    with job:
+        counted_total.pod(source, label="z")
+    job.compile()
+    node = job.nodes["z"]
+    with job:
+        counted_total.pod(source, label="a")
+    with (
+        mock.patch.object(
+            PipelineJob, "_publish_compiled_nodes", side_effect=KeyboardInterrupt
+        ),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        job.compile()
+    assert job.nodes["z"] is node
+    assert node.label == "z"
+
+    job.compile()
+
+    assert job.nodes["a"] is node
+    assert node.label == "a"
+
+
+def test_a_new_node_knows_its_job_before_it_is_published() -> None:
+    """A node published by a compile that then stops refuses its own run.
+
+    CodeRabbit on #742 (3e00902): a new side-effect node was visible before it
+    knew its job, so its run() skipped the refusal and delivered.
+    """
+    delivered: list[Any] = []
+
+    def noted(x: int, y: int) -> None:
+        delivered.append((x, y))
+
+    source = _source()
+    job = PipelineJob("job", InMemoryArrowDatabase(), auto_compile=False)
+    with job:
+        counted_total.pod(source, label="total")
+    job.compile()
+    tap = tap_pod(noted)
+    assert isinstance(tap, SideEffectPod)
+    with job:
+        tap.process(source, label="noted")
+    with (
+        mock.patch.object(
+            FunctionJobNode, "clear_cache", side_effect=KeyboardInterrupt
+        ),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        job.compile()
+    assert "noted" in job.nodes
+
+    with pytest.raises(RuntimeError, match="compile was interrupted"):
+        job.nodes["noted"].run()
+    assert delivered == []
+
+
+def test_a_node_outside_the_job_does_not_run_its_nodes_after_an_interruption() -> None:
+    """A node built over a job's node refuses to run it while that job refuses.
+
+    CodeRabbit on #742 (3e00902): a standalone operator node over a job node had
+    no job of its own to check, and ran the job's node as its dependency.
+    """
+    former = InMemoryArrowDatabase()
+    job = _two_step_job(former)
+    outside = OperatorJobNode(SelectDataColumns("total"), [job.nodes["total"]])
+    patch, _ = _interrupt_install_at(2)
+    with patch, pytest.raises(KeyboardInterrupt):
+        job.bind(database=InMemoryArrowDatabase())
+
+    with pytest.raises(RuntimeError, match=INTERRUPTED):
+        outside.run()
+    assert former.list_table_paths() == []
+
+
+@pytest.mark.parametrize("runner", ["sync", "async"])
+def test_a_bind_that_leaves_functions_without_a_result_database_still_refuses(
+    tmp_path: Path, runner: str
+) -> None:
+    """A completed bind clears the mark, and functions with no result database refuse.
+
+    CodeRabbit on #742 (3e00902): a loaded job whose separate result database
+    could not be restored gets none on its function nodes from a bind with only a
+    database. The run then refuses those nodes by name until a result database is
+    given, so nothing runs on a partly installed job.
+    """
+    results = DeltaTableDatabase(tmp_path / "results")
+    source = _source()
+    with PipelineJob(
+        "job", DeltaTableDatabase(tmp_path / "db"), result_database=results
+    ) as original:
+        counted_total.pod(source, label="total")
+        counted_product.pod(source, label="product")
+    path = tmp_path / "job.json"
+    original.save(path)
+    saved = json.loads(path.read_text())
+    saved["bindings"]["result_database"] = {"type": "no_such_database"}
+    path.write_text(json.dumps(saved))
+    loaded = PipelineJob.load(path)
+    loaded.bind(sources={"input": source})
+    replacement = InMemoryArrowDatabase()
+    patch, _ = _stops_at_call("orcapod.pipeline.job.PipelineJob._install_job_views", 1)
+    with patch, pytest.raises(KeyboardInterrupt):
+        loaded.bind(database=replacement)
+    with pytest.raises(RuntimeError, match=INTERRUPTED):
+        _run(loaded, runner)
+
+    loaded.bind(database=replacement)
+
+    with pytest.raises(RuntimeError, match=r"unavailable: \['product', 'total'\]"):
+        _run(loaded, runner)
+    assert replacement.list_table_paths() == []
+    loaded.bind(result_database=results)
+    _run(loaded, runner)
+    assert _paths_naming(replacement, "counted_total") != []
