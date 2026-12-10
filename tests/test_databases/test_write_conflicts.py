@@ -269,19 +269,262 @@ def test_delta_duplicate_policy_for_primitive_id_storage(
     writer.add_records(PATH, first, skip_duplicates=skip_duplicates, flush=True)
     db = DeltaTableDatabase(tmp_path) if reopen else writer
     if skip_duplicates:
-        if pa.types.is_float16(storage_type):
-            # Main's Arrow lookup has no half-float kernel. The first write
-            # succeeds, and a repeat without coercion still reports that error.
-            with pytest.raises(pa.ArrowNotImplementedError, match="is_in"):
-                db.add_records(PATH, repeat, skip_duplicates=True, flush=True)
-        else:
-            db.add_records(PATH, repeat, skip_duplicates=True, flush=True)
+        db.add_records(PATH, repeat, skip_duplicates=True, flush=True)
     else:
         with pytest.raises(ValueError, match="already exist.*stored"):
             db.add_records(PATH, repeat)
     stored = db.get_all_records(PATH, record_id_column="id")
     assert stored is not None
     assert stored.to_pylist() == first.to_pylist()
+
+
+@pytest.mark.parametrize("id_type", [pa.date64(), pa.time64("ns")])
+@pytest.mark.parametrize("ticks", [(1, 2), (2, 1)])
+@pytest.mark.parametrize("skip_duplicates", [False, True])
+def test_delta_pending_temporal_ids_keep_distinct_ticks(
+    tmp_path: Path, id_type: pa.DataType, ticks: tuple[int, int], skip_duplicates: bool
+) -> None:
+    """Pending dates and times compare at their full Arrow precision."""
+    db = DeltaTableDatabase(tmp_path)
+    for tick in ticks:
+        db.add_records(
+            PATH,
+            pa.table({"id": pa.array([tick], type=id_type), "value": [tick]}),
+            skip_duplicates=skip_duplicates,
+        )
+    repeat = pa.table({"id": pa.array([ticks[0]], type=id_type), "value": [99]})
+    if skip_duplicates:
+        db.add_records(PATH, repeat, skip_duplicates=True)
+    else:
+        with pytest.raises(ValueError, match="already exist.*pending"):
+            db.add_records(PATH, repeat)
+
+    for _ in range(2):
+        rows = db.get_all_records(PATH, record_id_column="id")
+        assert rows is not None
+        assert rows["id"].type == id_type
+        ids = cast(list[int], rows["id"].cast(pa.int64()).to_pylist())
+        values = cast(list[int], rows["value"].to_pylist())
+        assert sorted(zip(ids, values, strict=True)) == [(1, 1), (2, 2)]
+        db.flush()
+
+
+@pytest.mark.parametrize(
+    ("first_id", "second_id"),
+    [
+        (pa.array([86_400_000], type=pa.date64()), pa.array([1], type=pa.date32())),
+        (pa.array([1_000], type=pa.time64("ns")), pa.array([1], type=pa.time64("us"))),
+        (
+            pa.array([86_400_000], type=pa.date64()),
+            pa.array([86_400_000], type=pa.date64()).dictionary_encode(),
+        ),
+    ],
+    ids=["date-width", "time-unit", "dictionary-date"],
+)
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("skip_duplicates", [False, True])
+@pytest.mark.parametrize("schema_handling", ["error", "merge", "coerce"])
+def test_delta_refuses_a_changed_pending_id_type(
+    tmp_path: Path,
+    first_id: "pa.Array[Any]",
+    second_id: "pa.Array[Any]",
+    reverse: bool,
+    skip_duplicates: bool,
+    schema_handling: Literal["error", "merge", "coerce"],
+) -> None:
+    """A pending ID keeps the type of the batch that holds it."""
+    if reverse:
+        first_id, second_id = second_id, first_id
+    db = DeltaTableDatabase(tmp_path)
+    first = pa.table({"id": first_id, "value": ["first"]})
+    second = pa.table({"id": second_id, "value": ["repeat"]})
+    db.add_records(PATH, first)
+    with pytest.raises(
+        InputValidationError,
+        match=rf"__record_id.*{re.escape(str(second_id.type))}.*pending.*{re.escape(str(first_id.type))}",
+    ):
+        db.add_records(
+            PATH,
+            second,
+            skip_duplicates=skip_duplicates,
+            schema_handling=schema_handling,
+        )
+    pending = db.get_all_records(PATH)
+    assert pending is not None and pending["value"].to_pylist() == ["first"]
+    db.flush()
+    reopened = DeltaTableDatabase(tmp_path)
+    # Project the payload so this also works for a table created with a
+    # dictionary-encoded date64 ID, which Delta reads as native date32.
+    committed = reopened.get_records_with_column_value(
+        PATH, {"value": "first"}, columns=["value"], committed_only=True
+    )
+    assert committed is not None and committed["value"].to_pylist() == ["first"]
+    assert (
+        reopened.get_records_with_column_value(
+            PATH, {"value": "repeat"}, columns=["value"], committed_only=True
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("skip_duplicates", [False, True])
+@pytest.mark.parametrize("id_kind", ["legacy-signed", "boolean"])
+def test_delta_refuses_a_changed_id_type_with_committed_and_pending_rows(
+    tmp_path: Path, reverse: bool, skip_duplicates: bool, id_kind: str
+) -> None:
+    """ID type errors leave the committed and queued rows intact, in either order."""
+    db = DeltaTableDatabase(tmp_path)
+    if id_kind == "legacy-signed":
+        stored_type, incoming_type = pa.int64(), pa.uint64()
+        committed, queued, incoming = -1, 2, [2**64 - 1, 3]
+    else:
+        stored_type, incoming_type = pa.bool_(), pa.int64()
+        committed, queued, incoming = True, False, [1, 2]
+    db.add_records(
+        PATH,
+        pa.table({"id": pa.array([committed], type=stored_type), "value": ["first"]}),
+        flush=True,
+    )
+    if id_kind == "legacy-signed":
+        with pytest.raises(InputValidationError, match="__record_id.*uint64.*int64"):
+            db.add_records(
+                PATH,
+                pa.table(
+                    {"id": pa.array([queued], type=incoming_type), "value": ["wrong"]}
+                ),
+                schema_handling="coerce",
+                skip_duplicates=skip_duplicates,
+            )
+    db.add_records(
+        PATH,
+        pa.table({"id": pa.array([queued], type=stored_type), "value": ["queued"]}),
+    )
+    if reverse:
+        incoming.reverse()
+    with pytest.raises(
+        InputValidationError,
+        match=rf"__record_id.*{re.escape(str(incoming_type))}.*{re.escape(str(stored_type))}",
+    ):
+        db.add_records(
+            PATH,
+            pa.table(
+                {
+                    "id": pa.array(incoming, type=incoming_type),
+                    "value": ["wrong", "wrong"],
+                }
+            ),
+            schema_handling="coerce",
+            skip_duplicates=skip_duplicates,
+            flush=True,
+        )
+    db.flush()
+    reopened = DeltaTableDatabase(tmp_path).get_all_records(PATH)
+    assert reopened is not None
+    assert sorted(cast(list[str], reopened["value"].to_pylist())) == ["first", "queued"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_delta_still_coerces_payload_with_equivalent_id_layouts(
+    tmp_path: Path, reverse: bool
+) -> None:
+    """Binary offset layouts are equivalent, and payload coercion still works."""
+    db = DeltaTableDatabase(tmp_path)
+    first_type, second_type = pa.binary(), pa.large_binary()
+    if reverse:
+        first_type, second_type = second_type, first_type
+    db.add_records(
+        PATH, pa.table({"id": pa.array([b"a"], type=first_type), "value": [1]})
+    )
+    db.add_records(
+        PATH,
+        pa.table(
+            {
+                "id": pa.array([b"b"], type=second_type),
+                "value": pa.array([2], pa.int32()),
+            }
+        ),
+        schema_handling="coerce",
+        flush=True,
+    )
+    reopened = DeltaTableDatabase(tmp_path).get_all_records(PATH)
+    assert reopened is not None
+    assert reopened["value"].type == pa.int64()
+    assert sorted(cast(list[int], reopened["value"].to_pylist())) == [1, 2]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_delta_checks_nested_id_metadata_before_aligning_offsets(
+    tmp_path: Path, reverse: bool
+) -> None:
+    """An ID's item metadata is checked in both directions of offset alignment."""
+
+    def layout(field: "pa.Field[Any]", *, large: bool) -> pa.DataType:
+        return pa.large_list(field) if large else pa.list_(field)
+
+    held = pa.field("item", pa.int64(), metadata={"unit": "a"})
+    changed = held.with_metadata({"unit": "b"})
+    db = DeltaTableDatabase(tmp_path)
+    db.add_records(
+        PATH,
+        pa.table(
+            {"id": pa.array([[1]], type=layout(held, large=reverse)), "value": [10]}
+        ),
+    )
+    with pytest.raises(InputValidationError, match=r"__record_id\[\].*metadata"):
+        db.add_records(
+            PATH,
+            pa.table(
+                {
+                    "id": pa.array([[2]], type=layout(changed, large=not reverse)),
+                    "value": [99],
+                }
+            ),
+            skip_duplicates=True,
+        )
+    db.add_records(
+        PATH,
+        pa.table(
+            {"id": pa.array([[2]], type=layout(held, large=not reverse)), "value": [20]}
+        ),
+        flush=True,
+    )
+    stored = DeltaTableDatabase(tmp_path).get_all_records(PATH, record_id_column="id")
+    assert stored is not None
+    assert stored.sort_by("value").to_pylist() == [
+        {"id": [1], "value": 10},
+        {"id": [2], "value": 20},
+    ]
+    id_type = stored.schema.field("id").type
+    assert isinstance(id_type, pa.LargeListType)
+    assert id_type.value_field.metadata == {b"unit": b"a"}
+
+
+@pytest.mark.parametrize(
+    ("committed", "incoming", "message"),
+    [
+        (1, pa.array([1], type=pa.timestamp("ns")), "__record_id.*timestamp.*int64"),
+        (-1, pa.array([2**64 - 1], type=pa.uint64()), "__record_id.*uint64.*int64"),
+    ],
+    ids=["timestamp", "legacy-unsigned-overflow"],
+)
+def test_delta_rejects_incompatible_id_despite_matching_storage_ticks(
+    tmp_path: Path, committed: int, incoming: "pa.Array[Any]", message: str
+) -> None:
+    """A physical match cannot bypass ID compatibility checks."""
+    writer = DeltaTableDatabase(tmp_path)
+    first = pa.table({"id": [committed], "value": [10]})
+    writer.add_records(PATH, first, flush=True)
+    db = DeltaTableDatabase(tmp_path)
+    assert db.get_table_schema(PATH) is not None
+    with pytest.raises(InputValidationError, match=message):
+        db.add_records(
+            PATH,
+            pa.table({"id": incoming, "value": [99]}),
+            skip_duplicates=True,
+            flush=True,
+        )
+    assert db.get_all_records(PATH, record_id_column="id") == first
 
 
 @pytest.mark.parametrize(
@@ -735,7 +978,9 @@ def test_delta_does_not_skip_a_different_nested_extension_id(
         writer = DeltaTableDatabase(tmp_path)
         writer.add_records(PATH, row(timestamp, 1000, "first"), flush=True)
         db = DeltaTableDatabase(tmp_path) if reopen else writer
-        with pytest.raises(InputValidationError, match="Record ID storage type"):
+        with pytest.raises(
+            InputValidationError, match="Record ID column.*stored table.*int64"
+        ):
             db.add_records(
                 PATH, row(integer, 1_000_000, "different"), skip_duplicates=True
             )

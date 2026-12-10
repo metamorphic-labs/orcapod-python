@@ -15,10 +15,11 @@ tests check, on a ``DeltaTableDatabase`` whose table history counts commits:
 
 from __future__ import annotations
 
+import asyncio
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import deltalake
 import pyarrow as pa
@@ -68,6 +69,12 @@ def counted_double(x: int) -> int:
     """Return twice ``x``, logging the call."""
     _DOUBLE_CALLS.append(x)
     return 2 * x
+
+
+@function_pod(output_keys="y")
+def offset_double(x: int, offset: int) -> int:
+    """Return twice the input plus an offset."""
+    return 2 * x + offset
 
 
 def build_job(
@@ -489,14 +496,13 @@ def test_records_read_right_after_the_run_are_complete(
 
 @pytest.mark.parametrize("store", ["in_memory", "delta"])
 @pytest.mark.parametrize("orchestrator", list(ORCHESTRATORS))
-def test_rerun_of_an_ephemeral_node_recomputes_and_records_every_row(
+def test_rerun_of_ephemeral_nodes_recomputes_and_records_every_row(
     tmp_path: Path, orchestrator: str, store: str
 ) -> None:
     """A rerun with a fresh ephemeral database recomputes each row (ITL-923).
 
-    The first run's results are gone, so each row is computed again and gets a
-    second pipeline record, under the same instance id (ITL-1471); the node reads
-    5 rows.
+    Each recomputation gets a new result and record id under the same instance
+    id. Each live node reads back the five results from its latest run.
     """
 
     def make_store() -> Any:
@@ -506,31 +512,50 @@ def test_rerun_of_an_ephemeral_node_recomputes_and_records_every_row(
             else shared_in_memory
         )
 
+    async def read_values(node: FunctionJobNode) -> list[int]:
+        return sorted(
+            [cast(int, data.as_dict()["y"]) async for _, data in node.async_iter_data()]
+        )
+
     shared_in_memory = InMemoryArrowDatabase()
     calls_before = len(_DOUBLE_CALLS)
-    jobs: list[PipelineJob] = []
-    for _ in range(2):
+    for reverse in (False, True):
         job = PipelineJob(name="ephemeral", database=make_store())
-        jobs.append(job)
+        values = range(4, -1, -1) if reverse else range(5)
+        keys = ["group", "k"] if reverse else ["k", "group"]
+        rows = [{"k": i, "group": i % 2, "x": i, "offset": i} for i in values]
+        if reverse:
+            rows = [dict(reversed(tuple(row.items()))) for row in rows]
+        pods = [("dbl", counted_double, 2), ("second", offset_double, 3)]
         with job:
             source = DictSource(
-                data=[{"k": i, "x": i} for i in range(5)],
-                tag_columns=["k"],
+                data=rows,
+                tag_columns=keys,
                 tag_only_columns=True,
+                record_id_columns=["k", "group"],
                 source_id="src",
             )
-            counted_double.pod(source, label="dbl", ephemeral=True)
+            for label, pod, _ in reversed(pods) if reverse else pods:
+                pod.pod(source, label=label, ephemeral=True)
         job.set_ephemeral_database(InMemoryArrowDatabase())
         job.run(orchestrator=ORCHESTRATORS[orchestrator]())
+        for label, _, factor in pods:
+            expected = [factor * i for i in range(5)]
+            node = job.nodes[label]
+            assert isinstance(node, FunctionJobNode)
+            assert sorted(cast(list[int], node.as_table()["y"].to_pylist())) == expected
+            records = node.get_all_records()
+            assert records is not None
+            assert sorted(cast(list[int], records["y"].to_pylist())) == expected
+            assert asyncio.run(read_values(node)) == expected
     assert len(_DOUBLE_CALLS) - calls_before == 10
-    node = jobs[-1].nodes["dbl"]
-    assert node.as_table().num_rows == 5
-    records = node.get_all_records()
-    assert records is not None and records.num_rows == 5
     if store == "delta":
-        (table,) = {log.parent for log in (tmp_path / "store").rglob("_delta_log")}
-        instances = Counter(read_column(table, "__pipeline_instance_id"))
-        assert sorted(instances.values()) == [2] * 5
+        tables = {log.parent for log in (tmp_path / "store").rglob("_delta_log")}
+        assert len(tables) == 2
+        for table in tables:
+            instances = Counter(read_column(table, "__pipeline_instance_id"))
+            assert sorted(instances.values()) == [2] * 5
+            assert len(set(read_column(table, "__record_id"))) == 10
 
 
 @pytest.mark.parametrize(

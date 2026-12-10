@@ -511,26 +511,43 @@ def test_values_are_checked_on_the_rows_kept_after_duplicates(
     assert back.sort_by("id").column("x").to_pylist() == expected
 
 
-def test_rows_skip_duplicates_skips_are_not_checked(tmp_path: Path) -> None:
-    """``skip_duplicates=True`` skips a stored id; its null is never written, so it is
-    not refused."""
-    db = DeltaTableDatabase(tmp_path)
-    db.add_records(
+@pytest.mark.parametrize("id_type", [pa.binary(), pa.timestamp("ns")])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_rows_skip_duplicates_skips_are_not_checked(
+    tmp_path: Path, id_type: pa.DataType, reverse: bool
+) -> None:
+    """Pending and stored duplicates are skipped before checking their nulls."""
+    writer = DeltaTableDatabase(tmp_path)
+    ids = [b"1", b"2", b"3"] if pa.types.is_binary(id_type) else [1, 2, 3]
+    value = pa.field("x", I64, nullable=False)
+    committed = _rows([b"1"], x=(value, [1]))
+    pending = _rows([b"2"], x=(value, [2]))
+    incoming = _rows([b"1", b"2", b"3"], x=(value, [None, None, 3]))
+    writer.add_records(
         PATH,
-        _rows([b"1"], x=(pa.field("x", I64, nullable=False), [1])),
+        committed.set_column(0, "id", pa.array(ids[:1], type=id_type)),
         record_id_column="id",
         flush=True,
     )
+    db = DeltaTableDatabase(tmp_path)
+    assert db.get_table_schema(PATH) is not None
     db.add_records(
         PATH,
-        _rows([b"1", b"2"], x=(I64, [None, 2])),
+        pending.set_column(0, "id", pa.array(ids[1:2], type=id_type)),
+        record_id_column="id",
+        skip_duplicates=True,
+    )
+    incoming = incoming.set_column(0, "id", pa.array(ids, type=id_type))
+    db.add_records(
+        PATH,
+        incoming.take(pa.array([2, 1, 0])) if reverse else incoming,
         record_id_column="id",
         skip_duplicates=True,
         flush=True,
     )
     back = DeltaTableDatabase(tmp_path).get_all_records(PATH, record_id_column="id")
     assert back is not None
-    assert back.sort_by("id").column("x").to_pylist() == [1, 2]
+    assert back.sort_by("id").column("x").to_pylist() == [1, 2, 3]
 
 
 def test_a_flush_refusal_drops_what_the_handle_cached_of_the_table(
