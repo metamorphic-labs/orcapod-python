@@ -1038,9 +1038,10 @@ def _template_with_missing_default_named_csv(tmp_path: Path, name: str) -> Path:
 def test_template_imports_number_missing_default_named_slots_apart(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Slots of two imports are numbered in the merged job (#1, #2), and the load
-    warning shows the masked label and points to job.unbound_sources, never the
-    saved slot key, which holds the file location (CodeRabbit on PR 733)."""
+    """Slots of two imports are numbered in the merged job (#1, #2). The load
+    warning shows neither the template's own number nor the saved slot key, which
+    holds the file location, and points to job.unbound_sources (CodeRabbit on
+    PR 733)."""
     first = _template_with_missing_default_named_csv(tmp_path, "first")
     second = _template_with_missing_default_named_csv(tmp_path, "second")
     job = PipelineJob("recipient", database=InMemoryArrowDatabase())
@@ -1050,10 +1051,13 @@ def test_template_imports_number_missing_default_named_slots_apart(
         _ = job.add_from_template(second)
 
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
-    loads = [m for m in warnings if "Could not reconstruct source" in m]
+    loads = [m for m in warnings if "Could not reconstruct" in m]
     assert len(loads) == 2
     for message in loads:
-        assert "Could not reconstruct source #1 (csv)" in message
+        # The template numbers its slots on its own; the merged job numbers them
+        # #1 and #2, so the warning shows no number (CodeRabbit on PR 733).
+        assert "Could not reconstruct a source with a default name (csv)" in message
+        assert "#1" not in message and "#2" not in message
         assert "job.unbound_sources" in message
         assert str(tmp_path) not in message
     assert len(job.unbound_sources) == 2

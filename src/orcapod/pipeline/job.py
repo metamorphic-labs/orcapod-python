@@ -3647,8 +3647,12 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     else f"Bind the slot with job.bind(sources={{{slot_label}: <source>}})."
                 )
                 log(
-                    "Could not reconstruct source %s (%s) from its saved config: %s. %s",
-                    slot_label,
+                    "Could not reconstruct %s (%s) from its saved config: %s. %s",
+                    # A template numbers its slots on its own, not as the job it
+                    # is added to does: a masked label shows no number.
+                    "a source with a default name"
+                    if slot_label.startswith("#")
+                    else f"source {slot_label}",
                     saved_source_kind(src_config),
                     type(failure).__name__,
                     bind,
