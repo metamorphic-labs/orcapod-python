@@ -2914,11 +2914,16 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         staged_ids = {id(node) for node in nodes}
         previous_nodes = self._persistent_node_map
         if ephemeral_database is not None and self._ephemeral_database is None:
-            # The default made for an ephemeral imported node; the job's retained
-            # function nodes take it too, as at compile.
+            # The default made for an ephemeral imported node. A retained function
+            # node with no ephemeral database takes it too; one with a database
+            # attached to it directly keeps it, so what it holds stays readable.
             self._ephemeral_database = ephemeral_database
             for node in nodes:
-                if isinstance(node, FunctionJobNode) and id(node) in existing_ids:
+                if (
+                    isinstance(node, FunctionJobNode)
+                    and id(node) in existing_ids
+                    and node.ephemeral_result_database is None
+                ):
                     node.set_ephemeral_database(ephemeral_database)
         self._hash_graph = staged._hash_graph
         self._nodes = staged._nodes
