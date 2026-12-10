@@ -909,3 +909,126 @@ def test_capture_over_a_loaded_operator_after_a_template_import_is_refused(
         with job:
             _ = SelectDataColumns("x")(job.nodes["merged"], label="picked")
     assert "picked" not in job.nodes
+
+
+def test_template_import_with_pending_steps_keeps_an_attached_operator_node(
+    tmp_path: Path,
+) -> None:
+    """An import that compiles pending steps never rebuilds or reattaches an existing
+    node: an operator node with its own LOG database keeps it and its held run
+    (CodeRabbit on PR 733; the ``with job:`` compile path is ITL-2122)."""
+    from orcapod.types import CacheMode
+
+    own = InMemoryArrowDatabase()
+    job = PipelineJob("recipient", database=InMemoryArrowDatabase(), auto_compile=False)
+    with job:
+        _ = SelectDataColumns("x")(_csv(tmp_path / "a.csv", "a", 2), label="picked")
+    job.compile()
+    picked = job.nodes["picked"]
+    picked.attach_databases(own, CacheMode.LOG)
+    _ = job.run()
+    with job:
+        _ = SelectDataColumns("x")(_csv(tmp_path / "b.csv", "b", 5), label="pending")
+
+    _ = job.add_from_template(
+        _named_template(tmp_path, _csv(tmp_path / "t.csv", "t", 7))
+    )
+
+    assert job.nodes["picked"] is picked
+    assert picked._pipeline_database is own  # pyright: ignore[reportPrivateUsage]  # the attachment under test
+    assert picked.as_table()["x"].to_pylist() == [2]
+    assert "pending" in job.nodes and "compute" in job.nodes
+    _ = job.run()
+    assert job.nodes["pending"].as_table()["x"].to_pylist() == [5]
+    assert job.nodes["compute"].as_table()["y"].to_pylist() == [8]
+
+
+def _template_with_missing_default_named_csv(tmp_path: Path, name: str) -> Path:
+    path = tmp_path / f"{name}.csv"
+    _ = path.write_text("id,x\n1,1\n")
+    source = CSVSource(path, tag_columns=["id"], tag_only_columns=True)
+    template = PipelineJob(name)
+    with template:
+        _ = SelectDataColumns("x")(source, label=name)
+    saved = tmp_path / f"{name}.json"
+    template.save(saved)
+    path.unlink()
+    return saved
+
+
+def test_template_imports_number_missing_default_named_slots_apart(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Slots of two imports are numbered in the merged job (#1, #2), and the load
+    warning shows the masked label and points to job.unbound_sources, never the
+    saved slot key, which holds the file location (CodeRabbit on PR 733)."""
+    first = _template_with_missing_default_named_csv(tmp_path, "first")
+    second = _template_with_missing_default_named_csv(tmp_path, "second")
+    job = PipelineJob("recipient", database=InMemoryArrowDatabase())
+
+    with caplog.at_level("WARNING"):
+        _ = job.add_from_template(first)
+        _ = job.add_from_template(second)
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    loads = [m for m in warnings if "Could not reconstruct source" in m]
+    assert len(loads) == 2
+    for message in loads:
+        assert "Could not reconstruct source #1 (csv)" in message
+        assert "job.unbound_sources" in message
+        assert str(tmp_path) not in message
+    assert len(job.unbound_sources) == 2
+    summary = job.run()
+    assert "Source slots #1, #2 are unbound" in summary.unbound_sources_message()
+
+
+def test_loaded_operator_only_job_refuses_a_named_slot_over_its_direct_capture(
+    tmp_path: Path,
+) -> None:
+    """A loaded operator-only job remembers which slot was a direct capture: an
+    import naming the same source under another slot is refused, as before the
+    save (ITL-1559; CodeRabbit on PR 733)."""
+    source = _csv(tmp_path / "shared.csv", "shared", 3)
+    template_path = _named_template(tmp_path, source)
+    database = InMemoryArrowDatabase()
+    job = PipelineJob("recipient", database=database)
+    with job:
+        _ = SelectDataColumns("x")(source, label="direct")
+    job.save(tmp_path / "recipient.json")
+    loaded = PipelineJob.load(tmp_path / "recipient.json", database=database)
+    before = loaded.nodes
+
+    with pytest.raises(ValueError, match="(?s)imported.*shared.*ITL-1559.*named slot"):
+        _ = loaded.add_from_template(template_path)
+
+    assert loaded.nodes == before
+
+
+def test_template_shared_source_id_is_refused_for_its_schema_not_its_recipe(
+    tmp_path: Path,
+) -> None:
+    """Two slots sharing a source id but not a content hash need no recipe: the
+    import is refused for the differing schema, without serializing the existing
+    source, whose metadata cannot be saved (CodeRabbit on PR 733)."""
+    existing = _csv_with_schema_metadata(tmp_path / "existing.csv")
+    job = PipelineJob("recipient", database=InMemoryArrowDatabase())
+    with job:
+        _ = double.pod(existing, label="retained")
+    incoming_path = tmp_path / "incoming.csv"
+    _ = incoming_path.write_text("id,x\n1,8.5\n")
+    incoming = CSVSource(
+        incoming_path, source_id="existing", tag_columns=["id"], tag_only_columns=True
+    )
+    with Pipeline("publisher") as blueprint:
+        _ = SelectDataColumns("x")(
+            SourceNode.from_stream(incoming, name="other"), label="picked"
+        )
+    publication = PipelineJob.from_pipeline(blueprint, sources={"other": incoming})
+    publication.save(tmp_path / "template.json")
+    retained = job.nodes
+
+    with pytest.raises(InconsistentSourceError, match="different schemas") as raised:
+        _ = job.add_from_template(tmp_path / "template.json")
+
+    assert "metadata cannot be saved" not in str(raised.value)
+    assert job.nodes == retained

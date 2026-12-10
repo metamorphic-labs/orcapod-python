@@ -2782,8 +2782,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         staged._capture_leaves = self._capture_leaves.copy()
         staged._unresolved_sources = self._unresolved_sources.copy()
         if self._has_uncompiled_invocations:
+            # Compiling the pending steps keeps every compiled node as it is, with
+            # its attached databases and held run: an import never rebuilds or
+            # reattaches an existing node (the rule of ITL-2122).
             staged._compile_nodes(
-                _refuse_shadowed_steps, initial_nodes=self._initial_nodes
+                _refuse_shadowed_steps,
+                initial_nodes=self._capture_keyed(self._persistent_node_map)
+                if self._compiled
+                else self._initial_nodes,
             )
             staged._compiled_pipeline = None
 
@@ -2828,6 +2834,15 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         for key, node in self._persistent_node_map.items():
             if isinstance(node, SourceJobNode) and node.bound_source is not None:
                 self._sources_as_captured.setdefault(key, node.bound_source)
+        slot_positions = _source_slot_positions(
+            node.name
+            for node in self._persistent_node_map.values()
+            if isinstance(node, SourceJobNode)
+        )
+        for node in self._persistent_node_map.values():
+            if isinstance(node, SourceJobNode):
+                # Number the slots of the merged job, as compilation does.
+                node._slot_display_position = slot_positions[node.name]  # pyright: ignore[reportPrivateUsage]  # the job numbers its slots
         self._node_database_views = destination_views
         self._compiled_pipeline = None
         self._saved_run = None
@@ -2890,7 +2905,12 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 continue
             sources.setdefault(identity, source)
             recorded = self._source_streams.get(existing_slots[name][0])
-            if recorded is not None and not isinstance(recorded, SourceNodeBase):
+            if recorded is None:
+                # A loaded job keeps the saved direct-capture marker until its
+                # capture recording is restored.
+                if name in self._saved_direct_source_slots:
+                    raw_sources.add(identity)
+            elif not isinstance(recorded, SourceNodeBase):
                 raw_sources.add(identity)
 
         recipes: dict[int, dict[str, Any] | None] = {}
@@ -2920,7 +2940,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             identity = assignment.content_hash
             same_slot = existing_assignments.get(node.name)
             same_hash = by_hash.get(identity, [])
-            related = [*same_hash, *by_source_id.get(assignment.source_id, [])]
+            # Saved recipes are compared only where the specification compares
+            # them: a matching content hash or slot name. A shared source id alone
+            # is checked by its keys above, so no recipe is serialized for it.
+            related = [*same_hash]
             if same_slot is not None:
                 related.append(same_slot)
             try:
@@ -3599,13 +3622,18 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     if isinstance(failure, NotImplementedError)
                     else logger.warning
                 )
+                bind = (
+                    "Bind the slot with job.bind(sources={slot_name: <source>}); "
+                    "exact slot names are available in job.unbound_sources."
+                    if slot_label.startswith("#") or spec_name not in slots
+                    else f"Bind the slot with job.bind(sources={{{slot_label}: <source>}})."
+                )
                 log(
-                    "Could not reconstruct source %r (%s) from its saved config: %s. "
-                    "Bind the slot with job.bind(sources={%r: <source>}).",
-                    spec_name,
+                    "Could not reconstruct source %s (%s) from its saved config: %s. %s",
+                    slot_label,
                     saved_source_kind(src_config),
                     type(failure).__name__,
-                    spec_name,
+                    bind,
                 )
             elif isinstance(failure, NotImplementedError):
                 # In-memory source data is not saved with the job, by design.
