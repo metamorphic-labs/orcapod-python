@@ -1166,3 +1166,34 @@ def test_empty_template_import_leaves_an_empty_dag(tmp_path: Path) -> None:
 
     assert len(recipient.dag) == len(loaded.dag) == 0
     assert recipient.nodes == {}
+
+
+def test_template_import_checks_destination_storage_only_for_added_nodes(
+    tmp_path: Path,
+) -> None:
+    """An import checks the job's databases against the nodes it adds only: a
+    retained operator with data-tags that logs to its own database is not checked
+    against a job database that could not keep them (CodeRabbit on PR 733)."""
+    from orcapod.databases import NoOpArrowDatabase
+    from orcapod.types import CacheMode
+
+    path = tmp_path / "a.csv"
+    _ = path.write_text("id,x\n1,2\n")
+    tagged = CSVSource(path, source_id="a", tag_columns=["id"], tag_only_columns=False)
+    own = InMemoryArrowDatabase()
+    job = PipelineJob("recipient", database=NoOpArrowDatabase(), auto_compile=False)
+    with job:
+        _ = SelectDataColumns(["id", "x"])(tagged, label="picked")
+    job.compile()
+    picked = job.nodes["picked"]
+    picked.attach_databases(own, CacheMode.LOG)
+    with job:
+        _ = SelectDataColumns("x")(_csv(tmp_path / "b.csv", "b", 5), label="pending")
+
+    _ = job.add_from_template(
+        _named_template(tmp_path, _csv(tmp_path / "t.csv", "t", 7))
+    )
+
+    assert job.nodes["picked"] is picked
+    assert picked._pipeline_database is own  # pyright: ignore[reportPrivateUsage]  # the attachment under test
+    assert "pending" in job.nodes and "compute" in job.nodes

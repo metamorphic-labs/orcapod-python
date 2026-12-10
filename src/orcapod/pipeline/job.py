@@ -2810,12 +2810,12 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         refuse_restriction_conflicts(nodes)
         refuse_restricted_operator_caches(nodes)
         _refuse_shadowed_steps(nodes)
-        staged._require_storable_tables(*destination_views)
         existing_ids = {id(node) for node in self._persistent_node_map.values()}
-        staged._attach_database_views(
-            *destination_views,
-            nodes=(node for node in nodes if id(node) not in existing_ids),
-        )
+        # Only the added nodes take the job's databases: a retained node keeps its
+        # own attachment, so it is not checked against them.
+        added_nodes = [node for node in nodes if id(node) not in existing_ids]
+        staged._require_storable_tables(*destination_views, nodes=added_nodes)
+        staged._attach_database_views(*destination_views, nodes=added_nodes)
 
         staged_ids = {id(node) for node in nodes}
         previous_nodes = self._persistent_node_map
