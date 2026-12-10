@@ -288,8 +288,9 @@ structure without including returned dictionary keys or converter messages.
     hash can run your code). A wrong element is reported exactly as in a short list. A
     subclass of `list`, `set` or `dict` is always checked element by element. Elements
     of any other type in a
-    large container, such as objects or inner lists, are left to storage. Storage
-    refuses many wrong values with a less specific error, but not all: Arrow stores
+    large container, such as objects or inner lists, are left to storage. When storage
+    refuses the output, its elements are checked then, so the error names the element
+    as for a short list. But storage does not refuse every wrong value: Arrow stores
     `1.5` given for an `int` field as `1`. So `[Count(count=1.5)]` declared
     `list[Count]` is refused, while the same object in a list of 11 is stored with
     `count` truncated to `1`.

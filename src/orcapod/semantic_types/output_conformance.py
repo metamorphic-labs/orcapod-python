@@ -14,6 +14,7 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import enum
+import itertools
 import types
 import typing
 from collections.abc import Mapping
@@ -207,31 +208,33 @@ def _screen_passes(elements: typing.Iterable[object], declared: object) -> bool:
     ``items()``, which storage reads) or raise from one, so it is always walked.
 
     True when ``declared`` is not screened (its elements are left unchecked), when
-    every element's type is exactly one the screen accepts, or, for a ``Literal``,
-    when every element is one of its members by type and value. Element classes are
-    compared by identity (``id``), as the walk does (``type(x) is ...``), never by
-    equality, which a metaclass can override. A ``Literal`` screen checks every
-    element's exact class before it hashes any element, so an element of another
-    class is never hashed and no user ``__hash__`` runs. Any exception raised while
-    screening (hashing an element of a member's class can still raise: a writable
-    memoryview) gives False, so the element walk reports the element. ``elements`` is iterated
-    more than once, so it must be a collection or a view.
+    every element's type is exactly one the screen accepts, or, for a ``Literal`` of
+    builtin members (``_LITERAL_SCREEN_CLASS_IDS``), when every element is one of its
+    members by type and value. Element classes are compared by identity (``id``), as
+    the walk does (``type(x) is ...``), never by equality, which a metaclass can
+    override. The scalar screen hashes no element. The ``Literal`` screen takes the
+    elements in one pass, each element's class before its value, and stops at the
+    first element of another class or value: an element of another class is never
+    hashed, so no user ``__hash__`` runs, and the elements hashed are of a builtin
+    member class. Any exception raised while screening gives False, so the element
+    walk reports the element. ``elements`` is iterated twice in step, so it must be a
+    collection or a view.
     """
     try:
         members = _literal_members(declared)
         if members is not None:
-            # Every element's exact class first, by identity: an element of another
-            # class is never hashed, so no user ``__hash__`` runs.
             if not members:  # A member's hash could run user code: walk.
                 return False
-            literal_class_ids = {class_id for class_id, _ in members}
-            if not all(
-                map(literal_class_ids.__contains__, map(id, map(type, elements)))
-            ):
-                return False
-            # Stops at the first pair outside the domain, holding no set of pairs.
+            # One pass: for each element, its class id, then its (class id, value)
+            # pair. A class id is checked against the member classes before the pair
+            # is hashed, and ``all`` stops at the first miss, so an element of another
+            # class is never hashed. Class ids are ints and pairs are tuples, so the
+            # two never match each other in the combined set.
+            accepted_steps = members | {class_id for class_id, _ in members}
+            class_ids = map(id, map(type, elements))
             pairs = zip(map(id, map(type, elements)), elements, strict=True)
-            return all(map(members.__contains__, pairs))
+            steps = itertools.chain.from_iterable(zip(class_ids, pairs, strict=True))
+            return all(map(accepted_steps.__contains__, steps))
         accepted = _screened_types(declared)
         return accepted is None or set(map(id, map(type, elements))) <= {
             id(cls) for cls in accepted
@@ -243,9 +246,15 @@ def _screen_passes(elements: typing.Iterable[object], declared: object) -> bool:
 class _Checker:
     """Apply the output policy recursively using the active logical-type converter."""
 
-    def __init__(self, converter: TypeConverterProtocol) -> None:
-        """Use the active converter for user-class compatibility."""
+    def __init__(self, converter: TypeConverterProtocol, *, walk_all: bool) -> None:
+        """Use the active converter for user-class compatibility.
+
+        Args:
+            converter: The active logical-type converter.
+            walk_all: Walk every element of every container, whatever its size.
+        """
         self.converter = converter
+        self.walk_all = walk_all
 
     def near(
         self, case: NearMiss, value: object, declared: object
@@ -327,7 +336,8 @@ class _Checker:
             if not isinstance(value, list):
                 return self.near(NearMiss.ITERABLE_FOR_LIST, value, declared)
             if (
-                type(value) is list
+                not self.walk_all
+                and type(value) is list
                 and len(value) > ELEMENT_CHECK_LIMIT
                 and _screen_passes(value, args[0] if args else object)
             ):
@@ -343,7 +353,8 @@ class _Checker:
                     "", declared, value, "Return a set instead: set(value)"
                 )
             if (
-                type(value) is set
+                not self.walk_all
+                and type(value) is set
                 and len(value) > ELEMENT_CHECK_LIMIT
                 and _screen_passes(value, args[0])
             ):
@@ -360,7 +371,8 @@ class _Checker:
                 )
             key_type, value_type = args if len(args) == 2 else (object, object)
             if (
-                type(value) is dict
+                not self.walk_all
+                and type(value) is dict
                 and len(value) > ELEMENT_CHECK_LIMIT
                 and _screen_passes(value.keys(), key_type)
                 and _screen_passes(value.values(), value_type)
@@ -466,10 +478,27 @@ class _Checker:
 
 
 def check_conformance(
-    value: object, declared: object, converter: TypeConverterProtocol
+    value: object,
+    declared: object,
+    converter: TypeConverterProtocol,
+    *,
+    walk_all: bool = False,
 ) -> Nonconformance | None:
-    """Check one returned value using its declared type and active logical-type rules."""
-    return _Checker(converter).check(value, declared)
+    """Check one returned value using its declared type and active logical-type rules.
+
+    Args:
+        value: The returned value.
+        declared: Its declared type.
+        converter: The active logical-type converter.
+        walk_all: Walk every element of a container with more than
+            ``ELEMENT_CHECK_LIMIT`` elements too. The output check leaves it off; a
+            value storage refuses is checked again with it on, so the refusal names
+            the element as for a short container.
+
+    Returns:
+        The first mismatch, or None.
+    """
+    return _Checker(converter, walk_all=walk_all).check(value, declared)
 
 
 def normalize_output_numbers(value: object, declared: object) -> object:

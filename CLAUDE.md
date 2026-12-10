@@ -1601,7 +1601,7 @@ data. The rules:
   not walked one by one. Elements declared a plain scalar type (optionally `| None`) are
   screened by exact type at C speed (class identities, `set(map(id, map(type, ...)))`,
   never class equality, which a metaclass can override; no element is hashed), a
-  `Literal` by exact type and value (`_literal_members`) only when every member is of an
+  `Literal` by exact type and value in one pass, class before value (`_literal_members`), only when every member is of an
   exact builtin type whose hash runs no user code (`_LITERAL_SCREEN_CLASS_IDS`: `str`,
   `int`, `bool`, `bytes`, `None`; any other `Literal`, such as one of enum members, is
   walked); a mismatch, or any exception while screening, falls back to
@@ -1609,7 +1609,9 @@ data. The rules:
   `list`, `set` or `dict` is screened or skipped, tested with `type(value) is ...` before
   its length or any view is read: a subclass is always walked (its views may disagree
   with the `items()` storage reads, or raise). Other elements of a
-  large container (objects, inner containers) are left to storage, which may truncate
+  large container (objects, inner containers) are left to storage; when storage refuses
+  the output, it is checked again with `walk_all=True` (`_convert_outputs`), so the
+  error names the element as for a short container. Storage may also truncate
   silently (`1.5` in an `int` field of an object in a list of 11 is stored as `1`;
   documented and pinned by `test_output_check_limit.py`). Never walk every element again.
   What is stored for a subclass instance is decided by the logical type of the declared

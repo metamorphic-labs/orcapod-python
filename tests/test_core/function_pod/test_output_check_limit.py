@@ -11,6 +11,7 @@ silently are pinned here, as documented.
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import enum
 import random
@@ -20,9 +21,10 @@ from typing import Any, Literal
 import numpy as np
 import pytest
 
-from orcapod import errors
+from orcapod import errors, function_pod
 from orcapod.contexts import get_default_context
 from orcapod.semantic_types import output_conformance
+from orcapod.sources import DictSource
 from orcapod.semantic_types.output_conformance import (
     ELEMENT_CHECK_LIMIT,
     check_conformance,
@@ -242,14 +244,13 @@ def test_storage_truncates_a_float_field_of_an_object_in_a_large_list() -> None:
 
 
 def test_storage_refuses_a_text_field_of_an_object_in_a_large_list() -> None:
-    """An element storage cannot convert is refused there, with a less specific error
-    than the check gives."""
+    """An element storage cannot convert is refused there; the elements are then walked,
+    so the error names the element as for a short list."""
     wrong = Count(count="x")  # pyright: ignore[reportArgumentType]  # the wrong field type is the point of the test
     short_error = _refusal(list[Count], [wrong])
     long_error = _refusal(list[Count], [wrong, *_padding(Count(1))])
     assert "[0].count is str, expected int" in str(short_error)
-    assert "[0].count" not in str(long_error)
-    assert "'y'" in str(long_error)
+    assert str(long_error) == str(short_error)
 
 
 def test_large_outputs_are_checked_without_walking_their_elements(
@@ -481,3 +482,97 @@ def test_a_literal_of_non_builtin_members_is_walked_without_hashing() -> None:
             "expected Literal[<_HashMutates.A: 'a'>]"
         )
         assert _ENUM_HASH_TARGET == []
+
+
+def _cyclic_lists(size: int) -> list[Any]:
+    """A list of ``size`` lists whose first holds itself."""
+    cycle: list[Any] = []
+    cycle.append(cycle)
+    return [cycle, *[[1]] * (size - 1)]
+
+
+def _refusal_on(path: str, pod: Any, source: Any) -> errors.OutputTypeError:
+    """Run ``pod`` over ``source`` on the sync or async stream path; return its refusal."""
+    stream = pod.pod(source)
+    with pytest.raises(errors.OutputTypeError) as info:
+        if path == "sync":
+            stream.as_table()
+        else:
+
+            async def collect() -> None:
+                async for _ in stream.async_iter_data():
+                    pass
+
+            asyncio.run(collect())
+    return info.value
+
+
+@pytest.mark.parametrize("path", ["sync", "async"])
+@pytest.mark.parametrize("size", [ELEMENT_CHECK_LIMIT, ELEMENT_CHECK_LIMIT + 1])
+def test_a_list_that_contains_itself_is_refused_with_its_path(
+    path: str, size: int
+) -> None:
+    """A list holding itself, inside a large list, is refused with the error a short
+    list gets, on both stream paths: the tensor walk does not recurse into the cycle,
+    and storage's refusal walks the elements."""
+    pod = make_pod(list[list[int]], _cyclic_lists(size), name="fn")
+    error = _refusal_on(path, pod, make_source())
+    assert "[0][0] is list, expected int" in str(error)
+    assert "'y'" in str(error)
+
+
+def _two_outputs_pod(counts: list[Count]) -> Any:
+    """A pod over two data columns returning two outputs, ``counts`` first."""
+
+    def fn(x: int, z: str) -> tuple[list[Count], str]:
+        return counts, z
+
+    return function_pod(output_keys=["counts", "label"])(fn)
+
+
+def _two_column_source(order: tuple[str, ...]) -> DictSource:
+    """Two tags and two data columns, in the given tag order."""
+    rows = [{"a": "r1", "b": 1, "x": 1, "z": "one"}]
+    return DictSource(
+        data=rows, tag_columns=list(order), tag_only_columns=True, source_id="src2"
+    )
+
+
+@pytest.mark.parametrize("path", ["sync", "async"])
+@pytest.mark.parametrize("order", [("a", "b"), ("b", "a")])
+def test_the_limit_is_inclusive_at_ten_elements(
+    path: str, order: tuple[str, ...]
+) -> None:
+    """At exactly ten elements every element is checked: a ``float`` in an ``int``
+    field of an object is refused naming its output, with two outputs, two tags and
+    two data columns, on both stream paths; at eleven it is stored truncated."""
+    wrong = Count(count=1.5)  # pyright: ignore[reportArgumentType]  # the wrong field type is the point of the test
+    ten = [wrong, *[Count(1)] * (ELEMENT_CHECK_LIMIT - 1)]
+    error = _refusal_on(path, _two_outputs_pod(ten), _two_column_source(order))
+    assert "'counts'" in str(error)
+    assert "[0].count is float, expected int" in str(error)
+    stored = _two_outputs_pod([*ten, Count(1)]).pod(_two_column_source(order))
+    table = stored.as_table()
+    assert table.column("counts").to_pylist()[0][0] == {"count": 1}
+    assert table.column("label").to_pylist() == ["one"]
+
+
+class _CountsIterations:
+    """A collection that counts the elements its iterators give."""
+
+    def __init__(self, items: list[Any]) -> None:
+        self.items = items
+        self.given = 0
+
+    def __iter__(self) -> Any:
+        for item in self.items:
+            self.given += 1
+            yield item
+
+
+def test_the_literal_screen_stops_at_an_early_wrong_value_of_a_member_class() -> None:
+    """The ``Literal`` screen checks each element's class and value in one pass, so a
+    wrong value of a member's class at the start stops it at once."""
+    elements = _CountsIterations(["no", *["yes"] * 999])
+    assert not output_conformance._screen_passes(elements, Literal["yes"])  # pyright: ignore[reportPrivateUsage]
+    assert elements.given <= 4

@@ -1243,6 +1243,27 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
                         failure.hint,
                     ) from None
                 except Exception as failure:
+                    # A large container's elements were not walked before storage
+                    # (ITL-2132): walk them now, so a refused value is reported as
+                    # in a short container.
+                    mismatch = check_conformance(
+                        value,
+                        output_schema[key],
+                        typing.cast(
+                            "LogicalTypeConverterProtocol",
+                            typing.cast(object, converter),
+                        ),
+                        walk_all=True,
+                    )
+                    if mismatch is not None:
+                        raise OutputTypeError(
+                            self.canonical_function_name,
+                            key,
+                            output_schema[key],
+                            value,
+                            mismatch.describe(),
+                            mismatch.hint,
+                        ) from None
                     raise OutputTypeError(
                         self.canonical_function_name,
                         key,
