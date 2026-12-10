@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import itertools
 import weakref
 from pathlib import Path
 from typing import Any
@@ -835,3 +836,184 @@ def test_a_later_bind_replaces_an_attachment_made_after_an_earlier_one() -> None
     job.run()
     assert caller.list_table_paths() == []
     assert _paths_naming(latest, "counted_total") != []
+
+
+# Every sequence of up to three steps over two nodes, then a compile and a run,
+# checked against the stated rule: the latest database-changing bind decides
+# which nodes wait and what each stored in when it began to wait; a compile
+# gives the job's views to its new nodes and to every waiting node that does not
+# now store elsewhere (a database the caller attached since), and leaves no node
+# waiting when it completes; a compile that would rebuild a node holding a
+# database of the caller's is refused, and changes nothing.
+_NODES: tuple[str, ...] = ("total", "product")
+_STEPS = (
+    ("bind", None),
+    *(("bind", label) for label in _NODES),
+    *(("compile", label) for label in _NODES),
+    *(("attach", label) for label in _NODES),
+    *(("record", label) for label in _NODES),
+)
+
+
+def _sequence_id(sequence: tuple[tuple[str, str | None], ...]) -> str:
+    return "-".join(
+        f"{kind}{'' if label is None else '@' + label}" for kind, label in sequence
+    )
+
+
+_SEQUENCES = [
+    pytest.param(sequence, runner, id=f"{runner}-{_sequence_id(sequence)}")
+    for length in (1, 2, 3)
+    for sequence in itertools.product(_STEPS, repeat=length)
+    for runner in ("sync", "async")
+]
+
+
+@pytest.fixture(scope="module")
+def equal_pods() -> dict[str, list[Any]]:
+    """Per node, four distinct pod objects of one identity: one per recording.
+
+    Built once: making a function pod reads its git information, which is most of
+    a sequence's time.
+    """
+    functions = {"total": _total_of, "product": _product_of}
+    return {
+        label: [function_pod(output_keys=label)(functions[label]) for _ in range(4)]
+        for label in _NODES
+    }
+
+
+@pytest.mark.parametrize(("sequence", "runner"), _SEQUENCES)
+def test_interrupted_binds_and_attachments_follow_one_rule(
+    sequence: tuple[tuple[str, str | None], ...],
+    runner: str,
+    equal_pods: dict[str, list[Any]],
+) -> None:
+    """Interruptions, rebinds, attachments and re-recorded steps end where the rule says.
+
+    The coordinator's check of #742 after CodeRabbit's reviews of 8aef9b6 and
+    12f9917, with the cases of the earlier rounds: a compile interrupted after
+    publishing, and a step recorded again with an equal pod.
+    """
+    functions = {"total": _total_of, "product": _product_of}
+    source = _source()
+    job_database = InMemoryArrowDatabase()
+    job = PipelineJob("job", job_database, auto_compile=False)
+
+    unused = {label: iter(pods) for label, pods in equal_pods.items()}
+
+    def record(label: str) -> None:
+        with job:
+            next(unused[label]).pod(source, label=label)
+
+    for label in _NODES:
+        record(label)
+    job.compile()
+    databases = [job_database]
+    job_views = {id(job_database)}
+    # The model: where each node stores, the nodes waiting, the steps recorded
+    # again and not compiled yet, and the job's current database.
+    stores = dict.fromkeys(_NODES, job_database)
+    waiting: set[str] = set()
+    recorded: set[str] = set()
+    target = job_database
+    install = FunctionJobNode._attach_databases  # pyright: ignore[reportPrivateUsage]  # the install step interrupted
+
+    def compile_job(stop: str | None) -> bool:
+        """Compile, stopping at ``stop``; whether the compile was refused."""
+        nonlocal waiting, recorded
+        refused = any(id(stores[label]) not in job_views for label in recorded)
+        receivers = recorded | waiting
+        installed: list[str] = []
+
+        def interrupted(node: FunctionJobNode, *args: Any, **kwargs: Any) -> None:
+            if "pipeline_database" in kwargs and node.label == stop:
+                raise KeyboardInterrupt
+            install(node, *args, **kwargs)
+            if "pipeline_database" in kwargs:
+                installed.append(node.label)
+
+        stopped = False
+        with mock.patch.object(FunctionJobNode, "_attach_databases", interrupted):
+            if refused:
+                with pytest.raises(ValueError, match="ITL-2122"):
+                    job.compile()
+                return True
+            try:
+                job.compile()
+            except KeyboardInterrupt:
+                stopped = True
+        assert stopped == (stop in receivers)
+        # Completed, it installs exactly the nodes the rule names; stopped, the
+        # ones before the stop, in the job's order.
+        if stopped:
+            assert set(installed) < receivers
+        else:
+            assert set(installed) == receivers
+        for label in installed:
+            stores[label] = target
+        waiting = receivers - set(installed) if stopped else set()
+        recorded = set()
+        return False
+
+    for kind, label in sequence:
+        if kind == "record":
+            assert label is not None
+            record(label)
+            recorded.add(label)
+        elif kind == "compile":
+            _ = compile_job(label)
+        elif kind == "attach":
+            assert label is not None
+            database = InMemoryArrowDatabase()
+            databases.append(database)
+            job.nodes[label].attach_databases(
+                pipeline_database=database, result_database=database
+            )
+            stores[label] = database
+            waiting.discard(label)
+        else:
+            database = InMemoryArrowDatabase()
+            databases.append(database)
+            job_views.add(id(database))
+            installed: list[str] = []
+
+            def interrupted(
+                node: FunctionJobNode,
+                *args: Any,
+                stop: str | None = label,
+                done: list[str] = installed,
+                **kwargs: Any,
+            ) -> None:
+                if "pipeline_database" in kwargs and node.label == stop:
+                    raise KeyboardInterrupt
+                install(node, *args, **kwargs)
+                if "pipeline_database" in kwargs:
+                    done.append(node.label)
+
+            with mock.patch.object(FunctionJobNode, "_attach_databases", interrupted):
+                if label is None:
+                    job.bind(database=database)
+                else:
+                    with pytest.raises(KeyboardInterrupt):
+                        job.bind(database=database)
+            if label is None:
+                assert set(installed) == set(_NODES)
+            else:
+                assert label not in installed
+            target = database
+            waiting = set(_NODES) - set(installed)
+            for name in installed:
+                stores[name] = database
+
+    if compile_job(None):
+        return  # refused, as the rule says: the recording stays pending
+
+    _run(job, runner)
+    for name, function in functions.items():
+        holding = [
+            index
+            for index, database in enumerate(databases)
+            if _paths_naming(database, function.__name__)
+        ]
+        assert holding == [databases.index(stores[name])], name
