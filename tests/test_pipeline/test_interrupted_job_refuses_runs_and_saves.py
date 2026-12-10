@@ -89,7 +89,10 @@ def _refuses_every_run(job: PipelineJob) -> None:
             _run(job, runner)
     with pytest.raises(RuntimeError, match=run):
         job.run(load_only=True)
-    for label in LABELS:
+    # A compile marks the job before it publishes its nodes (ITL-2210): every
+    # node the job shows refuses, whichever graph it shows.
+    assert set(job.nodes) <= set(LABELS)
+    for label in job.nodes:
         for load_only in (False, True):
             with pytest.raises(RuntimeError, match=run):
                 job.nodes[label].run(load_only=load_only)

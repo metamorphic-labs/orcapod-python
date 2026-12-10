@@ -427,9 +427,9 @@ class PipelineRepository:
                 response that suggests missing write access.
             ValueError: If the name is empty, the database discards records,
                 or the job cannot be saved.
-            RuntimeError: If a bind that changes the job's databases, or a
-                compile, was interrupted and the job has not recovered (as
-                ``job.run`` refuses; ITL-2208); nothing is written then.
+            RuntimeError: If a bind or a compile was interrupted and the job has
+                not recovered (as ``job.run`` refuses; ITL-2208, ITL-2210); nothing
+                is written then.
         """
         job._refuse_interrupted_install("publish")  # pyright: ignore[reportPrivateUsage]  # a marked job's graph may be partial (ITL-2208)
         name = _name_tuple(job.name if name is None else name)

@@ -240,6 +240,9 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         self._pinned_slot_names: dict[str, str] = {}  # capture key -> slot name
         # The nodes the last compile kept from the compile before it (ITL-2122).
         self._kept_node_ids: frozenset[int] = frozenset()
+        # Whether a compile has changed a kept node's label and not restored it
+        # (ITL-2210): a job keeps its interruption marks while it is set.
+        self._compile_relabelled_nodes = False
         # Leaves recorded so far, by capture key, checked at each new capture. A
         # key holds one leaf per origin: declarations of one slot from several
         # streams share the key, and each origin is kept.
@@ -1158,13 +1161,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                     key, inv, tuple(upstream_nodes)
                 )
 
-        # A kept step takes its recorded label (no hash holds a label), so the
-        # suffixes below are those of a compile from scratch; restored if anything
-        # is refused.
         kept_labels = {id(node): node._label for node in kept.values()}
-        for key, label in recorded_labels.items():
-            if id(node_map[key]) in kept:
-                node_map[key]._label = label
         # Read by a job's checks of the databases it would attach to new nodes: the
         # nodes kept here and the ones given as they are (a job's template nodes),
         # which keep what is attached to them too.
@@ -1172,7 +1169,17 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             id(node) for node in initial_nodes.values()
         )
         previous_map = self._persistent_node_map
+        # Set before a kept node's label changes and cleared only once every kept
+        # label is restored: a refused compile then leaves the nodes as they were,
+        # and one interrupted in between leaves them changed (ITL-2210).
+        self._compile_relabelled_nodes = True
         try:
+            # A kept step takes its recorded label (no hash holds a label), so the
+            # suffixes below are those of a compile from scratch; restored if
+            # anything is refused.
+            for key, label in recorded_labels.items():
+                if id(node_map[key]) in kept:
+                    node_map[key]._label = label
             node_map = self._suffixed_and_checked(
                 node_map, validate_nodes, initial_nodes
             )
@@ -1183,7 +1190,9 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             if self._persistent_node_map is previous_map:
                 for node in kept.values():
                     node._label = kept_labels[id(node)]
+                self._compile_relabelled_nodes = False
             raise
+        self._compile_relabelled_nodes = False
         # A kept job step holds no run afterwards, as a rebuilt one would not: the
         # next run reads its stored results again (state rule, ITL-1095). A blueprint
         # node holds no run, and a source keeps its binding.
