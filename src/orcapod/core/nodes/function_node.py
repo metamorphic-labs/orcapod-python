@@ -2891,9 +2891,16 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         if self.ephemeral_result_database is not database:
             # What the node holds (its run, its in-memory results) was read with
             # the previous database, or with none: it is dropped, as
-            # ``clear_cache()`` drops it, so the next run computes or loads from
-            # *database* only, and a source over the node reads again (ITL-2184).
+            # ``clear_cache()`` drops it, so the next run never loads from the
+            # previous database (the job's own result database still serves what
+            # it holds), and a source over the node reads again (ITL-2184).
             self.clear_cache()
+            # ``clear_cache()`` leaves no modified time, and a second switch would
+            # leave ``None`` again: a source that saw ``None`` would take the node as
+            # unchanged and keep the previous database's rows. Every change of
+            # database moves the time to a new one, so each switch is a change; the
+            # node still holds no run, so it reads empty until it runs.
+            self._update_modified_time()
         # Another database has its own tables of other generations to account for,
         # as in ``attach_databases``.
         self._stale_tables_checked = False
