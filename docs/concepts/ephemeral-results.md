@@ -68,10 +68,21 @@ blueprint, and a job made from the blueprint keeps it.
 ## Where the results go
 
 The job holds ephemeral results in its **ephemeral database**, an `InMemoryArrowDatabase` it
-makes itself as soon as one of its steps is ephemeral:
+makes itself when it is compiled with an ephemeral step. A job compiles when its
+`with job:` block ends, so the database is there right after it; a job made with
+`auto_compile=False` has none (`job.ephemeral_database` is `None`) until `job.compile()`:
 
 ```python
 print(type(job.ephemeral_database).__name__)
+# InMemoryArrowDatabase
+
+manual = PipelineJob(name="traces", database=InMemoryArrowDatabase(), auto_compile=False)
+with manual:
+    smooth.pod(traces, label="smoothed", ephemeral=True)
+print(manual.ephemeral_database)
+# None
+manual.compile()
+print(type(manual.ephemeral_database).__name__)
 # InMemoryArrowDatabase
 ```
 
@@ -146,8 +157,11 @@ paths are the same with and without it, so marking a step ephemeral (or no longe
 moves no stored row. The one exception is the saved document itself, which holds the flag: a
 job [published to a repository](pipeline-job.md#publishing-jobs-to-a-repository) with only the
 flag changed is a new version, with the same job hash. It is saved with the job (every function node in a saved file says `"ephemeral": true` or
-`false`), and a loaded job keeps it. A saved function node without the flag is refused on load:
-save the job again with this version of Orcapod.
+`false`), and a loaded job keeps it. A saved function node without the flag (a file saved by
+an earlier version) is refused on load, with a message naming the node. To migrate such a
+file, record the job again with this version of Orcapod and save it, or add
+`"ephemeral": false` (or `true` for a step that must stay ephemeral) to each function node
+in the saved file, load it, and save it again.
 
 ## Mistakes it refuses
 
@@ -161,6 +175,10 @@ Each is refused when the step is recorded or the job is built, never in the midd
 | Bound a function proxy of an ephemeral step, directly or through other proxies, to a function with its own result database | `ValueError` at compile or before the run reads anything |
 | Recorded one step twice, once ephemeral and once not | `ValueError` |
 | `job.set_ephemeral_database(None)` with an ephemeral step | `ValueError` |
+
+Bind a function proxy before you run the job. The check follows the binding chain as it is
+when the compile or the run starts; changing a binding (or anything else in the pipeline)
+while a run is in progress is unsupported, and what that run then does is undefined.
 
 For a walk through on the workshop data see the short tutorial
 [Ephemeral results](../tutorial/ephemeral-results.md).

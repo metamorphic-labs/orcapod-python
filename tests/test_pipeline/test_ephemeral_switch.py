@@ -62,7 +62,7 @@ def total(shifted: int) -> int:
     return shifted + 100
 
 
-def _source() -> DictSource:
+def _source(source_id: str = "rows") -> DictSource:
     """Two tag columns and two data columns."""
     return DictSource(
         data=[
@@ -72,7 +72,7 @@ def _source() -> DictSource:
         ],
         tag_columns=["unit", "trial"],
         tag_only_columns=True,
-        source_id="rows",
+        source_id=source_id,
     )
 
 
@@ -1235,18 +1235,22 @@ def test_a_refused_ephemeral_recording_leaves_the_proxy_free(orchestrator: str) 
 def test_two_ephemeral_proxy_steps_in_either_order(
     orchestrator: str, order: str
 ) -> None:
-    """With two ephemeral steps, only the one whose chain owns a database is named,
-    whichever is recorded first; nothing is written."""
+    """With two ephemeral steps (two nodes, over two sources), only the one whose
+    chain owns a database is named, whichever is recorded first; nothing is
+    written."""
     plain, plain_function = _unbound_proxy()
     chained, chained_function = _unbound_proxy()
     plain.bind(plain_function)
     database = InMemoryArrowDatabase()
     job = PipelineJob(name="ephemeral_switch", database=database)
-    steps = [("plain", plain), ("chained", chained)]
+    steps = [("plain", plain, "rows"), ("chained", chained, "other_rows")]
     with job:
-        source = _source()
-        for label, proxy in steps if order == "plain_first" else steps[::-1]:
-            _proxy_pod(proxy)(source, label=label, ephemeral=True)
+        for label, proxy, source_id in steps if order == "plain_first" else steps[::-1]:
+            _proxy_pod(proxy)(_source(source_id), label=label, ephemeral=True)
+    plain_node, chained_node = job.nodes["plain"], job.nodes["chained"]
+    assert isinstance(plain_node, FunctionJobNode)
+    assert isinstance(chained_node, FunctionJobNode)
+    assert plain_node is not chained_node
     owned = InMemoryArrowDatabase()
     chained.bind(_cached(chained_function, owned))
     with pytest.raises(ValueError, match=OWN_DATABASE_REFUSAL) as refused:
