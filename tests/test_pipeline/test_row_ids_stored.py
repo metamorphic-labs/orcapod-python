@@ -47,6 +47,7 @@ from orcapod.databases import (
 )
 from orcapod.errors import EphemeralResultMissingError
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
+from orcapod.protocols.core_protocols import DataProtocol, TagProtocol
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.semantic_types import UniversalTypeConverter
 from orcapod.side_effects import SideEffectPod
@@ -114,7 +115,7 @@ def _reset() -> None:
     invocation_hashes.clear()
 
 
-def _source(arrangement: str) -> ArrowTableSource:
+def _source(arrangement: str, *, tag_only_columns: bool = True) -> ArrowTableSource:
     """The three rows as a source named ``rows``, laid out as ``arrangement`` says."""
     tags, data = ARRANGEMENTS[arrangement]
     names = [*tags, *data]
@@ -122,7 +123,7 @@ def _source(arrangement: str) -> ArrowTableSource:
     return ArrowTableSource(
         pa.Table.from_arrays([COLUMNS[n] for n in names], schema=schema),
         tag_columns=list(tags),
-        tag_only_columns=True,
+        tag_only_columns=tag_only_columns,
         source_id="rows",
     )
 
@@ -823,6 +824,114 @@ def _through_channels(
         return await outgoing.reader.collect()
 
     return asyncio.run(run())
+
+
+@function_pod(output_keys="score")
+def score(subject: str, session: int, y: int, v: int) -> str:
+    """Use both of the upstream pod's fall-through columns."""
+    calls["score"] += 1
+    return f"{subject}/{session}: {y + v}"
+
+
+@ARRANGEMENT
+@pytest.mark.parametrize(
+    "path", ["sync", "async_row", "channel", "sync_batch", "channel_batch"]
+)
+def test_a_fall_through_placeholder_finds_the_stored_downstream_result(
+    arrangement: str, path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The record keeps the emitted row's hash and the stored function result's ID."""
+    database = InMemoryArrowDatabase()
+    source = _source(arrangement, tag_only_columns=False)
+
+    def session(
+        ephemeral: InMemoryArrowDatabase,
+    ) -> tuple[FunctionJobNode, FunctionJobNode]:
+        """A fall-through producer and a consumer that takes all its columns."""
+        job = PipelineJob(name="fall_through_hash", database=database)
+        with job:
+            # Use process so the consumer itself has no fall-through columns to restore.
+            score.pod.process(inc.pod(source, label="producer"), label="consumer")
+        job.set_ephemeral_database(ephemeral)
+        producer, consumer = job.nodes["producer"], job.nodes["consumer"]
+        assert isinstance(producer, FunctionJobNode)
+        assert isinstance(consumer, FunctionJobNode)
+        producer.node_config = NodeConfig(is_result_ephemeral=True)
+        return producer, consumer
+
+    def execute(
+        node: FunctionJobNode, rows: list[tuple[TagProtocol, DataProtocol]]
+    ) -> list[tuple[TagProtocol, DataProtocol]]:
+        """Drive the same execution path in both sessions."""
+
+        async def run() -> list[tuple[TagProtocol, DataProtocol | None]]:
+            """Invoke the async row entry point serially."""
+            return [
+                await node._async_process_data_internal(tag, row)  # pyright: ignore[reportPrivateUsage]  # the path under test
+                for tag, row in rows
+            ]
+
+        if path in {"channel", "channel_batch"}:
+            return cast(
+                list[tuple[TagProtocol, DataProtocol]],
+                _through_channels(node, list(rows), error_policy="fail_fast"),
+            )
+        if path == "async_row":
+            outputs = asyncio.run(run())
+        else:
+            outputs = [node.execute_data(tag, row) for tag, row in rows]
+
+        results: list[tuple[TagProtocol, DataProtocol]] = []
+        for tag, row in outputs:
+            assert row is not None
+            results.append((tag, row))
+        return results
+
+    ephemeral = InMemoryArrowDatabase()
+    producer, consumer = session(ephemeral)
+    inputs = list(source.iter_data())
+    if path in {"sync_batch", "channel_batch"}:
+        # Exercise deferred hashing with the same synthetic scalar rows.
+        monkeypatch.setattr(producer, "_outputs_fetch", lambda: True)
+    if path == "sync_batch":
+        emitted = list(producer.execute(source, error_policy="fail_fast").iter_data())
+    else:
+        emitted = execute(producer, inputs)
+    initial_results = execute(consumer, emitted)
+    assert sorted(cast(str, row["score"]) for _, row in initial_results) == [
+        "m1/1: 112",
+        "m1/2: 222",
+        "m2/1: 332",
+    ]
+    database.flush()
+    ephemeral.flush()
+    assert calls == Counter(f=3, score=3)
+
+    later_producer, later_consumer = session(InMemoryArrowDatabase())
+    ids = [later_producer.compute_instance_id(tag, data) for tag, data in inputs]
+    placeholders = list(later_producer.get_cached_results(ids).values())
+    assert len(placeholders) == len(emitted) == 3
+    assert all(isinstance(row, EmptyData) for _, row in placeholders)
+    reused = execute(later_consumer, placeholders)
+    assert sorted(cast(str, row["score"]) for _, row in reused) == sorted(
+        cast(str, row["score"]) for _, row in initial_results
+    )
+    assert calls == Counter(f=3, score=3)
+
+    stored = _table(database, "inc", "pdb_v2")
+    hashes_by_result_id = dict(
+        zip(
+            stored[constants.DATA_RECORD_ID].to_pylist(),
+            stored[constants.OUTPUT_DATA_HASH_COL].to_pylist(),
+            strict=True,
+        )
+    )
+    assert hashes_by_result_id == {
+        row.datagram_uuid.bytes: row.content_hash().to_prefixed_digest()
+        for _, row in emitted
+    }
+    assert hashes_by_result_id.keys() == set(_table(ephemeral, "inc")[KEY].to_pylist())
+    assert stored[f"{constants.META_PREFIX}computed"].to_pylist() == [True] * 3
 
 
 @ARRANGEMENT

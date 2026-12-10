@@ -96,6 +96,9 @@ QUICK_FUNCTIONS = {
             "test_s3_flush_and_read",
         }
     ),
+    "tests/test_pipeline/test_row_ids_stored.py": frozenset(
+        {"test_a_fall_through_placeholder_finds_the_stored_downstream_result"}
+    ),
 }
 
 # Only these high-cardinality functions are sampled after collection. Each tuple
