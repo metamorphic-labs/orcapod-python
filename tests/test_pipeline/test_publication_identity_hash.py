@@ -669,3 +669,29 @@ def test_a_store_that_cannot_list_its_tables_still_serves_reads(
     warned = [r for r in caplog.records if "another layout" in r.getMessage()]
     assert len(warned) == 1
     assert "listing denied" in warned[0].getMessage()
+
+
+class _OtherCustomJoin(Join):
+    """A second user's operator with the same inputs and arguments."""
+
+
+def test_two_custom_operators_are_told_apart_without_a_node_hash() -> None:
+    """Only the node hash is missing: content and pipeline hash name the operator."""
+
+    def build(operator: type[Join]) -> Callable[[], object]:
+        def inner() -> None:
+            left, right = _joined_rows("left", "x"), _joined_rows("right", "y")
+            _ = add.pod(operator()(left, right, label="joined"), label="total")
+
+        return inner
+
+    first, second = _job(build(_CustomJoin)), _job(build(_OtherCustomJoin))
+    for label in ("joined", "total"):
+        for job in (first, second):
+            with pytest.raises(ValueError, match="custom operator"):
+                _ = job.nodes[label].node_hash()
+        assert first.nodes[label].pipeline_hash() != second.nodes[label].pipeline_hash()
+    repository = PipelineRepository(InMemoryArrowDatabase())
+    published = [repository.publish(job) for job in (first, second)]
+    assert published[0].job_hash != published[1].job_hash
+    assert [entry.version for entry in published] == [1, 2]
