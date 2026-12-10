@@ -2603,8 +2603,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             direct_slots = self._saved_direct_source_slots
             invocation_labels = self._saved_operator_invocation_labels
         else:
-            direct_slots = set()
             invocation_labels = {}
+            # Slots an import marked as direct captures have no recorded stream.
+            direct_slots = set(self._saved_direct_source_slots)
             for key, node in self._persistent_node_map.items():
                 capture_key = self._capture_key(key)
                 if isinstance(node, SourceJobNode):
@@ -2781,6 +2782,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         staged._nodes = self._nodes.copy()
         staged._capture_leaves = self._capture_leaves.copy()
         staged._unresolved_sources = self._unresolved_sources.copy()
+        staged._saved_direct_source_slots = self._saved_direct_source_slots.copy()
         if self._has_uncompiled_invocations:
             # Compiling the pending steps keeps every compiled node as it is, with
             # its attached databases and held run: an import never rebuilds or
@@ -2831,6 +2833,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             if isinstance(node, SourceJobNode) and node.bound_source is not None
         }
         self._unresolved_sources = staged._unresolved_sources
+        self._saved_direct_source_slots = staged._saved_direct_source_slots
         for key, node in self._persistent_node_map.items():
             if isinstance(node, SourceJobNode) and node.bound_source is not None:
                 self._sources_as_captured.setdefault(key, node.bound_source)
@@ -3110,6 +3113,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 self._capture_leaves[target_key] = [
                     self._describe_capture_leaf(declaration, target_key)
                 ]
+                if node.name in template._saved_direct_source_slots:
+                    # The template captured this source directly: the merged job
+                    # keeps the marker, so a later import naming the source under
+                    # another slot is refused as for an ordinary load (ITL-1559).
+                    self._saved_direct_source_slots.add(node.name)
                 if node.name in template._unresolved_sources:
                     self._unresolved_sources[node.name] = template._unresolved_sources[
                         node.name

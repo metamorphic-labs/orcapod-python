@@ -1031,3 +1031,42 @@ def test_template_shared_source_id_is_refused_for_its_schema_not_its_recipe(
 
     assert "metadata cannot be saved" not in str(raised.value)
     assert job.nodes == retained
+
+
+def _direct_capture_template(tmp_path: Path, source: CSVSource) -> Path:
+    job = PipelineJob("direct", database=InMemoryArrowDatabase())
+    with job:
+        _ = SelectDataColumns("x")(source, label="direct")
+    path = tmp_path / "direct-template.json"
+    job.save(path)
+    return path
+
+
+def test_imported_direct_capture_keeps_refusing_a_named_slot_over_it(
+    tmp_path: Path,
+) -> None:
+    """A direct capture imported from a template stays a direct capture in the
+    recipient, before and after a save and reload: a later import naming the same
+    source under another slot is refused, as for an ordinary load (ITL-1559;
+    Codex final check on PR 733)."""
+    source = _csv(tmp_path / "shared.csv", "shared", 3)
+    direct = _direct_capture_template(tmp_path, source)
+    alias = _named_template(tmp_path, source, name="alias")
+    database = InMemoryArrowDatabase()
+    recipient = PipelineJob("recipient", database=database)
+    _ = recipient.add_from_template(direct)
+    before = recipient.nodes
+
+    with pytest.raises(ValueError, match="(?s)alias.*shared.*ITL-1559.*named slot"):
+        _ = recipient.add_from_template(alias)
+    assert recipient.nodes == before
+
+    recipient.save(tmp_path / "recipient.json")
+    saved = json.loads((tmp_path / "recipient.json").read_text())
+    assert saved["recording"]["direct_source_slots"] == ["shared"]
+    reloaded = PipelineJob.load(tmp_path / "recipient.json", database=database)
+    reloaded_before = reloaded.nodes
+
+    with pytest.raises(ValueError, match="(?s)alias.*shared.*ITL-1559.*named slot"):
+        _ = reloaded.add_from_template(alias)
+    assert reloaded.nodes == reloaded_before
