@@ -3385,8 +3385,16 @@ class DeltaTableDatabase:
         ):
             self._require_matching_nested_id_type(record_path, storage_type)
 
-        # Step 2: Deduplicate within input table (keep last occurrence)
-        deduplicated_table = self._deduplicate_within_table(records)
+        # Step 2: Deduplicate within the input, keeping the last occurrence of
+        # each ID as it will be queued. Do not cast the payload before filtering.
+        record_key = self._get_record_key(record_path)
+        comparison_ids = records[self.RECORD_ID_COLUMN]
+        if schema_handling == "coerce" and records.num_rows > 1:
+            storage_ids = self._id_storage(records)
+            coerced_ids = self._ids_as_pending(record_key, storage_ids, schema_handling)
+            if coerced_ids is not storage_ids:
+                comparison_ids = coerced_ids
+        deduplicated_table = self._deduplicate_within_table(records, comparison_ids)
 
         durable: set[bytes] = set()
         # Step 3: Handle conflicts based on skip_duplicates setting
@@ -3394,7 +3402,7 @@ class DeltaTableDatabase:
             # A read failure here propagates as it is: it fails the run whatever
             # the error policy.
             filtered_table, durable = self._filter_existing_records(
-                record_path, deduplicated_table
+                record_path, deduplicated_table, schema_handling
             )
             if filtered_table.num_rows == 0:
                 report_records(
@@ -3405,7 +3413,7 @@ class DeltaTableDatabase:
                 logger.debug("All records were duplicates, nothing to insert")
                 return None
         else:
-            self._check_all_conflicts(record_path, deduplicated_table)
+            self._check_all_conflicts(record_path, deduplicated_table, schema_handling)
             filtered_table = deduplicated_table
 
         # Against the rows queued, on the rows that remain once duplicates are
@@ -3444,7 +3452,6 @@ class DeltaTableDatabase:
 
         # Step 7: Add to pending batch (no overwrite logic needed)
         added = self._add_to_pending_batch(record_path, schema_compatible_table)
-        record_key = self._get_record_key(record_path)
         self._pending_commits.record_receipts(record_key, added)
         report_records(
             record_key,
@@ -3462,7 +3469,9 @@ class DeltaTableDatabase:
         elif self._should_auto_flush(record_path):
             self.flush_batch(record_path)
 
-    def _deduplicate_within_table(self, table: pa.Table) -> pa.Table:
+    def _deduplicate_within_table(
+        self, table: pa.Table, comparison_ids: pa.ChunkedArray[Any]
+    ) -> pa.Table:
         # TODO: consider erroring out if duplicates are found
         """Remove duplicates within the input table, keeping the last occurrence."""
         if table.num_rows <= 1:
@@ -3472,7 +3481,10 @@ class DeltaTableDatabase:
         indices = pa.array(range(table.num_rows))
 
         # Add row index column temporarily
-        table_with_indices = table.add_column(0, self.ROW_INDEX_COLUMN, indices)
+        table_with_indices = pa.Table.from_arrays(
+            [indices, comparison_ids],
+            names=[self.ROW_INDEX_COLUMN, self.RECORD_ID_COLUMN],
+        )
 
         # Group by RECORD_ID_COLUMN and get the maximum row index for each group
         # This gives us the last occurrence of each ID
@@ -3489,25 +3501,28 @@ class DeltaTableDatabase:
         return table.filter(mask)
 
     def _filter_existing_records(
-        self, record_path: tuple[str, ...], table: pa.Table
+        self, record_path: tuple[str, ...], table: pa.Table, schema_handling: str
     ) -> tuple[pa.Table, set[bytes]]:
         """Filter out records that already exist (for skip_duplicates=True)."""
         ids = self._id_storage(table)
-        id_keys = self._pending_id_keys(table, ids)
-        input_ids = set(id_keys)
         stored_layout_ids = self._stored_layout_ids(table, ids)
-        stored_layout_keys = (
-            id_keys if stored_layout_ids is ids else self._id_keys(stored_layout_ids)
-        )
-        stored_layout_key_set = (
-            input_ids if stored_layout_ids is ids else set(stored_layout_keys)
-        )
+        stored_layout_keys = self._id_keys(stored_layout_ids)
+        stored_layout_key_set = set(stored_layout_keys)
         record_key = self._get_record_key(record_path)
 
         # Get IDs that already exist in pending batch or Delta table
-        existing_in_pending = input_ids.intersection(
-            self._pending_record_ids[record_key]
-        )
+        queued_ids = self._pending_record_ids.get(record_key)
+        pending_keys: Sequence[Hashable] = ()
+        existing_in_pending: set[Hashable] = set()
+        if queued_ids:
+            comparison_ids = self._ids_as_pending(record_key, ids, schema_handling)
+            pending_keys = (
+                stored_layout_keys
+                if comparison_ids is stored_layout_ids
+                and not self._needs_exact_temporal_keys(ids.type)
+                else self._pending_id_keys(comparison_ids)
+            )
+            existing_in_pending = queued_ids.intersection(pending_keys)
         existing_in_delta = stored_layout_key_set.intersection(
             self._stored_ids(record_path)
         )
@@ -3557,17 +3572,22 @@ class DeltaTableDatabase:
             return table, durable  # No duplicates found
 
         # Filter out existing records
-        if stored_layout_ids is not ids or pa.types.is_nested(ids.type):
-            mask = pa.array(
-                [
-                    pending_key not in existing_in_pending
-                    and stored_key not in existing_in_delta
-                    for pending_key, stored_key in zip(
-                        id_keys, stored_layout_keys, strict=True
+        if (
+            stored_layout_ids is not ids
+            or pa.types.is_nested(ids.type)
+            or (existing_in_pending and pending_keys is not stored_layout_keys)
+        ):
+            if existing_in_pending:
+                keep = [
+                    stored_key not in existing_in_delta
+                    and pending_key not in existing_in_pending
+                    for stored_key, pending_key in zip(
+                        stored_layout_keys, pending_keys, strict=True
                     )
-                ],
-                type=pa.bool_(),
-            )
+                ]
+            else:
+                keep = [key not in existing_in_delta for key in stored_layout_keys]
+            mask = pa.array(keep, type=pa.bool_())
         elif isinstance(
             table.schema.field(self.RECORD_ID_COLUMN).type, pa.BaseExtensionType
         ) or any(isinstance(key, _ArrowIdKey) for key in all_existing):
@@ -3660,18 +3680,22 @@ class DeltaTableDatabase:
             return
 
     def _check_all_conflicts(
-        self, record_path: tuple[str, ...], table: pa.Table
+        self, record_path: tuple[str, ...], table: pa.Table, schema_handling: str
     ) -> None:
         """Check for conflicts with both pending batch and Delta table."""
         ids = self._id_storage(table)
-        input_ids = set(self._pending_id_keys(table, ids))
         record_key = self._get_record_key(record_path)
-        pending_conflicts = input_ids.intersection(
-            self._pending_record_ids.get(record_key, ())
-        )
+        queued_ids = self._pending_record_ids.get(record_key)
+        pending_conflicts: set[Hashable] = set()
+        comparison_ids = ids
+        if queued_ids:
+            comparison_ids = self._ids_as_pending(record_key, ids, schema_handling)
+            pending_conflicts = queued_ids.intersection(
+                self._pending_id_keys(comparison_ids)
+            )
         if pending_conflicts and self._has_primitive_extension_id(table):
             pending_ids = self._id_storage(self._pending_batches[record_key])
-            matches = self._match_primitive_ids(ids, pending_ids, set())
+            matches = self._match_primitive_ids(comparison_ids, pending_ids, set())
             if matches is not None and not pc.any(matches).as_py():
                 pending_conflicts.clear()
         if pending_conflicts:
@@ -3689,9 +3713,7 @@ class DeltaTableDatabase:
         if not stored_ids:
             return
         stored_layout_ids = self._stored_layout_ids(table, ids)
-        if stored_layout_ids is not ids:
-            input_ids = set(self._id_keys(stored_layout_ids))
-        delta_conflicts = input_ids.intersection(stored_ids)
+        delta_conflicts = stored_ids.intersection(self._id_keys(stored_layout_ids))
         if delta_conflicts and self._has_primitive_extension_id(table):
             matches = self._match_primitive_ids(ids, None, delta_conflicts)
             if matches is not None and not pc.any(matches).as_py():
@@ -3807,7 +3829,7 @@ class DeltaTableDatabase:
             if index is not None and index.table is pending_batch:
                 index.append(table, grown)
 
-        pending_ids = set(self._pending_id_keys(table, self._id_storage(table)))
+        pending_ids = set(self._pending_id_keys(self._id_storage(table)))
         self._pending_record_ids[record_key].update(pending_ids)
         return cast("set[bytes]", pending_ids)
 
@@ -4920,19 +4942,42 @@ class DeltaTableDatabase:
             return ids
         return cls._id_storage(to_delta_layout(table.select([field.name])))
 
-    @classmethod
-    def _pending_id_keys(
-        cls, table: pa.Table, ids: pa.ChunkedArray[Any]
-    ) -> Sequence[Hashable]:
-        """Keep the full precision of plain temporal IDs while they are pending."""
-        id_type = table.schema.field(cls.RECORD_ID_COLUMN).type
-        if pa.types.is_date64(id_type) or (
+    def _ids_as_pending(
+        self, record_key: str, ids: pa.ChunkedArray[Any], schema_handling: str
+    ) -> pa.ChunkedArray[Any]:
+        """Compare against the pending batch in the type a coercing add will use."""
+        if schema_handling != "coerce":
+            return ids
+        pending = self._pending_batches.get(record_key)
+        if pending is None:
+            return ids
+        held_type = self._id_storage_type(
+            pending.schema.field(self.RECORD_ID_COLUMN).type
+        )
+        if ids.type.equals(held_type):
+            return ids
+        try:
+            return ids.cast(held_type)
+        except pa.ArrowException as error:
+            raise ValueError(f"Cannot coerce schema: {error}") from error
+
+    @staticmethod
+    def _needs_exact_temporal_keys(id_type: pa.DataType) -> bool:
+        """Whether Python date or time objects lose some of the Arrow ticks."""
+        return pa.types.is_date64(id_type) or (
             isinstance(id_type, pa.Time64Type) and id_type.unit == "ns"
-        ):
-            # Python date and time discard sub-day and sub-microsecond ticks.
-            scalars = cast("Iterator[pa.Scalar[Any]]", iter(ids))
+        )
+
+    @classmethod
+    def _pending_id_keys(cls, ids: pa.ChunkedArray[Any]) -> Sequence[Hashable]:
+        """Index pending IDs without losing sub-day or sub-microsecond ticks."""
+        if cls._needs_exact_temporal_keys(ids.type):
+            # Keep the Arrow type as part of the key so a raw integer is not
+            # mistaken for a temporal ID when no coercion is requested.
+            kind = str(ids.type)
             return [
-                _ArrowIdKey(scalar) if scalar.is_valid else None for scalar in scalars
+                (kind, tick) if tick is not None else None
+                for tick in ids.cast(pa.int64()).to_pylist()
             ]
         return cls._id_keys(ids)
 

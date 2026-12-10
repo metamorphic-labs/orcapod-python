@@ -310,6 +310,74 @@ def test_delta_pending_temporal_ids_keep_distinct_ticks(
 
 
 @pytest.mark.parametrize(
+    ("first_id", "second_id"),
+    [
+        (pa.array([86_400_000], type=pa.date64()), pa.array([1], type=pa.date32())),
+        (pa.array([1_000], type=pa.time64("ns")), pa.array([1], type=pa.time64("us"))),
+        (
+            pa.array([86_400_000], type=pa.date64()),
+            pa.array([86_400_000], type=pa.date64()).dictionary_encode(),
+        ),
+    ],
+    ids=["date-width", "time-unit", "dictionary-date"],
+)
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("skip_duplicates", [False, True])
+def test_delta_pending_ids_are_compared_after_coercion(
+    tmp_path: Path,
+    first_id: "pa.Array[Any]",
+    second_id: "pa.Array[Any]",
+    reverse: bool,
+    skip_duplicates: bool,
+) -> None:
+    """Two inputs coercing to the same pending ID leave only the first row."""
+    if reverse:
+        first_id, second_id = second_id, first_id
+    db = DeltaTableDatabase(tmp_path)
+    first = pa.table({"id": first_id, "value": ["first"]})
+    second = pa.table({"id": second_id, "value": ["repeat"]})
+    db.add_records(PATH, first)
+    if skip_duplicates:
+        db.add_records(PATH, second, skip_duplicates=True, schema_handling="coerce")
+    else:
+        with pytest.raises(ValueError, match="already exist.*pending"):
+            db.add_records(PATH, second, schema_handling="coerce")
+    pending = db.get_all_records(PATH)
+    assert pending is not None and pending["value"].to_pylist() == ["first"]
+    db.flush()
+    reopened = DeltaTableDatabase(tmp_path)
+    # Project the payload so this also works for a table created with a
+    # dictionary-encoded date64 ID, which Delta reads as native date32.
+    committed = reopened.get_records_with_column_value(
+        PATH, {"value": "first"}, columns=["value"], committed_only=True
+    )
+    assert committed is not None and committed["value"].to_pylist() == ["first"]
+    assert (
+        reopened.get_records_with_column_value(
+            PATH, {"value": "repeat"}, columns=["value"], committed_only=True
+        )
+        is None
+    )
+
+
+def test_delta_ids_within_one_add_are_deduplicated_after_coercion(
+    tmp_path: Path,
+) -> None:
+    """Coercing one input batch still keeps the last occurrence of an ID."""
+    db = DeltaTableDatabase(tmp_path)
+    db.add_records(PATH, pa.table({"id": [False], "value": ["first"]}))
+    db.add_records(
+        PATH,
+        pa.table({"id": [1, 2], "value": ["repeat", "last"]}),
+        schema_handling="coerce",
+        flush=True,
+    )
+    reopened = DeltaTableDatabase(tmp_path).get_all_records(PATH)
+    assert reopened is not None
+    assert sorted(cast(list[str], reopened["value"].to_pylist())) == ["first", "last"]
+
+
+@pytest.mark.parametrize(
     ("committed", "incoming", "message"),
     [
         (1, pa.array([1], type=pa.timestamp("ns")), "input type timestamp"),
