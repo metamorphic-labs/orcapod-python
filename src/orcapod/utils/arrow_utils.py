@@ -8,6 +8,7 @@ from typing import Any, TYPE_CHECKING, cast
 from uuid import uuid4
 
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, SourceInfoValue
@@ -387,6 +388,89 @@ def shared_arrow_type(
     ):
         return normalized_left
     return None
+
+
+def null_under_non_nullable(
+    array: pa.Array[Any],  # pyright: ignore[reportExplicitAny]  # any column
+    kind: pa.DataType,
+    path: str = "",
+) -> str | None:
+    """Where a nested field ``kind`` declares not nullable holds a null, or ``None``.
+
+    Judged on the values the array carries: a struct child under a null struct row,
+    and the items of a null list, are not values. Struct children, list items (of
+    every list kind), map keys and map items are followed to any depth.
+
+    Args:
+        array: An Arrow array with its declared nullability.
+        kind: Its declared type (the column's type, with its nested flags).
+        path: The path of ``array`` inside the column, for the answer.
+
+    Returns:
+        The path of the first such field (``.a``, ``[]``, ``{key}``, ``{}``), or
+        ``None``.
+    """
+    if isinstance(kind, pa.StructType):
+        children = cast("pa.StructArray", array).flatten()  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        valid = pc.is_valid(array)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        for position in range(kind.num_fields):
+            field = kind.field(position)
+            child = children[position]  # pyright: ignore[reportUnknownVariableType]
+            where = f"{path}.{field.name}"
+            if (
+                not field.nullable
+                and pc.any(  # pyright: ignore[reportUnknownMemberType]
+                    pc.and_(pc.is_null(child), valid)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+                ).as_py()
+            ):
+                return where
+            # A child under a null row reads as null in ``flatten``: keep only the
+            # rows where the struct is valid before looking deeper.
+            if inner := null_under_non_nullable(child.filter(valid), field.type, where):  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+                return inner
+        return None
+    if isinstance(kind, pa.MapType):
+        item = kind.item_field
+        keys, values = _map_entries(cast("pa.MapArray[Any, Any]", array))  # pyright: ignore[reportExplicitAny]  # any map
+        # A key is never null; what it holds may be (a struct key's children).
+        if inner := null_under_non_nullable(keys, kind.key_type, f"{path}{{key}}"):
+            return inner
+        where = f"{path}{{}}"
+        if not item.nullable and values.null_count:
+            return where
+        return null_under_non_nullable(values, item.type, where)
+    if isinstance(kind, (pa.ListType, pa.LargeListType, pa.FixedSizeListType)):
+        item = kind.value_field
+        values = pc.list_flatten(array)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+        where = f"{path}[]"
+        if not item.nullable and values.null_count:  # pyright: ignore[reportUnknownMemberType]
+            return where
+        return null_under_non_nullable(values, item.type, where)  # pyright: ignore[reportUnknownArgumentType]
+    return None
+
+
+def _map_entries(array: pa.MapArray) -> tuple[pa.Array[Any], pa.Array[Any]]:  # pyright: ignore[reportExplicitAny, reportMissingTypeArgument]  # any map
+    """The keys and the items of ``array``'s maps: of its valid rows, in its slice.
+
+    Read from the map's offsets, never by casting the entries (a cast refuses the
+    very nulls under a non-nullable field that are looked for).
+
+    Args:
+        array: A map column, possibly a slice.
+
+    Returns:
+        The keys and the items of the entries of the rows that are not null.
+    """
+    offsets = array.offsets.to_numpy(zero_copy_only=False)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    valid = array.is_valid().to_numpy(zero_copy_only=False)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    indices = [
+        position
+        for row, ok in enumerate(valid)  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]
+        if ok
+        for position in range(int(offsets[row]), int(offsets[row + 1]))  # pyright: ignore[reportUnknownArgumentType]
+    ]
+    taken = pa.array(indices, pa.int64())
+    return array.keys.take(taken), array.items.take(taken)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
 
 
 def nested_nullability_differences(

@@ -136,7 +136,6 @@ class ArrowTableSource(RootSource):
 
         self._stream = result.stream
         self._schema_hash = result.schema_hash
-        self._table_hash = result.table_hash
         self._tag_columns = result.tag_columns
         self._tag_only_columns = tuple(
             c for c in result.tag_columns if c not in result.data_tags
