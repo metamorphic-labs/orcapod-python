@@ -14,6 +14,7 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import enum
+import itertools
 import types
 import typing
 from collections.abc import Mapping
@@ -25,6 +26,104 @@ from orcapod.logical_types.user_class_logical_type import UserClassLogicalType
 
 if typing.TYPE_CHECKING:
     from orcapod.logical_types.protocols import TypeConverterProtocol
+
+
+ELEMENT_CHECK_LIMIT = 10
+"""The most elements of a returned flat list that the output check walks one by one.
+
+The output check is a convenience and must stay cheap (developer decisions
+ITL-2132-OUTPUT-CHECK-LIMIT and ITL-2132-NARROW). One case only takes a fast path: a
+returned value that is itself an exact ``list`` (``type(value) is list``) with more
+than this many elements, declared ``list[T]`` (optionally ``| None``) where ``T`` is an
+exact builtin scalar type (``_FAST_PATH_SCALAR_TYPES``, optionally ``| None``) or a
+``Literal`` of builtin members (``_LITERAL_SCREEN_CLASS_IDS``, optionally ``| None``).
+Its elements are screened at C speed by their exact classes (and, for a ``Literal``,
+their values) instead of walked. When an element does not pass, or anything else
+fails, the full check runs as before ITL-2132, so the error and hint are those of a
+short list. Every other value (a nested list, a dict, a set, a tuple, a subclass, a
+user class, a logical type, a tensor, any other ``Literal``) takes the full check,
+unchanged. Widening the fast path is ITL-2181.
+"""
+
+_FAST_PATH_SCALAR_TYPES: frozenset[type] = frozenset({bool, int, float, str, bytes})
+"""Exact element classes the fast path screens, compared by identity (``id``)."""
+
+# The exact classes of ``Literal`` members the ``Literal`` screen accepts: builtin
+# immutable types whose hash and equality run no user code. A ``Literal`` with any
+# other member (an enum member, a subclass of one of these) takes the full check.
+# Floats are left out: a ``Literal`` cannot name one.
+_LITERAL_SCREEN_CLASS_IDS: frozenset[int] = frozenset(
+    map(id, (str, int, bool, bytes, type(None)))
+)
+
+
+def _without_none(declared: object) -> tuple[object, bool] | None:
+    """Split ``T`` or ``T | None`` into ``(T, accepts None)``; ``None`` for other unions."""
+    if typing.get_origin(declared) in (typing.Union, types.UnionType):
+        args = typing.get_args(declared)
+        non_none = [a for a in args if a is not type(None)]
+        if len(non_none) != 1 or len(non_none) == len(args):
+            return None
+        return non_none[0], True
+    return declared, False
+
+
+def _flat_list_passes(value: object, declared: object) -> bool:
+    """Return whether a returned flat list needs no element walk (the fast path).
+
+    True only for an exact ``list`` of more than ``ELEMENT_CHECK_LIMIT`` elements,
+    declared ``list[T]`` (optionally ``| None``), whose elements all pass the screen:
+    for an exact builtin scalar ``T`` (optionally ``| None``), each element's class is
+    exactly one accepted (compared by identity, so no element is hashed and a
+    metaclass's equality is never consulted; ``True`` is not an ``int`` here, and is
+    walked); for a ``Literal`` of builtin members (optionally ``| None``), each
+    element's class, then its ``(class, value)`` pair, is a member's, in one pass that
+    stops at the first miss, so an element of another class is never hashed. False
+    for everything else, and when any exception is raised: the full check then runs.
+    """
+    try:
+        if type(value) is not list:
+            return False
+        outer = _without_none(declared)
+        if outer is None or typing.get_origin(outer[0]) is not list:
+            return False
+        args = typing.get_args(outer[0])
+        if len(args) != 1:
+            return False
+        elements = typing.cast("list[object]", value)
+        if len(elements) <= ELEMENT_CHECK_LIMIT:
+            return False
+        inner = _without_none(args[0])
+        if inner is None:
+            return False
+        element_type, optional = inner
+        if typing.get_origin(element_type) is typing.Literal:
+            members = typing.get_args(element_type)
+            if not all(id(type(m)) in _LITERAL_SCREEN_CLASS_IDS for m in members):
+                return False
+            pairs_accepted: set[object] = {(id(type(m)), m) for m in members}
+            if optional:
+                pairs_accepted.add((id(type(None)), None))
+            # One pass: each element's class id, then its (class id, value) pair. A
+            # class id is checked before the pair is hashed, and ``all`` stops at the
+            # first miss, so an element of another class is never hashed. Class ids
+            # are ints and pairs tuples, so the two never match each other.
+            accepted_steps = pairs_accepted | {
+                pair[0]
+                for pair in typing.cast("set[tuple[int, object]]", pairs_accepted)
+            }
+            class_ids = map(id, map(type, elements))
+            pairs = zip(map(id, map(type, elements)), elements, strict=True)
+            steps = itertools.chain.from_iterable(zip(class_ids, pairs, strict=True))
+            return all(map(accepted_steps.__contains__, steps))
+        if not any(element_type is cls for cls in _FAST_PATH_SCALAR_TYPES):
+            return False
+        accepted = (
+            {id(element_type), id(type(None))} if optional else {id(element_type)}
+        )
+        return set(map(id, map(type, elements))) <= accepted
+    except Exception:  # Any failure: the full check reports the element.
+        return False
 
 
 class Treatment(enum.Enum):
@@ -327,7 +426,14 @@ class _Checker:
 def check_conformance(
     value: object, declared: object, converter: TypeConverterProtocol
 ) -> Nonconformance | None:
-    """Check one returned value using its declared type and active logical-type rules."""
+    """Check one returned value using its declared type and active logical-type rules.
+
+    A large flat list of builtin scalars is screened instead of walked
+    (``_flat_list_passes``, ``ELEMENT_CHECK_LIMIT``); every other value, and a list
+    whose screen fails, gets the full check.
+    """
+    if _flat_list_passes(value, declared):
+        return None
     return _Checker(converter).check(value, declared)
 
 

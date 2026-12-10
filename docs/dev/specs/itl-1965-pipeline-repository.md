@@ -216,6 +216,11 @@ saved bindings and node identities still match. Changes confined to the omitted
 run fields, runtime-only state outside the file, or the repository's timestamp
 leave the version alone.
 
+> Superseded by ITL-2168: the publication's `job_hash` is `pipeline_identity_v1`, built from
+> the identity chains of the job's compiled nodes, a stored `document_hash`
+> (`pipeline_document_v1`) decides whether publishing appends a version, and the table
+> layout is `prdb_v2`. The paragraph below describes the original design.
+
 The algorithm declares `PIPELINE_JSON_HASH_LABEL = "pipeline_json_v1"`
 in `orcapod.pipeline.repository`, beside `_publication_hash`. Its digest is
 SHA-256 of the canonical UTF-8 JSON bytes of the document defined above. Store

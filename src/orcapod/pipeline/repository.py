@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections.abc import Mapping, Set
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -13,12 +14,25 @@ from typing import TYPE_CHECKING, Any, Literal, cast, overload
 import pyarrow as pa
 
 from orcapod.contexts import get_default_context_key
-from orcapod.contexts.stored import keep_rows_of_data_context, with_data_context
+from orcapod.contexts.stored import (
+    account_for_stale_tables,
+    find_stale_tables,
+    keep_rows_of_data_context,
+    with_data_context,
+)
 from orcapod.databases._pending_commits import PendingCommit, observe_records
-from orcapod.errors import SpiralDBWritePermissionError
+from orcapod.core.identity_chains import noting_undefined_identity
+from orcapod.databases.spiraldb_keyed.identity import SpiralTableCollisionError
+from orcapod.errors import (
+    OrcapodDatabaseError,
+    SpiralDBWritePermissionError,
+    UnboundSourceError,
+)
 from orcapod.hashing.labelled_hash import canonical_json
+from orcapod.core.nodes.source_node import SourceNodeBase
 from orcapod.pipeline.graph import saved_slot_name
 from orcapod.pipeline.job import PipelineJob
+from orcapod.pipeline.serialization import saved_source_identifiers
 from orcapod.pipeline.source_only_job import SourceOnlyPipelineJob
 from orcapod.protocols.database_protocols import PublisherIdentityProtocol
 from orcapod.system_constants import PIPELINE_REPOSITORY_SCHEMA_VERSION, constants
@@ -28,12 +42,15 @@ if TYPE_CHECKING:
     from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 
 
+logger = logging.getLogger(__name__)
+
 _TABLE_PATH = ("_pipeline_repository", PIPELINE_REPOSITORY_SCHEMA_VERSION)
 _RECORD_ID = "__record_id"
 _NAME = "pipeline_name"
 _VERSION = "version"
 _PUBLISHED_AT = "published_at"
 _JOB_HASH = "job_hash"
+_DOCUMENT_HASH = "document_hash"
 _FUNCTION_NODES = "function_nodes"
 _AUTHOR = "author"
 _DESCRIPTION = "description"
@@ -43,6 +60,7 @@ _METADATA_COLUMNS = (
     _VERSION,
     _PUBLISHED_AT,
     _JOB_HASH,
+    _DOCUMENT_HASH,
     _FUNCTION_NODES,
     _AUTHOR,
     _DESCRIPTION,
@@ -54,6 +72,7 @@ _PUBLICATION_SCHEMA = pa.schema(
         pa.field(_VERSION, pa.int64(), nullable=False),
         pa.field(_PUBLISHED_AT, pa.large_string(), nullable=False),
         pa.field(_JOB_HASH, pa.large_string(), nullable=False),
+        pa.field(_DOCUMENT_HASH, pa.large_string(), nullable=False),
         pa.field(_FUNCTION_NODES, pa.large_string(), nullable=False),
         pa.field(_AUTHOR, pa.large_string()),
         pa.field(_DESCRIPTION, pa.large_string()),
@@ -61,7 +80,8 @@ _PUBLICATION_SCHEMA = pa.schema(
     ]
 )
 
-PIPELINE_JSON_HASH_LABEL = "pipeline_json_v1"
+PIPELINE_IDENTITY_HASH_LABEL = "pipeline_identity_v1"
+PIPELINE_DOCUMENT_HASH_LABEL = "pipeline_document_v1"
 
 
 def _source_slots(document: dict[str, Any]) -> tuple[str, ...]:
@@ -75,9 +95,134 @@ def _source_slots(document: dict[str, Any]) -> tuple[str, ...]:
     )
 
 
-def _publication_hash(document: dict[str, Any]) -> ContentHash:
-    """Hash the saved document's graph, bindings and bound node identities."""
-    snapshot = document.copy()
+def _source_content(job: PipelineJob, node: SourceNodeBase) -> str | None:
+    """Return the content hash of the source bound to a source node, as text.
+
+    A live binding answers for itself. A slot that a loaded job could not
+    rebuild answers with the content hash its saved binding records, so a
+    loaded job hashes as the job that was saved. Null for a slot that is not
+    bound: never bound, or unbound (which discards the saved binding).
+    """
+    bound = getattr(node, "bound_source", None)
+    if bound is not None:
+        try:
+            return bound.content_hash().to_string()
+        except UnboundSourceError:
+            return None
+    saved = job._unresolved_sources.get(node.name)
+    if saved is None:
+        return None
+    hashes = [
+        value
+        for kind, value in saved_source_identifiers(saved)
+        if kind == "content_hash"
+    ]
+    return hashes[0] if hashes else None
+
+
+def _warn_layouts_unchecked(reason: str) -> None:
+    """Warn that the repository could not look for tables of another layout."""
+    logger.warning(
+        "Could not check the pipeline repository for tables of another "
+        "layout (%s); reading the current layout only.",
+        reason,
+    )
+
+
+def _defined_node_hash(node: Any) -> str | None:
+    """Return a node's node hash, or null where identity leaves it undefined.
+
+    A custom operator, and every node below it, has no node hash (ITL-1848);
+    its slot names still enter through the source nodes above it. Any other
+    ``ValueError`` is raised, as `compiled_graph_key` does.
+    """
+    with noting_undefined_identity() as undefined:
+        try:
+            return node.node_hash().to_string()
+        except ValueError:
+            if not undefined:
+                raise
+    return None
+
+
+def _publication_hash(job: PipelineJob) -> ContentHash:
+    """Hash the identity chains of every compiled node of the job, in no order.
+
+    Each node enters as `[content, pipeline hash, node hash]`, as labelled
+    text, and the nodes are sorted.
+
+    - For a source node the content is the content hash of its bound source;
+      for a slot a loaded job could not rebuild, the one its saved binding
+      records; null for a slot that is not bound (never bound, or unbound).
+    - For any other node the content is null when a source node above it has
+      null content, and otherwise the node's content hash.
+    - The node hash is null where identity leaves it undefined (a custom
+      operator and the nodes below it).
+
+    Every node enters, not only the leaves (developer, ITL-2168): a node fed
+    by an unbound slot has no content hash, and the bound nodes above it must
+    still contribute theirs. When every slot is bound this is partly redundant
+    through the Merkle chains. Node labels, the pipeline name, the
+    publication's description and author, database bindings and run state do
+    not enter.
+    """
+    compiled = job._persistent_node_map
+    parents: dict[str, list[str]] = {}
+    for upstream, downstream in job._graph_edges:
+        parents.setdefault(downstream, []).append(upstream)
+    sources = {
+        key: _source_content(job, node)
+        for key, node in compiled.items()
+        if isinstance(node, SourceNodeBase)
+    }
+
+    def fed_by_an_unbound_slot(key: str) -> bool:
+        seen: set[str] = set()
+        pending = list(parents.get(key, ()))
+        while pending:
+            upstream = pending.pop()
+            if upstream in seen:
+                continue
+            seen.add(upstream)
+            if upstream in sources and sources[upstream] is None:
+                return True
+            pending.extend(parents.get(upstream, ()))
+        return False
+
+    nodes: list[list[str | None]] = []
+    for key, node in compiled.items():
+        content: str | None
+        if key in sources:
+            content = sources[key]
+        elif fed_by_an_unbound_slot(key):
+            content = None
+        else:
+            try:
+                content = node.content_hash().to_string()
+            except UnboundSourceError:
+                content = None
+        nodes.append(
+            [content, node.pipeline_hash().to_string(), _defined_node_hash(node)]
+        )
+    nodes.sort(key=lambda entry: json.dumps(entry))
+    return ContentHash(
+        method=PIPELINE_IDENTITY_HASH_LABEL,
+        digest=hashlib.sha256(canonical_json(nodes)).digest(),
+    )
+
+
+def _document_hash(saved_text: str) -> ContentHash:
+    """Hash the saved document in the form publications are compared in.
+
+    The comparable document is the saved job without the Orcapod package
+    versions (``orcapod_version`` of the job and of its blueprint), without the
+    run's ``run_id``, ``status``, ``unbound_sources`` and ``expected_rows``
+    (advisory row counts), and with the blueprint edges sorted. Everything else
+    stays: the graph and node labels, the database bindings, the source
+    bindings and the nodes' job content hashes. It is stored with each
+    publication, so deciding whether to append a version reads metadata only.
+    """
+    snapshot = json.loads(saved_text)
     snapshot.pop("orcapod_version", None)
     blueprint = dict(snapshot["pipeline"])
     blueprint.pop("orcapod_version", None)
@@ -87,9 +232,18 @@ def _publication_hash(document: dict[str, Any]) -> ContentHash:
         run.pop(field, None)
     snapshot.update(pipeline=blueprint, run=run)
     return ContentHash(
-        method=PIPELINE_JSON_HASH_LABEL,
+        method=PIPELINE_DOCUMENT_HASH_LABEL,
         digest=hashlib.sha256(canonical_json(snapshot)).digest(),
     )
+
+
+# A publication is told apart by its name, job hash and document hash.
+_RetryKey = tuple[tuple[str, ...], str, str]
+
+
+def _committed(row: dict[str, object]) -> tuple[str, str]:
+    """Return a stored row's job hash and document hash."""
+    return cast(str, row[_JOB_HASH]), cast(str, row[_DOCUMENT_HASH])
 
 
 def _name_tuple(name: object) -> tuple[str, ...]:
@@ -115,7 +269,11 @@ class PipelinePublication:
         name: The publication's repository name components.
         version: The publication number for this name, starting at 1.
         published_at: The publication time in UTC.
-        job_hash: The labelled whole-job hash.
+        job_hash: The labelled identity hash of the job's compiled nodes
+            (`pipeline_identity_v1`): what the job computes from which sources.
+            Node labels and database bindings do not enter it; they are in the
+            saved document, compared through its document hash. The author and
+            description are publication metadata and enter neither hash.
         function_nodes: Sorted labels of the saved function nodes.
         source_slots: Sorted names of the saved input source slots.
         author: The supplied author or authenticated identity, if available.
@@ -178,18 +336,44 @@ class PipelineRepository:
         """Open a repository relative to the supplied database view."""
         self._database: ArrowDatabaseProtocol = database
         self._context_key: str = get_default_context_key()
-        self._retries: dict[
-            tuple[tuple[str, ...], str], tuple[PipelinePublication, str]
-        ] = {}
+        # Candidates are keyed by name, job hash and document hash.
+        self._retries: dict[_RetryKey, tuple[PipelinePublication, str]] = {}
         # A refused restage can need verification while the accepted candidate
         # remains eligible for another attempt.
-        self._refused_versions: dict[tuple[tuple[str, ...], str], int] = {}
+        self._refused_versions: dict[_RetryKey, int] = {}
+        self._old_layouts_reported: bool = False
 
     def _record_id(self, name: tuple[str, ...], version: int) -> bytes:
         """Encode a unique key across data contexts, names and versions."""
         return json.dumps(
             (self._context_key, name, version), separators=(",", ":")
         ).encode("utf-8")
+
+    def _report_old_layouts(self) -> None:
+        """Report, once, repository tables of another layout found by name.
+
+        Every read of the repository table (metadata or one publication) calls
+        this first, so any first access reports a table of another layout.
+        """
+        if self._old_layouts_reported:
+            return
+        self._old_layouts_reported = True
+        try:
+            found = find_stale_tables(self._database, name_path=_TABLE_PATH[:-1])
+        except (OrcapodDatabaseError, SpiralTableCollisionError) as exc:
+            # The report is advisory: a store that cannot list the neighbours
+            # of this repository's table, or holds a neighbour it refuses (a
+            # SpiralDB table whose record names another path), still serves
+            # reads. The requested table's own identity is checked when it is
+            # read, as before.
+            _warn_layouts_unchecked(str(exc))
+            return
+        if found.unlisted:
+            # A store that cannot list at all (TableListingNotSupportedError).
+            _warn_layouts_unchecked(found.unlisted[0].reason)
+        account_for_stale_tables(
+            found, delivers_side_effects=False, current_context=self._context_key
+        )
 
     def _publications(
         self,
@@ -198,6 +382,7 @@ class PipelineRepository:
         include_saved_job: bool = False,
     ) -> list[dict[str, object]]:
         """Read publication metadata in the current data context."""
+        self._report_old_layouts()
         filters = {constants.DATA_CONTEXT_COL: self._context_key}
         if name is not None:
             filters[_NAME] = json.dumps(name, separators=(",", ":"))
@@ -223,8 +408,10 @@ class PipelineRepository:
     ) -> PipelinePublication:
         """Publish a saved snapshot and return its publication.
 
-        Identical job content to the latest publication returns that publication
-        and preserves its version, timestamp, author and description.
+        A saved document identical to the latest publication's returns that
+        publication and preserves its version, timestamp, author and
+        description. The job hash is the job's identity alone, so a new version
+        can share it with an earlier one when only the saved document differs.
 
         Args:
             job: The compiled job to publish.
@@ -246,10 +433,11 @@ class PipelineRepository:
             raise ValueError("Publishing requires a database that stores records.")
         saved_text = job._saved_text()
         document = json.loads(saved_text)
-        job_hash = _publication_hash(document).to_string()
+        job_hash = _publication_hash(job).to_string()
+        document_hash = _document_hash(saved_text).to_string()
         latest = self._latest(name, for_publish=True)
-        retry_key = (name, job_hash)
-        if latest is not None and latest[_JOB_HASH] == job_hash:
+        retry_key = (name, job_hash, document_hash)
+        if latest is not None and _committed(latest) == (job_hash, document_hash):
             _ = self._retries.pop(retry_key, None)
             _ = self._refused_versions.pop(retry_key, None)
             return _publication_from_row(latest, source_slots=_source_slots(document))
@@ -263,9 +451,9 @@ class PipelineRepository:
             rows = self._publication_rows(name, attempted_version)
             if rows is not None and rows.num_rows:
                 row = rows.to_pylist()[0]
-                committed_hash = cast(str, row[_JOB_HASH])
-                self._retire_refused_retries(name, {attempted_version: committed_hash})
-                if committed_hash == job_hash:
+                committed = _committed(row)
+                self._retire_refused_retries(name, {attempted_version: committed})
+                if committed == (job_hash, document_hash):
                     _ = self._retries.pop(retry_key, None)
                     _ = self._refused_versions.pop(retry_key, None)
                     return _publication_from_row(row)
@@ -302,7 +490,8 @@ class PipelineRepository:
     ) -> PipelinePublication:
         """Stage one candidate and resolve its outcome from committed storage."""
         record_id = self._record_id(publication.name, publication.version)
-        retry_key = (publication.name, publication.job_hash)
+        document_hash = _document_hash(saved_text).to_string()
+        retry_key = (publication.name, publication.job_hash, document_hash)
         row = pa.Table.from_pylist(
             [
                 {
@@ -313,6 +502,7 @@ class PipelineRepository:
                         timespec="microseconds"
                     ),
                     _JOB_HASH: publication.job_hash,
+                    _DOCUMENT_HASH: document_hash,
                     _FUNCTION_NODES: json.dumps(
                         publication.function_nodes, separators=(",", ":")
                     ),
@@ -381,14 +571,16 @@ class PipelineRepository:
                 raise write_error from read_error
             raise
         row = rows.to_pylist()[0] if rows is not None and rows.num_rows else None
-        matches = row is not None and row[_JOB_HASH] == publication.job_hash
+        committed = None if row is None else _committed(row)
+        matches = committed == (publication.job_hash, document_hash)
         location = f"Pipeline {publication.name!r} at version {publication.version}"
         if row is None:
             if write_error is not None:
                 raise write_error
             raise RuntimeError(f"{location} is missing after publication.")
         self._retire_refused_retries(
-            publication.name, {publication.version: cast(str, row[_JOB_HASH])}
+            publication.name,
+            {publication.version: cast(tuple[str, str], committed)},
         )
         if accepted or matches:
             _ = self._retries.pop(retry_key, None)
@@ -400,22 +592,24 @@ class PipelineRepository:
         return _publication_from_row(row)
 
     def _retire_refused_retries(
-        self, name: tuple[str, ...], committed_hashes: Mapping[int, str]
+        self,
+        name: tuple[str, ...],
+        committed: Mapping[int, tuple[str, str]],
     ) -> None:
-        """Discard verification entries disproved by committed version hashes."""
+        """Discard verification entries disproved by committed versions.
+
+        A committed version is given by its job hash and document hash.
+        """
         obsolete = [
-            (retry_name, retry_hash)
-            for (retry_name, retry_hash), version in list(
-                self._refused_versions.items()
-            )
-            if retry_name == name
-            and version in committed_hashes
-            and retry_hash != committed_hashes[version]
+            key
+            for key, version in list(self._refused_versions.items())
+            if key[0] == name and version in committed and committed[version] != key[1:]
         ]
         for key in obsolete:
             _ = self._refused_versions.pop(key, None)
 
     def _publication_rows(self, name: tuple[str, ...], version: int) -> pa.Table | None:
+        self._report_old_layouts()
         rows = self._database.get_record_by_id(
             _TABLE_PATH, self._record_id(name, version), committed_only=True
         )
@@ -478,10 +672,7 @@ class PipelineRepository:
         if for_publish and self._refused_versions:
             self._retire_refused_retries(
                 name,
-                {
-                    cast(int, row[_VERSION]): cast(str, row[_JOB_HASH])
-                    for row in publications
-                },
+                {cast(int, row[_VERSION]): _committed(row) for row in publications},
             )
         return max(publications, key=lambda row: cast(int, row[_VERSION]), default=None)
 

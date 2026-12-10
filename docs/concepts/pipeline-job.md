@@ -843,34 +843,69 @@ print(rows["subject_id"].to_pylist())
 The repository name defaults to the job's pipeline name. Supply `name` to
 publish the same saved job under another name. The loaded job keeps its
 original pipeline name. Publish a changed job under the same repository name
-to create the next version. If the job matches the latest publication's
-whole-job hash, `publish` returns that publication with its original metadata.
+to create the next version. If the job's saved document matches the latest
+publication's, `publish` returns that publication with its original metadata.
+Each publication stores a document hash (`pipeline_document_v1`) beside its job
+hash, so this comparison reads no saved job. The document hash covers the saved
+job except the Orcapod package versions, the run's `run_id`, `status`,
+`unbound_sources` and `expected_rows`, and the order of the blueprint edges.
+The repository's table layout is `prdb_v2`. The first read of a repository
+reports a table of an earlier layout (`prdb_v1`, written by a release
+candidate) and never reads it: publish those jobs again, and note that their
+versions start again at 1. A database that cannot list its tables gives a
+warning instead, and the read goes on.
 Use `list_versions(name)` for the history and `load(name, ver=...)` for a
 specific version. Omitting `ver` loads the latest version.
-Publishing hashes the job's recorded bindings and node identities, including
-its database locations. A change confined to the run ID, status, unbound-source
-list, or advisory row counts keeps the same version. Changes to input rows that
-leave the saved job's identities unchanged also keep the same version.
+A change confined to the run ID, status, unbound-source list, or advisory row
+counts keeps the same version. Changes to input rows that leave the saved job's
+identities unchanged also keep the same version. Any other change to the saved
+document, such as a node label or a database binding, creates a new version.
+
+A publication's job hash (`pipeline_identity_v1`) says what the pipeline
+computes from which sources. The database bindings (the job database and the
+result database) are not part of it: they are compared for deduplication,
+through the document hash, so publishing the same pipeline with other database
+bindings creates a new version with the same job hash. The job hash is built
+from the identity chains of every compiled node of the job: each node's content
+hash, pipeline hash and node hash, in no order. A source node enters with the
+content hash of its bound source; when a loaded job cannot rebuild a source
+(such as an in-memory one), its saved binding's content hash stands in, so the
+loaded job keeps the job hash it was saved with. A slot that is not bound
+(never bound, or unbound by setting the slot's `bound_source` to `None`, which
+discards its saved binding) enters with no content hash, and so does every node
+it feeds: they enter with their pipeline hash and, where it is defined, their
+node hash only. The bound nodes above such a node still enter with theirs, so binding another source to a bound
+slot changes the job hash even when the pipeline's last step reads an unbound
+slot. A node with no defined node hash (a custom operator, and every node below
+it) enters its node hash as null. Its pipeline hash is still defined and names
+the operator, and so is its content hash unless an unbound slot feeds it (then
+null, as above), so two jobs that differ only in their custom operator still
+get different job hashes; the null leaves out only that node's slot-name chain,
+which the source nodes above it enter. Node labels, the
+pipeline name, the description, the author, database bindings and run state do
+not enter it, so two versions that differ only in a label or a database binding
+share one job hash. Any change to a node's
+content, pipeline or node identity changes it.
 
 `list_pipelines(prefix=("measurements",))` matches whole leading name components.
 A string such as `"bmi"` is equivalent to the one-component tuple `("bmi",)`.
 Listings include the source slot names, function node labels, version, UTC publication
-time, `pipeline_json_v1` job hash, author, and optional description. Set `author`
+time, `pipeline_identity_v1` job hash, author, and optional description. Set `author`
 explicitly or let it default to the PostgreSQL session user or authenticated SpiralDB principal.
 When the backend cannot report an identity, the default is `None`.
 
 Publish to each repository name from one writer at a time. If two writers
 choose the same version, `publish` checks the committed row whether the
-duplicate is detected during the add or at commit. A matching job hash
-returns the stored publication with its original metadata, including when
-the saved run IDs differ. A different job hash raises
+duplicate is detected during the add or at commit. A matching job hash and
+document hash return the stored publication with its original metadata,
+including when the saved run IDs differ. Anything else raises
 `PipelinePublicationConflictError`. The losing writer can publish again
 against the current version.
 If a flush fails before committing, retry the same publication on the same
 repository instance to reuse its original saved text and publication metadata.
 If readback fails and a newer job has a different hash, the retry can
-still return the originally attempted version if its committed job hash
-matches. When the add is refused and readback fails, the repository keeps
+still return the originally attempted version if its committed job hash and
+document hash both match. When the add is refused and readback fails, the repository keeps
 the attempted version for verification. If the retry finds no matching
 publication, it uses an earlier accepted candidate if one exists. Otherwise,
 it publishes using the new call's saved state, author, description, and
