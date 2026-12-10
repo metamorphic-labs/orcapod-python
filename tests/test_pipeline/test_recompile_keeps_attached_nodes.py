@@ -10,8 +10,10 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
+import sys
 import weakref
 from pathlib import Path
+from types import FrameType
 from typing import Any
 from unittest import mock
 
@@ -1012,11 +1014,18 @@ def test_a_relabelled_node_keeps_the_slot_name_of_its_derived_source(
 # interrupted compile left it: its node map published, its edges not (or not
 # re-keyed), so every step had no inputs and job.run() crashed.
 
-# Where publishing stops: before the node graph and edges are built, and inside
-# the re-keying of the compiled maps, after the node map and before the edges.
+# Where publishing stops (ITL-2202): the compile builds everything first, then
+# publishes the key translation, the node map (by graph key), the label map, the
+# node graph, the step and slot lookups and the edges, in that order. Each stop
+# names the job attribute and the local value it is published from: publishing
+# stops at the first line after that attribute holds that value. A stop is found
+# by name, never by line number.
+PUBLISHED = "_publish_compiled_nodes"
 PUBLISH_STOPS = {
-    "before-edges": "orcapod.pipeline.base.CompiledDAG._from_checked",
-    "while-rekeying": "orcapod.pipeline.base.rekeyed_edges",
+    "after-labels": ("_nodes", None),
+    "after-node-graph": ("_node_graph", "node_dag"),
+    "after-upstreams": ("_upstreams", "upstreams"),
+    "after-edges": ("_graph_edges", "keyed_edges"),
 }
 COMPILE_NEEDED = "compile was interrupted.*Call job\\.compile\\(\\)"
 
@@ -1061,6 +1070,46 @@ def _job_with_pending_steps(database: InMemoryArrowDatabase) -> PipelineJob:
     return job
 
 
+def _published(frame: FrameType, stop: str) -> bool:
+    """Whether the publishing frame has published what ``stop`` names."""
+    attribute, local = PUBLISH_STOPS[stop]
+    job = frame.f_locals["self"]
+    if local is None:  # the label map, published as a new dict of the new nodes
+        node_map = frame.f_locals["node_map"]
+        held = getattr(job, attribute)
+        return set(map(id, held.values())) == set(map(id, node_map.values()))
+    return local in frame.f_locals and getattr(job, attribute) is frame.f_locals[local]
+
+
+def _compile_stopping(job: PipelineJob, stop_at: Any) -> bool:
+    """Compile ``job``, raising ``KeyboardInterrupt`` where ``stop_at`` says.
+
+    Args:
+        job: The job to compile.
+        stop_at: Called with the publishing frame at each of its lines; the
+            compile stops at the first line where it returns true.
+
+    Returns:
+        Whether the compile was stopped (false: it completed).
+    """
+
+    def trace(frame: FrameType, event: str, arg: Any) -> Any:
+        if frame.f_code.co_name != PUBLISHED:
+            return trace if event == "call" else None
+        if event == "line" and stop_at(frame):
+            raise KeyboardInterrupt
+        return trace
+
+    sys.settrace(trace)
+    try:
+        job.compile()
+    except KeyboardInterrupt:
+        return True
+    finally:
+        sys.settrace(None)
+    return False
+
+
 def _interrupt_publishing(job: PipelineJob, stop: str) -> None:
     """Compile ``job``, stopping with ``KeyboardInterrupt`` while it publishes.
 
@@ -1068,11 +1117,7 @@ def _interrupt_publishing(job: PipelineJob, stop: str) -> None:
         job: The job with pending steps.
         stop: A key of ``PUBLISH_STOPS``.
     """
-    with (
-        mock.patch(PUBLISH_STOPS[stop], side_effect=KeyboardInterrupt),
-        pytest.raises(KeyboardInterrupt),
-    ):
-        job.compile()
+    assert _compile_stopping(job, lambda frame: _published(frame, stop))
     assert "doubled" in job.nodes  # the node map was published
 
 
@@ -1154,7 +1199,7 @@ def test_a_compile_that_publishes_nothing_keeps_the_interrupted_compile() -> Non
     """A compile stopped before publishing does not finish an interrupted one."""
     database = InMemoryArrowDatabase()
     job = _job_with_pending_steps(database)
-    _interrupt_publishing(job, "before-edges")
+    _interrupt_publishing(job, "after-labels")
     job.bind(database=database)
     with (
         mock.patch.object(
@@ -1169,3 +1214,164 @@ def test_a_compile_that_publishes_nothing_keeps_the_interrupted_compile() -> Non
 
     job.compile()
     _runs_the_whole_graph(job, "sync")
+
+
+# ITL-2202, Codex review of #749: the compile published its node map keyed by
+# capture key and re-keyed it to graph keys afterwards, while a slot's binding was
+# looked up by graph key. A compile interrupted in between, then bind and compile,
+# rebuilt a rebound slot from its first source and computed from it, silently. The
+# compile now publishes every map by graph key, after the key translation.
+
+
+def _one_row(source_id: str, site: str, trial: int, x: int, y: int) -> ArrowTableSource:
+    """A one-row source shaped like ``_source()``, under ``source_id``."""
+    schema = pa.schema(
+        [
+            pa.field("site", pa.large_string(), nullable=False),
+            pa.field("trial", pa.int64(), nullable=False),
+            pa.field("x", pa.int64(), nullable=False),
+            pa.field("y", pa.int64(), nullable=False),
+        ]
+    )
+    table = pa.table(
+        {"site": [site], "trial": [trial], "x": [x], "y": [y]}, schema=schema
+    )
+    return ArrowTableSource(
+        table, tag_columns=["trial", "site"], tag_only_columns=True, source_id=source_id
+    )
+
+
+def _job_over_two_slots(database: InMemoryArrowDatabase) -> PipelineJob:
+    """A compiled job over the bound slots ``input`` and ``extra``, a step pending.
+
+    ``total`` reads ``input`` and ``product`` reads ``extra``; ``doubled`` over
+    ``total`` is recorded but not compiled.
+    """
+    job = PipelineJob("job", database, auto_compile=False)
+    with job:
+        total = counted_total.pod(_source(), label="total")
+        counted_product.pod(_one_row("extra", "z", 9, 5, 5), label="product")
+    job.compile()
+    with job:
+        counted_doubled.pod(total, label="doubled")
+    return job
+
+
+def _rebind_both(job: PipelineJob, order: str) -> dict[str, ArrowTableSource]:
+    """Bind both slots to new sources, one bind each, in ``order``."""
+    new = {
+        "input": _one_row("input", "c", 1, 100, 2),
+        "extra": _one_row("extra", "d", 2, 7, 3),
+    }
+    names = ["input", "extra"] if order == "input-first" else ["extra", "input"]
+    for name in names:
+        job.bind(sources={name: new[name]})
+    return new
+
+
+def _computes_from(job: PipelineJob, new: dict[str, ArrowTableSource]) -> None:
+    """Every step computed from the slots' new sources only."""
+    for name, source in new.items():
+        assert job.nodes[name].bound_source is source
+    assert job.nodes["doubled"].as_table().column("doubled").to_pylist() == [204]
+    assert job.nodes["product"].as_table().column("product").to_pylist() == [21]
+
+
+@pytest.mark.parametrize("runner", ["sync", "async", "run_async"])
+@pytest.mark.parametrize("order", ["input-first", "extra-first"])
+@pytest.mark.parametrize("rebound", ["before", "after"])
+@pytest.mark.parametrize("stop", sorted(PUBLISH_STOPS))
+def test_recovery_from_an_interrupted_compile_uses_the_current_bindings(
+    stop: str, rebound: str, order: str, runner: str
+) -> None:
+    """Bind and compile after an interrupted compile read each slot's new source.
+
+    Codex review of #749 (high): with ``input`` rebound before the interruption,
+    the recovery computed ``doubled`` as [10, 14, 18] from the first source instead
+    of [204]; with it rebound after, the same. Both slots, in both orders.
+    """
+    database = InMemoryArrowDatabase()
+    job = _job_over_two_slots(database)
+    new = _rebind_both(job, order) if rebound == "before" else {}
+    _interrupt_publishing(job, stop)
+    if rebound == "after":
+        new = _rebind_both(job, order)
+
+    job.bind(database=database)
+    job.compile()
+    _run(job, runner)
+    _computes_from(job, new)
+
+
+def _publishing_lines() -> int:
+    """How many lines a complete publication of ``_job_over_two_slots`` runs."""
+    lines = 0
+
+    def count(frame: FrameType) -> bool:
+        nonlocal lines
+        lines += 1
+        return False
+
+    assert not _compile_stopping(_job_over_two_slots(InMemoryArrowDatabase()), count)
+    return lines
+
+
+@pytest.mark.parametrize("rebound", ["before", "after"])
+def test_a_compile_interrupted_at_any_line_of_its_publication_recovers(
+    rebound: str,
+) -> None:
+    """Stopped at each line it publishes, bind and compile give the new values."""
+    total = _publishing_lines()
+    assert total > 20  # the sweep reaches past every publication
+    for stop_line in range(1, total + 1):
+        CALLS.clear()
+        database = InMemoryArrowDatabase()
+        job = _job_over_two_slots(database)
+        new = _rebind_both(job, "input-first") if rebound == "before" else {}
+        seen = 0
+
+        def at_line(frame: FrameType, target: int = stop_line) -> bool:
+            nonlocal seen
+            seen += 1
+            return seen == target
+
+        assert _compile_stopping(job, at_line), stop_line
+        if rebound == "after":
+            new = _rebind_both(job, "input-first")
+        job.bind(database=database)
+        job.compile()
+        job.run()
+        _computes_from(job, new)
+
+
+@pytest.mark.parametrize("runner", ["sync", "run_async"])
+@pytest.mark.parametrize("rebound", ["before", "after"])
+@pytest.mark.parametrize(
+    "stopped_in",
+    [
+        "orcapod.pipeline.base.CompiledDAG._from_checked",
+        "orcapod.pipeline.base.rekeyed_edges",
+    ],
+)
+def test_the_reviewed_interruptions_keep_a_rebound_slot(
+    stopped_in: str, rebound: str, runner: str
+) -> None:
+    """The two points the Codex review of #749 traced: building the node graph and
+    re-keying the edges. On 9fd6872 the first had published a capture-keyed node
+    map, and the recovery computed [10, 14, 18]; now both stop before publishing.
+    """
+    database = InMemoryArrowDatabase()
+    job = _job_over_two_slots(database)
+    new = _rebind_both(job, "extra-first") if rebound == "before" else {}
+    with (
+        mock.patch(stopped_in, side_effect=KeyboardInterrupt),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        job.compile()
+    if rebound == "after":
+        new = _rebind_both(job, "extra-first")
+
+    job.bind(database=database)
+    job.compile()
+    _run(job, runner)
+    _computes_from(job, new)
