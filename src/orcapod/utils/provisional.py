@@ -25,6 +25,8 @@ from orcapod.utils.warning_utils import outside_orcapod_stacklevel
 _lock = threading.RLock()
 _recorders: list[set[str]] = []
 _issued: set[str] = set()
+# Names whose warning is being issued; read and written under ``_lock`` only.
+_issuing: set[str] = set()
 
 
 def note_provisional_use(name: str) -> None:
@@ -87,10 +89,12 @@ def warn_provisional_use(
 
     With ``record_identity``, the use is noted every time (``note_provisional_use``).
     ``ProvisionalHashWarning`` is issued the first time ``name`` is used in the process.
-    ``name`` is recorded as issued before ``warnings.warn`` runs, so a use made by a
-    warning handler (``warnings.showwarning``) during that call does not warn again;
-    the record is taken back when ``warnings.warn`` raises, so under an error filter
-    every use raises. It is attributed to the first frame outside Orcapod, the code that
+    While ``warnings.warn`` runs, ``name`` is marked as being issued, under the lock:
+    a use made by a warning handler (``warnings.showwarning``) on the same thread
+    during that call does not warn again, while a use on another thread waits for the
+    call to end. ``name`` is recorded as issued only when ``warnings.warn`` returns, so
+    under an error filter every use raises, and a use waiting on another thread warns
+    when the first call raised. It is attributed to the first frame outside Orcapod, the code that
     used the feature.
 
     Args:
@@ -104,18 +108,20 @@ def warn_provisional_use(
     if name in _issued:
         return
     with _lock:
-        if name in _issued:
+        # Being issued is seen only under the lock, which the issuing thread holds:
+        # so only by a warning handler that uses the feature again on that thread
+        # (the lock is reentrant), which neither warns again nor recurses. Another
+        # thread waits for the lock and sees the outcome: issued, or not (it raised).
+        if name in _issued or name in _issuing:
             return
-        # Recorded first: a warning handler that uses the feature again on this thread
-        # (the lock is reentrant) finds it issued instead of warning, or recursing.
-        _issued.add(name)
+        _issuing.add(name)
         try:
             warnings.warn(
                 message, ProvisionalHashWarning, stacklevel=outside_orcapod_stacklevel()
             )
-        except BaseException:
-            _issued.discard(name)
-            raise
+            _issued.add(name)
+        finally:
+            _issuing.discard(name)
 
 
 def reset_provisional_use_warnings() -> None:

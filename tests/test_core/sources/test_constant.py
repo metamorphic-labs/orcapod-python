@@ -15,6 +15,9 @@ import threading
 import gc
 import logging
 import pathlib
+import subprocess
+import sys
+import textwrap
 import warnings
 import weakref
 from typing import Any
@@ -42,6 +45,7 @@ from orcapod.utils.schema_utils import ReservedColumnNameError
 from orcapod.utils.provisional import (
     recording_provisional_uses,
     reset_provisional_use_warnings,
+    warn_provisional_use,
 )
 
 pytestmark = pytest.mark.filterwarnings("ignore::orcapod.errors.ProvisionalHashWarning")
@@ -377,6 +381,112 @@ def test_a_warning_handler_building_a_constant_every_time_does_not_recurse() -> 
     assert len(held) == 1
     assert held[0] is outer
     assert Constant(x=773) is outer
+
+
+_CROSS_THREAD_HANDLER = textwrap.dedent("""
+    import threading
+    import warnings
+
+    from orcapod.core.operators import Batch
+    from orcapod.sources import Constant
+
+    warnings.simplefilter("always")
+    in_handler = threading.Event()
+    built: list[Constant] = []
+
+    def handler(message, category, *args, **kwargs):
+        if "Batch is provisional" not in str(message):
+            return
+        in_handler.set()
+        # Give the other thread time to enter Constant's construction (and, before
+        # the fix, take its interning lock) while this thread holds the
+        # provisional-warning helper's lock; then build a Constant here.
+        lock = Constant._shared_lock
+        for _ in range(200):
+            if not lock.acquire(blocking=False):
+                break
+            lock.release()
+            threading.Event().wait(0.005)
+        built.append(Constant(x=775))
+
+    warnings.showwarning = handler
+    first = threading.Thread(target=lambda: Batch(batch_size=2), daemon=True)
+    first.start()
+    assert in_handler.wait(10)
+    second = threading.Thread(target=lambda: built.append(Constant(x=775)), daemon=True)
+    second.start()
+    first.join(10)
+    second.join(10)
+    assert not first.is_alive() and not second.is_alive(), "deadlock"
+    assert len(built) == 2 and built[0] is built[1], built
+    assert Constant(x=775) is built[0]
+""")
+
+
+def test_a_warning_handler_on_another_thread_building_a_constant_does_not_deadlock() -> (
+    None
+):
+    # Review item on PR 753 (constant_source.py:178): Constant called the
+    # provisional-warning helper under its interning lock, and the helper runs
+    # warning handlers under its own lock; a handler for another provisional
+    # feature building a Constant while another thread built one took the two
+    # locks in opposite orders. In a fresh process, so a deadlock leaves no held
+    # lock behind; the timeout fails the test instead of hanging.
+    result = subprocess.run(
+        [sys.executable, "-c", _CROSS_THREAD_HANDLER],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_a_use_on_another_thread_warns_when_the_first_warning_raised() -> None:
+    # Review body item (trivial) on PR 753: the helper marked a name issued before
+    # warnings.warn ran, so a use on another thread returned while the first use's
+    # handler was still running, and was not warned when that handler raised.
+    reset_provisional_use_warnings()
+    calls: list[str] = []
+    other_done = threading.Event()
+    other_errors: list[BaseException] = []
+
+    def other_use() -> None:
+        try:
+            warn_provisional_use(
+                "ConcurrentFeature", "concurrent", record_identity=False
+            )
+        except BaseException as error:  # reported to the main thread
+            other_errors.append(error)
+        finally:
+            other_done.set()
+
+    other = threading.Thread(target=other_use, name="other", daemon=True)
+
+    def handler(message: Any, category: type, *args: Any, **kwargs: Any) -> None:
+        calls.append(threading.current_thread().name)
+        if len(calls) == 1:
+            # A use on another thread while this warning is being shown: it either
+            # returns at once (the defect) or waits for this call to end.
+            other.start()
+            _ = other_done.wait(0.5)
+            raise RuntimeError("handler failed")
+
+    original = warnings.showwarning
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        warnings.showwarning = handler
+        try:
+            with pytest.raises(RuntimeError, match="handler failed"):
+                warn_provisional_use(
+                    "ConcurrentFeature", "concurrent", record_identity=False
+                )
+            other.join(10)
+        finally:
+            warnings.showwarning = original
+    assert not other.is_alive()
+    assert other_errors == []
+    assert len(calls) == 2
+    assert calls[1] == "other"
 
 
 def test_an_error_filter_raises_on_every_use() -> None:

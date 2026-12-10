@@ -175,23 +175,28 @@ class Constant(RootSource):
             source_id,
             tuple((name, type(value).__name__, value) for name, value in checked),
         )
+        # The lock guards only the map: nothing under it calls the provisional-warning
+        # helper or any other code that can run application code (a warning handler),
+        # which could build a Constant on another thread while holding the helper's
+        # own lock, the opposite order. The source is built outside the lock and
+        # published under it; the first one published is the one object for the key.
         with cls._shared_lock:
             existing = cls._shared.get(key)
-            if existing is not None:
-                # A use, as a construction is: recorded every time; the warning
-                # stays once per process.
-                existing._note_provisional_identity_use()  # pyright: ignore[reportPrivateUsage]  # its own construction
-                return existing
+        if existing is None:
+            # Building warns (once per process) and can run a warning handler, which
+            # can build an equal Constant on this thread or another: whichever is
+            # published first is the one object, and this one is dropped.
             source = super().__new__(cls)
             source._build(checked, source_id)  # pyright: ignore[reportPrivateUsage]  # its own construction
-            # Building can run user code (a warning handler) on this thread, which
-            # can build an equal Constant through the reentrant lock: that one was
-            # published first, so it is the one object for the key.
-            existing = cls._shared.get(key)
-            if existing is not None:
-                return existing
-            cls._shared[key] = source
-            return source
+            with cls._shared_lock:
+                existing = cls._shared.get(key)
+                if existing is None:
+                    cls._shared[key] = source
+                    return source
+        # A use, as a construction is: recorded every time; the warning stays once per
+        # process. Recorded outside the lock, for the same reason.
+        existing._note_provisional_identity_use()  # pyright: ignore[reportPrivateUsage]  # its own construction
+        return existing
 
     def __copy__(self) -> Constant:
         """Return this Constant itself: it is immutable and shared."""

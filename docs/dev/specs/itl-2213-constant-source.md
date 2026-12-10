@@ -125,12 +125,15 @@ Constants with different values are different objects.
   and not refused: a name given equal to the default's text (`source_id="arrow_v1:<hex>"`)
   gives a second object with the same id; a job holding both refuses them as one hash
   with two objects, as for any source.
-- **Where**: in `Constant.__new__`, under a reentrant lock; `__init__` does nothing,
-  so the second call does not rebuild or re-check anything. Validation happens before
-  the lookup (the key needs checked values), so a refused value is refused on every call.
-  Building can run user code (a warning handler) on the same thread, which may build an
-  equal `Constant` through the reentrant lock; after building, the map is checked again
-  and an object published meanwhile is returned, so there is still one object. An equal
+- **Where**: in `Constant.__new__`; `__init__` does nothing, so the second call does
+  not rebuild or re-check anything. Validation happens before the lookup (the key needs
+  checked values), so a refused value is refused on every call. A lock guards the map
+  only: the source is built, and the provisional use warned or recorded, outside it,
+  because building can run user code (a warning handler) that may build a `Constant`,
+  on this thread or on another thread that holds the provisional-warning helper's lock
+  (calling that helper under the map's lock deadlocked, the opposite lock order). The
+  built source is published under the lock only if no equal one was published
+  meanwhile; otherwise the published one is returned, so there is still one object. An equal
   construction that returns the shared object records the provisional use, as a new one
   does (the warning stays once per process). `copy.copy` and `copy.deepcopy` return the
   object itself.
