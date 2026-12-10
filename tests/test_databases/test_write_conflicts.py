@@ -323,25 +323,32 @@ def test_delta_pending_temporal_ids_keep_distinct_ticks(
 )
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("skip_duplicates", [False, True])
-def test_delta_pending_ids_are_compared_after_coercion(
+@pytest.mark.parametrize("schema_handling", ["error", "merge", "coerce"])
+def test_delta_refuses_a_changed_pending_id_type(
     tmp_path: Path,
     first_id: "pa.Array[Any]",
     second_id: "pa.Array[Any]",
     reverse: bool,
     skip_duplicates: bool,
+    schema_handling: Literal["error", "merge", "coerce"],
 ) -> None:
-    """Two inputs coercing to the same pending ID leave only the first row."""
+    """A pending ID keeps the type of the batch that holds it."""
     if reverse:
         first_id, second_id = second_id, first_id
     db = DeltaTableDatabase(tmp_path)
     first = pa.table({"id": first_id, "value": ["first"]})
     second = pa.table({"id": second_id, "value": ["repeat"]})
     db.add_records(PATH, first)
-    if skip_duplicates:
-        db.add_records(PATH, second, skip_duplicates=True, schema_handling="coerce")
-    else:
-        with pytest.raises(ValueError, match="already exist.*pending"):
-            db.add_records(PATH, second, schema_handling="coerce")
+    with pytest.raises(
+        InputValidationError,
+        match=rf"__record_id.*{re.escape(str(second_id.type))}.*pending.*{re.escape(str(first_id.type))}",
+    ):
+        db.add_records(
+            PATH,
+            second,
+            skip_duplicates=skip_duplicates,
+            schema_handling=schema_handling,
+        )
     pending = db.get_all_records(PATH)
     assert pending is not None and pending["value"].to_pylist() == ["first"]
     db.flush()
@@ -360,28 +367,97 @@ def test_delta_pending_ids_are_compared_after_coercion(
     )
 
 
-def test_delta_ids_within_one_add_are_deduplicated_after_coercion(
-    tmp_path: Path,
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("skip_duplicates", [False, True])
+@pytest.mark.parametrize("id_kind", ["legacy-signed", "boolean"])
+def test_delta_refuses_a_changed_id_type_with_committed_and_pending_rows(
+    tmp_path: Path, reverse: bool, skip_duplicates: bool, id_kind: str
 ) -> None:
-    """Coercing one input batch still keeps the last occurrence of an ID."""
+    """ID type errors leave the committed and queued rows intact, in either order."""
     db = DeltaTableDatabase(tmp_path)
-    db.add_records(PATH, pa.table({"id": [False], "value": ["first"]}))
+    if id_kind == "legacy-signed":
+        stored_type, incoming_type = pa.int64(), pa.uint64()
+        committed, queued, incoming = -1, 2, [2**64 - 1, 3]
+    else:
+        stored_type, incoming_type = pa.bool_(), pa.int64()
+        committed, queued, incoming = True, False, [1, 2]
     db.add_records(
         PATH,
-        pa.table({"id": [1, 2], "value": ["repeat", "last"]}),
+        pa.table({"id": pa.array([committed], type=stored_type), "value": ["first"]}),
+        flush=True,
+    )
+    if id_kind == "legacy-signed":
+        with pytest.raises(InputValidationError, match="__record_id.*uint64.*int64"):
+            db.add_records(
+                PATH,
+                pa.table(
+                    {"id": pa.array([queued], type=incoming_type), "value": ["wrong"]}
+                ),
+                schema_handling="coerce",
+                skip_duplicates=skip_duplicates,
+            )
+    db.add_records(
+        PATH,
+        pa.table({"id": pa.array([queued], type=stored_type), "value": ["queued"]}),
+    )
+    if reverse:
+        incoming.reverse()
+    with pytest.raises(
+        InputValidationError,
+        match=rf"__record_id.*{re.escape(str(incoming_type))}.*{re.escape(str(stored_type))}",
+    ):
+        db.add_records(
+            PATH,
+            pa.table(
+                {
+                    "id": pa.array(incoming, type=incoming_type),
+                    "value": ["wrong", "wrong"],
+                }
+            ),
+            schema_handling="coerce",
+            skip_duplicates=skip_duplicates,
+            flush=True,
+        )
+    db.flush()
+    reopened = DeltaTableDatabase(tmp_path).get_all_records(PATH)
+    assert reopened is not None
+    assert sorted(cast(list[str], reopened["value"].to_pylist())) == ["first", "queued"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_delta_still_coerces_payload_with_equivalent_id_layouts(
+    tmp_path: Path, reverse: bool
+) -> None:
+    """Binary offset layouts are equivalent, and payload coercion still works."""
+    db = DeltaTableDatabase(tmp_path)
+    first_type, second_type = pa.binary(), pa.large_binary()
+    if reverse:
+        first_type, second_type = second_type, first_type
+    db.add_records(
+        PATH, pa.table({"id": pa.array([b"a"], type=first_type), "value": [1]})
+    )
+    db.add_records(
+        PATH,
+        pa.table(
+            {
+                "id": pa.array([b"b"], type=second_type),
+                "value": pa.array([2], pa.int32()),
+            }
+        ),
         schema_handling="coerce",
         flush=True,
     )
     reopened = DeltaTableDatabase(tmp_path).get_all_records(PATH)
     assert reopened is not None
-    assert sorted(cast(list[str], reopened["value"].to_pylist())) == ["first", "last"]
+    assert reopened["value"].type == pa.int64()
+    assert sorted(cast(list[int], reopened["value"].to_pylist())) == [1, 2]
 
 
 @pytest.mark.parametrize(
     ("committed", "incoming", "message"),
     [
-        (1, pa.array([1], type=pa.timestamp("ns")), "input type timestamp"),
-        (-1, pa.array([2**64 - 1], type=pa.uint64()), "values it cannot hold"),
+        (1, pa.array([1], type=pa.timestamp("ns")), "__record_id.*timestamp.*int64"),
+        (-1, pa.array([2**64 - 1], type=pa.uint64()), "__record_id.*uint64.*int64"),
     ],
     ids=["timestamp", "legacy-unsigned-overflow"],
 )
@@ -855,7 +931,9 @@ def test_delta_does_not_skip_a_different_nested_extension_id(
         writer = DeltaTableDatabase(tmp_path)
         writer.add_records(PATH, row(timestamp, 1000, "first"), flush=True)
         db = DeltaTableDatabase(tmp_path) if reopen else writer
-        with pytest.raises(InputValidationError, match="Record ID storage type"):
+        with pytest.raises(
+            InputValidationError, match="Record ID column.*stored table.*int64"
+        ):
             db.add_records(
                 PATH, row(integer, 1_000_000, "different"), skip_duplicates=True
             )

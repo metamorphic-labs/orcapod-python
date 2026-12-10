@@ -1243,11 +1243,7 @@ def _exact_refusal(
 
 
 def _append_refusal(
-    delta_table: deltalake.DeltaTable,
-    rows: pa.Table,
-    schema_evolution: bool,
-    *,
-    check_omitted_columns: bool = True,
+    delta_table: deltalake.DeltaTable, rows: pa.Table, schema_evolution: bool
 ) -> tuple[str, str] | None:
     """The first column of ``rows`` the stored table cannot take, and why (ITL-1334).
 
@@ -1272,8 +1268,6 @@ def _append_refusal(
         schema_evolution: Whether the database's MERGE evolves the stored schema:
             only then does a new column name enter it, so only then is a name
             differing only in case from a stored one refused.
-        check_omitted_columns: Whether ``rows`` contain the entire append.
-            Duplicate filtering validates only the projected ID column.
 
     Returns:
         ``(column, reason)``, or ``None`` when the rows can be appended.
@@ -1282,10 +1276,6 @@ def _append_refusal(
     if identity is not None:
         return identity
     held = _held_columns(delta_table)
-    if not check_omitted_columns:
-        held = {
-            field.name: held[field.name] for field in rows.schema if field.name in held
-        }
     # A table stored with such a column (before ITL-1375) takes no further commit.
     for name in held:
         reason = _unmergeable_name_reason(name)
@@ -3325,7 +3315,9 @@ class DeltaTableDatabase:
                 False. A key another writer commits after the add-time check is
                 skipped at commit in either mode.
             flush: Whether to flush immediately after the insert.
-            schema_handling: How to handle schema differences.
+            schema_handling: How to handle payload schema differences. The
+                record ID type must already match the table's type, allowing
+                large Arrow variants of the same type.
 
         Raises:
             ValueError: If the ID column is absent or when a strict add encounters
@@ -3377,24 +3369,31 @@ class DeltaTableDatabase:
         if identity is not None:
             raise InputValidationError(identity)
 
-        id_type = records.schema.field(self.RECORD_ID_COLUMN).type
-        storage_type = self._id_storage_type(id_type)
-        # Main also refuses cross-schema plain nested IDs in write-if-missing mode.
-        if pa.types.is_nested(storage_type) and (
-            not skip_duplicates or pa.types.is_nested(id_type)
-        ):
-            self._require_matching_nested_id_type(record_path, storage_type)
-
-        # Step 2: Deduplicate within the input, keeping the last occurrence of
-        # each ID as it will be queued. Do not cast the payload before filtering.
         record_key = self._get_record_key(record_path)
-        comparison_ids = records[self.RECORD_ID_COLUMN]
-        if schema_handling == "coerce" and records.num_rows > 1:
-            storage_ids = self._id_storage(records)
-            coerced_ids = self._ids_as_pending(record_key, storage_ids, schema_handling)
-            if coerced_ids is not storage_ids:
-                comparison_ids = coerced_ids
-        deduplicated_table = self._deduplicate_within_table(records, comparison_ids)
+        pending = self._pending_batches.get(record_key)
+        id_field = records.schema.field(self.RECORD_ID_COLUMN)
+        if pending is not None:
+            held_type = pending.schema.field(id_field.name).type
+            if not id_field.type.equals(held_type):
+                normalize = arrow_utils.normalize_to_large_types
+                if not normalize(id_field.type, keep_null=True).equals(
+                    normalize(held_type, keep_null=True)
+                ):
+                    raise InputValidationError(
+                        f"Record ID column {id_field.name!r} has type {id_field.type}, "
+                        f"but the pending batch stores {held_type}."
+                    )
+                # Only the Arrow offset layout differs. Keep the already queued
+                # layout without invoking payload schema handling for this ID.
+                records = records.set_column(
+                    records.schema.get_field_index(id_field.name),
+                    id_field.with_type(held_type),
+                    records[id_field.name].cast(held_type),
+                )
+        self._require_stored_id_type(record_path, id_field)
+
+        # Step 2: Deduplicate within the input, keeping the last occurrence.
+        deduplicated_table = self._deduplicate_within_table(records)
 
         durable: set[bytes] = set()
         # Step 3: Handle conflicts based on skip_duplicates setting
@@ -3402,7 +3401,7 @@ class DeltaTableDatabase:
             # A read failure here propagates as it is: it fails the run whatever
             # the error policy.
             filtered_table, durable = self._filter_existing_records(
-                record_path, deduplicated_table, schema_handling
+                record_path, deduplicated_table
             )
             if filtered_table.num_rows == 0:
                 report_records(
@@ -3413,7 +3412,7 @@ class DeltaTableDatabase:
                 logger.debug("All records were duplicates, nothing to insert")
                 return None
         else:
-            self._check_all_conflicts(record_path, deduplicated_table, schema_handling)
+            self._check_all_conflicts(record_path, deduplicated_table)
             filtered_table = deduplicated_table
 
         # Against the rows queued, on the rows that remain once duplicates are
@@ -3424,7 +3423,6 @@ class DeltaTableDatabase:
         # batch's columns in another order, each field equal, are put in its order
         # (ITL-1367). Only the pending batch: a stored table already takes an append
         # by name (delta-rs), and the batch is left exactly as main holds it.
-        pending = self._pending_batches.get(self._get_record_key(record_path))
         if pending is not None:
             filtered_table = in_held_column_order(filtered_table, list(pending.schema))
 
@@ -3469,9 +3467,7 @@ class DeltaTableDatabase:
         elif self._should_auto_flush(record_path):
             self.flush_batch(record_path)
 
-    def _deduplicate_within_table(
-        self, table: pa.Table, comparison_ids: pa.ChunkedArray[Any]
-    ) -> pa.Table:
+    def _deduplicate_within_table(self, table: pa.Table) -> pa.Table:
         # TODO: consider erroring out if duplicates are found
         """Remove duplicates within the input table, keeping the last occurrence."""
         if table.num_rows <= 1:
@@ -3481,10 +3477,7 @@ class DeltaTableDatabase:
         indices = pa.array(range(table.num_rows))
 
         # Add row index column temporarily
-        table_with_indices = pa.Table.from_arrays(
-            [indices, comparison_ids],
-            names=[self.ROW_INDEX_COLUMN, self.RECORD_ID_COLUMN],
-        )
+        table_with_indices = table.add_column(0, self.ROW_INDEX_COLUMN, indices)
 
         # Group by RECORD_ID_COLUMN and get the maximum row index for each group
         # This gives us the last occurrence of each ID
@@ -3501,7 +3494,7 @@ class DeltaTableDatabase:
         return table.filter(mask)
 
     def _filter_existing_records(
-        self, record_path: tuple[str, ...], table: pa.Table, schema_handling: str
+        self, record_path: tuple[str, ...], table: pa.Table
     ) -> tuple[pa.Table, set[bytes]]:
         """Filter out records that already exist (for skip_duplicates=True)."""
         ids = self._id_storage(table)
@@ -3515,12 +3508,11 @@ class DeltaTableDatabase:
         pending_keys: Sequence[Hashable] = ()
         existing_in_pending: set[Hashable] = set()
         if queued_ids:
-            comparison_ids = self._ids_as_pending(record_key, ids, schema_handling)
             pending_keys = (
                 stored_layout_keys
-                if comparison_ids is stored_layout_ids
+                if ids is stored_layout_ids
                 and not self._needs_exact_temporal_keys(ids.type)
-                else self._pending_id_keys(comparison_ids)
+                else self._pending_id_keys(ids)
             )
             existing_in_pending = queued_ids.intersection(pending_keys)
         existing_in_delta = stored_layout_key_set.intersection(
@@ -3537,33 +3529,12 @@ class DeltaTableDatabase:
             existing_in_delta = stored_layout_key_set.intersection(
                 self._stored_ids(record_path)
             )
-            if existing_in_delta and stored_layout_ids is not ids:
-                # The same ticks or bit pattern need not denote the same ID in
-                # another layout. Validate the ID without inspecting payload
-                # columns that may be skipped.
-                delta_table = self._get_delta_table(record_path)
-                assert delta_table is not None
-                refusal = _append_refusal(
-                    delta_table,
-                    table.select([self.RECORD_ID_COLUMN]),
-                    self.allow_schema_evolution,
-                    check_omitted_columns=False,
+            if delta_table := self._get_delta_table(record_path):
+                refusal = self._stored_id_type_refusal(
+                    delta_table, table.schema.field(self.RECORD_ID_COLUMN)
                 )
                 if refusal is not None:
-                    column, reason = refusal
-                    raise InputValidationError(
-                        f"Cannot append to the stored table "
-                        f"{self._get_table_uri(record_path)!r}: column {column!r}: "
-                        f"{reason}. The stored rows are unchanged and nothing was written."
-                    )
-            if (
-                existing_in_delta
-                and pa.types.is_nested(ids.type)
-                and isinstance(
-                    table.schema.field(self.RECORD_ID_COLUMN).type, pa.BaseExtensionType
-                )
-            ):
-                self._require_compatible_stored_extension_id(record_path, ids.type)
+                    raise InputValidationError(refusal)
         all_existing = existing_in_pending.union(existing_in_delta)
         # Pipeline receipts use bytes IDs; the duplicate index also holds other keys.
         durable = cast("set[bytes]", existing_in_delta)
@@ -3616,41 +3587,10 @@ class DeltaTableDatabase:
         logger.debug(f"Skipped {len(all_existing)} duplicate records")
         return filtered, durable
 
-    def _require_compatible_stored_extension_id(
-        self, record_path: tuple[str, ...], incoming_type: pa.DataType
+    def _require_stored_id_type(
+        self, record_path: tuple[str, ...], incoming: "pa.Field[Any]"
     ) -> None:
-        """Check storage types before a matching nested extension ID is dropped."""
-        delta_table = self._get_delta_table(record_path)
-        assert delta_table is not None  # The duplicate scan just loaded this table.
-        column = self.RECORD_ID_COLUMN
-        stored_type = _stored_arrow_schema(delta_table).field(column).type
-        # Delta can normalize an extension's storage when writing it, for example
-        # changing timestamps to microseconds. Compare in that same layout.
-        written = _as_delta_writer_stores(pa.schema([pa.field(column, incoming_type)]))
-        if _types_conflict(
-            _comparable_storage_type(stored_type),
-            _comparable_storage_type(written.field(column).type),
-        ):
-            raise InputValidationError(
-                f"Record ID storage type {incoming_type} differs from the "
-                f"stored table's record ID storage type {stored_type}."
-            )
-
-    def _require_matching_nested_id_type(
-        self, record_path: tuple[str, ...], incoming_type: pa.DataType
-    ) -> None:
-        """Refuse nested IDs that schema handling could change after lookup."""
-        pending = self._pending_batches.get(self._get_record_key(record_path))
-        if pending is not None:
-            pending_type = self._id_storage_type(
-                pending.schema.field(self.RECORD_ID_COLUMN).type
-            )
-            if not incoming_type.equals(pending_type):
-                raise InputValidationError(
-                    f"Record ID storage type {incoming_type} differs from the "
-                    f"pending batch's record ID storage type {pending_type}."
-                )
-
+        """Refuse a mismatched ID only after checking the current Delta log."""
         try:
             delta_table = self._get_delta_table(record_path)
         except OrcapodDatabaseReadError:
@@ -3658,44 +3598,67 @@ class DeltaTableDatabase:
             return
         if delta_table is None:
             return
+        reason = self._stored_id_type_refusal(delta_table, incoming)
+        if reason is None:
+            return
+        self._forget_loaded_table(record_path)
+        try:
+            delta_table = self._get_delta_table(record_path)
+        except OrcapodDatabaseReadError:
+            return
+        if delta_table is not None:
+            reason = self._stored_id_type_refusal(delta_table, incoming)
+            if reason is not None:
+                raise InputValidationError(reason)
+
+    @staticmethod
+    def _stored_id_type_refusal(
+        delta_table: deltalake.DeltaTable, incoming: "pa.Field[Any]"
+    ) -> str | None:
+        """Compare the input ID type with the logical type held in the Delta log."""
+        normalize = arrow_utils.normalize_to_large_types
         for field in delta_table.schema().fields:
-            if field.name != self.RECORD_ID_COLUMN:
+            if field.name != incoming.name:
                 continue
             recorded = _recorded_field(field.name, field.metadata)
-            if recorded is not None:
-                stored_type = self._id_storage_type(recorded.type)
-                matches = incoming_type.equals(stored_type)
-            else:
-                stored_type = _stored_arrow_schema(delta_table).field(field.name).type
-                # The Delta log alone does not preserve Arrow offset widths.
-                normalize = arrow_utils.normalize_to_large_types
-                matches = normalize(incoming_type, keep_null=True).equals(
-                    normalize(stored_type, keep_null=True)
+            stored_type = (
+                recorded.type
+                if recorded is not None
+                else _stored_arrow_schema(delta_table).field(field.name).type
+            )
+            # Delta discards dictionary encoding. For native extensions, compare
+            # the writer's physical encoding after the logical identity check.
+            # This does not permit coercing the ID to a different logical type.
+            input_storage = _comparable_storage_type(incoming.type)
+            if recorded is None and isinstance(incoming.type, pa.BaseExtensionType):
+                written = _as_delta_writer_stores(
+                    pa.schema([incoming.with_type(input_storage)])
                 )
-            if not matches:
-                raise InputValidationError(
-                    f"Record ID storage type {incoming_type} differs from the "
-                    f"stored table's record ID storage type {stored_type}."
+                input_storage = written.field(field.name).type
+            given = normalize(_comparable_storage_type(input_storage), keep_null=True)
+            held = normalize(_comparable_storage_type(stored_type), keep_null=True)
+            if not given.equals(held):
+                return (
+                    f"Record ID column {incoming.name!r} has type {incoming.type}, "
+                    f"but the stored table has type {stored_type} "
+                    f"(incoming ID storage type {input_storage})."
                 )
-            return
+            break
+        return None
 
     def _check_all_conflicts(
-        self, record_path: tuple[str, ...], table: pa.Table, schema_handling: str
+        self, record_path: tuple[str, ...], table: pa.Table
     ) -> None:
         """Check for conflicts with both pending batch and Delta table."""
         ids = self._id_storage(table)
         record_key = self._get_record_key(record_path)
         queued_ids = self._pending_record_ids.get(record_key)
         pending_conflicts: set[Hashable] = set()
-        comparison_ids = ids
         if queued_ids:
-            comparison_ids = self._ids_as_pending(record_key, ids, schema_handling)
-            pending_conflicts = queued_ids.intersection(
-                self._pending_id_keys(comparison_ids)
-            )
+            pending_conflicts = queued_ids.intersection(self._pending_id_keys(ids))
         if pending_conflicts and self._has_primitive_extension_id(table):
             pending_ids = self._id_storage(self._pending_batches[record_key])
-            matches = self._match_primitive_ids(comparison_ids, pending_ids, set())
+            matches = self._match_primitive_ids(ids, pending_ids, set())
             if matches is not None and not pc.any(matches).as_py():
                 pending_conflicts.clear()
         if pending_conflicts:
@@ -4808,6 +4771,11 @@ class DeltaTableDatabase:
                 f"{column!r}: {reason}. The stored rows are unchanged and "
                 "nothing was written."
             )
+        id_refusal = self._stored_id_type_refusal(
+            delta_table, original_table.schema.field(self.RECORD_ID_COLUMN)
+        )
+        if id_refusal is not None:
+            raise InputValidationError(id_refusal)
         # Delta's MERGE matches struct fields by position: the rows are given the
         # stored struct layout by name first, so an evolved struct (fields
         # reordered, omitted or added) keeps every value under its name; and a
@@ -4918,16 +4886,6 @@ class DeltaTableDatabase:
             else:
                 return ids
 
-    @staticmethod
-    def _id_storage_type(arrow_type: pa.DataType) -> pa.DataType:
-        """Return the type read by the duplicate index after decoding the ID."""
-        while isinstance(arrow_type, (pa.BaseExtensionType, pa.DictionaryType)):
-            if isinstance(arrow_type, pa.BaseExtensionType):
-                arrow_type = arrow_type.storage_type
-            else:
-                arrow_type = arrow_type.value_type
-        return arrow_type
-
     @classmethod
     def _stored_layout_ids(
         cls, table: pa.Table, ids: pa.ChunkedArray[Any]
@@ -4941,25 +4899,6 @@ class DeltaTableDatabase:
         if field.type.equals(written_field(field).type):
             return ids
         return cls._id_storage(to_delta_layout(table.select([field.name])))
-
-    def _ids_as_pending(
-        self, record_key: str, ids: pa.ChunkedArray[Any], schema_handling: str
-    ) -> pa.ChunkedArray[Any]:
-        """Compare against the pending batch in the type a coercing add will use."""
-        if schema_handling != "coerce":
-            return ids
-        pending = self._pending_batches.get(record_key)
-        if pending is None:
-            return ids
-        held_type = self._id_storage_type(
-            pending.schema.field(self.RECORD_ID_COLUMN).type
-        )
-        if ids.type.equals(held_type):
-            return ids
-        try:
-            return ids.cast(held_type)
-        except pa.ArrowException as error:
-            raise ValueError(f"Cannot coerce schema: {error}") from error
 
     @staticmethod
     def _needs_exact_temporal_keys(id_type: pa.DataType) -> bool:
