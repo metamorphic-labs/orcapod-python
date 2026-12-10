@@ -2486,8 +2486,10 @@ class DeltaTableDatabase:
         with one list request per directory: ``s3://`` and ``s3a://`` through
         ``s3fs`` with the credentials, endpoint and region of this database's
         storage options; ``gs://``, ``az://`` and ``abfs://`` only when the matching
-        ``fsspec`` package is installed and reaches the database with its default
-        credentials.
+        ``fsspec`` package is installed, the database was given no storage options,
+        and it is reached with the default credentials. A non-S3 database given
+        storage options is not listed (``TableListingNotSupportedError``), so that a
+        listing never uses other credentials than the database's.
 
         Args:
             prefix: Leading path components, relative to ``self.base_path``.
@@ -2555,6 +2557,15 @@ class DeltaTableDatabase:
 
         scheme = self._root_uri.split("://", 1)[0].lower()
         protocol = "s3" if scheme == "s3a" else scheme
+        if protocol != "s3" and self._storage_options:
+            # Only S3 options are translated for fsspec. A listing client built
+            # without the store's options would list with the machine's default
+            # credentials, not the ones this store was given: never list so.
+            raise TableListingNotSupportedError(
+                f"The Delta database at {self._root_uri!r} cannot list its tables: "
+                "it was given storage options, and listing passes storage options "
+                "only for S3; listing with the default credentials is refused."
+            )
         options = _s3fs_options(self._storage_options) if protocol == "s3" else {}
         endpoint = str(options.get("client_kwargs", {}).get("endpoint_url", ""))
         if protocol == "s3" and not endpoint:
