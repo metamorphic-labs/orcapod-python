@@ -47,6 +47,7 @@ from orcapod.databases import (
 )
 from orcapod.errors import EphemeralResultMissingError
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
+from orcapod.protocols.core_protocols import DataProtocol, TagProtocol
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.semantic_types import UniversalTypeConverter
 from orcapod.side_effects import SideEffectPod
@@ -823,6 +824,142 @@ def _through_channels(
         return await outgoing.reader.collect()
 
     return asyncio.run(run())
+
+
+@function_pod(output_keys="score")
+def score(session: int, y: int, v: int, subject: str = "untagged") -> str:
+    """Use the upstream pod's data-tags, with a default for a plain subject tag."""
+    calls["score"] += 1
+    return f"{subject}/{session}: {y + v}"
+
+
+@pytest.mark.parametrize("path", ["sync", "async_row", "channel"])
+def test_a_fall_through_placeholder_finds_the_stored_downstream_result(
+    path: str,
+) -> None:
+    """Equal emitted rows give equal per-instance hashes across input layouts."""
+    both_tags = _replay_fall_through("as_declared", path, ())
+    only_session = _replay_fall_through("as_declared", path, ("subject",))
+    assert both_tags == _replay_fall_through("reversed", path, ())
+    assert only_session == _replay_fall_through("reversed", path, ("subject",))
+    assert set(both_tags.values()).isdisjoint(only_session.values())
+
+
+def _replay_fall_through(
+    arrangement: str, path: str, plain_tags: tuple[str, ...]
+) -> dict[bytes, bytes]:
+    """Replay stored downstream results after eviction and return hashes by instance."""
+    calls.clear()
+    database = InMemoryArrowDatabase()
+    tags, data = ARRANGEMENTS[arrangement]
+    order = (
+        (*tags, *data)
+        if arrangement == "as_declared"
+        else (data[0], tags[0], data[1], tags[1])
+    )
+    # Two instances share their plain result but carry different fall-through values.
+    columns = {**COLUMNS, "x": pa.array([10, 10, 30]), "w": pa.array([100, 100, 300])}
+    source = ArrowTableSource(
+        pa.Table.from_arrays(
+            [columns[name] for name in order],
+            schema=pa.schema(
+                pa.field(name, columns[name].type, nullable=False) for name in order
+            ),
+        ),
+        tag_columns=tags,
+        tag_only_columns=plain_tags,
+        source_id="fall_through_rows",
+    )
+
+    def session(
+        ephemeral: InMemoryArrowDatabase,
+    ) -> tuple[FunctionJobNode, FunctionJobNode]:
+        """A fall-through producer and a consumer that takes all its columns."""
+        job = PipelineJob(name="fall_through_hash", database=database)
+        with job:
+            # Use process so the consumer itself has no fall-through columns to restore.
+            score.pod.process(
+                inc.pod(source, label="producer", ephemeral=True), label="consumer"
+            )
+        job.set_ephemeral_database(ephemeral)
+        producer, consumer = job.nodes["producer"], job.nodes["consumer"]
+        assert isinstance(producer, FunctionJobNode)
+        assert isinstance(consumer, FunctionJobNode)
+        return producer, consumer
+
+    def execute(
+        node: FunctionJobNode, rows: list[tuple[TagProtocol, DataProtocol]]
+    ) -> list[tuple[TagProtocol, DataProtocol]]:
+        """Drive the same execution path in both sessions."""
+
+        async def run() -> list[tuple[TagProtocol, DataProtocol | None]]:
+            """Invoke the async row entry point serially."""
+            return [
+                await node._async_process_data_internal(tag, row)  # pyright: ignore[reportPrivateUsage]  # the path under test
+                for tag, row in rows
+            ]
+
+        if path == "channel":
+            return cast(
+                list[tuple[TagProtocol, DataProtocol]],
+                _through_channels(node, list(rows), error_policy="fail_fast"),
+            )
+        if path == "async_row":
+            outputs = asyncio.run(run())
+        else:
+            outputs = [node.execute_data(tag, row) for tag, row in rows]
+
+        results: list[tuple[TagProtocol, DataProtocol]] = []
+        for tag, row in outputs:
+            assert row is not None
+            results.append((tag, row))
+        return results
+
+    ephemeral = InMemoryArrowDatabase()
+    producer, consumer = session(ephemeral)
+    inputs = list(source.iter_data())
+    emitted = execute(producer, inputs)
+    initial_results = execute(consumer, emitted)
+    scores = ["m1/1: 112", "m1/2: 112", "m2/1: 332"]
+    if plain_tags:
+        scores = ["untagged/1: 112", "untagged/2: 112", "untagged/1: 332"]
+    assert sorted(cast(str, row["score"]) for _, row in initial_results) == sorted(
+        scores
+    )
+    database.flush()
+    ephemeral.flush()
+    assert calls["score"] == 3
+    computed = calls.copy()
+
+    later_producer, later_consumer = session(InMemoryArrowDatabase())
+    ids = [later_producer.compute_instance_id(tag, data) for tag, data in inputs]
+    placeholders = list(later_producer.get_cached_results(ids).values())
+    assert len(placeholders) == len(emitted) == 3
+    assert all(isinstance(row, EmptyData) for _, row in placeholders)
+    reused = execute(later_consumer, placeholders)
+    assert sorted(cast(str, row["score"]) for _, row in reused) == sorted(
+        cast(str, row["score"]) for _, row in initial_results
+    )
+    assert calls == computed
+
+    stored = _table(database, "inc", "pdb_v2")
+    by_tag = {(tag["subject"], tag["session"]): row for tag, row in emitted}
+    hashes_by_instance: dict[bytes, bytes] = {}
+    for record in stored.to_pylist():
+        row = by_tag[record["subject"], record["session"]]
+        assert record[constants.DATA_RECORD_ID] == row.datagram_uuid.bytes
+        row_hash = row.content_hash().to_prefixed_digest()
+        assert record[constants.OUTPUT_DATA_HASH_COL] == row_hash
+        hashes_by_instance[record["__pipeline_instance_id"]] = row_hash
+    assert len(hashes_by_instance) == 3
+    assert len(set(hashes_by_instance.values())) == 3
+    result_ids = set(stored[constants.DATA_RECORD_ID].to_pylist())
+    assert len(result_ids) == 2
+    assert result_ids == set(_table(ephemeral, "inc")[KEY].to_pylist())
+    assert Counter(stored[f"{constants.META_PREFIX}computed"].to_pylist()) == Counter(
+        {False: 1, True: 2}
+    )
+    return hashes_by_instance
 
 
 @ARRANGEMENT
