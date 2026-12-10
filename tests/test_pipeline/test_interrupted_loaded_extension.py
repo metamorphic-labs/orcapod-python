@@ -86,7 +86,8 @@ def _compile_stopping(
     """Record the pending steps, stopping their compile where ``stop_at`` says.
 
     The compile is the one the recording block runs when it exits, and it is
-    stopped with ``KeyboardInterrupt``.
+    stopped with ``KeyboardInterrupt``. The trace hook active before the call
+    (a coverage tracer, for one) is restored afterwards, also on failure.
 
     Args:
         job: The loaded job.
@@ -106,13 +107,14 @@ def _compile_stopping(
             raise KeyboardInterrupt
         return trace
 
+    previous = sys.gettrace()
     sys.settrace(trace)
     try:
         _record_pending(job, order)
     except KeyboardInterrupt:
         return True
     finally:
-        sys.settrace(None)
+        sys.settrace(previous)
     return False
 
 
@@ -128,6 +130,26 @@ def _lines(path: Path, frame_name: str) -> int:
     job = _loaded_job(path, InMemoryArrowDatabase())
     assert not _compile_stopping(job, "given", frame_name, count)
     return lines
+
+
+@pytest.mark.parametrize("stops", [False, True], ids=["completes", "stopped"])
+def test_the_compile_helper_restores_the_previous_trace_hook(
+    tmp_path: Path, stops: bool
+) -> None:
+    """``_compile_stopping`` gives back the trace hook it found (review of PR 751)."""
+    path = _saved_job(tmp_path, InMemoryArrowDatabase())
+    job = _loaded_job(path, InMemoryArrowDatabase())
+
+    def hook(frame: FrameType, event: str, arg: Any) -> Any:
+        return None
+
+    previous = sys.gettrace()
+    sys.settrace(hook)
+    try:
+        assert _compile_stopping(job, "given", "_compile_job", lambda _: stops) is stops
+        assert sys.gettrace() is hook
+    finally:
+        sys.settrace(previous)
 
 
 def _run(job: PipelineJob, runner: str) -> None:
