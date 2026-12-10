@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import logging
 import sqlite3
 import subprocess
 import sys
@@ -36,9 +37,11 @@ from orcapod.databases import (
     SpiralDBKeyedConnector,
     SQLiteConnector,
 )
+from orcapod.databases.spiraldb_keyed import identity as spiral_identity
+from orcapod.databases.spiraldb_keyed.identity import SpiralTableCollisionError
 from orcapod.errors import SpiralDBWritePermissionError
 from orcapod.operators import Join, SelectDataColumns
-from orcapod.pipeline.repository import PIPELINE_JSON_HASH_LABEL, _publication_hash
+from orcapod.pipeline.repository import PIPELINE_IDENTITY_HASH_LABEL, _publication_hash
 from orcapod.pipeline.serialization import LoadStatus, reuse_repository_database
 from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
@@ -152,7 +155,7 @@ def test_publish_list_and_load_from_a_fresh_repository(
     assert all(entry.version == 1 for entry in published.values())
     assert newest.version == 2
     assert newest.published_at.utcoffset() == timedelta(0)
-    assert newest.job_hash.startswith(f"{PIPELINE_JSON_HASH_LABEL}:")
+    assert newest.job_hash.startswith(f"{PIPELINE_IDENTITY_HASH_LABEL}:")
     assert newest.function_nodes == ("total",)
     assert newest.source_slots == ("measurements_30",)
     assert newest.author is None
@@ -172,7 +175,7 @@ def test_publish_list_and_load_from_a_fresh_repository(
     assert _totals(reader.load(second.name, database=results)) == [21, 22]
 
     update.save(saved_path)
-    stored = reader_store.get_all_records(("_pipeline_repository", "prdb_v1"))
+    stored = reader_store.get_all_records(("_pipeline_repository", "prdb_v2"))
     assert stored is not None
     latest_text = stored.filter(stored["version"].to_numpy() == 2)["saved_job"][0]
     assert (
@@ -494,7 +497,7 @@ def test_publish_under_multiple_names_preserves_job_name_and_saved_text(
         assert isinstance(loaded, PipelineJob)
         assert loaded.name == job.name
         assert _totals(loaded) == [11, 12]
-    stored = store.get_all_records(("_pipeline_repository", "prdb_v1"))
+    stored = store.get_all_records(("_pipeline_repository", "prdb_v2"))
     assert stored is not None
     assert stored["saved_job"].to_pylist() == [path.read_text()] * 4
 
@@ -528,7 +531,10 @@ def test_identical_latest_job_keeps_publication_and_reverting_appends() -> None:
         for job in (changed_input, changed_label, changed_database)
     )
     assert changes[1].function_nodes == ("renamed",)
-    assert len({entry.job_hash for entry in (first, *changes)}) == 4
+    assert [entry.version for entry in changes] == [2, 3, 4]
+    # A relabel or another database is a new version of the same identity.
+    assert changes[0].job_hash != first.job_hash
+    assert changes[1].job_hash == changes[2].job_hash == first.job_hash
     reverted = repository.publish(original)
     assert reverted.job_hash == first.job_hash
     assert reverted.version == 5
@@ -690,7 +696,7 @@ def test_publication_versions_track_database_locations(binding: str) -> None:
     )
     second = repository.publish(changed)
     assert second.version == 2
-    assert second.job_hash != first.job_hash
+    assert second.job_hash == first.job_hash
 
 
 def test_publication_versions_track_saved_node_job_content_hashes() -> None:
@@ -703,7 +709,7 @@ def test_publication_versions_track_saved_node_job_content_hashes() -> None:
     with patch.object(job, "_saved_text", return_value=json.dumps(document)):
         second = repository.publish(job)
     assert second.version == 2
-    assert second.job_hash != first.job_hash
+    assert second.job_hash == first.job_hash
 
 
 @pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
@@ -1064,10 +1070,7 @@ def test_retry_recognizes_identical_race_winner_with_different_saved_run(
         assert len(loser._retries) == 1
         pending_text = pending._saved_text()
         assert pending_text != completed._saved_text()
-        assert (
-            _publication_hash(json.loads(pending_text)).to_string()
-            == committed.job_hash
-        )
+        assert _publication_hash(pending).to_string() == committed.job_hash
         newer = winner.publish(_run_job("daily", results, 30))
 
         assert loser.publish(pending) == committed
@@ -1272,17 +1275,17 @@ def test_retry_retirement_tolerates_map_changes_during_sweep(
     """Mutate retry state after the sweep starts comparing committed hashes."""
     repository = PipelineRepository(InMemoryArrowDatabase())
     name = ("daily",)
-    obsolete = (name, "refused")
-    unrelated = (("weekly",), "other")
+    obsolete = (name, "refused", "refused document")
+    unrelated = (("weekly",), "other", "other document")
     repository._refused_versions[obsolete] = 1
 
-    def read_committed_hash(version: int) -> str:
+    def read_committed_hash(version: int) -> tuple[str, str]:
         assert version == 1
         if remove_obsolete:
             del repository._refused_versions[obsolete]
         else:
             repository._refused_versions[unrelated] = 1
-        return "winner"
+        return ("winner", "winner document")
 
     committed_hashes = MagicMock(spec=dict)
     committed_hashes.__contains__.return_value = True
@@ -1493,6 +1496,7 @@ def test_sql_saved_text_reads_use_record_key(tmp_path: Path, operation: str) -> 
             and ("SELECT *" in query or '"saved_job"' in query)
         ]
         if operation == "repeat":
+            # The document hash is stored with the metadata (ITL-2168).
             assert not payload_reads
         else:
             assert payload_reads
@@ -2620,3 +2624,65 @@ def test_read_only_publication_never_reads_operator_rows_through_a_slot(
     with pytest.raises(KeyError):
         _ = view.nodes[slot]
     assert view.unavailable[slot] == PUBLISHED_OPERATOR_ROWS_REASON
+
+
+def _spiral_table_with_record(name: str, path: tuple[str, ...]) -> None:
+    """Create a keyed SpiralDB table under *name* whose identity record names *path*."""
+    key = pa.schema([pa.field("__record_id", pa.large_binary(), nullable=False)])
+    table = (
+        fake_spiral_sdk.FakeClient()
+        .project("p")
+        .create_keyed_table("published", name, key)
+    )
+    table.set_metadata(spiral_identity.table_identity_metadata(path, "std:v1:default"))
+    _ = table.append(
+        pa.table(
+            {
+                "__record_id": pa.array([b"x"], pa.large_binary()),
+                "v": pa.array([1]),
+            }
+        )
+    )
+
+
+def test_a_broken_neighbouring_spiral_table_does_not_fail_a_repository_read(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A neighbour whose record names another table's path fails the advisory scan only."""
+    with fake_spiral_sdk.install(tmp_path):
+        writer = SpiralDBKeyedConnector("p", "published", writable=True)
+        publication = PipelineRepository(ConnectorArrowDatabase(writer)).publish(
+            _run_job("daily", InMemoryArrowDatabase(), 10)
+        )
+        writer.close()
+        # Under the repository prefix, a table whose name is not its record's path.
+        neighbour = spiral_identity.spiral_table_name(
+            ("_pipeline_repository", "prdb_v1")
+        )
+        _spiral_table_with_record(neighbour, ("_pipeline_repository", "other"))
+
+        connector = SpiralDBKeyedConnector("p", "published", writable=True)
+        try:
+            reader = PipelineRepository(ConnectorArrowDatabase(connector))
+            with caplog.at_level(logging.WARNING):
+                assert reader.list_versions("daily") == [publication]
+        finally:
+            connector.close()
+    warned = [r for r in caplog.records if "another layout" in r.getMessage()]
+    assert len(warned) == 1
+
+
+def test_a_repository_table_whose_own_spiral_record_is_wrong_is_still_refused(
+    tmp_path: Path,
+) -> None:
+    """The scan is advisory; the requested table's own identity check is not."""
+    with fake_spiral_sdk.install(tmp_path):
+        own = spiral_identity.spiral_table_name(("_pipeline_repository", "prdb_v2"))
+        _spiral_table_with_record(own, ("_pipeline_repository", "other"))
+        connector = SpiralDBKeyedConnector("p", "published", writable=True)
+        try:
+            reader = PipelineRepository(ConnectorArrowDatabase(connector))
+            with pytest.raises(SpiralTableCollisionError):
+                _ = reader.list_pipelines()
+        finally:
+            connector.close()

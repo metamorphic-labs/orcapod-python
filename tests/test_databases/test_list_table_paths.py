@@ -421,3 +421,27 @@ def test_s3_lists_tables_and_nested_tables(s3_base_uri, s3_storage_options):
         ("job", "double", "h1", "pdb_v1"),
         ("job", "double", "h2", "pdb_v2"),
     ]
+
+
+@pytest.mark.parametrize("uri", ["gs://bucket/root", "az://bucket/root"])
+def test_a_cloud_store_with_its_own_credentials_never_lists_with_default_ones(
+    uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only S3 listing takes a store's options; elsewhere listing is refused.
+
+    A ``gs://`` or ``az://`` listing client is built with the default
+    credentials of the machine, which are not the ones the store was given.
+    """
+    import fsspec
+
+    built: list[dict[str, object]] = []
+
+    def filesystem(protocol: str, **options: object) -> object:
+        built.append({"protocol": protocol, **options})
+        raise AssertionError("a listing client was built")
+
+    monkeypatch.setattr(fsspec, "filesystem", filesystem)
+    store = DeltaTableDatabase(uri, storage_options={"token": "chosen-credentials"})
+    with pytest.raises(TableListingNotSupportedError, match="storage options"):
+        _ = store.list_table_paths(("job",))
+    assert built == []
