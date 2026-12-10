@@ -71,6 +71,12 @@ def counted_double(x: int) -> int:
     return 2 * x
 
 
+@function_pod(output_keys="y")
+def offset_double(x: int, offset: int) -> int:
+    """Return twice the input plus an offset."""
+    return 2 * x + offset
+
+
 def build_job(store: Any, n_rows: int, pod: Any = double) -> PipelineJob:
     """A job with one function node ``dbl`` over ``n_rows`` rows."""
     job = PipelineJob(name="batched", database=store)
@@ -515,34 +521,33 @@ def test_rerun_of_ephemeral_nodes_recomputes_and_records_every_row(
     for reverse in (False, True):
         job = PipelineJob(name="ephemeral", database=make_store())
         values = range(4, -1, -1) if reverse else range(5)
-        pods = [("dbl", counted_double), ("second", double)]
+        keys = ["group", "k"] if reverse else ["k", "group"]
+        rows = [{"k": i, "group": i % 2, "x": i, "offset": i} for i in values]
+        if reverse:
+            rows = [dict(reversed(tuple(row.items()))) for row in rows]
+        pods = [("dbl", counted_double, 2), ("second", offset_double, 3)]
         with job:
             source = DictSource(
-                data=[{"k": i, "x": i} for i in values],
-                tag_columns=["k"],
+                data=rows,
+                tag_columns=keys,
                 tag_only_columns=True,
-                record_id_columns=["k"],
+                record_id_columns=["k", "group"],
                 source_id="src",
             )
-            for label, pod in reversed(pods) if reverse else pods:
+            for label, pod, _ in reversed(pods) if reverse else pods:
                 pod.pod(source, label=label)
         job.apply_node_config(NodeConfig(is_result_ephemeral=True))
         job.set_ephemeral_database(InMemoryArrowDatabase())
         job.run(orchestrator=ORCHESTRATORS[orchestrator]())
-        for label, _ in pods:
+        for label, _, factor in pods:
+            expected = [factor * i for i in range(5)]
             node = job.nodes[label]
             assert isinstance(node, FunctionJobNode)
-            assert sorted(cast(list[int], node.as_table()["y"].to_pylist())) == [
-                0,
-                2,
-                4,
-                6,
-                8,
-            ]
+            assert sorted(cast(list[int], node.as_table()["y"].to_pylist())) == expected
             records = node.get_all_records()
             assert records is not None
-            assert sorted(cast(list[int], records["y"].to_pylist())) == [0, 2, 4, 6, 8]
-            assert asyncio.run(read_values(node)) == [0, 2, 4, 6, 8]
+            assert sorted(cast(list[int], records["y"].to_pylist())) == expected
+            assert asyncio.run(read_values(node)) == expected
     assert len(_DOUBLE_CALLS) - calls_before == 10
     if store == "delta":
         tables = {log.parent for log in (tmp_path / "store").rglob("_delta_log")}

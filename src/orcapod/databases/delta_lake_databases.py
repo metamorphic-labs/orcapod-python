@@ -1243,7 +1243,11 @@ def _exact_refusal(
 
 
 def _append_refusal(
-    delta_table: deltalake.DeltaTable, rows: pa.Table, schema_evolution: bool
+    delta_table: deltalake.DeltaTable,
+    rows: pa.Table,
+    schema_evolution: bool,
+    *,
+    check_omitted_columns: bool = True,
 ) -> tuple[str, str] | None:
     """The first column of ``rows`` the stored table cannot take, and why (ITL-1334).
 
@@ -1268,6 +1272,8 @@ def _append_refusal(
         schema_evolution: Whether the database's MERGE evolves the stored schema:
             only then does a new column name enter it, so only then is a name
             differing only in case from a stored one refused.
+        check_omitted_columns: Whether ``rows`` contain the entire append.
+            Duplicate filtering validates only the projected ID column.
 
     Returns:
         ``(column, reason)``, or ``None`` when the rows can be appended.
@@ -1276,6 +1282,10 @@ def _append_refusal(
     if identity is not None:
         return identity
     held = _held_columns(delta_table)
+    if not check_omitted_columns:
+        held = {
+            field.name: held[field.name] for field in rows.schema if field.name in held
+        }
     # A table stored with such a column (before ITL-1375) takes no further commit.
     for name in held:
         reason = _unmergeable_name_reason(name)
@@ -1853,7 +1863,7 @@ class _CompositeIdKey:
 
 @dataclass(frozen=True)
 class _ArrowIdKey:
-    """A primitive storage value outside its Python counterpart's domain."""
+    """A primitive storage value whose Python counterpart can lose information."""
 
     scalar: pa.Scalar[Any]
 
@@ -3483,7 +3493,7 @@ class DeltaTableDatabase:
     ) -> tuple[pa.Table, set[bytes]]:
         """Filter out records that already exist (for skip_duplicates=True)."""
         ids = self._id_storage(table)
-        id_keys = self._id_keys(ids)
+        id_keys = self._pending_id_keys(table, ids)
         input_ids = set(id_keys)
         stored_layout_ids = self._stored_layout_ids(table, ids)
         stored_layout_keys = (
@@ -3512,6 +3522,25 @@ class DeltaTableDatabase:
             existing_in_delta = stored_layout_key_set.intersection(
                 self._stored_ids(record_path)
             )
+            if existing_in_delta and stored_layout_ids is not ids:
+                # The same ticks or bit pattern need not denote the same ID in
+                # another layout. Validate the ID without inspecting payload
+                # columns that may be skipped.
+                delta_table = self._get_delta_table(record_path)
+                assert delta_table is not None
+                refusal = _append_refusal(
+                    delta_table,
+                    table.select([self.RECORD_ID_COLUMN]),
+                    self.allow_schema_evolution,
+                    check_omitted_columns=False,
+                )
+                if refusal is not None:
+                    column, reason = refusal
+                    raise InputValidationError(
+                        f"Cannot append to the stored table "
+                        f"{self._get_table_uri(record_path)!r}: column {column!r}: "
+                        f"{reason}. The stored rows are unchanged and nothing was written."
+                    )
             if (
                 existing_in_delta
                 and pa.types.is_nested(ids.type)
@@ -3635,7 +3664,7 @@ class DeltaTableDatabase:
     ) -> None:
         """Check for conflicts with both pending batch and Delta table."""
         ids = self._id_storage(table)
-        input_ids = set(self._id_keys(ids))
+        input_ids = set(self._pending_id_keys(table, ids))
         record_key = self._get_record_key(record_path)
         pending_conflicts = input_ids.intersection(
             self._pending_record_ids.get(record_key, ())
@@ -3778,7 +3807,7 @@ class DeltaTableDatabase:
             if index is not None and index.table is pending_batch:
                 index.append(table, grown)
 
-        pending_ids = set(self._id_keys(self._id_storage(table)))
+        pending_ids = set(self._pending_id_keys(table, self._id_storage(table)))
         self._pending_record_ids[record_key].update(pending_ids)
         return cast("set[bytes]", pending_ids)
 
@@ -4890,6 +4919,22 @@ class DeltaTableDatabase:
         if field.type.equals(written_field(field).type):
             return ids
         return cls._id_storage(to_delta_layout(table.select([field.name])))
+
+    @classmethod
+    def _pending_id_keys(
+        cls, table: pa.Table, ids: pa.ChunkedArray[Any]
+    ) -> Sequence[Hashable]:
+        """Keep the full precision of plain temporal IDs while they are pending."""
+        id_type = table.schema.field(cls.RECORD_ID_COLUMN).type
+        if pa.types.is_date64(id_type) or (
+            isinstance(id_type, pa.Time64Type) and id_type.unit == "ns"
+        ):
+            # Python date and time discard sub-day and sub-microsecond ticks.
+            scalars = cast("Iterator[pa.Scalar[Any]]", iter(ids))
+            return [
+                _ArrowIdKey(scalar) if scalar.is_valid else None for scalar in scalars
+            ]
+        return cls._id_keys(ids)
 
     @staticmethod
     def _id_keys(ids: pa.ChunkedArray[Any]) -> Sequence[Hashable]:

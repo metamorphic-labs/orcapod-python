@@ -278,6 +278,64 @@ def test_delta_duplicate_policy_for_primitive_id_storage(
     assert stored.to_pylist() == first.to_pylist()
 
 
+@pytest.mark.parametrize("id_type", [pa.date64(), pa.time64("ns")])
+@pytest.mark.parametrize("ticks", [(1, 2), (2, 1)])
+@pytest.mark.parametrize("skip_duplicates", [False, True])
+def test_delta_pending_temporal_ids_keep_distinct_ticks(
+    tmp_path: Path, id_type: pa.DataType, ticks: tuple[int, int], skip_duplicates: bool
+) -> None:
+    """Pending dates and times compare at their full Arrow precision."""
+    db = DeltaTableDatabase(tmp_path)
+    for tick in ticks:
+        db.add_records(
+            PATH,
+            pa.table({"id": pa.array([tick], type=id_type), "value": [tick]}),
+            skip_duplicates=skip_duplicates,
+        )
+    repeat = pa.table({"id": pa.array([ticks[0]], type=id_type), "value": [99]})
+    if skip_duplicates:
+        db.add_records(PATH, repeat, skip_duplicates=True)
+    else:
+        with pytest.raises(ValueError, match="already exist.*pending"):
+            db.add_records(PATH, repeat)
+
+    for _ in range(2):
+        rows = db.get_all_records(PATH, record_id_column="id")
+        assert rows is not None
+        assert rows["id"].type == id_type
+        ids = cast(list[int], rows["id"].cast(pa.int64()).to_pylist())
+        values = cast(list[int], rows["value"].to_pylist())
+        assert sorted(zip(ids, values, strict=True)) == [(1, 1), (2, 2)]
+        db.flush()
+
+
+@pytest.mark.parametrize(
+    ("committed", "incoming", "message"),
+    [
+        (1, pa.array([1], type=pa.timestamp("ns")), "input type timestamp"),
+        (-1, pa.array([2**64 - 1], type=pa.uint64()), "values it cannot hold"),
+    ],
+    ids=["timestamp", "legacy-unsigned-overflow"],
+)
+def test_delta_rejects_incompatible_id_despite_matching_storage_ticks(
+    tmp_path: Path, committed: int, incoming: "pa.Array[Any]", message: str
+) -> None:
+    """A physical match cannot bypass ID compatibility checks."""
+    writer = DeltaTableDatabase(tmp_path)
+    first = pa.table({"id": [committed], "value": [10]})
+    writer.add_records(PATH, first, flush=True)
+    db = DeltaTableDatabase(tmp_path)
+    assert db.get_table_schema(PATH) is not None
+    with pytest.raises(InputValidationError, match=message):
+        db.add_records(
+            PATH,
+            pa.table({"id": incoming, "value": [99]}),
+            skip_duplicates=True,
+            flush=True,
+        )
+    assert db.get_all_records(PATH, record_id_column="id") == first
+
+
 @pytest.mark.parametrize(
     ("storage_type", "value"),
     [
