@@ -39,11 +39,7 @@ from orcapod.core.output_bindings import (
     require_current_bindings,
     require_current_outputs,
 )
-from orcapod.core.data_function_proxy import DataFunctionProxy
-from orcapod.core.pod_result_databases import (
-    result_cache_owners,
-    result_databases_of_pods,
-)
+from orcapod.core.pod_result_databases import result_databases_of_pods
 from orcapod.core.provisional_pods import CONTEXT_FUNCTION_POD, warn_provisional_pod
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
@@ -174,10 +170,6 @@ def require_ephemeral_allowed(
             "the step's results persists, and that database would store them. Drop "
             "ephemeral=True, or build the function pod without its result database."
         )
-    # A proxy bound later must not bring a database in either.
-    for owner in result_cache_owners(pod):
-        if isinstance(owner, DataFunctionProxy):
-            owner.mark_used_in_ephemeral_step()
 
 
 def require_ephemeral_recorded(

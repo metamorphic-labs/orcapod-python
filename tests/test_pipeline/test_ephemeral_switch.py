@@ -1115,7 +1115,7 @@ def test_an_import_keeps_the_ephemeral_database_attached_to_a_retained_node(
 
 
 # ---------------------------------------------------------------------------
-# CodeRabbit finding (PR 745 head 171e2c6)
+# CodeRabbit findings (PR 745 heads 171e2c6 and da014fe)
 # ---------------------------------------------------------------------------
 
 
@@ -1133,39 +1133,128 @@ def _unbound_proxy() -> Any:
     return proxy, function
 
 
-@pytest.mark.parametrize("orchestrator", list(ORCHESTRATORS))
-def test_a_proxy_used_ephemeral_refuses_a_later_binding_with_its_own_database(
-    orchestrator: str,
-) -> None:
-    """A proxy recorded unbound in an ephemeral step cannot later be bound to a
-    function with its own result database (which would keep the results); a plain
-    function binds, and the step's results stay in the ephemeral database only."""
-    from orcapod.core.data_function import CachedDataFunction
-
-    proxy, function = _unbound_proxy()
-    pod = FunctionPod(
+def _proxy_pod(proxy: Any) -> FunctionPod:
+    """A function pod over *proxy*."""
+    return FunctionPod(
         proxy  # pyright: ignore[reportArgumentType]  # DataFunctionProxy is not yet typed as matching DataFunctionProtocol; it works at runtime
     )
+
+
+def _cached(function: Any, database: Any) -> Any:
+    """*function* with its own result database."""
+    from orcapod.core.data_function import CachedDataFunction
+
+    return CachedDataFunction(function, result_database=database)
+
+
+RUN_KINDS = ["sync", "async", "node", "downstream_node", "load_only"]
+
+
+def _run_kind(job: PipelineJob, kind: str, label: str) -> Any:
+    """Run *job*, its node *label*, or the operator node after it, the named way."""
+    if kind == "node":
+        return job.nodes[label].run()
+    if kind == "downstream_node":
+        return job.nodes["selected"].run()
+    if kind == "load_only":
+        return job.run(load_only=True)
+    return _run(job, kind)
+
+
+@pytest.mark.parametrize("kind", RUN_KINDS)
+def test_a_binding_chain_to_a_function_with_its_own_database_is_refused_before_a_run(
+    kind: str,
+) -> None:
+    """Binding stays free, but an ephemeral step whose proxy leads, through any
+    chain of proxies, to a function with its own result database is refused before
+    the run reads or stores anything; a plain binding then runs."""
+    first, function = _unbound_proxy()
+    second, _ = _unbound_proxy()
     database = InMemoryArrowDatabase()
     job = PipelineJob(name="ephemeral_switch", database=database)
     with job:
-        pod(_source(), label="proxied", ephemeral=True)
+        proxied = _proxy_pod(first)(_source(), label="proxied", ephemeral=True)
+        proxied.select_data_columns(["doubled"], label="selected")
 
     owned = InMemoryArrowDatabase()
-    cached = CachedDataFunction(
-        function,  # pyright: ignore[reportArgumentType]  # PythonDataFunction is not yet typed as matching DataFunctionProtocol; it works at runtime
-        result_database=owned,
-    )
-    with pytest.raises(ValueError, match=OWN_DATABASE_REFUSAL):
-        proxy.bind(cached)
-    assert proxy._bound_function is None  # pyright: ignore[reportPrivateUsage]  # nothing was bound
-
-    proxy.bind(function)
-    assert _run(job, orchestrator).ok
+    first.bind(second)
+    second.bind(_cached(function, owned))  # binding itself is not restricted
+    with pytest.raises(ValueError, match=f"'proxied'.*{OWN_DATABASE_REFUSAL}"):
+        _run_kind(job, kind, "proxied")
     assert owned.list_table_paths() == []
-    assert _result_tables(database) == set()
-    assert job.ephemeral_database is not None
-    assert len(_result_tables(job.ephemeral_database)) == 1
+    assert database.list_table_paths() == []
+
+    second.bind(function)
+    if kind != "load_only":
+        _run_kind(job, kind, "proxied")
+        assert owned.list_table_paths() == []
+        assert _result_tables(database) == set()
+        assert job.ephemeral_database is not None
+        assert len(_result_tables(job.ephemeral_database)) == 1
+
+
+def test_a_binding_chain_to_a_function_with_its_own_database_is_refused_at_compile() -> (
+    None
+):
+    """A compile builds the step's node, which checks the chain as bound."""
+    first, function = _unbound_proxy()
+    second, _ = _unbound_proxy()
+    job = PipelineJob(
+        name="ephemeral_switch", database=InMemoryArrowDatabase(), auto_compile=False
+    )
+    with job:
+        _proxy_pod(first)(_source(), label="proxied", ephemeral=True)
+    first.bind(second)
+    second.bind(_cached(function, InMemoryArrowDatabase()))
+    with pytest.raises(ValueError, match=OWN_DATABASE_REFUSAL):
+        job.compile()
+
+
+@pytest.mark.parametrize("orchestrator", list(ORCHESTRATORS))
+def test_a_refused_ephemeral_recording_leaves_the_proxy_free(orchestrator: str) -> None:
+    """A refused ephemeral recording leaves nothing behind: the proxy is then bound
+    to a function with its own result database for the persistent step, which
+    stores there."""
+    proxy, function = _unbound_proxy()
+    pod = _proxy_pod(proxy)
+    job = PipelineJob(name="ephemeral_switch", database=InMemoryArrowDatabase())
+    with job:
+        source = _source()
+        pod(source, label="proxied")
+        with pytest.raises(ValueError, match="already recorded with ephemeral=False"):
+            pod(source, label="proxied", ephemeral=True)
+
+    owned = InMemoryArrowDatabase()
+    proxy.bind(_cached(function, owned))
+    assert _run(job, orchestrator).ok
+    assert owned.list_table_paths() != []
+
+
+@pytest.mark.parametrize("orchestrator", list(ORCHESTRATORS))
+@pytest.mark.parametrize("order", ["plain_first", "chained_first"])
+def test_two_ephemeral_proxy_steps_in_either_order(
+    orchestrator: str, order: str
+) -> None:
+    """With two ephemeral steps, only the one whose chain owns a database is named,
+    whichever is recorded first; nothing is written."""
+    plain, plain_function = _unbound_proxy()
+    chained, chained_function = _unbound_proxy()
+    plain.bind(plain_function)
+    database = InMemoryArrowDatabase()
+    job = PipelineJob(name="ephemeral_switch", database=database)
+    steps = [("plain", plain), ("chained", chained)]
+    with job:
+        source = _source()
+        for label, proxy in steps if order == "plain_first" else steps[::-1]:
+            _proxy_pod(proxy)(source, label=label, ephemeral=True)
+    owned = InMemoryArrowDatabase()
+    chained.bind(_cached(chained_function, owned))
+    with pytest.raises(ValueError, match=OWN_DATABASE_REFUSAL) as refused:
+        _run(job, orchestrator)
+    assert "'chained'" in str(refused.value)
+    assert "'plain'" not in str(refused.value)
+    assert owned.list_table_paths() == []
+    assert database.list_table_paths() == []
 
 
 # ---------------------------------------------------------------------------

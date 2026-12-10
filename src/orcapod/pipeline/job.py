@@ -23,7 +23,10 @@ from orcapod.core.database_writes import (
 )
 from orcapod.core.identity_chains import argument_occurrences, graph_hash
 from orcapod.core.nodes import JobNode
-from orcapod.core.nodes.function_node import FunctionJobNode
+from orcapod.core.nodes.function_node import (
+    FunctionJobNode,
+    require_ephemeral_steps_store_nothing,
+)
 from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.nodes.source_node import (
     SourceJobNode,
@@ -751,6 +754,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             if validate_nodes is not None:
                 validate_nodes(nodes)
             self._refuse_dropped_attachments(nodes)
+            require_ephemeral_steps_store_nothing(nodes)
             # The ephemeral database is checked here too, on every new node before
             # any is published or attached, so a refusal leaves the job as it was
             # (ITL-2184).
@@ -2257,6 +2261,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 "PipelineJob has no compiled pipeline. "
                 "Record invocations inside a 'with job:' block first."
             )
+        # An ephemeral step whose function, through a proxy's binding, would store
+        # its results is refused before any source is read (ITL-2184).
+        require_ephemeral_steps_store_nothing(self._persistent_node_map.values())
         # Live inputs can change in place after a binding has been checked.
         require_live_source_bindings(self._persistent_node_map.values())
 
@@ -3122,6 +3129,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # default, made if needed), never the one the template's temporary job
         # made; checked before anything changes (ITL-2184).
         ephemeral_database = self._ephemeral_database_for(nodes)
+        require_ephemeral_steps_store_nothing(added_nodes)
         self._require_storable_ephemeral_results(added_nodes, ephemeral_database)
         staged._attach_database_views(*destination_views, nodes=added_nodes)
         if ephemeral_database is not None:

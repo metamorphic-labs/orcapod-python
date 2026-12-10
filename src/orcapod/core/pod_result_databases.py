@@ -46,15 +46,6 @@ def result_cache_owners(*roots: object) -> list[object]:
     return found
 
 
-def function_result_databases(function: object) -> list[object]:
-    """The result databases a data function and the functions under it declare."""
-    return [
-        database
-        for owner in _function_chain(function, set())
-        if (database := getattr(owner, "result_database", None)) is not None
-    ]
-
-
 def _function_chain(function: object, visited: set[int]) -> list[object]:
     """A data function and every function it wraps or delegates to, each once."""
     found: list[object] = []

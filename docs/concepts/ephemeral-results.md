@@ -158,6 +158,7 @@ Each is refused when the step is recorded or the job is built, never in the midd
 | `ephemeral=True` on a pod applied to a stream outside `with job:` or `with pipeline:` | `ValueError` (nothing is kept there anyway) |
 | `ephemeral=True` on a function that takes the invocation context | `ValueError` |
 | `ephemeral=True` on a function pod that declares its own result database | `ValueError` |
+| Bound a function proxy of an ephemeral step, directly or through other proxies, to a function with its own result database | `ValueError` at compile or before the run reads anything |
 | Recorded one step twice, once ephemeral and once not | `ValueError` |
 | `job.set_ephemeral_database(None)` with an ephemeral step | `ValueError` |
 

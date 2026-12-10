@@ -445,6 +445,41 @@ def _pipeline_meta_schema() -> pa.Schema:
     )
 
 
+def require_ephemeral_steps_store_nothing(nodes: Iterable[object]) -> None:
+    """Refuse ephemeral steps whose function would store their results (ITL-2184).
+
+    A function pod over a ``DataFunctionProxy`` reaches its function only through
+    the proxy's binding, which stays free to change after the step is recorded,
+    through any chain of proxies. So every ephemeral function node's whole chain is
+    checked again where nothing has been written yet: at compile and before every
+    run, before any source is read.
+
+    Args:
+        nodes: The nodes to check; other kinds of node are ignored.
+
+    Raises:
+        ValueError: Naming, in name order, every ephemeral step whose function, or
+            a function it is bound to, declares its own result database.
+    """
+    offending = sorted(
+        node.label
+        for node in nodes
+        if isinstance(node, FunctionNodeBase)
+        and node.ephemeral
+        and any(
+            database is not None for database in result_databases_of_pods(node.producer)
+        )
+    )
+    if offending:
+        raise ValueError(
+            f"Ephemeral steps {', '.join(map(repr, offending))} cannot run: each "
+            "function, or a function bound to it through a function proxy, declares "
+            "its own result database, which would store the step's results; "
+            "ephemeral means nothing of them persists. Bind a function without its "
+            "result database, or drop ephemeral=True."
+        )
+
+
 def require_discoverable_pipeline_records(
     table: pa.Table, *, node_hash: bytes | None = None
 ) -> None:
@@ -661,6 +696,7 @@ def run_job_node(
     from orcapod.pipeline.node_run import (
         check_sources,
         database_write_scope,
+        refuse_ephemeral_steps_that_store,
         refuse_interrupted_job_install,
         depends_on_job_nodes,
         refuse_unloadable_inputs,
@@ -676,6 +712,9 @@ def run_job_node(
     require_live_source_bindings([node])
     require_consistent_sources([(f"node {node.label!r}", node)])
     refuse_interrupted_job_install(node)
+    # An ephemeral step whose function, through a proxy's binding, would store its
+    # results is refused before any source is read (ITL-2184).
+    refuse_ephemeral_steps_that_store(node)
     # A source read under two restrictions, or a caching operator over a restricted
     # source, is refused before any source is checked and before anything is
     # computed or written (ITL-1218).
