@@ -110,8 +110,14 @@ def _refuses_save_and_publish(job: PipelineJob, tmp_path: Path) -> None:
     assert CALLS == []
 
 
-def _recovers(job: PipelineJob, database: InMemoryArrowDatabase, runner: str) -> None:
-    """A completed bind and compile finish the graph; the run and save work."""
+def _recovers(
+    job: PipelineJob, database: InMemoryArrowDatabase | None, runner: str
+) -> None:
+    """A completed bind (with a database) and compile finish the graph; the run works."""
+    if database is None:
+        job.compile()
+        # A job without a database gets one to run (its own refusal, not a mark).
+        database = InMemoryArrowDatabase()
     job.bind(database=database)
     job.compile()
     _run(job, runner)
@@ -123,10 +129,11 @@ def _recovers(job: PipelineJob, database: InMemoryArrowDatabase, runner: str) ->
         assert slot._get_binding_owner() is job  # pyright: ignore[reportPrivateUsage]  # every published slot is the job's
 
 
+@pytest.mark.parametrize("with_database", [True, False], ids=["database", "none"])
 @pytest.mark.parametrize("refused", ["runs", "save-and-publish"])
 @pytest.mark.parametrize("runner", ["sync", "run_async"])
 def test_a_compile_stopped_at_any_line_refuses_every_run_save_and_publish(
-    runner: str, refused: str, tmp_path: Path
+    runner: str, refused: str, with_database: bool, tmp_path: Path
 ) -> None:
     """Wherever the compile stops, a marked job refuses every run, save and publish.
 
@@ -139,7 +146,7 @@ def test_a_compile_stopped_at_any_line_refuses_every_run_save_and_publish(
     while True:
         line += 1
         CALLS.clear()
-        database = InMemoryArrowDatabase()
+        database = InMemoryArrowDatabase() if with_database else None
         job = _job_with_pending_steps(database)
         if not _compile_stopping_at_line(job, line):
             break
