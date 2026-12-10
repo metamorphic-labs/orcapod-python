@@ -1608,12 +1608,21 @@ data. The rules:
   the element walk, so the error and hint are those of a short container. Only an exact
   `list`, `set` or `dict` is screened or skipped, tested with `type(value) is ...` before
   its length or any view is read: a subclass is always walked (its views may disagree
-  with the `items()` storage reads, or raise). Other elements of a
-  large container (objects, inner containers) are left to storage; when storage refuses
-  the output, it is checked again with `walk_all=True` (`_convert_outputs`), so the
-  error names the element as for a short container. Storage may also truncate
-  silently (`1.5` in an `int` field of an object in a list of 11 is stored as `1`;
-  documented and pinned by `test_output_check_limit.py`). Never walk every element again.
+  with the `items()` storage reads, or raise). The only other elements left to
+  storage are those of the one allowlist, `_left_to_storage` (a plain scalar, `T | None`,
+  `list[T]` or `dict[K, V]` of allowed types, at any depth), which pyarrow stores from
+  the value alone. Every other element (a user class, `File`, `Path`, a tensor, a set,
+  anything with a logical type) is always walked: its storage relies on the instance
+  check (a raw string for a `File` would be stored and fail to read back; review of
+  5c5dc5bef). When storage refuses the output, it is checked again with
+  `walk_all=True` (`_convert_outputs`), so the error names the element as for a short
+  container. Storage may also truncate silently (`1.5` in a `list[int]` inside a list of
+  11 is stored as `1`; documented and pinned by `test_output_check_limit.py`). The walk
+  for converted tensors (`tensor_conversions`) keeps its own stack (no recursion) and,
+  for a function output, enters at most `OUTPUT_TENSOR_WALK_LIMIT` containers and
+  objects; past that limit, or on any failure, the output is checked with
+  `walk_all=True` and refused on a mismatch, and a conforming value is then walked
+  without a limit (`_output_tensor_conversions`). Never walk every element again.
   What is stored for a subclass instance is decided by the logical type of the declared
   class (developer, November 12, 2026, ITL-871): a plain user class is stored as the base
   (the declared class's fields only; subclass-only fields are omitted and do not enter the

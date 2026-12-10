@@ -35,20 +35,51 @@ The output check is a convenience: it gives a specific error and hint for a retu
 value that does not match its declared type, and it must stay cheap (developer
 decision, ITL-2132). A container with more elements than this is checked as a
 container (a list is a list, a set a set, a dict a dict), and its elements are not
-walked one by one. Where the elements are declared a plain scalar type
-(``_screened_types``), their types are screened at C speed instead
-(``set(map(type, ...))``), and where they are declared a ``Literal`` their types and
-values (``_literal_members``): when every element passes, nothing more is done;
-otherwise the elements are walked as for a short container, so a wrong element gets
-the same error and hint. Elements of any other
-declared type (a user class, a nested container) in a large container are left to
-storage, which may refuse them with a less specific error, or convert them silently
-(pyarrow stores ``1.5`` given for an ``int`` as ``1``).
+walked one by one when their declared type allows it:
+
+- Elements declared a plain scalar type (``_screened_types``) are screened at C speed
+  (``set(map(id, map(type, ...)))``), and elements declared a ``Literal`` by type and
+  value (``_literal_members``): when every element passes, nothing more is done;
+  otherwise the elements are walked as for a short container, so a wrong element gets
+  the same error and hint.
+- Elements declared a type of ``_left_to_storage`` (a list or dict of plain scalars,
+  at any depth) are left to storage, which refuses a wrong element or converts it as
+  pyarrow does (``1.5`` given for an ``int`` is stored as ``1``).
+- Elements of every other declared type (a user class, ``File``, ``Path``, a tensor,
+  a set, anything with a logical type) are always walked: their storage relies on the
+  Python instance check, and a value that skips it can be stored in a form that
+  cannot be read back.
 """
 
 _PLAIN_SCALAR_TYPES: frozenset[type] = frozenset(
     {bool, int, float, str, bytes, dt.date, dt.datetime, dt.time, dt.timedelta}
 )
+
+
+def _left_to_storage(declared: object) -> bool:
+    """Whether elements declared ``declared`` may be left to storage in a large container.
+
+    The one allowlist of element types a large container's elements are not walked
+    for (ITL-2132): a plain scalar type (``_PLAIN_SCALAR_TYPES``, a NumPy scalar type),
+    ``T | None`` of an allowed ``T``, and ``list[T]`` or ``dict[K, V]`` of allowed
+    types, at any depth. pyarrow stores these from the Python value alone: it refuses
+    a value it cannot convert, and converts the rest (``1.5`` given for an ``int`` is
+    stored as ``1``, a tuple as a list). Every other type, any type with a logical type
+    (a user class, ``File``, ``Path``, a tensor), a set, a ``Literal`` and an
+    unparameterized container, is walked: its storage relies on the instance check.
+    """
+    origin = typing.get_origin(declared)
+    args = typing.get_args(declared)
+    if origin in (typing.Union, types.UnionType):
+        non_none = [a for a in args if a is not type(None)]
+        return (
+            len(non_none) == 1
+            and len(non_none) < len(args)
+            and _left_to_storage(non_none[0])
+        )
+    if origin in (list, dict):
+        return bool(args) and all(map(_left_to_storage, args))
+    return declared in _PLAIN_SCALAR_TYPES or _numpy_type(declared) is not None
 
 
 # The exact classes of ``Literal`` members the ``Literal`` screen accepts: builtin
@@ -207,8 +238,9 @@ def _screen_passes(elements: typing.Iterable[object], declared: object) -> bool:
     other elements through another view (a ``dict`` subclass's ``values()`` against its
     ``items()``, which storage reads) or raise from one, so it is always walked.
 
-    True when ``declared`` is not screened (its elements are left unchecked), when
-    every element's type is exactly one the screen accepts, or, for a ``Literal`` of
+    True when ``declared`` is not screened but its elements are left to storage
+    (``_left_to_storage``), when every element's type is exactly one the screen
+    accepts, or, for a ``Literal`` of
     builtin members (``_LITERAL_SCREEN_CLASS_IDS``), when every element is one of its
     members by type and value. Element classes are compared by identity (``id``), as
     the walk does (``type(x) is ...``), never by equality, which a metaclass can
@@ -236,9 +268,9 @@ def _screen_passes(elements: typing.Iterable[object], declared: object) -> bool:
             steps = itertools.chain.from_iterable(zip(class_ids, pairs, strict=True))
             return all(map(accepted_steps.__contains__, steps))
         accepted = _screened_types(declared)
-        return accepted is None or set(map(id, map(type, elements))) <= {
-            id(cls) for cls in accepted
-        }
+        if accepted is None:
+            return _left_to_storage(declared)
+        return set(map(id, map(type, elements))) <= {id(cls) for cls in accepted}
     except Exception:  # Any failure: the element walk reports the element.
         return False
 

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import sys
 import warnings
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from typing import Any
 
 from orcapod.errors import ValueConversionWarning
@@ -39,14 +39,34 @@ def _is_tensor_type(cls: type) -> bool:
     return any(qualified_name(base) == _TENSOR_CLASS for base in cls.__mro__)
 
 
-def tensor_conversions(value: Any) -> tuple[str, ...]:
+_LEAF_CLASS_IDS: frozenset[int] = frozenset(
+    map(id, (bool, int, float, complex, str, bytes, type(None)))
+)
+"""Classes of values that hold no tensor, compared by identity (``id``)."""
+
+
+class TensorWalkLimitError(Exception):
+    """The walk for converted tensors visited more containers than it was allowed."""
+
+
+def tensor_conversions(value: Any, *, max_visits: int | None = None) -> tuple[str, ...]:
     """Describe what storing ``value`` converts in the torch tensors it holds.
 
-    Looks at ``value`` itself and, recursively, at the items of lists and tuples,
-    the values of dicts and the stored fields of dataclass and pydantic instances.
+    Looks at ``value`` itself and at the items of lists and tuples, the values of
+    dicts and the stored fields of dataclass and pydantic instances, at any depth.
+    The walk keeps its own stack, so a deep value does not reach Python's recursion
+    limit. It remembers the ids of the containers and objects on its current path
+    only (added on entry, removed on exit): a value that contains itself is not
+    entered again, and storage refuses it; an ancestor is alive while it is walked,
+    so its id is never reused by another value (a getter's fresh list), and no id of
+    a scalar is held.
 
     Args:
         value: Any value about to be stored.
+        max_visits: The most containers and objects to enter; ``None`` for no limit.
+            A value whose parts are shared (one list held twice at each of many
+            levels) is entered once per reference, so its walk can be far longer
+            than its size.
 
     Returns:
         The conversions, in first-seen order without repeats:
@@ -54,47 +74,64 @@ def tensor_conversions(value: Any) -> tuple[str, ...]:
         ``"with autograd history (a grad_fn)"`` for one that is not a leaf.
         Empty when storing converts nothing. A ``meta`` tensor is not
         listed: it holds no data and storing it is refused.
+
+    Raises:
+        TensorWalkLimitError: If the walk would enter more than ``max_visits``
+            containers and objects.
     """
     found: dict[str, None] = {}
-    _collect(value, found, set())
+    ancestors: set[int] = set()
+    # One frame per container or object on the current path: its id and an iterator
+    # over what it holds. The iterator keeps the container alive while it is walked.
+    stack: list[tuple[int, Iterator[Any]]] = []
+    visits = 0
+
+    def enter(item: Any) -> None:
+        nonlocal visits
+        cls = type(item)
+        if id(cls) in _LEAF_CLASS_IDS:
+            return
+        if _is_tensor_type(cls):
+            device = item.device
+            if device.type not in ("cpu", "meta"):
+                found[f"on device '{device}'"] = None
+            if item.grad_fn is not None:
+                found[_HAS_HISTORY] = None
+            return
+        if isinstance(item, (list, tuple, dict)):
+            items: Iterable[Any] = item.values() if isinstance(item, dict) else item
+            if set(map(id, map(type, items))) <= _LEAF_CLASS_IDS:
+                return  # Only scalars: nothing to enter.
+            children: Iterator[Any] = iter(items)
+        elif cls.__module__ != "builtins" and class_kind(cls) is not None:
+            children = (getattr(item, name) for name in stored_field_names(cls))
+        else:
+            return
+        if id(item) in ancestors:
+            return
+        visits += 1
+        if max_visits is not None and visits > max_visits:
+            raise TensorWalkLimitError(
+                f"the walk for converted tensors entered more than {max_visits} "
+                "containers and objects"
+            )
+        ancestors.add(id(item))
+        stack.append((id(item), children))
+
+    enter(value)
+    while stack:
+        item_id, children = stack[-1]
+        child = next(children, _END)
+        if child is _END:
+            stack.pop()
+            ancestors.discard(item_id)
+        else:
+            enter(child)
     return tuple(found)
 
 
-def _collect(value: Any, found: dict[str, None], ancestors: set[int]) -> None:
-    """Add the conversions of ``value`` and the values it contains to ``found``.
-
-    ``ancestors`` holds the ids of the containers and objects on the current path
-    from the outer value down to ``value``: one is added on entry and removed on exit,
-    so a value that contains itself (``cycle.append(cycle)``) is not recursed into
-    again, and storage refuses it. Only ancestors are held, never a value already left
-    or a scalar: an ancestor is alive while it is walked, so its id is not reused by
-    another value (a getter's fresh list), and the set grows with depth only.
-    """
-    if _is_tensor_type(type(value)):
-        device = value.device
-        if device.type not in ("cpu", "meta"):
-            found[f"on device '{device}'"] = None
-        if value.grad_fn is not None:
-            found[_HAS_HISTORY] = None
-        return
-    if isinstance(value, (list, tuple, dict)):
-        items: Iterable[Any] = value.values() if isinstance(value, dict) else value
-        fields: list[str] = []
-    elif type(value).__module__ != "builtins" and class_kind(type(value)) is not None:
-        items = ()
-        fields = stored_field_names(type(value))
-    else:
-        return
-    if id(value) in ancestors:
-        return
-    ancestors.add(id(value))
-    try:
-        for item in items:
-            _collect(item, found, ancestors)
-        for name in fields:
-            _collect(getattr(value, name), found, ancestors)
-    finally:
-        ancestors.discard(id(value))
+_END = object()
+"""Marks the end of a frame's iterator in ``tensor_conversions``."""
 
 
 def describe(conversions: Iterable[str]) -> str:

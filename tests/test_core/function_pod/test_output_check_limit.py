@@ -4,9 +4,10 @@ The check of a returned value against its declared type is a convenience and mus
 cheap: a list, set or dict with more than ``ELEMENT_CHECK_LIMIT`` elements is checked as
 a container, and its elements are not walked one by one. Elements declared a plain
 scalar type are screened by their exact types at C speed, and a wrong one is reported
-exactly as in a short container. Elements of any other declared type in a large
-container are left to storage; the cases where storage converts such an element
-silently are pinned here, as documented.
+exactly as in a short container. Elements declared a list or dict of plain scalars are
+left to storage; the cases where storage converts such an element silently are pinned
+here, as documented. Elements of every other declared type (a user class, a file, a
+path, a set) are always walked.
 """
 
 from __future__ import annotations
@@ -15,14 +16,17 @@ import asyncio
 import datetime as dt
 import enum
 import random
+import time
 import tracemalloc
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
 import pytest
 
-from orcapod import errors, function_pod
+from orcapod import File, errors, function_pod
+from orcapod.core import data_function
 from orcapod.contexts import get_default_context
 from orcapod.semantic_types import output_conformance
 from orcapod.sources import DictSource
@@ -207,42 +211,39 @@ def test_a_conforming_large_container_is_accepted(declared: Any, value: Any) -> 
     assert check_conformance(value, declared, converter) is None  # pyright: ignore[reportArgumentType]
 
 
-def test_a_large_list_of_objects_is_not_walked() -> None:
-    """Objects in a large list are not checked: the check accepts a wrong field the
-    same values in a short list are refused for."""
+def test_a_large_list_of_objects_is_walked() -> None:
+    """Objects in a large list are walked: a user class's storage relies on the
+    instance check, so the wrong field is refused as in a short list."""
     converter = get_default_context().type_converter
     wrong = Count(count=1.5)  # pyright: ignore[reportArgumentType]  # the wrong field type is the point of the test
-    short = [wrong]
-    long = [wrong, *_padding(Count(1))]
-    mismatch = check_conformance(short, list[Count], converter)  # pyright: ignore[reportArgumentType]
-    assert mismatch is not None
-    assert mismatch.describe() == "[0].count is float, expected int"
-    assert check_conformance(long, list[Count], converter) is None  # pyright: ignore[reportArgumentType]
+    short = check_conformance([wrong], list[Count], converter)  # pyright: ignore[reportArgumentType]
+    long = check_conformance([wrong, *_padding(Count(1))], list[Count], converter)  # pyright: ignore[reportArgumentType]
+    assert short is not None
+    assert long is not None
+    assert long.describe() == short.describe() == "[0].count is float, expected int"
 
 
-def test_a_large_list_of_objects_at_depth_is_not_walked() -> None:
-    """A large list inside an object inside a short list is not walked either."""
+def test_a_large_list_of_objects_at_depth_is_walked() -> None:
+    """A large list inside an object inside a short list is walked too."""
     converter = get_default_context().type_converter
     wrong = Count(count=1.5)  # pyright: ignore[reportArgumentType]  # the wrong field type is the point of the test
-    assert (
-        check_conformance([Counts([wrong])], list[Counts], converter)  # pyright: ignore[reportArgumentType]
-        is not None
-    )
     long = [Counts([wrong, *_padding(Count(1))])]
-    assert check_conformance(long, list[Counts], converter) is None  # pyright: ignore[reportArgumentType]
+    mismatch = check_conformance(long, list[Counts], converter)  # pyright: ignore[reportArgumentType]
+    assert mismatch is not None
+    assert mismatch.describe() == "[0].items[0].count is float, expected int"
 
 
-def test_storage_truncates_a_float_field_of_an_object_in_a_large_list() -> None:
-    """The documented gap: a float in an ``int`` field of an object in a large list is
-    not checked, and pyarrow stores it truncated (``1.5`` as ``1``), while the object
-    passed on in memory keeps it. The same value in a short list is refused."""
-    wrong = Count(count=1.5)  # pyright: ignore[reportArgumentType]  # the wrong field type is the point of the test
-    _refusal(list[Count], [wrong])
-    pod = make_pod(list[Count], [wrong, *_padding(Count(1))])
+def test_storage_truncates_a_float_in_a_list_of_ints_in_a_large_list() -> None:
+    """The documented gap: a list of plain scalars inside a large list is left to
+    storage, and pyarrow stores a float given for an ``int`` truncated (``1.5`` as
+    ``1``), while the value passed on in memory keeps it. The same value in a short
+    list is refused."""
+    _refusal(list[list[int]], [[1.5]])
+    pod = make_pod(list[list[int]], [[1.5], *_padding([1])])
     table = pod.pod(make_source()).as_table()
     stored = table.column("y").to_pylist()[0]
-    assert stored[0] == {"count": 1}
-    assert type(stored[0]["count"]) is int
+    assert stored[0] == [1]
+    assert type(stored[0][0]) is int
 
 
 def test_storage_refuses_a_text_field_of_an_object_in_a_large_list() -> None:
@@ -255,11 +256,12 @@ def test_storage_refuses_a_text_field_of_an_object_in_a_large_list() -> None:
     assert str(long_error) == str(short_error)
 
 
-def test_large_outputs_are_checked_without_walking_their_elements(
+def test_large_lists_of_floats_are_screened_without_walking_their_elements(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """500 objects of 500 floats each: the check visits the outer list only (the
-    measured case of ITL-2132, which took about 0.19 s before)."""
+    """500 objects of 500 floats each: the check walks the outer list, each object and
+    its field, and screens each list of floats without walking it (the measured case
+    of ITL-2132, which took about 0.19 s before)."""
     calls = 0
     original = output_conformance._Checker.check  # pyright: ignore[reportPrivateUsage]
 
@@ -273,7 +275,7 @@ def test_large_outputs_are_checked_without_walking_their_elements(
     value = [Trace([rng.random() for _ in range(500)]) for _ in range(500)]
     converter = get_default_context().type_converter
     assert check_conformance(value, list[Trace], converter) is None  # pyright: ignore[reportArgumentType]
-    assert calls == 1
+    assert calls == 1 + 500 * 2
 
 
 class _ShowsOtherItems(dict[str, Any]):
@@ -523,10 +525,10 @@ def test_a_list_that_contains_itself_is_refused_with_its_path(
     assert "'y'" in str(error)
 
 
-def _two_outputs_pod(counts: list[Count]) -> Any:
+def _two_outputs_pod(counts: list[Any]) -> Any:
     """A pod over two data columns returning two outputs, ``counts`` first."""
 
-    def fn(x: int, z: str) -> tuple[list[Count], str]:
+    def fn(x: int, z: str) -> tuple[list[list[int]], str]:
         return counts, z
 
     return function_pod(output_keys=["counts", "label"])(fn)
@@ -545,17 +547,17 @@ def _two_column_source(order: tuple[str, ...]) -> DictSource:
 def test_the_limit_is_inclusive_at_ten_elements(
     path: str, order: tuple[str, ...]
 ) -> None:
-    """At exactly ten elements every element is checked: a ``float`` in an ``int``
-    field of an object is refused naming its output, with two outputs, two tags and
-    two data columns, on both stream paths; at eleven it is stored truncated."""
-    wrong = Count(count=1.5)  # pyright: ignore[reportArgumentType]  # the wrong field type is the point of the test
-    ten = [wrong, *[Count(1)] * (ELEMENT_CHECK_LIMIT - 1)]
+    """At exactly ten elements every element is checked: a ``float`` in a list of
+    ``int`` is refused naming its output, with two outputs, two tags and two data
+    columns, on both stream paths; at eleven the inner list is left to storage and
+    stored truncated."""
+    ten = [[1.5], *[[1]] * (ELEMENT_CHECK_LIMIT - 1)]
     error = _refusal_on(path, _two_outputs_pod(ten), _two_column_source(order))
     assert "'counts'" in str(error)
-    assert "[0].count is float, expected int" in str(error)
-    stored = _two_outputs_pod([*ten, Count(1)]).pod(_two_column_source(order))
+    assert "[0][0] is float, expected int" in str(error)
+    stored = _two_outputs_pod([*ten, [1]]).pod(_two_column_source(order))
     table = stored.as_table()
-    assert table.column("counts").to_pylist()[0][0] == {"count": 1}
+    assert table.column("counts").to_pylist()[0][0] == [1]
     assert table.column("label").to_pylist() == ["one"]
 
 
@@ -592,3 +594,102 @@ def test_the_tensor_walk_holds_no_scalar_ids() -> None:
     finally:
         tracemalloc.stop()
     assert peak < 1_000_000
+
+
+def _deep_lists(depth: int) -> list[Any]:
+    """A list of eleven lists whose first holds ``depth`` nested one-element lists."""
+    value: Any = 1
+    for _ in range(depth):
+        value = [value]
+    return [value, *[[1]] * ELEMENT_CHECK_LIMIT]
+
+
+def _shared_lists(doublings: int) -> list[Any]:
+    """A list of eleven lists whose first holds one list referenced twice at each of
+    ``doublings`` levels: a few dozen lists, ``2 ** doublings`` paths."""
+    node: Any = [1]
+    for _ in range(doublings):
+        node = [node, node]
+    return [node, *[[1]] * ELEMENT_CHECK_LIMIT]
+
+
+@pytest.mark.parametrize("path", ["sync", "async"])
+def test_a_value_nested_deeper_than_declared_is_refused_with_its_path(
+    path: str,
+) -> None:
+    """1,500 nested lists inside a large ``list[list[int]]`` are refused with the error
+    a short list gets, on both stream paths: the walk for converted tensors keeps its
+    own stack and does not reach Python's recursion limit."""
+    pod = make_pod(list[list[int]], _deep_lists(1500), name="fn")
+    error = _refusal_on(path, pod, make_source())
+    assert "[0][0] is list, expected int" in str(error)
+    assert "'y'" in str(error)
+
+
+@pytest.mark.parametrize("path", ["sync", "async"])
+def test_a_value_of_shared_parts_is_refused_without_walking_every_path(
+    path: str,
+) -> None:
+    """One list referenced twice at each of 25 levels (33 million paths) inside a
+    large ``list[list[int]]`` is refused with the error a short list gets, on both
+    stream paths, in well under a second: the walk for converted tensors stops at its
+    limit and every element is checked."""
+    pod = make_pod(list[list[int]], _shared_lists(25), name="fn")
+    start = time.perf_counter()
+    error = _refusal_on(path, pod, make_source())
+    assert time.perf_counter() - start < 5
+    assert "[0][0] is list, expected int" in str(error)
+    assert "'y'" in str(error)
+
+
+def test_a_conforming_value_over_the_walk_limit_is_walked_for_tensors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A conforming value whose walk exceeds the limit is checked in full and then
+    walked without a limit, so it is stored as before."""
+    monkeypatch.setattr(data_function, "OUTPUT_TENSOR_WALK_LIMIT", 3)
+    value = [[[1, 2]] * 3] * (ELEMENT_CHECK_LIMIT + 1)
+    pod = make_pod(list[list[list[int]]], value, name="fn")
+    table = pod.pod(make_source()).as_table()
+    assert table.column("y").to_pylist()[0] == value
+
+
+@pytest.mark.parametrize("path", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("declared", "wrong", "good", "expected"),
+    [
+        pytest.param(
+            list[File], "/no/such/file", None, "[0] is str, expected", id="file"
+        ),
+        pytest.param(
+            list[Path], "relative/path", Path("p"), "[0] is str, expected", id="path"
+        ),
+        pytest.param(
+            list[Count],
+            Count(count=1.5),  # pyright: ignore[reportArgumentType]  # the wrong field type is the point of the test
+            Count(1),
+            "[0].count is float",
+            id="object",
+        ),
+        pytest.param(
+            list[set[int]], [1, 2], {1}, "[0] is list, expected set[int]", id="set"
+        ),
+    ],
+)
+def test_elements_outside_the_storage_allowlist_are_walked_in_a_large_list(
+    path: str, declared: Any, wrong: Any, good: Any, expected: str, tmp_path: Any
+) -> None:
+    """Elements whose storage relies on the instance check (a file, a path, a user
+    class, a set) are walked in a large list, on both stream paths: a raw path for a
+    ``File`` is refused as in a short list, never stored in a form that cannot be read
+    back."""
+    if good is None:
+        file = tmp_path / "f.txt"
+        file.write_text("x")
+        good = File(file)
+    short = _refusal_on(path, make_pod(declared, [wrong], name="fn"), make_source())
+    long = _refusal_on(
+        path, make_pod(declared, [wrong, *_padding(good)], name="fn"), make_source()
+    )
+    assert expected in str(short)
+    assert str(long) == str(short)

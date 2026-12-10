@@ -286,14 +286,19 @@ structure without including returned dictionary keys or converter messages.
     `Literal` whose values are all `str`, `int`, `bool`, `bytes` or `None`, their types
     and values (a `Literal` of enum members is checked element by element, since their
     hash can run your code). A wrong element is reported exactly as in a short list. A
-    subclass of `list`, `set` or `dict` is always checked element by element. Elements
-    of any other type in a
-    large container, such as objects or inner lists, are left to storage. When storage
-    refuses the output, its elements are checked then, so the error names the element
-    as for a short list. But storage does not refuse every wrong value: Arrow stores
-    `1.5` given for an `int` field as `1`. So `[Count(count=1.5)]` declared
-    `list[Count]` is refused, while the same object in a list of 11 is stored with
-    `count` truncated to `1`.
+    subclass of `list`, `set` or `dict` is always checked element by element.
+
+    Only one other kind of element is left unchecked in a large container: a list or
+    dictionary of the plain scalar types above (`list[int]`, `dict[str, float]`, at any
+    depth, each optionally `| None`), which Arrow stores from the value alone. Every
+    other element (an object of your class, a `File`, a `Path`, a tensor, an array, a
+    `set`, anything with a logical type) is always checked one by one, because its
+    storage relies on that check: a plain string given for a `File` could otherwise be
+    stored and then fail to read back. When storage refuses the output, its elements are
+    checked then, so the error names the element as for a short list. But storage does
+    not refuse every wrong value: Arrow stores `1.5` given for an `int` as `1`. So
+    `[[1.5]]` declared `list[list[int]]` is refused, while the same inner list in a list
+    of 11 is stored as `[1]`.
 
 A declared type that storage cannot keep is refused when the pod is defined, before any value
 is returned. A dictionary is stored as a list of key/value structs, and Arrow cannot hold a
