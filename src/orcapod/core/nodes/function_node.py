@@ -2881,7 +2881,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         self._stale_tables_checked = False
         self._current_tables_checked = False
         self._unlisted_store_reported = False
-        self.ephemeral_result_database = database
+        # The writer is replaced before the reference is published: until the
+        # reference names *database*, a caller that compares it (the job's
+        # ephemeral attachment) applies this setter again, so an interruption at
+        # any line never leaves the reference naming *database* while the writer
+        # still writes to the previous one (ITL-2184).
         if database is not None and self._function_pod is not None:
             self._ephemeral_cached_pod = CachedFunctionPod(
                 result_pod(self._function_pod),
@@ -2889,6 +2893,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             )
         else:
             self._ephemeral_cached_pod = None
+        self.ephemeral_result_database = database
 
     def _require_ephemeral_pod(self) -> CachedFunctionPod:
         """Return the pod that computes and stores this ephemeral node's results.

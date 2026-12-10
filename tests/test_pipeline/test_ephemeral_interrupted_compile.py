@@ -14,8 +14,10 @@ refused; a bind does not lift the refusal.
 from __future__ import annotations
 
 import asyncio
+import sys
 from collections.abc import Callable
 from pathlib import Path
+from types import FrameType
 from typing import Any
 from unittest import mock
 
@@ -234,3 +236,147 @@ def test_an_interrupted_bind_after_an_interrupted_compile_keeps_the_attachment_o
     job.compile()
     _run(job, how)
     _results_in_the_ephemeral_database(job, database)
+
+
+# --- Review of f5f0a21: every line of the attachment, with or without a database -----
+#
+# (1) A job with no database marked nothing owed: the compile's checks returned
+# before the mark, so after an interrupted attachment and a bind the runs were
+# allowed and the new node kept the private database it was built with.
+# (2) The node's setter published its database before replacing its writer: an
+# interruption between the two left the node naming the job's ephemeral database
+# while writing to the previous one, and the next attachment, seeing the name,
+# skipped it.
+
+
+class _LineInterruption:
+    """Raise ``KeyboardInterrupt`` at the ``at``-th line run inside ``code``.
+
+    Only calls that ``applies`` accepts (by their frame) count. ``fired`` says
+    whether the interruption happened: a sweep stops when it no longer does.
+    """
+
+    def __init__(
+        self, code: Any, at: int, applies: Callable[[FrameType], bool] = lambda _: True
+    ) -> None:
+        self.code = code
+        self.at = at
+        self.applies = applies
+        self.seen = 0
+        self.fired = False
+        self._previous: Any = None
+
+    def _local(self, frame: FrameType, event: str, _arg: object) -> Any:
+        if event == "line" and not self.fired:
+            self.seen += 1
+            if self.seen == self.at:
+                self.fired = True
+                raise KeyboardInterrupt
+        return self._local
+
+    def _global(self, frame: FrameType, event: str, _arg: object) -> Any:
+        if event != "call" or frame.f_code is not self.code or self.fired:
+            return None
+        if not self.applies(frame):
+            return None
+        return self._local
+
+    def __enter__(self) -> _LineInterruption:
+        self._previous = sys.gettrace()
+        sys.settrace(self._global)
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        sys.settrace(self._previous)
+
+
+def _setter_of_product(frame: FrameType) -> bool:
+    """The job's call of the setter on ``product``, not its constructor's."""
+    node = frame.f_locals["self"]
+    return node.label == "product" and node.ephemeral_result_database is not None
+
+
+SWEPT: dict[str, tuple[Any, Callable[[FrameType], bool]]] = {
+    "node-setter": (
+        FunctionJobNode.set_ephemeral_database.__code__,
+        _setter_of_product,
+    ),
+    "job-attachment": (
+        PipelineJob._attach_ephemeral_database.__code__,  # pyright: ignore[reportPrivateUsage]  # the attachment swept line by line
+        lambda _: True,
+    ),
+}
+
+
+def _job_interrupted_at(
+    swept: str, at: int, given: bool, with_database: bool
+) -> tuple[PipelineJob, bool]:
+    """A job whose compile of ``product`` was stopped at line ``at`` of ``swept``.
+
+    Returns:
+        The job and whether the interruption happened (a line past the end does
+        not stop the compile).
+    """
+    source = _source()
+    job = PipelineJob(
+        "job", InMemoryArrowDatabase() if with_database else None, auto_compile=False
+    )
+    if given:
+        job.set_ephemeral_database(InMemoryArrowDatabase())
+    with job:
+        add.pod(source, label="total", ephemeral=True)
+    job.compile()
+    with job:
+        multiply.pod(source, label="product", ephemeral=True)
+    code, applies = SWEPT[swept]
+    with _LineInterruption(code, at, applies) as interruption:
+        try:
+            job.compile()
+        except KeyboardInterrupt:
+            assert interruption.fired
+    return job, interruption.fired
+
+
+def _results_only_in_the_ephemeral_database(job: PipelineJob) -> None:
+    """Both steps name, and write to, the job's ephemeral database only."""
+    ephemeral = job.ephemeral_database
+    assert ephemeral is not None
+    for label in ("total", "product"):
+        node = job.nodes[label]
+        assert isinstance(node, FunctionJobNode)
+        assert node.ephemeral_result_database is ephemeral, label
+        pod = node._ephemeral_cached_pod  # pyright: ignore[reportPrivateUsage]  # the writer, checked against the name
+        assert pod is not None
+        assert pod.result_database is ephemeral, label
+    assert any("multiply" in path for path in ephemeral.list_table_paths())
+    assert job.nodes["product"].as_table().num_rows == 3
+    database = job._database  # pyright: ignore[reportPrivateUsage]  # the regular database holds no ephemeral result
+    if database is not None:
+        assert not any(
+            "multiply" in path and "rdb_v1" in path
+            for path in database.list_table_paths()
+        )
+
+
+@pytest.mark.parametrize("how", ["sync", "async"])
+@pytest.mark.parametrize("with_database", [False, True], ids=["no-db", "db"])
+@pytest.mark.parametrize("given", [False, True], ids=["default", "given"])
+@pytest.mark.parametrize("swept", list(SWEPT))
+def test_an_attachment_stopped_at_any_line_stores_results_in_the_ephemeral_database(
+    swept: str, given: bool, with_database: bool, how: str, tmp_path: Path
+) -> None:
+    """Stopped at every line: runs are refused, also after a bind, until a compile;
+    then every result goes to the job's ephemeral database."""
+    at = 1
+    while True:
+        job, fired = _job_interrupted_at(swept, at, given, with_database)
+        if not fired:
+            break
+        _refuses_every_run(job, tmp_path)
+        job.bind(database=InMemoryArrowDatabase())
+        _refuses_every_run(job, tmp_path)
+        job.compile()
+        _run(job, how)
+        _results_only_in_the_ephemeral_database(job)
+        at += 1
+    assert at > 1, "the sweep never reached the swept code"

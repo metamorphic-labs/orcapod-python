@@ -769,33 +769,32 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             # any is published or attached, so a refusal leaves the job as it was
             # (ITL-2184).
             self._require_storable_ephemeral_results(nodes)
-            if database_views is None:
-                return
-            # A node kept from the last compile keeps what is attached to it
-            # (ITL-2122): the job's databases go to new nodes only.
-            self._require_attachable_databases(
-                (node for node in nodes if id(node) not in self._kept_node_ids),
-                *database_views,
-            )
-            # Check stored feedback with the views the compiled nodes will have: a
-            # kept node its own, a new one the job's pipeline view.
-            pipeline_db, _ = database_views
-            with prospective_stored_source_database_views(
-                self,
-                pipeline_db,
-                attach_functions=self._unresolved_result_database is None,
-                new_nodes=nodes,
-                kept=frozenset(
-                    id(node) for node in nodes if id(node) in self._kept_node_ids
-                ),
-            ):
-                for node in nodes:
-                    if isinstance(node, SourceJobNode):
-                        dependency = independent_source_dependency(
-                            node.bound_source, self
-                        )
-                        if dependency is not None:
-                            raise binding_dependency_error(dependency, node.name)
+            if database_views is not None:
+                # A node kept from the last compile keeps what is attached to it
+                # (ITL-2122): the job's databases go to new nodes only.
+                self._require_attachable_databases(
+                    (node for node in nodes if id(node) not in self._kept_node_ids),
+                    *database_views,
+                )
+                # Check stored feedback with the views the compiled nodes will have: a
+                # kept node its own, a new one the job's pipeline view.
+                pipeline_db, _ = database_views
+                with prospective_stored_source_database_views(
+                    self,
+                    pipeline_db,
+                    attach_functions=self._unresolved_result_database is None,
+                    new_nodes=nodes,
+                    kept=frozenset(
+                        id(node) for node in nodes if id(node) in self._kept_node_ids
+                    ),
+                ):
+                    for node in nodes:
+                        if isinstance(node, SourceJobNode):
+                            dependency = independent_source_dependency(
+                                node.bound_source, self
+                            )
+                            if dependency is not None:
+                                raise binding_dependency_error(dependency, node.name)
             # From here to the end of the installation below, an interruption
             # leaves published nodes without the job's databases. Each node knows
             # its job before it is published, so its own run() sees the mark.
@@ -807,7 +806,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     and id(node) not in self._kept_node_ids
                 ):
                     node._set_binding_owner(self)  # pyright: ignore[reportPrivateUsage]  # owner before publication (ITL-2122)
-            self._interrupted_install = "compile"
+            if database_views is not None:
+                self._interrupted_install = "compile"
+            # The ephemeral attachment is owed with or without the job's databases:
+            # a job with none still gives its new nodes its ephemeral database.
             self._ephemeral_attachment_owed = (
                 previous_owed or frozenset()
             ) | frozenset(
