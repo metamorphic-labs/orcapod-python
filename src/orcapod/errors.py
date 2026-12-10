@@ -764,6 +764,19 @@ class SpiralDBObserverNotSupportedError(SpiralDBWriteNotSupportedError):
     """
 
 
+class SavedCredentialError(ValueError):
+    """A saved configuration holds a connection credential, or a setting that chooses one.
+
+    A saved job never connects with a credential its file holds: the loader supplies
+    credentials from their own environment or provider. Raised before anything
+    connects, for a PostgreSQL connection string with a secret (``password``,
+    ``sslpassword``, ...) or a setting that chooses or controls a credential
+    (``passfile``, ``service``, ``sslkey``, ...) in every load (ITL-2143), and, in a
+    read-only view or a repository load, for Delta storage options with a secret. The
+    message names the parameters it found and never their values.
+    """
+
+
 class SpiralDBSignInError(RuntimeError):
     """SpiralDB cannot be reached without a person signing in; the message says how.
 

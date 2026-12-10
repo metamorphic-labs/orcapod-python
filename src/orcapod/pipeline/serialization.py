@@ -37,6 +37,7 @@ from orcapod.logical_types.identifier import (
 )
 from orcapod.protocols.core_protocols.sources import SourceProtocol
 from orcapod.semantic_types._schema_conversion import arrow_schema_for_types
+from orcapod.errors import SavedCredentialError
 from orcapod.types import Schema
 from orcapod.types.argument_groups import SymmetricGroup
 from orcapod.utils.canonical_type_names import canonical_module_name
@@ -581,14 +582,6 @@ def saved_source_kind(config: Any) -> str:
     return "unknown source kind"
 
 
-class SavedCredentialError(ValueError):
-    """A saved source configuration embeds a connection credential.
-
-    A reader view never connects with a credential the publisher saved; the reader
-    supplies credentials from their own environment or provider.
-    """
-
-
 SAVED_CREDENTIAL_REASON = (
     "the saved source configuration embeds a connection credential, which a reader "
     "view never uses; supply credentials from your own environment or provider "
@@ -607,7 +600,8 @@ def refuse_saved_credentials(config: Any) -> None:
 
     At any depth, the `dsn` of a PostgreSQL connection config (a PostgreSQL
     table source's own, or a PostgreSQL connector's) is checked with
-    ``dsn_may_hold_secret``, and the `storage_options` of a Delta database
+    ``refuse_saved_dsn`` (which ``from_config`` also applies, in every load mode,
+    ITL-2143), and the `storage_options` of a Delta database
     config (a cached source's cache database) for a credential option the Delta
     save policy omits, before anything connects. Only those configs are read:
     a key of the same name elsewhere (a column named `dsn` in a saved schema) is
@@ -619,11 +613,12 @@ def refuse_saved_credentials(config: Any) -> None:
         config: A saved source config, or any value nested in one.
 
     Raises:
-        SavedCredentialError: If a connection string holds, or may hold, a secret.
+        SavedCredentialError: If a connection string holds, or may hold, a
+            reader-owned parameter, or storage options hold a secret.
     """
     from orcapod.core.sources.postgresql_table_source import PostgreSQLTableSource
     from orcapod.databases.delta_lake_databases import storage_options_hold_secret
-    from orcapod.databases.postgresql_connector import dsn_may_hold_secret
+    from orcapod.databases.postgresql_connector import refuse_saved_dsn
 
     if isinstance(config, dict):
         entries = cast("dict[str, Any]", config)
@@ -632,8 +627,8 @@ def refuse_saved_credentials(config: Any) -> None:
             or entries.get("connector_type") == "postgresql"
         )
         dsn = entries.get("dsn")
-        if postgresql and isinstance(dsn, str) and dsn_may_hold_secret(dsn):
-            raise SavedCredentialError(SAVED_CREDENTIAL_REASON)
+        if postgresql and isinstance(dsn, str):
+            refuse_saved_dsn(dsn)
         if entries.get("type") == "delta_table" and storage_options_hold_secret(
             entries.get("storage_options")
         ):
@@ -654,7 +649,8 @@ def source_rebuild_failure_reason(
     from orcapod.errors import SpiralDBSignInError
 
     if isinstance(failure, SavedCredentialError):
-        return SAVED_CREDENTIAL_REASON
+        # Library-written text that names parameters, never their values.
+        return str(failure)
     if isinstance(failure, FileNotFoundError):
         return "the source file is missing"
     if isinstance(failure, SpiralDBSignInError):

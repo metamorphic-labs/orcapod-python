@@ -702,7 +702,6 @@ def test_postgres_job_database_and_source_wrappers(tmp_path: Path) -> None:
         "host": "localhost",
         "port": "5432",
         "dbname": "mydb",
-        "passfile": "/tmp/test.pgpass",
     }
     assert PipelineJob.load(path, database=database).database is database
 
@@ -783,7 +782,8 @@ def test_cached_source_fallback_scrubs_a_legacy_dsn(
     postgres.reset_mock()
     postgres.side_effect = RuntimeError(PASSWORD)
     loaded = CachedSource.from_config(config)
-    postgres.assert_called_once_with(_dsn(), autocommit=False)
+    # The saved password and password file are refused before connecting (ITL-2143).
+    postgres.assert_not_called()
     saved = loaded.to_config()
     assert PASSWORD not in json.dumps(saved) + caplog.text
     assert SSL_PASSWORD not in json.dumps(saved) + caplog.text
@@ -1045,14 +1045,15 @@ def test_password_removal_preserves_source_object_consistency(
     loaded = PipelineJob.load(path)
     assert loaded.sources[a] is loaded.sources[b]
 
-    # Older files that explicitly recorded different credentials still take
-    # separate rebuild paths and are subject to the normal consistency check.
+    # Older files that recorded credentials are refused before anything connects,
+    # in a full load too (ITL-2143): both slots are left unbound.
     legacy = json.loads(path.read_text())
     legacy["bindings"]["sources"][a]["dsn"] = _dsn()
     legacy["bindings"]["sources"][b]["dsn"] = _dsn("other-password")
     _ = path.write_text(json.dumps(legacy))
-    with pytest.raises(InconsistentSourceError, match="distinct source objects"):
-        _ = PipelineJob.load(path)
+    loaded = PipelineJob.load(path)
+    assert a not in loaded.sources
+    assert b not in loaded.sources
 
     second = PostgreSQLTableSource(
         _dsn("other-password"),

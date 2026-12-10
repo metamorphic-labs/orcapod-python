@@ -2275,7 +2275,6 @@ def test_reader_view_never_connects_with_a_saved_credential(
 ) -> None:
     """A legacy saved DSN with a secret is refused before anything connects."""
     from orcapod.databases import PostgreSQLConnector
-    from orcapod.pipeline.serialization import SAVED_CREDENTIAL_REASON
     from orcapod.sources import PostgreSQLTableSource
 
     pytest.importorskip("psycopg")
@@ -2318,7 +2317,9 @@ def test_reader_view_never_connects_with_a_saved_credential(
     ):
         if read_only:
             view = repository.load(entry.name, database=database, read_only=True)
-            assert view.unavailable["input"] == SAVED_CREDENTIAL_REASON
+            reason = view.unavailable["input"]
+            assert "saved PostgreSQL connection string" in reason
+            assert "SYNTHETIC-SECRET" not in reason
             assert "input" not in view.nodes
         else:
             loaded = repository.load(entry.name, database=database)
@@ -2495,10 +2496,8 @@ def test_saved_credential_check_reads_only_connection_configs(
 def test_saved_credential_check_refuses_connection_credentials(
     config: dict[str, object],
 ) -> None:
-    from orcapod.pipeline.serialization import (
-        SavedCredentialError,
-        refuse_saved_credentials,
-    )
+    from orcapod.errors import SavedCredentialError
+    from orcapod.pipeline.serialization import refuse_saved_credentials
 
     pytest.importorskip("psycopg")
     with pytest.raises(SavedCredentialError):

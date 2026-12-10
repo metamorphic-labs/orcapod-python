@@ -151,7 +151,7 @@ settings) writes the string without the parameters.
   parameters the saved string holds changes. No format version bump. No hash, golden value,
   stored path or source id moves: the connection string enters no identity.
 - **Public behaviour changes** (for the coordinator to bring to the developer):
-  1. `to_config()` of a PostgreSQL connector or table source omits 16 more parameters.
+  1. `to_config()` of a PostgreSQL connector or table source omits 15 more parameters.
   2. A full file load (not only a reader view) refuses a saved string with a reader-owned
      parameter, including a hand-written `password` (Q1).
   3. `dsn_may_hold_secret` (public name in `databases/postgresql_connector.py`, not
@@ -177,7 +177,27 @@ settings) writes the string without the parameters.
 - Docs: `docs/concepts/pipeline-job.md` (save and load sections) and the PostgreSQL part of
   `docs/concepts/sources.md` state the rule and the environment variables.
 
-## Open questions
+## Decisions (coordinator, 2026-12-09)
+
+- Q1: yes, one rule in every load mode, full file loads included. Q2: yes, `user` stays a
+  saved connection setting. An unparseable string is refused, naming nothing.
+- The existing `SavedCredentialError` is reused, moved to `orcapod.errors` (no new class),
+  exported and given an API reference entry.
+
+## As implemented
+
+- The check is `refuse_saved_dsn` in `databases/postgresql_connector.py`, applied by
+  `PostgreSQLConnector.from_config` and `PostgreSQLTableSource.from_config`, so every
+  path that rebuilds one from a saved config (a job load in any mode, a nested cached or
+  derived source, an observer's or a dependency's database) refuses it.
+  `refuse_saved_credentials` uses the same function for its early check in reader views.
+- A connector database (`bindings.database` / `bindings.result_database` over a
+  connector) is never rebuilt from a saved job (the loader must pass it), so there is no
+  load path to test there; its save is tested.
+- A view's unavailable reason for a `SavedCredentialError` is the error's own text
+  (library-written, parameter names only).
+
+## Open questions (answered above)
 
 - **Q1. Refuse in a full file load too?** Recommended: yes, for both sets, so that one rule
   holds in every mode and a hand-edited file cannot choose the loader's credential. The

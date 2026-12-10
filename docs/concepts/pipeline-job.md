@@ -696,11 +696,23 @@ It also omits the other secret values listed in
 [Delta storage options omitted on save](#delta-storage-options-omitted-on-save).
 It saves all other values verbatim, including account names, client and tenant IDs,
 usernames, credential-file paths, role ARNs, and AWS external IDs.
-For PostgreSQL, when psycopg parses the connection string and finds `password`,
-`sslpassword`, or `oauth_client_secret`, it serializes the remaining settings. This
-includes omitting a URI password that psycopg returns as the `password` keyword.
-If psycopg is unavailable, cannot parse the string, or finds no secret keywords,
-the connection string is saved as given. A user-written `PollingSource` implementer
+For PostgreSQL, the saved connection string says where to connect, never who the
+reader is or how they prove it. When psycopg parses the connection string, the save
+omits every reader-owned parameter and keeps the other settings:
+
+- the secrets `password` (also a URI password, which psycopg returns as `password`),
+  `sslpassword`, `oauth_client_secret`, `scram_client_key` and `scram_server_key`;
+- the settings that choose or control a credential: `passfile`, `service`,
+  `servicefile`, `sslcert`, `sslkey`, `sslcertmode`, `krbsrvname`, `gsslib`,
+  `gssdelegation`, `oauth_issuer`, `oauth_client_id`, `oauth_scope` and
+  `sslkeylogfile`.
+
+Every other setting is saved, including `host`, `port`, `dbname`, `user`, `sslmode`,
+`sslrootcert` and `require_auth`. If psycopg is unavailable, cannot parse the string,
+or finds none of these parameters, the connection string is saved as given; a load
+refuses a string it cannot parse (below). A source or connector you build in code
+connects with your own string as given: the rule applies only to what is saved and
+loaded. A user-written `PollingSource` implementer
 is responsible for keeping credentials out of its `to_config()` return value.
 
 **Known limitation (ITL-1708).** A credential embedded in a URL or path value is saved
@@ -725,13 +737,25 @@ available and otherwise keeps the recorded settings, with the same credentials
 omitted. A job loaded from a pipeline repository saves its recorded source settings
 the same way, whether or not they could be rebuilt. A read-only view, and a job loaded from a
 pipeline repository, never connect with a credential saved in the file where the loader
-checks for one: the connection string of a PostgreSQL source or connector (an older file
-can hold one with a password), and the storage options of a Delta database (a cached
+checks for one: the storage options of a Delta database (a cached
 source's cache, or the job's own database and result database). A job loaded from a
-repository leaves such a source, or such a database, unbound. A read-only view never opens
+repository leaves such a source, or such a database, unbound.
+
+Every load (a full load, a read-only view, and a load from a pipeline repository)
+refuses a saved PostgreSQL connection string that holds one of the reader-owned
+parameters above, or that it cannot parse, before anything connects: a file Orcapod
+saves never holds one, so such a string was written by hand or by an earlier version.
+The source is left unbound (a read-only view reports it unavailable), with a
+`SavedCredentialError` whose message names the parameters and never their values.
+Remove them from the saved file, or bind your own source with
+`job.bind(sources={...})`. The reader supplies credentials as libpq reads them: from
+the environment (`PGPASSWORD`, `PGPASSFILE`, `PGSERVICE`, `PGSERVICEFILE`, `PGSSLCERT`,
+`PGSSLKEY`, `PGSSLCERTMODE`, `PGKRBSRVNAME`, `PGGSSLIB`, `PGGSSDELEGATION`), or from
+their own password file (`~/.pgpass`) and service file (`~/.pg_service.conf`). A job
+saved over a service alone (`service=<name>`, with the host and database in the
+service file) is saved without them, so its reader sets `PGSERVICE`. A read-only view never opens
 a source's cache: it reads the wrapped source directly, so a source whose only saved
-credential is in its cache's storage options stays available in the view; a source
-whose own connection string holds a password is reported unavailable. The reader
+credential is in its cache's storage options stays available in the view. The reader
 supplies credentials from their own environment or provider.
 
 The file records each node's own Arrow types, so saving types
