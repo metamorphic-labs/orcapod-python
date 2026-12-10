@@ -32,6 +32,7 @@ from typing_extensions import override
 from orcapod import contexts
 from orcapod.core.base import isolating_identity_hashes
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
+from orcapod.core.nodes.stored_source_alias import StoredSourceAlias
 from orcapod.core.data_tags import (
     mark_data_tags,
     data_tag_names,
@@ -956,7 +957,9 @@ class OperatorNode(OperatorNodeBase):
 # ---------------------------------------------------------------------------
 
 
-class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
+class OperatorJobNode(
+    StoredSourceAlias, ProvenanceMethods, RunHoldingNode, OperatorNodeBase
+):
     """DB-backed execution node for operator pod invocations.
 
     Stream node representing an operator invocation with optional DB persistence.

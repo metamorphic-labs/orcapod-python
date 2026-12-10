@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import warnings
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
@@ -19,6 +20,7 @@ from orcapod.contexts.stored import (
 )
 from orcapod.core.data_function import declaration_for, function_output_schema_hash
 from orcapod.core.data_tags import stored_data_tags, without_tag_kind_marks
+from orcapod.core.nodes.stored_source_alias import ENTRY_AS_SOURCE_DEPRECATION_MESSAGE
 from orcapod.core.nodes.function_node import (
     FunctionJobNode,
     StoredFunctionTables,
@@ -93,6 +95,20 @@ class StoredFunctionResult:
         return self._node.stored_source(
             source_id=derived_source_name(name, self.node_content_hash)
         )
+
+    def as_source(
+        self, *, pipeline_name: str | tuple[str, ...] | None = None
+    ) -> DerivedSource:
+        """Deprecated alias of ``stored_source()``, with the same arguments and result.
+
+        Kept for existing users (ITL-2219); issues a ``FutureWarning`` on every call.
+        Removal is ITL-2220.
+
+        Args:
+            pipeline_name: As for ``stored_source()``.
+        """
+        warnings.warn(ENTRY_AS_SOURCE_DEPRECATION_MESSAGE, FutureWarning, stacklevel=2)
+        return self.stored_source(pipeline_name=pipeline_name)
 
 
 @dataclass(frozen=True, slots=True)

@@ -61,6 +61,12 @@ This is a greenfield project pre-v0.1.0. Do NOT add backward-compatibility shims
 re-exports, aliases, or deprecation wrappers when making design or implementation changes.
 Just change the code and update all references directly.
 
+as_source() is a deliberate deprecated alias of stored_source() (function and operator
+job nodes, one definition in core/nodes/stored_source_alias.py, and the
+StoredFunctionResult entry of discover_function_results), kept for existing users (developer, December 10, 2026, ITL-2219): it issues a FutureWarning and
+returns the same result. Do not remove it without the developer's decision; removal is
+ITL-2220.
+
 The keyed backend is SpiralDBKeyedConnector (databases/spiraldb_keyed/). A saved
 job uses connector_type: spiraldb_keyed. Loading the retired spiraldb connector
 type raises an error naming spiraldb_keyed. The source kind stays spiraldb_table.

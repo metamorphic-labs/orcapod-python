@@ -1490,6 +1490,8 @@ forms: its identity may change in a later release.
 and presents them as a new source. You get one by calling `stored_source()` on the node, for
 example `job.bmi.stored_source()`. This is useful for chaining pipeline stages: run a
 job, then use one of its outputs as the input of a new pipeline.
+`as_source()` is a deprecated alias of `stored_source()`, on a node and on an entry of
+`discover_function_results`: it returns the same source and issues a `FutureWarning`.
 
 The default source id includes the job's name and the node's content hash, for example
 `derived_v1:analysis/nightly:content_hash_v1:<hex>`. Job name components are joined with `/`.

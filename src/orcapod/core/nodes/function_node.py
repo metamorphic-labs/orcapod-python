@@ -43,6 +43,7 @@ from orcapod.core.output_bindings import (
     invalidate_output_lineage,
 )
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
+from orcapod.core.nodes.stored_source_alias import StoredSourceAlias
 from orcapod.core.sources.spiraldb_entries import (
     RetainedOutputHashes,
     without_retained_output_hashes,
@@ -1801,7 +1802,9 @@ def _joined_from_stored(
     return pa.Table.from_arrays(columns, names=names)
 
 
-class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
+class FunctionJobNode(
+    StoredSourceAlias, ProvenanceMethods, RunHoldingNode, FunctionNodeBase
+):
     """DB-backed execution node for function pod invocations.
 
     Created by ``PipelineJob`` at run time; never recorded inside a plain
