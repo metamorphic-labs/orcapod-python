@@ -1291,7 +1291,20 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
     def _replace_source_binding(
         self, slot: SourceJobNode, source: cp.StreamProtocol | None
     ) -> None:
-        """Apply a setter change through the same transaction as bind()."""
+        """Apply a setter change through the same transaction as bind().
+
+        Raises:
+            RuntimeError: If ``slot`` is a slot an interrupted compile replaced and
+                no compile has released yet (ITL-2206); nothing is changed.
+        """
+        if all(node is not slot for node in self._persistent_node_map.values()):
+            # Carried until a compile completes and releases it: not in the graph,
+            # so the job's transaction cannot change it.
+            self._refuse_interrupted_install("change the binding of a replaced slot of")
+            raise RuntimeError(
+                f"Slot {slot.name!r} is not a slot of job {self.name!r}: a compile "
+                "replaced it. Call job.compile() to release it."
+            )
         self._apply_source_bindings(self._prepare_source_bindings([(slot, source)]))
 
     def _prepare_source_bindings(
