@@ -3372,6 +3372,7 @@ class DeltaTableDatabase:
         record_key = self._get_record_key(record_path)
         pending = self._pending_batches.get(record_key)
         id_field = records.schema.field(self.RECORD_ID_COLUMN)
+        align_id_to = None
         if pending is not None:
             held_type = pending.schema.field(id_field.name).type
             if not id_field.type.equals(held_type):
@@ -3383,13 +3384,7 @@ class DeltaTableDatabase:
                         f"Record ID column {id_field.name!r} has type {id_field.type}, "
                         f"but the pending batch stores {held_type}."
                     )
-                # Only the Arrow offset layout differs. Keep the already queued
-                # layout without invoking payload schema handling for this ID.
-                records = records.set_column(
-                    records.schema.get_field_index(id_field.name),
-                    id_field.with_type(held_type),
-                    records[id_field.name].cast(held_type),
-                )
+                align_id_to = held_type
         self._require_stored_id_type(record_path, id_field)
 
         # Step 2: Deduplicate within the input, keeping the last occurrence.
@@ -3431,6 +3426,14 @@ class DeltaTableDatabase:
         # its field metadata and nested attributes instead (ITL-1334).
         self._refuse_changed_attributes(record_path, filtered_table.schema)
         self._refuse_declared_nulls(record_path, filtered_table)
+
+        if align_id_to is not None:
+            # Align offset widths only after checking the original ID attributes.
+            filtered_table = filtered_table.set_column(
+                filtered_table.schema.get_field_index(id_field.name),
+                id_field.with_type(align_id_to),
+                filtered_table[id_field.name].cast(align_id_to),
+            )
 
         # Step 5: Handle schema compatibility (the pending batch is only staged)
         schema_compatible_table, staged_pending = self._handle_schema_compatibility(

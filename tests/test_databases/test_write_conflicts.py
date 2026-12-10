@@ -453,6 +453,53 @@ def test_delta_still_coerces_payload_with_equivalent_id_layouts(
     assert sorted(cast(list[int], reopened["value"].to_pylist())) == [1, 2]
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_delta_checks_nested_id_metadata_before_aligning_offsets(
+    tmp_path: Path, reverse: bool
+) -> None:
+    """An ID's item metadata is checked in both directions of offset alignment."""
+
+    def layout(field: "pa.Field[Any]", *, large: bool) -> pa.DataType:
+        return pa.large_list(field) if large else pa.list_(field)
+
+    held = pa.field("item", pa.int64(), metadata={"unit": "a"})
+    changed = held.with_metadata({"unit": "b"})
+    db = DeltaTableDatabase(tmp_path)
+    db.add_records(
+        PATH,
+        pa.table(
+            {"id": pa.array([[1]], type=layout(held, large=reverse)), "value": [10]}
+        ),
+    )
+    with pytest.raises(InputValidationError, match=r"__record_id\[\].*metadata"):
+        db.add_records(
+            PATH,
+            pa.table(
+                {
+                    "id": pa.array([[2]], type=layout(changed, large=not reverse)),
+                    "value": [99],
+                }
+            ),
+            skip_duplicates=True,
+        )
+    db.add_records(
+        PATH,
+        pa.table(
+            {"id": pa.array([[2]], type=layout(held, large=not reverse)), "value": [20]}
+        ),
+        flush=True,
+    )
+    stored = DeltaTableDatabase(tmp_path).get_all_records(PATH, record_id_column="id")
+    assert stored is not None
+    assert stored.sort_by("value").to_pylist() == [
+        {"id": [1], "value": 10},
+        {"id": [2], "value": 20},
+    ]
+    id_type = stored.schema.field("id").type
+    assert isinstance(id_type, pa.LargeListType)
+    assert id_type.value_field.metadata == {b"unit": b"a"}
+
+
 @pytest.mark.parametrize(
     ("committed", "incoming", "message"),
     [

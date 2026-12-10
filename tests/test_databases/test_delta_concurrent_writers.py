@@ -494,17 +494,32 @@ def test_a_row_is_skipped_as_stored_only_if_the_table_holds_it_now(
     assert _stored(tmp_path) == sorted(kept + new)
 
 
+@pytest.mark.parametrize(
+    ("initial_type", "replacement_id", "error_types"),
+    [
+        (pa.int64(), "replacement", "string.*int64"),
+        (pa.uint64(), 9, "uint64.*int64"),
+    ],
+    ids=["integer-to-string", "unsigned-to-legacy-signed"],
+)
 def test_flush_refuses_queued_ids_after_an_independent_schema_overwrite(
     tmp_path: Path,
+    initial_type: pa.DataType,
+    replacement_id: str | int,
+    error_types: str,
 ) -> None:
     """A warm handle's queued writes must satisfy the schema loaded at flush."""
     db = DeltaTableDatabase(tmp_path)
-    db.add_records(PATH, pa.table({"id": [1], "value": [10]}), flush=True)
+    db.add_records(
+        PATH,
+        pa.table({"id": pa.array([1], type=initial_type), "value": [10]}),
+        flush=True,
+    )
     initial = db.get_all_records(PATH)
     assert initial is not None and initial["value"].to_pylist() == [10]
 
     uri = str(tmp_path.joinpath(*PATH))
-    replacement = pa.table({"__record_id": ["replacement"], "value": [90]})
+    replacement = pa.table({"__record_id": [replacement_id], "value": [90]})
     deltalake.write_deltalake(
         uri, replacement, mode="overwrite", schema_mode="overwrite"
     )
@@ -512,18 +527,18 @@ def test_flush_refuses_queued_ids_after_an_independent_schema_overwrite(
 
     db.add_records(
         PATH,
-        pa.table({"id": [2, 3], "value": [20, 30]}),
+        pa.table({"id": pa.array([2, 3], type=initial_type), "value": [20, 30]}),
         skip_duplicates=True,
         schema_handling="coerce",
     )
     with pytest.raises(
-        InputValidationError, match="__record_id.*string.*int64.*no longer queued"
+        InputValidationError, match=rf"__record_id.*{error_types}.*no longer queued"
     ):
         db.flush()
     assert deltalake.DeltaTable(uri).version() == overwritten_version
     current = db.get_all_records(PATH, record_id_column="id")
     assert current is not None
-    assert current.to_pylist() == [{"id": "replacement", "value": 90}]
+    assert current.to_pylist() == [{"id": replacement_id, "value": 90}]
 
 
 @pytest.mark.parametrize("replaced", [True, False], ids=["replaced", "own table"])
