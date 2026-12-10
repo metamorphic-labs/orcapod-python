@@ -370,6 +370,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # _interrupted_install, which a bind clears and an interrupted bind
         # overwrites.
         self._ephemeral_attachment_owed: frozenset[int] | None = None
+        # The ephemeral database a set_ephemeral_database call was giving the job's
+        # nodes when it was interrupted, held in a one-element tuple (the database
+        # may be None), until a setter or a compile completes the switch. Marked
+        # before the setter changes anything, so a stopped setter never leaves some
+        # writers on the new database and others on the old one; every run kind,
+        # template import, save and publish refuses meanwhile (ITL-2184, the rule
+        # of ITL-2210).
+        self._ephemeral_switch_owed: "tuple[ArrowDatabaseProtocol | None] | None" = None
         self._retry_attachment_flushes: dict[int, _AttachmentRetry] = {}
         # For a loaded job whose file names a separate result database that is not
         # available (it could not be rebuilt, or it was in memory) and none was given:
@@ -743,6 +751,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         """Rebuild the graph and wire the compiled job's bindings and databases."""
         self._refuse_interrupted_install("compile")
         if self._loaded and not self._has_uncompiled_invocations:
+            # Nothing to compile: a compile still completes an interrupted switch.
+            self._finish_ephemeral_switch()
             return
         if self._loaded:
             self._require_original_bindings()
@@ -874,6 +884,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._interrupted_install = None
         # A node an interrupted compile published is not kept here: it still takes
         # the job's ephemeral database in place of the one it was built with.
+        # An interrupted set_ephemeral_database is completed first: every function
+        # node takes the database it was giving, so a node it already switched is
+        # not kept as one with a database of its own.
+        self._finish_ephemeral_switch()
         owed = self._ephemeral_attachment_owed or frozenset()
         self._attach_ephemeral_database(kept=self._kept_node_ids - owed)
         self._ephemeral_attachment_owed = None
@@ -889,10 +903,22 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 was interrupted before every node it reached received them; or, for
                 any action but a compile, if a compile was interrupted before its
                 nodes received the job's ephemeral database and no compile has
-                completed since (ITL-2184).
+                completed since, or a ``set_ephemeral_database`` call was
+                interrupted and neither a setter nor a compile has completed since
+                (ITL-2184).
         """
         if self._interrupted_install is None:
-            if action == "compile" or self._ephemeral_attachment_owed is None:
+            if action == "compile":
+                return
+            if self._ephemeral_switch_owed is not None:
+                raise RuntimeError(
+                    f"Cannot {action} job {self.name!r}: a set_ephemeral_database "
+                    "call was interrupted before every function node received the "
+                    "new ephemeral database (ITL-2184). Call "
+                    "job.set_ephemeral_database(...) again, or job.compile(): either "
+                    "one that completes gives every node one ephemeral database."
+                )
+            if self._ephemeral_attachment_owed is None:
                 return
             raise RuntimeError(
                 f"Cannot {action} job {self.name!r}: a compile was interrupted before "
@@ -949,7 +975,12 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 else None
             )
             if (
-                ephemeral is not None and ephemeral is not self._ephemeral_database
+                ephemeral is not None
+                and ephemeral is not self._ephemeral_database
+                and not (
+                    self._ephemeral_switch_owed is not None
+                    and ephemeral is self._ephemeral_switch_owed[0]
+                )
             ) or any(
                 (role, id(database)) not in job_views
                 for role, database in _stored_in(prev)
@@ -1538,6 +1569,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         given here. Every function node is given the database, so a node that is
         not ephemeral can still read the results the session holds.
 
+        The job is marked before any node changes. If the setter is interrupted,
+        every run, template import, save and publish is refused until this setter
+        or a compile completes, which gives every function node the new database
+        (ITL-2184, the rule of ITL-2210).
+
         Args:
             database: The database to hold ephemeral results, or ``None`` to detach
                 it from a job that has no ephemeral step.
@@ -1558,8 +1594,33 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     f"nodes {ephemeral} are ephemeral and need an ephemeral database. "
                     "Give another database to replace the current one."
                 )
-        super().set_ephemeral_database(database)
+        else:
+            # Every function node is checked before anything changes, so a refused
+            # database leaves the job, and its mark, as they were (ITL-1162).
+            self._require_storable_ephemeral_results(
+                self._iter_function_job_nodes(), database
+            )
+        # The job is marked first: from here until every node has the database, an
+        # interruption leaves the job refusing every run until a setter or a
+        # compile completes the switch (ITL-2184, the rule of ITL-2210).
+        self._ephemeral_switch_owed = (database,)
+        self._finish_ephemeral_switch()
+
+    def _finish_ephemeral_switch(self) -> None:
+        """Complete the switch an interrupted ``set_ephemeral_database`` began.
+
+        The job names the database the setter was giving, then every function node
+        takes it, and the mark is cleared last. A job with no switch owed is left
+        as it is.
+        """
+        if self._ephemeral_switch_owed is None:
+            return
+        (database,) = self._ephemeral_switch_owed
         self._ephemeral_database = database
+        for node in self._iter_function_job_nodes():
+            if node.ephemeral_result_database is not database:
+                node.set_ephemeral_database(database)
+        self._ephemeral_switch_owed = None
 
     def _require_storable_ephemeral_results(
         self, nodes: Iterable[JobNode], database: "ArrowDatabaseProtocol | None" = None
@@ -1578,7 +1639,12 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             UnstorableColumnError: If the database cannot store a node's result
                 table (ITL-1162).
         """
-        database = self._ephemeral_database if database is None else database
+        if database is None:
+            database = (
+                self._ephemeral_database
+                if self._ephemeral_switch_owed is None
+                else self._ephemeral_switch_owed[0]
+            )
         if database is None:
             return
         for node in nodes:
@@ -2847,6 +2913,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # have a compiled_pipeline from exec graph construction).
         if not self._compiled and self._compiled_pipeline is None:
             raise ValueError("No compiled pipeline to save.")
+        if self._ephemeral_switch_owed is not None:
+            self._refuse_interrupted_install("save")
 
         pipeline = self.compiled_pipeline
 
