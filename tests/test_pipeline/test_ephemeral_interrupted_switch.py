@@ -33,22 +33,24 @@ from orcapod.sources import DictSource
 LABELS = ("total", "product", "difference")
 
 
-@function_pod(output_keys="total")
-def add(x: int, y: int) -> int:
+def _add(x: int, y: int) -> int:
     """Add the inputs."""
     return x + y
 
 
-@function_pod(output_keys="product")
-def multiply(x: int, y: int) -> int:
+def _multiply(x: int, y: int) -> int:
     """Multiply the inputs."""
     return x * y
 
 
-@function_pod(output_keys="difference")
-def subtract(x: int, y: int) -> int:
+def _subtract(x: int, y: int) -> int:
     """Subtract the inputs."""
     return x - y
+
+
+add = function_pod(output_keys="total")(_add)
+multiply = function_pod(output_keys="product")(_multiply)
+subtract = function_pod(output_keys="difference")(_subtract)
 
 
 @function_pod(output_keys="quotient")
@@ -200,7 +202,7 @@ def _run(job: PipelineJob, how: str) -> None:
 
 def _results_in(job: PipelineJob, new: Any, old: Any) -> None:
     """The run after the switch wrote the ephemeral results to ``new`` only."""
-    for name in ("add", "multiply"):
+    for name in ("_add", "_multiply"):
         assert any(name in path for path in new.list_table_paths()), name
         assert not any(name in path for path in old.list_table_paths()), name
     for label in LABELS:
@@ -333,3 +335,124 @@ def test_a_refused_setter_leaves_no_mark(tmp_path: Path) -> None:
     _all_on(job, old)
     job.run()
     job.save(tmp_path / "job.json")
+
+
+# Review of PR 745 at 88793ee (ITL-2184): recovery from a stopped setter must leave
+# every node's reference AND writer on the database the job selects, whichever one
+# the recovery selects, and a compile must neither refuse a node still holding the
+# job's previous database nor fail on a detach owed when it adds an ephemeral step.
+
+
+def _results_only_in(job: PipelineJob, selected: Any, *others: Any) -> None:
+    """The run wrote the ephemeral results to ``selected`` and to none of ``others``."""
+    for name in ("_add", "_multiply"):
+        assert any(name in path for path in selected.list_table_paths()), name
+        for other in others:
+            assert not any(name in path for path in other.list_table_paths()), name
+    for label in LABELS:
+        assert job.nodes[label].as_table().num_rows == 3
+
+
+@pytest.mark.parametrize("how", ["sync", "async"])
+@pytest.mark.parametrize("given", [False, True], ids=["default", "given"])
+@pytest.mark.parametrize("selected", ["new", "previous", "third"])
+def test_a_recovery_selecting_any_database_puts_every_writer_on_it(
+    selected: str, given: bool, how: str, tmp_path: Path
+) -> None:
+    """A setter stopped at any line (a node's writer replaced before its reference
+    included), then a setter selecting the new, the previous or a third database:
+    every node names and writes to the selected one, and the results land there."""
+
+    def recover(job: PipelineJob, old: Any, new: Any) -> None:
+        _stopped_state_is_consistent_or_refused(job, old, tmp_path)
+        third = InMemoryArrowDatabase()
+        choice = {"new": new, "previous": old, "third": third}[selected]
+        job.set_ephemeral_database(choice)
+        _all_on(job, choice)
+        _run(job, how)
+        _all_on(job, choice)
+        _results_only_in(
+            job, choice, *(db for db in (old, new, third) if db is not choice)
+        )
+
+    _sweep(given, recover)
+
+
+@pytest.mark.parametrize("how", ["sync", "async"])
+@pytest.mark.parametrize("given", [False, True], ids=["default", "given"])
+def test_a_compile_rebuilding_nodes_after_a_stopped_setter_completes(
+    given: bool, how: str, tmp_path: Path
+) -> None:
+    """Every step recorded again with another pod object after a stopped setter: a
+    node the setter had not reached holds the job's previous database, which is the
+    job's, not the node's own, so the compile rebuilds it and finishes the switch."""
+
+    def recover(job: PipelineJob, old: Any, new: Any) -> None:
+        marked = _stopped_state_is_consistent_or_refused(job, old, tmp_path)
+        source = job.sources["input"]
+        again = (
+            (function_pod(output_keys="total")(_add), "total", True),
+            (function_pod(output_keys="product")(_multiply), "product", True),
+            (function_pod(output_keys="difference")(_subtract), "difference", False),
+        )
+        with job:
+            for pod, label, ephemeral in again:
+                pod.pod(source, label=label, ephemeral=ephemeral)
+        job.compile()
+        for pod, label, _ in again:
+            assert job.nodes[label].producer is pod.pod
+        selected = new if marked else old
+        _all_on(job, selected)
+        _run(job, how)
+        _all_on(job, selected)
+        _results_only_in(
+            job, selected, *(db for db in (old, new) if db is not selected)
+        )
+
+    _sweep(given, recover)
+
+
+@pytest.mark.parametrize("how", ["sync", "async"])
+def test_a_compile_adding_an_ephemeral_step_completes_a_stopped_detach(
+    how: str, tmp_path: Path
+) -> None:
+    """A detach (``set_ephemeral_database(None)``) stopped at any line on a job with
+    no ephemeral step, then a compile adding one: the new step takes a new database
+    of the job's own, as after a detach that completed, and every node agrees."""
+    at = 1
+    marked = 0
+    while True:
+        source = _source()
+        job = PipelineJob("job", InMemoryArrowDatabase(), auto_compile=False)
+        given = InMemoryArrowDatabase()
+        job.set_ephemeral_database(given)
+        with job:
+            add.pod(source, label="total")
+            multiply.pod(source, label="product")
+        job.compile()
+        with _LineInterruption(SWEPT, at) as interruption:
+            try:
+                job.set_ephemeral_database(None)
+            except KeyboardInterrupt:
+                assert interruption.fired
+        if not interruption.fired:
+            break
+        stopped = _marked(job, tmp_path)
+        with job:
+            divide.pod(source, label="quotient", ephemeral=True)
+        job.compile()
+        selected = job.ephemeral_database
+        assert selected is not None
+        if stopped:
+            assert selected is not given
+            marked += 1
+        else:
+            assert selected is given
+        _all_on(job, selected)
+        _run(job, how)
+        _all_on(job, selected)
+        assert any("divide" in path for path in selected.list_table_paths())
+        if stopped:
+            assert not any("divide" in path for path in given.list_table_paths())
+        at += 1
+    assert marked > 2, "the sweep never reached the switch"
