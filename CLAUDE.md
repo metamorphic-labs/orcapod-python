@@ -1602,8 +1602,9 @@ data. The rules:
   screened by exact type at C speed (`set(map(type, ...))`), a `Literal` by exact type and
   value (`_literal_members`); a mismatch, or any exception while screening, falls back to
   the element walk, so the error and hint are those of a short container. Only an exact
-  `list`, `set` or `dict` is screened or skipped: a subclass is always walked (its views
-  may disagree with the `items()` storage reads). Other elements of a
+  `list`, `set` or `dict` is screened or skipped, tested with `type(value) is ...` before
+  its length or any view is read: a subclass is always walked (its views may disagree
+  with the `items()` storage reads, or raise). Other elements of a
   large container (objects, inner containers) are left to storage, which may truncate
   silently (`1.5` in an `int` field of an object in a list of 11 is stored as `1`;
   documented and pinned by `test_output_check_limit.py`). Never walk every element again.

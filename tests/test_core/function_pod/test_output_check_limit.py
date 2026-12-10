@@ -306,3 +306,58 @@ def test_an_element_whose_class_cannot_be_hashed_is_refused_in_a_large_list() ->
     short_error = _refusal(list[int], [1, _UnhashableClass()])
     long_error = _refusal(list[int], [1, _UnhashableClass(), *_padding(1)])
     assert str(long_error) == str(short_error)
+
+
+class _KeysRaise(dict[str, Any]):
+    """A dict whose ``keys()`` raises; its ``items()`` are valid."""
+
+    def keys(self) -> Any:  # pyright: ignore[reportImplicitOverride]
+        raise RuntimeError("keys() is not available")
+
+
+class _LenRaisesList(list[Any]):
+    """A list whose ``len()`` raises."""
+
+    def __len__(self) -> int:  # pyright: ignore[reportImplicitOverride]
+        raise RuntimeError("len() is not available")
+
+
+class _LenRaisesSet(set[Any]):
+    """A set whose ``len()`` raises."""
+
+    def __len__(self) -> int:  # pyright: ignore[reportImplicitOverride]
+        raise RuntimeError("len() is not available")
+
+
+def _mismatch_text(value: Any, declared: Any) -> str | None:
+    """The check's description of ``value`` against ``declared``, or None."""
+    converter = get_default_context().type_converter
+    mismatch = check_conformance(value, declared, converter)  # pyright: ignore[reportArgumentType]
+    return None if mismatch is None else str(mismatch.describe())
+
+
+@pytest.mark.parametrize("size", [ELEMENT_CHECK_LIMIT, ELEMENT_CHECK_LIMIT + 1])
+def test_a_dict_subclass_whose_keys_raise_is_walked_at_any_size(size: int) -> None:
+    """A dict subclass is walked through ``items()`` before any view is read, so one
+    whose ``keys()`` raises is checked at 11 entries exactly as at 10."""
+    good = _KeysRaise({str(i): "yes" for i in range(size)})
+    assert _mismatch_text(good, dict[str, Literal["yes"]]) is None
+    bad = _KeysRaise({"x": "no", **{str(i): "yes" for i in range(size - 1)}})
+    assert _mismatch_text(bad, dict[str, Literal["yes"]]) == (
+        "[*] is str, expected Literal['yes']"
+    )
+
+
+@pytest.mark.parametrize("container", [_LenRaisesList, _LenRaisesSet])
+@pytest.mark.parametrize("size", [ELEMENT_CHECK_LIMIT, ELEMENT_CHECK_LIMIT + 1])
+def test_a_list_or_set_subclass_is_walked_without_taking_its_length(
+    container: type, size: int
+) -> None:
+    """A list or set subclass is walked before its length is read, so one whose
+    ``len()`` raises is checked at 11 elements exactly as at 10."""
+    declared = list[int] if container is _LenRaisesList else set[int]
+    assert _mismatch_text(container(range(size)), declared) is None
+    bad = container([1.5, *range(size - 1)])
+    text = _mismatch_text(bad, declared)
+    assert text is not None
+    assert text.endswith("is float, expected int")

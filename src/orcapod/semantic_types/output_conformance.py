@@ -181,14 +181,14 @@ def _literal_members(declared: object) -> frozenset[tuple[type, object]] | None:
     return None
 
 
-def _screen_passes(
-    container: object, elements: typing.Iterable[object], declared: object
-) -> bool:
-    """Return whether the elements of a large container need no element walk.
+def _screen_passes(elements: typing.Iterable[object], declared: object) -> bool:
+    """Return whether the elements of a large exact container need no element walk.
 
-    Only an exact ``list``, ``set`` or ``dict`` is screened: a subclass can show other
-    elements through another view (a ``dict`` subclass's ``values()`` against its
-    ``items()``, which storage reads), so it is always walked. For an exact container,
+    The caller screens only an exact ``list``, ``set`` or ``dict``, tested with
+    ``type(value) is ...`` before its length or any view is read: a subclass can show
+    other elements through another view (a ``dict`` subclass's ``values()`` against its
+    ``items()``, which storage reads) or raise from one, so it is always walked.
+
     True when ``declared`` is not screened (its elements are left unchecked), when
     every element's type is exactly one the screen accepts, or, for a ``Literal``,
     when every element is one of its members by type and value. Any exception raised
@@ -197,8 +197,6 @@ def _screen_passes(
     gives False, so the element walk reports the element. ``elements`` is iterated
     more than once, so it must be a collection or a view.
     """
-    if type(container) not in (list, set, dict):
-        return False
     try:
         members = _literal_members(declared)
         if members is not None:
@@ -295,8 +293,10 @@ class _Checker:
         if origin is list:
             if not isinstance(value, list):
                 return self.near(NearMiss.ITERABLE_FOR_LIST, value, declared)
-            if len(value) > ELEMENT_CHECK_LIMIT and _screen_passes(
-                value, value, args[0] if args else object
+            if (
+                type(value) is list
+                and len(value) > ELEMENT_CHECK_LIMIT
+                and _screen_passes(value, args[0] if args else object)
             ):
                 return None
             for index, item in enumerate(value):
@@ -309,8 +309,10 @@ class _Checker:
                 return Nonconformance(
                     "", declared, value, "Return a set instead: set(value)"
                 )
-            if len(value) > ELEMENT_CHECK_LIMIT and _screen_passes(
-                value, value, args[0]
+            if (
+                type(value) is set
+                and len(value) > ELEMENT_CHECK_LIMIT
+                and _screen_passes(value, args[0])
             ):
                 return None
             for item in value:
@@ -325,9 +327,10 @@ class _Checker:
                 )
             key_type, value_type = args if len(args) == 2 else (object, object)
             if (
-                len(value) > ELEMENT_CHECK_LIMIT
-                and _screen_passes(value, value.keys(), key_type)
-                and _screen_passes(value, value.values(), value_type)
+                type(value) is dict
+                and len(value) > ELEMENT_CHECK_LIMIT
+                and _screen_passes(value.keys(), key_type)
+                and _screen_passes(value.values(), value_type)
             ):
                 return None
             for key, item in value.items():
