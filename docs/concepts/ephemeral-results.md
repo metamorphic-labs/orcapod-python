@@ -136,9 +136,11 @@ Do not use it for
 ## What the flag does not change
 
 The flag decides only where a step's new results are written. It enters no hash, identity or
-stored path: the step's content hash, pipeline hash, node hash, `uri` and table paths are the
-same with and without it, so marking a step ephemeral (or no longer ephemeral) moves no stored
-row. It is saved with the job (every function node in a saved file says `"ephemeral": true` or
+stored path of the pipeline: the step's content hash, pipeline hash, node hash, `uri` and table
+paths are the same with and without it, so marking a step ephemeral (or no longer ephemeral)
+moves no stored row. The one exception is the saved document itself, which holds the flag: a
+job [published to a repository](pipeline-job.md#publishing-jobs-to-a-repository) with only the
+flag changed is a new version, with the same job hash. It is saved with the job (every function node in a saved file says `"ephemeral": true` or
 `false`), and a loaded job keeps it. A saved function node without the flag is refused on load:
 save the job again with this version of Orcapod.
 

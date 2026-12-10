@@ -133,6 +133,10 @@ class InvocationLog:
         """Return whether this tracker accepts notifications."""
         return self.active
 
+    def records_pipeline_steps(self) -> bool:
+        """A log records no pipeline steps."""
+        return False
+
     def record_operator_pod_invocation(
         self,
         pod: cp.OperatorPodProtocol,

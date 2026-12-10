@@ -705,6 +705,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             nodes = tuple(nodes)
             if validate_nodes is not None:
                 validate_nodes(nodes)
+            # The ephemeral database is checked here too, on every new node before
+            # any is published or attached, so a refusal leaves the job as it was
+            # (ITL-2184).
+            self._require_storable_ephemeral_results(nodes)
             if database_views is None:
                 return
             self._require_attachable_databases(nodes, *database_views)
@@ -1316,6 +1320,46 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 )
         super().set_ephemeral_database(database)
         self._ephemeral_database = database
+
+    def _require_storable_ephemeral_results(
+        self, nodes: Iterable[JobNode], database: "ArrowDatabaseProtocol | None" = None
+    ) -> None:
+        """Refuse an ephemeral database that cannot store a node's result table.
+
+        Checks every function node of *nodes* before anything changes; the job's
+        own default (an ``InMemoryArrowDatabase``) stores every result table.
+
+        Args:
+            nodes: The nodes to check.
+            database: The ephemeral database the nodes would take, the job's own
+                when ``None``.
+
+        Raises:
+            UnstorableColumnError: If the database cannot store a node's result
+                table (ITL-1162).
+        """
+        database = self._ephemeral_database if database is None else database
+        if database is None:
+            return
+        for node in nodes:
+            if isinstance(node, FunctionJobNode):
+                node.require_storable_results(database)
+
+    def _ephemeral_database_for(
+        self, nodes: Iterable[JobNode]
+    ) -> "ArrowDatabaseProtocol | None":
+        """The ephemeral database *nodes* would take, without changing the job.
+
+        The job's own, or a new ``InMemoryArrowDatabase`` when none exists and a
+        function node of *nodes* is ephemeral; ``None`` when neither.
+        """
+        if self._ephemeral_database is not None:
+            return self._ephemeral_database
+        if any(isinstance(node, FunctionJobNode) and node.ephemeral for node in nodes):
+            from orcapod.databases import InMemoryArrowDatabase
+
+            return InMemoryArrowDatabase()
+        return None
 
     def _attach_ephemeral_database(self) -> None:
         """Give every function node the job's ephemeral database (ITL-2184).
@@ -2856,10 +2900,26 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # own attachment, so it is not checked against them.
         added_nodes = [node for node in nodes if id(node) not in existing_ids]
         staged._require_storable_tables(*destination_views, nodes=added_nodes)
+        # Imported nodes take THIS job's ephemeral database (its given one, or its
+        # default, made if needed), never the one the template's temporary job
+        # made; checked before anything changes (ITL-2184).
+        ephemeral_database = self._ephemeral_database_for(nodes)
+        self._require_storable_ephemeral_results(added_nodes, ephemeral_database)
         staged._attach_database_views(*destination_views, nodes=added_nodes)
+        if ephemeral_database is not None:
+            for node in added_nodes:
+                if isinstance(node, FunctionJobNode):
+                    node.set_ephemeral_database(ephemeral_database)
 
         staged_ids = {id(node) for node in nodes}
         previous_nodes = self._persistent_node_map
+        if ephemeral_database is not None and self._ephemeral_database is None:
+            # The default made for an ephemeral imported node; the job's retained
+            # function nodes take it too, as at compile.
+            self._ephemeral_database = ephemeral_database
+            for node in nodes:
+                if isinstance(node, FunctionJobNode) and id(node) in existing_ids:
+                    node.set_ephemeral_database(ephemeral_database)
         self._hash_graph = staged._hash_graph
         self._nodes = staged._nodes
         self._persistent_node_map = staged._persistent_node_map

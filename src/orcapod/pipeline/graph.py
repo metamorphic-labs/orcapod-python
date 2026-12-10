@@ -17,7 +17,8 @@ from orcapod.core.nodes import (
     OperatorNode,
     SourceNode,
 )
-from orcapod.core.nodes.function_node import EPHEMERAL_KEY
+from orcapod.core.function_pod import require_ephemeral_allowed
+from orcapod.core.nodes.function_node import EPHEMERAL_KEY, saved_ephemeral_flag
 from orcapod.side_effects import SideEffectNode
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
 from orcapod.pipeline.base import AbstractPipelineBase
@@ -540,23 +541,51 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
             elif node_type in ("function", "side_effect_function"):
                 up_hashes = upstream_map.get(node_hash, [])
                 upstream_node = reconstructed.get(up_hashes[0]) if up_hashes else None
+                # The saved ephemeral flag is checked before any fallback to a
+                # read-only node: a flag the step cannot have is refused, never
+                # kept on a stub (ITL-2184).
+                ephemeral = saved_ephemeral_flag(descriptor)
+                if ephemeral and node_type == "side_effect_function":
+                    raise ValueError(
+                        f"Function node {descriptor.get('label')!r} is saved as "
+                        "ephemeral, but its function takes the invocation context, "
+                        "which cannot be ephemeral. Save the pipeline again with "
+                        "this version of Orcapod."
+                    )
                 if restore_code:
+                    pod = None
+                    restoration_error: Exception | None = None
                     try:
                         pod = resolve_saved_function_pod(descriptor)
-                        reconstructed[node_hash] = FunctionNode.from_descriptor(
-                            descriptor, pod, upstream_node, databases={}
-                        )
-                        continue
                     except Warning:
                         raise
                     except Exception as exc:
-                        warnings.warn(
-                            f"Function node {descriptor.get('label')!r} is read-only: "
-                            f"could not restore function {saved_function_name(descriptor)!r} "
-                            f"({exc}).",
-                            FunctionRestorationWarning,
-                            stacklevel=outside_orcapod_stacklevel(),
-                        )
+                        restoration_error = exc
+                    if pod is not None:
+                        try:
+                            require_ephemeral_allowed(pod, pod.ctx_arg_name, ephemeral)
+                        except ValueError as exc:
+                            exc.add_note(
+                                f"Loading function node {descriptor.get('label')!r}, "
+                                "saved as ephemeral."
+                            )
+                            raise
+                        try:
+                            reconstructed[node_hash] = FunctionNode.from_descriptor(
+                                descriptor, pod, upstream_node, databases={}
+                            )
+                            continue
+                        except Warning:
+                            raise
+                        except Exception as exc:
+                            restoration_error = exc
+                    warnings.warn(
+                        f"Function node {descriptor.get('label')!r} is read-only: "
+                        f"could not restore function {saved_function_name(descriptor)!r} "
+                        f"({restoration_error}).",
+                        FunctionRestorationWarning,
+                        stacklevel=outside_orcapod_stacklevel(),
+                    )
                 node = FunctionNode.from_descriptor(
                     descriptor,
                     function_pod=None,

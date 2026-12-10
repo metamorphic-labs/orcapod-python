@@ -81,17 +81,13 @@ CHILD = textwrap.dedent(
     store = DeltaTableDatabase(STORE)
     job = PipelineJob(name="migration", database=store)
     with job:
-        frames = make.pod(source, label="make")
+        # With EPHEMERAL, make's results live only in this process's ephemeral
+        # database (the job's own default); a later process sees make's pipeline
+        # records only, with their stored output data hash. (The ITL-2184 switch;
+        # the script used the since-removed NodeConfig when it was run.)
+        frames = make.pod(source, label="make", ephemeral=EPHEMERAL)
         first.pod(frames, label="first")
         height.pod(frames, label="height")
-    if EPHEMERAL:
-        # make's results live only in this process's ephemeral store; a later process
-        # sees make's pipeline records only, with their stored output data hash.
-        from orcapod.databases import InMemoryArrowDatabase
-        from orcapod.types import NodeConfig
-
-        job.nodes["make"].node_config = NodeConfig(is_result_ephemeral=True)
-        job.set_ephemeral_store(InMemoryArrowDatabase())
     job.run(orchestrator=SyncPipelineOrchestrator())
 
     out = {}

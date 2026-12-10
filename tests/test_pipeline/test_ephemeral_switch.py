@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 
 from orcapod import Pipeline, PipelineJob, function_pod
+from orcapod.errors import FunctionRestorationWarning, ProvisionalHashWarning
 from orcapod.core.function_pod import FallThroughPod, FunctionPod
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
@@ -81,13 +82,15 @@ ARRANGEMENTS = {
 }
 
 
-def _record(flags: dict[str, bool], *, reverse_branches: bool = False) -> None:
+def _record(
+    flags: dict[str, bool], *, reverse_branches: bool = False, source: Any = None
+) -> None:
     """Record ``double -> shift -> total`` inside an active job or pipeline.
 
     ``shift`` reads ``w`` from the source beside ``double``'s output, through a join
     whose arguments are given in either order.
     """
-    source = _source()
+    source = _source() if source is None else source
     doubled = double.pod(source, label="double", ephemeral=flags["double"])
     weights = source.select_data_columns(["w"])
     joined = Join()(weights, doubled) if reverse_branches else Join()(doubled, weights)
@@ -647,3 +650,334 @@ def test_a_load_only_run_in_a_later_session_loads_nothing_for_an_ephemeral_step(
     assert CALLS == {}
     assert later.nodes["double"].as_table().num_rows == 0
     assert later.nodes["total"].as_table().num_rows == 0
+
+
+# ---------------------------------------------------------------------------
+# Independent review findings (Codex, PR 745 head 4710977)
+# ---------------------------------------------------------------------------
+
+
+@function_pod(output_keys="tripled")
+def triple_w(w: int) -> int:
+    _count("triple_w")
+    return 3 * w
+
+
+@function_pod(output_keys="combined")
+def combine(doubled: int, tripled: int) -> int:
+    _count("combine")
+    return doubled + tripled
+
+
+@pytest.mark.parametrize("orchestrator", list(ORCHESTRATORS))
+@pytest.mark.parametrize("double_first", [True, False])
+@pytest.mark.parametrize("ephemeral_branch", ["double", "triple_w"])
+def test_independent_functions_captured_in_either_order(
+    orchestrator: str, double_first: bool, ephemeral_branch: str
+) -> None:
+    """Two independent functions, recorded in both orders, one ephemeral and one
+    persistent, then a persistent function over both: the same nodes, identities,
+    values and stores whatever the order (Codex finding 6)."""
+
+    def record(job: PipelineJob) -> None:
+        source = _source()
+        branches: dict[str, Any] = {}
+        order = ["double", "triple_w"] if double_first else ["triple_w", "double"]
+        with job:
+            for label in order:
+                pod = double.pod if label == "double" else triple_w.pod
+                branches[label] = pod(
+                    source, label=label, ephemeral=label == ephemeral_branch
+                )
+            combine.pod(
+                Join()(branches["double"], branches["triple_w"]), label="combine"
+            )
+
+    database = InMemoryArrowDatabase()
+    job = PipelineJob(name="ephemeral_switch", database=database)
+    record(job)
+    reference = PipelineJob(name="ephemeral_switch", database=InMemoryArrowDatabase())
+    with reference:
+        source = _source()
+        d = double.pod(source, label="double")
+        t = triple_w.pod(source, label="triple_w")
+        combine.pod(Join()(d, t), label="combine")
+    for label in ("double", "triple_w", "combine"):
+        node, ref = job.nodes[label], reference.nodes[label]
+        assert node.node_hash() == ref.node_hash()
+        assert node.content_hash() == ref.content_hash()
+        assert node.ephemeral is (label == ephemeral_branch)
+    assert _run(job, orchestrator).ok
+    rows = sorted(
+        job.nodes["combine"].as_table().to_pylist(),
+        key=lambda row: (row["unit"], row["trial"]),
+    )
+    assert [row["combined"] for row in rows] == [32, 64, 96]
+    assert job.ephemeral_database is not None
+    held = {p[0] for p in _result_tables(job.ephemeral_database)}
+    stored = {p[0] for p in _result_tables(database)}
+    assert held == {ephemeral_branch}
+    assert stored == {"double", "triple_w", "combine"} - {ephemeral_branch}
+
+
+def _csv_source(path: Path) -> Any:
+    from orcapod.sources import CSVSource
+
+    path.write_text("unit,trial,x,w\nu1,1,1,10\nu1,2,2,20\nu2,1,3,30\n")
+    return CSVSource(
+        str(path),
+        tag_columns=["unit", "trial"],
+        tag_only_columns=True,
+        source_id="rows",
+    )
+
+
+@pytest.mark.parametrize("given", [False, True])
+@pytest.mark.parametrize("via", ["file", "repository"])
+@pytest.mark.parametrize("orchestrator", list(ORCHESTRATORS))
+def test_imported_ephemeral_steps_use_the_destination_ephemeral_database(
+    tmp_path: Path, given: bool, via: str, orchestrator: str
+) -> None:
+    """A template's ephemeral steps take the destination job's ephemeral database:
+    the one it was given, or its own default (Codex finding 1)."""
+    from orcapod.pipeline import PipelineRepository
+
+    flags = ARRANGEMENTS["first_two"]
+    template = PipelineJob(
+        name="ephemeral_switch", database=DeltaTableDatabase(tmp_path / "template")
+    )
+    with template:
+        _record(flags, source=_csv_source(tmp_path / "rows.csv"))
+    destination = PipelineJob(name="destination", database=InMemoryArrowDatabase())
+    chosen = InMemoryArrowDatabase()
+    if given:
+        destination.set_ephemeral_database(chosen)
+    if via == "file":
+        path = tmp_path / "template.json"
+        template.save(path)
+        destination.add_from_template(path)
+    else:
+        repository = PipelineRepository(InMemoryArrowDatabase())
+        repository.publish(template)
+        destination.add_from_template(repository, "ephemeral_switch")
+
+    ephemeral = destination.ephemeral_database
+    assert ephemeral is not None
+    if given:
+        assert ephemeral is chosen
+    for label, is_ephemeral in flags.items():
+        node = destination.nodes[label]
+        assert isinstance(node, FunctionJobNode)
+        assert node.ephemeral is is_ephemeral
+        assert node.ephemeral_result_database is ephemeral
+    assert _run(destination, orchestrator).ok
+    assert {p[0] for p in _result_tables(ephemeral)} == {
+        destination.nodes[label].node_uri[0] for label, e in flags.items() if e
+    }
+
+
+class _RefusingDatabase(InMemoryArrowDatabase):
+    """An ephemeral database that cannot store a result table with ``refused``."""
+
+    def __init__(self, refused: str) -> None:
+        super().__init__()
+        self._refused = refused
+
+    def require_storable(self, schema: Any) -> None:
+        from orcapod.errors import UnstorableColumnError
+
+        if self._refused in schema.names:
+            raise UnstorableColumnError(
+                database_kind="Refusing",
+                column=self._refused,
+                arrow_type=schema.field(self._refused).type,
+                reason="refused by the test",
+            )
+
+
+@pytest.mark.parametrize("refused", ["doubled", "total"])
+def test_a_compile_refused_by_the_ephemeral_database_leaves_the_job_unchanged(
+    refused: str,
+) -> None:
+    """Every new node is checked before the graph is published or any node is
+    attached; a refusal leaves the job as it was (Codex finding 2)."""
+    from orcapod.errors import UnstorableColumnError
+
+    job = PipelineJob(name="ephemeral_switch", database=InMemoryArrowDatabase())
+    refusing = _RefusingDatabase(refused)
+    job.set_ephemeral_database(refusing)
+    with pytest.raises(UnstorableColumnError):
+        with job:
+            _record({"double": True, "shift": False, "total": True})
+    # No graph was published and nothing is runnable: the run refuses, nothing is
+    # computed with a node-local default.
+    assert job.nodes == {}
+    assert job.ephemeral_database is refusing
+    CALLS.clear()
+    with pytest.raises((UnstorableColumnError, RuntimeError)):
+        job.run()
+    assert CALLS == {}
+    assert job.nodes == {}
+
+
+def test_a_refused_new_step_leaves_the_compiled_steps_as_they_were() -> None:
+    from orcapod.errors import UnstorableColumnError
+
+    job = PipelineJob(name="ephemeral_switch", database=InMemoryArrowDatabase())
+    job.set_ephemeral_database(_RefusingDatabase("total"))
+    source = _source()
+    with job:
+        doubled = double.pod(source, label="double", ephemeral=True)
+    before = dict(job.nodes)
+    with pytest.raises(UnstorableColumnError):
+        with job:
+            joined = Join()(doubled, source.select_data_columns(["w"]))
+            total.pod(shift.pod(joined, label="shift"), label="total", ephemeral=True)
+    assert dict(job.nodes) == before
+    assert all(job.nodes[label] is node for label, node in before.items())
+
+
+@pytest.mark.parametrize("loader", ["job", "pipeline"])
+def test_a_saved_context_taking_node_marked_ephemeral_is_refused_on_load(
+    tmp_path: Path, loader: str
+) -> None:
+    """Refused with the node's name, never degraded to a read-only node (Codex
+    finding 3)."""
+    job = PipelineJob(
+        name="ephemeral_switch", database=DeltaTableDatabase(tmp_path / "s")
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with job:
+            notify.pod(_source(), label="notify")
+    path = tmp_path / "saved.json"
+    if loader == "pipeline":
+        job.pipeline.save(path)
+    else:
+        job.save(path)
+    document = json.loads(path.read_text())
+    nodes = (document if loader == "pipeline" else document["pipeline"])["nodes"]
+    for node in nodes.values():
+        if node["label"] == "notify":
+            node["ephemeral"] = True
+    path.write_text(json.dumps(document))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FunctionRestorationWarning)
+        warnings.filterwarnings("ignore", category=ProvisionalHashWarning)
+        with pytest.raises(ValueError, match="'notify'.*invocation context"):
+            if loader == "pipeline":
+                Pipeline.load(path)
+            else:
+                PipelineJob.load(path)
+
+
+def test_a_saved_node_whose_pod_has_its_own_database_marked_ephemeral_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A saved function config does not keep the pod's own database, so the restored
+    pod is replaced here by one that has it: the loader refuses it rather than
+    degrading the node to a read-only one."""
+    import orcapod.pipeline.serialization as serialization
+
+    monkeypatch.setattr(
+        serialization,
+        "resolve_saved_function_pod",
+        lambda descriptor: double_with_result_database.pod,
+    )
+    job = PipelineJob(
+        name="ephemeral_switch", database=DeltaTableDatabase(tmp_path / "s")
+    )
+    with job:
+        double_with_result_database.pod(_source(), label="owned")
+    path = tmp_path / "saved.json"
+    job.save(path)
+    document = json.loads(path.read_text())
+    for node in document["pipeline"]["nodes"].values():
+        if node["label"] == "owned":
+            node["ephemeral"] = True
+    path.write_text(json.dumps(document))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FunctionRestorationWarning)
+        with pytest.raises(ValueError, match=OWN_DATABASE_REFUSAL) as raised:
+            PipelineJob.load(path)
+    assert "Loading function node 'owned'" in "\n".join(raised.value.__notes__)
+
+
+def test_a_missing_flag_is_refused_without_a_restoration_warning(
+    tmp_path: Path,
+) -> None:
+    job = _job(DeltaTableDatabase(tmp_path / "s"), ARRANGEMENTS["first_two"])
+    path = tmp_path / "saved.json"
+    job.save(path)
+    document = json.loads(path.read_text())
+    for node in document["pipeline"]["nodes"].values():
+        node.pop("ephemeral", None)
+    path.write_text(json.dumps(document))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FunctionRestorationWarning)
+        with pytest.raises(ValueError, match="missing the required 'ephemeral'"):
+            PipelineJob.load(path)
+
+
+class _WatchingTracker:
+    """A tracker that sees invocations but records no pipeline steps."""
+
+    def __init__(self) -> None:
+        self.active = True
+
+    def set_active(self, active: bool = True) -> None:
+        self.active = active
+
+    def is_active(self) -> bool:
+        return self.active
+
+    def records_pipeline_steps(self) -> bool:
+        return False
+
+    def record_operator_pod_invocation(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def record_function_pod_invocation(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def record_side_effect_pod_invocation(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+
+def test_a_tracker_that_records_no_pipeline_steps_does_not_count() -> None:
+    """ephemeral=True with only such a tracker active is refused (Codex finding 4)."""
+    from orcapod.core.tracker import DEFAULT_TRACKER_MANAGER
+
+    tracker = _WatchingTracker()
+    DEFAULT_TRACKER_MANAGER.register_tracker(tracker)  # pyright: ignore[reportArgumentType]
+    try:
+        assert DEFAULT_TRACKER_MANAGER.get_active_trackers()
+        with pytest.raises(ValueError, match="recorded in a job or pipeline"):
+            double.pod(_source(), ephemeral=True)
+        # With a job recording beside it, the flag is accepted.
+        job = PipelineJob(name="ephemeral_switch", database=InMemoryArrowDatabase())
+        with job:
+            double.pod(_source(), label="double", ephemeral=True)
+        assert job.nodes["double"].ephemeral is True
+    finally:
+        DEFAULT_TRACKER_MANAGER.deregister_tracker(tracker)  # pyright: ignore[reportArgumentType]
+
+
+def test_a_publication_with_only_the_flag_changed_is_a_new_version() -> None:
+    """The flag is in the saved document, so a publication that changes only the
+    flag is a new version with the same job hash (ITL-2168; Codex finding 5)."""
+    from orcapod.pipeline import PipelineRepository
+
+    repository = PipelineRepository(InMemoryArrowDatabase())
+    plain = repository.publish(
+        _job(InMemoryArrowDatabase(), {"double": False, "shift": False, "total": False})
+    )
+    ephemeral = repository.publish(
+        _job(InMemoryArrowDatabase(), ARRANGEMENTS["first_two"])
+    )
+    assert ephemeral.job_hash == plain.job_hash
+    assert (plain.version, ephemeral.version) == (1, 2)
+    assert (
+        repository.publish(_job(InMemoryArrowDatabase(), ARRANGEMENTS["first_two"]))
+        == ephemeral
+    )

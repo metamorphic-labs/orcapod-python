@@ -185,13 +185,18 @@ def require_ephemeral_recorded(
         ephemeral: The step's ``ephemeral`` flag.
 
     Raises:
-        ValueError: If *ephemeral* is true and no job or pipeline is recording.
+        ValueError: If *ephemeral* is true and no active tracker records pipeline
+            steps (no job or pipeline is recording).
     """
-    if ephemeral and not tracker_manager.get_active_trackers():
+    if ephemeral and not any(
+        tracker.records_pipeline_steps()
+        for tracker in tracker_manager.get_active_trackers()
+    ):
         raise ValueError(
             "ephemeral=True applies to a step recorded in a job or pipeline (inside "
-            "'with job:' or 'with pipeline:'). A pod applied to a stream directly "
-            "keeps nothing, so there is nothing to make ephemeral."
+            "'with job:' or 'with pipeline:'). A pod applied to a stream directly, "
+            "or seen only by a tracker that records no pipeline steps, keeps "
+            "nothing, so there is nothing to make ephemeral."
         )
 
 

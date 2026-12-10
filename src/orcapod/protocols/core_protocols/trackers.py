@@ -52,6 +52,18 @@ class TrackerProtocol(Protocol):
         """
         ...
 
+    def records_pipeline_steps(self) -> bool:
+        """Whether the tracker records steps into a job or pipeline graph.
+
+        Only such a tracker gives a step what ``ephemeral=True`` asks for: a job
+        node whose results the job holds for the session (ITL-2184). A tracker
+        that logs or watches invocations returns ``False``.
+
+        Returns:
+            bool: True for a job or a pipeline, False otherwise.
+        """
+        ...
+
     def record_operator_pod_invocation(
         self,
         pod: OperatorPodProtocol,

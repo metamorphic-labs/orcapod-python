@@ -140,6 +140,10 @@ class AutoRegisteringContextBasedTracker(ABC):
     def is_active(self) -> bool:
         return self._active
 
+    def records_pipeline_steps(self) -> bool:
+        """Whether this tracker records steps into a job or pipeline graph."""
+        return False
+
     @abstractmethod
     def record_operator_pod_invocation(
         self,

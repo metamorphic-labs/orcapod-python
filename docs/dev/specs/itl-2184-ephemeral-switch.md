@@ -154,7 +154,10 @@ new result is written to. (The pipeline row's `__is_ephemeral` column is a store
 today; it is written whatever the flag's place.) A test builds the same pipeline with and without
 the flag, on several pods in more than one order, and compares every hash, every node's stored
 paths and the golden-relevant identities. No golden value can move: the flag is not read by any
-hash path.
+hash path. The one exception is the saved document: the flag is written into it, so its
+`pipeline_document_v1` hash differs, and a repository publication with only the flag changed is
+a new version with the same `job_hash` (ITL-2168's rule: a distinct saved document is a
+distinct version). A test pins it.
 
 ## Saved form
 

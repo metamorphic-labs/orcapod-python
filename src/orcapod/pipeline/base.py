@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from functools import partial
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast
+
+from typing_extensions import override
 from weakref import ReferenceType, ref
 
 from orcapod.core.base import ContentIdentifiableBase
@@ -381,6 +383,11 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
     # ------------------------------------------------------------------
     # Recording
     # ------------------------------------------------------------------
+
+    @override
+    def records_pipeline_steps(self) -> bool:
+        """A job or a pipeline records steps into its graph (ITL-2184)."""
+        return True
 
     def record_function_pod_invocation(
         self,
