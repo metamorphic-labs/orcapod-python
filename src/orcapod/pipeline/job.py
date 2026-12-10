@@ -2911,13 +2911,19 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             if identity is None or source is None:
                 continue
             sources.setdefault(identity, source)
-            recorded = self._source_streams.get(existing_slots[name][0])
-            if recorded is None:
-                # A loaded job keeps the saved direct-capture marker until its
-                # capture recording is restored.
-                if name in self._saved_direct_source_slots:
-                    raw_sources.add(identity)
-            elif not isinstance(recorded, SourceNodeBase):
+            key = existing_slots[name][0]
+            recorded = self._source_streams.get(key)
+            if (
+                # A loaded or imported direct capture keeps its saved marker, also
+                # after a branch restores the capture recording, which records the
+                # slot itself as the stream.
+                name in self._saved_direct_source_slots
+                or (recorded is not None and not isinstance(recorded, SourceNodeBase))
+                or any(
+                    leaf.root and not leaf.declared
+                    for leaf in self._capture_leaves.get(self._capture_key(key), ())
+                )
+            ):
                 raw_sources.add(identity)
 
         recipes: dict[int, dict[str, Any] | None] = {}

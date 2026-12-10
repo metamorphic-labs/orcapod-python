@@ -1197,3 +1197,27 @@ def test_template_import_checks_destination_storage_only_for_added_nodes(
     assert job.nodes["picked"] is picked
     assert picked._pipeline_database is own  # pyright: ignore[reportPrivateUsage]  # the attachment under test
     assert "pending" in job.nodes and "compute" in job.nodes
+
+
+def test_loaded_direct_capture_extended_before_an_import_still_refuses_a_named_slot(
+    tmp_path: Path,
+) -> None:
+    """A loaded operator-only job extended with a branch over its directly captured
+    source, which restores the capture recording, still refuses an import naming
+    that source under another slot (ITL-1559; CodeRabbit on PR 733). Named slots
+    sharing one source stay accepted (``test_add_template_beside_existing_steps``)."""
+    source = _csv(tmp_path / "shared.csv", "shared", 3)
+    alias = _named_template(tmp_path, source, name="alias")
+    database = InMemoryArrowDatabase()
+    job = PipelineJob("recipient", database=database)
+    with job:
+        _ = SelectDataColumns("x")(source, label="direct")
+    job.save(tmp_path / "recipient.json")
+    loaded = PipelineJob.load(tmp_path / "recipient.json", database=database)
+    with loaded:
+        _ = SelectDataColumns("x")(loaded.sources["shared"], label="branch")
+    before = loaded.nodes
+
+    with pytest.raises(ValueError, match="(?s)alias.*shared.*ITL-1559.*named slot"):
+        _ = loaded.add_from_template(alias)
+    assert loaded.nodes == before
