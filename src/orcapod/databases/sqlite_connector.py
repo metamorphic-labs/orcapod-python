@@ -253,21 +253,25 @@ class SQLiteConnector:
     Args:
         db_path: Path to the SQLite database file, or ":memory:" for an
             in-process in-memory database. Defaults to ":memory:".
+        read_only: Open an existing file in SQLite's read-only mode: a missing
+            file raises ``FileNotFoundError`` and is never created, and every
+            write is refused by SQLite. Not for ":memory:".
     """
 
     def __init__(
-        self, db_path: str | os.PathLike[str] = ":memory:", *, _read_only: bool = False
+        self, db_path: str | os.PathLike[str] = ":memory:", *, read_only: bool = False
     ) -> None:
         self._db_path = db_path
+        self._read_only = read_only
         target = str(db_path)
-        if _read_only:
+        if read_only:
             path = Path(db_path).absolute()
             # Classify a missing file before SQLite's generic open error. The URI
             # mode also prevents creation if the file is removed before connect.
             _ = path.stat()
             target = f"{path.as_uri()}?mode=ro"
         self._conn: sqlite3.Connection | None = sqlite3.connect(
-            target, uri=_read_only, check_same_thread=False, isolation_level=None
+            target, uri=read_only, check_same_thread=False, isolation_level=None
         )
         self._conn.row_factory = sqlite3.Row
         self._lock = threading.RLock()
@@ -800,11 +804,12 @@ class SQLiteConnector:
         """Serialize connection configuration to a JSON-compatible dict.
 
         Returns:
-            Dict with ``connector_type`` and ``db_path`` keys.
+            Dict with ``connector_type``, ``db_path`` and ``read_only`` keys.
         """
         return {
             "connector_type": "sqlite",
             "db_path": str(self._db_path),
+            "read_only": self._read_only,
         }
 
     @classmethod
@@ -812,16 +817,25 @@ class SQLiteConnector:
         """Reconstruct a SQLiteConnector from a config dict.
 
         Args:
-            config: Dict with ``connector_type`` and ``db_path`` keys.
+            config: Dict with ``connector_type`` and ``db_path`` keys, and
+                ``read_only`` (``False`` when absent).
 
         Returns:
             A new SQLiteConnector instance.
 
         Raises:
-            ValueError: If ``connector_type`` is not ``"sqlite"``.
+            ValueError: If ``connector_type`` is not ``"sqlite"``, or if
+                ``read_only`` is present and not a bool.
         """
         if config.get("connector_type") != "sqlite":
             raise ValueError(
                 f"Expected connector_type 'sqlite', got {config.get('connector_type')!r}"
             )
-        return cls(db_path=config["db_path"])
+        read_only = config.get("read_only", False)
+        if not isinstance(read_only, bool):
+            # The value is not shown: only its type says what is wrong.
+            raise ValueError(
+                "A sqlite connector config's 'read_only' must be a bool, "
+                f"got a value of type {type(read_only).__name__}."
+            )
+        return cls(db_path=config["db_path"], read_only=read_only)

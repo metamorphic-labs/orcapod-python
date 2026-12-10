@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, cast
 
@@ -435,13 +435,21 @@ def require_consistent_sources(
             for location, source in group
             if (keys := source._resolved_key_columns) is not None  # pyright: ignore[reportPrivateUsage]  # source consistency
         ]
-        if known_keys:
-            first_location, first_keys = known_keys[0]
-            for location, keys in known_keys[1:]:
-                if keys != first_keys:
-                    raise InconsistentSourceError(
-                        f"Source {source_id!r} has different key columns "
-                        f"(record_id_columns) in {first_location} and {location}. "
-                        "Give the sources different source_id values. ITL-1506 "
-                        "tracks distinct readings in distinct named slots."
-                    )
+        require_matching_source_keys(source_id, known_keys)
+
+
+def require_matching_source_keys(
+    source_id: str, known_keys: Sequence[tuple[str, tuple[str, ...]]]
+) -> None:
+    """Require the same key columns at every known assignment of a source ID."""
+    if not known_keys:
+        return
+    first_location, first_keys = known_keys[0]
+    for location, keys in known_keys[1:]:
+        if keys != first_keys:
+            raise InconsistentSourceError(
+                f"Source {source_id!r} has different key columns "
+                f"(record_id_columns) in {first_location} and {location}. "
+                "Give the sources different source_id values. ITL-1506 "
+                "tracks distinct readings in distinct named slots."
+            )

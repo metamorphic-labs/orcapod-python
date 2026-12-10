@@ -293,6 +293,21 @@ def pipeline_argument_group(
     return structural_argument_group(inputs, structural_argument_symmetry(pod, inputs))
 
 
+def argument_occurrences(
+    pod: StreamProducerProtocol, inputs: tuple[StreamProtocol, ...]
+) -> object:
+    """Keep input object identities in their declared positional or symmetric groups."""
+
+    def group_occurrences(group: ArgumentGroup, children: list[object]) -> object:
+        if isinstance(group, tuple):
+            return tuple(children)
+        return SymmetricGroup(tuple(children))
+
+    return _transform_argument_group(
+        pipeline_argument_group(pod, inputs), id, group_occurrences
+    )
+
+
 def encode_input_symmetry(
     inputs: tuple[StreamProtocol, ...], group: ArgumentGroup
 ) -> InputSymmetry:
