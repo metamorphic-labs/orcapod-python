@@ -824,10 +824,18 @@ class SQLiteConnector:
             A new SQLiteConnector instance.
 
         Raises:
-            ValueError: If ``connector_type`` is not ``"sqlite"``.
+            ValueError: If ``connector_type`` is not ``"sqlite"``, or if
+                ``read_only`` is present and not a bool.
         """
         if config.get("connector_type") != "sqlite":
             raise ValueError(
                 f"Expected connector_type 'sqlite', got {config.get('connector_type')!r}"
             )
-        return cls(db_path=config["db_path"], read_only=bool(config.get("read_only")))
+        read_only = config.get("read_only", False)
+        if not isinstance(read_only, bool):
+            # The value is not shown: only its type says what is wrong.
+            raise ValueError(
+                "A sqlite connector config's 'read_only' must be a bool, "
+                f"got a value of type {type(read_only).__name__}."
+            )
+        return cls(db_path=config["db_path"], read_only=read_only)

@@ -704,3 +704,20 @@ def test_read_only_survives_a_config_round_trip(tmp_path: Path) -> None:
     )
     writable.close()
     assert path.exists()
+
+
+@pytest.mark.parametrize("value", [[], "false", 0, 1, None])
+def test_config_refuses_a_read_only_that_is_not_a_bool(
+    tmp_path: Path, value: object
+) -> None:
+    """A config whose ``read_only`` is present and not a bool is refused, naming the
+    field, before any file is opened or created: ``[]`` must not open read-write
+    nor ``"false"`` read-only (Codex final check on PR 733)."""
+    path = tmp_path / "missing.db"
+    config = {"connector_type": "sqlite", "db_path": str(path), "read_only": value}
+
+    with pytest.raises(ValueError, match="read_only.*bool") as raised:
+        _ = SQLiteConnector.from_config(config)
+
+    assert str(path) not in str(raised.value)
+    assert not path.exists()
