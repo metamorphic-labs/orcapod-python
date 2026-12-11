@@ -1619,16 +1619,14 @@ def _key_range_plan(
 ) -> _KeyRangePlan | None:
     """Decide the key range a scan may send beside its filter, or ``None`` for none.
 
-    A key range is planned only when the terms on the key columns are exactly, in key
-    order, equalities of a prefix of the key columns (one per column), optionally
-    followed by a range on the next key column (at most one lower and one upper bound,
-    not empty), and no term names a later key column. Every column of the prefix holds a
-    verified type, and the range column holds an integer, date or microsecond
-    timestamp. Other key types use the filter alone.
-    Any other shape (a gap in the prefix, a key column with an equality and a
-    range, two bounds on one side, an empty range, a term on a key column after the
-    range, another type) plans none. Terms on other columns do not matter: the filter
-    still applies every term, so the key range only narrows what is read.
+    A range starts with the contiguous prefix fixed by one equality per column of
+    a verified type. An unconstrained key column ends the prefix, and any terms
+    on later columns still apply through the scan filter or local checks.
+
+    Bounds on the next key column can extend the range when that column holds an
+    integer, date or microsecond timestamp, at most one bound applies per side,
+    the interval is nonempty, and no later key column has terms. Other combinations
+    of terms or unsupported types within the prefix use the filter alone.
 
     Args:
         terms: The scan's validated terms and encoded literals.
@@ -1644,8 +1642,7 @@ def _key_range_plan(
     prefix: list[_ScanTerm] = []
     lower: _ScanTerm | None = None
     upper: _ScanTerm | None = None
-    covered = 0  # the key columns the plan accounts for
-    for column in key_columns:
+    for index, column in enumerate(key_columns):
         on_column = by_column.get(column, [])
         if not on_column:
             break
@@ -1655,7 +1652,6 @@ def _key_range_plan(
             if not _is_key_equality_type(arrow_type) or equality.literals[0] is None:
                 return None
             prefix.append(equality)
-            covered += 1
             continue
         if not _is_key_range_type(arrow_type) or any(
             term.operator not in _COMPARE or term.literals[0] is None
@@ -1675,10 +1671,9 @@ def _key_range_plan(
                 low == high and (lower.operator == ">" or upper.operator == "<")
             ):
                 return None
-        covered += 1
+        if any(later in by_column for later in key_columns[index + 1 :]):
+            return None
         break
-    if any(column in by_column for column in key_columns[covered:]):
-        return None
     if not prefix and lower is None and upper is None:
         return None
     return _KeyRangePlan(tuple(prefix), lower, upper)
