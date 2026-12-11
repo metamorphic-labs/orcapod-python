@@ -2,9 +2,12 @@
 
 Status: spec for developer review. No implementation. Whether it lands before 0.4.0 is
 undecided: it changes a public interface (`CacheMode`) and, in its second phase, a stored
-layout (`odb_v3`).
+layout. ITL-2237 (store the node hash on every pipeline-table and operator-output row; urgent,
+next release candidate) lands first and takes `odb_v4` (and `pdb_v3`); this spec's phase 2
+takes the next operator-output layout, `odb_v5`.
 
-Related: ITL-1219 (restrictions and operator caches), ITL-2067 (publishing operator
+Related: ITL-2237 (the node hash on stored rows; `odb_v4`, `pdb_v3`), ITL-1219 (restrictions
+and operator caches), ITL-2067 (publishing operator
 outputs), ITL-509 (ephemeral operator results), ITL-2207 (an operator loses `CacheMode.LOG`
 across an interrupted recompile), ITL-2210 (the interruption mark, PR 756), ITL-2234 and
 ITL-2235 (routing and union specs, PRs 759 and 760).
@@ -26,12 +29,12 @@ decided (2026-12-11) to separate two goals and drop `LOG` and `REPLAY`:
    now.
 
 This spec defines the replacement interface (`save_outputs`, `reuse_saved_outputs`), the
-stored layout (`odb_v4`, phase 2 only), the two reuse keys, the interaction with restrictions,
-stale-table accounting, what happens to saved jobs and stored tables of the old modes, the
+stored layout (`odb_v5`, phase 2 only, after ITL-2237's `odb_v4`), the two reuse keys, the
+interaction with restrictions, stale-table accounting, what happens to saved jobs and stored tables of the old modes, the
 sync and async paths, the provisional status of each part, and the migration of every
 `CacheMode` use. It recommends landing it in two phases (section 11): phase 1 (interface
 only, no layout change) is small enough to consider before 0.4.0. Phase 2 (reuse and
-`odb_v4`) comes after.
+`odb_v5`) comes after.
 
 ## 1. What exists today (survey)
 
@@ -75,7 +78,7 @@ only, no layout change) is small enough to consider before 0.4.0. Phase 2 (reuse
   resolves it by making an interrupted job refuse every operation until rebuilt; the carry at
   `pipeline/job.py:672` remains the normal-recompile path.
 
-### 1.3 The stored table (`odb_v3`)
+### 1.3 The stored table (`odb_v3` today; `odb_v4` after ITL-2237)
 
 Path `node_identity_path + ("odb_v3",)` (`core/nodes/operator_node.py:1022`). Columns: the
 row key `_record_hash` (hash of the whole output row with `__node_content_hash`), the output's
@@ -84,6 +87,12 @@ and, outside the key, `__pipeline_entry_id` (the **output** row's entry id) and
 `__recorded_at` (`_STORED_ONLY_COLUMNS`, `operator_node.py:123`). Nothing links an output row
 to the input rows it came from, so no lookup by input is possible today: `REPLAY` can only
 emit everything stored under the node's key.
+
+ITL-2237 moves this table to `odb_v4`: every row also stores the node hash (`__node_hash`),
+and that column enters the whole-row key `_record_hash` (beside `__node_content_hash`).
+ITL-2237's stored views select a job's own rows by node hash and node content hash. This spec
+starts from that layout: phase 1 changes nothing in it, and phase 2 (section 5) adds its
+columns to `odb_v4`'s, as `odb_v5`.
 
 ### 1.4 The operator groups, as the code declares them
 
@@ -167,7 +176,7 @@ where databases live today; a blueprint form can follow without a layout change.
 | Old | New | Behaviour change |
 |---|---|---|
 | `OFF` | `save_outputs=False` | none |
-| `LOG` | `save_outputs=True` | none in phase 1. In phase 2 the table is `odb_v4` with the reuse columns |
+| `LOG` | `save_outputs=True` | none in phase 1 (the table is whatever layout is current: `odb_v4` once ITL-2237 lands). In phase 2 the table is `odb_v5`: `odb_v4`'s columns plus the reuse columns |
 | `REPLAY` | no equivalent | dropped. A user who wants to read what an earlier run stored uses the stored view: `job.nodes["x"].as_source()` or a loaded read-only job. Where reuse is certain, `reuse_saved_outputs=True` |
 
 `CacheMode` is removed from `orcapod.types` and the docs (no alias: pre-0.4.0 rule).
@@ -216,13 +225,15 @@ new labelled hash, `operator_input_row_v1`, over a one-row table (input position
 the instance id's prefixed digest), built in `core/row_ids.py` beside the others. Unary
 operators store the instance id itself: no new hash site.
 
-The lookup ignores `__node_content_hash`: with the default pipeline-hash scope one table holds
-the rows of several nodes bound to different sources, and an output row is a function of its
-input row alone, so a row saved by another binding of the same pipeline is a correct answer.
-The instance id holds the source ids and record ids (system tags), so rows from different
-sources never collide. The rows the node takes from storage are written again under its own
-content hash when `save_outputs` is on and they are not there yet (a new `_record_hash`, as
-for a recomputed row), so its stored view lists exactly its own runs.
+The lookup selects a job's own rows first, exactly as ITL-2237's stored views do: by the
+node hash (`__node_hash`, ITL-2237's column) and the node content hash
+(`__node_content_hash`). With the default pipeline-hash scope one table holds the rows of
+several nodes (other jobs, other bindings of the same pipeline); ITL-2237's node hash column
+is what tells a job's own rows apart, so reuse never reads another node's rows, even though an
+output row is a function of its input row alone. Within those rows the reuse key decides. The
+instance id holds the source ids and record ids (system tags), so rows from different sources
+never collide. A reused row is already stored under this node's hashes, so nothing is written
+again for it.
 
 ### 4.2 Whole-set: a digest of the exact input
 
@@ -261,16 +272,20 @@ be exactly those stored before. Two cheaper routes are allowed as optimizations 
 changing the key: take an input row's instance id from an upstream function node that already
 holds it (`FunctionJobNode.held_instance_ids`), and look up a batch of keys in one query.
 
-## 5. Stored layout (phase 2): `odb_v4`
+## 5. Stored layout (phase 2): `odb_v5`
 
-Phase 1 changes no column, so `odb_v3` stays. Phase 2 adds columns, so the layout moves to
-`odb_v4` (`OPERATOR_DB_SCHEMA_VERSION`, replacing `odb_v3` in `CURRENT_LAYOUTS`). Decision D33
-would let an unreleased layout keep its marker, but the coordinator's instruction (old tables
-found by name and reported) needs the bump, and an `odb_v3` table read as current would fail
-on its missing columns anyway (`require_stored_stream_column_names`).
+Phase 1 changes no column, so the current layout stays (`odb_v4` once ITL-2237 lands). Phase 2
+starts from ITL-2237's `odb_v4` columns: the row key `_record_hash` (hash of the whole output
+row with `__node_content_hash` and `__node_hash`), the output's user tags, data, system tags
+and source info tokens, `__node_content_hash`, `__node_hash`, `__data_context`, and, outside
+the key, `__pipeline_entry_id` and `__recorded_at`. Phase 2 adds columns, so the layout moves
+to `odb_v5` (`OPERATOR_DB_SCHEMA_VERSION`, replacing `odb_v4` in `CURRENT_LAYOUTS`). Decision
+D33 would let an unreleased layout keep its marker, but the coordinator's instruction (old
+tables found by name and reported) needs the bump, and an `odb_v4` table read as current would
+fail on its missing columns anyway (`require_stored_stream_column_names`).
 
-New columns, appended after `_record_hash` is computed (none enters the row key; every read
-into a stream drops them, like `_STORED_ONLY_COLUMNS`):
+New columns, appended after `_record_hash` is computed (none enters the row key, which stays
+ITL-2237's; every read into a stream drops them, like `_STORED_ONLY_COLUMNS`):
 
 | Column | Type | Row-local | Whole-set | Matched / reuse off |
 |---|---|---|---|---|
@@ -281,8 +296,8 @@ into a stream drops them, like `_STORED_ONLY_COLUMNS`):
 The key columns are written whenever `save_outputs` is on and the operator's reuse kind is
 not `"none"`, also when reuse is off, so a node can turn reuse on later over rows it saved.
 
-- **A hit** is a key whose stored rows (current data context only, any node content hash of
-  this table) number exactly `__reuse_count`, with positions `0 .. count-1`. A partial write
+- **A hit** is a key whose stored rows (current data context only, this node's node hash and
+  node content hash, as ITL-2237's stored views select) number exactly `__reuse_count`, with positions `0 .. count-1`. A partial write
   (a failure between batches) is a miss and recomputes; it is never served.
 - **An input row with no output** (filtered out, `Explode` of an empty list) stores no row,
   so it is a miss and recomputes every run. That is correct and cheap. (Q5: a separate
@@ -316,27 +331,29 @@ rule).
 
 ### 7.1 Stale-table accounting
 
-Unchanged mechanism. In phase 2, `odb_v3` leaves `CURRENT_LAYOUTS`, so an `odb_v3` table under
-the node's hash-free name prefix is found by name (`find_stale_tables(...,
+Unchanged mechanism. In phase 2, `odb_v4` leaves `CURRENT_LAYOUTS` (`odb_v3` already left it
+with ITL-2237), so an `odb_v3` or `odb_v4` table under the node's hash-free name prefix is
+found by name (`find_stale_tables(...,
 name_path=node_uri[:1])`) and reported once per attached database through
 `account_for_stale_tables(..., delivers_side_effects=False)`
 (`OperatorJobNode._account_for_stale_tables`, `operator_node.py:1737`). It is never read as
 current and never modified.
 
-### 7.2 Reading old `odb_v3` tables: cost, and recommendation
+### 7.2 Reading old `odb_v3` and `odb_v4` tables: cost, and recommendation
 
 The developer accepts dropping support (operator caching is rarely used). Reading them would
 cost:
 
-- Code: a second accepted layout for the stored view only (an `odb_v3` row has no reuse key, so
-  it can never serve reuse); a read path that tries `odb_v4` then `odb_v3` and merges rows of
-  two layouts, with their differing bookkeeping columns, in `_read_current_context_records`
+- Code: further accepted layouts for the stored view only (an `odb_v3` or `odb_v4` row has no
+  reuse key, so it can never serve reuse; an `odb_v3` row has no node hash either, so it cannot
+  be selected as a job's own row); a read path that tries `odb_v5` then the older layouts and
+  merges rows of several layouts, with their differing bookkeeping columns, in `_read_current_context_records`
   and `DerivedSource`'s selection; and an exception to the rule "a table at an older layout is
   never read as current" in `contexts/stored.py`.
 - Layout rules: a new notion of "readable older layout" beside `CURRENT_LAYOUTS`, which no
   other table kind has.
-- Tests: every stored-view test twice (both layouts, mixed tables), plus stale-accounting
-  tests proving `odb_v3` is not reported when readable.
+- Tests: every stored-view test once per layout and over mixed tables, plus stale-accounting
+  tests proving `odb_v3` and `odb_v4` are not reported when readable.
 
 **Recommendation: drop.** It is not difficult in isolation, but it adds a layout rule no other
 table has, for a feature with no users before 0.4.0 (the table has not shipped in a release).
@@ -388,8 +405,9 @@ in the same order with the same types:
 
 - **ITL-2067 (publishing operator outputs).** "Cache mode stores its output (`LOG` or
   `REPLAY`)" becomes "`save_outputs` is on". An operator node with `save_outputs=False` is not
-  published. Publishing reads the stored view, which is unchanged in phase 1 and reads
-  `odb_v4` in phase 2. ITL-2067's "no change to `odb_v3`" holds for phase 1. Recommendation:
+  published. Publishing reads the stored view, which is unchanged in phase 1 (ITL-2237's
+  `odb_v4`) and reads `odb_v5` in phase 2. ITL-2067's "no change to the operator-output
+  layout" holds for phase 1. Recommendation:
   land phase 1 before ITL-2067, so publishing is written against the new setting.
 - **ITL-509 (ephemeral operator results).** Its "three-tier model (off / log / replay)" is
   gone; an ephemeral operator result becomes "save into the ephemeral database". Reuse from an
@@ -416,11 +434,11 @@ in the same order with the same types:
 |---|---|---|
 | `save_outputs` (phase 1) | frozen at 0.4.0 if it lands before | a plain rename of `LOG`; no hash, no layout |
 | `reuse_saved_outputs` and `REUSE_KIND` (phase 2) | provisional (`warn_provisional_use(..., record_identity=False)`, as for `PipelineJob.load(read_only=True)`) | which operators qualify, and the hit rule, may change |
-| `odb_v4` columns and the labels `operator_input_v1`, `operator_input_row_v1` (phase 2) | frozen with the release that ships them | stored values carry them; changing them needs a new layout and label |
+| `odb_v5` columns and the labels `operator_input_v1`, `operator_input_row_v1` (phase 2) | frozen with the release that ships them | stored values carry them; changing them needs a new layout and label |
 | Restriction rules (section 6) | as decided; the whole-set refusal is for now (Q6) | |
 
 No golden hash moves in either phase: no pipeline, content or node hash, source id, record id
-or table path changes; only the layout component of the path (`odb_v3` to `odb_v4`) in phase
+or table path changes; only the layout component of the path (`odb_v4` to `odb_v5`) in phase
 2, which no golden pins. The golden cases that build operator nodes with `LOG`
 (`tests/test_hashing/test_hash_label_rule.py`, `test_wrong_hash_findings.py`,
 `test_arrow_schema_identity.py`, `test_type_hash_registration.py`) switch to `save_outputs` and
@@ -433,9 +451,9 @@ must give identical values.
    ("not yet available, ITL-2236") or not added yet (Q8; recommendation: not added yet);
    remove `REPLAY` and its three replay paths; save the setting in the job file; the
    `cache_mode` refusal on load; restriction refusal narrowed to whole-set operators. No layout
-   change (`odb_v3` stays), no new hash.
-2. **Phase 2, reuse (after 0.4.0).** `REUSE_KIND`, the keys, `odb_v4`, the stale accounting
-   of `odb_v3`, the three execution paths, the hash-site entries.
+   change (the current layout stays: `odb_v4` once ITL-2237 lands), no new hash.
+2. **Phase 2, reuse (after 0.4.0).** `REUSE_KIND`, the keys, `odb_v5`, the stale accounting
+   of `odb_v3` and `odb_v4`, the three execution paths, the hash-site entries.
 
 ## 12. Open questions, with recommendations
 
@@ -449,7 +467,7 @@ must give identical values.
 | Q6 | Save a whole-set operator over a restricted read? | Refuse for now; needs a stored view selecting by run |
 | Q7 | Refuse `cache_mode: "off"` on load too? | Yes: refuse every `cache_mode` value |
 | Q8 | In phase 1, add `reuse_saved_outputs` refusing, or not at all? | Not at all until phase 2 |
-| Q9 | Read old `odb_v3` tables? | No (section 7.2) |
+| Q9 | Read old `odb_v3` and `odb_v4` tables? | No (section 7.2) |
 
 ## 13. Migration of every `CacheMode` use
 
@@ -505,7 +523,9 @@ batches), several operator kinds.
   computation. Same with input rows in another order, and with tag and data columns arranged
   differently.
 - Reuse key certainty: same values with different source info tokens is a miss; a changed
-  data value is a miss; a row saved by another binding of the same pipeline hash is a hit.
+  data value is a miss; a row saved by another node in the same table (another job, or another
+  binding of the same pipeline hash: another node hash or node content hash) is never read,
+  as in ITL-2237's stored views.
 - `Explode`: an input row giving several output rows is reused whole, in position order; a
   table with one of its rows removed by hand is a miss for that input row (partial write).
 - Mixed hits and misses keep input order on all three paths.
@@ -516,7 +536,8 @@ batches), several operator kinds.
   `PolarsFilter` and a user operator is refused at the setter; `A join B` saved, then
   `Asub join Bsub` computes and gives correct rows.
 - Two stored row sets for one key with different content are refused on read.
-- `odb_v3` tables under the node's name are reported by stale accounting, never read; rows of
+- `odb_v3` and `odb_v4` tables under the node's name are reported by stale accounting, never
+  read; rows of
   another data context are never reused.
 - Load-only runs reuse but never write.
 - Hash-site inventory and label-rule tests cover `operator_input_v1` and
