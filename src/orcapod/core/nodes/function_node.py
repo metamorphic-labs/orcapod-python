@@ -673,9 +673,10 @@ def run_job_node(
         require_live_source_bindings,
     )
 
+    # A job an interrupted operation marked refuses first (ITL-2210).
+    refuse_interrupted_job_install(node)
     require_live_source_bindings([node])
     require_consistent_sources([(f"node {node.label!r}", node)])
-    refuse_interrupted_job_install(node)
     # A source read under two restrictions, or a caching operator over a restricted
     # source, is refused before any source is checked and before anything is
     # computed or written (ITL-1218).
@@ -5791,8 +5792,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             SourceSpecMismatchError: If a bound source now depends on a bindable slot
                 or the live inputs contain a cycle (ITL-1559).
         """
+        from orcapod.pipeline.node_run import refuse_interrupted_job_install
         from orcapod.pipeline.serialization import LoadStatus
 
+        # A job an interrupted operation marked refuses first (ITL-2210).
+        refuse_interrupted_job_install(self)
         status = self._load_status
         if status == LoadStatus.UNAVAILABLE:
             raise self._no_database_error()

@@ -1,17 +1,24 @@
-"""A bind or a compile marks the job before it changes anything (ITL-2210).
+"""An operation that changes a job marks it before its first change (ITL-2210).
 
 Review of #752: two windows changed a job before any mark was set. A bind that
 changes no database replaced its slots one by one and set no mark, so a bind
 stopped after its first slot ran the job over the new source in one slot and the
 old one in another (wrong values), and save and publish accepted it. A compile
-stopped after resetting its kept nodes' labels and before the handler that
-restores them left two steps with one label, unmarked: runs went ahead and save
-wrote both under one label.
+stopped after resetting its kept nodes' labels left two steps with one label,
+unmarked: runs went ahead and save wrote both under one label. ITL-2207 (#751): a
+loaded job's first extension stopped while it published its nodes, or while it
+restored the saved steps, came back with its operators no longer logging.
 
-The rule: every bind and every compile sets its mark before its first change and
-clears it only when it completes. A refused bind or compile leaves no mark. The
-mark of an interrupted bind clears once completed binds have bound every slot it
-was changing.
+Developer decision INTERRUPT-B: every operation that changes a job (bind,
+compile, the ``bound_source`` setter, ``apply_node_config``, a template import, a
+recording) sets the job's one mark as its first change and clears it only when it
+completes. A call refused by its checks leaves no mark. A marked job refuses every
+operation for good; it is rebuilt (``PipelineJob.load`` or the script run again),
+and stored results are unaffected.
+
+Each sweep stops an operation at every line it runs. A stop before the first
+change leaves the job as it was, usable; every other stop leaves it refusing every
+operation, sync and async, and the job rebuilt runs with the right values.
 """
 
 from __future__ import annotations
@@ -29,23 +36,28 @@ import pyarrow as pa
 import pytest
 
 from orcapod import PipelineJob
+from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.nodes.source_node import SourceJobNode
+from orcapod.core.operators import SelectDataColumns
 from orcapod.core.sources import ArrowTableSource
 from orcapod.databases import InMemoryArrowDatabase
-from orcapod.errors import SourceSpecMismatchError
-from orcapod.pipeline import PipelineRepository
-from orcapod.pipeline.execution_context import ExecutionContext
-from orcapod.protocols.core_protocols import StreamProtocol
-from tests.test_pipeline.test_interrupted_job_refuses_runs_and_saves import (
-    _marked,  # pyright: ignore[reportPrivateUsage]  # shared fixture
-    _refuses_every_run_save_and_publish,  # pyright: ignore[reportPrivateUsage]  # shared fixture
+from orcapod.errors import InconsistentSourceError, SourceSpecMismatchError
+from orcapod.sources import CSVSource
+from orcapod.types import CacheMode, NodeConfig
+from tests.test_pipeline.interrupted_jobs import (
+    assert_no_lock_left_held,
+    can_stop_here,
+    marked,
+    refused,
+    refuses_every_operation,
 )
 from tests.test_pipeline.test_recompile_keeps_attached_nodes import (
+    BIND,
     CALLS,
+    COMPILING,
     _job_with_pending_steps,  # pyright: ignore[reportPrivateUsage]  # shared fixture
     _run,  # pyright: ignore[reportPrivateUsage]  # shared fixture
     _source,  # pyright: ignore[reportPrivateUsage]  # shared fixture
-    _stops_at_call,  # pyright: ignore[reportPrivateUsage]  # shared fixture
     counted_doubled,
     counted_product,
     counted_total,
@@ -56,6 +68,9 @@ RUNNERS = ["sync", "run_async"]
 # ``other`` with x = 1, 2, 3 (y = 4, 5, 6 in both).
 NEW_DOUBLED = [208, 410, 612]
 NEW_PRODUCT = [4, 10, 18]
+# Every mark is set and cleared here; a stop inside it counts as a stop of the
+# operation.
+MARK = ("job.py", "_mark_interrupted")
 
 
 @pytest.fixture(autouse=True)
@@ -91,9 +106,9 @@ def _slot_source(source_id: str, xs: list[int]) -> ArrowTableSource:
     )
 
 
-def _new_sources(order: str) -> dict[str, StreamProtocol]:
+def _new_sources(order: str) -> dict[str, Any]:
     """New sources for both slots, in the given mapping order."""
-    sources: dict[str, StreamProtocol] = {
+    sources: dict[str, Any] = {
         "input": _slot_source("new_input", [100, 200, 300]),
         "other": _slot_source("new_other", [1, 2, 3]),
     }
@@ -114,11 +129,7 @@ def _state(job: PipelineJob) -> tuple[Any, ...]:
         for name, node in sorted(job.nodes.items())
         if isinstance(node, SourceJobNode)
     )
-    return (
-        slots,
-        tuple(sorted(job._sources.items())),  # pyright: ignore[reportPrivateUsage]  # the state under test
-        job._database,  # pyright: ignore[reportPrivateUsage]  # the state under test
-    )
+    return (slots, tuple(sorted(job.sources.items())), job.database)
 
 
 def _same_state(left: tuple[Any, ...], right: tuple[Any, ...]) -> bool:
@@ -131,23 +142,20 @@ def _same_state(left: tuple[Any, ...], right: tuple[Any, ...]) -> bool:
     )
 
 
-BIND_LINES = {
-    ("job.py", "bind"),
-    ("job.py", "_apply_source_bindings"),
-    ("job.py", "_attach_database_views"),
-    ("job.py", "_replace_source_binding"),
-    ("source_node.py", "_apply_binding"),
-    ("source_node.py", "_update_modified_time"),
-}
-
-
 @contextmanager
-def _stopping_at_line(lines: set[tuple[str, str]], line: int) -> Iterator[list[bool]]:
+def _stopping_at_line(
+    lines: set[tuple[str, str]], line: int, operation: str | None = None
+) -> Iterator[list[bool]]:
     """Raise ``KeyboardInterrupt`` at the ``line``-th line event of ``lines``.
+
+    The trace hook active before (a coverage tracer, for one) is restored
+    afterwards, also on failure.
 
     Args:
         lines: The (file name, function name) pairs whose line events count.
         line: Which counted line event raises, counted from 1.
+        operation: When given, only the mark of this operation counts among
+            ``MARK``'s lines (an operation can contain the marks of others).
 
     Yields:
         A one-item list, true once the stop was raised.
@@ -160,59 +168,51 @@ def _stopping_at_line(lines: set[tuple[str, str]], line: int) -> Iterator[list[b
         code = frame.f_code
         if (Path(code.co_filename).name, code.co_name) not in lines:
             return None
-        if event == "line":
+        if (
+            operation is not None
+            and (Path(code.co_filename).name, code.co_name) == MARK
+            and frame.f_locals.get("operation") != operation
+        ):
+            return None
+        if event == "line" and can_stop_here(frame):
             seen += 1
             if seen == line:
                 stopped[0] = True
                 raise KeyboardInterrupt
         return trace
 
+    previous = sys.gettrace()
     sys.settrace(trace)
     try:
         yield stopped
     finally:
-        sys.settrace(None)
+        sys.settrace(previous)
 
 
 def _stopped(
-    call: Callable[[], object], lines: set[tuple[str, str]], line: int
+    call: Callable[[], object],
+    lines: set[tuple[str, str]],
+    line: int,
+    operation: str | None = None,
 ) -> bool:
     """Call ``call`` stopping at a line; see ``_stopping_at_line``.
 
     Returns:
         Whether it was stopped (false: it completed first).
     """
-    with _stopping_at_line(lines, line) as stopped:
+    with _stopping_at_line(lines, line, operation) as stopped:
         try:
             call()
         except KeyboardInterrupt:
             assert stopped[0]
+            assert_no_lock_left_held()
             return True
     return False
 
 
-def _template(tmp_path: Path) -> Path:
-    """A saved job with no steps, to import as a template."""
-    path = tmp_path / "template.json"
-    if not path.exists():
-        empty = PipelineJob("empty", InMemoryArrowDatabase())
-        empty.compile()
-        empty.save(path)
-    return path
-
-
-def _refuses_everything(job: PipelineJob, tmp_path: Path) -> None:
-    """Every run kind, node run, save, publish and template import refuse."""
-    _refuses_every_run_save_and_publish(job, tmp_path)
-    with pytest.raises(RuntimeError, match="Cannot add a template to job"):
-        job.add_from_template(_template(tmp_path.parent))
-    assert CALLS == []
-
-
 def _runs_on_new_sources(job: PipelineJob, runner: str) -> None:
     """The job runs, every value from the new sources; nothing marks it."""
-    assert not _marked(job)
-    assert not _bind_marked(job)
+    assert not marked(job)
     _run(job, runner)
     doubled = job.nodes["doubled"].as_table().column("doubled").to_pylist()
     product = job.nodes["product"].as_table().column("product").to_pylist()
@@ -220,9 +220,36 @@ def _runs_on_new_sources(job: PipelineJob, runner: str) -> None:
     assert sorted(product) == NEW_PRODUCT
 
 
-def _bind_marked(job: PipelineJob) -> bool:
-    """Whether ``job`` is marked by an interrupted bind or compile."""
-    return _marked(job) or bool(getattr(job, "_unfinished_bind_slots", ()))
+def test_the_stop_helper_restores_the_previous_trace_hook() -> None:
+    """``_stopping_at_line`` gives back the trace hook it found."""
+
+    def hook(frame: FrameType, event: str, arg: Any) -> Any:
+        return None
+
+    previous = sys.gettrace()
+    sys.settrace(hook)
+    try:
+        job = _compiled_job(InMemoryArrowDatabase())
+        assert _stopped(lambda: job.bind(sources={}), {("job.py", "bind")}, 1)
+        assert sys.gettrace() is hook
+    finally:
+        sys.settrace(previous)
+
+
+# ----------------------------------------------------------------------------
+# Bind and the bound_source setter
+# ----------------------------------------------------------------------------
+
+BIND_LINES = {
+    ("job.py", "bind"),
+    ("job.py", "_apply_source_bindings"),
+    ("job.py", "_attach_database_views"),
+    ("job.py", "_replace_source_binding"),
+    ("source_node.py", "bound_source"),
+    ("source_node.py", "_apply_binding"),
+    ("source_node.py", "_update_modified_time"),
+    MARK,
+}
 
 
 @pytest.mark.parametrize("runner", RUNNERS)
@@ -230,17 +257,20 @@ def _bind_marked(job: PipelineJob) -> bool:
 @pytest.mark.parametrize(
     "database", ["unchanged", "changed", "none"], ids=["same-db", "new-db", "no-db"]
 )
-def test_a_bind_stopped_at_any_line_leaves_the_job_unchanged_or_marked(
-    database: str, order: str, runner: str, tmp_path: Path
+def test_a_bind_stopped_at_any_line_leaves_the_job_unchanged_or_refusing(
+    database: str, order: str, runner: str
 ) -> None:
-    """Wherever a bind of two slots stops, the job is as it was or refuses.
+    """Wherever a bind of two slots stops, the job is as it was or refuses all.
 
     Review of #752: a source-only bind stopped after its first slot left the job
-    unmarked over one new and one old source; runs gave wrong values and save
-    and publish accepted it. Repeating the full bind recovers.
+    unmarked over one new and one old source; runs gave wrong values and save and
+    publish accepted it. A stop before the bind's first change leaves the job
+    unchanged, and the bind given again completes; every other stop leaves the
+    job refusing every operation, and the job built again runs on the new
+    sources.
     """
     line = 0
-    marked_stops = 0
+    marked_stops = unmarked_stops = 0
     while True:
         line += 1
         CALLS.clear()
@@ -254,80 +284,68 @@ def test_a_bind_stopped_at_any_line_leaves_the_job_unchanged_or_marked(
 
         if not _stopped(bind, BIND_LINES, line):
             break
-        if not _bind_marked(job):
+        if not marked(job):
+            unmarked_stops += 1
             assert _same_state(_state(job), before), f"unmarked change at {line}"
+            bind()
+            if db is None:
+                job.bind(database=InMemoryArrowDatabase())  # a job needs one to run
+            _runs_on_new_sources(job, runner)
             continue
         marked_stops += 1
-        _refuses_everything(job, tmp_path / str(line))
-        job.bind(sources=_new_sources(order), database=new_db)
-        if db is None:
-            job.bind(database=InMemoryArrowDatabase())  # a job needs one to run
-        _runs_on_new_sources(job, runner)
-    assert marked_stops > 5  # the sweep reached the slot changes
+        refuses_every_operation(job, BIND)
+        assert CALLS == []
+    assert unmarked_stops > 3  # the sweep stopped before the first change
+    assert marked_stops > 5  # and at the slot changes
+
+    rebuilt = _compiled_job(InMemoryArrowDatabase())
+    rebuilt.bind(sources=_new_sources(order))
+    _runs_on_new_sources(rebuilt, runner)
 
 
 @pytest.mark.parametrize("runner", RUNNERS)
-def test_the_mark_clears_only_when_every_interrupted_slot_is_bound(
-    runner: str, tmp_path: Path
+@pytest.mark.parametrize("slot_name", ["input", "other"])
+def test_a_bound_source_setter_stopped_at_any_line_leaves_the_job_unchanged_or_refusing(
+    slot_name: str, runner: str
 ) -> None:
-    """After a bind of two slots stopped after the first, binding one slot or
-    changing the execution context leaves the job refusing, naming the slot left;
-    binding the other slot too clears the mark."""
-    database = InMemoryArrowDatabase()
-    job = _compiled_job(database)
-    new = _new_sources("input-first")
-    patch, _ = _stops_at_call(
-        "orcapod.core.nodes.source_node.SourceJobNode._update_modified_time", 1
-    )
-    with patch, pytest.raises(KeyboardInterrupt):
-        job.bind(sources=new)
-    assert job.nodes["input"].bound_source is new["input"]  # pyright: ignore[reportAttributeAccessIssue]  # a slot
-    assert job.nodes["other"].bound_source is None  # pyright: ignore[reportAttributeAccessIssue]  # a slot
+    """The ``bound_source`` setter of a job's slot, stopped anywhere, is a bind.
 
-    refusal = r"Cannot run job [^:]*: a bind was interrupted.*'input', 'other'"
-    with pytest.raises(RuntimeError, match=refusal):
-        job.run()
+    A stop before its first change leaves the slot as it was and the setter given
+    again completes; every other stop leaves the job refusing every operation,
+    naming the slot.
+    """
+    operation = f"setting the bound source of slot {slot_name!r}"
+    line = 0
+    marked_stops = unmarked_stops = 0
+    while True:
+        line += 1
+        CALLS.clear()
+        job = _compiled_job(InMemoryArrowDatabase())
+        new = _new_sources("input-first")
+        job.bind(sources={name: new[name] for name in new if name != slot_name})
+        before = _state(job)
+        slot = job.nodes[slot_name]
+        assert isinstance(slot, SourceJobNode)
 
-    job.bind(sources={"input": new["input"]})
-    left = r"Cannot {action} job [^:]*: a bind was interrupted.*Bind 'other' again"
-    with pytest.raises(RuntimeError, match=left.format(action="run")):
-        job.run()
-    with pytest.raises(RuntimeError, match=left.format(action="save")):
-        job.save(tmp_path / "job.json")
-    assert not (tmp_path / "job.json").exists()
+        def assign(slot: SourceJobNode = slot, new: dict[str, Any] = new) -> None:
+            slot.bound_source = new[slot_name]
 
-    job.bind(execution_context=ExecutionContext())
-    with pytest.raises(RuntimeError, match=left.format(action="run")):
-        job.run()
-    assert CALLS == []
-
-    job.bind(sources={"other": new["other"]})
-    _runs_on_new_sources(job, runner)
-    job.save(tmp_path / "job.json")
-
-
-def test_an_interrupted_bound_source_setter_marks_the_job(tmp_path: Path) -> None:
-    """A slot's ``bound_source`` setter stopped midway marks the job, too."""
-    database = InMemoryArrowDatabase()
-    job = _compiled_job(database)
-    new = _new_sources("input-first")
-    job.bind(sources={"input": new["input"]})
-    patch, _ = _stops_at_call(
-        "orcapod.core.nodes.source_node.SourceJobNode._update_modified_time", 1
-    )
-    slot = job.nodes["other"]
-    assert isinstance(slot, SourceJobNode)
-    with patch, pytest.raises(KeyboardInterrupt):
-        slot.bound_source = new["other"]
-    with pytest.raises(RuntimeError, match="a bind was interrupted.*Bind 'other'"):
-        job.save(tmp_path / "job.json")
-
-    slot.bound_source = new["other"]
-    _runs_on_new_sources(job, "sync")
+        if not _stopped(assign, BIND_LINES, line):
+            break
+        if not marked(job):
+            unmarked_stops += 1
+            assert _same_state(_state(job), before), f"unmarked change at {line}"
+            assign()
+            _runs_on_new_sources(job, runner)
+            continue
+        marked_stops += 1
+        refuses_every_operation(job, operation)
+    assert unmarked_stops > 0
+    assert marked_stops > 3
 
 
-def test_a_bind_refused_by_validation_leaves_no_mark() -> None:
-    """A bind refused before it changes anything leaves the job unmarked."""
+def test_a_bind_refused_by_its_checks_leaves_no_mark() -> None:
+    """A bind or a setter refused before it changes anything leaves the job usable."""
     database = InMemoryArrowDatabase()
     job = _compiled_job(database)
     before = _state(job)
@@ -343,36 +361,12 @@ def test_a_bind_refused_by_validation_leaves_no_mark() -> None:
         )
     with pytest.raises(ValueError, match="no matching source slot"):
         job.bind(sources={"missing": wrong})
-    assert not _bind_marked(job)
+    slot = job.nodes["other"]
+    assert isinstance(slot, SourceJobNode)
+    with pytest.raises(SourceSpecMismatchError):
+        slot.bound_source = wrong
+    assert not marked(job)
     assert _same_state(_state(job), before)
-    job.bind(sources={"other": _new_sources("input-first")["other"]})
-    job.run()
-
-
-def test_a_completed_bind_and_compile_leave_no_mark() -> None:
-    """Completed operations, with and without a database change, leave no mark."""
-    job = _job_with_pending_steps(InMemoryArrowDatabase())
-    job.compile()
-    assert not _bind_marked(job)
-    job.bind(sources=_new_sources("other-first"))
-    assert not _bind_marked(job)
-    job.bind(sources=_new_sources("input-first"), database=InMemoryArrowDatabase())
-    assert not _bind_marked(job)
-    _runs_on_new_sources(job, "sync")
-
-
-def test_a_compile_proceeds_while_a_bind_mark_remains() -> None:
-    """A compile neither refuses nor clears the mark of an interrupted bind."""
-    job = _job_with_pending_steps(InMemoryArrowDatabase())
-    job.compile()
-    patch, _ = _stops_at_call(
-        "orcapod.core.nodes.source_node.SourceJobNode._update_modified_time", 1
-    )
-    with patch, pytest.raises(KeyboardInterrupt):
-        job.bind(sources=_new_sources("input-first"))
-    job.compile()
-    with pytest.raises(RuntimeError, match="a bind was interrupted"):
-        job.run()
     job.bind(sources=_new_sources("input-first"))
     _runs_on_new_sources(job, "sync")
 
@@ -381,14 +375,23 @@ def test_a_compile_proceeds_while_a_bind_mark_remains() -> None:
 # Compile: kept labels
 # ----------------------------------------------------------------------------
 
-COMPILE_LINES = {("base.py", "_compile_nodes"), ("job.py", "_compile_job")}
+COMPILE_LINES = {
+    ("base.py", "_compile_nodes"),
+    ("base.py", "_prepare_compile"),
+    ("base.py", "_suffixed_and_checked"),
+    ("base.py", "_publish_compile"),
+    ("base.py", "_publish_compiled_nodes"),
+    ("job.py", "_compile_job"),
+    ("job.py", "_finish_compile"),
+    MARK,
+}
 
 
 def _job_with_one_label(database: InMemoryArrowDatabase | None) -> PipelineJob:
     """A compiled job with two steps labelled ``same`` and a pending extension.
 
     The first compile gives them ``same_1`` and ``same_2``; the next compile keeps
-    both, resetting their labels to ``same`` before the suffix pass.
+    both and gives them their recorded label ``same`` before the suffix pass.
     """
     source = _source()
     job = PipelineJob("job", database, auto_compile=False)
@@ -403,85 +406,15 @@ def _job_with_one_label(database: InMemoryArrowDatabase | None) -> PipelineJob:
 
 
 def _labels(job: PipelineJob) -> list[str]:
-    """Every compiled node's own label."""
-    return sorted(
-        str(node._label)  # pyright: ignore[reportAttributeAccessIssue]  # the state under test
-        for node in job._persistent_node_map.values()  # pyright: ignore[reportPrivateUsage]  # the state under test
-    )
-
-
-@pytest.mark.parametrize("runner", RUNNERS)
-@pytest.mark.parametrize("with_database", [True, False], ids=["database", "none"])
-def test_a_compile_stopped_at_any_line_keeps_its_labels_or_marks_the_job(
-    with_database: bool, runner: str, tmp_path: Path
-) -> None:
-    """Wherever the compile stops, the labels are as they were or the job refuses.
-
-    Review of #752: stopped after the kept labels were reset to ``same`` and
-    before the handler that restores them, the job was unmarked; runs went ahead
-    and save wrote two steps labelled ``same``.
-    """
-    line = 0
-    marked_stops = 0
-    while True:
-        line += 1
-        CALLS.clear()
-        database = InMemoryArrowDatabase() if with_database else None
-        job = _job_with_one_label(database)
-        before = _labels(job)
-        if not _stopped(job.compile, COMPILE_LINES, line):
-            break
-        if not _marked(job):
-            assert _labels(job) == before, f"unmarked relabel at {line}"
-            assert sorted(job.nodes) == ["input", "same_1", "same_2"]
-            continue
-        marked_stops += 1
-        _refuses_save_publish_and_runs(job, tmp_path / str(line))
-        if database is not None:
-            job.bind(database=database)  # the compile may have left nodes without it
-        job.compile()
-        if database is None:
-            job.bind(database=InMemoryArrowDatabase())
-        assert not _marked(job)
-        assert sorted(job.nodes) == ["extra", "input", "same_1", "same_2"]
-        _run(job, runner)
-        saved = tmp_path / str(line) / "after.json"
-        job.save(saved)
-        assert _saved_labels(saved) == ["extra", "input", "same_1", "same_2"]
-    assert marked_stops > 10
-
-
-def _refuses_save_publish_and_runs(job: PipelineJob, tmp_path: Path) -> None:
-    """Runs, node runs, save, publish and template import refuse; nothing written."""
-    run = "Cannot run job [^:]*.*interrupted"
-    for runner in RUNNERS:
-        with pytest.raises(RuntimeError, match=run):
-            _run(job, runner)
-    with pytest.raises(RuntimeError, match=run):
-        job.run(load_only=True)
-    for node in job.nodes.values():
-        for load_only in (False, True):
-            with pytest.raises(RuntimeError, match=run):
-                node.run(load_only=load_only)  # pyright: ignore[reportCallIssue]  # job nodes take load_only
-    saved = tmp_path / "job.json"
-    with pytest.raises(RuntimeError, match="Cannot save job [^:]*.*interrupted"):
-        job.save(saved)
-    assert not saved.exists()
-    repository = PipelineRepository(InMemoryArrowDatabase())
-    with pytest.raises(RuntimeError, match="Cannot publish job [^:]*.*interrupted"):
-        repository.publish(job)
-    assert repository.list_pipelines() == []
-    with pytest.raises(RuntimeError, match="Cannot add a template to job"):
-        job.add_from_template(_template(tmp_path.parent))
-    assert CALLS == []
+    """Every compiled node's label."""
+    return sorted(node.label for node in job.nodes.values())
 
 
 def _saved_labels(path: Path) -> list[str]:
     """The labels a saved job file gives its nodes."""
-    text = path.read_text()
     return sorted(
         value
-        for key, value in _pairs(json.loads(text))
+        for key, value in _pairs(json.loads(path.read_text()))
         if key == "label" and isinstance(value, str)
     )
 
@@ -497,41 +430,69 @@ def _pairs(value: Any) -> Iterator[tuple[str, Any]]:
             yield from _pairs(item)
 
 
-def test_the_reviewed_compile_stop_leaves_the_labels_as_they_were(
-    tmp_path: Path,
+def _compiles_runs_and_saves(
+    job: PipelineJob, runner: str, saved: Path, *, has_database: bool
 ) -> None:
-    """The stop of the review, just after the kept labels are reset to ``same``.
-
-    The reset is now inside the compile's handler, which restores the labels
-    before the job is left unmarked; save writes the labels as they were.
-    """
-    job = _job_with_one_label(InMemoryArrowDatabase())
-    before = _labels(job)
-
-    def after_reset(frame: FrameType, event: str, arg: Any) -> Any:
-        if frame.f_code.co_name != "_compile_nodes":
-            return None
-        if event == "line":
-            labels = [
-                node._label  # pyright: ignore[reportAttributeAccessIssue]  # the state under test
-                for node in job._persistent_node_map.values()  # pyright: ignore[reportPrivateUsage]  # the state under test
-            ]
-            if labels.count("same") == 2:
-                raise KeyboardInterrupt
-        return after_reset
-
-    sys.settrace(after_reset)
-    try:
-        with pytest.raises(KeyboardInterrupt):
-            job.compile()
-    finally:
-        sys.settrace(None)
-    assert not _marked(job)
-    assert _labels(job) == before
-    job.save(tmp_path / "job.json")
-    assert _saved_labels(tmp_path / "job.json") == ["input", "same_1", "same_2"]
+    """The extension compiles under four labels, runs and saves them."""
     job.compile()
+    if not has_database:
+        job.bind(database=InMemoryArrowDatabase())
+    assert not marked(job)
     assert sorted(job.nodes) == ["extra", "input", "same_1", "same_2"]
+    _run(job, runner)
+    saved.parent.mkdir(parents=True, exist_ok=True)
+    job.save(saved)
+    assert _saved_labels(saved) == ["extra", "input", "same_1", "same_2"]
+
+
+@pytest.mark.parametrize("runner", RUNNERS)
+@pytest.mark.parametrize("with_database", [True, False], ids=["database", "none"])
+def test_a_compile_stopped_at_any_line_keeps_its_labels_or_refuses(
+    with_database: bool, runner: str, tmp_path: Path
+) -> None:
+    """Wherever the compile stops, the labels are as they were or the job refuses.
+
+    Review of #752: stopped after the kept labels were reset to ``same`` and
+    before the handler that restored them, the job was unmarked; runs went ahead
+    and save wrote two steps labelled ``same``. Every check now runs before the
+    first change: a stop there leaves the labels and nodes as they were, and the
+    compile given again completes. Every other stop leaves the job refusing every
+    operation, and the job built again compiles, runs and saves four labels.
+    """
+    line = 0
+    marked_stops = unmarked_stops = 0
+    while True:
+        line += 1
+        CALLS.clear()
+        database = InMemoryArrowDatabase() if with_database else None
+        job = _job_with_one_label(database)
+        before = _labels(job)
+        if not _stopped(job.compile, COMPILE_LINES, line):
+            break
+        if not marked(job):
+            unmarked_stops += 1
+            assert _labels(job) == before, f"unmarked relabel at {line}"
+            assert sorted(job.nodes) == ["input", "same_1", "same_2"]
+            _compiles_runs_and_saves(
+                job,
+                runner,
+                tmp_path / str(line) / "job.json",
+                has_database=with_database,
+            )
+            continue
+        marked_stops += 1
+        refuses_every_operation(job, COMPILING)
+        assert CALLS == []
+    assert unmarked_stops > 10  # the sweep went through the checks
+    assert marked_stops > 10  # and through the publication
+
+    database = InMemoryArrowDatabase() if with_database else None
+    _compiles_runs_and_saves(
+        _job_with_one_label(database),
+        runner,
+        tmp_path / "rebuilt.json",
+        has_database=with_database,
+    )
 
 
 def _total_of(x: int, y: int) -> int:
@@ -563,11 +524,12 @@ def _refused_by_an_ephemeral_database(database: InMemoryArrowDatabase) -> Pipeli
 
 
 @pytest.mark.parametrize("refusal", ["ephemeral-database", "shadowed-steps"])
-@pytest.mark.parametrize("marked_before", [False, True], ids=["clean", "marked"])
-def test_a_refused_compile_leaves_the_marks_as_they_were(
-    refusal: str, marked_before: bool
-) -> None:
-    """A compile refused by its checks keeps the labels and the job's marks."""
+def test_a_compile_refused_by_its_checks_leaves_no_mark(refusal: str) -> None:
+    """A compile refused by its checks keeps the labels and leaves no mark.
+
+    The checks run while the kept nodes still show their labels, so a refusal
+    changes nothing the job shows and the job stays usable.
+    """
     database = InMemoryArrowDatabase()
     if refusal == "ephemeral-database":
         job = _refused_by_an_ephemeral_database(database)
@@ -582,46 +544,475 @@ def test_a_refused_compile_leaves_the_marks_as_they_were(
         bindings = _capture(job, "unary")
         job.bind(sources=bindings)
         message = _refusal_message("unary")
-    if marked_before:
-        # As an earlier interrupted compile leaves it; a compile is allowed then.
-        job._interrupted_compile = True  # pyright: ignore[reportPrivateUsage]  # a mark set before
-    before_labels = _labels(job)
-    before_marks = (
-        job._interrupted_install,  # pyright: ignore[reportPrivateUsage]  # the state under test
-        job._interrupted_compile,  # pyright: ignore[reportPrivateUsage]  # the state under test
-    )
+    before = _labels(job)
     with pytest.raises(ValueError, match=message):
         job.compile()
-    assert _labels(job) == before_labels
-    assert (
-        job._interrupted_install,  # pyright: ignore[reportPrivateUsage]  # the state under test
-        job._interrupted_compile,  # pyright: ignore[reportPrivateUsage]  # the state under test
-    ) == before_marks
-    if not marked_before:
-        assert not _bind_marked(job)
+    assert _labels(job) == before
+    assert not marked(job)
+    with pytest.raises(ValueError, match=message):
+        job.compile()  # refused again by its checks, not by a mark
 
 
-def test_a_compile_refused_while_marked_changes_no_mark() -> None:
-    """A compile refused by the database mark changes nothing."""
-    database = InMemoryArrowDatabase()
-    job = _compiled_job(database)
-    patch, _ = _stops_at_call("orcapod.pipeline.job.PipelineJob._install_job_views", 1)
-    with patch, pytest.raises(KeyboardInterrupt):
-        job.bind(database=InMemoryArrowDatabase())
-    marks = (job._interrupted_install, job._interrupted_compile)  # pyright: ignore[reportPrivateUsage]  # the state under test
-    with pytest.raises(RuntimeError, match="Cannot compile job"):
+def test_no_line_of_a_compile_shows_two_steps_under_one_label(tmp_path: Path) -> None:
+    """The state of the review never exists: no line shows two steps labelled ``same``.
+
+    Review of #752: the compile reset both kept steps to their recorded label
+    ``same`` before its suffix pass, so a stop there saved two steps under one
+    label. The suffixes are now chosen before any kept node changes, and a kept
+    node takes its final label when the new graph is published.
+    """
+    job = _job_with_one_label(InMemoryArrowDatabase())
+    shown: list[list[str | None]] = []
+
+    def watch(frame: FrameType, event: str, arg: Any) -> Any:
+        code = frame.f_code
+        if (Path(code.co_filename).name, code.co_name) not in COMPILE_LINES:
+            return None
+        if event == "line":
+            shown.append(
+                [node._label for node in job._persistent_node_map.values()]  # pyright: ignore[reportPrivateUsage]  # the state under test
+            )
+        return watch
+
+    previous = sys.gettrace()
+    sys.settrace(watch)
+    try:
         job.compile()
-    assert (job._interrupted_install, job._interrupted_compile) == marks  # pyright: ignore[reportPrivateUsage]  # the state under test
+    finally:
+        sys.settrace(previous)
+    assert len(shown) > 50
+    assert all(labels.count("same") < 2 for labels in shown)
+    job.save(tmp_path / "job.json")
+    assert _saved_labels(tmp_path / "job.json") == [
+        "extra",
+        "input",
+        "same_1",
+        "same_2",
+    ]
 
 
-def test_async_run_of_a_marked_job_refuses() -> None:
-    """``run_async`` refuses a job an interrupted bind left marked."""
+# ----------------------------------------------------------------------------
+# Recording, node configs and template imports
+# ----------------------------------------------------------------------------
+
+RECORD_LINES = {
+    ("base.py", "_record_invocation"),
+    ("base.py", "_remember_invocation"),
+    ("base.py", "commit"),
+    ("base.py", "_commit_capture_leaves"),
+    ("job.py", "_record_invocation"),
+    ("job.py", "_invocation_recorded"),
+    MARK,
+}
+
+
+@pytest.mark.parametrize("runner", RUNNERS)
+def test_a_recording_stopped_at_any_line_leaves_the_job_unchanged_or_refusing(
+    runner: str,
+) -> None:
+    """A step recorded into a compiled job, stopped anywhere, is a change.
+
+    A stop before the recording's first change records nothing, and the step
+    recorded again compiles; every other stop leaves the job refusing every
+    operation, and the job built again runs with the new step.
+    """
+
+    def record(job: PipelineJob) -> None:
+        with job:
+            counted_product.pod(job.nodes["input"], label="extra")
+
+    line = 0
+    marked_stops = unmarked_stops = 0
+    while True:
+        line += 1
+        CALLS.clear()
+        job = _compiled_job(InMemoryArrowDatabase())
+        before = sorted(job.nodes)
+        if not _stopped(lambda job=job: record(job), RECORD_LINES, line):
+            break
+        if not marked(job):
+            unmarked_stops += 1
+            job.compile()
+            assert sorted(job.nodes) == before, f"unmarked recording at {line}"
+            record(job)
+            job.compile()
+            assert sorted(job.nodes) == sorted([*before, "extra"])
+            _run(job, runner)
+            continue
+        marked_stops += 1
+        refuses_every_operation(job, "recording a step")
+    assert unmarked_stops > 0
+    assert marked_stops > 3
+
+    rebuilt = _compiled_job(InMemoryArrowDatabase())
+    record(rebuilt)
+    rebuilt.compile()
+    _run(rebuilt, runner)
+    assert rebuilt.nodes["extra"].as_table().num_rows == 3
+
+
+def test_a_recording_refused_by_its_checks_leaves_no_mark() -> None:
+    """A step refused before it is recorded leaves the job usable."""
     job = _compiled_job(InMemoryArrowDatabase())
-    patch, _ = _stops_at_call(
-        "orcapod.core.nodes.source_node.SourceJobNode._update_modified_time", 1
+    other = _compiled_job(InMemoryArrowDatabase())
+    with pytest.raises(InconsistentSourceError, match="from outside this job"):
+        with job:
+            counted_product.pod(other.nodes["input"], label="extra")
+    assert not marked(job)
+    job.compile()
+    job.run()
+
+
+@pytest.mark.parametrize("replace_existing", [False, True])
+def test_a_node_config_applied_and_stopped_at_any_line_refuses(
+    replace_existing: bool,
+) -> None:
+    """``apply_node_config`` stopped after its first change marks the job."""
+    lines = {("job.py", "apply_node_config"), MARK}
+    line = 0
+    marked_stops = unmarked_stops = 0
+    while True:
+        line += 1
+        job = _compiled_job(InMemoryArrowDatabase())
+
+        def apply(job: PipelineJob = job) -> None:
+            job.apply_node_config(NodeConfig(), replace_existing=replace_existing)
+
+        if not _stopped(apply, lines, line):
+            break
+        if not marked(job):
+            unmarked_stops += 1
+            apply()
+            job.run()
+            continue
+        marked_stops += 1
+        refuses_every_operation(job, "applying a node config")
+    assert unmarked_stops > 0
+    assert marked_stops > 0
+
+
+def _template_file(tmp_path: Path) -> Path:
+    """A saved job with one step over its own slot, to import as a template."""
+    path = tmp_path / "template.json"
+    template = PipelineJob("template", InMemoryArrowDatabase())
+    with template:
+        counted_total.pod(_slot_source("t_input", [7, 8, 9]), label="t_total")
+    template.save(path)
+    return path
+
+
+@pytest.mark.parametrize("runner", RUNNERS)
+def test_a_template_import_stopped_at_any_line_leaves_the_job_unchanged_or_refusing(
+    runner: str, tmp_path: Path
+) -> None:
+    """A template import stopped anywhere leaves the job as it was or refusing.
+
+    Its checks run on a staged copy; a stop there changes nothing and the import
+    given again completes (a stop after it completed leaves it imported). A stop
+    after it began changing the job leaves the job refusing every operation, and
+    the job built again imports and runs.
+    """
+    template = _template_file(tmp_path)
+    lines = {("job.py", "add_from_template"), ("job.py", "_add_saved_template"), MARK}
+    line = 0
+    marked_stops = unmarked_stops = 0
+    while True:
+        line += 1
+        job = _compiled_job(InMemoryArrowDatabase())
+        before = sorted(job.nodes)
+        if not _stopped(lambda job=job: job.add_from_template(template), lines, line):
+            break
+        if not marked(job):
+            # Stopped before the import's first change (nothing imported) or
+            # after it completed (all imported): either way the job is usable.
+            unmarked_stops += 1
+            imported = sorted([*before, "t_input", "t_total"])
+            assert sorted(job.nodes) in (before, imported), f"partial import at {line}"
+            if sorted(job.nodes) == before:
+                job.add_from_template(template)
+            assert sorted(job.nodes) == imported
+            _run(job, runner)
+            continue
+        marked_stops += 1
+        refuses_every_operation(job, "adding a template")
+    assert unmarked_stops > 5
+    assert marked_stops > 5
+
+    rebuilt = _compiled_job(InMemoryArrowDatabase())
+    rebuilt.add_from_template(template)
+    _run(rebuilt, runner)
+
+
+def test_a_template_import_refused_by_its_checks_leaves_no_mark(
+    tmp_path: Path,
+) -> None:
+    """A template import refused before it changes the job leaves it usable."""
+    template = _template_file(tmp_path)
+    job = _compiled_job(None)
+    with pytest.raises(ValueError, match="requires a job with a database"):
+        job.add_from_template(template)
+    assert not marked(job)
+    job.bind(database=InMemoryArrowDatabase())
+    job.add_from_template(template)
+    job.run()
+
+
+# ----------------------------------------------------------------------------
+# A job no operation interrupted
+# ----------------------------------------------------------------------------
+
+
+def test_completed_operations_leave_no_mark(tmp_path: Path) -> None:
+    """Every operation that completes leaves the job unmarked and runnable."""
+    job = _job_with_pending_steps(InMemoryArrowDatabase())
+    job.compile()
+    assert not marked(job)
+    assert all(job.is_runnable(label) for label in ("input", "total", "doubled"))
+    # A step is recorded while the slots hold their captured bindings (ITL-1559).
+    with job:
+        counted_product.pod(job.nodes["input"], label="extra")
+    job.compile()
+    job.add_from_template(_template_file(tmp_path))
+    job.apply_node_config(NodeConfig())
+    job.bind(sources=_new_sources("other-first"))
+    job.bind(sources=_new_sources("input-first"), database=InMemoryArrowDatabase())
+    slot = job.nodes["other"]
+    assert isinstance(slot, SourceJobNode)
+    slot.bound_source = _new_sources("input-first")["other"]
+    assert not marked(job)
+    assert all(job.is_runnable(label) for label in ("doubled", "product", "extra"))
+    _runs_on_new_sources(job, "sync")
+    job.save(tmp_path / "job.json")
+
+
+def test_is_runnable_is_false_for_every_node_of_a_marked_job() -> None:
+    """ITL-2211: ``is_runnable`` says false for every node of a marked job."""
+    job = _compiled_job(InMemoryArrowDatabase())
+    job.bind(sources=_new_sources("input-first"))
+    assert all(job.is_runnable(label) for label in job.nodes)
+    slot = job.nodes["other"]
+    assert isinstance(slot, SourceJobNode)
+    with _stopping_at_line({("job.py", "_apply_source_bindings")}, 1):
+        with pytest.raises(KeyboardInterrupt):
+            slot.bound_source = _new_sources("input-first")["other"]
+    assert marked(job)
+    assert not any(job.is_runnable(label) for label in job.nodes)
+
+
+# ----------------------------------------------------------------------------
+# ITL-2207 (#751): a loaded job's first extension with logging operators
+# ----------------------------------------------------------------------------
+
+OPERATORS = {"left": ["x", "y"], "right": ["y", "z"]}
+PENDING = {"left_x": ("left", "x"), "right_z": ("right", "z")}
+EXTENSION_LINES = {
+    ("job.py", "_compile_job"),
+    ("job.py", "_finish_compile"),
+    ("base.py", "_publish_compiled_nodes"),
+    MARK,
+}
+RESTORATION_LINES = {("job.py", "_restore_operator_recording"), MARK}
+RESTORING = "restoring the saved steps for a new step"
+
+
+def _saved_operators(tmp_path: Path) -> Path:
+    """Save a job with two operators over one CSV source with two tags."""
+    csv = tmp_path / "data.csv"
+    csv.write_text("site,trial,x,y,z\na,1,1,2,3\nb,2,4,5,6\n")
+    source = CSVSource(
+        csv, source_id="input", tag_columns=["site", "trial"], tag_only_columns=True
     )
-    with patch, pytest.raises(KeyboardInterrupt):
-        job.bind(sources=_new_sources("input-first"))
-    with pytest.raises(RuntimeError, match="a bind was interrupted"):
+    job = PipelineJob("job", InMemoryArrowDatabase(), auto_compile=False)
+    with job:
+        for label, columns in OPERATORS.items():
+            SelectDataColumns(columns)(source, label=label)
+    job.compile()
+    path = tmp_path / "job.json"
+    job.save(path)
+    return path
+
+
+def _loaded_logging(path: Path, database: InMemoryArrowDatabase) -> PipelineJob:
+    """Load the job and set both operators to log.
+
+    A saved job keeps no cache mode, and the first extension refuses a database
+    attached with ``attach_databases`` that is not the job's own view; the job's
+    own view, ``_node_database_views``, is the one non-public entry point used.
+    """
+    job = PipelineJob.load(path, database)
+    for label in OPERATORS:
+        node = job.nodes[label]
+        assert isinstance(node, OperatorJobNode)
+        node.attach_databases(job._node_database_views[0], CacheMode.LOG)  # pyright: ignore[reportPrivateUsage]
+    return job
+
+
+def _extend(job: PipelineJob, order: str) -> None:
+    """Record one step over each operator; the block's exit compiles them."""
+    with job:
+        for label in sorted(PENDING, reverse=order == "reversed"):
+            upstream, column = PENDING[label]
+            SelectDataColumns(column)(job.nodes[upstream], label=label)
+
+
+def _logs_and_computes(job: PipelineJob, database: InMemoryArrowDatabase) -> None:
+    """Both operators log to the job's database; every step has its rows."""
+    for label in OPERATORS:
+        assert job.nodes[label].cache_mode == CacheMode.LOG, label  # pyright: ignore[reportAttributeAccessIssue]  # an operator node
+    logged = [path for path in database.list_table_paths() if path[-1] == "odb_v3"]
+    assert len(logged) == len(OPERATORS)
+    for label, (_, column) in PENDING.items():
+        table = job.nodes[label].as_table()
+        assert sorted(table.column(column).to_pylist()) == (
+            [1, 4] if column == "x" else [3, 6]
+        )
+
+
+def _rebuilt_extension_logs(path: Path, order: str, runner: str) -> None:
+    """The job loaded again and extended runs with its operators still logging."""
+    database = InMemoryArrowDatabase()
+    rebuilt = _loaded_logging(path, database)
+    _extend(rebuilt, order)
+    _run(rebuilt, runner)
+    _logs_and_computes(rebuilt, database)
+
+
+@pytest.mark.parametrize("runner", RUNNERS)
+@pytest.mark.parametrize("order", ["given", "reversed"])
+@pytest.mark.parametrize(
+    "lines", ["compile", "restoration"], ids=["compile", "restoration"]
+)
+def test_a_loaded_extension_stopped_at_any_line_refuses_or_keeps_logging(
+    lines: str, order: str, runner: str, tmp_path: Path
+) -> None:
+    """A loaded job's first extension, stopped anywhere, refuses or still logs.
+
+    ITL-2207 (#751): stopped while its compile published the new nodes, or while
+    it restored the saved steps, the recovery rebuilt the operators with
+    ``CacheMode.OFF``. A stop before the first change leaves the pending steps,
+    and the compile given again keeps both operators logging; every other stop
+    leaves the job refusing every operation, and the job loaded again logs.
+    """
+    path = _saved_operators(tmp_path)
+    if lines == "compile":
+        stops, operation = EXTENSION_LINES, COMPILING
+    else:
+        stops, operation = RESTORATION_LINES, RESTORING
+    line = 0
+    marked_stops = unmarked_stops = 0
+    while True:
+        line += 1
+        database = InMemoryArrowDatabase()
+        job = _loaded_logging(path, database)
+        if not _stopped(lambda job=job: _extend(job, order), stops, line, operation):
+            break
+        if not marked(job):
+            unmarked_stops += 1
+            if lines == "compile":
+                job.compile()  # the steps are recorded: compile them
+            else:
+                _extend(job, order)  # stopped before restoring: record again
+            _run(job, runner)
+            _logs_and_computes(job, database)
+            continue
+        marked_stops += 1
+        refuses_every_operation(job, operation)
+    assert marked_stops > (20 if lines == "compile" else 10)
+    assert unmarked_stops > 0
+
+    _rebuilt_extension_logs(path, order, runner)
+
+
+@pytest.mark.parametrize("runner", RUNNERS)
+def test_a_marked_job_refuses_a_step_recorded_over_its_nodes(
+    runner: str, tmp_path: Path
+) -> None:
+    """After a stopped extension, recording another step is refused (#751).
+
+    #751 compiled a step recorded over ``job.nodes[...]`` after the interruption
+    and a bind; now the recording block and the step's record are refused.
+    """
+    path = _saved_operators(tmp_path)
+    job = _loaded_logging(path, InMemoryArrowDatabase())
+    with _stopping_at_line({("job.py", "_finish_compile")}, 1):
+        with pytest.raises(KeyboardInterrupt):
+            _extend(job, "given")
+    with pytest.raises(RuntimeError, match=refused("record steps into", COMPILING)):
+        with job:
+            SelectDataColumns("y")(job.nodes["right"], label="right_y")
+    with pytest.raises(RuntimeError, match=refused("record a step into", COMPILING)):
+        job.record_operator_pod_invocation(
+            SelectDataColumns("y"), (job.nodes["right"],), label="right_y"
+        )
+    assert "right_y" not in job.nodes
+    refuses_every_operation(job, COMPILING)
+    _rebuilt_extension_logs(path, "given", runner)
+
+
+def test_an_async_run_of_a_marked_job_refuses() -> None:
+    """``run_async`` refuses a job an interrupted bind left marked; nothing runs."""
+    job = _compiled_job(InMemoryArrowDatabase())
+    with _stopping_at_line({("job.py", "_apply_source_bindings")}, 1):
+        with pytest.raises(KeyboardInterrupt):
+            job.bind(sources=_new_sources("input-first"))
+    with pytest.raises(RuntimeError, match=refused("run", BIND)):
         asyncio.run(job.run_async())
     assert CALLS == []
+
+
+# ----------------------------------------------------------------------------
+# Nested operations (review of #745)
+# ----------------------------------------------------------------------------
+
+NESTED = "a nested change"
+# A method each outer operation calls inside its own mark.
+INSIDE_THE_MARK = {
+    "bind": (SourceJobNode, "_update_modified_time"),
+    "setter": (SourceJobNode, "_update_modified_time"),
+    "compile": (PipelineJob, "_finish_compile"),
+}
+
+
+@pytest.mark.parametrize("outer", ["bind", "setter", "compile"])
+def test_an_outer_operation_does_not_clear_a_nested_interruption(
+    outer: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A nested change interrupted inside an operation leaves the job marked.
+
+    Review of #745: an operation that set the mark cleared it at its normal end
+    even when a nested change (a call from a callback, say) was interrupted
+    meanwhile and its exception caught by the callback. A marked block left by
+    an exception makes the mark final: the outer operation completes, and the
+    job still refuses every operation, naming the nested change.
+    """
+    job = _job_with_pending_steps(InMemoryArrowDatabase())
+    if outer != "compile":
+        job.compile()
+    owner, name = INSIDE_THE_MARK[outer]
+    original = getattr(owner, name)
+    nested_calls: list[bool] = []
+
+    def with_a_caught_nested_interruption(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if not nested_calls:
+            nested_calls.append(True)
+            assert marked(job)  # inside the outer operation's mark
+            try:
+                with job._mark_interrupted(NESTED):  # pyright: ignore[reportPrivateUsage]  # the helper under test
+                    raise KeyboardInterrupt
+            except KeyboardInterrupt:
+                pass  # the callback catches it; the outer operation goes on
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(owner, name, with_a_caught_nested_interruption)
+    new = _new_sources("input-first")
+    if outer == "bind":
+        job.bind(sources=new)
+    elif outer == "setter":
+        slot = job.nodes["other"]
+        assert isinstance(slot, SourceJobNode)
+        slot.bound_source = new["other"]
+    else:
+        job.compile()
+    monkeypatch.undo()
+    assert nested_calls
+    refuses_every_operation(job, NESTED)

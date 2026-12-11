@@ -30,6 +30,12 @@ from orcapod.pipeline import AsyncPipelineOrchestrator
 from orcapod.side_effects import SideEffectPod, tap_pod
 from orcapod.sources import ArrowTableSource, DerivedSource, DictSource
 from orcapod.types import CacheMode, NodeConfig
+from tests.test_pipeline.interrupted_jobs import (
+    assert_no_lock_left_held,
+    can_stop_here,
+    refused,
+    refuses_every_operation,
+)
 
 CALLS: list[str] = []
 
@@ -608,7 +614,8 @@ def _stops_at_call(target: str, call: int) -> Any:
     return mock.patch(target, counted), calls
 
 
-INTERRUPTED = "interrupted.*job.bind\\(database=\\.\\.\\.\\) again"
+BIND = "binding sources or databases"
+COMPILING = "compiling"
 
 
 def _two_step_job(database: InMemoryArrowDatabase) -> PipelineJob:
@@ -628,21 +635,6 @@ def _two_step_job(database: InMemoryArrowDatabase) -> PipelineJob:
         _ = source.map_data(x="reading", y="mass", label="renamed")
     job.compile()
     return job
-
-
-def _refuses_every_run(job: PipelineJob) -> None:
-    """Compiling, every run kind and every job node's run are refused."""
-    with pytest.raises(RuntimeError, match=INTERRUPTED):
-        job.compile()
-    for runner in ("sync", "async", "run_async"):
-        with pytest.raises(RuntimeError, match=INTERRUPTED):
-            _run(job, runner)
-    with pytest.raises(RuntimeError, match=INTERRUPTED):
-        job.run(load_only=True)
-    for label in ("input", "total", "product", "renamed"):
-        for load_only in (False, True):
-            with pytest.raises(RuntimeError, match=INTERRUPTED):
-                job.nodes[label].run(load_only=load_only)
 
 
 def _writes_only_to(
@@ -666,15 +658,16 @@ def _writes_only_to(
 
 @pytest.mark.parametrize("runner", ["sync", "async", "run_async"])
 @pytest.mark.parametrize("again", ["same", "another"])
-def test_an_interrupted_bind_refuses_compiles_and_runs_until_a_bind_completes(
+def test_an_interrupted_bind_refuses_every_operation_and_a_rebuilt_job_runs(
     again: str, runner: str
 ) -> None:
-    """A bind stopped part way leaves the job refusing until a bind completes.
+    """A bind stopped part way leaves the job refusing every operation for good.
 
-    Developer decision on #742 (ITL-2122): no recovery from an interrupted
-    database-changing bind. Compile, every run and every node's run name the
-    interrupted bind; a completed bind, with the same database or another,
-    gives every node the job's databases.
+    Developer decision on #742 (ITL-2122), made final by INTERRUPT-B (ITL-2210):
+    there is no recovery from an interrupted bind, also not a bind that
+    completes. Every operation names the interrupted bind; the job built again
+    (its script run again), with the same database or another, runs and stores
+    there only.
     """
     former = InMemoryArrowDatabase()
     replacement = InMemoryArrowDatabase()
@@ -684,25 +677,24 @@ def test_an_interrupted_bind_refuses_compiles_and_runs_until_a_bind_completes(
         job.bind(database=replacement)
     assert len(calls) == 2
 
-    _refuses_every_run(job)
+    refuses_every_operation(job, BIND)
 
     final = replacement if again == "same" else InMemoryArrowDatabase()
-    job.bind(database=final)
-    job.compile()
-    _run(job, runner)
+    rebuilt = _two_step_job(final)
+    _run(rebuilt, runner)
     _writes_only_to(
-        job,
+        rebuilt,
         final,
         *{id(d): d for d in (former, replacement) if d is not final}.values(),
     )
 
 
-def test_a_bind_interrupted_at_any_install_is_refused_until_a_bind_completes() -> None:
+def test_a_bind_interrupted_at_any_install_refuses_every_operation() -> None:
     """Wherever a database-changing bind stops while installing, the job refuses.
 
     CodeRabbit on #742 (214d182) found a bind stopped while recording a node's
-    wait; under the developer decision every such stop is refused until a bind
-    completes. Every install of the bind is tried in turn.
+    wait. Every install of the bind is tried in turn; each stop leaves a job that
+    refuses every operation, and the job built again runs.
     """
     call = 0
     while True:
@@ -722,20 +714,18 @@ def test_a_bind_interrupted_at_any_install_is_refused_until_a_bind_completes() -
         if not stopped:
             assert call > 3
             break
-        with pytest.raises(RuntimeError, match=INTERRUPTED):
-            job.compile()
-        with pytest.raises(RuntimeError, match=INTERRUPTED):
-            job.run()
-        job.bind(database=replacement)
-        job.run()
-        _writes_only_to(job, replacement, former)
+        refuses_every_operation(job, BIND)
+        rebuilt = _two_step_job(replacement)
+        rebuilt.run()
+        _writes_only_to(rebuilt, replacement, former)
 
 
-def test_an_interrupted_compile_refuses_until_a_bind_completes() -> None:
-    """A compile stopped after publishing, before its new nodes have the job's
-    databases, is refused the same way until a bind completes.
+def _total_then_product(database: InMemoryArrowDatabase) -> PipelineJob:
+    """The script of a job compiled with ``total``, then extended with ``product``.
+
+    Returns:
+        The job, with ``product`` recorded but not compiled.
     """
-    database = InMemoryArrowDatabase()
     source = _source()
     job = PipelineJob("job", database, auto_compile=False)
     with job:
@@ -743,17 +733,23 @@ def test_an_interrupted_compile_refuses_until_a_bind_completes() -> None:
     job.compile()
     with job:
         counted_product.pod(source, label="product")
+    return job
+
+
+def test_an_interrupted_compile_refuses_every_operation() -> None:
+    """A compile stopped after publishing, before its new nodes have the job's
+    databases, refuses every operation; the job built again runs."""
+    database = InMemoryArrowDatabase()
+    job = _total_then_product(database)
     with _interrupt_install_of("product"), pytest.raises(KeyboardInterrupt):
         job.compile()
-    with pytest.raises(RuntimeError, match="compile was interrupted"):
-        job.compile()
-    with pytest.raises(RuntimeError, match="compile was interrupted"):
-        job.run()
 
-    job.bind(database=database)
-    job.compile()
-    job.run()
-    _writes_only_to(job, database)
+    refuses_every_operation(job, COMPILING)
+
+    rebuilt = _total_then_product(database)
+    rebuilt.compile()
+    rebuilt.run()
+    _writes_only_to(rebuilt, database)
 
 
 def _interrupt_install_of(label: str) -> Any:
@@ -783,19 +779,14 @@ def test_a_compile_stopped_before_publishing_lets_its_nodes_go() -> None:
 
     CodeRabbit on #742 (214d182): the compile listed its new nodes as waiting
     for their views before publishing them, and a compile stopped in between kept
-    them listed. The step stays pending, and the next compile builds it.
+    them listed. The stopped compile marks the job (ITL-2210): it refuses every
+    operation, and the job built again runs.
     """
-    source = _source()
     database = InMemoryArrowDatabase()
-    job = PipelineJob("job", database, auto_compile=False)
-    with job:
-        counted_total.pod(source, label="total")
-    job.compile()
-    with job:
-        counted_product.pod(source, label="product")
+    job = _total_then_product(database)
     built: list[Any] = []
 
-    def stopped(self: Any, node_map: dict[str, Any], graph_keys: Any) -> None:
+    def stopped(self: Any, node_map: dict[str, Any], *args: Any, **kwargs: Any) -> None:
         built.extend(
             weakref.ref(node) for node in node_map.values() if node.label == "product"
         )
@@ -810,17 +801,21 @@ def test_a_compile_stopped_before_publishing_lets_its_nodes_go() -> None:
     gc.collect()
     assert built[0]() is None
 
-    job.compile()
-    job.run()
+    refuses_every_operation(job, COMPILING)
+    rebuilt = _total_then_product(database)
+    rebuilt.compile()
+    rebuilt.run()
     assert _paths_naming(database, "counted_product") != []
 
 
-def test_a_loaded_job_refuses_after_an_interrupted_bind(tmp_path: Path) -> None:
+def test_a_loaded_job_refuses_every_operation_after_an_interrupted_bind(
+    tmp_path: Path,
+) -> None:
     """A loaded job with nothing to rebuild refuses after an interrupted bind too.
 
     CodeRabbit on #742 (214d182): a loaded job's compile returned at once and left
-    the bind unfinished; under the developer decision it refuses until a bind
-    completes.
+    the bind unfinished. It refuses every operation; loading the file again gives
+    a job that runs and stores in the new database only.
     """
     former = InMemoryArrowDatabase()
     replacement = InMemoryArrowDatabase()
@@ -837,22 +832,19 @@ def test_a_loaded_job_refuses_after_an_interrupted_bind(tmp_path: Path) -> None:
         restored.bind(database=replacement)
     assert len(calls) == 2
 
-    with pytest.raises(RuntimeError, match=INTERRUPTED):
-        restored.compile()
-    with pytest.raises(RuntimeError, match=INTERRUPTED):
-        restored.run()
+    refuses_every_operation(restored, BIND)
 
-    restored.bind(database=replacement)
-    restored.run()
-    _writes_only_to(restored, replacement, former)
+    rebuilt = PipelineJob.load(path, replacement)
+    rebuilt.bind(sources={"input": source})
+    rebuilt.run()
+    _writes_only_to(rebuilt, replacement, former)
 
 
-def test_a_compile_stopped_at_publishing_keeps_the_labels_shown() -> None:
-    """A kept node shows its label until the compile that relabels it publishes.
+def _relabelling_job() -> tuple[PipelineJob, Any]:
+    """The script of a job whose second compile relabels its kept node ``z``.
 
-    CodeRabbit on #742 (3e00902): a compile stopped at the start of publishing
-    left the kept node relabelled while the previous graph still showed it under
-    its former label.
+    Returns:
+        The job with the step recorded again as ``a``, and the node ``z``.
     """
     source = _source()
     job = PipelineJob("job", InMemoryArrowDatabase(), auto_compile=False)
@@ -862,6 +854,18 @@ def test_a_compile_stopped_at_publishing_keeps_the_labels_shown() -> None:
     node = job.nodes["z"]
     with job:
         counted_total.pod(source, label="a")
+    return job, node
+
+
+def test_a_compile_stopped_at_publishing_keeps_the_labels_shown() -> None:
+    """A kept node shows its label until the compile that relabels it publishes.
+
+    CodeRabbit on #742 (3e00902): a compile stopped at the start of publishing
+    left the kept node relabelled while the previous graph still showed it under
+    its former label. The stopped compile marks the job (ITL-2210); the job built
+    again relabels the node.
+    """
+    job, node = _relabelling_job()
     with (
         mock.patch.object(
             PipelineJob, "_publish_compiled_nodes", side_effect=KeyboardInterrupt
@@ -871,11 +875,12 @@ def test_a_compile_stopped_at_publishing_keeps_the_labels_shown() -> None:
         job.compile()
     assert job.nodes["z"] is node
     assert node.label == "z"
+    refuses_every_operation(job, COMPILING)
 
-    job.compile()
-
-    assert job.nodes["a"] is node
-    assert node.label == "a"
+    rebuilt, kept = _relabelling_job()
+    rebuilt.compile()
+    assert rebuilt.nodes["a"] is kept
+    assert kept.label == "a"
 
 
 def test_a_new_node_knows_its_job_before_it_is_published() -> None:
@@ -907,8 +912,9 @@ def test_a_new_node_knows_its_job_before_it_is_published() -> None:
         job.compile()
     assert "noted" in job.nodes
 
-    with pytest.raises(RuntimeError, match="compile was interrupted"):
+    with pytest.raises(RuntimeError, match=refused("run", COMPILING)):
         job.nodes["noted"].run()
+    refuses_every_operation(job, COMPILING)
     assert delivered == []
 
 
@@ -925,21 +931,24 @@ def test_a_node_outside_the_job_does_not_run_its_nodes_after_an_interruption() -
     with patch, pytest.raises(KeyboardInterrupt):
         job.bind(database=InMemoryArrowDatabase())
 
-    with pytest.raises(RuntimeError, match=INTERRUPTED):
-        outside.run()
+    for load_only in (False, True):
+        with pytest.raises(RuntimeError, match=refused("run", BIND)):
+            outside.run(load_only=load_only)
     assert former.list_table_paths() == []
 
 
 @pytest.mark.parametrize("runner", ["sync", "async"])
-def test_a_bind_that_leaves_functions_without_a_result_database_still_refuses(
+def test_a_job_rebuilt_after_an_interrupted_bind_still_needs_a_result_database(
     tmp_path: Path, runner: str
 ) -> None:
-    """A completed bind clears the mark, and functions with no result database refuse.
+    """A loaded job without its result database refuses after an interrupted bind,
+    and the job loaded again refuses its functions until one is given.
 
     CodeRabbit on #742 (3e00902): a loaded job whose separate result database
     could not be restored gets none on its function nodes from a bind with only a
-    database. The run then refuses those nodes by name until a result database is
-    given, so nothing runs on a partly installed job.
+    database. The interrupted bind marks the job (ITL-2210); the job loaded again
+    refuses those nodes by name until a result database is given, so nothing runs
+    on a partly installed job.
     """
     results = DeltaTableDatabase(tmp_path / "results")
     source = _source()
@@ -959,16 +968,15 @@ def test_a_bind_that_leaves_functions_without_a_result_database_still_refuses(
     patch, _ = _stops_at_call("orcapod.pipeline.job.PipelineJob._install_job_views", 1)
     with patch, pytest.raises(KeyboardInterrupt):
         loaded.bind(database=replacement)
-    with pytest.raises(RuntimeError, match=INTERRUPTED):
-        _run(loaded, runner)
+    refuses_every_operation(loaded, BIND)
 
-    loaded.bind(database=replacement)
-
+    rebuilt = PipelineJob.load(path)
+    rebuilt.bind(sources={"input": source}, database=replacement)
     with pytest.raises(RuntimeError, match=r"unavailable: \['product', 'total'\]"):
-        _run(loaded, runner)
+        _run(rebuilt, runner)
     assert replacement.list_table_paths() == []
-    loaded.bind(result_database=results)
-    _run(loaded, runner)
+    rebuilt.bind(result_database=results)
+    _run(rebuilt, runner)
     assert _paths_naming(replacement, "counted_total") != []
 
 
@@ -1009,10 +1017,11 @@ def test_a_relabelled_node_keeps_the_slot_name_of_its_derived_source(
     assert job_b.nodes["second"].as_table().num_rows == 3
 
 
-# ITL-2202: a compile interrupted while publishing its graph is finished only by a
-# compile. A bind gives every node the job's databases but leaves the graph as the
-# interrupted compile left it: its node map published, its edges not (or not
-# re-keyed), so every step had no inputs and job.run() crashed.
+# ITL-2202: a compile interrupted while publishing its graph left it half
+# published: its node map published, its edges not (or not re-keyed), so every
+# step had no inputs and job.run() crashed. A compile is marked from its first
+# change (ITL-2210): wherever it stops, the job refuses every operation for good,
+# and the job built again runs.
 
 # Where publishing stops (ITL-2202): the compile builds everything first, then
 # publishes the key translation, the node map (by graph key), the label map, the
@@ -1027,7 +1036,6 @@ PUBLISH_STOPS = {
     "after-upstreams": ("_upstreams", "upstreams"),
     "after-edges": ("_graph_edges", "keyed_edges"),
 }
-COMPILE_NEEDED = "compile was interrupted.*Call job\\.compile\\(\\)"
 
 
 def _job_with_pending_steps(database: InMemoryArrowDatabase | None) -> PipelineJob:
@@ -1084,6 +1092,9 @@ def _published(frame: FrameType, stop: str) -> bool:
 def _compile_stopping(job: PipelineJob, stop_at: Any) -> bool:
     """Compile ``job``, raising ``KeyboardInterrupt`` where ``stop_at`` says.
 
+    The trace hook active before the call (a coverage tracer, for one) is
+    restored afterwards, also on failure.
+
     Args:
         job: The job to compile.
         stop_at: Called with the publishing frame at each of its lines; the
@@ -1096,17 +1107,19 @@ def _compile_stopping(job: PipelineJob, stop_at: Any) -> bool:
     def trace(frame: FrameType, event: str, arg: Any) -> Any:
         if frame.f_code.co_name != PUBLISHED:
             return trace if event == "call" else None
-        if event == "line" and stop_at(frame):
+        if event == "line" and can_stop_here(frame) and stop_at(frame):
             raise KeyboardInterrupt
         return trace
 
+    previous = sys.gettrace()
     sys.settrace(trace)
     try:
         job.compile()
     except KeyboardInterrupt:
+        assert_no_lock_left_held()
         return True
     finally:
-        sys.settrace(None)
+        sys.settrace(previous)
     return False
 
 
@@ -1119,19 +1132,6 @@ def _interrupt_publishing(job: PipelineJob, stop: str) -> None:
     """
     assert _compile_stopping(job, lambda frame: _published(frame, stop))
     assert "doubled" in job.nodes  # the node map was published
-
-
-def _refuses_every_run_until_compiled(job: PipelineJob) -> None:
-    """Every run kind and every job node's run name the compile to finish."""
-    for runner in ("sync", "async", "run_async"):
-        with pytest.raises(RuntimeError, match=COMPILE_NEEDED):
-            _run(job, runner)
-    with pytest.raises(RuntimeError, match=COMPILE_NEEDED):
-        job.run(load_only=True)
-    for label in ("input", "other", "total", "doubled", "product"):
-        for load_only in (False, True):
-            with pytest.raises(RuntimeError, match=COMPILE_NEEDED):
-                job.nodes[label].run(load_only=load_only)
 
 
 def _runs_the_whole_graph(job: PipelineJob, runner: str) -> None:
@@ -1147,46 +1147,33 @@ def _runs_the_whole_graph(job: PipelineJob, runner: str) -> None:
     assert job.nodes["product"].as_table().num_rows == 0
 
 
+def _rebuilt_with_pending_steps(database: InMemoryArrowDatabase | None) -> PipelineJob:
+    """The job of ``_job_with_pending_steps`` built again and compiled."""
+    rebuilt = _job_with_pending_steps(database)
+    rebuilt.compile()
+    return rebuilt
+
+
 @pytest.mark.parametrize("runner", ["sync", "async", "run_async"])
 @pytest.mark.parametrize("stop", sorted(PUBLISH_STOPS))
-def test_a_bind_does_not_finish_an_interrupted_compile(stop: str, runner: str) -> None:
-    """After a compile stopped while publishing, a bind leaves runs refused.
+def test_a_compile_stopped_while_publishing_refuses_every_operation(
+    stop: str, runner: str
+) -> None:
+    """After a compile stopped while publishing, every operation is refused.
 
-    CodeRabbit on #742 (ITL-2202): the completed bind cleared the interruption,
+    CodeRabbit on #742 (ITL-2202): a completed bind cleared the interruption,
     and every run then raised ``ValueError`` (a step with no inputs), the steps
-    already compiled included. Only a compile that completes finishes the graph.
+    already compiled included. Now nothing runs on the half-published graph, a
+    bind and a compile included (ITL-2210); the job built again runs.
     """
     database = InMemoryArrowDatabase()
     job = _job_with_pending_steps(database)
     _interrupt_publishing(job, stop)
 
-    job.bind(database=database)
-    _refuses_every_run_until_compiled(job)
-    with pytest.raises(RuntimeError, match=COMPILE_NEEDED):
-        job.add_from_template(Path("unused.json"))
+    refuses_every_operation(job, COMPILING)
     assert CALLS == []
 
-    job.compile()
-    _runs_the_whole_graph(job, runner)
-
-
-@pytest.mark.parametrize("stop", sorted(PUBLISH_STOPS))
-def test_an_interrupted_compile_needs_a_bind_then_a_compile(stop: str) -> None:
-    """Before the bind, compile is refused and the message names both steps."""
-    database = InMemoryArrowDatabase()
-    job = _job_with_pending_steps(database)
-    _interrupt_publishing(job, stop)
-
-    both = "job\\.bind\\(database=\\.\\.\\.\\) again.*Then call job\\.compile\\(\\)"
-    with pytest.raises(RuntimeError, match=both):
-        job.compile()
-    with pytest.raises(RuntimeError, match=both):
-        job.run()
-
-    job.bind(database=database)
-    job.compile()
-    _runs_the_whole_graph(job, "sync")
-    _writes_only_to_job_database(database)
+    _runs_the_whole_graph(_rebuilt_with_pending_steps(database), runner)
 
 
 def _writes_only_to_job_database(database: InMemoryArrowDatabase) -> None:
@@ -1195,32 +1182,47 @@ def _writes_only_to_job_database(database: InMemoryArrowDatabase) -> None:
         assert _paths_naming(database, name) != [], name
 
 
-def test_a_compile_that_publishes_nothing_keeps_the_interrupted_compile() -> None:
-    """A compile stopped before publishing does not finish an interrupted one."""
+@pytest.mark.parametrize("stop", sorted(PUBLISH_STOPS))
+def test_a_job_rebuilt_after_a_stopped_publication_stores_in_its_database(
+    stop: str,
+) -> None:
+    """The refusal names the compile, and the job built again stores in its database."""
+    database = InMemoryArrowDatabase()
+    job = _job_with_pending_steps(database)
+    _interrupt_publishing(job, stop)
+
+    with pytest.raises(RuntimeError, match=refused("compile", COMPILING)):
+        job.compile()
+    with pytest.raises(RuntimeError, match=refused("run", COMPILING)):
+        job.run()
+
+    _runs_the_whole_graph(_rebuilt_with_pending_steps(database), "sync")
+    _writes_only_to_job_database(database)
+
+
+def test_a_compile_after_a_stopped_publication_publishes_nothing() -> None:
+    """A second compile is refused before it publishes anything."""
     database = InMemoryArrowDatabase()
     job = _job_with_pending_steps(database)
     _interrupt_publishing(job, "after-labels")
-    job.bind(database=database)
     with (
         mock.patch.object(
             PipelineJob, "_publish_compiled_nodes", side_effect=KeyboardInterrupt
-        ),
-        pytest.raises(KeyboardInterrupt),
+        ) as publish,
+        pytest.raises(RuntimeError, match=refused("compile", COMPILING)),
     ):
         job.compile()
+    assert publish.call_count == 0
 
-    with pytest.raises(RuntimeError, match=COMPILE_NEEDED):
-        job.run()
-
-    job.compile()
-    _runs_the_whole_graph(job, "sync")
+    refuses_every_operation(job, COMPILING)
 
 
 # ITL-2202, Codex review of #749: the compile published its node map keyed by
 # capture key and re-keyed it to graph keys afterwards, while a slot's binding was
 # looked up by graph key. A compile interrupted in between, then bind and compile,
-# rebuilt a rebound slot from its first source and computed from it, silently. The
-# compile now publishes every map by graph key, after the key translation.
+# rebuilt a rebound slot from its first source and computed from it, silently.
+# Now no bind or compile follows an interrupted compile (ITL-2210): a slot cannot
+# be rebound after it, and the job built again computes from the new sources.
 
 
 def _one_row(source_id: str, site: str, trial: int, x: int, y: int) -> ArrowTableSource:
@@ -1257,16 +1259,33 @@ def _job_over_two_slots(database: InMemoryArrowDatabase | None) -> PipelineJob:
     return job
 
 
-def _rebind_both(job: PipelineJob, order: str) -> dict[str, ArrowTableSource]:
-    """Bind both slots to new sources, one bind each, in ``order``."""
-    new = {
+def _new_sources() -> dict[str, ArrowTableSource]:
+    """The slots' new sources."""
+    return {
         "input": _one_row("input", "c", 1, 100, 2),
         "extra": _one_row("extra", "d", 2, 7, 3),
     }
+
+
+def _rebind_both(job: PipelineJob, order: str) -> dict[str, ArrowTableSource]:
+    """Bind both slots to new sources, one bind each, in ``order``."""
+    new = _new_sources()
     names = ["input", "extra"] if order == "input-first" else ["extra", "input"]
     for name in names:
         job.bind(sources={name: new[name]})
     return new
+
+
+def _refuses_to_rebind(job: PipelineJob) -> None:
+    """Neither a bind nor a slot setter can rebind a slot of the marked job."""
+    new = _new_sources()
+    for name, source in new.items():
+        with pytest.raises(RuntimeError, match=refused("bind", COMPILING)):
+            job.bind(sources={name: source})
+        slot = job.nodes[name]
+        with pytest.raises(RuntimeError, match=refused("change a slot binding of")):
+            slot.bound_source = source
+        assert slot.bound_source is not source
 
 
 def _computes_from(job: PipelineJob, new: dict[str, ArrowTableSource]) -> None:
@@ -1277,30 +1296,43 @@ def _computes_from(job: PipelineJob, new: dict[str, ArrowTableSource]) -> None:
     assert job.nodes["product"].as_table().column("product").to_pylist() == [21]
 
 
+def _rebuilt_over_new_sources(
+    database: InMemoryArrowDatabase | None, order: str
+) -> tuple[PipelineJob, dict[str, ArrowTableSource]]:
+    """The job of ``_job_over_two_slots`` built again, rebound and compiled."""
+    rebuilt = _job_over_two_slots(database)
+    new = _rebind_both(rebuilt, order)
+    rebuilt.compile()
+    return rebuilt, new
+
+
 @pytest.mark.parametrize("runner", ["sync", "async", "run_async"])
 @pytest.mark.parametrize("order", ["input-first", "extra-first"])
 @pytest.mark.parametrize("rebound", ["before", "after"])
 @pytest.mark.parametrize("stop", sorted(PUBLISH_STOPS))
-def test_recovery_from_an_interrupted_compile_uses_the_current_bindings(
+def test_a_job_rebuilt_after_an_interrupted_compile_uses_the_new_bindings(
     stop: str, rebound: str, order: str, runner: str
 ) -> None:
-    """Bind and compile after an interrupted compile read each slot's new source.
+    """An interrupted compile is never finished; the rebuilt job reads the new sources.
 
     Codex review of #749 (high): with ``input`` rebound before the interruption,
     the recovery computed ``doubled`` as [10, 14, 18] from the first source instead
-    of [204]; with it rebound after, the same. Both slots, in both orders.
+    of [204]; with it rebound after, the same. Now the interrupted job refuses
+    every operation, rebinding included, and the job built again computes [204].
+    Both slots, in both orders.
     """
     database = InMemoryArrowDatabase()
     job = _job_over_two_slots(database)
-    new = _rebind_both(job, order) if rebound == "before" else {}
+    if rebound == "before":
+        _rebind_both(job, order)
     _interrupt_publishing(job, stop)
     if rebound == "after":
-        new = _rebind_both(job, order)
+        _refuses_to_rebind(job)
+    refuses_every_operation(job, COMPILING)
 
-    job.bind(database=database)
-    job.compile()
-    _run(job, runner)
-    _computes_from(job, new)
+    rebuilt, new = _rebuilt_over_new_sources(database, order)
+    _run(rebuilt, runner)
+    _computes_from(rebuilt, new)
 
 
 def _publishing_lines() -> int:
@@ -1317,17 +1349,19 @@ def _publishing_lines() -> int:
 
 
 @pytest.mark.parametrize("rebound", ["before", "after"])
-def test_a_compile_interrupted_at_any_line_of_its_publication_recovers(
+def test_a_compile_interrupted_at_any_line_of_its_publication_refuses(
     rebound: str,
 ) -> None:
-    """Stopped at each line it publishes, bind and compile give the new values."""
+    """Stopped at each line it publishes, the job refuses every operation; the job
+    built again gives the new values."""
     total = _publishing_lines()
     assert total > 20  # the sweep reaches past every publication
     for stop_line in range(1, total + 1):
         CALLS.clear()
         database = InMemoryArrowDatabase()
         job = _job_over_two_slots(database)
-        new = _rebind_both(job, "input-first") if rebound == "before" else {}
+        if rebound == "before":
+            _rebind_both(job, "input-first")
         seen = 0
 
         def at_line(frame: FrameType, target: int = stop_line) -> bool:
@@ -1337,11 +1371,13 @@ def test_a_compile_interrupted_at_any_line_of_its_publication_recovers(
 
         assert _compile_stopping(job, at_line), stop_line
         if rebound == "after":
-            new = _rebind_both(job, "input-first")
-        job.bind(database=database)
-        job.compile()
-        job.run()
-        _computes_from(job, new)
+            _refuses_to_rebind(job)
+        refuses_every_operation(job, COMPILING)
+        assert CALLS == [], stop_line
+
+    rebuilt, new = _rebuilt_over_new_sources(InMemoryArrowDatabase(), "input-first")
+    rebuilt.run()
+    _computes_from(rebuilt, new)
 
 
 @pytest.mark.parametrize("runner", ["sync", "run_async"])
@@ -1353,38 +1389,38 @@ def test_a_compile_interrupted_at_any_line_of_its_publication_recovers(
         "orcapod.pipeline.base.rekeyed_edges",
     ],
 )
-def test_the_reviewed_interruptions_keep_a_rebound_slot(
+def test_the_reviewed_interruptions_refuse_and_the_rebuilt_job_reads_its_slots(
     stopped_in: str, rebound: str, runner: str
 ) -> None:
     """The two points the Codex review of #749 traced: building the node graph and
     re-keying the edges. On 9fd6872 the first had published a capture-keyed node
-    map, and the recovery computed [10, 14, 18]; now both stop before publishing.
+    map, and the recovery computed [10, 14, 18]; now both stops refuse every
+    operation, and the job built again computes [204].
     """
     database = InMemoryArrowDatabase()
     job = _job_over_two_slots(database)
-    new = _rebind_both(job, "extra-first") if rebound == "before" else {}
+    if rebound == "before":
+        _rebind_both(job, "extra-first")
     with (
         mock.patch(stopped_in, side_effect=KeyboardInterrupt),
         pytest.raises(KeyboardInterrupt),
     ):
         job.compile()
     if rebound == "after":
-        new = _rebind_both(job, "extra-first")
+        _refuses_to_rebind(job)
+    refuses_every_operation(job, COMPILING)
 
-    job.bind(database=database)
-    job.compile()
-    _run(job, runner)
-    _computes_from(job, new)
+    rebuilt, new = _rebuilt_over_new_sources(database, "extra-first")
+    _run(rebuilt, runner)
+    _computes_from(rebuilt, new)
 
 
 # ITL-2202, second review of #749 (high): a compile interrupted while it published
-# set no mark when the job had no database (the database checks returned before
-# the marks were set and the new nodes given their job). The job then ran its
-# half-published graph: once a first database was bound, every job run raised
-# ``ValueError`` (a step with no inputs), and a node run and a template import
-# went ahead. Now the compile mark is set with or without a database, and a job
-# without one recovers with a compile alone: no node lacks a database it does not
-# have. (A job run and a template import need a database in any case.)
+# set no mark when the job had no database. The job then ran its half-published
+# graph: once a first database was bound, every job run raised ``ValueError`` (a
+# step with no inputs), and a node run and a template import went ahead. The
+# compile is marked with or without a database (ITL-2210), and the job refuses
+# every operation, a first database and a node run included.
 
 
 def _doubled_values(job: PipelineJob) -> list[int]:
@@ -1399,61 +1435,54 @@ def _doubled_values(job: PipelineJob) -> list[int]:
 
 @pytest.mark.parametrize("runner", ["sync", "async", "run_async"])
 @pytest.mark.parametrize("stop", sorted(PUBLISH_STOPS))
-def test_a_job_without_a_database_recovers_with_a_compile(
+def test_a_job_without_a_database_refuses_every_operation_after_a_stopped_publication(
     stop: str, runner: str
 ) -> None:
-    """Interrupted without a database, every run is refused until a compile, which
-    is all the recovery needs: a node runs, and a job run needs only a database."""
+    """Interrupted without a database, every operation is refused; the job built
+    again runs its nodes, and a job run once it has a database."""
     job = _job_with_pending_steps(None)
     _interrupt_publishing(job, stop)
 
-    _refuses_every_run_until_compiled(job)
-    with pytest.raises(RuntimeError, match=COMPILE_NEEDED):
-        job.add_from_template(Path("unused.json"))
-    with pytest.raises(RuntimeError) as refused:
-        job.run()
-    assert "bind(" not in str(refused.value)  # no database is needed
+    refuses_every_operation(job, COMPILING)
     assert CALLS == []
 
-    job.compile()
-    job.nodes["doubled"].run()
-    assert _doubled_values(job) == [10, 18, 14]
+    rebuilt = _rebuilt_with_pending_steps(None)
+    rebuilt.nodes["doubled"].run()
+    assert _doubled_values(rebuilt) == [10, 18, 14]
     assert sorted(CALLS) == ["doubled"] * 3 + ["total"] * 3
     with pytest.raises(ValueError, match="requires a database"):
-        job.run()  # the job's own refusal without a database, not the mark's
-
-    job.bind(database=InMemoryArrowDatabase())
-    _run(job, runner)
-    assert _doubled_values(job) == [10, 18, 14]
-    assert job.nodes["product"].as_table().num_rows == 0
+        rebuilt.run()  # the job's own refusal without a database
+    rebuilt.bind(database=InMemoryArrowDatabase())
+    _run(rebuilt, runner)
+    assert _doubled_values(rebuilt) == [10, 18, 14]
+    assert rebuilt.nodes["product"].as_table().num_rows == 0
 
 
 @pytest.mark.parametrize("runner", ["sync", "async", "run_async"])
 @pytest.mark.parametrize("stop", sorted(PUBLISH_STOPS))
-def test_a_first_database_bound_after_the_interruption_needs_a_compile(
+def test_a_job_without_a_database_gets_none_after_a_stopped_publication(
     stop: str, runner: str
 ) -> None:
-    """Interrupted without a database, then given its first: runs wait for a
-    compile, and the steps then store in that database only."""
+    """Interrupted without a database, the job refuses its first database; the job
+    built again with that database stores its steps there only."""
     job = _job_with_pending_steps(None)
     _interrupt_publishing(job, stop)
     database = InMemoryArrowDatabase()
 
-    job.bind(database=database)
-    _refuses_every_run_until_compiled(job)
-    with pytest.raises(RuntimeError, match=COMPILE_NEEDED):
-        job.add_from_template(Path("unused.json"))
+    with pytest.raises(RuntimeError, match=refused("bind", COMPILING)):
+        job.bind(database=database)
+    assert job.database is None
+    refuses_every_operation(job, COMPILING)
     assert CALLS == []
 
-    job.compile()
-    _runs_the_whole_graph(job, runner)
+    _runs_the_whole_graph(_rebuilt_with_pending_steps(database), runner)
     _writes_only_to_job_database(database)
 
 
-def test_a_valid_template_waits_for_the_compile_without_a_database(
+def test_a_valid_template_is_refused_after_a_stopped_publication(
     tmp_path: Path,
 ) -> None:
-    """A template that would import is refused too, then imports after a compile."""
+    """A template that would import is refused too; the job built again imports it."""
     template = tmp_path / "template.json"
     empty = PipelineJob("empty", InMemoryArrowDatabase())
     empty.compile()
@@ -1461,23 +1490,23 @@ def test_a_valid_template_waits_for_the_compile_without_a_database(
     job = _job_with_pending_steps(None)
     _interrupt_publishing(job, "after-labels")
 
-    with pytest.raises(RuntimeError, match=COMPILE_NEEDED):
+    with pytest.raises(RuntimeError, match=refused("add a template to", COMPILING)):
         job.add_from_template(template)
 
-    job.compile()
-    job.bind(database=InMemoryArrowDatabase())  # a template needs a database
-    job.add_from_template(template)
-    _runs_the_whole_graph(job, "sync")
+    rebuilt = _rebuilt_with_pending_steps(None)
+    rebuilt.bind(database=InMemoryArrowDatabase())  # a template needs a database
+    rebuilt.add_from_template(template)
+    _runs_the_whole_graph(rebuilt, "sync")
 
 
-@pytest.mark.parametrize("recovery", ["compile", "first-database"])
+@pytest.mark.parametrize("rebuilt_with", ["no-database", "a-database"])
 @pytest.mark.parametrize("rebound", ["before", "after"])
-def test_a_job_without_a_database_recovers_from_any_line_of_its_publication(
-    rebound: str, recovery: str
+def test_a_job_without_a_database_refuses_at_any_line_of_its_publication(
+    rebound: str, rebuilt_with: str
 ) -> None:
-    """Stopped at each line it publishes, a job without a database refuses to run
-    its published graph, and recovers by a compile, or by its first database and a
-    compile, with the new values."""
+    """Stopped at each line it publishes, a job without a database refuses every
+    operation; the job built again, without a database or with one, gives the new
+    values."""
     lines = 0
 
     def count(frame: FrameType) -> bool:
@@ -1490,7 +1519,8 @@ def test_a_job_without_a_database_recovers_from_any_line_of_its_publication(
     for stop_line in range(1, lines + 1):
         CALLS.clear()
         job = _job_over_two_slots(None)
-        new = _rebind_both(job, "input-first") if rebound == "before" else {}
+        if rebound == "before":
+            _rebind_both(job, "input-first")
         seen = 0
 
         def at_line(frame: FrameType, target: int = stop_line) -> bool:
@@ -1499,23 +1529,19 @@ def test_a_job_without_a_database_recovers_from_any_line_of_its_publication(
             return seen == target
 
         assert _compile_stopping(job, at_line), stop_line
-        if "doubled" in job.nodes:  # the node map was published
-            for load_only in (False, True):
-                with pytest.raises(RuntimeError, match=COMPILE_NEEDED):
-                    job.run(load_only=load_only)
-                with pytest.raises(RuntimeError, match=COMPILE_NEEDED):
-                    job.nodes["doubled"].run(load_only=load_only)
         if rebound == "after":
-            new = _rebind_both(job, "input-first")
-        if recovery == "compile":
-            job.compile()
-            for label in ("doubled", "product"):
-                job.nodes[label].run()
-            _computes_from(job, new)
-        else:
-            database = InMemoryArrowDatabase()
-            job.bind(database=database)
-            job.compile()
-            job.run()
-            _computes_from(job, new)
-            assert _paths_naming(database, "counted_doubled") != [], stop_line
+            _refuses_to_rebind(job)
+        refuses_every_operation(job, COMPILING)
+        assert CALLS == [], stop_line
+
+    if rebuilt_with == "no-database":
+        rebuilt, new = _rebuilt_over_new_sources(None, "input-first")
+        for label in ("doubled", "product"):
+            rebuilt.nodes[label].run()
+        _computes_from(rebuilt, new)
+    else:
+        database = InMemoryArrowDatabase()
+        rebuilt, new = _rebuilt_over_new_sources(database, "input-first")
+        rebuilt.run()
+        _computes_from(rebuilt, new)
+        assert _paths_naming(database, "counted_doubled") != []

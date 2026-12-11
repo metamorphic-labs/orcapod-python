@@ -348,6 +348,10 @@ class LoadedSideEffectJobNode(SideEffectJobNode):
         """
         import sys
 
+        from orcapod.pipeline.node_run import refuse_interrupted_job_install
+
+        # A job an interrupted operation marked refuses first (ITL-2210).
+        refuse_interrupted_job_install(self)
         if not load_only:
             raise cannot_deliver_error(self.label)
         skipped = run_job_node(

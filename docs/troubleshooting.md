@@ -186,6 +186,18 @@ for that pod. See [Limiting in-flight calls](concepts/function-pods.md#limiting-
 **Fix.** `PipelineJob(name=..., database=InMemoryArrowDatabase())`, or
 `job.bind(database=...)` before `run()`.
 
+### `RuntimeError: Cannot run job '...': it was interrupted while ..., so its graph, bindings or databases may be partly changed.`
+
+**Cause.** An operation that changes the job (`job.bind(...)`, `job.compile()` or the
+compile on leaving a `with job:` block, a slot's `bound_source` setter,
+`apply_node_config`, `add_from_template`, recording a step) was stopped midway, by a
+`KeyboardInterrupt` or another exception. The job may be partly changed, so it refuses
+every operation: binds, compiles, recording, runs of every kind, `save()` and
+`publish()`. A call refused by its own checks changes nothing and leaves the job usable.
+
+**Fix.** Rebuild the job: `PipelineJob.load(...)` from its saved file, or run the script
+that built it again. Stored results are unaffected, so the rebuilt job reuses them.
+
 ### `RowFailuresWarning: N of M rows failed in node '...' (first error: ...)`
 
 **Cause.** A function raised for some rows. By default a job skips a failing row and carries

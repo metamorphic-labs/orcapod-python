@@ -357,23 +357,15 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # The views the job installed that a node still stores in, by role and id: a
         # database the job gave in one role is not the job's in another (ITL-2122).
         self._attached_views: "dict[tuple[str, int], ArrowDatabaseProtocol]" = {}
-        # What was interrupted while giving nodes the job's databases ("bind" or
-        # "compile"), until a bind gives every node the job's databases; compile and
-        # every run refuse meanwhile (developer decision, ITL-2122).
-        self._interrupted_install: str | None = None
-        # A compile interrupted after it began publishing its nodes, until a compile
-        # completes: a bind gives every node the job's databases but does not finish
-        # the graph, so runs still refuse (ITL-2202).
-        self._interrupted_compile = False
-        # The slots an interrupted bind (or ``bound_source`` setter) was changing,
-        # until completed binds have bound every one of them: until then the job
-        # may hold the new source in one slot and the old one in another, so runs,
-        # save and publish refuse (ITL-2210).
-        self._unfinished_bind_slots: frozenset[str] = frozenset()
-        # Slots a compile replaced, held until a compile completes and releases
-        # them, so one interrupted before releasing them leaves no stale owner
-        # (ITL-2206).
-        self._unreleased_slots: list[SourceJobNode] = []
+        # The operation that was changing the job when it was interrupted
+        # ("compiling", "binding sources or databases", ...), or ``None``. Set
+        # before an operation's first change and cleared only when it completes:
+        # a marked job refuses every operation for good, and is rebuilt
+        # (developer decision INTERRUPT-B, ITL-2210).
+        self._interrupted: str | None = None
+        # True once a marked block was left by an exception: from then on no
+        # operation clears the mark, an outer one included (ITL-2210).
+        self._interruption_final = False
         self._retry_attachment_flushes: dict[int, _AttachmentRetry] = {}
         # For a loaded job whose file names a separate result database that is not
         # available (it could not be rebuilt, or it was in memory) and none was given:
@@ -422,6 +414,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
     # Context manager — respects auto_compile flag
     # ------------------------------------------------------------------
 
+    def __enter__(self):
+        """Enter the recording context; an interrupted job refuses (ITL-2210)."""
+        self._refuse_if_interrupted("record steps into")
+        return super().__enter__()
+
     def __exit__(self, exc_type=None, exc_value=None, traceback=None) -> None:
         """Exit the recording context, compiling if no exception occurred."""
         AutoRegisteringContextBasedTracker.__exit__(
@@ -437,7 +434,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 self._compile_job()
 
     def _record_invocation(self, invocation: PodInvocation) -> None:
+        self._refuse_if_interrupted("record a step into")
         super()._record_invocation(invocation)
+
+    def _invocation_recorded(self) -> None:
         self._has_uncompiled_invocations = True
 
     def _input_graph_key(self, upstream: cp.StreamProtocol) -> str:
@@ -522,7 +522,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             pending.extend((upstream, prebuilt) for upstream in streams_beneath(stream))
 
         if self._loaded and not self._invocation_lut:
-            self._restore_operator_recording()
+            # The restoration changes the job before the step is checked further:
+            # marked from its first change until it completes (ITL-2210).
+            with self._mark_interrupted("restoring the saved steps for a new step"):
+                self._restore_operator_recording()
 
     def _restore_operator_recording(self) -> None:
         """Restore the saved graph's inputs so new steps can use its operators."""
@@ -707,12 +710,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         ``node.attach_databases``, an operator's cache mode, a node config and an
         ephemeral database (ITL-2122). If ``_database`` is set, the job's views go
         to the new nodes only. A kept node holds no run until the job runs again.
-        If a bind that changes the job's databases, or a compile, is interrupted
-        before every node it reached has them, compiling and running are refused
-        until a bind completes (``job.bind(database=...)``), which gives every node
-        the job's databases. After an interrupted compile, running is refused until
-        a compile completes too (ITL-2202): a bind does not finish its graph. In a
-        job without a database, an interrupted compile needs only that compile.
+        Every check comes before the compile's first change, so a refused compile
+        leaves the job as it was. A compile interrupted after its first change
+        leaves the job refusing every operation: rebuild it with
+        ``PipelineJob.load`` or by running its script again (ITL-2210). Stored
+        results are unaffected.
 
         A node is rebuilt when a loaded job is first extended, and when its step is
         recorded again with another pod object of the same identity. A rebuilt node
@@ -728,9 +730,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             ValueError: If distinct steps would share a vertex in the job graph
                 and one would lose its current-run rows (ITL-1767), or if a rebuilt
                 node would lose a database of its own (ITL-2122).
-            RuntimeError: If a bind that changes the job's databases, or a compile,
-                was interrupted before every node it reached received them, and no
-                bind has completed since (developer decision, ITL-2122).
+            RuntimeError: If an operation that changes the job was interrupted
+                (ITL-2210): the job must be rebuilt.
         """
         self._compile_job(_refuse_shadowed_steps)
 
@@ -738,30 +739,17 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self, validate_nodes: Callable[[Iterable[JobNode]], None] | None = None
     ) -> None:
         """Rebuild the graph and wire the compiled job's bindings and databases."""
-        self._refuse_interrupted_install("compile", compile_finishes=True)
-        if (
-            self._loaded
-            and not self._has_uncompiled_invocations
-            and not self._interrupted_compile
-        ):
+        self._refuse_if_interrupted("compile")
+        if self._loaded and not self._has_uncompiled_invocations:
             return
         if self._loaded:
             self._require_original_bindings()
         restored_keys = set(self._restored_step_keys.values())
-        # The slots an interrupted compile replaced but did not release are
-        # released by the next compile that completes (ITL-2206). Each is carried
-        # once, by identity, so retried interrupted compiles never pile up copies.
-        carried: dict[int, SourceJobNode] = {}
-        for slot in (
-            *self._unreleased_slots,
-            *(
-                node
-                for node in self._persistent_node_map.values()
-                if isinstance(node, SourceJobNode)
-            ),
-        ):
-            carried.setdefault(id(slot), slot)
-        previous_slots = list(carried.values())
+        previous_slots = [
+            node
+            for node in self._persistent_node_map.values()
+            if isinstance(node, SourceJobNode)
+        ]
         database_views = None
         if self._database is not None:
             database_views = self._database_views(self._database, self._result_database)
@@ -801,7 +789,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                             if dependency is not None:
                                 raise binding_dependency_error(dependency, node.name)
             # Each node knows its job before it is published, so its own run() sees
-            # the marks, with or without a database (ITL-2202).
+            # the mark, with or without a database (ITL-2202, ITL-2210). The nodes
+            # are new: nothing the job shows changes here.
             for node in nodes:
                 if isinstance(node, RunHoldingNode):
                     node._set_pipeline_job(self)  # pyright: ignore[reportPrivateUsage]  # owner before publication (ITL-2122)
@@ -811,32 +800,21 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 ):
                     node._set_binding_owner(self)  # pyright: ignore[reportPrivateUsage]  # owner before publication (ITL-2122)
 
-        previous_map = self._persistent_node_map
-        install_before = self._interrupted_install
-        compile_interrupted_before = self._interrupted_compile
-        unreleased_before = self._unreleased_slots
-        # The marks are set before the compile changes anything (ITL-2210): an
-        # interruption from here on leaves an unfinished graph, and, when the job
-        # has databases, published nodes without them (ITL-2202). Without a
-        # database no node lacks one: a compile that completes recovers the job
-        # without a bind.
-        self._interrupted_compile = True
-        if database_views is not None:
-            self._interrupted_install = "compile"
-        self._unreleased_slots = previous_slots
-        try:
-            self._compile_nodes(validate, initial_nodes=self._initial_nodes)
-        except BaseException:
-            if (
-                self._persistent_node_map is previous_map
-                and not self._compile_relabelled_nodes
-            ):
-                # Nothing was published and every kept label is restored: the
-                # compile was refused, and the job is as it was.
-                self._interrupted_install = install_before
-                self._interrupted_compile = compile_interrupted_before
-                self._unreleased_slots = unreleased_before
-            raise
+        # Every check is done when the plan is ready; the mark is set before the
+        # first change, a kept node's label, and cleared when the compile completes
+        # (ITL-2210).
+        plan = self._prepare_compile(validate, initial_nodes=self._initial_nodes)
+        with self._mark_interrupted("compiling"):
+            self._publish_compile(plan)
+            self._finish_compile(restored_keys, previous_slots, database_views)
+
+    def _finish_compile(
+        self,
+        restored_keys: set[str],
+        previous_slots: list[SourceJobNode],
+        database_views: tuple[ArrowDatabaseProtocol, ArrowDatabaseProtocol] | None,
+    ) -> None:
+        """Wire a published compile's bindings, owners and databases."""
         self._has_uncompiled_invocations = False
         self._restored_step_keys = {
             id(self._persistent_node_map[self._compiled_key(key)]): key
@@ -866,12 +844,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     self._sources[node.name] = node.bound_source
         # Only now, with every published slot owned, release the slots the new
         # graph replaced: a kept slot never loses its owner, so an interruption
-        # here leaves its own run() refused while the job is marked (ITL-2206).
+        # here leaves its own run() refused, as the job is marked (ITL-2206).
         published = {id(node) for node in self._persistent_node_map.values()}
         for slot in previous_slots:
             if id(slot) not in published:
                 slot._set_binding_owner(None)  # pyright: ignore[reportPrivateUsage]  # the replaced slot no longer belongs to this job
-        self._unreleased_slots = []
         # Invalidate the lazy compiled_pipeline cache.
         self._compiled_pipeline = None
 
@@ -886,78 +863,56 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     if id(node) not in self._kept_node_ids
                 ],
             )
-        self._interrupted_install = None
-        self._interrupted_compile = False
 
-    def _refuse_interrupted_install(
-        self, action: str, *, compile_finishes: bool = False
-    ) -> None:
-        """Refuse ``action`` while nodes may lack the job's databases (ITL-2122),
-        while an interrupted compile has left the graph unfinished (ITL-2202), or
-        while slots an interrupted bind was changing are not bound again (ITL-2210).
+    @contextlib.contextmanager
+    def _mark_interrupted(self, operation: str) -> Iterator[None]:
+        """Mark the job while ``operation`` changes it (ITL-2210).
+
+        Enter the block right before the operation's first change, after every
+        check: the mark is cleared only when the block completes, so an operation
+        interrupted inside it (by ``KeyboardInterrupt`` or any other exception)
+        leaves the job refusing every operation for good. A block inside another
+        keeps the outer operation's mark, and a block inside another that is left
+        by an exception makes the mark final: the outer operation, even if it
+        catches that exception and completes, does not clear it. There is no
+        recovery: the job is rebuilt (developer decision INTERRUPT-B).
+
+        Args:
+            operation: What the block does, as the refusal names it
+                ("compiling", "binding sources or databases").
+        """
+        outermost = self._interrupted is None
+        if outermost:
+            self._interrupted = operation
+        try:
+            yield
+        except BaseException:
+            if not self._interruption_final:
+                self._interrupted = operation
+                self._interruption_final = True
+            raise
+        if outermost and not self._interruption_final:
+            self._interrupted = None
+
+    def _refuse_if_interrupted(self, action: str) -> None:
+        """Refuse ``action`` when an operation that changes the job was interrupted.
+
+        The one check of the mark ``_mark_interrupted`` sets (ITL-2210): every
+        operation calls it before anything else.
 
         Args:
             action: What is refused, as the message says it ("compile", "run").
-            compile_finishes: Whether ``action`` is the compile that finishes an
-                interrupted compile's graph: only lacking databases refuse it.
 
         Raises:
-            RuntimeError: If a bind that changes the job's databases, or a compile,
-                was interrupted before every node it reached received them; if a
-                compile was interrupted and none has completed since; or if a bind
-                was interrupted and completed binds have not bound every slot it
-                was changing.
+            RuntimeError: If the job is marked, naming the interrupted operation.
         """
-        slots = sorted(self._unfinished_bind_slots)
-        rebind = (
-            " Then bind "
-            + ", ".join(repr(slot) for slot in slots)
-            + " again with job.bind(sources={...}): a bind was interrupted before "
-            "every slot it was changing received its source, and the job is marked "
-            "until completed binds have bound each of them (ITL-2210)."
-            if slots and not compile_finishes
-            else ""
-        )
-        if self._interrupted_install is None and (
-            compile_finishes or not self._interrupted_compile
-        ):
-            if not rebind:
-                return
-            raise RuntimeError(
-                f"Cannot {action} job {self.name!r}: a bind was interrupted before "
-                "every slot it was changing received its source, so slots may hold "
-                "old and new sources together. Bind "
-                + ", ".join(repr(slot) for slot in slots)
-                + " again with job.bind(sources={...}): the mark clears once "
-                "completed binds have bound each of them (ITL-2210)."
-            )
-        if self._interrupted_install is None:
-            raise RuntimeError(
-                f"Cannot {action} job {self.name!r}: a compile was interrupted "
-                "before its graph was complete, and a bind does not complete it "
-                "(ITL-2202). Call job.compile(): a compile that completes finishes "
-                f"the graph. Or build the job again.{rebind}"
-            )
-        what = (
-            "a bind that changes its databases was interrupted before every node "
-            "received them"
-            if self._interrupted_install == "bind"
-            else "a compile was interrupted before its new nodes received the job's "
-            "databases"
-        )
-        then_compile = (
-            " Then call job.compile(): a compile was interrupted, and only a "
-            "compile that completes finishes its graph (ITL-2202)."
-            if self._interrupted_compile
-            else ""
-        )
+        if self._interrupted is None:
+            return
         raise RuntimeError(
-            f"Cannot {action} job {self.name!r}: {what} (ITL-2122). Call "
-            "job.bind(database=...) again: a bind that completes gives every node "
-            "the job's databases. A loaded job whose separate result database could "
-            "not be restored also needs result_database=... (or result_database=None "
-            "for the job's default result store) before its function nodes get one."
-            f"{then_compile}{rebind}"
+            f"Cannot {action} job {self.name!r}: it was interrupted while "
+            f"{self._interrupted}, so its graph, bindings or databases may be partly "
+            "changed. Rebuild it (PipelineJob.load(...) or run the script again); "
+            "stored results are unaffected."
         )
 
     def _keeps_compiled_nodes(self) -> bool:
@@ -1205,10 +1160,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         validated before anything is changed: a refused source leaves the job's
         bindings and database as they were.
 
-        A bind interrupted after it began changing the job leaves it marked:
-        runs, save, publish and template import are refused until completed binds
-        have bound every slot the interrupted bind was changing (ITL-2210); the
-        refusal names the slots still to bind.
+        A bind interrupted after its first change leaves the job refusing every
+        operation: rebuild it with ``PipelineJob.load`` or by running its script
+        again (ITL-2210). Stored results are unaffected.
 
         When *database* or *result_database* is provided and differs from the
         current one, storage paths and schemas are checked with the proposed source
@@ -1237,17 +1191,15 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 (ITL-1218); the job is left as it was.
             UnstorableColumnError: If *database* or *result_database* cannot store
                 a table of a node (ITL-1162); the job is left as it was.
+            RuntimeError: If an operation that changes the job was interrupted
+                (ITL-2210): the job must be rebuilt.
         """
         from orcapod.core.nodes.source_node import SourceNodeBase
 
+        self._refuse_if_interrupted("bind")
         result_database_given = not isinstance(result_database, _Unchanged)
-        # After an interrupted installation, a bind with a database gives every
-        # node the job's databases again, even the same ones (ITL-2122).
         database_changed = (
-            database is not None
-            and (
-                database is not self._database or self._interrupted_install is not None
-            )
+            database is not None and database is not self._database
         ) or (
             result_database_given
             and (
@@ -1305,32 +1257,23 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     self._require_storable_tables(*database_views)
 
         # Every source is validated before anything changes: a refused source leaves
-        # the job as it was, its database included (ITL-1112). The marks are set
-        # before the first change (ITL-2210): from here until every node has the new
-        # databases, an interruption leaves the job refusing to compile or run until
-        # a bind completes (developer decision, ITL-2122), and until every slot this
-        # bind changes has its source, runs, save and publish refuse until completed
-        # binds have bound each of them.
-        bound_slots = frozenset(slot.name for slot, _, _ in prepared)
-        self._unfinished_bind_slots |= bound_slots
-        if database_views is not None:
-            self._interrupted_install = "bind"
-        self._database = new_database
-        self._result_database = new_result_database
-        if database is not None:
-            self._unresolved_database = None
-        if result_database_given:
-            self._unresolved_result_database = None
+        # the job as it was, its database included (ITL-1112). The mark is set
+        # before the first change and cleared when the bind completes (ITL-2210).
+        with self._mark_interrupted("binding sources or databases"):
+            self._database = new_database
+            self._result_database = new_result_database
+            if database is not None:
+                self._unresolved_database = None
+            if result_database_given:
+                self._unresolved_result_database = None
 
-        self._apply_source_bindings(prepared)
+            self._apply_source_bindings(prepared)
 
-        if execution_context is not None:
-            self._execution_context = execution_context
+            if execution_context is not None:
+                self._execution_context = execution_context
 
-        if database_views is not None:
-            self._attach_database_views(*database_views)
-            self._interrupted_install = None
-        self._unfinished_bind_slots -= bound_slots
+            if database_views is not None:
+                self._attach_database_views(*database_views)
 
     def _replace_source_binding(
         self, slot: SourceJobNode, source: cp.StreamProtocol | None
@@ -1338,22 +1281,21 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         """Apply a setter change through the same transaction as bind().
 
         Raises:
-            RuntimeError: If ``slot`` is a slot an interrupted compile replaced and
-                no compile has released yet (ITL-2206); nothing is changed.
+            RuntimeError: If an operation that changes the job was interrupted
+                (ITL-2210), a compile interrupted before releasing ``slot`` among
+                them (ITL-2206); nothing is changed.
         """
+        self._refuse_if_interrupted("change a slot binding of")
         if all(node is not slot for node in self._persistent_node_map.values()):
-            # Carried until a compile completes and releases it: not in the graph,
-            # so the job's transaction cannot change it.
-            self._refuse_interrupted_install("change the binding of a replaced slot of")
+            # Only an interrupted compile leaves a slot it replaced owned by the
+            # job, and that marks the job: never reached while unmarked.
             raise RuntimeError(
-                f"Slot {slot.name!r} is not a slot of job {self.name!r}: a compile "
-                "replaced it. Call job.compile() to release it."
+                f"Slot {slot.name!r} is not a slot of job {self.name!r}."
             )
         prepared = self._prepare_source_bindings([(slot, source)])
         # Marked before the first change, as a bind is (ITL-2210).
-        self._unfinished_bind_slots |= {slot.name}
-        self._apply_source_bindings(prepared)
-        self._unfinished_bind_slots -= {slot.name}
+        with self._mark_interrupted(f"setting the bound source of slot {slot.name!r}"):
+            self._apply_source_bindings(prepared)
 
     def _prepare_source_bindings(
         self, rebinding: Rebinding
@@ -1618,18 +1560,21 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         Raises:
             RuntimeError: If the job has not been compiled yet (use ``with job:``
-                to record a DAG before applying node config).
+                to record a DAG before applying node config), or an operation that
+                changes the job was interrupted (ITL-2210).
         """
+        self._refuse_if_interrupted("apply a node config to")
         if not self._compiled:
             raise RuntimeError(
                 "No compiled pipeline — use 'with job:' to record a DAG before "
                 "calling apply_node_config()."
             )
-        for node in self._iter_function_job_nodes():
-            if replace_existing:
-                node.node_config = node.node_config.merge(node_config)
-            else:
-                node.node_config = node_config
+        with self._mark_interrupted("applying a node config"):
+            for node in self._iter_function_job_nodes():
+                if replace_existing:
+                    node.node_config = node.node_config.merge(node_config)
+                else:
+                    node.node_config = node_config
 
     # ------------------------------------------------------------------
     # as_pipeline()
@@ -1894,9 +1839,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             node_label: Label of the node to check.
 
         Returns:
-            ``True`` if the node can be executed with current bindings.
+            ``True`` if the node can be executed with current bindings; ``False``
+            for a job an interrupted operation left marked (ITL-2210), which runs
+            nothing.
         """
-        if not self._compiled:
+        if not self._compiled or self._interrupted is not None:
             return False
 
         target = self._nodes.get(node_label)
@@ -2040,12 +1987,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             ValueError: If no database is set, or ``commit_every_rows`` is not a
                 positive integer smaller than the database's ``batch_size``.
             RuntimeError: If no pipeline has been compiled, a read-only function
-                node has an input that requires computation, or a bind that changes
-                the job's databases (or a compile) was interrupted and no bind has
-                completed since (ITL-2122), a compile was interrupted and no
-                compile has completed since (ITL-2202), or a bind was interrupted
-                and completed binds have not bound every slot it was changing
-                (ITL-2210).
+                node has an input that requires computation, or an operation that
+                changes the job (a bind, a compile, a setter, a template import,
+                a recording) was interrupted: the job must be rebuilt (ITL-2210).
             OrcapodDatabaseWriteError: If a node's results or records could not be written
                 to the database, whatever the orchestrator's ``error_policy``. The run
                 stops at the first failed write. Writes that succeeded before it
@@ -2266,7 +2210,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         """
         import hashlib
 
-        self._refuse_interrupted_install("run")
+        self._refuse_if_interrupted("run")
 
         if (
             isinstance(commit_every_rows, bool)
@@ -2802,9 +2746,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             ValueError: If no compiled pipeline exists, or a source cannot save its
                 configuration exactly (a ``CSVSource`` whose explicit schema holds
                 Arrow metadata); nothing is written then.
-            RuntimeError: If a bind or a compile was interrupted and the job has
-                not recovered (as ``run`` refuses; ITL-2208, ITL-2210); nothing is
-                written then.
+            RuntimeError: If an operation that changes the job was interrupted
+                (as ``run`` refuses; ITL-2208, ITL-2210); nothing is written then.
         """
         from pathlib import Path as _Path
 
@@ -2817,10 +2760,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         """Encode the job in its saved-job format.
 
         Raises:
-            RuntimeError: If the job is marked by an interrupted bind or compile
-                (ITL-2208): its graph or databases may be partial.
+            RuntimeError: If an operation that changes the job was interrupted
+                (ITL-2208, ITL-2210): its graph or databases may be partly changed.
         """
-        self._refuse_interrupted_install("save")
+        self._refuse_if_interrupted("save")
         import json as _json
         import os
         import tempfile
@@ -3057,15 +3000,12 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             ValueError: If source slot names conflict, this job has no database,
                 or loading fails. A template slot cannot reuse a source this job
                 captured directly under a different slot name (ITL-1559).
-            RuntimeError: If a bind that changes the job's databases (or a compile)
-                was interrupted and no bind has completed since (ITL-2122), a
-                compile was interrupted and no compile has completed since
-                (ITL-2202), or a bind was interrupted and completed binds have not
-                bound every slot it was changing (ITL-2210).
+            RuntimeError: If an operation that changes the job was interrupted
+                (ITL-2210): the job must be rebuilt.
         """
         from pathlib import Path
 
-        self._refuse_interrupted_install("add a template to")
+        self._refuse_if_interrupted("add a template to")
         if self._database is None:
             raise ValueError(
                 "Adding a pipeline job template requires a job with a database."
@@ -3159,53 +3099,59 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         staged_ids = {id(node) for node in nodes}
         previous_nodes = self._persistent_node_map
-        self._hash_graph = staged._hash_graph
-        self._nodes = staged._nodes
-        self._persistent_node_map = staged._persistent_node_map
-        self._node_graph = staged._node_graph
-        self._node_lut = staged._node_lut
-        self._upstreams = staged._upstreams
-        self._graph_edges = staged._graph_edges
-        self._graph_key_of = staged._graph_key_of
-        self._capture_key_of = staged._capture_key_of
-        self._pinned_slot_names = staged._pinned_slot_names
-        self._initial_nodes = self._capture_keyed(self._persistent_node_map)
-        self._attached_views = staged._attached_views
-        self._capture_leaves = staged._capture_leaves
-        self._sources = {
-            node.name: node.bound_source
-            for node in nodes
-            if isinstance(node, SourceJobNode) and node.bound_source is not None
-        }
-        self._unresolved_sources = staged._unresolved_sources
-        self._saved_direct_source_slots = staged._saved_direct_source_slots
-        for key, node in self._persistent_node_map.items():
-            if isinstance(node, SourceJobNode) and node.bound_source is not None:
-                self._sources_as_captured.setdefault(key, node.bound_source)
-        slot_positions = _source_slot_positions(
-            node.name
-            for node in self._persistent_node_map.values()
-            if isinstance(node, SourceJobNode)
-        )
-        for node in self._persistent_node_map.values():
-            if isinstance(node, SourceJobNode):
-                # Number the slots of the merged job, as compilation does.
-                node._slot_display_position = slot_positions[node.name]  # pyright: ignore[reportPrivateUsage]  # the job numbers its slots
-        self._node_database_views = destination_views
-        self._compiled_pipeline = None
-        self._saved_run = None
-        self._last_run_finished = False
-        if previous_nodes.keys() != self._persistent_node_map.keys():
-            # The earlier run did not cover the added steps: the job is no longer
-            # complete under that run, while retained nodes keep their stored keys.
-            self._has_run = False
-            self._run_id = None
-        self._has_uncompiled_invocations = False
-        for node in previous_nodes.values():
-            if isinstance(node, SourceJobNode) and id(node) not in staged_ids:
-                node._set_binding_owner(None)  # pyright: ignore[reportPrivateUsage]  # detach replaced slots
-        self._set_restored_node_owners()
-        self._compiled = True
+        # Every check is done: the job is marked from its first change until the
+        # import is complete (ITL-2210).
+        with self._mark_interrupted("adding a template"):
+            # Every node the job will show belongs to it before it is shown, so a
+            # stop below leaves no node outside the job's refusals (ITL-2210).
+            self._set_restored_node_owners(nodes)
+            self._hash_graph = staged._hash_graph
+            self._nodes = staged._nodes
+            self._persistent_node_map = staged._persistent_node_map
+            self._node_graph = staged._node_graph
+            self._node_lut = staged._node_lut
+            self._upstreams = staged._upstreams
+            self._graph_edges = staged._graph_edges
+            self._graph_key_of = staged._graph_key_of
+            self._capture_key_of = staged._capture_key_of
+            self._pinned_slot_names = staged._pinned_slot_names
+            self._initial_nodes = self._capture_keyed(self._persistent_node_map)
+            self._attached_views = staged._attached_views
+            self._capture_leaves = staged._capture_leaves
+            self._sources = {
+                node.name: node.bound_source
+                for node in nodes
+                if isinstance(node, SourceJobNode) and node.bound_source is not None
+            }
+            self._unresolved_sources = staged._unresolved_sources
+            self._saved_direct_source_slots = staged._saved_direct_source_slots
+            for key, node in self._persistent_node_map.items():
+                if isinstance(node, SourceJobNode) and node.bound_source is not None:
+                    self._sources_as_captured.setdefault(key, node.bound_source)
+            slot_positions = _source_slot_positions(
+                node.name
+                for node in self._persistent_node_map.values()
+                if isinstance(node, SourceJobNode)
+            )
+            for node in self._persistent_node_map.values():
+                if isinstance(node, SourceJobNode):
+                    # Number the slots of the merged job, as compilation does.
+                    node._slot_display_position = slot_positions[node.name]  # pyright: ignore[reportPrivateUsage]  # the job numbers its slots
+            self._node_database_views = destination_views
+            self._compiled_pipeline = None
+            self._saved_run = None
+            self._last_run_finished = False
+            if previous_nodes.keys() != self._persistent_node_map.keys():
+                # The earlier run did not cover the added steps: the job is no longer
+                # complete under that run, while retained nodes keep their stored keys.
+                self._has_run = False
+                self._run_id = None
+            self._has_uncompiled_invocations = False
+            for node in previous_nodes.values():
+                if isinstance(node, SourceJobNode) and id(node) not in staged_ids:
+                    node._set_binding_owner(None)  # pyright: ignore[reportPrivateUsage]  # detach replaced slots
+            self._set_restored_node_owners()
+            self._compiled = True
         return labels
 
     def _template_source_matches(
@@ -3498,9 +3444,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._publish_graph_keys(graph_keys)
         return labels, True
 
-    def _set_restored_node_owners(self) -> None:
-        """Attach restored nodes to the job that owns their bindings and run state."""
-        for node in self._persistent_node_map.values():
+    def _set_restored_node_owners(self, nodes: Iterable[JobNode] | None = None) -> None:
+        """Attach restored nodes to the job that owns their bindings and run state.
+
+        Args:
+            nodes: The nodes to attach; the job's compiled nodes when ``None``.
+        """
+        for node in self._persistent_node_map.values() if nodes is None else nodes:
             if isinstance(node, SourceJobNode):
                 node._set_binding_owner(self)  # pyright: ignore[reportPrivateUsage]  # restored source binding owner
             if isinstance(node, RunHoldingNode):
