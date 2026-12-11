@@ -2820,6 +2820,7 @@ def config_without_run_restrictions(config: dict[str, Any]) -> dict[str, Any]:
     never changed.
     """
     from orcapod.core.sources.base import DEFINING_RESTRICTION_KEY
+    from orcapod.core.sources.polling_source import PollingSource
     from orcapod.types import Condition
 
     stripped = {
@@ -2834,7 +2835,10 @@ def config_without_run_restrictions(config: dict[str, Any]) -> dict[str, Any]:
         limit = defining.get("limit")
     else:
         where, limit = Condition().to_config(), None
-    if "where" in stripped:
+    if config.get("source_type") == PollingSource.SOURCE_KIND:
+        # An unrestricted PollingSource omits where; its loader refuses an empty one.
+        _ = stripped.pop("where", None)
+    elif "where" in stripped:
         stripped["where"] = where
     if "limit" in stripped:
         stripped["limit"] = limit

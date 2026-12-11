@@ -112,7 +112,11 @@ from orcapod.databases.spiraldb_keyed.connector import (
 from orcapod.errors import InputValidationError, RowIdentifierError, SourceTooLargeError
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, ColumnRef, Condition
-from orcapod.types.condition import check_float_equalities, check_restriction, col
+from orcapod.types.condition import (
+    check_float_equalities,
+    check_restriction,
+    where_condition,
+)
 from orcapod.utils import arrow_utils
 from orcapod.utils.schema_utils import _normalize_column_list
 
@@ -122,6 +126,9 @@ if TYPE_CHECKING:
 
 DEFAULT_MAX_ROWS = 100_000
 DEFAULT_BATCH_ROWS = 8_192
+DEFAULT_MAX_SCAN_BYTES = 512 * 1024 * 1024
+"""The default ``max_scan_bytes`` (512 MiB): the SpiralDB service's budget for one
+request (ITL-2259)."""
 # The most rows a notebook display of the source reads.
 PREVIEW_ROWS = 10
 _INSERT_KEY_BATCH_SIZE = 512
@@ -226,43 +233,6 @@ def spiraldb_table_address(
     return address
 
 
-def _where_condition(
-    *conditions: Mapping[str, object] | Condition | ColumnRef | None,
-    **columns: object,
-) -> Condition:
-    """Expand mappings at their argument positions, followed by keywords."""
-    scalar_mappings: list[dict[str, object]] = []
-    scalar_positions: dict[int, str] = {}
-    ordered: list[Condition | ColumnRef | None] = []
-
-    def split(mapping: Mapping[str, object]) -> dict[str, object]:
-        scalar: dict[str, object] = {}
-        for column, value in mapping.items():
-            if isinstance(value, (list, tuple, set, frozenset)):
-                ordered.append(col(column).is_in(value))
-            else:
-                scalar[column] = value
-                scalar_positions[len(ordered)] = column
-                ordered.append(None)
-        return scalar
-
-    for argument in conditions:
-        if isinstance(argument, Mapping):
-            scalar_mappings.append(split(argument))
-        else:
-            ordered.append(argument)
-    keywords = split(columns)
-    if all(part is None for part in ordered):
-        return Condition.of(*conditions, **columns)
-
-    if scalar_positions:
-        # Check repeated scalar values across all mappings and keywords together.
-        equalities = Condition.of(*scalar_mappings, **keywords).equalities
-        for index, column in scalar_positions.items():
-            ordered[index] = col(column) == equalities[column]
-    return Condition.of(*ordered)
-
-
 class SpiralDBTableSource(RootSource):
     """A source over a table in a SpiralDB dataset, read in batches.
 
@@ -331,6 +301,17 @@ class SpiralDBTableSource(RootSource):
             memory, about 5 KB per row and node.
         batch_rows: The most rows handed on at once while iterating (default 8,192).
             A SpiralDB batch larger than this is held while its slices are handed on.
+        max_scan_bytes: The most bytes a restricted read may scan when its
+            restriction fixes and bounds nothing on the table's leading key column,
+            so no key range is planned and the whole table is scanned and filtered
+            (default 512 MiB, the service's budget for one request; ITL-2259).
+            Before any row is read, SpiralDB's estimate of the planned scan is
+            checked: above the bound, the read raises ``SpiralDBScanTooLargeError``;
+            with no estimate, it warns (``SpiralDBScanEstimateWarning``) and reads.
+            A read with a key range, an unrestricted read (``max_rows`` governs it)
+            and ``head()`` are never checked. ``None`` allows an intended full scan.
+            Keyword-only; saved in the config and kept by ``where()``; not part of
+            the source's identity.
         source_id: The source's name; its id is ``spiraldb_table_v1:<name>``
             (ITL-1425). The name defaults to
             ``<project_id>.<dataset>.<table_name>@<table id>``.
@@ -345,6 +326,12 @@ class SpiralDBTableSource(RootSource):
         tags_as_data: Maps a key column that is a tag column of this source to the
             name of a data column that receives a copy of it, as in
             ``DerivedSource``. ``None`` (default) or an empty mapping copies nothing.
+
+            :::caution[Provisional]
+            `tags_as_data` may change or be removed in a later version. Start
+            with a data-tag at the source, or start with data and promote it
+            to a data-tag if needed.
+            :::
         restriction_defines_source: Keyword-only. ``True`` says that ``where=`` and
             ``limit=`` define this source: it is the dataset those rows of the table
             form, named by its own ``source_id`` (required). Publishing a job
@@ -353,18 +340,12 @@ class SpiralDBTableSource(RootSource):
             source without this flag). ``False`` (default): the restriction only
             chooses which rows a run reads.
 
-            :::caution[Provisional]
-            `tags_as_data` may change or be removed in a later version. Start
-            with a data-tag at the source, or start with data and promote it
-            to a data-tag if needed.
-            :::
-
     Raises:
         ValueError: If the table is not found, has no key schema, a tag column or a
             ``where`` column is not in the table, a ``where`` value is ``None``, or
-            ``limit``, ``max_rows`` or ``batch_rows`` is not a positive integer, or
-            ``restriction_defines_source`` is ``True`` without a ``source_id`` or
-            without ``where`` or ``limit``.
+            ``limit``, ``max_rows``, ``max_scan_bytes`` or ``batch_rows`` is not a
+            positive integer, or ``restriction_defines_source`` is ``True`` without
+            a ``source_id`` or without ``where`` or ``limit``.
         TypeError: If ``restriction_defines_source`` is not a ``bool``, or a
             ``where`` value has the wrong Python type, cannot be held
             exactly by the column's Arrow type, or uses an unsupported condition.
@@ -410,6 +391,7 @@ class SpiralDBTableSource(RootSource):
         *,
         tag_only_columns: TagOnlyColumns = (),
         record_id_columns: str | Collection[str] | None = None,
+        max_scan_bytes: int | None = DEFAULT_MAX_SCAN_BYTES,
         restriction_defines_source: bool = False,
     ) -> None:
         given_key = normalize_record_id_columns(record_id_columns)
@@ -432,7 +414,11 @@ class SpiralDBTableSource(RootSource):
                 "record_id_columns=() (the position) is not offered: name key "
                 "columns, or leave record_id_columns unset for the primary key."
             )
-        for name, value in (("limit", limit), ("max_rows", max_rows)):
+        for name, value in (
+            ("limit", limit),
+            ("max_rows", max_rows),
+            ("max_scan_bytes", max_scan_bytes),
+        ):
             if value is not None and not _is_positive_int(value):
                 raise ValueError(
                     f"{name} must be a positive integer or None, got {value!r}"
@@ -446,7 +432,7 @@ class SpiralDBTableSource(RootSource):
         if isinstance(where, Condition):
             requested = where
         else:
-            requested = _where_condition(where) if where else Condition()
+            requested = where_condition(where) if where else Condition()
         if restriction_defines_source and requested.is_empty and limit is None:
             raise ValueError(
                 "restriction_defines_source=True needs where= or limit=: there is no "
@@ -477,6 +463,7 @@ class SpiralDBTableSource(RootSource):
         # it and strips every other restriction.
         self._defining: tuple[Condition, int | None] | None = None
         self._max_rows = max_rows
+        self._max_scan_bytes = max_scan_bytes
         self._batch_rows = batch_rows
         self._given_asof = asof
         self._tags_as_data: dict[str, str] = dict(tags_as_data) if tags_as_data else {}
@@ -768,9 +755,9 @@ class SpiralDBTableSource(RootSource):
         (``SemiJoin``, ``Filter``) instead. SpiralDB applies the conditions in
         the scan where possible. Both ``where()`` and the ``where=`` argument add
         conditions to any the source already has. Everything else is carried
-        over (the pinned table version, ``limit``, ``max_rows``, tags, data-tags,
-        ``tags_as_data``, key columns, source id, label, data context). With a
-        ``limit``, the new source reads the first ``limit`` rows that match.
+        over (the pinned table version, ``limit``, ``max_rows``, ``max_scan_bytes``,
+        tags, data-tags, ``tags_as_data``, key columns, source id, label, data context).
+        With a ``limit``, the new source reads the first ``limit`` rows that match.
 
         All conditions must hold. A column can be equal to a
         value (a keyword, a mapping, ``col(c) == v``; a bare ``col(c)`` of a boolean
@@ -785,6 +772,19 @@ class SpiralDBTableSource(RootSource):
         ranges of unsupported types such as floats and strings. Anything else
         (``is_null()``, ``!=``, two columns, ``|``, or negation of a comparison) is refused.
 
+        Several columns can be restricted together to a set of tuples,
+        ``cols("a", "b").is_in({(1, "x"), (2, "y")})`` (``orcapod.types``, ITL-2242):
+        only rows whose ``(a, b)`` is one of the tuples are read, never the cross
+        product that two single-column memberships admit. Each value follows the
+        membership rules below. SpiralDB reads one point range per tuple over the
+        leading key columns the conditions fix together, whatever their order (one
+        per distinct prefix, narrowed by the tightest range on the next key column;
+        without one, the scan may also filter on the values the tuples allow outside
+        the prefix: a column's filter is left out when the SDK cannot encode its
+        values or they exceed the scan's shared budget of 512 membership
+        equalities); the rest of each tuple is always matched exactly after the
+        read, on the stored values, before ``limit``.
+
         Membership uses the equality rules for each value. None and empty sets are
         refused. Order and duplicates have no effect. A leading key or a later key
         with every preceding key fixed by equality uses exact point ranges at every
@@ -795,7 +795,13 @@ class SpiralDBTableSource(RootSource):
         Larger memberships or unsupported literals are checked locally before
         applying ``limit``. An integer, timestamp or date key can also use a scan range
         from its least to greatest member. With no pushed predicate, the scan may
-        transfer the entire table. ``max_rows`` caps matching output.
+        transfer the entire table. ``max_rows`` caps matching output. A restriction
+        that fixes and bounds nothing on the leading key column plans no key range:
+        SpiralDB scans the whole table and filters it, and the read is refused
+        before it starts when SpiralDB estimates that scan above the source's
+        ``max_scan_bytes`` (512 MiB by default; ``SpiralDBScanTooLargeError``,
+        ITL-2259). Fix that column by an equality or a one-value membership, or
+        bound it by a range; ``max_scan_bytes=None`` allows an intended full scan.
 
         For now, ``where()`` refuses float equality values that the column's Arrow
         type cannot hold exactly. For example, a plain float32 column accepts
@@ -844,7 +850,7 @@ class SpiralDBTableSource(RootSource):
             check_float_equalities(conditions, columns)
         except TypeError as exc:
             raise TypeError(f"SpiralDB table {self._qualified!r}: {exc}") from exc
-        condition = _where_condition(*conditions, **columns)
+        condition = where_condition(*conditions, **columns)
         restricted = self._copy()
         try:
             restricted._apply_restriction(condition)
@@ -1462,6 +1468,7 @@ class SpiralDBTableSource(RootSource):
             with_source_info=with_source_info,
             table_columns=table_columns,
             count_first=count_first,
+            max_scan_bytes=self._max_scan_bytes,
         )
 
     def _read_batches(
@@ -1474,6 +1481,7 @@ class SpiralDBTableSource(RootSource):
         with_source_info: bool = True,
         table_columns: Sequence[str] | None = None,
         count_first: bool = True,
+        max_scan_bytes: int | None = None,
     ) -> Generator["ArrowTableStream", None, None]:
         """Scan the table once, reading at most ``limit`` rows, in streams of ``batch_rows``.
 
@@ -1495,10 +1503,13 @@ class SpiralDBTableSource(RootSource):
                 caller that hands no row on before the read ends (``as_table`` or
                 ``projected_table``) passes ``False``: the scan then stops one row past
                 ``max_rows`` and raises the same error, with no separate count (ITL-1457).
+            max_scan_bytes: The bound on a restricted read with no key range
+                (``SpiralDBTable.scan_batches``); ``None`` for none (``head()``).
 
         Raises:
             SourceTooLargeError: If the read would return, or returns, more than
-                ``max_rows`` rows.
+                ``max_rows`` rows, or (``SpiralDBScanTooLargeError``) would scan more
+                than ``max_scan_bytes``.
             ValueError: If a batch's columns differ from the source's schema, or a
                 key column holds a null.
         """
@@ -1555,6 +1566,7 @@ class SpiralDBTableSource(RootSource):
             limit=scan_limit,
             asof=asof,
             columns=read_columns,
+            max_scan_bytes=max_scan_bytes,
         ):
             for start in range(0, max(batch.num_rows, 1), self._batch_rows):
                 raw = pa.Table.from_batches([batch.slice(start, self._batch_rows)])
@@ -1994,6 +2006,7 @@ class SpiralDBTableSource(RootSource):
             **self._defining_config(),
             "asof": self._given_asof,
             "max_rows": self._max_rows,
+            "max_scan_bytes": self._max_scan_bytes,
             "batch_rows": self._batch_rows,
             "tags_as_data": dict(self._tags_as_data) or None,
             "record_id_columns": None
@@ -2058,6 +2071,7 @@ class SpiralDBTableSource(RootSource):
                 restriction_defines_source=defining is not None,
                 asof=config.get("asof"),
                 max_rows=config.get("max_rows", DEFAULT_MAX_ROWS),
+                max_scan_bytes=config.get("max_scan_bytes", DEFAULT_MAX_SCAN_BYTES),
                 record_id_columns=config.get("record_id_columns"),
                 batch_rows=config.get("batch_rows", DEFAULT_BATCH_ROWS),
                 tags_as_data=config.get("tags_as_data"),

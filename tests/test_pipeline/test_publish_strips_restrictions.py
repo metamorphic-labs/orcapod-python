@@ -348,9 +348,10 @@ def test_a_saved_job_keeps_the_definition_apart_from_a_run_restriction(
         )
         table.write(pa.Table.from_pydict(_ROWS, schema=_SCHEMA))
         table.record(_SCHEMA)
-        library = _library_table()
+        library = _library_table(max_scan_bytes=4096)
         narrowed = library.where(k=3)
         config = narrowed.to_config()
+        assert config["max_scan_bytes"] == 4096
         assert Condition.from_config(config["where"]) == narrowed.condition
         assert config["defining_restriction"] == {
             "where": library.condition.to_config(),
@@ -366,6 +367,7 @@ def test_a_saved_job_keeps_the_definition_apart_from_a_run_restriction(
             config_without_run_restrictions(config)
         )
         assert defined.condition == library.condition
+        assert defined.to_config()["max_scan_bytes"] == 4096
         # An ordinary source writes no definition entry, as before.
         assert "defining_restriction" not in _units(where={"g": 0}).to_config()
         # A saved limit that is not the definition's is refused.

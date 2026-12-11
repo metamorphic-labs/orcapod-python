@@ -56,13 +56,13 @@ _Node = TypeVar("_Node", bound=Hashable)
 
 
 def refuse_interrupted_job_install(node: Any) -> None:
-    """Refuse a node's run while its job's databases are not on every node.
+    """Refuse a node's run while its job is marked by an interrupted operation.
 
-    A bind that changes the job's databases, or a compile, interrupted before
-    every node it reached received them, leaves the job refusing to run until a
-    bind completes (developer decision, ITL-2122); a node's run is refused the
-    same way, and so is the run of a node that would run such a job's nodes as
-    its dependencies. A node outside any job runs as before.
+    An operation that changes a job (a bind, a compile, a setter, a template
+    import, a recording) interrupted after its first change leaves the job
+    refusing every operation (ITL-2210); a node's run is refused the same way,
+    load-only included, and so is the run of a node that would run such a job's
+    nodes as its dependencies. A node outside any job runs as before.
 
     Args:
         node: The job node whose ``run()`` is called.
@@ -70,14 +70,12 @@ def refuse_interrupted_job_install(node: Any) -> None:
     Raises:
         RuntimeError: As ``PipelineJob.run`` raises in that state.
     """
+    from orcapod.pipeline.source_consistency import owning_job
+
     for job_node in _job_nodes_under([node]):
-        job_ref = getattr(job_node, "_pipeline_job", None) or getattr(
-            job_node, "_binding_owner", None
-        )
-        job = job_ref() if job_ref is not None else None
-        refuse = getattr(job, "_refuse_interrupted_install", None)
-        if refuse is not None:
-            refuse("run")
+        job = owning_job(job_node)
+        if job is not None:
+            job._refuse_if_interrupted("run")  # pyright: ignore[reportPrivateUsage]  # the job's one mark
 
 
 def refuse_ephemeral_steps_that_store(node: Any) -> None:
