@@ -232,7 +232,7 @@ class TestCondition:
         stream = DictSource(
             [{"group": "A", "unit": 5, "score": 1.0}], tag_columns=["group", "unit"]
         )
-        with pytest.raises(Exception, match="only by a SpiralDB table source"):
+        with pytest.raises(Exception, match="only by a source.s where"):
             stream.filter(cols("group", "unit").is_in(_WANTED)).as_table()
 
 
