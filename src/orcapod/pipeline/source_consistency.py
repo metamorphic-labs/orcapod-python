@@ -12,6 +12,7 @@ from orcapod.errors import (
     SourceSpecMismatchError,
     live_input_cycle_error,
 )
+from orcapod.utils.marked_job_guard import MarkableJobProtocol
 from orcapod.utils.schema_utils import arrow_schema_identity
 
 if TYPE_CHECKING:
@@ -166,12 +167,13 @@ def _saved_dependency(
     return matching[0] if matching else None
 
 
-def owning_job(stream: object) -> PipelineJob | None:
-    """The job that owns a job node or source slot, or ``None``.
+def owning_job(stream: object) -> MarkableJobProtocol | None:
+    """The job whose mark refuses a job node's or source slot's uses, or ``None``.
 
     A slot names the job it is bound in (a slot a compile or template import
-    released belongs to no job once that operation completed), a run-holding node
-    the job it was compiled or loaded in; any other stream belongs to no job.
+    released belongs to no job once that operation completed; until then, that
+    job, or the operation's mark once the job is gone), a run-holding node the job
+    it was compiled or loaded in; any other stream belongs to no job.
     """
     from orcapod.core.nodes.source_node import SourceJobNode
     from orcapod.core.nodes.staleness import RunHoldingNode
@@ -179,8 +181,7 @@ def owning_job(stream: object) -> PipelineJob | None:
     if isinstance(stream, SourceJobNode):
         return stream._owning_job()  # pyright: ignore[reportPrivateUsage]  # the slot's owning job
     if isinstance(stream, RunHoldingNode):
-        job = stream._pipeline_job  # pyright: ignore[reportPrivateUsage]  # the node's owning job
-        return cast("PipelineJob | None", job() if job is not None else None)
+        return stream._owning_job()  # pyright: ignore[reportPrivateUsage]  # the node's owning job, or its mark
     return None
 
 

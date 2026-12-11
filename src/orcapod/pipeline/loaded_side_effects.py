@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING, Any
 
 from typing_extensions import override
 
-from orcapod.utils.marked_job_guard import caller_frame
 from orcapod.core.nodes.function_node import run_job_node
 from orcapod.core.provisional_pods import warn_provisional_pod
 from orcapod.side_effects import (
@@ -287,6 +286,7 @@ class LoadedSideEffectJobNode(SideEffectJobNode):
         Raises:
             RuntimeError: If ``load_only`` is false; nothing is read then.
         """
+        self._refuse_if_job_marked("run")
         if not load_only:
             raise cannot_deliver_error(self.label)
         # The live load-only path: it uses no pod, delivers nothing and logs nothing.
@@ -319,6 +319,7 @@ class LoadedSideEffectJobNode(SideEffectJobNode):
             RuntimeError: If ``load_only`` is false; nothing is read then.
             ValueError: If ``inputs`` does not contain exactly one channel.
         """
+        self._refuse_if_job_marked("run")
         if not load_only:
             try:
                 raise cannot_deliver_error(self.label)
@@ -347,8 +348,11 @@ class LoadedSideEffectJobNode(SideEffectJobNode):
             InconsistentSourceError: If distinct source objects share a content
                 hash, or sources with one ID differ in schema or key columns.
         """
+        import sys
 
         from orcapod.pipeline.node_run import refuse_interrupted_job_install
+
+        self._refuse_if_job_marked("run")
 
         # A job an interrupted operation marked refuses first (ITL-2210).
         refuse_interrupted_job_install(self)
@@ -359,7 +363,7 @@ class LoadedSideEffectJobNode(SideEffectJobNode):
             load_only=True,
             # As the live node: a run alone has no use for the unchecked source ids.
             run_alone=lambda _unchecked: self._run_alone(load_only=True),
-            caller=caller_frame(1),  # pyright: ignore[reportPrivateUsage]  # the caller's line is where a failure warning is shown
+            caller=sys._getframe(1),  # pyright: ignore[reportPrivateUsage]  # the caller's line is where a failure warning is shown
         )
         if skipped is not None:
             return skipped

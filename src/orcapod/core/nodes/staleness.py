@@ -15,7 +15,11 @@ from typing import Any, cast
 
 from orcapod.core.nodes.marked_job_refusal import RefusesWhenJobMarked
 from orcapod.errors import live_input_cycle_error
-from orcapod.utils.marked_job_guard import MarkableJobProtocol
+from orcapod.utils.marked_job_guard import (
+    JobMark,
+    MarkableJobProtocol,
+    marked_job_inspection,
+)
 
 
 class RunHoldingNode(RefusesWhenJobMarked):
@@ -34,14 +38,21 @@ class RunHoldingNode(RefusesWhenJobMarked):
     # default so nodes rebuilt from a saved descriptor start without one.
     _last_run: Any = None
     _pipeline_job: weakref.ReferenceType[object] | None = None
+    # The mark of that job, kept with the node: the node refuses while it stands,
+    # also once the job is gone (ITL-2210).
+    _job_mark: JobMark | None = None
 
     def _set_pipeline_job(self, job: object) -> None:
         """Keep a node's job provenance through recompilation without owning the job."""
         self._pipeline_job = weakref.ref(job)
+        mark: object = getattr(job, "_mark", None)
+        self._job_mark = mark if isinstance(mark, JobMark) else None
 
     def _owning_job(self) -> MarkableJobProtocol | None:
-        """The job this node was compiled or loaded in, or ``None``."""
+        """The job this node was compiled or loaded in, its mark once it is gone, or ``None``."""
         job = self._pipeline_job() if self._pipeline_job is not None else None
+        if job is None and self._job_mark is not None and self._job_mark.stands():
+            return self._job_mark
         return cast("MarkableJobProtocol | None", job)
 
     def _belongs_to_job(self, job: object) -> bool:
@@ -68,8 +79,9 @@ class RunHoldingNode(RefusesWhenJobMarked):
         stale (ITL-1095). A stale node reads empty until it runs again. Each node of
         the ancestry is checked once, however many paths lead to it.
         """
-        self._require_live_bindings()
-        return _stale(self, {})
+        with marked_job_inspection():
+            self._require_live_bindings()
+            return _stale(self, {})
 
     def _own_staleness(self) -> bool:
         """``StreamBase.is_stale`` of this node alone: its inputs and producer."""
@@ -93,8 +105,9 @@ class RunHoldingNode(RefusesWhenJobMarked):
         Returns:
             ``True`` if the node holds a current run for such a run.
         """
-        self._require_live_bindings()
-        return _current(self, load_only, {}, {})
+        with marked_job_inspection():
+            self._require_live_bindings()
+            return _current(self, load_only, {}, {})
 
     def _require_live_bindings(self) -> None:
         """Validate the stream graph even when there are no held rows to check."""

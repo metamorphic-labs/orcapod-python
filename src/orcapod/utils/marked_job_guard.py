@@ -1,24 +1,50 @@
-"""Every public entry point of a job and its nodes refuses once the job is marked.
+"""The check every public member of a job node asks first (ITL-2210).
 
 Developer decision INTERRUPT-B (ITL-2210): an operation that changes a job (a bind,
 a compile, a setter, a template import, a recording) and is interrupted leaves the
-job marked, and a marked job is unusable: it is rebuilt. A job node is reached by
-many public methods (runs, reads, stored-record reads, setters, attachments,
-stream conveniences); checking each by hand missed some. So the check is applied
-to a class as a whole, by ``refuse_public_members``: every public method and every
-property setter of the class, its inherited ones included, first asks the guard,
-except the members the class lists as pure inspection (they read no data and
-change nothing). A public member added later refuses until it is classified.
+job marked, and a marked job is unusable: it is rebuilt. Each public method and
+property setter of a job node calls ``_refuse_if_job_marked`` as its first
+statement (in an ``async def`` or a generator, the first statement of its body, so
+the check runs when the work starts). The stream bases answer it with nothing
+(``JobMarkCheck``); the job node bases ask their job (``RefusesWhenJobMarked``).
 """
 
 from __future__ import annotations
 
-import functools
-import inspect
-import sys
-from collections.abc import Callable
-from types import FrameType
-from typing import Any, Protocol
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Protocol
+
+# Whether the calling context answers an inspection member (``marked_job_inspection``).
+_INSPECTING: ContextVar[bool] = ContextVar(
+    "orcapod_marked_job_inspection", default=False
+)
+
+
+@contextmanager
+def marked_job_inspection() -> Iterator[None]:
+    """A block in which a marked job's mark refuses no use (ITL-2210).
+
+    The inspection members of a job and its nodes (schemas, identities, labels, the
+    in-memory run flags, the diagram) read no data and change nothing, so a marked
+    job still answers them; what they reach on the way (a slot's binding, the live
+    binding walk) runs in this block. Operations (``_refuse_if_interrupted``)
+    refuse in it as anywhere.
+
+    Yields:
+        Nothing.
+    """
+    token = _INSPECTING.set(True)
+    try:
+        yield
+    finally:
+        _INSPECTING.reset(token)
+
+
+def inspecting_marked_job() -> bool:
+    """Whether the calling context is inside ``marked_job_inspection``."""
+    return _INSPECTING.get()
 
 
 class MarkableJobProtocol(Protocol):
@@ -28,8 +54,19 @@ class MarkableJobProtocol(Protocol):
     imports no pipeline module to refuse a use of a marked job. It is defined
     here, in a module that imports nothing of Orcapod: the package
     ``orcapod.protocols`` imports the side-effect module, which mixes in the
-    node guard.
+    node check.
     """
+
+    def _refuse_if_interrupted(self, action: str) -> None:
+        """Refuse ``action`` once an interruption marked the job.
+
+        Args:
+            action: What is refused, as the message says it ("run").
+
+        Raises:
+            RuntimeError: If the job is marked.
+        """
+        ...
 
     def _refuse_use_if_interrupted(self, action: str) -> None:
         """Refuse ``action`` on the job's nodes once an interruption marked the job.
@@ -44,190 +81,83 @@ class MarkableJobProtocol(Protocol):
         ...
 
 
-# Set on a guarded function, so a subclass does not wrap an inherited one again.
-_GUARDED = "__orcapod_refuses_when_marked__"
+class JobMark:
+    """A job's mark: the operation an interruption marked it in, while it stands.
 
-
-def is_guarded(member: object) -> bool:
-    """Whether ``member`` (a function or a property setter) asks the guard first.
-
-    Args:
-        member: A class attribute or a property's setter.
-
-    Returns:
-        Whether it was wrapped by ``refuse_public_members``.
-    """
-    return bool(getattr(member, _GUARDED, False))
-
-
-def _guarded(
-    function: Callable[..., Any],
-    action: str,
-    guard: Callable[[Any, str], None],
-    call: Callable[..., Any] | None = None,
-) -> Callable[..., Any]:
-    """``function``, asking ``guard`` with ``action`` before it does anything.
-
-    Args:
-        function: The member's function, whose name and signature the wrapper
-            takes.
-        action: What a refusal names.
-        guard: Called with the instance and ``action``; raises to refuse.
-        call: What the wrapper calls once the guard passed, with the instance
-            and the arguments; ``function`` when not given.
-
-    Returns:
-        The wrapper. Every wrapper shares one code object (``_GUARD_CODE``).
-    """
-    target = function if call is None else call
-
-    @functools.wraps(function)
-    def guarded(self: Any, /, *args: Any, **kwargs: Any) -> Any:
-        guard(self, action)
-        return target(self, *args, **kwargs)
-
-    setattr(guarded, _GUARDED, True)
-    mark_coroutine = getattr(inspect, "markcoroutinefunction", None)
-    if mark_coroutine is not None and inspect.iscoroutinefunction(function):
-        guarded = mark_coroutine(guarded)
-    return guarded
-
-
-def _inherited(cls: type, name: str) -> Any:
-    """The attribute ``name`` of the first class after ``cls`` in its MRO that has it."""
-    for klass in cls.__mro__[1:]:
-        if name in vars(klass):
-            return vars(klass)[name]
-    raise AttributeError(name)
-
-
-def _call_inherited(cls: type, name: str) -> Callable[..., Any]:
-    """Call ``name`` as inherited by ``cls``, looked up at each call.
-
-    A wrapper of an inherited method calls the base class's attribute as it is
-    when called, so a later change of the base's method (a test's patch) is seen,
-    as without the wrapper.
+    One per job. An operation that marks the unmarked job sets ``operation``
+    (a new ``episode``) and clears it when it completes. The job's nodes and slots
+    hold the mark itself, not only a weak reference to the job, so they keep
+    refusing once the job is gone; a slot an operation released holds the mark
+    and that operation's episode, and refuses while that episode's mark stands
+    (ITL-2210). The mark answers the refusals itself then
+    (``MarkableJobProtocol``): no operation of a job that is gone is in progress.
     """
 
-    def call(self: Any, /, *args: Any, **kwargs: Any) -> Any:
-        return _inherited(cls, name).__get__(self, type(self))(*args, **kwargs)
+    __slots__ = ("episode", "job_name", "operation")
 
-    return call
+    def __init__(self, job_name: object) -> None:
+        """Make the unmarked mark of the job named ``job_name``.
+
+        Args:
+            job_name: The name of the job, as a refusal names it.
+        """
+        self.job_name: object = job_name
+        self.operation: str | None = None
+        self.episode = 0
+
+    def stands(self, episode: int | None = None) -> bool:
+        """Whether the job is marked, by the operation of ``episode`` when given.
+
+        Args:
+            episode: An ``episode`` read while an operation ran, or ``None`` for any.
+
+        Returns:
+            Whether the mark stands (for that operation).
+        """
+        return self.operation is not None and episode in (None, self.episode)
+
+    def _refuse_if_interrupted(self, action: str) -> None:
+        """Refuse ``action`` while the mark stands.
+
+        Args:
+            action: What is refused, as the message says it ("compile", "run").
+
+        Raises:
+            RuntimeError: If the mark stands, naming the interrupted operation.
+        """
+        if self.operation is None:
+            return
+        raise RuntimeError(
+            f"Cannot {action} job {self.job_name!r}: it was interrupted while "
+            f"{self.operation}, so its graph, bindings or databases may be partly "
+            "changed. Rebuild it (PipelineJob.load(...) or run the script again); "
+            "stored results are unaffected."
+        )
+
+    def _refuse_use_if_interrupted(self, action: str) -> None:
+        """As ``_refuse_if_interrupted``: no operation of the job is in progress.
+
+        Args:
+            action: What is refused, as the message says it ("read a node of").
+
+        Raises:
+            RuntimeError: If the mark stands, naming the interrupted operation,
+                outside ``marked_job_inspection``.
+        """
+        if not inspecting_marked_job():
+            self._refuse_if_interrupted(action)
 
 
-def _get_inherited(cls: type, name: str) -> Callable[[Any], Any]:
-    """Read the property ``name`` as inherited by ``cls``, looked up at each read."""
+class JobMarkCheck:
+    """The check a public member of a stream, source slot or node asks first.
 
-    def get(self: Any) -> Any:
-        return _inherited(cls, name).__get__(self, type(self))
-
-    return get
-
-
-def _set_inherited(cls: type, name: str) -> Callable[[Any, Any], None]:
-    """Assign the property ``name`` as inherited by ``cls``, looked up at each call."""
-
-    def set_(self: Any, value: Any) -> None:
-        _inherited(cls, name).__set__(self, value)
-
-    return set_
-
-
-def _guard_code() -> Any:
-    """The code object every guard wrapper shares."""
-    return _guarded(lambda self: None, "", lambda node, action: None).__code__  # pyright: ignore[reportFunctionMemberAccess]  # the wrapper is a function
-
-
-_GUARD_CODE = _guard_code()
-
-
-def caller_frame(depth: int) -> FrameType:
-    """``sys._getframe(depth)`` as the calling function sees it, past guard wrappers.
-
-    A method that takes its caller's frame (to show a warning at the user's line)
-    is called through its guard wrapper; the wrappers between are skipped. The
-    frame is taken with ``sys._getframe``, so an audit hook sees the frame
-    returned, as for a direct call.
-
-    Args:
-        depth: The depth the caller would pass to ``sys._getframe``.
-
-    Returns:
-        That frame, counting no guard wrapper.
-
-    Raises:
-        ValueError: If the stack is not that deep.
+    Outside a job there is nothing to refuse; a job node base overrides it
+    (``core.nodes.marked_job_refusal.RefusesWhenJobMarked``).
     """
-    frame: FrameType | None = sys._getframe(1)  # pyright: ignore[reportPrivateUsage]  # the calling function, as the warnings module does
-    level = counted = 0
-    while counted < depth:
-        frame = frame.f_back if frame is not None else None
-        if frame is None:
-            raise ValueError("call stack is not deep enough")
-        level += 1
-        if frame.f_code is not _GUARD_CODE:
-            counted += 1
-    return sys._getframe(level + 1)  # pyright: ignore[reportPrivateUsage]  # the frame found, taken as a direct call would
 
+    def _refuse_if_job_marked(self, action: str) -> None:
+        """Refuse ``action`` when this belongs to a job an interruption marked.
 
-def refuse_public_members(
-    cls: type,
-    *,
-    inspection: frozenset[str],
-    action_of: Callable[[str], str],
-    setter_action_of: Callable[[str], str],
-    guard: Callable[[Any, str], None],
-) -> None:
-    """Make every public method and property setter of ``cls`` ask ``guard`` first.
-
-    Inherited members are wrapped on ``cls`` itself, so a base class shared with
-    streams outside any job is unchanged; such a wrapper calls the base's member
-    as it is when called. A member already wrapped (inherited from a guarded
-    class) is left as it is. A property getter reads an attribute and is not
-    guarded; its setter is. A class or static method uses no instance, so it
-    reaches no job and is not wrapped.
-
-    Args:
-        cls: The class to guard.
-        inspection: The public members that read no data and change nothing,
-            left unwrapped.
-        action_of: The action a refused method's message names, by method name.
-        setter_action_of: The action a refused property setter's message names,
-            by property name.
-        guard: Called with the instance and the action before the member runs;
-            raises to refuse.
-
-    Raises:
-        TypeError: If a public callable member is neither a function, a property,
-            a class or static method nor listed in ``inspection``: it must be
-            classified.
-    """
-    for name in dir(cls):
-        if name.startswith("_") or name in inspection:
-            continue
-        member = inspect.getattr_static(cls, name)
-        own = name in vars(cls)
-        if isinstance(member, (type, classmethod, staticmethod)):
-            # A class held as data (a job's node classes), or a class or static
-            # method, which does not use an instance and so reaches no job.
-            continue
-        if isinstance(member, property):
-            if member.fset is None or is_guarded(member.fset):
-                continue
-            setter = _guarded(
-                member.fset,
-                setter_action_of(name),
-                guard,
-                None if own else _set_inherited(cls, name),
-            )
-            getter = member.fget if own else _get_inherited(cls, name)
-            setattr(cls, name, property(getter, setter, member.fdel, member.__doc__))
-        elif inspect.isfunction(member):
-            if not is_guarded(member):
-                call = None if own else _call_inherited(cls, name)
-                setattr(cls, name, _guarded(member, action_of(name), guard, call))
-        elif callable(member) or hasattr(type(member), "__get__"):
-            raise TypeError(
-                f"{cls.__name__}.{name} is neither a method nor a property: list it "
-                "among the class's inspection members, or make it one (ITL-2210)."
-            )
+        Args:
+            action: What is refused, as the message says it ("read a node of").
+        """

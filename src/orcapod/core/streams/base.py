@@ -943,6 +943,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         Returns:
             The joined stream.
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.core.operators import Join
 
         if not other_streams:
@@ -975,6 +976,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         Returns:
             The rejoined stream.
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.core.operators import Rejoin
 
         return Rejoin()(self, *other_streams, label=label)
@@ -989,6 +991,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         Performs a semi-join with another stream, returning a new stream that contains
         only the data from this stream that have matching tags in the other stream.
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.core.operators import SemiJoin
 
         return SemiJoin()(self, other_stream, label=label)
@@ -1033,6 +1036,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
             InputValidationError: When a ``strict`` name is not a tag column, or a
                 new name collides with an existing column.
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.core.operators import MapTags
 
         return MapTags(
@@ -1081,6 +1085,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
                 new name collides with an existing column, or no data column
                 would remain.
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.core.operators import MapData
 
         return MapData(_rename_map(name_map, renames), drop_unmapped, strict=strict)(
@@ -1128,6 +1133,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
             InputValidationError: When a ``strict`` name is missing, a new name
                 collides with another column, or no data column would remain.
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.core.operators import MapColumns
 
         return MapColumns(_rename_map(name_map, renames), drop_unmapped, strict=strict)(
@@ -1145,6 +1151,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         Batch the stream into fixed-size chunks of ``batch_size`` rows.
         Drop any final incomplete batch when ``drop_partial_batch`` is true.
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.core.operators import Batch
 
         return Batch(batch_size=batch_size, drop_partial_batch=drop_partial_batch)(
@@ -1173,6 +1180,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         Returns:
             A stream with the selected columns expanded by one list layer.
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.core.operators import Explode
 
         names = _column_names(columns) if columns else ()
@@ -1205,6 +1213,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         Returns:
             A stream with one row per distinct group-key tuple.
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.core.operators import GroupBy
 
         return GroupBy(by=_column_names(by), member_order=member_order)(
@@ -1218,6 +1227,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         label: str | None = None,
         **constraints: Any,
     ) -> StreamBase:
+        self._refuse_if_job_marked("read a node of")
         from orcapod.core.operators import PolarsFilter
 
         total_constraints = dict(constraint_map) if constraint_map is not None else {}
@@ -1262,6 +1272,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
             InputValidationError: If a column is missing or a value does not fit
                 its column.
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.core.operators import Filter
 
         return Filter(Condition.of(*conditions, **columns))(self, label=label)
@@ -1281,6 +1292,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         Returns:
             An ``Explanation``: plain data, with ``text()`` (also its ``str``).
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.core.streams.explain import explain
 
         return explain(self)
@@ -1306,6 +1318,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         Returns:
             A stream over the surviving rows, in input order.
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.core.operators import DropNulls
 
         names = _column_names(columns) if columns else None
@@ -1338,6 +1351,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
             InputValidationError: When a name is reserved, is not a data column of
                 this stream, is already a tag, or has a type that cannot be a tag.
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.core.operators import TagBy
 
         if len(columns) == 1 and not isinstance(columns[0], str):
@@ -1382,6 +1396,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
             InputValidationError: When a name is reserved, or already a tag or
                 data column of this stream.
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.core.operators import AddTags
 
         if tags is not None and values:
@@ -1402,6 +1417,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         Pass the names as positional strings or one collection. With
         ``strict=False``, unknown tag column names are ignored.
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.core.operators import SelectTagColumns
 
         return SelectTagColumns(_column_names(tag_columns), strict=strict)(
@@ -1419,6 +1435,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         Pass the names as positional strings or one collection. With
         ``strict=False``, unknown data column names are ignored.
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.core.operators import SelectDataColumns
 
         return SelectDataColumns(_column_names(data_columns), strict=strict)(
@@ -1436,6 +1453,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         Pass the names as positional strings or one collection. With
         ``strict=False``, unknown tag column names are ignored.
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.core.operators import DropTagColumns
 
         return DropTagColumns(_column_names(tag_columns), strict=strict)(
@@ -1453,6 +1471,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         Pass the names as positional strings or one collection. With
         ``strict=False``, unknown data column names are ignored.
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.core.operators import DropDataColumns
 
         return DropDataColumns(_column_names(data_columns), strict=strict)(
@@ -1489,6 +1508,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
             InputValidationError: When a ``strict`` name is missing, or when no
                 data column would remain.
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.core.operators import DropColumns
 
         return DropColumns(_column_names(columns), strict=strict)(self, label=label)
@@ -1524,6 +1544,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
             InputValidationError: When a ``strict`` name is missing, or when no
                 data column is named.
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.core.operators import SelectColumns
 
         return SelectColumns(_column_names(columns), strict=strict)(self, label=label)
@@ -1553,6 +1574,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         Returns:
             A new stream with the projected column.
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.core.operators import Pick
 
         return Pick(column, key, out=out, fail_on_miss=fail_on_miss)(self, label=label)
@@ -1582,6 +1604,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         Returns:
             A new stream with the projected column.
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.core.operators import Index
 
         return Index(column, i, out=out, fail_on_miss=fail_on_miss)(self, label=label)
@@ -1691,6 +1714,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         Returns:
             The input channel.
         """
+        self._refuse_if_job_marked("read a node of")
         require_current_outputs(self)
         return InputChannel(self, CompleteStreamFeed(self))
 
@@ -1703,6 +1727,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         Subclasses override this to provide true async streaming behaviour
         (e.g. ``PollingSource``).
         """
+        self._refuse_if_job_marked("read a node of")
         for item in self.iter_data():
             yield item
 
@@ -1723,6 +1748,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         """
         Convert the entire stream to a Polars DataFrame.
         """
+        self._refuse_if_job_marked("read a node of")
         return pl.DataFrame(
             self.as_table(
                 columns=columns,
@@ -1739,6 +1765,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         """
         Convert the entire stream to a Polars DataFrame.
         """
+        self._refuse_if_job_marked("read a node of")
         return self.as_polars_df(
             columns=columns,
             all_info=all_info,
@@ -1753,6 +1780,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         """
         Convert the entire stream to a Polars LazyFrame.
         """
+        self._refuse_if_job_marked("read a node of")
         df = self.as_polars_df(
             columns=columns,
             all_info=all_info,
@@ -1766,6 +1794,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         index_by_tags: bool = False,
         all_info: bool = False,
     ) -> "pd.DataFrame":
+        self._refuse_if_job_marked("read a node of")
         df = self.as_polars_df(
             columns=columns,
             all_info=all_info,
@@ -1786,6 +1815,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         the concrete stream implementation, iterating may trigger computation or
         upstream work, or it may simply materialize already-computed results.
         """
+        self._refuse_if_job_marked("read a node of")
         return [e for e in self.iter_data()]
 
     # The origin a ``run()`` view gives its rows: computed by this stream.

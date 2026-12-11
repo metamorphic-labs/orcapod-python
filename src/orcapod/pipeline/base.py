@@ -13,6 +13,7 @@ from itertools import chain
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast
 from weakref import ReferenceType, ref
 
+from orcapod.utils.marked_job_guard import marked_job_inspection
 from orcapod.core.base import ContentIdentifiableBase
 from orcapod.core.identity_chains import graph_hash
 from orcapod.core.nodes.function_node import FunctionNodeBase
@@ -312,6 +313,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             UnstorableColumnError: If ``database`` cannot store a function node's
                 result table (ITL-1162); no node is changed.
         """
+        self._refuse_use_if_interrupted("change the databases of")
         if database is not None:
             # Every function node is checked before any changes, so a database that
             # cannot store a result table leaves every node as it was (ITL-1162).
@@ -385,6 +387,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             input_stream: The upstream stream.
             label: Optional display label for the resulting compiled node.
         """
+        self._refuse_use_if_interrupted("record a step into")
         self._record_invocation(
             FunctionInvocation(pod=pod, input_streams=(input_stream,), label=label)
         )
@@ -402,6 +405,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             upstreams: Upstream streams for this operator.
             label: Optional display label for the resulting compiled node.
         """
+        self._refuse_use_if_interrupted("record a step into")
         self._record_invocation(
             OperatorInvocation(pod=pod, input_streams=tuple(upstreams), label=label)
         )
@@ -419,6 +423,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             input_stream: The upstream stream.
             label: Optional display label for the resulting compiled node.
         """
+        self._refuse_use_if_interrupted("record a step into")
         self._record_invocation(
             SideEffectInvocation(pod=pod, input_streams=(input_stream,), label=label)
         )
@@ -912,15 +917,16 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             RuntimeError: If the pipeline has not been compiled yet.
             ValueError: If ``highlight`` names a node the pipeline does not have.
         """
-        from orcapod.pipeline.diagram import PipelineDiagram
+        with marked_job_inspection():
+            from orcapod.pipeline.diagram import PipelineDiagram
 
-        return PipelineDiagram(
-            self,
-            direction=direction,
-            collapse=collapse,
-            max_nodes=max_nodes,
-            highlight=highlight,
-        )
+            return PipelineDiagram(
+                self,
+                direction=direction,
+                collapse=collapse,
+                max_nodes=max_nodes,
+                highlight=highlight,
+            )
 
     def _repr_mimebundle_(
         self,
@@ -1280,6 +1286,16 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
     def _refuse_if_interrupted(self, action: str) -> None:
         """Refuse ``action`` on an interrupted pipeline; a pipeline is never marked.
+
+        Args:
+            action: What is refused, as the message says it.
+        """
+
+    def _refuse_use_if_interrupted(self, action: str) -> None:
+        """Refuse a use of an interrupted pipeline; a pipeline is never marked.
+
+        Every public method that reads or changes a pipeline calls it first
+        (``PipelineJob`` overrides it, ITL-2210).
 
         Args:
             action: What is refused, as the message says it.

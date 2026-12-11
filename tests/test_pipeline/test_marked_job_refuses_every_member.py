@@ -2,33 +2,42 @@
 
 Review of 4c3ab8f (#756): each round found another public entry point of a job
 node that a marked job still served (``execute``, ``attach_databases`` of a
-side-effect node, ``get_all_records``, ``set_ephemeral_database``). The check is
-now applied to each job node base as a whole (``RefusesWhenJobMarked``) and to
-``PipelineJob``: every public method and property setter refuses on a marked
-job, except a short list of inspection members that read no data and change
-nothing. The tests below enumerate the members from the classes, so a public
-member added later is checked without being named here.
+side-effect node, ``get_all_records``, ``set_ephemeral_database``). Every public
+method and property setter of each job node class and of ``PipelineJob`` now
+calls the job's check as its first statement (in an ``async def`` or a
+generator, the first statement of its body), except a short list of inspection
+members that read no data and change nothing. The tests below enumerate the
+members from the classes and call each on a marked job, so a public member added
+later without the check fails them.
 
 The same review found three gaps in the mark itself, also tested here: a slot a
 stopped compile released read freely, another thread shared the exemption of the
 operation in progress, and an outer operation still used the nodes (or cleared
-the mark) after a nested block was interrupted.
+the mark) after a nested block was interrupted. The review of cbb61d4 found that
+wrapping the members automatically changed what they are (coroutine and
+generator functions, method resolution, error timing) and missed a coroutine
+created before the mark; those findings are tested at the end.
 """
 
 from __future__ import annotations
 
 import asyncio
 import functools
+import gc
 import inspect
 import re
 import sys
 import threading
+import weakref
+from abc import ABC
 from collections.abc import Iterator
+from datetime import datetime, timezone
 from pathlib import Path
 from types import FrameType
 from typing import Any
 
 import pytest
+from typing_extensions import override
 
 import orcapod.pipeline.loaded_side_effects  # noqa: F401  # registers LoadedSideEffectJobNode for the class walk
 from orcapod import PipelineJob
@@ -36,18 +45,17 @@ from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.marked_job_refusal import (
     JOB_NODE_INSPECTION,
     RefusesWhenJobMarked,
-    job_node_action,
-    job_node_setter_action,
 )
 from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.nodes.source_node import SourceJobNode
+from orcapod.core.nodes.staleness import RunHoldingNode
 from orcapod.core.operators import SelectDataColumns
 from orcapod.databases import InMemoryArrowDatabase
+from orcapod.errors import UnboundSourceError
 from orcapod.pipeline.job import PIPELINE_JOB_INSPECTION
 from orcapod.side_effects import SideEffectJobNode, SideEffectPod, tap_pod
 from orcapod.sources import CSVSource
 from orcapod.types import NodeConfig
-from orcapod.utils.marked_job_guard import is_guarded
 from tests.test_pipeline.interrupted_jobs import marked, refused
 from tests.test_pipeline.test_interruption_marks_first import (
     EXTENSION_LINES,
@@ -128,14 +136,81 @@ def _public_members(cls: type) -> Iterator[tuple[str, Any]]:
 
 
 def _job_node_classes() -> list[type]:
-    """Every class guarded by ``RefusesWhenJobMarked``, found from the class."""
+    """Every library job node class, found from ``RefusesWhenJobMarked``."""
     found: list[type] = []
     pending = list(RefusesWhenJobMarked.__subclasses__())
     while pending:
         cls = pending.pop()
-        found.append(cls)
+        # ``RunHoldingNode`` is the mixin of the run-holding node classes, not one.
+        if cls.__module__.startswith("orcapod.") and cls is not RunHoldingNode:
+            found.append(cls)
         pending.extend(cls.__subclasses__())
     return found
+
+
+# What a refused job node member's message names: these run or execute the node,
+# these change it, and every other one reads it.
+_RUNS = {"async_execute", "async_execute_batches", "execute", "execute_data", "run"}
+_CHANGES = {
+    "add_pipeline_record",
+    "attach_databases",
+    "clear_cache",
+    "set_ephemeral_database",
+}
+
+
+def _node_action(name: str) -> str:
+    """The action a refused job node method names."""
+    return "run" if name in _RUNS else CHANGE if name in _CHANGES else READ
+
+
+def _setter_action(name: str) -> str:
+    """The action a refused job node property setter names."""
+    return "change a slot binding of" if name == "bound_source" else CHANGE
+
+
+async def _first(rows: Any) -> Any:
+    """The first item of an async iterator."""
+    return await anext(rows)
+
+
+def _started(result: Any) -> Any:
+    """Start the work ``result`` stands for: await it, or take its first item."""
+    if inspect.iscoroutine(result):
+        return asyncio.run(result)
+    if inspect.isasyncgen(result):
+        return asyncio.run(_first(result))
+    if inspect.isgenerator(result):
+        return next(result)
+    return result
+
+
+def _called(method: Any) -> Any:
+    """Call ``method`` with ``None`` for each required argument and start it.
+
+    The check is a member's first statement, so it refuses before an argument
+    is read.
+    """
+    args: list[None] = []
+    kwargs: dict[str, None] = {}
+    for parameter in inspect.signature(method).parameters.values():
+        if parameter.default is not inspect.Parameter.empty or parameter.kind in (
+            inspect.Parameter.VAR_POSITIONAL,
+            inspect.Parameter.VAR_KEYWORD,
+        ):
+            continue
+        if parameter.kind is inspect.Parameter.KEYWORD_ONLY:
+            kwargs[parameter.name] = None
+        else:
+            args.append(None)
+    return _started(method(*args, **kwargs))
+
+
+def _loaded_job_of_every_kind(tmp_path: Path) -> PipelineJob:
+    """``_job_of_every_kind`` saved and loaded: its side-effect node is a loaded one."""
+    path = tmp_path / "every_kind.json"
+    _job_of_every_kind(InMemoryArrowDatabase()).save(path)
+    return PipelineJob.load(path, InMemoryArrowDatabase())
 
 
 # ----------------------------------------------------------------------------
@@ -177,119 +252,57 @@ def test_the_inspection_lists_are_the_decided_ones() -> None:
     }
 
 
-def test_every_job_node_class_guards_every_member_outside_the_inspection_list() -> None:
-    """Each job node class, found from the mixin, guards each public member.
+def test_every_public_member_of_every_job_node_class_refuses_on_a_marked_job(
+    tmp_path: Path,
+) -> None:
+    """Each library job node class, found from its base, refuses every member.
 
-    A public method or property setter not listed as inspection asks the guard
-    first; a class or static method is in the inspection list (it does not use
-    the node).
+    Every public method outside the inspection list is called (with ``None``
+    for each required argument, then awaited or advanced), and every property
+    setter assigned, on a node of each class in a marked job: each refuses,
+    naming the interrupted bind, before it reads its arguments. A public member
+    added without the check fails here. Nothing is computed, delivered or
+    written.
     """
+    database = InMemoryArrowDatabase()
+    live = _job_of_every_kind(database)
+    loaded = _loaded_job_of_every_kind(tmp_path)
+    nodes: dict[type, tuple[PipelineJob, Any]] = {}
+    for job in (live, loaded):
+        for node in job.nodes.values():
+            nodes.setdefault(type(node), (job, node))
     classes = _job_node_classes()
-    names = {cls.__name__ for cls in classes}
-    assert {
+    assert {cls.__name__ for cls in classes} >= {
         "SourceJobNode",
         "FunctionJobNode",
         "OperatorJobNode",
         "SideEffectJobNode",
         "LoadedSideEffectJobNode",
-    } <= names
+    }
+    assert set(classes) <= set(nodes), "a job node class has no node to call"
+    _interrupt_a_bind(live)
+    _interrupt_a_bind(loaded)
+    tables = database.list_table_paths()
+    checked = 0
     for cls in classes:
+        job, node = nodes[cls]
         for name, member in _public_members(cls):
             if name in JOB_NODE_INSPECTION:
                 continue
             where = f"{cls.__name__}.{name}"
             if isinstance(member, property):
-                assert member.fset is None or is_guarded(member.fset), where
-            else:
-                assert inspect.isfunction(member), where
-                assert is_guarded(member), where
-
-
-def test_a_new_public_method_of_a_job_node_is_guarded() -> None:
-    """A subclass's new method refuses with the rest; an unclassified one fails.
-
-    A new public method needs no listing to be refused. A public member the
-    guard cannot wrap (a cached property here) must be classified when the class
-    is made. A class method uses no instance and is left as it is.
-    """
-
-    class WithANewMethod(FunctionJobNode):
-        def new_method(self) -> int:
-            return 1
-
-        @classmethod
-        def new_constructor(cls) -> int:
-            return 2
-
-    assert is_guarded(WithANewMethod.new_method)
-    assert WithANewMethod.new_constructor() == 2
-
-    with pytest.raises(TypeError, match="new_value is neither a method"):
-
-        class WithAnUnclassifiedMember(FunctionJobNode):
-            @functools.cached_property
-            def new_value(self) -> int:
-                return 3
-
-
-def test_a_guarded_inherited_method_calls_the_base_method_as_patched(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The wrapper of an inherited method calls the base's method when called.
-
-    A change of the base class's method after the job node class was made (a
-    test's patch) is seen through the job node, as without the guard.
-    """
-    from orcapod.core.nodes.source_node import SourceNodeBase
-
-    job = _compiled_job(InMemoryArrowDatabase())
-    slot = job.nodes["input"]
-    original = SourceNodeBase.execute
-    seen: list[str] = []
-
-    def execute(self: Any, **kwargs: Any) -> Any:
-        seen.append(self.label)
-        return original(self, **kwargs)
-
-    monkeypatch.setattr(SourceNodeBase, "execute", execute)
-    slot.execute()
-    assert seen == [slot.label]
-
-
-def test_every_public_member_of_every_node_of_a_marked_job_refuses() -> None:
-    """Each node kind of a marked job refuses every guarded member when called.
-
-    Every public method outside the inspection list is called, and every
-    property setter assigned, on a slot, a function, an operator and a
-    side-effect node of a marked job: each refuses, naming the interrupted bind,
-    before it reads its arguments. Nothing is computed, delivered or written.
-    """
-    database = InMemoryArrowDatabase()
-    job = _job_of_every_kind(database)
-    _interrupt_a_bind(job)
-    tables = database.list_table_paths()
-    kinds = {
-        type(node)
-        for node in job.nodes.values()
-        if isinstance(node, RefusesWhenJobMarked)
-    }
-    assert kinds == {SourceJobNode, FunctionJobNode, OperatorJobNode, SideEffectJobNode}
-    checked = 0
-    for label, node in job.nodes.items():
-        for name, member in _public_members(type(node)):
-            if name in JOB_NODE_INSPECTION:
-                continue
-            where = f"{label}.{name}"
-            if isinstance(member, property):
                 if member.fset is None:
                     continue
-                action = job_node_setter_action(name)
-                with pytest.raises(RuntimeError, match=refused(action, BIND)):
+                with pytest.raises(
+                    RuntimeError, match=refused(_setter_action(name), BIND)
+                ):
                     setattr(node, name, None)
             else:
-                action = job_node_action(name)
-                with pytest.raises(RuntimeError, match=refused(action, BIND)):
-                    getattr(node, name)()
+                assert inspect.isfunction(member), where
+                with pytest.raises(
+                    RuntimeError, match=refused(_node_action(name), BIND)
+                ):
+                    _called(getattr(node, name))
             checked += 1
             assert marked(job), where
     assert checked > 150
@@ -309,7 +322,7 @@ def test_every_public_method_of_a_marked_job_refuses() -> None:
             continue
         assert inspect.isfunction(member), name
         with pytest.raises(RuntimeError, match=ANY_REFUSAL_OF_THE_BIND):
-            getattr(job, name)()
+            _called(getattr(job, name))
         checked += 1
     assert checked >= 14
     assert marked(job)
@@ -674,3 +687,436 @@ async def _first_row(stream: Any) -> Any:
     async for row in stream.async_iter_data():
         return row
     return None
+
+
+# ----------------------------------------------------------------------------
+# Review of cbb61d4: the check is each member's own first statement
+# ----------------------------------------------------------------------------
+
+
+def test_a_side_effect_coroutine_created_before_the_mark_refuses_when_awaited() -> None:
+    """A tap's ``async_execute`` coroutine made before the mark delivers nothing.
+
+    Review of cbb61d4, finding 1: the wrapper checked when it returned the
+    coroutine, so one created before an interrupted bind delivered ``[5, 7, 9]``,
+    sent three rows and created an invocation log table when awaited. The check
+    is the first statement of the coroutine's body, so it runs when awaited.
+    """
+    from orcapod.channels import Channel
+
+    database = InMemoryArrowDatabase()
+    job = PipelineJob("pending_tap", database, auto_compile=False)
+    source = _slot_source("input", [1, 2, 3])
+    with job:
+        _tap().process(source, label="tap")
+    job.compile()
+    sink = job.nodes["tap"]
+    inputs: Channel[Any] = Channel(buffer_size=16)
+    outputs: Channel[Any] = Channel(buffer_size=16)
+    pending = sink.async_execute([inputs.reader], outputs.writer)
+    _interrupt_a_bind(job)
+    tables = database.list_table_paths()
+
+    async def deliver() -> list[Any]:
+        for row in _slot_source("independent", [1, 2, 3]).iter_data():
+            await inputs.writer.send(row)
+        await inputs.writer.close()
+        with pytest.raises(RuntimeError, match=refused("run", BIND)):
+            await pending
+        await outputs.writer.close()
+        return await outputs.reader.collect()
+
+    assert asyncio.run(deliver()) == []
+    assert DELIVERED == []
+    assert database.list_table_paths() == tables
+
+
+def test_coroutine_and_generator_members_keep_what_they_are() -> None:
+    """``async def`` and generator members are still recognized as such.
+
+    Review of cbb61d4, finding 2: the sync wrappers made
+    ``inspect.iscoroutinefunction(job.run_async)`` false on Python 3.11 (no
+    ``inspect.markcoroutinefunction``), and generator and async generator
+    members plain functions on every version. The members are their own
+    functions again.
+    """
+    job = _job_of_every_kind(InMemoryArrowDatabase())
+    assert inspect.iscoroutinefunction(job.run_async)
+    assert inspect.iscoroutinefunction(PipelineJob.run_async)
+    for cls in (FunctionJobNode, OperatorJobNode, SideEffectJobNode, SourceJobNode):
+        assert inspect.iscoroutinefunction(cls.async_execute), cls
+    assert inspect.isgeneratorfunction(FunctionJobNode.iter_data)
+    assert inspect.isgeneratorfunction(SideEffectJobNode.iter_data)
+    assert inspect.isasyncgenfunction(SourceJobNode.async_iter_data)
+    assert inspect.isasyncgenfunction(FunctionJobNode.async_iter_data)
+
+
+def test_a_member_interposed_by_multiple_inheritance_is_the_one_called() -> None:
+    """A job node subclass resolves an inherited member by its own MRO.
+
+    Review of cbb61d4, finding 3: a wrapper copied onto ``SourceJobNode`` looked
+    the member up in ``SourceJobNode``'s MRO, so ``Combined(SourceJobNode,
+    Interposed)`` called ``SourceNodeBase.validate`` instead of
+    ``Interposed.validate``.
+    """
+    from orcapod.core.nodes.source_node import SourceNodeBase
+
+    seen: list[str] = []
+
+    class Interposed(SourceNodeBase, ABC):
+        @override
+        def validate(self, source: Any) -> None:
+            seen.append("interposed")
+
+    class Combined(SourceJobNode, Interposed):  # pyright: ignore[reportIncompatibleMethodOverride, reportUnsafeMultipleInheritance]  # the arrangement under test
+        pass
+
+    source = _slot_source("input", [1, 2, 3])
+    Combined.from_stream(source).validate(source)
+    assert seen == ["interposed"]
+
+
+def test_a_subclass_override_that_calls_its_base_refuses_with_it() -> None:
+    """An override made with ``functools.wraps`` reaches the base's check.
+
+    Review of cbb61d4, finding 4: the wrapper's marker, copied by
+    ``functools.wraps``, made an override look already checked and skip the
+    check. There is no marker now: an override that calls its base refuses
+    there. A user subclass adding its own public methods calls the check in
+    them itself (``RefusesWhenJobMarked``).
+    """
+
+    class WrappedRun(FunctionJobNode):
+        @functools.wraps(FunctionJobNode.run)
+        def run(self, *, load_only: bool = False) -> Any:  # pyright: ignore[reportIncompatibleMethodOverride]  # the wrapped override under test
+            return super().run(load_only=load_only)
+
+    job = PipelineJob("wrapped", InMemoryArrowDatabase(), auto_compile=False)
+    with job:
+        counted_total.pod(_slot_source("input", [1, 2, 3]), label="total")
+    job.compile()
+    node = job.nodes["total"]
+    node.__class__ = WrappedRun  # the job's own node, with the user's override
+    _interrupt_a_bind(job)
+    with pytest.raises(RuntimeError, match=refused("run", BIND)):
+        node.run()
+    assert CALLS == []
+
+
+def test_a_subclass_may_add_a_cached_property_or_a_partial_method() -> None:
+    """Defining a job node subclass runs no check of its members.
+
+    Review of cbb61d4, finding 6: a public ``cached_property`` or
+    ``partialmethod`` of a user subclass raised ``TypeError`` when the class was
+    defined.
+    """
+
+    class WithExtras(FunctionJobNode):
+        @functools.cached_property
+        def extra(self) -> int:
+            return 3
+
+        def _scaled(self, factor: int) -> int:
+            return factor
+
+        doubled = functools.partialmethod(_scaled, 2)
+
+    assert isinstance(WithExtras.__dict__["extra"], functools.cached_property)
+
+
+def _cleanup_lines() -> list[int]:
+    """The lines ``_marked_block`` runs after its body completed."""
+    source, start = inspect.getsourcelines(PipelineJob._marked_block.__wrapped__)  # pyright: ignore[reportPrivateUsage, reportFunctionMemberAccess]  # the helper under test
+    after = max(i for i, text in enumerate(source) if text.strip() == "raise")
+    return [
+        start + i
+        for i, text in enumerate(source)
+        if i > after and text.strip() and not text.strip().startswith(("#", "else:"))
+    ]
+
+
+def _stopping_block_cleanup(operation: str, line: int) -> Any:
+    """A trace raising ``KeyboardInterrupt`` at ``line`` of ``operation``'s block."""
+    mark_file, mark_function = MARK
+    stops: list[int] = []
+
+    def trace(frame: FrameType, event: str, arg: Any) -> Any:
+        code = frame.f_code
+        if (Path(code.co_filename).name, code.co_name) != (mark_file, mark_function):
+            return None
+        if (
+            event == "line"
+            and frame.f_locals.get("operation") == operation
+            and frame.f_lineno == line
+            and not stops
+        ):
+            stops.append(line)
+            raise KeyboardInterrupt
+        return trace
+
+    return trace, stops
+
+
+def test_a_stop_at_any_cleanup_line_of_an_inner_block_keeps_the_mark() -> None:
+    """An inner block stopped in its cleanup leaves the job marked for good.
+
+    Review of cbb61d4, finding 5: a stop after the inner block's decrement, caught
+    by the outer operation, let the outer completion clear the mark. The count of
+    a block is now dropped by its last statement, so a stop at any cleanup line
+    leaves it counted.
+    """
+    stopped = 0
+    for line in _cleanup_lines():
+        job = _compiled_job(InMemoryArrowDatabase())
+        slot = job.nodes["input"]
+        trace, stops = _stopping_block_cleanup("inner", line)
+        with job._mark_interrupted("outer"):  # pyright: ignore[reportPrivateUsage]  # the helper under test
+            previous = sys.gettrace()
+            sys.settrace(trace)
+            try:
+                with job._mark_interrupted("inner"):  # pyright: ignore[reportPrivateUsage]
+                    pass
+            except KeyboardInterrupt:
+                pass
+            finally:
+                sys.settrace(previous)
+        if not stops:
+            continue  # a line of the outermost block's cleanup only
+        stopped += 1
+        assert marked(job), line
+        with pytest.raises(RuntimeError, match=refused(READ)):
+            slot.as_table()
+    assert stopped >= 2
+
+
+def test_a_stop_at_any_cleanup_line_of_the_outermost_block_keeps_the_mark() -> None:
+    """The outermost block clears the mark by its last statement only."""
+    stopped = 0
+    for line in _cleanup_lines():
+        job = _compiled_job(InMemoryArrowDatabase())
+        trace, stops = _stopping_block_cleanup("only", line)
+        previous = sys.gettrace()
+        sys.settrace(trace)
+        try:
+            with job._mark_interrupted("only"):  # pyright: ignore[reportPrivateUsage]  # the helper under test
+                pass
+        except KeyboardInterrupt:
+            pass
+        finally:
+            sys.settrace(previous)
+        if not stops:
+            continue  # a line of an inner block's cleanup only
+        stopped += 1
+        assert marked(job), line
+    assert stopped >= 2
+
+
+def test_lazy_members_refuse_when_they_start() -> None:
+    """A generator or async generator member refuses when advanced, as before.
+
+    Review of cbb61d4, finding 6: the wrappers made a function node's
+    ``iter_data`` and a slot's ``async_iter_data`` raise when called. Their check
+    is the first statement of their body, so the call returns the iterator and
+    the first advance refuses.
+    """
+    job = _job_of_every_kind(InMemoryArrowDatabase())
+    _interrupt_a_bind(job)
+    rows = job.nodes["total"].iter_data()
+    with pytest.raises(RuntimeError, match=refused(READ, BIND)):
+        next(rows)
+    slot_rows = job.nodes["input"].async_iter_data()
+    with pytest.raises(RuntimeError, match=refused(READ, BIND)):
+        asyncio.run(_first(slot_rows))
+    assert CALLS == []
+
+
+def test_a_slot_iterator_taken_before_the_mark_refuses_its_first_row() -> None:
+    """A slot's sync iterator taken before an interruption reads nothing after it.
+
+    Review of cbb61d4, finding 6: its first advance after the mark returned
+    ``[1, 2, 3]``. The slot's row generator checks the job when it starts.
+    """
+    job = _job_of_every_kind(InMemoryArrowDatabase())
+    rows = job.nodes["input"].iter_data()
+    _interrupt_a_bind(job)
+    with pytest.raises(RuntimeError, match=refused(READ, BIND)):
+        next(rows)
+
+
+_frames_taken: list[FrameType] | None = None
+
+
+def _record_frames_taken(event: str, args: tuple[Any, ...]) -> None:
+    """Audit hook: record each frame ``sys._getframe`` returns, while asked to."""
+    if event == "sys._getframe" and _frames_taken is not None:
+        _frames_taken.append(args[0])
+
+
+def test_runs_take_only_their_callers_frame() -> None:
+    """A run asks ``sys._getframe`` for its caller's frame only.
+
+    Review of cbb61d4, finding 7: attribution past the guard wrapper took an
+    intermediate frame first (``_warn_run_completion``), an extra audit event a
+    hook could deny. With no wrapper, each run takes its caller's frame once.
+    """
+    global _frames_taken
+    job = _job_of_every_kind(InMemoryArrowDatabase())
+    # An audit hook is permanent; this one records only while the list is set.
+    sys.addaudithook(_record_frames_taken)
+    _frames_taken = taken = []
+    try:
+        here = sys._getframe()  # pyright: ignore[reportPrivateUsage]  # the caller a run takes
+        job.run()
+        job.nodes["total"].run()
+    finally:
+        _frames_taken = None
+    library = str(Path(inspect.getfile(PipelineJob)).parents[1])
+    assert here in taken
+    assert [
+        frame.f_code.co_qualname
+        for frame in taken
+        if frame.f_code.co_filename.startswith(library)
+    ] == []
+
+
+def _rows_source(rows: int) -> Any:
+    """A source of ``rows`` rows fitting ``counted_total``."""
+    from orcapod.core.sources import ArrowTableSource
+    import pyarrow as pa
+
+    schema = pa.schema(
+        [pa.field(name, pa.int64(), nullable=False) for name in ("trial", "x", "y")]
+    )
+    table = pa.table(
+        {"trial": list(range(rows)), "x": list(range(rows)), "y": [1] * rows},
+        schema=schema,
+    )
+    return ArrowTableSource(
+        table, tag_columns=["trial"], tag_only_columns=True, source_id="rows"
+    )
+
+
+@pytest.mark.parametrize("run", ["sync", "async"])
+def test_a_run_checks_the_job_a_fixed_number_of_times(
+    run: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The checks a run makes do not grow with its rows.
+
+    Review of cbb61d4: ``compute_instance_id`` was checked once per row of a run.
+    The run uses the unchecked helper; only a caller's own call is checked.
+    """
+    original = PipelineJob._refuse_use_if_interrupted  # pyright: ignore[reportPrivateUsage]  # the check under count
+    counts: list[int] = []
+
+    def counted(self: PipelineJob, action: str) -> None:
+        counts[-1] += 1
+        original(self, action)
+
+    monkeypatch.setattr(PipelineJob, "_refuse_use_if_interrupted", counted)
+    for rows in (3, 30):
+        counts.append(0)
+        job = PipelineJob(f"rows_{rows}", InMemoryArrowDatabase(), auto_compile=False)
+        with job:
+            counted_total.pod(_rows_source(rows), label="total")
+        job.compile()
+        if run == "sync":
+            job.run()
+        else:
+            asyncio.run(job.run_async())
+    assert counts[0] == counts[1]
+    assert len(CALLS) == 33
+
+
+# ----------------------------------------------------------------------------
+# CodeRabbit review of cbb61d4: inspection answers; a retired slot outlives its job
+# ----------------------------------------------------------------------------
+
+
+def _inspected(name: str, member: Any, job: PipelineJob) -> Any:
+    """Use an inspection member: call it with the arguments it needs, or read it."""
+    if not callable(member):
+        return member
+    if name == "updated_since":
+        return member(datetime.now(timezone.utc))
+    if name == "is_runnable":
+        return member("total")
+    if name == "set_active":
+        return member(False)  # the job does not stay the active tracker
+    try:
+        return member()
+    except UnboundSourceError:
+        # A loaded job's in-memory source is not rebuilt: its slot is unbound, and
+        # a slot's content identity is undefined then, marked or not.
+        assert job.nodes["input"].bound_source is None
+        return None
+
+
+@pytest.mark.parametrize("ran", [False, True], ids=["never-run", "run"])
+def test_every_inspection_member_answers_on_a_marked_job(
+    tmp_path: Path, ran: bool
+) -> None:
+    """Each member of the inspection lists still answers on a marked job.
+
+    CodeRabbit on cbb61d4: ``holds_current_run`` and the other run flags, the
+    schemas of a node over a slot and ``PipelineJob.diagram`` reached the live
+    binding walk, which refused on a marked job, so the inspection lists were
+    not usable; ``diagram()`` asked a node that had run for ``is_stale``. They
+    read no data and change nothing, so they answer.
+    """
+    live = _job_of_every_kind(InMemoryArrowDatabase())
+    loaded = _loaded_job_of_every_kind(tmp_path)
+    if ran:
+        live.run()  # the nodes hold a run, so the run flags and the diagram ask is_stale
+        CALLS.clear()
+        DELIVERED.clear()
+    for job in (live, loaded):
+        _interrupt_a_bind(job)
+        answered = 0
+        for label, node in job.nodes.items():
+            for name in sorted(JOB_NODE_INSPECTION):
+                if inspect.getattr_static(type(node), name, None) is None:
+                    continue
+                _inspected(name, getattr(node, name), job)
+                answered += 1
+            if isinstance(node, RunHoldingNode):
+                assert node.is_stale in (True, False), label
+        for name in sorted(PIPELINE_JOB_INSPECTION):
+            _inspected(name, getattr(job, name), job)
+        assert answered > 50
+        assert marked(job)
+        with pytest.raises(RuntimeError, match=refused(READ, BIND)):
+            job.nodes["input"].as_table()
+    assert CALLS == []
+    assert DELIVERED == []
+
+
+def test_a_retired_slot_refuses_after_its_marked_job_is_collected(
+    tmp_path: Path,
+) -> None:
+    """A slot a stopped compile released still refuses once the job is gone.
+
+    CodeRabbit on cbb61d4: the slot held only a weak reference to the job, so
+    collecting the marked job let the slot read again. It holds the mark of the
+    operation that released it, a small object shared with the job, not the job.
+    """
+    path = _saved_two_slots(tmp_path)
+    line = 0
+    while True:
+        line += 1
+        job = PipelineJob.load(path, InMemoryArrowDatabase())
+        slot = job.nodes["input_0"]
+        if not _stopped(
+            lambda job=job: _extend_two_slots(job), RELEASE_LINES, line, COMPILING
+        ):
+            raise AssertionError("no stop retired the slot under a standing mark")
+        if marked(job) and job.nodes.get("input_0") is not slot:
+            break
+    job_ref = weakref.ref(job)
+    del job
+    gc.collect()
+    assert job_ref() is None
+    assert isinstance(slot, SourceJobNode)
+    with pytest.raises(RuntimeError, match=refused("run", COMPILING)):
+        slot.run()
+    with pytest.raises(RuntimeError, match=refused(READ, COMPILING)):
+        slot.as_table()

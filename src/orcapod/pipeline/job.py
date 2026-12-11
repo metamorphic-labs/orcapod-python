@@ -6,6 +6,7 @@ import contextlib
 import enum
 import inspect
 import logging
+import sys
 import threading
 import uuid
 import weakref
@@ -45,7 +46,6 @@ from orcapod.core.sources.derived_source import DerivedSource
 from orcapod.core.streams.base import StreamBase
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
 from orcapod.databases.utils import as_table_committing
-from orcapod.utils.marked_job_guard import caller_frame, refuse_public_members
 from orcapod.errors import (
     InconsistentSourceError,
     OrcapodDatabaseError,
@@ -109,6 +109,7 @@ from orcapod.utils.database_errors import (
     commit_best_effort,
     database_write_path,
 )
+from orcapod.utils.marked_job_guard import JobMark, inspecting_marked_job
 from orcapod.utils.schema_utils import ReservedColumnNameError
 
 if TYPE_CHECKING:
@@ -270,9 +271,7 @@ def _warn_run_completion(summary: RunSummary) -> None:
     row_error: BaseException | None = None
     caller: FrameType | None
     try:
-        # The frame that called, awaited or resumed the run, past the run's guard
-        # wrapper (ITL-2210).
-        caller = caller_frame(2)
+        caller = sys._getframe(2)  # pyright: ignore[reportPrivateUsage]  # the frame that called, awaited or resumed the run
     except Exception as error:
         if not summary.ok:
             if not summary.lost_observer_events:
@@ -370,12 +369,15 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # The views the job installed that a node still stores in, by role and id: a
         # database the job gave in one role is not the job's in another (ITL-2122).
         self._attached_views: "dict[tuple[str, int], ArrowDatabaseProtocol]" = {}
-        # The operation that was changing the job when it was interrupted
-        # ("compiling", "binding sources or databases", ...), or ``None``. Set
-        # before an operation's first change and cleared only when it completes:
-        # a marked job refuses every operation for good, and is rebuilt
-        # (developer decision INTERRUPT-B, ITL-2210).
-        self._interrupted: str | None = None
+        # The mark: the operation that was changing the job when it was interrupted
+        # ("compiling", "binding sources or databases", ...), or ``None``
+        # (``_interrupted``). Set before an operation's first change and cleared
+        # only when it completes: a marked job refuses every operation for good,
+        # and is rebuilt (developer decision INTERRUPT-B, ITL-2210). A new mark
+        # each time an operation marks the unmarked job: a slot a compile or a
+        # template import replaced keeps the mark of the operation that replaced
+        # it, and refuses while it stands, also once the job is gone.
+        self._mark = JobMark(self.name)
         # The marked blocks entered and not completed. A block is counted on entry
         # and uncounted only after its body completed, so a block left any other
         # way (its handler skipped too) keeps the count above the blocks in
@@ -391,10 +393,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._marked_blocks: weakref.WeakKeyDictionary[Generator[None], int] = (
             weakref.WeakKeyDictionary()
         )
-        # A new object each time an operation marks the unmarked job: a slot a
-        # compile or a template import replaced keeps the job's refusals while
-        # the mark of the operation that replaced it stands (ITL-2210).
-        self._mark_episode = object()
         self._retry_attachment_flushes: dict[int, _AttachmentRetry] = {}
         # For a loaded job whose file names a separate result database that is not
         # available (it could not be rebuilt, or it was in memory) and none was given:
@@ -777,6 +775,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             RuntimeError: If an operation that changes the job was interrupted
                 (ITL-2210): the job must be rebuilt.
         """
+        self._refuse_use_if_interrupted("compile")
         self._compile_job(_refuse_shadowed_steps)
 
     def _compile_job(
@@ -871,7 +870,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             slots: The slots the operation replaced.
         """
         for slot in slots:
-            slot._retire_from(self, self._mark_episode)  # pyright: ignore[reportPrivateUsage]  # the replaced slot no longer belongs to this job
+            slot._retire_from(self, self._mark)  # pyright: ignore[reportPrivateUsage]  # the replaced slot no longer belongs to this job
 
     def _finish_compile(
         self,
@@ -960,31 +959,33 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # mark is final; a stop between the two leaves the mark with no block in
         # progress, final too.
         if self._interrupted is None:
-            self._mark_episode = object()
-            self._interrupted = operation
+            # A new episode, then the mark: a stop between the two marks nothing.
+            self._mark.episode += 1
+            self._mark.operation = operation
         self._unfinished_blocks += 1
         try:
             yield
         except BaseException:
             if not self._interruption_named:
                 self._interruption_named = True
-                self._interrupted = operation
+                self._mark.operation = operation
             raise
-        self._unfinished_blocks -= 1
-        if self._unfinished_blocks == 0:
-            # The block's last statement: a stop before it leaves the job marked.
-            self._interrupted = None
+        # The body completed. The block is uncounted, and the mark cleared when no
+        # other block remains, by the block's last statement: a stop at any line
+        # before it leaves the block counted, so the mark is final, and nothing
+        # after it can drop the count of an inner block.
+        remaining = self._unfinished_blocks - 1
+        if remaining:
+            self._unfinished_blocks = remaining
+        else:
+            # One statement, the count stored first: a stop between the two stores
+            # leaves the job marked.
+            self._unfinished_blocks, self._mark.operation = 0, None
 
-    def _marked_by(self, episode: object) -> bool:
-        """Whether the job is marked by the operation that started ``episode``.
-
-        Args:
-            episode: A ``_mark_episode`` read while that operation ran.
-
-        Returns:
-            Whether the job is marked and no operation completed since.
-        """
-        return self._interrupted is not None and self._mark_episode is episode
+    @property
+    def _interrupted(self) -> str | None:
+        """The operation an interruption marked the job in, or ``None`` (ITL-2210)."""
+        return self._mark.operation
 
     def _in_progress_on_this_thread(self) -> bool:
         """Whether an uninterrupted operation of the job runs on the calling thread."""
@@ -1012,14 +1013,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         Raises:
             RuntimeError: If the job is marked, naming the interrupted operation.
         """
-        if self._interrupted is None:
-            return
-        raise RuntimeError(
-            f"Cannot {action} job {self.name!r}: it was interrupted while "
-            f"{self._interrupted}, so its graph, bindings or databases may be partly "
-            "changed. Rebuild it (PipelineJob.load(...) or run the script again); "
-            "stored results are unaffected."
-        )
+        self._mark._refuse_if_interrupted(action)  # pyright: ignore[reportPrivateUsage]  # the job's one mark
 
     def _refuse_use_if_interrupted(self, action: str) -> None:
         """Refuse a use of the job or its nodes once an interruption marked it (ITL-2210).
@@ -1038,7 +1032,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             RuntimeError: If the job is marked, naming the interrupted operation,
                 unless the calling thread runs an uninterrupted operation of it.
         """
-        if self._interrupted is None or self._in_progress_on_this_thread():
+        if (
+            self._interrupted is None
+            or inspecting_marked_job()
+            or self._in_progress_on_this_thread()
+        ):
             return
         self._refuse_if_interrupted(action)
 
@@ -1726,6 +1724,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         Raises:
             RuntimeError: If this job has not been compiled.
         """
+        self._refuse_use_if_interrupted("export")
         import networkx as _nx
 
         from orcapod.core.nodes.function_node import FunctionNode
@@ -1914,6 +1913,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         Raises:
             RuntimeError: If this job has not been compiled.
         """
+        self._refuse_use_if_interrupted("export")
         return self.as_pipeline().to_invocations()
 
     # ------------------------------------------------------------------
@@ -2133,6 +2133,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             SpiralDBScopeOpenError: If a writable dataset already has an open
                 write scope in this process.
         """
+        self._refuse_use_if_interrupted("run")
         # The write scopes of the writable SpiralDB databases the run writes are held
         # from the source check to the end of the run (ITL-1844).
         with contextlib.ExitStack() as write_scopes:
@@ -2246,6 +2247,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             OrcapodDatabaseReadError: As for ``run``.
             SpiralDBScopeOpenError: As for ``run``.
         """
+        self._refuse_use_if_interrupted("run")
         from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
 
         if orchestrator is None:
@@ -2876,6 +2878,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             RuntimeError: If an operation that changes the job was interrupted
                 (as ``run`` refuses; ITL-2208, ITL-2210); nothing is written then.
         """
+        self._refuse_use_if_interrupted("save")
         from pathlib import Path as _Path
 
         path = _Path(path)
@@ -4470,9 +4473,9 @@ def _live_source_recipe(source: object) -> dict[str, Any] | None:
 # The public members of a job that a marked job still answers (ITL-2210): they
 # read no data and change neither the graph, the bindings nor the databases.
 # ``set_active`` only (de)registers the tracker, which a recording block's exit
-# needs; recording itself refuses. Class methods (``load``) use no job and are not
-# wrapped. Every other public method refuses on a marked job
-# (``refuse_public_members``); property getters are attribute reads.
+# needs; recording itself refuses. Class methods (``load``) use no job. Every other
+# public method calls ``_refuse_use_if_interrupted`` (or ``_refuse_if_interrupted``)
+# first; property getters are attribute reads.
 PIPELINE_JOB_INSPECTION: frozenset[str] = frozenset(
     {
         "diagram",
@@ -4482,38 +4485,6 @@ PIPELINE_JOB_INSPECTION: frozenset[str] = frozenset(
         "reset",
         "set_active",
     }
-)
-
-# The action a refused job method's message names, as its own refusal names it.
-_JOB_ACTIONS: dict[str, str] = {
-    "add_from_template": "add a template to",
-    "apply_node_config": "apply a node config to",
-    "as_pipeline": "export",
-    "bind": "bind",
-    "compile": "compile",
-    "prepare_invocation": "record a step into",
-    "record_function_pod_invocation": "record a step into",
-    "record_operator_pod_invocation": "record a step into",
-    "record_side_effect_pod_invocation": "record a step into",
-    "run": "run",
-    "run_async": "run",
-    "save": "save",
-    "set_ephemeral_database": "change the databases of",
-    "to_invocations": "export",
-}
-
-
-def _refuse_use_of_marked_job(job: PipelineJob, action: str) -> None:
-    """The guard of every public job method: the job's one mark (ITL-2210)."""
-    job._refuse_use_if_interrupted(action)  # pyright: ignore[reportPrivateUsage]  # the job's one mark
-
-
-refuse_public_members(
-    PipelineJob,
-    inspection=PIPELINE_JOB_INSPECTION,
-    action_of=lambda name: _JOB_ACTIONS.get(name, "use"),
-    setter_action_of=lambda name: "change",
-    guard=_refuse_use_of_marked_job,
 )
 
 
