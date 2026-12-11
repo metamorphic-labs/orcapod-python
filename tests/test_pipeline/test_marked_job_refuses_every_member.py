@@ -153,7 +153,14 @@ def _job_node_classes() -> list[type]:
 
 # What a refused job node member's message names: these run or execute the node,
 # these change it, and every other one reads it.
-_RUNS = {"async_execute", "async_execute_batches", "execute", "execute_data", "run"}
+_RUNS = {
+    "async_execute",
+    "async_execute_batches",
+    "execute",
+    "execute_data",
+    "execute_restricted_to_keys",
+    "run",
+}
 _CHANGES = {
     "add_pipeline_record",
     "attach_databases",
