@@ -175,6 +175,10 @@ def test_terms_on_other_columns_do_not_matter() -> None:
     )
 
 
+def test_terms_after_a_free_key_column_keep_the_equality_prefix() -> None:
+    assert _shape(_plan(a="x", t=_T0)) == ((("a", "x"),), None, None)
+
+
 def test_an_unsigned_range_after_a_prefix() -> None:
     assert _shape(_plan(col("u") > 2**63, a="x", keys=["a", "u"])) == (
         (("a", "x"),),
@@ -233,8 +237,7 @@ def test_no_term_on_a_key_column() -> None:
     assert _key_range_plan([], _KEYS, pa.schema(_TYPES)) is None
 
 
-def test_a_gap_in_the_key_prefix() -> None:
-    assert _plan(a="x", t=_T0) is None
+def test_no_term_on_the_first_key_column() -> None:
     assert _plan(b=1) is None
 
 
@@ -398,6 +401,7 @@ def _bounds(key_range: Any) -> Any:
     ("where", "bounds"),
     [
         (Condition.of(a="x"), ((("x",), True), (("x",), True))),
+        (Condition.of(a="x", t=_T0), ((("x",), True), (("x",), True))),
         (Condition.of(a="", b=0), ((("", 0), True), (("", 0), True))),
         (
             Condition.of(col("b") >= 1, a="x"),
@@ -441,6 +445,7 @@ def _bounds(key_range: Any) -> Any:
     ],
     ids=[
         "prefix",
+        "prefix with a gap",
         "empty string prefix",
         "lower included",
         "lower excluded",
@@ -463,7 +468,6 @@ def test_the_scan_is_sent_the_key_range_and_reads_the_same_rows(
     "where",
     [
         Condition.of(b=1),
-        Condition.of(a="x", t=_T0),
         Condition.of(col("b") > 3, col("b") < 2, a="x"),
         Condition.of(col("b") > 0, a="x", b=1),
         Condition.of(v=3),
@@ -471,7 +475,6 @@ def test_the_scan_is_sent_the_key_range_and_reads_the_same_rows(
     ],
     ids=[
         "no first column",
-        "gap",
         "empty range",
         "equality and range",
         "no key column",
