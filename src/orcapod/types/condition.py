@@ -148,7 +148,25 @@ class Negation(NamedTuple):
     child: Node
 
 
-Node: TypeAlias = "Term | AllOf | AnyOf | Negation"
+class TupleMembership(NamedTuple):
+    """The values of several columns, read together, are one of the given tuples.
+
+    Built by ``cols(a, b).is_in({(1, 2), (3, 4)})`` (ITL-2242): a row is kept only when
+    its ``(a, b)`` is exactly one of the tuples, never a combination of one tuple's
+    ``a`` with another's ``b`` (which ``col(a).is_in(...) & col(b).is_in(...)``
+    would admit). Held canonically: ``paths`` sorted by column name, each row's values
+    permuted to match, rows unique, so ``cols("a", "b").is_in({(1, 2)})`` and
+    ``cols("b", "a").is_in({(2, 1)})`` are one node. Only a SpiralDB table source's
+    restriction (``where``) takes it; ``Filter`` refuses it.
+
+    Compare with ``same_node``, never ``==``.
+    """
+
+    paths: tuple[FieldPath, ...]
+    rows: tuple[tuple[object, ...], ...]
+
+
+Node: TypeAlias = "Term | TupleMembership | AllOf | AnyOf | Negation"
 """A node of a condition's tree."""
 
 
@@ -651,11 +669,25 @@ def check_condition(condition: Condition, schema: pa.Schema) -> None:
 
     Raises:
         ValueError: If a column or field is missing.
-        TypeError: If a value or a column's type does not fit its term.
+        TypeError: If a value or a column's type does not fit its term, or the
+            condition holds a tuple membership (``cols(...).is_in``), which only a
+            SpiralDB table source's ``where()`` takes.
     """
+    _refuse_tuple_memberships(condition)
     for term in condition.terms():
         arrow_type = field_arrow_type(term.path, schema)
         _check_term(term, arrow_type, schema)
+
+
+def _refuse_tuple_memberships(condition: Condition) -> None:
+    """Refuse ``cols(...).is_in`` outside a SpiralDB restriction (ITL-2242)."""
+    for membership in condition.tuple_memberships():
+        columns = ", ".join(repr(path.column) for path in membership.paths)
+        raise TypeError(
+            f"cols({columns}).is_in(...) is taken only by a SpiralDB table source's "
+            "where(); to keep the rows whose columns together are one of several "
+            "tuples here, semi-join with a source of the wanted tuples"
+        )
 
 
 def _check_term(term: Term, arrow_type: pa.DataType, schema: pa.Schema) -> None:
@@ -708,8 +740,10 @@ def check_condition_columns(
 
     Raises:
         ValueError: If a column is missing (the message lists the columns there are).
-        TypeError: If a value is not of its column's Python type.
+        TypeError: If a value is not of its column's Python type, or the condition
+            holds a tuple membership (``cols(...).is_in``).
     """
+    _refuse_tuple_memberships(condition)
     for term in condition.terms():
         paths = [term.path]
         if isinstance(term.value, ColumnOperand):
@@ -807,6 +841,7 @@ def is_range_type(arrow_type: pa.DataType) -> bool:
 
 _RESTRICTION_FORMS = (
     "where takes equalities (column=value), membership (col(c).is_in(values)), "
+    "tuple membership (cols(a, b).is_in(tuples)), "
     "and ranges (col(c) >= a, col(c) < b, "
     "col(c).between(a, b)), all of which must hold"
 )
@@ -840,6 +875,9 @@ def check_restriction(condition: Condition, schema: pa.Schema) -> None:
     """
     terms: list[Term] = []
     for node in condition.root.children:
+        if isinstance(node, TupleMembership):
+            _check_tuple_restriction(node, schema)
+            continue
         if not (
             isinstance(node, Term)
             and not node.path.fields
@@ -890,6 +928,30 @@ def check_restriction(condition: Condition, schema: pa.Schema) -> None:
             )
 
 
+def _check_tuple_restriction(node: TupleMembership, schema: pa.Schema) -> None:
+    """Check a ``cols(...).is_in`` restriction against a table's columns (ITL-2242).
+
+    Every column must be a plain column of the table; every value passes
+    ``check_value_for_column`` (exactly, as for ``col(c).is_in``) and is neither
+    ``-0.0`` nor a NaN (``check_float_equality``).
+    """
+    unknown = [p.column for p in node.paths if p.column not in schema.names]
+    if unknown:
+        raise ValueError(
+            f"where names columns that the table does not have: {unknown}. "
+            f"Columns: {schema.names}"
+        )
+    for index, path in enumerate(node.paths):
+        field = schema.field(path.column)
+        for row in node.rows:
+            member = row[index]
+            try:
+                check_value_for_column(member, field, require_exact=True)
+            except TypeError as exc:
+                raise TypeError(f"column {path.column!r} {exc}") from exc
+            check_float_equality(path.column, member)
+
+
 def _matched_by_bits(value: object) -> bool:
     """Return whether ``value`` is a float the table system and Orcapod match apart."""
     return isinstance(value, float) and (
@@ -929,6 +991,12 @@ def check_float_equalities(
                 (node.path.column, node.value)
                 for node in argument.root.children
                 if isinstance(node, Term) and node.operator in operators
+            )
+            given.extend(
+                (path.column, tuple(row[index] for row in node.rows))
+                for node in argument.root.children
+                if isinstance(node, TupleMembership)
+                for index, path in enumerate(node.paths)
             )
         elif isinstance(argument, Mapping):
             given.extend(argument.items())
@@ -1256,6 +1324,159 @@ def col(name: str) -> ColumnRef:
     return ColumnRef(name)
 
 
+class ColumnsRef:
+    """Several columns read together, to restrict to a set of tuples: ``cols(a, b)``.
+
+    ``cols("probe", "unit_id").is_in({("A", 5), ("A", 9), ("B", 12)})`` keeps exactly
+    the rows whose ``(probe, unit_id)`` is one of the tuples (ITL-2242). Only a SpiralDB
+    table source's ``where()`` takes the condition; ``Filter`` refuses it.
+    """
+
+    __slots__: tuple[str, ...] = ("_columns",)
+    _columns: tuple[str, ...]  # pyright: ignore[reportUninitializedInstanceVariable]  # set with object.__setattr__: the class refuses setattr
+
+    def __init__(self, *columns: str) -> None:
+        """Build the reference to ``columns``, in the order given.
+
+        Args:
+            *columns: Two or more distinct column names.
+
+        Raises:
+            TypeError: If a name is not a string.
+            ValueError: If a name is empty, repeated, or fewer than two are given.
+        """
+        for name in columns:
+            if not isinstance(name, str):  # pyright: ignore[reportUnnecessaryIsInstance]  # a user value
+                raise TypeError(
+                    f"a column name is a string, got {name!r} ({type(name).__name__})"
+                )
+            if not name:
+                raise ValueError("a column name is not empty")
+        if len(columns) < 2:
+            raise ValueError(
+                f"cols takes two or more columns, got {list(columns)}; for one column "
+                "write col(c).is_in(values)"
+            )
+        if len(set(columns)) != len(columns):
+            raise ValueError(f"cols names each column once, got {list(columns)}")
+        object.__setattr__(self, "_columns", tuple(columns))
+
+    @property
+    def columns(self) -> tuple[str, ...]:
+        """The column names, in the order given (the order of each tuple's values)."""
+        return self._columns
+
+    def is_in(self, rows: Iterable[tuple[object, ...]]) -> Condition:
+        """Return the condition that the columns' values together are one of ``rows``.
+
+        ``rows`` is a set: order and repeats do not count. Each row is a tuple (or list)
+        with one value per column, in the order the columns were named. Each value
+        follows the rules of ``col(c).is_in``: exactly a supported type, never ``None``,
+        and the values of one column of one type (or a mix of integers and floats).
+
+        Args:
+            rows: One or more tuples of values.
+
+        Returns:
+            The condition, held with the columns sorted by name and each tuple's values
+            permuted to match, so the order the columns are named in never counts.
+
+        Raises:
+            ValueError: If ``rows`` is empty, a value is ``None``, or a row does not
+                have one value per column.
+            TypeError: If ``rows`` or a row is not a collection, or a value is not of
+                a supported type, or one column's values mix types.
+        """
+        shown = f"cols{self._columns!r}"
+        if isinstance(rows, (str, bytes)) or not isinstance(rows, Iterable):  # pyright: ignore[reportUnnecessaryIsInstance]  # a user value
+            raise TypeError(
+                f"{shown}: is_in takes a collection of tuples, such as "
+                f"{{(1, 2), (3, 4)}}, not {rows!r}"
+            )
+        order = sorted(range(len(self._columns)), key=lambda i: self._columns[i])
+        types: list[type | None] = [None] * len(self._columns)
+        unique: dict[tuple[object, ...], tuple[object, ...]] = {}
+        for row in rows:
+            if not isinstance(row, (tuple, list)):
+                raise TypeError(
+                    f"{shown}: each member of is_in is a tuple of "
+                    f"{len(self._columns)} values, got {row!r}"
+                )
+            if len(row) != len(self._columns):
+                raise ValueError(
+                    f"{shown}: each tuple holds {len(self._columns)} values, one per "
+                    f"column, got {tuple(row)!r}"
+                )
+            values: list[object] = []
+            for index, (column, given) in enumerate(
+                zip(self._columns, row, strict=True)
+            ):
+                value = _checked_value(column, given)
+                first = types[index] or type(value)
+                types[index] = first
+                if type(value) is not first and not (
+                    first in (int, float) and type(value) in (int, float)
+                ):
+                    raise TypeError(
+                        f"{shown}: the values of column {column!r} must be of one type "
+                        f"or a mix of int and float; got {first.__name__} and "
+                        f"{value!r} ({type(value).__name__})"
+                    )
+                values.append(value)
+            held = tuple(values[i] for i in order)
+            key = tuple(_condition_hash_key(v) for v in held)
+            # A source must be able to refuse -0.0 even when 0.0 was given first.
+            if key not in unique or any(_matched_by_bits(v) for v in held):
+                unique[key] = held
+        if not unique:
+            raise ValueError(
+                f"{shown}: is_in needs at least one tuple (no tuple matches no row)"
+            )
+        paths = tuple(FieldPath(self._columns[i]) for i in order)
+        return Condition._of_children(  # pyright: ignore[reportPrivateUsage]  # one module
+            (TupleMembership(paths, tuple(unique.values())),)
+        )
+
+    __hash__ = None  # pyright: ignore[reportAssignmentType]  # as ColumnRef
+
+    def __bool__(self) -> Never:
+        """Refuse a Python truth test.
+
+        Raises:
+            TypeError: Always.
+        """
+        raise TypeError(f"{self!r} has no truth value. {_TRUTH_VALUE_GUIDANCE}")
+
+    @override
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError(f"a column reference is immutable; cannot set {name!r}")
+
+    @override
+    def __repr__(self) -> str:
+        return f"cols({', '.join(repr(c) for c in self._columns)})"
+
+
+def cols(*names: str) -> ColumnsRef:
+    """Return a reference to several columns read together, for exact tuple membership.
+
+    ``col(a).is_in(...) & col(b).is_in(...)`` keeps every combination of the two sets
+    (their cross product). ``cols(a, b).is_in(tuples)`` keeps only the rows whose
+    ``(a, b)`` is one of ``tuples`` (ITL-2242). Only ``SpiralDBTableSource.where()``
+    takes it (provisional, as SpiralDB restrictions are).
+
+    Example::
+
+        units.where(cols("probe", "unit_id").is_in({("A", 5), ("A", 9), ("B", 12)}))
+
+    Args:
+        *names: Two or more distinct user tag or data columns of the table.
+
+    Returns:
+        The reference.
+    """
+    return ColumnsRef(*names)
+
+
 # -----------------------------------------------------------------------------
 # The condition
 # -----------------------------------------------------------------------------
@@ -1269,6 +1490,8 @@ def same_node(a: Node, b: Node) -> bool:
     """
     if isinstance(a, Term) and isinstance(b, Term):
         return _same_term(a, b)
+    if isinstance(a, TupleMembership) and isinstance(b, TupleMembership):
+        return a.paths == b.paths and _tuple_row_keys(a) == _tuple_row_keys(b)
     if isinstance(a, Negation) and isinstance(b, Negation):
         return same_node(a.child, b.child)
     if (isinstance(a, AllOf) and isinstance(b, AllOf)) or (
@@ -1518,11 +1741,21 @@ class Condition:
             names.add(term.path.column)
             if isinstance(term.value, ColumnOperand):
                 names.add(term.value.path.column)
+        for membership in self.tuple_memberships():
+            names.update(path.column for path in membership.paths)
         return frozenset(names)
 
     def terms(self) -> Iterator[Term]:
-        """Yield every term of the tree, depth first, in the order given."""
+        """Yield every term of the tree, depth first, in the order given.
+
+        A ``TupleMembership`` (``cols(...).is_in``) is not a term: see
+        ``tuple_memberships``.
+        """
         return _terms_of(self._root)
+
+    def tuple_memberships(self) -> Iterator[TupleMembership]:
+        """Yield every ``TupleMembership`` of the tree (``cols(...).is_in``), depth first."""
+        return _tuple_memberships_of(self._root)
 
     def _node(self) -> Node:
         """Return the condition as one node: its one child, or its ``AllOf``."""
@@ -1780,10 +2013,17 @@ def _node_hash_key(node: Node) -> object:
         else:
             key = _condition_hash_key(value)
         return ("term", node.path, node.operator, key)
+    if isinstance(node, TupleMembership):
+        return ("tuple_in", node.paths, _tuple_row_keys(node))
     if isinstance(node, Negation):
         return ("not", _node_hash_key(node.child))
     kind = "all" if isinstance(node, AllOf) else "any"
     return (kind, frozenset(_node_hash_key(child) for child in node.children))
+
+
+def _tuple_row_keys(node: TupleMembership) -> frozenset[tuple[object, ...]]:
+    """Return the rows of ``node`` as hash keys, consistent with ``_same_condition_value``."""
+    return frozenset(tuple(_condition_hash_key(v) for v in row) for row in node.rows)
 
 
 def _same_term(a: Term, b: Term) -> bool:
@@ -1809,6 +2049,8 @@ def _same_term(a: Term, b: Term) -> bool:
 
 def _membership_has_negative_zero(node: Node) -> bool:
     """Return whether the membership includes a negative zero supplied by the caller."""
+    if isinstance(node, TupleMembership):
+        return any(v == 0.0 and _matched_by_bits(v) for row in node.rows for v in row)
     return (
         isinstance(node, Term)
         and node.operator == "is_in"
@@ -1821,11 +2063,24 @@ def _terms_of(node: Node) -> Iterator[Term]:
     """Yield the terms of ``node``, depth first, in the order given."""
     if isinstance(node, Term):
         yield node
+    elif isinstance(node, TupleMembership):
+        return
     elif isinstance(node, Negation):
         yield from _terms_of(node.child)
     else:
         for child in node.children:
             yield from _terms_of(child)
+
+
+def _tuple_memberships_of(node: Node) -> Iterator[TupleMembership]:
+    """Yield the tuple memberships of ``node``, depth first, in the order given."""
+    if isinstance(node, TupleMembership):
+        yield node
+    elif isinstance(node, Negation):
+        yield from _tuple_memberships_of(node.child)
+    elif not isinstance(node, Term):
+        for child in node.children:
+            yield from _tuple_memberships_of(child)
 
 
 # -----------------------------------------------------------------------------
@@ -1892,6 +2147,14 @@ def _canonical_node(node: Node) -> tuple[object, ...]:
                 _sorted_unique(_canonical_value(v) for v in value),
             )
         return ("term", path, node.operator, _canonical_value(value))
+    if isinstance(node, TupleMembership):
+        return (
+            "tuple_in",
+            tuple(_canonical_path(path) for path in node.paths),
+            _sorted_unique(
+                tuple(_canonical_value(v) for v in row) for row in node.rows
+            ),
+        )
     if isinstance(node, Negation):
         return ("not", _canonical_node(node.child))
     kind = AllOf if isinstance(node, AllOf) else AnyOf
@@ -1946,11 +2209,26 @@ def _node_text(node: Node, canonical: bool = False) -> str:
         if node.operator == EQUALS:
             return f"{path}={value!r}"
         return f"{path} {node.operator} {value!r}"
+    if isinstance(node, TupleMembership):
+        columns = ", ".join(path.text() for path in node.paths)
+        rows = ", ".join(
+            "(" + ", ".join(repr(_canonical_display(v)) for v in row) + ")"
+            for row in _canonical_rows(node)
+        )
+        return f"({columns}) in [{rows}]"
     if isinstance(node, Negation):
         return f"not ({_node_text(node.child, canonical)})"
     word = " and " if isinstance(node, AllOf) else " or "
     children = _canonically_sorted(node.children) if canonical else node.children
     return "(" + word.join(_node_text(child, canonical) for child in children) + ")"
+
+
+def _canonical_rows(node: TupleMembership) -> list[tuple[object, ...]]:
+    """Return the rows of ``node`` in the order of their canonical form."""
+    return sorted(
+        node.rows,
+        key=lambda row: json.dumps([_canonical_value(v) for v in row]),
+    )
 
 
 def _path_to_config(path: FieldPath) -> dict[str, object]:
@@ -1967,6 +2245,15 @@ def _node_to_config(node: Node) -> dict[str, object]:
         children = sorted(node.children, key=lambda c: json.dumps(_canonical_node(c)))
         key = "all" if isinstance(node, AllOf) else "any"
         return {key: [_node_to_config(child) for child in children]}
+    if isinstance(node, TupleMembership):
+        return {
+            "columns": [path.column for path in node.paths],
+            "op": "is_in",
+            "rows": [
+                [_condition_value_to_config(v) for v in row]
+                for row in _canonical_rows(node)
+            ],
+        }
     saved = {**_path_to_config(node.path), "op": node.operator}
     value = node.value
     if isinstance(value, ColumnOperand):
@@ -1991,6 +2278,27 @@ def _path_from_config(saved: object) -> FieldPath:
     return ColumnRef(saved.get("column"), tuple(fields)).path  # pyright: ignore[reportArgumentType]  # checked by ColumnRef
 
 
+def _tuple_membership_from_config(saved: Mapping[str, object]) -> Condition:
+    """Return the ``cols(...).is_in(...)`` condition ``_node_to_config`` wrote."""
+    columns, rows = saved.get("columns"), saved.get("rows")
+    if set(saved) != {"columns", "op", "rows"} or saved.get("op") != "is_in":
+        raise ValueError(
+            "a saved tuple membership is {'columns': [...], 'op': 'is_in', "
+            f"'rows': [[...], ...]}}; got {dict(saved)!r}"
+        )
+    if not isinstance(columns, list) or not isinstance(rows, list) or not rows:
+        raise ValueError(
+            "a saved tuple membership holds a list of columns and a non-empty list of "
+            f"rows; got {dict(saved)!r}"
+        )
+    for row in rows:
+        if not isinstance(row, list):
+            raise ValueError(f"a saved tuple membership row is a list; got {row!r}")
+    return ColumnsRef(*columns).is_in(  # pyright: ignore[reportUnknownArgumentType]  # checked by ColumnsRef
+        [tuple(_condition_value_from_config(v) for v in row) for row in rows]  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]  # checked lists
+    )
+
+
 def _condition_from_config(saved: object) -> Condition:
     """Return the condition of the node ``_node_to_config`` wrote, rebuilt through the
     builders (``col``, ``&``, ``|``, ``~``), so every construction check applies."""
@@ -2010,6 +2318,8 @@ def _condition_from_config(saved: object) -> Condition:
             for part in parts[1:]:
                 combined = combined & part if key == "all" else combined | part
             return combined
+    if "columns" in saved:
+        return _tuple_membership_from_config(saved)
     path = _path_from_config(saved)
     ref = ColumnRef(path.column, path.fields)
     operator = saved.get("op")

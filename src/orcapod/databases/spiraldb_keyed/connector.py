@@ -70,6 +70,7 @@ from orcapod.types.condition import (
     Condition,
     Operator,
     Term,
+    TupleMembership,
     check_float_equality,
     check_value_for_column,
     is_range_type,
@@ -985,6 +986,8 @@ def _scan_terms(where: Condition | None, schema: pa.Schema) -> list[_ScanTerm]:
     """Validate and encode all scan literals before deciding how to read."""
     terms: list[_ScanTerm] = []
     for node in () if where is None else where.root.children:
+        if isinstance(node, TupleMembership):
+            continue  # _scan_tuples
         if not (
             isinstance(node, Term)
             and not node.path.fields
@@ -1016,6 +1019,168 @@ def _scan_terms(where: Condition | None, schema: pa.Schema) -> list[_ScanTerm]:
                 raise TypeError(f"column {column!r} {exc}") from exc
         terms.append(_ScanTerm(column, node.operator, values, tuple(literals)))
     return terms
+
+
+class _ScanTuple(NamedTuple):
+    """A ``cols(...).is_in`` requirement (ITL-2242): validated rows and their literals.
+
+    Attributes:
+        columns: The columns, sorted by name.
+        rows: The tuples, each in ``columns`` order.
+        literals: Each tuple's SDK literals, ``None`` where the SDK has none.
+    """
+
+    columns: tuple[str, ...]
+    rows: tuple[tuple[object, ...], ...]
+    literals: tuple[tuple[Any, ...], ...]
+
+
+def _scan_tuples(where: Condition | None, schema: pa.Schema) -> list[_ScanTuple]:
+    """Validate and encode the tuple memberships of a scan's top level (ITL-2242)."""
+    tuples: list[_ScanTuple] = []
+    for node in () if where is None else where.root.children:
+        if not isinstance(node, TupleMembership):
+            continue
+        columns = tuple(path.column for path in node.paths)
+        if any(path.fields for path in node.paths):
+            raise ValueError(
+                f"a scan applies a tuple membership of plain columns only; got {where}"
+            )
+        fields = [schema.field(column) for column in columns]
+        literals: list[tuple[Any, ...]] = []
+        for row in node.rows:
+            encoded: list[Any] = []
+            for column, field, value in zip(columns, fields, row, strict=True):
+                check_float_equality(column, value)
+                try:
+                    check_value_for_column(value, field, require_exact=True)
+                    encoded.append(_literal(value, field.type))
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise TypeError(f"column {column!r} {exc}") from exc
+            literals.append(tuple(encoded))
+        tuples.append(_ScanTuple(columns, node.rows, tuple(literals)))
+    return tuples
+
+
+def _tuple_key_ranges(
+    scan_tuple: _ScanTuple,
+    terms: Sequence[_ScanTerm],
+    key_columns: Sequence[str],
+    schema: pa.Schema,
+) -> tuple[list[sp.KeyRange], set[str], bool] | None:
+    """Plan point key ranges from a tuple membership on a leading key prefix (ITL-2242).
+
+    The prefix is the longest run of leading key columns, each of a verified key
+    equality type, that the tuple names or an equality fixes; at least one must be a
+    tuple column. Each tuple gives one point of the prefix (its own values, and the
+    equalities' values); a point is dropped when an equality or a membership on a
+    prefix column excludes it. The points are unique and sorted in key order.
+
+    Args:
+        scan_tuple: The tuple membership.
+        terms: The scan's other terms.
+        key_columns: The table's key columns in key order.
+        schema: The stored schema of the snapshot.
+
+    Returns:
+        ``None`` when no point range applies; else the ranges (empty when no tuple can
+        match), the membership columns the points enforce exactly, and whether the
+        points enforce the whole tuple (every tuple column is in the prefix).
+    """
+    equalities: dict[str, _ScanTerm] = {}
+    memberships: dict[str, list[_ScanTerm]] = {}
+    for term in terms:
+        if term.operator == EQUALS:
+            equalities[term.column] = term
+        elif term.operator == "is_in":
+            memberships.setdefault(term.column, []).append(term)
+    index_of = {column: i for i, column in enumerate(scan_tuple.columns)}
+    prefix: list[str] = []
+    for column in key_columns:
+        if not _is_key_equality_type(schema.field(column).type):
+            break
+        if column in index_of:
+            if any(row[index_of[column]] is None for row in scan_tuple.literals):
+                break
+        elif column not in equalities or equalities[column].literals[0] is None:
+            break
+        prefix.append(column)
+    if not any(column in index_of for column in prefix):
+        return None
+    handled: set[str] = set()
+    allowed: dict[str, dict[Any, Any]] = {}
+    for column in prefix:
+        member_sets = memberships.get(column)
+        if member_sets:
+            kind = schema.field(column).type
+            points = _intersect_point_members(member_sets, kind)
+            if points is not None:
+                allowed[column] = points
+                handled.add(column)
+    chosen: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+    for row, literals in zip(scan_tuple.rows, scan_tuple.literals, strict=True):
+        physical: list[Any] = []
+        bound: list[Any] = []
+        for column in prefix:
+            kind = schema.field(column).type
+            if column in index_of:
+                value = _physical_key_value(row[index_of[column]], kind)
+                literal = literals[index_of[column]]
+                equality = equalities.get(column)
+                if equality is not None and value != _physical_key_value(
+                    equality.values[0], kind
+                ):
+                    break
+            else:
+                equality = equalities[column]
+                value = _physical_key_value(equality.values[0], kind)
+                literal = equality.literals[0]
+            if column in allowed and value not in allowed[column]:
+                break
+            physical.append(value)
+            bound.append(literal)
+        else:
+            chosen.setdefault(tuple(physical), tuple(bound))
+    ranges: list[sp.KeyRange] = []
+    for point in sorted(chosen):
+        bound = sp.KeyBound(chosen[point])
+        ranges.append(sp.KeyRange(bound, bound))
+    whole = all(column in prefix for column in scan_tuple.columns)
+    return ranges, handled, whole
+
+
+def _tuple_physical(value: object, arrow_type: pa.DataType) -> Any:
+    """Return a tuple member as ``_tuple_mask`` compares it: a float by its 64-bit
+    pattern (as SpiralDB matches it), a timestamp as its count, else the value."""
+    if pa.types.is_floating(arrow_type):
+        return (
+            pa.array([float(cast("float", value))], pa.float64())
+            .view(pa.uint64())[0]
+            .as_py()
+        )
+    if isinstance(arrow_type, pa.TimestampType):
+        return timestamp_count(cast("datetime", value), arrow_type)
+    return value
+
+
+def _tuple_column_values(array: Any) -> list[Any]:
+    """Return a column's values as ``_tuple_physical`` gives a member (nulls as ``None``)."""
+    if pa.types.is_floating(array.type):
+        return array.cast(pa.float64()).view(pa.uint64()).to_pylist()
+    if pa.types.is_timestamp(array.type):
+        return array.cast(pa.int64()).to_pylist()
+    return array.to_pylist()
+
+
+def _tuple_mask(
+    batch: pa.RecordBatch, columns: Sequence[str], wanted: frozenset[tuple[Any, ...]]
+) -> pa.BooleanArray:
+    """Return where the batch's ``columns`` together are one of ``wanted``; a null in
+    any of them is no match."""
+    values = [_tuple_column_values(batch.column(column)) for column in columns]
+    return pa.array(
+        [row in wanted for row in zip(*values, strict=True)], type=pa.bool_()
+    )
 
 
 class _KeyRangePlan(NamedTuple):
@@ -1502,8 +1667,19 @@ class SpiralDBTable:
         table = self._at(asof)
         reading = self._reading(table)
         terms = _scan_terms(where, reading.found)
+        tuples = _scan_tuples(where, reading.found)
         key_columns = self.key_columns
         key_ranges, handled = _scan_key_ranges(terms, key_columns, reading.found)
+        # A tuple membership on a leading key prefix gives one point range per tuple
+        # (ITL-2242); its points also enforce the memberships of the prefix columns.
+        for index, scan_tuple in enumerate(tuples):
+            planned = _tuple_key_ranges(scan_tuple, terms, key_columns, reading.found)
+            if planned is None:
+                continue
+            key_ranges, handled, whole = planned
+            if whole:
+                tuples = tuples[:index] + tuples[index + 1 :]
+            break
         if key_ranges == []:
             return
         terms = [
@@ -1512,7 +1688,9 @@ class SpiralDBTable:
             if term.operator != "is_in" or term.column not in handled
         ]
         predicates: list[Any] = []
-        membership_budget = max(0, _MAX_SCAN_COMPARISONS - 2 * len(terms))
+        membership_budget = max(
+            0, _MAX_SCAN_COMPARISONS - 2 * (len(terms) + len(tuples))
+        )
         pushed_comparisons = sum(term.operator != "is_in" for term in terms)
         fallback_bounds: dict[str, tuple[tuple[Any, Any], tuple[Any, Any]]] = {}
         # Every equality compared here, in the order given: two of one column both hold.
@@ -1561,6 +1739,46 @@ class SpiralDBTable:
                 local.append((column, values[0]))
             else:
                 predicates.append(sp.eq(sp.column(column), literal))
+        # The rest of a tuple membership: a balanced OR of one AND of equalities per
+        # tuple when it fits the budget, else compared here, exactly (ITL-2242).
+        local_tuples: list[tuple[tuple[str, ...], frozenset[tuple[Any, ...]]]] = []
+        for scan_tuple in tuples:
+            cost = len(scan_tuple.rows) * len(scan_tuple.columns)
+            if cost <= membership_budget and all(
+                literal is not None for row in scan_tuple.literals for literal in row
+            ):
+                fields = [sp.column(column) for column in scan_tuple.columns]
+                predicates.append(
+                    _balanced_predicate(
+                        [
+                            _balanced_predicate(
+                                [
+                                    sp.eq(field, literal)
+                                    for field, literal in zip(fields, row, strict=True)
+                                ],
+                                sp.and_,
+                            )
+                            for row in scan_tuple.literals
+                        ],
+                        sp.or_,
+                    )
+                )
+                membership_budget -= cost
+                pushed_comparisons += cost
+                continue
+            types = [reading.found.field(c).type for c in scan_tuple.columns]
+            local_tuples.append(
+                (
+                    scan_tuple.columns,
+                    frozenset(
+                        tuple(
+                            _tuple_physical(value, kind)
+                            for value, kind in zip(row, types, strict=True)
+                        )
+                        for row in scan_tuple.rows
+                    ),
+                )
+            )
         # The bounds only narrow the candidate scan. Skip them if the required
         # comparisons already use the budget, and still check every membership locally.
         for column, (low, high) in fallback_bounds.items():
@@ -1570,12 +1788,16 @@ class SpiralDBTable:
             predicates.extend((sp.gte(field, low[1]), sp.lte(field, high[1])))
             pushed_comparisons += 2
         predicate = _balanced_predicate(predicates, sp.and_)
-        has_local = bool(local or local_memberships)
+        has_local = bool(local or local_memberships or local_tuples)
         wanted: list[str] | None = None
         scanned: list[str] | None = None
         if columns is not None:
             keep = set(columns)
-            needed = keep | {term.column for term in terms}
+            needed = (
+                keep
+                | {term.column for term in terms}
+                | {column for t in tuples for column in t.columns}
+            )
             wanted = [name for name in reading.found.names if name in keep]
             scanned = [name for name in reading.found.names if name in needed]
             reading = reading.projected(scanned)
@@ -1599,6 +1821,7 @@ class SpiralDBTable:
                     batch,
                     memberships=local_memberships,
                     equalities=local,
+                    tuples=local_tuples,
                     limit=left if has_local else None,
                 )
                 if has_local and left is not None:
@@ -1722,6 +1945,7 @@ class _Reading:
         *,
         memberships: Sequence[tuple[str, pa.Array[Any]]] = (),
         equalities: Sequence[tuple[str, object]] = (),
+        tuples: Sequence[tuple[Sequence[str], frozenset[tuple[Any, ...]]]] = (),
         limit: int | None = None,
     ) -> pa.RecordBatch:
         """Check layout, filter and limit the batch, then validate the returned rows.
@@ -1730,6 +1954,8 @@ class _Reading:
             batch: A batch as returned by the SDK.
             memberships: Local membership conditions and their Arrow value sets.
             equalities: Local equality conditions and their literals.
+            tuples: Local tuple memberships (ITL-2242): the columns and the wanted
+                tuples, as ``_tuple_physical`` gives them.
             limit: The remaining number of matching rows to return.
 
         Raises:
@@ -1751,6 +1977,8 @@ class _Reading:
             batch = batch.filter(_membership_mask(batch.column(column), values))
         for column, value in equalities:
             batch = batch.filter(_equals(batch.column(column), value))
+        for tuple_columns, wanted in tuples:
+            batch = batch.filter(_tuple_mask(batch, tuple_columns, wanted))
         if limit is not None:
             batch = batch.slice(0, limit)
         with _about_table(self._table):

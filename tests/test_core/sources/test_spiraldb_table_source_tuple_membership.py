@@ -1,0 +1,449 @@
+"""``SpiralDBTableSource.where()`` takes exact membership in a set of key tuples (ITL-2242).
+
+``col(a).is_in(...) & col(b).is_in(...)`` keeps every combination of the two sets (their
+cross product). ``cols(a, b).is_in(tuples)`` keeps only the rows whose ``(a, b)`` is one
+of the tuples. SpiralDB prunes on the leading key prefix the tuples fix (one point range
+per tuple); the rest of each tuple is checked exactly, in the scan or here. Runs against
+the disk-backed pyspiral fake, on synthetic data.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+import pyarrow as pa
+import pytest
+
+from orcapod import PipelineJob, function_pod
+from orcapod.databases import DeltaTableDatabase
+from orcapod.databases.spiraldb_keyed import connector as connector_module
+from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
+from orcapod.sources import SpiralDBTableSource
+from orcapod.types import Condition, col, cols
+from tests.test_databases import fake_spiral_sdk
+
+_PROJECT = "tuple-sample"
+
+_WANTED = {("A", 5), ("A", 9), ("B", 12)}
+"""The wanted ``(group, unit)`` tuples; their per-column cross product has 3 more."""
+
+_CROSS_ONLY = {("A", 12), ("B", 5), ("B", 9)}
+"""What ``group in {A, B} & unit in {5, 9, 12}`` also admits, and the tuples must not."""
+
+
+def _pairs_table() -> pa.Table:
+    """Return every ``(group, unit)`` of groups A to C and units 5, 9, 12, 20."""
+    groups, units = [], []
+    for group in ("A", "B", "C"):
+        for unit in (5, 9, 12, 20):
+            groups.append(group)
+            units.append(unit)
+    return pa.table(
+        {
+            "group": groups,
+            "unit": pa.array(units, pa.int64()),
+            "score": pa.array([float(u) / 2 for u in units], pa.float64()),
+            "label": [f"{g}{u}" for g, u in zip(groups, units, strict=True)],
+        }
+    )
+
+
+_TIMES = 50
+"""Times per ``(group, unit)`` in the wide table."""
+
+
+def _wide_table() -> pa.Table:
+    """Return a keyed table ``(group, t, unit)``: a time between the group and the unit."""
+    groups, times, units = [], [], []
+    for group in ("A", "B", "C", "D"):
+        for t in range(_TIMES):
+            for unit in range(30):
+                groups.append(group)
+                times.append(t)
+                units.append(unit)
+    return pa.table(
+        {
+            "group": groups,
+            "t": pa.array(times, pa.int64()),
+            "unit": pa.array(units, pa.int64()),
+            "value": pa.array(range(len(units)), pa.int64()),
+        }
+    )
+
+
+@pytest.fixture()
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Provide a fake project with ``pairs`` (key group, unit) and ``wide``
+    (key group, t, unit)."""
+    monkeypatch.setattr(fake_spiral_sdk, "scan_batch_rows", 5)
+    with fake_spiral_sdk.install(tmp_path / "spiral"):
+        project = fake_spiral_sdk.ExternalProject(_PROJECT)
+        project.create_table(
+            "default.pairs",
+            key_schema=pa.schema([("group", pa.string()), ("unit", pa.int64())]),
+        ).write(_pairs_table())
+        project.create_table(
+            "default.wide",
+            key_schema=pa.schema(
+                [("group", pa.string()), ("t", pa.int64()), ("unit", pa.int64())]
+            ),
+        ).write(_wide_table())
+        fake_spiral_sdk.scan_log.clear()
+        yield project
+        fake_spiral_sdk.scan_log.clear()
+
+
+def _source(table: str = "pairs", **kwargs: Any) -> SpiralDBTableSource:
+    return SpiralDBTableSource(_PROJECT, table, **kwargs)
+
+
+def _pairs(source: SpiralDBTableSource) -> set[tuple[str, int]]:
+    rows = source.as_table().select(["group", "unit"]).to_pylist()
+    return {(row["group"], row["unit"]) for row in rows}
+
+
+def _point_ranges(scan: Any) -> list[tuple[Any, ...]]:
+    """Return the scan's key ranges as point prefixes (each range one point)."""
+    assert scan.key_ranges is not None
+    points = []
+    for key_range in scan.key_ranges:
+        assert key_range.start == key_range.end and key_range.start.inclusive
+        points.append(tuple(v.value for v in key_range.start.values))
+    return points
+
+
+def _filter_columns(predicate: Any) -> set[str]:
+    """Return every column the scan's filter names."""
+    if predicate is None:
+        return set()
+    names = {name for name, _, _ in predicate.terms}
+    for left, right in predicate.disjunctions:
+        names |= _filter_columns(left) | _filter_columns(right)
+    return names
+
+
+class TestCondition:
+    """The condition: one requirement over several columns, held canonically."""
+
+    def test_column_order_and_tuple_order_do_not_count(self):
+        forward = cols("group", "unit").is_in(_WANTED)
+        backward = cols("unit", "group").is_in([(u, g) for g, u in _WANTED])
+        repeated = cols("group", "unit").is_in([*sorted(_WANTED), ("A", 5)])
+
+        assert forward == backward == repeated
+        assert hash(forward) == hash(backward) == hash(repeated)
+        assert forward.to_config() == backward.to_config()
+        assert forward.text() == backward.text()
+        assert forward.text() == "(group, unit) in [('A', 5), ('A', 9), ('B', 12)]"
+
+    def test_it_differs_from_the_cross_product(self):
+        cross = col("group").is_in(["A", "B"]) & col("unit").is_in([5, 9, 12])
+
+        assert cols("group", "unit").is_in(_WANTED) != cross
+        assert cols("group", "unit").is_in(_WANTED) != cols("group", "unit").is_in(
+            _WANTED | {("C", 5)}
+        )
+
+    def test_config_round_trip(self):
+        condition = cols("unit", "group").is_in(_WANTED_SWAPPED) & col("score").is_in(
+            [2.5, 4.5]
+        )
+
+        saved = json.loads(json.dumps(condition.to_config()))
+
+        assert Condition.from_config(saved) == condition
+        assert condition.columns == frozenset({"group", "unit", "score"})
+
+    @pytest.mark.parametrize(
+        ("build", "error", "match"),
+        [
+            (lambda: cols("a", "b").is_in([]), ValueError, "at least one tuple"),
+            (lambda: cols("a", "b").is_in([(1, None)]), ValueError, "None is refused"),
+            (lambda: cols("a", "b").is_in([(1, 2, 3)]), ValueError, "2 values"),
+            (lambda: cols("a", "b").is_in([1]), TypeError, "tuple of 2 values"),
+            (lambda: cols("a", "b").is_in("ab"), TypeError, "collection of tuples"),
+            (
+                lambda: cols("a", "b").is_in([(1, 2), ("x", 3)]),
+                TypeError,
+                "of one type",
+            ),
+            (lambda: cols("a").is_in([(1,)]), ValueError, "two or more"),
+            (lambda: cols("a", "a"), ValueError, "each column once"),
+            (lambda: cols("a", ""), ValueError, "not empty"),
+        ],
+    )
+    def test_refusals(self, build, error, match):
+        with pytest.raises(error, match=match):
+            build()
+
+    def test_filter_refuses_it(self):
+        from orcapod.sources import DictSource
+
+        stream = DictSource(
+            [{"group": "A", "unit": 5, "score": 1.0}], tag_columns=["group", "unit"]
+        )
+        with pytest.raises(Exception, match="only by a SpiralDB table source"):
+            stream.filter(cols("group", "unit").is_in(_WANTED)).as_table()
+
+
+_WANTED_SWAPPED = {(u, g) for g, u in _WANTED}
+
+
+class TestWholeKey:
+    """Tuples over the whole key: exact point ranges, nothing compared later."""
+
+    def test_only_the_tuples_are_read_never_the_cross_product(self, project):
+        restricted = _source().where(cols("group", "unit").is_in(_WANTED))
+
+        assert _pairs(restricted) == _WANTED
+        assert not _pairs(restricted) & _CROSS_ONLY
+        scan = fake_spiral_sdk.scan_log[-1]
+        assert _point_ranges(scan) == [("A", 5), ("A", 9), ("B", 12)]
+        assert scan.filter is None
+
+    def test_the_cross_product_condition_admits_extra_rows(self, project):
+        """The pitfall the tuple form avoids."""
+        cross = _source().where(
+            col("group").is_in(["A", "B"]), col("unit").is_in([5, 9, 12])
+        )
+
+        assert _pairs(cross) == _WANTED | _CROSS_ONLY
+
+    @pytest.mark.parametrize(
+        "condition",
+        [
+            cols("group", "unit").is_in(_WANTED),
+            cols("unit", "group").is_in(_WANTED_SWAPPED),
+            cols("group", "unit").is_in(sorted(_WANTED, reverse=True)),
+        ],
+        ids=["given", "columns-swapped", "tuples-reversed"],
+    )
+    def test_every_spelling_reads_the_same_rows(self, project, condition):
+        restricted = _source().where(condition)
+
+        assert _pairs(restricted) == _WANTED
+        assert restricted.condition == Condition.of(
+            cols("group", "unit").is_in(_WANTED)
+        )
+
+    def test_chaining_with_a_single_column_membership_intersects(self, project):
+        restricted = (
+            _source()
+            .where(cols("group", "unit").is_in(_WANTED))
+            .where(col("unit").is_in([5, 12, 20]))
+        )
+
+        assert _pairs(restricted) == {("A", 5), ("B", 12)}
+        assert _point_ranges(fake_spiral_sdk.scan_log[-1]) == [("A", 5), ("B", 12)]
+
+    def test_chaining_with_an_equality_intersects(self, project):
+        restricted = _source().where(cols("group", "unit").is_in(_WANTED), group="A")
+
+        assert _pairs(restricted) == {("A", 5), ("A", 9)}
+
+    def test_a_disjoint_membership_reads_no_row(self, project):
+        restricted = _source().where(
+            cols("group", "unit").is_in(_WANTED), col("unit").is_in([20])
+        )
+
+        assert _pairs(restricted) == set()
+
+    def test_a_conflicting_equality_is_still_refused(self, project):
+        with pytest.raises(ValueError, match="already restricted"):
+            _source().where(cols("group", "unit").is_in(_WANTED), group="A").where(
+                group="B"
+            )
+
+    def test_identity_schema_and_rows_are_the_unrestricted_sources(self, project):
+        source = _source(source_id="pairs", tag_only_columns=True)
+        restricted = source.where(cols("group", "unit").is_in(_WANTED))
+
+        assert restricted.content_hash() == source.content_hash()
+        assert restricted.pipeline_hash() == source.pipeline_hash()
+        assert restricted.source_id == source.source_id
+        assert restricted.output_schema() == source.output_schema()
+        every = {
+            (row["group"], row["unit"]): row
+            for row in source.as_table(all_info=True).to_pylist()
+        }
+        for row in restricted.as_table(all_info=True).to_pylist():
+            assert row == every[(row["group"], row["unit"])]
+
+    def test_limit_counts_matching_rows(self, project):
+        restricted = _source(limit=2).where(cols("group", "unit").is_in(_WANTED))
+
+        assert _pairs(restricted) == {("A", 5), ("A", 9)}
+
+    def test_async_yields_the_rows_of_the_sync_read(self, project):
+        restricted = _source().where(cols("group", "unit").is_in(_WANTED))
+
+        async def collect() -> list[dict[str, Any]]:
+            return [
+                {**tag.as_dict(all_info=True), **data.as_dict(all_info=True)}
+                async for tag, data in restricted.async_iter_data()
+            ]
+
+        sync = [
+            {**tag.as_dict(all_info=True), **data.as_dict(all_info=True)}
+            for tag, data in restricted.iter_data()
+        ]
+        assert asyncio.run(collect()) == sync
+        assert {(row["group"], row["unit"]) for row in sync} == _WANTED
+
+
+class TestKeyPrefixAndRest:
+    """Key (group, t, unit): only group is a pushed prefix; unit is matched exactly."""
+
+    def test_small_set_prunes_on_the_prefix_and_pushes_the_rest(self, project):
+        restricted = _source("wide").where(cols("group", "unit").is_in(_WANTED))
+
+        table = restricted.as_table()
+        found = {
+            (g, u)
+            for g, u in zip(
+                table.column("group").to_pylist(),
+                table.column("unit").to_pylist(),
+                strict=True,
+            )
+        }
+        assert found == _WANTED
+        assert table.num_rows == len(_WANTED) * _TIMES
+        scan = fake_spiral_sdk.scan_log[-1]
+        assert _point_ranges(scan) == [("A",), ("B",)]
+        assert _filter_columns(scan.filter) == {"group", "unit"}
+
+    def test_a_large_set_is_matched_exactly_after_the_scan(
+        self, project, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Beyond the budget the tuples are compared here; rows read stay exact."""
+        monkeypatch.setattr(connector_module, "_MAX_SCAN_COMPARISONS", 4)
+        wanted = {("A", u) for u in range(0, 30, 3)} | {("C", 7), ("D", 29)}
+
+        table = (
+            _source("wide")
+            .where(cols("unit", "group").is_in({(u, g) for g, u in wanted}))
+            .as_table()
+        )
+
+        found = list(
+            zip(
+                table.column("group").to_pylist(),
+                table.column("unit").to_pylist(),
+                strict=True,
+            )
+        )
+        assert set(found) == wanted
+        assert len(found) == len(wanted) * _TIMES
+        scan = fake_spiral_sdk.scan_log[-1]
+        assert _point_ranges(scan) == [("A",), ("C",), ("D",)]
+        assert "unit" not in _filter_columns(scan.filter)
+
+    def test_limit_applies_after_the_exact_match(
+        self, project, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(connector_module, "_MAX_SCAN_COMPARISONS", 4)
+
+        table = (
+            _source("wide", limit=7)
+            .where(cols("group", "unit").is_in(_WANTED))
+            .as_table()
+        )
+
+        assert table.num_rows == 7
+        assert {
+            (g, u)
+            for g, u in zip(
+                table.column("group").to_pylist(),
+                table.column("unit").to_pylist(),
+                strict=True,
+            )
+        } <= _WANTED
+
+    def test_tuples_not_starting_the_key_are_matched_exactly(self, project):
+        """No key prefix is fixed: no key range, still exact."""
+        table = (
+            _source("wide").where(cols("t", "unit").is_in({(0, 5), (3, 9)})).as_table()
+        )
+
+        assert sorted(
+            zip(
+                table.column("t").to_pylist(),
+                table.column("unit").to_pylist(),
+                strict=True,
+            )
+        ) == sorted([(0, 5), (3, 9)] * 4)
+        assert fake_spiral_sdk.scan_log[-1].key_ranges is None
+
+
+class TestRefusals:
+    """The rules of single-column membership hold for each tuple value."""
+
+    @pytest.mark.parametrize(
+        ("condition", "error", "match"),
+        [
+            (cols("group", "missing").is_in({("A", 1)}), ValueError, "does not have"),
+            (cols("group", "unit").is_in({("A", "5")}), TypeError, "column 'unit'"),
+            (cols("group", "unit").is_in({("A", 1.5)}), TypeError, "column 'unit'"),
+            (cols("group", "score").is_in({("A", -0.0)}), TypeError, "-0.0"),
+            (cols("group", "score").is_in({("A", float("nan"))}), TypeError, "nan"),
+            (
+                cols("group", "score").is_in([("A", 0.0), ("A", -0.0)]),
+                TypeError,
+                "-0.0",
+            ),
+            (~cols("group", "unit").is_in(_WANTED), TypeError, "where takes"),
+            (
+                cols("group", "unit").is_in(_WANTED) | col("unit").is_in([20]),
+                TypeError,
+                "where takes",
+            ),
+        ],
+    )
+    def test_refused_and_nothing_is_read(self, project, condition, error, match):
+        with pytest.raises(error, match=match):
+            _source().where(condition)
+        assert fake_spiral_sdk.scan_log == []
+
+
+class TestSaved:
+    """A restriction to tuples is saved, loaded and reported like any other."""
+
+    def test_source_config_round_trip(self, project):
+        restricted = _source().where(cols("unit", "group").is_in(_WANTED_SWAPPED))
+
+        config = json.loads(json.dumps(restricted.to_config()))
+        loaded = SpiralDBTableSource.from_config(config)
+
+        assert loaded.condition == restricted.condition
+        assert _pairs(loaded) == _WANTED
+
+    @pytest.mark.parametrize("orchestrator", [None, AsyncPipelineOrchestrator])
+    def test_a_job_reports_and_reloads_the_restriction(
+        self, project, tmp_path, orchestrator
+    ):
+        @function_pod(output_keys="half")
+        def halve(score: float | None) -> float | None:
+            return None if score is None else score / 2
+
+        restricted = _source(source_id="pairs", tag_only_columns=True).where(
+            cols("group", "unit").is_in(_WANTED)
+        )
+        job = PipelineJob(name="tuples", database=DeltaTableDatabase(tmp_path / "db"))
+        with job:
+            halve.pod(restricted, label="halve")
+
+        summary = job.run(orchestrator=orchestrator() if orchestrator else None)
+
+        assert summary.conditions == {"pairs": cols("group", "unit").is_in(_WANTED)}
+        rows = job.nodes["halve"].as_table().select(["group", "unit"]).to_pylist()
+        assert {(r["group"], r["unit"]) for r in rows} == _WANTED
+        path = tmp_path / "job.json"
+        job.save(path)
+        loaded = PipelineJob.load(path, database=DeltaTableDatabase(tmp_path / "db"))
+        loaded_source = loaded.nodes["pairs"].bound_source
+        assert isinstance(loaded_source, SpiralDBTableSource)
+        assert loaded_source.condition == restricted.condition
+        assert loaded.run(load_only=True).conditions == summary.conditions
