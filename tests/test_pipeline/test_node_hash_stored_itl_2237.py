@@ -260,7 +260,11 @@ def test_discovery_tells_two_node_hashes_of_one_content_hash_apart() -> None:
     assert {entry.node_content_hash for entry in entries} == {
         job.nodes["fn"].content_hash()
     }
-    by_node = {entry.node_hash.to_prefixed_digest(): entry for entry in entries}
+    by_node = {
+        entry.node_hash.to_prefixed_digest(): entry
+        for entry in entries
+        if entry.node_hash is not None
+    }
     own = by_node[job.nodes["fn"].node_hash().to_prefixed_digest()]
     foreign = by_node[FOREIGN]
     assert own.pipeline_record_count == 3

@@ -462,7 +462,8 @@ def own_rows_mask(table: pa.Table, own: Mapping[str, bytes | None]) -> Any:
             pc.is_null(table[column])
             if value is None
             else pc.fill_null(
-                pc.equal(table[column], pa.scalar(value, pa.large_binary())), False
+                pc.equal(table[column], pa.scalar(value, pa.large_binary())),
+                pa.scalar(False),
             )
         )
         mask = pc.and_(mask, holds)
