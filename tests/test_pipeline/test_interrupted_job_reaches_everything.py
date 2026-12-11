@@ -82,6 +82,7 @@ def _rows(stream: Any) -> list[Any]:
     """Every row of ``stream`` read on the async path."""
 
     async def collect() -> list[Any]:
+        """Collect the stream's rows through its async iterator."""
         return [row async for row in stream.async_iter_data()]
 
     return asyncio.run(collect())
@@ -158,6 +159,7 @@ def test_a_prebuilt_stream_over_a_slot_of_a_marked_job_refuses() -> None:
         CALLS.clear()
 
         def bind(job: PipelineJob = job) -> None:
+            """Bind the new sources (the call stopped)."""
             job.bind(sources=_new_sources())
 
         if not _stopped(bind, BIND_LINES, line):
@@ -257,6 +259,7 @@ def test_a_restoration_refused_for_shared_graph_keys_leaves_the_job_usable(
     job.bind(sources={"input": _source()})
 
     def refuse(*_: Any) -> None:
+        """Refuse the graph-key check, as a validation failure the test injects."""
         raise InconsistentSourceError("two nodes under one graph key")
 
     monkeypatch.setattr(PipelineJob, "_require_one_node_per_graph_key", refuse)

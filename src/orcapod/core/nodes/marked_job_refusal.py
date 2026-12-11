@@ -80,8 +80,11 @@ async def clean_up_after_refusal(
     """Run a refused producer's cleanup so no reader waits on it (ITL-2210).
 
     A producer refused on a marked job still closes or fails its output and closes
-    its inputs. The refusal is what the caller sees: a step that fails is noted on
-    ``error``, and the next step runs.
+    its record-batch inputs. A row channel has no reader-side release, so a row
+    input is left unread, as on every other early raise of a row-channel
+    ``async_execute``: the caller's task group (the orchestrator's) cancels its
+    producer when the node raises. The refusal is what the caller sees: a step
+    that fails is noted on ``error``, and the next step runs.
 
     Args:
         error: The refusal, raised by the caller after this returns.

@@ -81,6 +81,10 @@ ANY_REFUSAL_OF_THE_BIND = (
 )
 
 
+# Seconds another thread may take to be refused while a bind is paused.
+_WORKER_WAIT = 10.0
+
+
 @pytest.fixture(autouse=True)
 def _reset_calls() -> None:
     """Start every test with no recorded function calls or deliveries."""
@@ -591,8 +595,10 @@ def test_another_thread_is_refused_while_an_operation_is_in_progress() -> None:
     ephemeral = node.ephemeral_result_database
     outcomes: dict[str, str] = {}
     same_thread: list[int] = []
+    stuck: list[threading.Thread] = []
 
     def other_thread() -> None:
+        """Try a read and a setting change from this thread, recording each outcome."""
         for what, use in (
             ("read", lambda: prebuilt.as_table()),
             (
@@ -608,13 +614,17 @@ def test_another_thread_is_refused_while_an_operation_is_in_progress() -> None:
                 outcomes[what] = "accepted"
 
     def trace(frame: FrameType, event: str, arg: Any) -> Any:
+        """At the bind's first line with the slot rebound, read, run ``other_thread``, then stop."""
         if frame.f_code.co_name != "_apply_source_bindings":
             return None
         if event == "line" and slot.bound_source is replacement and not same_thread:
             same_thread.append(slot.as_table().num_rows)
-            worker = threading.Thread(target=other_thread)
+            worker = threading.Thread(target=other_thread, daemon=True)
             worker.start()
-            worker.join()
+            worker.join(timeout=_WORKER_WAIT)
+            if worker.is_alive():
+                # Unwind the bind, so it releases what the worker waits for.
+                stuck.append(worker)
             raise KeyboardInterrupt
         return trace
 
@@ -625,6 +635,9 @@ def test_another_thread_is_refused_while_an_operation_is_in_progress() -> None:
             job.bind(sources={"input": replacement})
     finally:
         sys.settrace(previous)
+    for worker in stuck:
+        worker.join(timeout=_WORKER_WAIT)
+    assert not stuck, "the other thread did not end while the bind was paused"
     assert same_thread == [3]
     assert re.fullmatch(refused(READ, BIND), outcomes["read"]), outcomes
     assert re.fullmatch(refused(CHANGE, BIND), outcomes["setting"]), outcomes
@@ -684,6 +697,7 @@ def test_an_exception_in_the_inner_handler_does_not_let_the_outer_clear_the_mark
     mark_file, mark_function = MARK
 
     def trace(frame: FrameType, event: str, arg: Any) -> Any:
+        """Raise ``KeyboardInterrupt`` in the inner mark's exception handler."""
         code = frame.f_code
         if (Path(code.co_filename).name, code.co_name) != (mark_file, mark_function):
             return None
@@ -768,6 +782,7 @@ def test_a_side_effect_coroutine_created_before_the_mark_refuses_when_awaited() 
     tables = database.list_table_paths()
 
     async def deliver() -> list[Any]:
+        """Send the rows of a fresh source into the input, then close it."""
         for row in _slot_source("independent", [1, 2, 3]).iter_data():
             await inputs.writer.send(row)
         await inputs.writer.close()
@@ -816,6 +831,7 @@ def test_a_member_interposed_by_multiple_inheritance_is_the_one_called() -> None
     class Interposed(SourceNodeBase, ABC):
         @override
         def validate(self, source: Any) -> None:
+            """Record that this interposed override, not the job node's, was called."""
             seen.append("interposed")
 
     class Combined(SourceJobNode, Interposed):  # pyright: ignore[reportIncompatibleMethodOverride, reportUnsafeMultipleInheritance]  # the arrangement under test
@@ -839,6 +855,7 @@ def test_a_subclass_override_that_calls_its_base_refuses_with_it() -> None:
     class WrappedRun(FunctionJobNode):
         @functools.wraps(FunctionJobNode.run)
         def run(self, *, load_only: bool = False) -> Any:  # pyright: ignore[reportIncompatibleMethodOverride]  # the wrapped override under test
+            """Call the base ``run``, whose check refuses on a marked job."""
             return super().run(load_only=load_only)
 
     job = PipelineJob("wrapped", InMemoryArrowDatabase(), auto_compile=False)
@@ -864,9 +881,11 @@ def test_a_subclass_may_add_a_cached_property_or_a_partial_method() -> None:
     class WithExtras(FunctionJobNode):
         @functools.cached_property
         def extra(self) -> int:
+            """A public cached property of a user subclass."""
             return 3
 
         def _scaled(self, factor: int) -> int:
+            """Return ``factor``, the body of the partial method ``doubled``."""
             return factor
 
         doubled = functools.partialmethod(_scaled, 2)
@@ -891,6 +910,7 @@ def _stopping_block_cleanup(operation: str, line: int) -> Any:
     stops: list[int] = []
 
     def trace(frame: FrameType, event: str, arg: Any) -> Any:
+        """Raise ``KeyboardInterrupt`` once, at ``line`` of the mark of ``operation``."""
         code = frame.f_code
         if (Path(code.co_filename).name, code.co_name) != (mark_file, mark_function):
             return None
@@ -1097,6 +1117,7 @@ def test_a_run_checks_the_job_once_per_row_beyond_a_fixed_number(
     counts: list[int] = []
 
     def counted(self: PipelineJob, action: str) -> None:
+        """Count this check of the job, then make it."""
         counts[-1] += 1
         original(self, action)
 
@@ -1178,6 +1199,14 @@ def test_every_inspection_member_answers_on_a_marked_job(
     assert DELIVERED == []
 
 
+def _retired(slot: Any) -> bool:
+    """Whether ``_retire_from`` has run for ``slot``: retired and ownerless."""
+    return (
+        slot._retired_from is not None  # pyright: ignore[reportPrivateUsage]  # the retirement under test
+        and slot._binding_owner is None  # pyright: ignore[reportPrivateUsage]  # the retirement under test
+    )
+
+
 def test_a_retired_slot_refuses_after_its_marked_job_is_collected(
     tmp_path: Path,
 ) -> None:
@@ -1197,7 +1226,7 @@ def test_a_retired_slot_refuses_after_its_marked_job_is_collected(
             lambda job=job: _extend_two_slots(job), RELEASE_LINES, line, COMPILING
         ):
             raise AssertionError("no stop retired the slot under a standing mark")
-        if marked(job) and job.nodes.get("input_0") is not slot:
+        if marked(job) and job.nodes.get("input_0") is not slot and _retired(slot):
             break
     job_ref = weakref.ref(job)
     del job
@@ -1240,6 +1269,7 @@ def test_a_member_reached_while_a_marked_job_is_drawn_still_refuses() -> None:
     schema_of = source.output_schema
 
     def attempt(use: Any) -> None:
+        """Call ``use``, recording its refusal text or ``"served"``."""
         try:
             use()
         except RuntimeError as exc:
@@ -1248,6 +1278,7 @@ def test_a_member_reached_while_a_marked_job_is_drawn_still_refuses() -> None:
             outcomes.append("served")
 
     def schema(*args: Any, **kwargs: Any) -> Any:
+        """Try three uses of marked jobs while the diagram reads the schema, then answer it."""
         attempt(lambda: other.nodes["input"].as_table())
         attempt(foreign.get_all_records)
         attempt(lambda: total.set_ephemeral_database(replacement))
@@ -1279,12 +1310,14 @@ def test_a_task_scheduled_while_a_job_is_drawn_does_not_inherit_an_exemption() -
     schema_of = source.output_schema
 
     async def read() -> Any:
+        """Read the marked job's stored records, after the diagram returned."""
         return foreign.get_all_records()
 
     async def draw() -> list[Any]:
         tasks: list[asyncio.Task[Any]] = []
 
         def schema(*args: Any, **kwargs: Any) -> Any:
+            """Schedule ``read`` as a task while the diagram reads the schema, then answer it."""
             tasks.append(asyncio.ensure_future(read()))
             return schema_of(*args, **kwargs)
 
@@ -1324,7 +1357,11 @@ def test_a_marked_slots_schema_does_not_poll_its_source() -> None:
     impl = FakeDynamicSource([table], schema_override=schema)
     with pytest.warns(Warning):
         source = PollingSource(
-            impl, tag_columns="k", record_id_columns="k", source_id="poll"
+            impl,
+            tag_columns="k",
+            record_id_columns="k",
+            source_id="poll",
+            tag_only_columns=True,
         )
     job = PipelineJob("poll_job", InMemoryArrowDatabase())
     with job:
@@ -1361,6 +1398,7 @@ def test_a_marked_stale_nodes_held_row_count_changes_nothing() -> None:
     assert node.is_stale
 
     def state() -> tuple[int, Any, Any]:
+        """The node's cache, run counts and run time, to compare before and after."""
         return (
             len(node._cached_output_datas),  # pyright: ignore[reportPrivateUsage]  # the cache inspected
             node._run_entry_counts,  # pyright: ignore[reportPrivateUsage]  # the run counts inspected
@@ -1384,6 +1422,7 @@ def test_a_function_node_subclass_computes_the_instance_ids_of_a_run() -> None:
     class CountingNode(FunctionJobNode):
         @override
         def compute_instance_id(self, tag: Any, input_data: Any) -> Any:
+            """Record the input ``x`` of each instance id computed, then compute it."""
             calls.append(input_data["x"])
             return super().compute_instance_id(tag, input_data)
 

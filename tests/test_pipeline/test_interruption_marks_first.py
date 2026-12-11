@@ -187,6 +187,7 @@ def _stopping_at_line(
     stopped = [False]
 
     def trace(frame: FrameType, event: str, arg: Any) -> Any:
+        """Count line events of ``lines``; raise ``KeyboardInterrupt`` at the chosen one."""
         nonlocal seen
         code = frame.f_code
         if (Path(code.co_filename).name, code.co_name) not in lines:
@@ -221,7 +222,8 @@ def _stopped(
     """Call ``call`` stopping at a line; see ``_stopping_at_line``.
 
     Returns:
-        Whether it was stopped (false: it completed first).
+        Whether it was stopped (false: it completed first). A stop the call
+        caught and returned from still counts: the sweep checks that job too.
     """
     with _stopping_at_line(lines, line, operation) as stopped:
         try:
@@ -230,6 +232,9 @@ def _stopped(
             assert stopped[0]
             assert_no_lock_left_held()
             return True
+    if stopped[0]:
+        assert_no_lock_left_held()
+        return True
     return False
 
 
@@ -247,6 +252,7 @@ def test_the_stop_helper_restores_the_previous_trace_hook() -> None:
     """``_stopping_at_line`` gives back the trace hook it found."""
 
     def hook(frame: FrameType, event: str, arg: Any) -> Any:
+        """A trace hook that observes nothing, to be restored afterwards."""
         return None
 
     previous = sys.gettrace()
@@ -257,6 +263,28 @@ def test_the_stop_helper_restores_the_previous_trace_hook() -> None:
         assert sys.gettrace() is hook
     finally:
         sys.settrace(previous)
+
+
+def test_the_stop_helper_counts_a_stop_the_call_caught() -> None:
+    """A stop the call catches and returns from still counts as a stop.
+
+    CodeRabbit on 46d96ca: ``_stopped`` returned false when the call caught the
+    injected ``KeyboardInterrupt``, so a sweep ended there without checking the
+    job; an operation that swallowed a late stop and left partial state unmarked
+    could pass.
+    """
+    job = _compiled_job(InMemoryArrowDatabase())
+
+    def bind_and_catch() -> None:
+        """Bind, catching the stop as a swallowing operation would."""
+        try:
+            job.bind(sources={})
+        except KeyboardInterrupt:
+            pass
+
+    assert _stopped(bind_and_catch, {("job.py", "bind")}, 1)
+    # A run that never reaches the selected line is still not a stop.
+    assert not _stopped(lambda: None, {("job.py", "bind")}, 1)
 
 
 # ----------------------------------------------------------------------------
@@ -309,6 +337,7 @@ def test_a_bind_stopped_at_any_line_leaves_the_job_unchanged_or_refusing(
         new_db = InMemoryArrowDatabase() if database == "changed" else None
 
         def bind(job: PipelineJob = job, new_db: Any = new_db) -> None:
+            """Bind the new sources and database (the call stopped)."""
             job.bind(sources=_new_sources(order), database=new_db)
 
         if not _stopped(bind, BIND_LINES, line):
@@ -357,6 +386,7 @@ def test_a_bound_source_setter_stopped_at_any_line_leaves_the_job_unchanged_or_r
         assert isinstance(slot, SourceJobNode)
 
         def assign(slot: SourceJobNode = slot, new: dict[str, Any] = new) -> None:
+            """Bind the new source to ``slot`` (the call stopped)."""
             slot.bound_source = new[slot_name]
 
         if not _stopped(assign, BIND_LINES, line):
@@ -592,6 +622,7 @@ def test_no_line_of_a_compile_shows_two_steps_under_one_label(tmp_path: Path) ->
     shown: list[list[str | None]] = []
 
     def watch(frame: FrameType, event: str, arg: Any) -> Any:
+        """At each compile line, record the labels of the job's nodes; raise nothing."""
         code = frame.f_code
         if (Path(code.co_filename).name, code.co_name) not in COMPILE_LINES:
             return None
@@ -645,6 +676,7 @@ def test_a_recording_stopped_at_any_line_leaves_the_job_unchanged_or_refusing(
     """
 
     def record(job: PipelineJob) -> None:
+        """Record a step over the slot; the block's exit compiles it."""
         with job:
             counted_product.pod(job.nodes["input"], label="extra")
 
@@ -714,6 +746,7 @@ def test_an_ephemeral_database_switch_stopped_at_any_line_refuses(level: str) ->
         job = _compiled_job(InMemoryArrowDatabase())
 
         def switch(job: PipelineJob = job) -> None:
+            """Set a new ephemeral database on the job or its node (the call stopped)."""
             if level == "job":
                 job.set_ephemeral_database(InMemoryArrowDatabase())
             else:
@@ -805,6 +838,7 @@ def test_a_database_attachment_stopped_at_any_line_never_mixes_stores(
         assert _references(node) == previous
 
         def attach(node: FunctionJobNode = node) -> None:
+            """Attach the new databases to ``node`` (the call stopped)."""
             node.attach_databases(new_db, ephemeral_database=new_ephemeral)
 
         if not _stopped(attach, ATTACH_LINES, line):
@@ -1147,6 +1181,7 @@ def test_an_outer_operation_does_not_clear_a_nested_interruption(
     nested_calls: list[bool] = []
 
     def with_a_caught_nested_interruption(self: Any, *args: Any, **kwargs: Any) -> Any:
+        """On the first call, interrupt a nested operation and catch it, then delegate."""
         if not nested_calls:
             nested_calls.append(True)
             assert marked(job)  # inside the outer operation's mark

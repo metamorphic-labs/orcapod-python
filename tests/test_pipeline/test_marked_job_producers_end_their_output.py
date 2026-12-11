@@ -22,6 +22,7 @@ from orcapod import PipelineJob
 from orcapod.channels import Channel
 from orcapod.core.operators import SelectDataColumns
 from orcapod.core.record_batch_channels import OutputChannel
+from orcapod.core.sources.cached_source import CachedSource
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.errors import UpstreamFailedError
 from orcapod.utils.provisional import reset_provisional_use_warnings
@@ -32,6 +33,7 @@ from tests.test_pipeline.test_marked_job_refuses_every_member import (
     _interrupt_a_bind,  # pyright: ignore[reportPrivateUsage]  # shared fixture
     _job_of_every_kind,  # pyright: ignore[reportPrivateUsage]  # shared fixture
     _loaded_job_of_every_kind,  # pyright: ignore[reportPrivateUsage]  # shared fixture
+    _slot_source,  # pyright: ignore[reportPrivateUsage]  # shared fixture
     _tap,  # pyright: ignore[reportPrivateUsage]  # shared fixture
 )
 from tests.test_pipeline.test_recompile_keeps_attached_nodes import BIND, CALLS
@@ -83,6 +85,47 @@ def test_a_refused_row_producer_closes_its_output(label: str) -> None:
     _interrupt_a_bind(job)
     assert _refuses_and_closes(job, label) == []
     assert CALLS == []
+
+
+@pytest.mark.parametrize("label", ["total", "selected", "tap"])
+def test_a_refused_row_consumer_leaves_no_blocked_producer_in_a_task_group(
+    label: str,
+) -> None:
+    """A producer blocked on a full input of a refused node is cancelled, not left.
+
+    CodeRabbit on 46d96ca (function_node 6287): a refused node does not read its
+    row input, so a producer with more rows than the input buffer holds blocks on
+    ``send``. A row channel has no reader-side release; the caller's task group,
+    as the orchestrator's, cancels the producer when the node raises. The group
+    ends within the timeout and raises the refusal.
+    """
+    job = _job_of_every_kind(InMemoryArrowDatabase())
+    _interrupt_a_bind(job)
+    node: Any = job.nodes[label]
+    inputs: Channel[Any] = Channel(buffer_size=1)
+    output: Channel[Any] = Channel(buffer_size=1)
+    rows = list(_slot_source("fresh", [1, 2, 3]).iter_data())  # three rows, buffer one
+
+    async def produce() -> None:
+        """Send more rows than the input buffer holds, then close it."""
+        for row in rows:
+            await inputs.writer.send(row)
+        await inputs.writer.close()
+
+    async def go() -> None:
+        """Run the producer and the refused node in one task group."""
+        async with asyncio.TaskGroup() as group:
+            group.create_task(produce())
+            if label == "total":
+                group.create_task(node.async_execute(inputs.reader, output.writer))
+            else:
+                group.create_task(node.async_execute([inputs.reader], output.writer))
+
+    with pytest.raises(ExceptionGroup) as raised:
+        asyncio.run(asyncio.wait_for(go(), _WAIT))
+    assert raised.group_contains(RuntimeError, match=refused("run", BIND))
+    assert CALLS == []
+    assert DELIVERED == []
 
 
 def test_a_refused_loaded_side_effect_node_closes_its_output(tmp_path: Path) -> None:
@@ -181,10 +224,21 @@ def test_a_stream_over_a_marked_slot_does_not_serve_its_kept_rows() -> None:
         next(rows)
 
 
-def test_a_marked_polling_slot_does_not_call_its_identity_callback() -> None:
+class _UserCache(CachedSource):
+    """A user's subclass of ``CachedSource``, adding nothing."""
+
+
+@pytest.mark.parametrize("wrapper", ["none", "cache subclass"])
+def test_a_marked_polling_slot_does_not_call_its_identity_callback(
+    wrapper: str,
+) -> None:
     """Finding at source_node 2418: ``identity_structure`` of a slot bound to a
     polling source called the implementation's ``identity()`` on a marked job.
-    It refuses; the memoized hashes still answer without calling it."""
+    It refuses; the memoized hashes still answer without calling it.
+
+    CodeRabbit on 46d96ca: a subclass of ``CachedSource`` over the polling source
+    was not unwrapped, so its slot called the callback on a marked job.
+    """
     import pyarrow as pa
 
     from orcapod.sources import PollingSource
@@ -211,9 +265,15 @@ def test_a_marked_polling_slot_does_not_call_its_identity_callback() -> None:
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")  # provisional: warned once per process
-            source = PollingSource(
-                impl, tag_columns="k", record_id_columns="k", source_id="poll"
+            source: Any = PollingSource(
+                impl,
+                tag_columns="k",
+                record_id_columns="k",
+                source_id="poll",
+                tag_only_columns=True,
             )
+            if wrapper == "cache subclass":
+                source = _UserCache(source, InMemoryArrowDatabase())
             job = PipelineJob("poll_job", InMemoryArrowDatabase())
             with job:
                 counted_total.pod(source, label="total")
