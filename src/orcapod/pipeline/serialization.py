@@ -2879,10 +2879,16 @@ def matches_saved_source_binding(source: RootSource, config: dict[str, Any]) -> 
 
 
 def _saved_row_selection(config: dict[str, Any]) -> dict[str, Any]:
-    """Extract saved settings that affect the rows returned under one identity."""
+    """Extract saved settings that affect the rows returned under one identity.
+
+    A defining restriction (ITL-2255) counts too: equal current rows under another
+    definition, or none, publish another dataset, so they restore no saved binding.
+    """
+    from orcapod.core.sources.base import DEFINING_RESTRICTION_KEY
+
     selection = {
         field: config[field]
-        for field in ("where", "limit", "asof", "max_rows")
+        for field in ("where", "limit", "asof", "max_rows", DEFINING_RESTRICTION_KEY)
         if field in config
     }
     for key in NESTED_SOURCE_CONFIG_KEYS:

@@ -19,6 +19,7 @@ import pytest
 
 from orcapod import PipelineJob, function_pod
 from orcapod.core.nodes.source_node import SourceJobNode
+from orcapod.errors import InconsistentSourceError
 from orcapod.databases import (
     ConnectorArrowDatabase,
     DeltaTableDatabase,
@@ -370,6 +371,64 @@ def test_a_saved_job_keeps_the_definition_apart_from_a_run_restriction(
         # A saved limit that is not the definition's is refused.
         with pytest.raises(ValueError, match="restriction that defines it"):
             SpiralDBTableSource.from_config({**config, "limit": 2})
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    ["no_definition", "definition_beneath_a_run_restriction"],
+)
+def test_a_restoration_needs_the_saved_definition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replacement: str
+) -> None:
+    """Review item on PR 770: equal current rows do not restore a saved definition.
+
+    A replacement bound for an unavailable saved source restores the saved binding
+    only when it holds the same defining restriction, not merely the same rows.
+    """
+    with fake_spiral_sdk.install(tmp_path / "spiral"):
+        table = fake_spiral_sdk.ExternalProject("p1").create_table(
+            "d1.units", key_schema=_KEYS
+        )
+        table.write(pa.Table.from_pydict(_ROWS, schema=_SCHEMA))
+        table.record(_SCHEMA)
+        library = _library_table()
+        if replacement == "no_definition":
+            stand_in = _units(where=library.condition, source_id="library_units")
+            assert not stand_in.restriction_defines_source
+        else:
+            stand_in = _units(
+                where={"g": 1},
+                source_id="library_units",
+                restriction_defines_source=True,
+            ).where(col("k") >= 2)
+        # Same kind, identity and current rows as the saved source.
+        assert stand_in.source_id == library.source_id
+        assert stand_in.content_hash() == library.content_hash()
+        assert stand_in.condition == library.condition
+        database = InMemoryArrowDatabase()
+        with PipelineJob("daily", database) as original:
+            _ = library.map_data(x="reading", w="mass", label="first")
+        path = tmp_path / "daily.json"
+        original.save(path)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                "orcapod.pipeline.serialization.resolve_source_from_config",
+                lambda _: None,
+            )
+            restored = PipelineJob.load(path, database)
+        slot = _slot(restored)
+        restored.bind(sources={slot: stand_in})
+        with (
+            restored,
+            pytest.raises(InconsistentSourceError, match="not as captured"),
+        ):
+            _ = restored.nodes["first"].map_data(reading="value", label="next")
+
+        restored.bind(sources={slot: library})
+        with restored:
+            _ = restored.nodes["first"].map_data(reading="value", label="next")
+        published = PipelineRepository(InMemoryArrowDatabase()).publish(restored)
+        assert published.version == 1
 
 
 def test_a_defining_restriction_needs_a_name_and_a_restriction(
