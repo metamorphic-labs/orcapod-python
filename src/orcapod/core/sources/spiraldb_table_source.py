@@ -1668,9 +1668,19 @@ class SpiralDBTableSource(RootSource):
         return snapshot
 
     def _can_restrict_to_keys(self) -> bool:
-        """Whether a private restriction preserves the source's read bounds."""
-        # A narrowed scan cannot tell whether the original read exceeds its cap.
-        return self._limit is None and self._max_rows is None
+        """Whether a private restriction preserves row bounds and record ID checks."""
+        if self._limit is not None or self._max_rows is not None:
+            return False
+        primary_key = set(self._primary_key)
+        record_keys = set(self._key_columns)
+        if not primary_key or not primary_key <= record_keys:
+            return False
+        # Additional ID columns can still fail validation outside the narrowed scan.
+        for name in record_keys - primary_key:
+            field = self._table_schema.field(name)
+            if field.nullable or pa.types.is_temporal(field.type):
+                return False
+        return True
 
     @override
     def restricted_to_keys(
@@ -1690,8 +1700,9 @@ class SpiralDBTableSource(RootSource):
 
         Returns:
             The restricted copy, or ``None`` when this source reads under a
-            ``limit`` or ``max_rows``, there is no tuple, or ``where`` refuses the
-            condition (a value it cannot push exactly).
+            ``limit`` or ``max_rows``, its record ID columns require a whole-read
+            validation, there is no tuple, or ``where`` refuses the condition (a
+            value it cannot push exactly).
         """
         from orcapod.types.condition import cols
 
@@ -1703,7 +1714,7 @@ class SpiralDBTableSource(RootSource):
             else:
                 condition = cols(*columns).is_in(rows)
             restricted = self.where(condition)
-        except (TypeError, ValueError):
+        except (OverflowError, TypeError, ValueError):
             return None
         restricted._snapshot_of = self._snapshot_of
         restricted._coalesce_batches = True

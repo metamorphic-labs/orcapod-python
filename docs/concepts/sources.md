@@ -880,7 +880,7 @@ from orcapod.sources import SpiralDBTableSource
 from orcapod.types import cols
 
 # A keyed table with the columns probe, timestamp, unit_id and spike_count.
-units = SpiralDBTableSource("my-project-123456", "unit_activity", max_rows=None)
+units = SpiralDBTableSource("my-project-123456", "unit_activity", dataset="my_dataset")
 wanted = units.where(cols("probe", "unit_id").is_in({("A", 5), ("A", 9), ("B", 12)}))
 ```
 
@@ -915,7 +915,9 @@ be matched. In a job, the table is instead read after the small input is complet
 import orcapod as op
 from orcapod.sources import SpiralDBTableSource
 
-units = SpiralDBTableSource("my-project-123456", "unit_activity", dataset="my_dataset")
+units = SpiralDBTableSource(
+    "my-project-123456", "unit_activity", dataset="my_dataset", max_rows=None
+)
 job = op.PipelineJob(name="views", database=op.databases.InMemoryArrowDatabase())
 with job:
     results = summarize.pod(probes, label="results")  # a few (probe, unit_id) rows
@@ -929,11 +931,13 @@ promises no row order: sort its table, or compare rows as a set). The restrictio
 execution detail. It appears in no hash, saved job, `condition` of the source or
 `RunSummary`, and it is combined with the table's own `where()`. The table node's own output
 is still the whole table, read only if it is read. A job pushes the keys only in this case:
-a `SpiralDBTableSource` with `max_rows=None` and no `limit` whose one consumer is a
+a `SpiralDBTableSource` with `max_rows=None`, no `limit`, and record IDs that
+include the table's primary key and need no extra validation, whose one consumer is a
 `Join` of two inputs,
 joined on tag columns that are all integers, strings, binary values, booleans, dates or
 microsecond timestamps (never floats, whose `0.0` and `-0.0` a join matches), and a small
-input of at most 65,536 rows with at most 256 distinct key tuples. In every other case,
+input of at most 65,536 rows with at most 256 distinct key tuples that can be
+represented in a scan restriction. In every other case,
 the table is read whole, as before. To rule it out when diagnosing, turn it off on the
 orchestrator: `job.run(orchestrator=op.SyncPipelineOrchestrator(join_key_pushdown=False))`
 (or `AsyncPipelineOrchestrator(join_key_pushdown=False)`).

@@ -10,7 +10,8 @@ complete, restricted to the key tuples that input holds
 The rule is deliberately narrow:
 
 - the node is a ``SourceJobNode`` the run does not hold, whose bound source's class
-  opts in to key restriction (a SpiralDB table without ``limit`` or ``max_rows`` today);
+  opts in to key restriction (a SpiralDB table whose record IDs are guaranteed unique,
+  without ``limit`` or ``max_rows``, today);
 - its one successor in the run's graph is a job operator node of exactly ``Join`` with
   two inputs, the other of which does not depend on this node (it is read first) and
   is not itself such a node (neither would be read first);
@@ -99,11 +100,11 @@ def exact_key_type(arrow_type: pa.DataType) -> bool:
 def _candidate(
     node: Any,  # pyright: ignore[reportExplicitAny]  # a graph node
     graph: GraphProtocol[Any],
-    held: Iterable[Any],  # pyright: ignore[reportExplicitAny]  # graph nodes
+    held_ids: set[int],
 ) -> tuple[Any, Any] | None:  # pyright: ignore[reportExplicitAny]  # graph nodes
     """The join and its other input, when ``node`` is a source node that may be
     restricted (every rule but the keys'); otherwise ``None``."""
-    if node in held or not reads_as_its_class(node, SourceJobNode):
+    if id(node) in held_ids or not reads_as_its_class(node, SourceJobNode):
         return None
     source = node.bound_source
     if source is None:
@@ -120,7 +121,7 @@ def _candidate(
         return None
     join = successors[0]
     if (
-        join in held
+        id(join) in held_ids
         or not reads_as_its_class(join, OperatorJobNode)
         or type(join.producer) is not Join
     ):
@@ -167,10 +168,10 @@ def plan_key_pushdowns(
     Returns:
         Each such source node, with its join, the join's other input and the keys.
     """
-    held_nodes = list(held)
+    held_ids = {id(node) for node in held}
     candidates: dict[Any, tuple[Any, Any]] = {}  # pyright: ignore[reportExplicitAny]  # graph nodes
     for node in graph.topological_sort():
-        found = _candidate(node, graph, held_nodes)
+        found = _candidate(node, graph, held_ids)
         if found is not None:
             candidates[node] = found
     plan: dict[Any, KeyPushdown] = {}  # pyright: ignore[reportExplicitAny]  # graph nodes
@@ -201,7 +202,8 @@ def key_tuples(
         The distinct tuples without a null, in no particular order; ``None`` (read the
         source whole) when the input holds more than ``MAX_KEY_ROWS`` rows, more than
         ``MAX_KEY_TUPLES`` distinct tuples, no tuple without a null, or a column whose
-        type is not the source's (the join itself then decides, as before).
+        type is not the source's (the join itself then decides, as before). Also
+        returns ``None`` when a value cannot be represented in the restriction.
     """
     if table.num_rows > MAX_KEY_ROWS:
         return None
@@ -212,11 +214,15 @@ def key_tuples(
         theirs = arrow_utils.normalize_to_large_types(source_types.field(name).type)
         if mine != theirs:
             return None
-    keys = table.select(list(columns)).drop_null()
-    if keys.num_rows == 0:
+    try:
+        keys = table.select(list(columns)).drop_null()
+        if keys.num_rows == 0:
+            return None
+        distinct = keys.group_by(list(columns), use_threads=False).aggregate([])
+        if distinct.num_rows > MAX_KEY_TUPLES:
+            return None
+        lists = [distinct.column(name).to_pylist() for name in columns]
+    except (pa.ArrowException, OverflowError, ValueError, TypeError, KeyError):
+        # Arrow can hold dates and timestamps that Python cannot represent.
         return None
-    distinct = keys.group_by(list(columns), use_threads=False).aggregate([])
-    if distinct.num_rows > MAX_KEY_TUPLES:
-        return None
-    lists = [distinct.column(name).to_pylist() for name in columns]
     return list(zip(*lists, strict=True))

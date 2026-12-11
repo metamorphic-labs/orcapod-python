@@ -10,6 +10,7 @@ against the disk-backed pyspiral fake, on synthetic data.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
@@ -22,10 +23,15 @@ from orcapod import PipelineJob, function_pod
 from orcapod.core.nodes.source_node import SourceJobNode
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.databases.spiraldb_keyed import connector as connector_module
-from orcapod.errors import SourceTooLargeError
+from orcapod.errors import (
+    InputValidationError,
+    RowFailuresWarning,
+    RowIdentifierError,
+    SourceTooLargeError,
+)
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.pipeline import key_demand
-from orcapod.sources import DictSource, SpiralDBTableSource
+from orcapod.sources import ArrowTableSource, DictSource, SpiralDBTableSource
 from orcapod.types import CacheMode, col
 from tests.test_databases import fake_spiral_sdk as fake
 
@@ -160,6 +166,11 @@ def _sorted_rows(table: pa.Table | None) -> list[tuple[Any, ...]]:
     """``table``'s sorted rows, with repeatable columns only."""
     assert table is not None
     kept = table.drop_columns([c for c in table.column_names if c in _UNREPEATABLE])
+    # Compare temporal values at Arrow precision, including dates outside Python's range.
+    for i, field in enumerate(kept.schema):
+        if pa.types.is_date(field.type) or pa.types.is_timestamp(field.type):
+            physical = pa.int32() if pa.types.is_date32(field.type) else pa.int64()
+            kept = kept.set_column(i, field.name, kept.column(i).cast(physical))
     names = sorted(kept.column_names)
     return sorted(
         (tuple((n, _frozen(row[n])) for n in names) for row in kept.to_pylist()),
@@ -497,33 +508,366 @@ def test_the_switch_is_an_orchestrator_argument(
         ]
 
 
-def test_the_source_nodes_own_output_is_its_whole_read(project: Any) -> None:
+@pytest.mark.parametrize("route", ["sync", "async"])
+def test_the_source_nodes_own_output_is_its_whole_read(
+    project: Any, route: Route
+) -> None:
     """The source node's output in the run's result is the whole table, read when
     first read; the join alone received the restricted rows."""
     results: list[Any] = []
 
-    class Keeping(SyncPipelineOrchestrator):
+    class KeepingSync(SyncPipelineOrchestrator):
         def run(self, graph: Any, **kwargs: Any) -> Any:  # pyright: ignore[reportImplicitOverride, reportIncompatibleMethodOverride]
             result = super().run(graph, **kwargs)
             results.append(result)
             return result
 
-    job = PipelineJob(name="j", database=InMemoryArrowDatabase())
+    class KeepingAsync(AsyncPipelineOrchestrator):
+        async def run_async(self, graph: Any, **kwargs: Any) -> Any:  # pyright: ignore[reportImplicitOverride, reportIncompatibleMethodOverride]
+            result = await super().run_async(graph, **kwargs)
+            results.append(result)
+            return result
+
+    outputs = []
+    for pushdown in (True, False):
+        job = PipelineJob(name="j", database=InMemoryArrowDatabase())
+        with job:
+            _view()(_small(("group", "unit")))
+        fake.scan_log.clear()
+        if route == "sync":
+            job.run(orchestrator=KeepingSync(join_key_pushdown=pushdown))
+        else:
+            asyncio.run(
+                job.run_async(orchestrator=KeepingAsync(join_key_pushdown=pushdown))
+            )
+        assert [s.key_ranges is not None for s in fake.scan_log] == [pushdown]
+        result = results.pop()
+        (source,) = [
+            n
+            for n in result.node_outputs
+            if isinstance(n, SourceJobNode)
+            and isinstance(n.bound_source, SpiralDBTableSource)
+        ]
+        whole = result.node_outputs[source].as_table(all_info=True)
+        assert whole.num_rows == _WIDE_ROWS
+        outputs.append(_sorted_rows(whole))
+        assert [s.key_ranges is not None for s in fake.scan_log] == (
+            [True, False] if pushdown else [False]
+        )
+    assert outputs[0] == outputs[1]
+
+
+def _write_key_table(
+    project: fake.ExternalProject, table: pa.Table, key: tuple[str, ...]
+) -> None:
+    """Publish a table used by the typed-key and record-ID tests."""
+    project.create_table(
+        "default.typed", key_schema=[table.schema.field(name) for name in key]
+    ).write(table)
+    fake.migrate("p", {"typed": table.schema})
+
+
+@pytest.mark.parametrize("route", ["sync", "async"])
+@pytest.mark.parametrize("multiple", [False, True], ids=["single", "three-data-tags"])
+@pytest.mark.parametrize(
+    ("arrow_type", "values"),
+    [
+        (pa.bool_(), [True, False]),
+        (pa.large_binary(), [b"\x00", b"\xff"]),
+        (pa.date32(), [-10, 20]),
+        (pa.timestamp("us"), [-10, 20]),
+        (pa.timestamp("us", tz="UTC"), [-10, 20]),
+        (pa.timestamp("us", tz="America/New_York"), [-10, 20]),
+    ],
+    ids=["bool", "binary", "date", "naive", "utc", "new-york"],
+)
+def test_typed_join_keys_with_nulls_match_the_whole_read(
+    project: fake.ExternalProject,
+    monkeypatch: pytest.MonkeyPatch,
+    route: Route,
+    multiple: bool,
+    arrow_type: pa.DataType,
+    values: list[Any],
+) -> None:
+    first, second = values
+    table = pa.table(
+        {
+            "row_key": [1, 2, 3, 4],
+            "key": pa.array([first, second, first, second], arrow_type),
+            "probe": ["A", "A", "B", "B"],
+            "unit": [1, 2, 1, 2],
+            "value": [10, 20, 30, 40],
+        }
+    )
+    primary = ("probe", "unit", "row_key") if multiple else ("row_key",)
+    _write_key_table(project, table, primary)
+
+    def steps(_small_input: Any) -> None:
+        tags = ["unit", "key", "probe"] if multiple else ["key"]
+        small_table = pa.table(
+            {
+                "note": ["wanted", "null"],
+                "unit": [1, 2],
+                "key": pa.array([first, None], arrow_type),
+                "probe": ["A", "B"],
+                "weight": [0.5, 0.75],
+            }
+        )
+        if not multiple:
+            small_table = small_table.select(["note", "key", "weight"])
+        other = ArrowTableSource(
+            small_table,
+            tag_columns=tags,
+            tag_only_columns=not multiple,
+            source_id="typed_small",
+        )
+        big = SpiralDBTableSource(
+            "p",
+            "typed",
+            max_rows=None,
+            tag_columns=["probe", "key", "unit"] if multiple else ["key"],
+            tag_only_columns=True,
+        )
+        other.join(big, label="view")
+
+    got, whole = _compare(monkeypatch, steps, route)
+    expected_matches = 1 if multiple else 2
+    assert len(got["rows"]["view"]) == expected_matches
+    (scan,) = got["scans"]
+    (full_scan,) = whole["scans"]
+    assert scan.rows_read == expected_matches
+    assert full_scan.rows_read == table.num_rows
+    assert (scan.key_ranges is not None) == multiple
+
+
+@pytest.mark.parametrize("route", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("arrow_type", "outside_python"),
+    [(pa.date32(), 4_000_000), (pa.timestamp("us"), 320_000_000_000_000_000)],
+    ids=["date", "timestamp"],
+)
+def test_a_temporal_key_outside_python_range_falls_back_to_the_whole_read(
+    project: fake.ExternalProject,
+    monkeypatch: pytest.MonkeyPatch,
+    route: Route,
+    arrow_type: pa.DataType,
+    outside_python: int,
+) -> None:
+    table = pa.table(
+        {"row_key": [1, 2], "key": pa.array([0, 1], arrow_type), "value": [10, 20]}
+    )
+    _write_key_table(project, table, ("row_key",))
+
+    def steps(_small_input: Any) -> None:
+        other = ArrowTableSource(
+            pa.table(
+                {
+                    "key": pa.array([0, outside_python], arrow_type),
+                    "note": ["match", "outside"],
+                }
+            ),
+            tag_columns=["key"],
+            tag_only_columns=True,
+            source_id="temporal_small",
+        )
+        big = SpiralDBTableSource(
+            "p", "typed", max_rows=None, tag_columns=["key"], tag_only_columns=True
+        )
+        other.join(big, label="view")
+
+    got, whole = _compare(monkeypatch, steps, route)
+    assert len(got["rows"]["view"]) == 1
+    assert (
+        [(s.filter, s.rows_read) for s in got["scans"]]
+        == [(s.filter, s.rows_read) for s in whole["scans"]]
+        == [(None, table.num_rows)]
+    )
+
+
+@pytest.mark.parametrize("route", ["sync", "async"])
+def test_mismatched_join_key_types_are_refused_with_or_without_pushdown(
+    project: Any, route: Route
+) -> None:
+    orchestrator = (
+        SyncPipelineOrchestrator if route == "sync" else AsyncPipelineOrchestrator
+    )
+    errors = []
+    for pushdown in (True, False):
+        job = PipelineJob(name="mismatched", database=InMemoryArrowDatabase())
+        with pytest.raises(InputValidationError, match="unit") as failure:
+            with job:
+                other = ArrowTableSource(
+                    pa.table(
+                        {"unit": pa.array([1, 2], pa.int32()), "note": ["one", "two"]}
+                    ),
+                    tag_columns=["unit"],
+                    tag_only_columns=True,
+                )
+                big = SpiralDBTableSource(
+                    "p", "wide", tag_only_columns=True, max_rows=None
+                )
+                other.join(big, label="view")
+            job.run(orchestrator=orchestrator(join_key_pushdown=pushdown))
+        errors.append(str(failure.value))
+    assert errors[0] == errors[1]
+
+
+@pytest.mark.parametrize("route", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("record_id_columns", "values", "message"),
+    [
+        (("rid",), [7, 7], "key values must be unique"),
+        (("row_key", "rid"), [7, None], "null"),
+    ],
+    ids=["duplicate-custom-id", "null-extra-id-column"],
+)
+def test_the_join_does_not_skip_source_record_id_validation(
+    project: fake.ExternalProject,
+    route: Route,
+    record_id_columns: tuple[str, ...],
+    values: list[int | None],
+    message: str,
+) -> None:
+    table = pa.table({"row_key": [1, 2], "rid": values, "key": ["wanted", "other"]})
+    _write_key_table(project, table, ("row_key",))
+    orchestrator = (
+        SyncPipelineOrchestrator if route == "sync" else AsyncPipelineOrchestrator
+    )
+    errors = []
+    for pushdown in (True, False):
+        job = PipelineJob(name="invalid_ids", database=InMemoryArrowDatabase())
+        with job:
+            other = DictSource(
+                [{"key": "wanted", "note": "match"}],
+                tag_columns=["key"],
+                tag_only_columns=True,
+            )
+            big = SpiralDBTableSource(
+                "p",
+                "typed",
+                max_rows=None,
+                tag_columns=["key"],
+                tag_only_columns=True,
+                record_id_columns=record_id_columns,
+            )
+            other.join(big, label="view")
+        with pytest.raises(RowIdentifierError, match=message) as failure:
+            job.run(orchestrator=orchestrator(join_key_pushdown=pushdown))
+        errors.append(str(failure.value))
+    assert errors[0] == errors[1]
+
+
+@pytest.mark.parametrize("route", ["sync", "async"])
+@pytest.mark.parametrize("record_id_columns", TAG_ORDERS)
+def test_custom_record_id_columns_covering_the_primary_key_allow_pushdown(
+    project: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    route: Route,
+    record_id_columns: tuple[str, str],
+) -> None:
+    def steps(small: Any) -> None:
+        big = SpiralDBTableSource(
+            "p",
+            "units",
+            max_rows=None,
+            tag_only_columns=True,
+            record_id_columns=record_id_columns,
+        )
+        small.join(big, label="view")
+
+    got, whole = _compare(monkeypatch, steps, route)
+    assert [s.rows_read for s in got["scans"]] == [len(_WANTED)]
+    assert [s.rows_read for s in whole["scans"]] == [len(_GROUPS) * _UNITS]
+
+
+@function_pod(output_keys=("score", "flag"))
+def score_or_fail(weight: float, note: str) -> tuple[float, bool]:
+    if note == "nA17":
+        raise RuntimeError("the join's other input failed")
+    return weight * 3, note.endswith("3")
+
+
+@pytest.mark.parametrize("route", ["sync", "async"])
+def test_a_failed_row_on_the_other_input_is_skipped_under_continue(
+    project: Any, monkeypatch: pytest.MonkeyPatch, route: Route
+) -> None:
+    def steps(small: Any) -> None:
+        results: Any = score_or_fail.pod(small, label="results")
+        big = SpiralDBTableSource("p", "wide", tag_only_columns=True, max_rows=None)
+        results.join(big, label="view")
+
+    with pytest.warns(
+        RowFailuresWarning, match="1 of 4 rows failed in node 'results'"
+    ) as warnings:
+        got, _ = _compare(monkeypatch, steps, route)
+    assert len(warnings) == 2
+    assert len(got["rows"]["view"]) == _expected_view(
+        [pair for pair in _WANTED if pair != ("A", 17)]
+    )
+
+
+@pytest.mark.parametrize("route", ["sync", "async"])
+def test_a_failure_on_the_other_input_is_raised_under_fail_fast(
+    project: Any, route: Route
+) -> None:
+    for pushdown in (True, False):
+        job = PipelineJob(name="failing_other", database=InMemoryArrowDatabase())
+        with job:
+            results: Any = score_or_fail.pod(_small(("group", "unit")), label="results")
+            big = SpiralDBTableSource("p", "wide", tag_only_columns=True, max_rows=None)
+            results.join(big, label="view")
+        with pytest.raises(RuntimeError, match="the join's other input failed"):
+            if route == "sync":
+                job.run(
+                    orchestrator=SyncPipelineOrchestrator(
+                        error_policy="fail_fast", join_key_pushdown=pushdown
+                    )
+                )
+            else:
+                asyncio.run(
+                    asyncio.wait_for(
+                        job.run_async(
+                            orchestrator=AsyncPipelineOrchestrator(
+                                error_policy="fail_fast", join_key_pushdown=pushdown
+                            )
+                        ),
+                        timeout=30,
+                    )
+                )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pushdown", [True, False])
+async def test_the_async_run_can_be_cancelled_before_the_other_input_yields_keys(
+    project: Any, pushdown: bool
+) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    @function_pod(output_keys=("score", "flag"))
+    async def waiting_score(weight: float, note: str) -> tuple[float, bool]:
+        started.set()
+        await release.wait()
+        return weight * 3, note.endswith("3")
+
+    job = PipelineJob(name="cancelled", database=InMemoryArrowDatabase())
     with job:
-        _view()(_small(("group", "unit")))
-    fake.scan_log.clear()
-    job.run(orchestrator=Keeping())
-    assert [s.key_ranges is not None for s in fake.scan_log] == [True]
-    (result,) = results
-    (source,) = [
-        n
-        for n in result.node_outputs
-        if isinstance(n, SourceJobNode)
-        and isinstance(n.bound_source, SpiralDBTableSource)
-    ]
-    whole = result.node_outputs[source].as_table()
-    assert whole.num_rows == _WIDE_ROWS
-    assert [s.key_ranges is not None for s in fake.scan_log] == [True, False]
+        results: Any = waiting_score.pod(_small(("group", "unit")), label="results")
+        big = SpiralDBTableSource("p", "wide", tag_only_columns=True, max_rows=None)
+        results.join(big, label="view")
+
+    task = asyncio.create_task(
+        job.run_async(
+            orchestrator=AsyncPipelineOrchestrator(join_key_pushdown=pushdown)
+        )
+    )
+    try:
+        await asyncio.wait_for(started.wait(), timeout=30)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=30)
+    assert job.last_run is None
 
 
 @pytest.mark.parametrize(

@@ -30,7 +30,8 @@ The orchestrators decide, from the run's graph, the classes and the declared typ
 after their join's other input is complete, restricted to that input's key tuples:
 
 - the node is a `SourceJobNode` the run does not hold, whose bound source supports the
-  restriction (`SpiralDBTableSource` with `max_rows=None` and no `limit`);
+  restriction (`SpiralDBTableSource` with `max_rows=None`, no `limit`, and record IDs
+  that include the table's primary key and need no extra validation);
 - its one successor is a job operator node of exactly `Join`, with two inputs; the other input
   does not depend on the node and is not itself such a node (neither would be read first);
 - the two inputs share at least one tag column, each of a type SpiralDB matches exactly as the
@@ -46,7 +47,8 @@ each column of the source's type. The source node then reads
 snapshot with `where(cols(...).is_in(tuples))`, combined with the source's own condition).
 The original scan stays in use when the source has a row cap. The narrow scan cannot tell
 whether the original read would have exceeded `max_rows`. It also stays in use when the
-threshold is exceeded, the key set is empty, or the source refuses the restriction.
+threshold is exceeded, the key set is empty, a key value cannot be converted for a
+restriction (such as a date outside Python's range), or the source refuses the restriction.
 
 - Sync (`SyncPipelineOrchestrator`): the source node is skipped in topological order and
   executed at its join's turn (`_execute_restricted`); the join gets the restricted stream
