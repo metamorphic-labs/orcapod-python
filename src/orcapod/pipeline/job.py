@@ -3213,12 +3213,16 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # a loaded node's own record). A loaded node compares it with its database and
         # warns on a difference; the database stays the source of truth.
         expected_rows: dict[str, int] = {}
+        # The node hash each function and operator node's stored rows hold (ITL-2237),
+        # used by a loaded node to select its stored rows.
+        node_hashes: dict[str, str] = {}
         for node in (self._persistent_node_map or {}).values():
             if not isinstance(
                 node, (FunctionJobNode, OperatorJobNode, SideEffectJobNode)
             ):
                 continue
             if isinstance(node, (FunctionJobNode, OperatorJobNode)):
+                node_hashes[node.label] = node._stored_view_node_hash().to_string()
                 stored_hash = node._stored_run_content_hash
                 if stored_hash is not None:
                     node_job_content_hashes[node.label] = stored_hash.to_string()
@@ -3241,6 +3245,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             "status": saved_run.get("status", status),
             "unbound_sources": saved_run.get("unbound_sources", unbound_sources),
             "node_job_content_hashes": node_job_content_hashes,
+            "node_hashes": node_hashes,
             # A separate, optional section: deleting it changes nothing but the
             # check (ITL-1043).
             **({"expected_rows": expected_rows} if expected_rows else {}),
@@ -4469,6 +4474,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # ITL-904 flag (node_has_stored_records) of older files is not used: the database
         # is the source of truth.
         expected_rows: dict[str, int] = run_block.get("expected_rows", {})
+        # The node hash each node's stored rows hold (ITL-2237); a node the file
+        # does not list uses its own node hash.
+        node_hashes: dict[str, str] = run_block.get("node_hashes", {})
 
         for node_hash, bp_node in bp_map.items():
             if isinstance(bp_node, _SourceNode):
@@ -4514,6 +4522,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     job_content_hash=live_content_hash,
                     expected_row_count=expected_rows.get(bp_node.label),
                     function_pod=bp_node.producer,
+                    job_node_hash=node_hashes.get(bp_node.label),
                 )
                 job._persistent_node_map[node_hash] = fjn
 
@@ -4544,6 +4553,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     restore_cache_path=read_only and not published,
                     fresh_run=as_template,
                     excluded_from_publication=read_only and published,
+                    job_node_hash=node_hashes.get(bp_node.label),
                 )
                 job._persistent_node_map[node_hash] = ojn
 
@@ -4776,6 +4786,7 @@ def _different_template_fields(
             "status",
             "unbound_sources",
             "node_job_content_hashes",
+            "node_hashes",
             "expected_rows",
             OPERATOR_INPUTS_KEY,
         }

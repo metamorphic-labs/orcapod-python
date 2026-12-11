@@ -52,7 +52,7 @@ Orcapod computes (developer, November 15, 2026; ITL-1154, revising ITL-945):
 | 4 | **A hash fed into another hash carries its label.** A nested hash in a structure is `{"__type__": "hash", "label": "<label>", "digest": "<hex>"}`; a value-hashed cell in a table is `<identifier>::<label>:<digest>`; the entry-id preimage, the operator-cache row, the pandas value hash and a directory's file entries take `b"<label>:" + digest`; the run snapshot takes `"<label>:<hex>"`. So two algorithms that happen to produce the same digest never feed the same input (a `File` whose bytes are some value's canonical JSON, and that value's `semantic_v1` hash), and renaming a label moves every hash it feeds. (This reverses ITL-945's rule 6, "a label never enters a hash computation".) |
 | 5 | A hash stored as a value in its own column or field carries its label: `"<label>:<hex>"` as text, `b"<label>:" + digest` in a binary column. |
 | 6 | A hash inside a name is the bare hex digest: path components, column names, the function `uri`, operator identity, source-node slot names, the run URI. The name's grammar fixes which algorithm produced the digest. A name that is later fed into a hash (the function `uri` in a pod's identity, system-tag column names in an entry-id table) is still a name: its digest moves whenever what it was computed from moves. |
-| 7 | **Source ids.** Every source id is `<kind>_v<N>:<name>` (ITL-1425): the kind part names the kind and implementation version that read the data, and Orcapod always adds it. The name is the given `source_id`, used exactly as given (`csv_v1:units`), or a default: `<label>:<hex>` when built from a hash (`dict_v1:arrow_v1:<hex>`), the location when built from where the data lives (`csv_v1:<path>`), or the job path and node hash for a job-backed derived source (`derived_v1:<job path>:content_hash_v1:<hex>`). A source id is split at its first `:`; the kind part never holds one. A value folded by an operation is `<operation label>:<hex>` (`batch_v1:<hex>`, `group_v1:<hex>`). A derived source over another source needs a `source_id` (ITL-1313). See "Default source ids and row identifiers". |
+| 7 | **Source ids.** Every source id is `<kind>_v<N>:<name>` (ITL-1425): the kind part names the kind and implementation version that read the data, and Orcapod always adds it. The name is the given `source_id`, used exactly as given (`csv_v1:units`), or a default: `<label>:<hex>` when built from a hash (`dict_v1:arrow_v1:<hex>`), the location when built from where the data lives (`csv_v1:<path>`), or the job path, node content hash and writer hash for a job-backed derived source (`derived_v1:<job path>:content_hash_v1:<hex>:node_hash_v1:<hex>`). A source id is split at its first `:`; the kind part never holds one. A value folded by an operation is `<operation label>:<hex>` (`batch_v1:<hex>`, `group_v1:<hex>`). A derived source over another source needs a `source_id` (ITL-1313). See "Default source ids and row identifiers". |
 | 8 | **Record ids.** A record id is the row identifier itself, as text: `row_<n>` (the position) or the canonical JSON of the key columns (`{"unit":"u1","time":1700000000}`). A record id is an opaque identifier string for the record, never treated as a hash of anything, whatever it is derived from (a position, key text, a hash, a lineage fold); some record ids carry information that is easy to extract, which nothing relies on. It holds no source id; the source id is the other system tag. A folded record id is `<operation label>:<hex>`, like a folded source id; a `Constant`'s is derived from the labelled `arrow_v1` hash text of its values (ITL-2213). A source-info token is `<source id>::<record id>::<column>`. A record id holds key values, which may contain `::`; a source id and a column name never do (both are refused), so a token is split at its first and its last `::` only. |
 | 9 | A random identifier (`uuid7`, `uuid4`: datagram and result ids, run ids) is not a hash and carries no label. |
 | 10 | **Handler routes.** A value handler describes its value as tagged data (`Encoded`), hashed by `semantic_v1`: `bytes` / `bytearray` as `{"__type__": "bytes", "hex": ...}`, `uuid.UUID` as `{"__type__": "uuid", "hex": ...}`. It returns a labelled hash of its own only when the identity needs a dedicated algorithm: external content (`File`, `Directory`) or a library value's canonical form (`numpy.ndarray`, torch, pandas, Polars, `pa.Table`, a Polars expression). |
@@ -88,7 +88,7 @@ Hash labels:
 | `polars_series_v1` | the Polars Series value hash (§1e) | `PolarsSeriesHandler.HASH_LABEL`, `hashing/semantic_hashing/builtin_handlers.py` |
 | `function_signature_v1` | the stored function signature hash: a function's declared interface ([Data function types](data-function-types.md)) | `FUNCTION_SIGNATURE_HASH_LABEL`, `core/data_function.py` |
 | `function_content_v1` | the stored function content hash: its source text from the `def` line on ([Data function types](data-function-types.md)) | `FUNCTION_CONTENT_HASH_LABEL`, `core/data_function.py` |
-| `pipeline_identity_v1` | a publication's job hash: SHA-256 of the canonical JSON list of every compiled node of the job, each the labelled text of its content (for a source node the bound source's content hash, or for a slot a loaded job could not rebuild the one its saved binding records, null for a slot that is not bound; for any other node null when a source node above it is null, else its content hash), pipeline hash and node hash (null for a custom operator and the nodes below it, which have none), sorted; no label, description, author, database binding or run state enters (ITL-2168) | `PIPELINE_IDENTITY_HASH_LABEL`, `pipeline/repository.py` |
+| `pipeline_identity_v1` | a publication's job hash: SHA-256 of the canonical JSON list of every compiled node of the job, each the labelled text of its content (for a source node the bound source's content hash, or for a slot a loaded job could not rebuild the one its saved binding records, null for a slot that is not bound; for any other node null when a source node above it is null, else its content hash), pipeline hash and node hash, sorted; no label, description, author, database binding or run state enters (ITL-2168) | `PIPELINE_IDENTITY_HASH_LABEL`, `pipeline/repository.py` |
 | `pipeline_document_v1` | a publication's document hash: SHA-256 of the canonical JSON of the saved job without `orcapod_version` (job and blueprint), without the run's `run_id`, `status`, `unbound_sources` and `expected_rows`, with the blueprint edges sorted; stored beside `job_hash` so that deciding whether to append a version reads metadata only (ITL-2168) | `PIPELINE_DOCUMENT_HASH_LABEL`, `pipeline/repository.py` |
 | `batch_v1` | the folded source id and record id of `Batch` (site 6b) | `BATCH_FOLD_LABEL`, `core/operators/batch.py` |
 | `group_v1` | the folded source id and record id of `GroupBy` (site 6b), and the merged source-info token of a data-tag group key | `GROUP_BY_FOLD_LABEL`, `core/operators/group_by.py` |
@@ -141,7 +141,7 @@ print(double.pod.uri)
 # ('double', 'ba1e0a0db33c4ca8ffd67ba2b02ce05a00f0fd5b9d16ab8153cc540fd67e55be', 'v0', 'python.function.v1')
 pipeline_table = next(p for p in rule_store.list_sources() if "_result" not in p)
 print("/".join(pipeline_table))
-# my_pipeline/double/ba1e0a0db33c4ca8ffd67ba2b02ce05a00f0fd5b9d16ab8153cc540fd67e55be/v0/python.function.v1/schema:c5017a4872a8f16b99ae544571d5f0459d59cb001451bde11021825f4c2c020f/pdb_v2
+# my_pipeline/double/ba1e0a0db33c4ca8ffd67ba2b02ce05a00f0fd5b9d16ab8153cc540fd67e55be/v0/python.function.v1/schema:c5017a4872a8f16b99ae544571d5f0459d59cb001451bde11021825f4c2c020f/pdb_v3
 
 # Stored columns hold labelled hashes; the system-tag column name holds a bare digest.
 stored = rule_store.get_all_records(pipeline_table)
@@ -149,6 +149,8 @@ print(ContentHash.from_prefixed_digest(stored["__input_data_hash"][0].as_py()))
 # arrow_v1:000002fcbe7eec1821a57679d34084a583d8282798563aa706ecb9c0c24382580de4df
 print(ContentHash.from_prefixed_digest(stored["__node_content_hash"][0].as_py()))
 # content_hash_v1:d688b2f1a0a210237819bf8acbbde5a7f784dff473250504bc7f2d3d1510b17a
+print(ContentHash.from_prefixed_digest(stored["__node_hash"][0].as_py()) == rule_node.node_hash())
+# True
 print([name for name in stored.column_names if name.startswith("_tag_source_id")])
 # ['_tag_source_id::a6cc3f4239c696722e50039db2c30e3fbd35b07dbfe9e07fe406ca71b5035af2']
 ```
@@ -201,7 +203,7 @@ IDs and adds a positional-policy marker to its content identity.
 | `DictSource` | `dict_v1` | `dict_v1:arrow_v1:<hex>` of the table |
 | `ListSource` | `list_v1` | `list_v1:arrow_v1:<hex>` of the table |
 | `DataFrameSource` | `data_frame_v1` | `data_frame_v1:arrow_v1:<hex>` of the table |
-| `DerivedSource` (a node's records; `node.as_source()`) | `derived_v1` | `derived_v1:<job path>:content_hash_v1:<hex>` of the job name and the node's content hash |
+| `DerivedSource` (a node's records; `node.as_source()`) | `derived_v1` | `derived_v1:<job path>:content_hash_v1:<hex>:node_hash_v1:<hex>` of the job name, the node's content hash and the writer hash its rows hold (ITL-2237) |
 | `DerivedSource` with `tags_as_data` | `derived_v1` | same default as the plain form for a job node. For an origin source, `source_id` is required (ITL-1313) |
 | `CSVSource` | `csv_v1` | `csv_v1:<file path as passed>` |
 | `DeltaTableSource` | `delta_table_v1` | `delta_table_v1:<path or URI of the table folder as passed>` |
@@ -409,7 +411,7 @@ test session with `-p tests.test_hashing.hash_site_trace`.
 | fold of a derived row's lineage | the canonical JSON array of triples in record-id column-name order, flattened as record-id column name, source-id value, and record-id value | SHA-256 hex after the operation's label, `derived_row_v1` | derived source record id and the corresponding source-info tokens | `core/sources/derived_source.py:DerivedSource._derive_from`, `utils/arrow_utils.py:fold_system_tag_values` |
 | `Constant` record id | the row's values as a one-row table: names, Arrow types and values (column order does not count) | starfix, `arrow_v1`, as labelled text (`to_string()`) | the record id of a `Constant`'s one row (an opaque row identifier derived from its values; the source's content hash carries the record-id policy marker `row_values`, ITL-2213) and the corresponding source-info tokens | `core/sources/stream_builder.py:value_row_identifiers` |
 | run snapshot | sorted labelled sink hashes | SHA-256 hex, 16 digits | the run URI `<job>@<snapshot>` (a name) | `pipeline/job.py:PipelineJob._prepare_run`, `pipeline/job.py:PipelineJob._prepare_run.<locals>.<genexpr>` |
-| saved-job publication | the sorted list of every compiled node of the job, each `[content, pipeline hash, node hash]` as labelled text: for a source node the bound source's content hash (a slot a loaded job could not rebuild: the content hash its saved binding records; a slot not bound, never or after unbinding: null), for any other node null when a source node above it is null and otherwise its content hash; the node hash null where it is undefined (a custom operator and the nodes below it; their content and pipeline hashes still name the operator, so only their slot-name chain is left out, and the source nodes above enter it); every node enters so that a bound node upstream of an unbound one still contributes | SHA-256 of canonical JSON, `pipeline_identity_v1` | the publication's `job_hash`, what the publication computes; whether publishing appends a version compares this hash and the document hash, both stored | `pipeline/repository.py:_publication_hash`, `pipeline/repository.py:_source_content`, `pipeline/repository.py:_defined_node_hash` |
+| saved-job publication | the sorted list of every compiled node of the job, each `[content, pipeline hash, node hash]` as labelled text: for a source node the bound source's content hash (a slot a loaded job could not rebuild: the content hash its saved binding records; a slot not bound, never or after unbinding: null), for any other node null when a source node above it is null and otherwise its content hash; every node enters so that a bound node upstream of an unbound one still contributes | SHA-256 of canonical JSON, `pipeline_identity_v1` | the publication's `job_hash`, what the publication computes; whether publishing appends a version compares this hash and the document hash, both stored | `pipeline/repository.py:_publication_hash`, `pipeline/repository.py:_source_content`, `pipeline/repository.py:_defined_node_hash` |
 | saved-job publication document | the saved job without package versions and the run's `run_id`, `status`, `unbound_sources` and `expected_rows`, blueprint edges sorted; node labels and database bindings stay | SHA-256 of canonical JSON, `pipeline_document_v1` | the publication's stored `document_hash`, compared with `job_hash` to decide whether publishing appends a version | `pipeline/repository.py:_document_hash` |
 | user-class identity | a class's identity record | SHA-256 hex prefix | extension name `name@<fingerprint>` (a name) | `logical_types/user_class_identity.py:identity_string` |
 | database registry key | a database config, canonical JSON | SHA-256 hex, 8 digits | `db_<hex>` key in a saved job (a name) | `pipeline/serialization.py:DatabaseRegistry._make_key` |
@@ -433,8 +435,8 @@ test session with `-p tests.test_hashing.hash_site_trace`.
 | logical-type cell, scalar and container | a value-hashed cell's value hash | the Arrow table hash | `<identifier>::<label>:<digest>` with the label checked against the identifier; a container cell: count, then per element a marker, a u64 length and the element token | `hashing/visitors.py:SemanticHashingVisitor.visit_extension` |
 | entry-id preimage | the input row's data hash | the entry id, and through it the instance id, the record id and the side-effect log key | `b"<label>:" + digest` | `core/row_ids.py:entry_id_preimage` |
 | instance-id preimage | the row's entry id | the instance id | `b"<label>:" + digest` | `core/row_ids.py:instance_id_preimage` |
-| record-id preimage | the recording node's content hash, the row's instance id | the pipeline record id | `b"<label>:" + digest` | `core/row_ids.py:record_id_preimage` |
-| operator-cache row | the node content hash (`content_hash_v1`) | `_record_hash` | `b"<label>:" + digest` | `core/nodes/operator_node.py:OperatorJobNode._store_output_stream` |
+| record-id preimage | the recording node's content hash and node hash, the row's instance id | the pipeline record id | `b"<label>:" + digest` | `core/row_ids.py:record_id_preimage` |
+| operator-cache row | the node content hash (`content_hash_v1`) and writer hash (`node_hash_v1`) | `_record_hash` | `b"<label>:" + digest` | `core/nodes/operator_node.py:OperatorJobNode._store_output_stream` |
 | raw-stream tie-break | the Arrow hash (`arrow_v1`) of each row of a tie group | the canonical row order of a raw stream's identity table (compared as bytes, then the table is hashed whole) | `b"<label>:" + digest` | `utils/arrow_utils.py:canonical_identity_row_order` |
 | run snapshot | sink nodes' content hashes | the snapshot | `"<label>:<hex>"` | `pipeline/job.py:PipelineJob._prepare_run.<locals>.<genexpr>` |
 | pandas value hash | the ordered Arrow digest | the pandas value hash | `b"arrow_ordered_v1:" + digest` | `hashing/pandas_value_hash.py:pandas_frame_content_hash`, `hashing/pandas_value_hash.py:pandas_series_content_hash` |
@@ -447,6 +449,7 @@ test session with `-p tests.test_hashing.hash_site_trace`.
 |---|---|
 | `__input_data_hash`, `__output_data_hash` | `core/result_cache.py:ResultCache.store`, `core/result_cache.py:ResultCache.lookup`, `core/nodes/function_node.py:FunctionJobNode._add_pipeline_record`, `core/nodes/function_node.py:FunctionJobNode._prefetch_function_input` |
 | `__node_content_hash` (`content_hash_v1` for bound function and operator nodes) | `core/nodes/function_node.py:FunctionJobNode._add_pipeline_record`, `core/nodes/function_node.py:FunctionJobNode._fetch_joined_records`, `core/nodes/function_node.py:FunctionJobNode._stored_record_count`, `core/nodes/operator_node.py:OperatorJobNode._store_output_stream`, `core/nodes/operator_node.py:OperatorJobNode._filter_by_content_hash`, `core/sources/discovery.py:_pipeline_records_by_node` |
+| `__node_hash` (`node_hash_v1` of the node that wrote a pipeline or operator-cache row; ITL-2237) | `core/nodes/function_node.py:FunctionJobNode._add_pipeline_record`, `core/nodes/function_node.py:FunctionJobNode._own_row_values`, `core/nodes/operator_node.py:OperatorJobNode._store_output_stream`, `core/nodes/operator_node.py:OperatorJobNode._filter_by_content_hash`, `core/sources/discovery.py:_pipeline_records_by_node`, `pipeline/stored_source.py:stored_node_config` |
 | `__pipeline_instance_id`, the pipeline record id | `core/nodes/function_node.py:FunctionJobNode.compute_instance_id`, `core/nodes/function_node.py:FunctionJobNode._add_pipeline_record` |
 | `_record_hash` of operator-cache and cached-source tables; the operator cache's `__pipeline_entry_id` | `core/nodes/operator_node.py:OperatorJobNode._store_output_stream`, `core/sources/cached_source.py:CachedSource._live_records` |
 | side-effect log key and `entry_id` | `side_effects.py:_execute_side_effect_row` |
@@ -1379,7 +1382,7 @@ next preimage with its label (`to_prefixed_digest()`).
 |---|---|---|---|
 | **entry id** | the row's user tags, its system tags and its labelled input data hash | side-effect pods: hit or miss; functions that take the invocation context: `invocation_hash` | the side-effect log (its row key and its `entry_id` column); the operator cache's `__pipeline_entry_id` column |
 | **instance id** | the entry id and the source-info tokens of the row's data, in name order | a function node's lookup: is this instance stored? | the pipeline table's plain column `__pipeline_instance_id` |
-| **record id** | the recording node's `content_hash_v1` hash (`__node_content_hash`), the instance id and the result id (`__data_id`) | names a pipeline table row | the pipeline table's key and its column `__pipeline_record_id` |
+| **record id** | the recording node's `content_hash_v1` hash (`__node_content_hash`), its writer hash (`__node_hash`: `node_hash_v1`), the instance id and the result id (`__data_id`) | names a pipeline table row | the pipeline table's key and its column `__pipeline_record_id` |
 
 An entry is what arrived: tags and data. An instance is an entry arriving with one provenance:
 when an upstream result is computed again, the same values arrive with new tokens, and that
@@ -1431,7 +1434,7 @@ preimage = tag.as_table(columns={"system_tags": True})
 | **Algorithm** | `StarfixArrowHasher.hash_table(preimage)` — single-row Arrow table hash |
 | **Output format** | `ContentHash`; `bytes` in `b"{method}:{digest}"` format where stored |
 | **Uniqueness guarantee** | Unique per `(tag lineage, input_data content)` |
-| **Known exclusions** | `NODE_CONTENT_HASH_COL` excluded: the table path does not determine it (with the default pipeline-hash scope one table holds the rows of several nodes), so a pipeline row stores it in `__node_content_hash` and the record id, the table's key, covers it (Site 8b); the entry id and the instance id are a function of the row alone. The source-info tokens are excluded by design: they are provenance, and enter the instance id. |
+| **Known exclusions** | `NODE_CONTENT_HASH_COL` excluded: the table path does not determine it (with the default pipeline-hash scope one table holds the rows of several nodes), so a pipeline row stores it in `__node_content_hash` and the record id, the table's key, covers it (Site 8b); the entry id and the instance id are a function of the row alone. `__node_hash` (the node hash of the node that wrote the row, ITL-2237) enters the record id, as the content hash does, and no other id: two jobs that bind the same sources under other slot names have one content hash and two node hashes. The source-info tokens are excluded by design: they are provenance, and enter the instance id. |
 
 ---
 
@@ -1612,7 +1615,7 @@ November 26, 2026; to be reconsidered in ITL-1475).
 
 | Field | Value |
 |---|---|
-| **Inputs** | `__node_content_hash` (the recording node's `content_hash_v1` digest with its label, `pa.large_binary()`), `__pipeline_instance_id` (the instance id's labelled digest, `pa.large_binary()`) and `__data_id` (the bytes of the result id, `pa.large_binary()`). A pipeline row stores the three columns, so it gives its record id again from its own columns |
+| **Inputs** | `__node_content_hash` (the recording node's `content_hash_v1` digest with its label, `pa.large_binary()`), `__node_hash` (the recording node's `node_hash_v1` digest with its label, `pa.large_binary()`; ITL-2237), `__pipeline_instance_id` (the instance id's labelled digest, `pa.large_binary()`) and `__data_id` (the bytes of the result id, `pa.large_binary()`). A pipeline row stores the four columns, so it gives its record id again from its own columns |
 | **Algorithm** | `StarfixArrowHasher.hash_table(preimage)` |
 | **Output format** | `bytes` in `b"{method}:{digest}"` format, stored in `__pipeline_record_id`, and the table's key. One table holds the rows of every node with one pipeline hash, and two of them can record one instance with one stored result: the node's content hash in the preimage gives each its own record id, so each keeps its row (developer, November 26, 2026) |
 | **Uniqueness guarantee** | Unique per `(node, instance, result)` |
@@ -2231,9 +2234,9 @@ Every row Orcapod stores names its data context in the column `__data_context`:
 
 | Table | Layout (last path component) |
 |---|---|
-| Function-node pipeline table | `pdb_v2` |
+| Function-node pipeline table | `pdb_v3` |
 | Function result table | `rdb_v1`, after the revision of the data function type's record (`.../python.function.v1/rev1/rdb_v1`; see [Data function types](data-function-types.md)) |
-| Operator-node cache table | `odb_v3` |
+| Operator-node cache table | `odb_v4` |
 | Cached-source table | `sdb_v2` |
 | Side-effect invocation log | `tdb_v2` (provisional in 0.4.0) |
 
@@ -2247,8 +2250,22 @@ row. It is appended after the row's `_record_hash` is computed, so it is in no h
 no read of the cache presents it.
 
 Operator caches use the output stream's declared Arrow fields for records and their
-hashes under `odb_v3`. An `odb_v2` table is reported as an older layout and left
-untouched. LOG computes fresh records for the new layout.
+hashes. Every row of an `odb_v4` operator cache and of a `pdb_v3` pipeline table also
+stores `__node_hash`, the labelled node hash of the node that wrote it (ITL-2237): one
+table holds the rows of every node with one pipeline hash, also of jobs that bind the
+same sources under other slot names (one content hash, two node hashes), and a stored
+view keeps the rows that hold both its content hash and its node hash in both table
+scopes. A run writes under the hash of its current wiring. A loaded node reads an
+earlier saved run by the hash saved with it.
+A saved job records each function and operator node's node hash
+(`run.node_hashes`), and a loaded node reads by it. `odb_v3` and
+`pdb_v2` tables (and older) are reported as an older layout and left untouched. LOG
+computes fresh records for the new layout; an ordinary function node rebuilds its
+pipeline rows from the result tables (`rdb_v1`, unchanged) without calling the function.
+A function pod that takes the invocation context (`ctx_arg`) is the exception: it finds
+the `pdb_v2` table under its name and raises `SideEffectLogDataContextError` before it
+delivers anything (below, "Tables of another layout"), so its old `pdb_v2` tables must be
+handled first (moved out of the store, accepting that their inputs are delivered again).
 
 **Rows of the current data context are the current entries.** Key lookups match rows of the
 current data context only, and every read of a whole table (a node's `as_table()`,
@@ -2272,7 +2289,7 @@ current layout. They are not read, so they are reported without a number of rows
 
 ```text
 Found 2 tables written by an earlier version of Orcapod under 'my_job/double' (older table
-layout, data context std:v0.1:default): 'my_job/double/.../pdb_v2', ... They are not used
+layout, data context std:v0.1:default): 'my_job/double/.../pdb_v1', ... They are not used
 and are left unchanged; they can be migrated later. Tables of another function or node with
 the same name are included.
 ```
@@ -2330,7 +2347,7 @@ context_job.run()
 for path in sorted(context_store.list_sources()):
     print(path[-1], stored_data_contexts(context_store, path))
 # rdb_v1 {'std:v1:default': 2}
-# pdb_v2 {'std:v1:default': 2}
+# pdb_v3 {'std:v1:default': 2}
 ```
 
 ```python

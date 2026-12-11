@@ -420,20 +420,22 @@ def _pipeline_record_order(
 
 
 def _pipeline_meta_schema() -> pa.Schema:
-    """The bookkeeping columns of a function node's pipeline record (``pdb_v2``).
+    """The bookkeeping columns of a function node's pipeline record (``pdb_v3``).
 
     The record holds the tags, system tags and input source-info columns, then
     these. The instance id is the plain column a run looks a row up by, and the
     record id names the row and is the table's key (``core/row_ids.py``,
-    ITL-1471). The record id covers the node's content hash: one table holds the
-    rows of every node with one pipeline hash, and two of them can record one
-    instance with one result, each under its own record id. One definition for the writer (``add_pipeline_record``) and for the
+    ITL-1471). The record id covers the node's content hash and node hash: one
+    table holds the rows of every node with one pipeline hash, and two of them
+    can record one instance with one result, each under its own record id
+    (ITL-2237). One definition for the writer (``add_pipeline_record``) and for the
     check of the pipeline database when it is attached (ITL-1162).
     """
     return pa.schema(
         [
             pa.field(constants.DATA_RECORD_ID, pa.large_binary()),
             pa.field(constants.NODE_CONTENT_HASH_COL, pa.large_binary()),
+            pa.field(constants.NODE_HASH_COL, pa.large_binary()),
             pa.field(constants.INPUT_DATA_HASH_COL, pa.large_binary()),
             pa.field(constants.OUTPUT_DATA_HASH_COL, pa.large_binary()),
             pa.field(constants.DATA_CONTEXT_COL, pa.large_string()),
@@ -444,6 +446,29 @@ def _pipeline_meta_schema() -> pa.Schema:
             *_PIPELINE_RECORDING_FIELDS,
         ]
     )
+
+
+def own_rows_mask(table: pa.Table, own: Mapping[str, bytes]) -> Any:
+    """Return whether each row of ``table`` holds every value of ``own`` (ITL-2237).
+
+    Args:
+        table: A stored pipeline or operator-cache table.
+        own: Column to the labelled hash the node's rows hold
+            (``FunctionJobNode._own_row_values``).
+    """
+    mask: Any = pa.chunked_array([pa.repeat(True, table.num_rows)], pa.bool_())
+    for column, value in own.items():
+        holds = pc.fill_null(
+            pc.equal(table[column], pa.scalar(value, pa.large_binary())),
+            pa.scalar(False),
+        )
+        mask = pc.and_(mask, holds)
+    return mask
+
+
+def _own_rows(table: pa.Table, own: Mapping[str, bytes]) -> pa.Table:
+    """Return the rows of ``table`` that are the node's of ``own`` (ITL-2237)."""
+    return table.filter(own_rows_mask(table, own))
 
 
 def require_ephemeral_steps_store_nothing(nodes: Iterable[object]) -> None:
@@ -482,9 +507,15 @@ def require_ephemeral_steps_store_nothing(nodes: Iterable[object]) -> None:
 
 
 def require_discoverable_pipeline_records(
-    table: pa.Table, *, node_hash: bytes | None = None
+    table: pa.Table, *, own: Mapping[str, bytes] | None = None
 ) -> None:
-    """Validate the table bookkeeping and read lineage for the selected node."""
+    """Validate the table bookkeeping and read lineage for the selected node.
+
+    Args:
+        table: The stored pipeline table.
+        own: The node content hash and node hash of the selected node's rows
+            (``FunctionJobNode._own_row_values``); ``None`` reads every row.
+    """
     from orcapod.core.sources.derived_source import read_stored_lineage
 
     for field in _pipeline_meta_schema():
@@ -502,13 +533,10 @@ def require_discoverable_pipeline_records(
             raise InputValidationError(
                 f"pipeline column {field.name!r} contains null values"
             )
-    if node_hash is None:
+    if own is None:
         read_stored_lineage(table)
     else:
-        rows = pc.indices_nonzero(
-            pc.equal(table[constants.NODE_CONTENT_HASH_COL], pa.scalar(node_hash))
-        )
-        read_stored_lineage(table, rows=rows)
+        read_stored_lineage(table, rows=pc.indices_nonzero(own_rows_mask(table, own)))
 
 
 def _large_layout(table: "pa.Table") -> "pa.Table":
@@ -1815,6 +1843,7 @@ _NO_STORED_RESULT_MESSAGE = (
 # The pipeline-table columns the fetch filters, joins and reads entries by.
 _TAGINFO_MATCH_COLUMNS = (
     constants.NODE_CONTENT_HASH_COL,
+    constants.NODE_HASH_COL,
     constants.IS_EPHEMERAL_COL,
     constants.DATA_RECORD_ID,
     INSTANCE_ID_COL,
@@ -1943,8 +1972,53 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
     # these entries before it looks anything up, so it selects as it always has.
     _load_only_choices: frozenset[bytes] = frozenset()
     # A restored node's latest committed run, independent of held output and
-    # of later bindings. Its path can differ from the descriptor's path.
-    _committed_run: tuple[ContentHash, tuple[str, ...]] | None = None
+    # of later bindings: its content hash, its path (which can differ from the
+    # descriptor's path) and the node hash its rows were written under.
+    _committed_run: tuple[ContentHash, tuple[str, ...], ContentHash] | None = None
+    # The writer of the saved run of a reopened node.
+    _saved_node_hash: str | None = None
+
+    def _live_node_hash(self) -> ContentHash:
+        """Identify the current wiring, or the writer of a read-only node's rows."""
+        if self._function_pod is None and self._saved_node_hash is not None:
+            return ContentHash.from_string(self._saved_node_hash)
+        return self.node_hash()
+
+    def _stored_view_node_hash(self) -> ContentHash:
+        """Return the node hash of the rows the stored view reads (ITL-2237).
+
+        The run this node committed in this process is read under the node hash
+        it was written with; a reopened node's saved run under the node hash
+        saved with it; any other node's under its live node hash.
+        """
+        if self._committed_run is not None:
+            return self._committed_run[2]
+        if self._saved_node_hash is not None:
+            return ContentHash.from_string(self._saved_node_hash)
+        return self._live_node_hash()
+
+    def _own_row_values(self, saved_hash: ContentHash | None) -> dict[str, bytes]:
+        """Return the stored values that make a pipeline row this node's (ITL-2237).
+
+        A row is this node's when it holds both this node's content hash and
+        node hash (the live ones, or the selected saved run's): one table holds the rows of
+        every node with one pipeline hash, also of nodes bound to the same
+        sources under other slot names.
+
+        Args:
+            saved_hash: The saved run's content hash, or ``None`` for the live one.
+        """
+        node_hash = (
+            self._live_node_hash()
+            if saved_hash is None
+            else self._stored_view_node_hash()
+        )
+        return {
+            constants.NODE_CONTENT_HASH_COL: (
+                saved_hash or self.content_hash()
+            ).to_prefixed_digest(),
+            constants.NODE_HASH_COL: node_hash.to_prefixed_digest(),
+        }
 
     @property
     def _stored_run_content_hash(self) -> ContentHash | None:
@@ -1963,7 +2037,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 run_hash = self.content_hash()
                 publication.stage(
                     self,
-                    _committed_run=(run_hash, self._versioned_pipeline_path),
+                    _committed_run=(
+                        run_hash,
+                        self._versioned_pipeline_path,
+                        self._live_node_hash(),
+                    ),
                     _expected_row_count=None,
                 )
                 if run_hash != previous_hash:
@@ -2153,7 +2231,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         since the last run are found before anything is delivered (ITL-1408). Other
         nodes read their current tables the first time only.
 
-        A pipeline table at another layout than this version's (``pdb_v2``) was written
+        A pipeline table at another layout than this version's (``pdb_v3``) was written
         by another version of Orcapod: its rows are not read as results and are left
         unchanged, and their number is reported (ITL-944). Such tables are looked for
         at this node's own path and, because the hashes in a path can differ between
@@ -2433,6 +2511,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         *,
         stored_tables: StoredFunctionTables | None = None,
         function_pod: FunctionPodProtocol | None = None,
+        job_node_hash: str | None = None,
     ) -> "FunctionJobNode":
         """Restore a function job node and its saved run's database metadata.
 
@@ -2458,6 +2537,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 (``OrcapodDatabaseContentWarning``) when the database holds another number.
             stored_tables: Paths and schemas recovered directly from a database.
             function_pod: The restored function pod, if available.
+            job_node_hash: The labelled node hash of the writer of the saved rows.
 
         Returns:
             A runnable node or a node that can only replay stored results.
@@ -2491,6 +2571,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             )
             node._descriptor = descriptor
             node._stored_content_hash = job_content_hash
+            node._saved_node_hash = job_node_hash
             node._stored_schema = descriptor.get("output_schema", {})
             node._expected_row_count = expected_row_count
             if node._pipeline_database is None:
@@ -2529,6 +2610,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         node._load_status = LoadStatus.UNAVAILABLE
         # A run hash names historical rows. An unbound branch has no run hash.
         node._stored_content_hash = job_content_hash
+        node._saved_node_hash = job_node_hash
         node._discovered_storage = stored_tables
         node._stored_pipeline_hash = descriptor.get("pipeline_hash")
         node._stored_schema = descriptor.get("output_schema", {})
@@ -3054,9 +3136,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
     def _stored_record_count(self) -> int:
         """Return how many pipeline records of this node the attached database holds.
 
-        A record belongs to this node when its ``_node_content_hash`` is this
-        node's content hash: the rows ``iter_data()`` and ``get_all_records()``
-        read back. Records of other runs or data contexts do not count.
+        A record belongs to this node when its ``__node_content_hash`` is this
+        node's content hash and its ``__node_hash`` this node's node hash: the
+        rows ``iter_data()`` and ``get_all_records()`` read back. Records of other runs or data contexts do not count.
         """
         if self._pipeline_database is None:
             return 0
@@ -3067,9 +3149,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         own_records = self._pipeline_database.get_records_with_column_value(
             path,
             {
-                constants.NODE_CONTENT_HASH_COL: (
-                    saved_hash or self.content_hash()
-                ).to_prefixed_digest(),
+                **self._own_row_values(saved_hash),
                 constants.DATA_CONTEXT_COL: self._stored_data_context_key,
             },
         )
@@ -4861,13 +4941,18 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         self._preflight_pipeline_write_schema()
 
         # The table is shared by the nodes of one pipeline hash: the record id
-        # covers this node's content hash, so another node's record of the same
-        # instance and result is another row. The record id is the row's key.
+        # covers this node's content hash and node hash (ITL-2237), so another
+        # node's record of the same instance and result is another row, also one
+        # bound to the same sources under other slot names. The record id is the
+        # row's key.
+        node_content_hash = self.content_hash()
+        node_hash = self._live_node_hash()
         record = row_ids.record_id(
             self.data_context.arrow_hasher,
-            self.content_hash(),
+            node_content_hash,
             ContentHash.from_prefixed_digest(instance_id),
             data_record_id,
+            node_hash=node_hash,
         )
         row_key = record.to_prefixed_digest()
 
@@ -4882,8 +4967,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             {
                 constants.DATA_RECORD_ID: [data_record_id.bytes],
                 constants.NODE_CONTENT_HASH_COL: [
-                    self.content_hash().to_prefixed_digest()
+                    node_content_hash.to_prefixed_digest()
                 ],
+                constants.NODE_HASH_COL: [node_hash.to_prefixed_digest()],
                 constants.INPUT_DATA_HASH_COL: [
                     input_data.content_hash().to_prefixed_digest()
                 ],
@@ -5064,8 +5150,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         applies ``ColumnConfig``-driven column dropping to produce a
         user-facing result. When source info is requested, input tokens use
         ``_input_source_`` and output tokens and fall-through data-tags use
-        ``_source_``. ``NODE_CONTENT_HASH_COL``, ``RECORD_ID_COL``,
-        and ``INSTANCE_ID_COL``
+        ``_source_``. ``NODE_CONTENT_HASH_COL``, ``NODE_HASH_COL``,
+        ``RECORD_ID_COL`` and ``INSTANCE_ID_COL``
         are always dropped — they are internal discriminator columns, not
         user-facing data. These columns are listed explicitly to ensure they are
         dropped even when ``all_info=True`` (which skips the meta-prefix sweep).
@@ -5111,6 +5197,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         # which skips the meta-prefix sweep.
         drop_columns = [
             constants.NODE_CONTENT_HASH_COL,
+            constants.NODE_HASH_COL,
             RECORD_ID_COL,
             INSTANCE_ID_COL,
         ]
@@ -5170,8 +5257,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         """Return a DerivedSource backed by the DB records of this node.
 
         The default id in both forms is
-        ``derived_v1:<job path>:<algorithm label>:<hex>``, using the job name and
-        this node's content hash.
+        ``derived_v1:<job path>:<label>:<hex>:<label>:<hex>``, using the job name,
+        the content hash and the writer's node hash.
 
         Args:
             tags_as_data: Maps a tag column of this node to the name of a data
@@ -5220,8 +5307,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         (``__pipeline_record_id``), ``__pipeline_instance_id``,
         ``__node_content_hash`` and ``__computed``; the results keep their key
         as ``__data_id``, the column the pipeline entries name it by. Only this node's
-        entries are kept (``__node_content_hash``, when the table is shared by the
-        nodes of one pipeline hash), and only rows of the current data context, of
+        entries are kept (``__node_content_hash`` and ``__node_hash``, when the
+        table is shared by the nodes of one pipeline hash), and only rows of the current data context, of
         both tables. Results are read from the persistent result database and, when
         one is attached, the ephemeral one. Each table read is first refreshed to the
         store's current version, and only the tables read (``results=False`` touches no
@@ -5249,18 +5336,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 self._pipeline_database, path, entries.schema
             )
             entries = keep_rows_of_data_context(entries, context_key)
-            if self._table_scope == "pipeline_hash":
-                own_hash = (saved_hash or self.content_hash()).to_prefixed_digest()
-                mask = pa.array(
-                    [
-                        value == own_hash
-                        for value in entries.column(
-                            constants.NODE_CONTENT_HASH_COL
-                        ).to_pylist()
-                    ],
-                    pa.bool_(),
-                )
-                entries = entries.filter(mask)
+            entries = _own_rows(entries, self._own_row_values(saved_hash))
         if not results:
             return entries, None
         found: list[pa.Table] = []
@@ -5369,14 +5445,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         taginfo_columns = tuple(taginfo.column_names)
         taginfo_schema = taginfo.schema
-        own_hash = (
-            (saved_hash or self.content_hash()).to_prefixed_digest()
-            if discovered or self._table_scope == "pipeline_hash"
-            else None
-        )
+        # Both table scopes keep only this node's rows (ITL-2237): in content_hash
+        # scope two jobs that bind the same sources under other slot names share
+        # the table (one content hash) and are told apart by the node hash.
+        own_values = self._own_row_values(saved_hash)
         if discovered:
             try:
-                require_discoverable_pipeline_records(taginfo, node_hash=own_hash)
+                require_discoverable_pipeline_records(taginfo, own=own_values)
             except InputValidationError as exc:
                 raise InputValidationError(
                     f"Cannot read stored pipeline table {database.base_path + pipeline_path!r}: {exc}"
@@ -5387,12 +5462,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         # Polars sees only the bookkeeping columns and row numbers (ITL-1295).
         taginfo_df = _row_frame(taginfo, _TAGINFO_MATCH_COLUMNS, _TAGINFO_ROW)
 
-        # Per-node isolation: when sharing a pipeline table in pipeline_hash scope,
-        # filter to rows written by this node to prevent cross-node contamination.
-        if own_hash is not None:
-            taginfo_df = taginfo_df.filter(
-                pl.col(constants.NODE_CONTENT_HASH_COL) == own_hash
-            )
+        # Per-node isolation: filter to rows written by this node to prevent
+        # cross-node contamination.
+        taginfo_df = taginfo_df.filter(
+            *(pl.col(column) == value for column, value in own_values.items())
+        )
 
         # Partition by IS_EPHEMERAL_COL (backward-compat: missing col → all persistent)
         if is_ephemeral_col in taginfo.column_names:
@@ -5707,6 +5781,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             and not c.startswith(constants.SYSTEM_TAG_PREFIX)
             and c != RECORD_ID_COL
             and c != constants.NODE_CONTENT_HASH_COL
+            and c != constants.NODE_HASH_COL
         )
 
     def _stored_rows_stream(
@@ -5776,7 +5851,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             c
             for c in joined.column_names
             if c.startswith((constants.META_PREFIX, constants.INPUT_SOURCE_PREFIX))
-            or c == constants.NODE_CONTENT_HASH_COL
+            or c in (constants.NODE_CONTENT_HASH_COL, constants.NODE_HASH_COL)
         ]
         data_ids = [uuid.UUID(bytes=result_ids[row]) for row in chosen_row.values()]
         # A fall-through column is the stored tag column in its data role (ITL-1023):

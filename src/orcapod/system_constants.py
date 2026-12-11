@@ -11,6 +11,7 @@ INPUT_DATA_HASH_COL = "input_data_hash"
 OUTPUT_DATA_HASH_COL = "output_data_hash"
 DATA_RECORD_ID = "data_id"
 NODE_CONTENT_HASH_COL = "node_content_hash"
+NODE_HASH_COL = "node_hash"
 SYSTEM_TAG_PREFIX_NAME = "tag"
 SYSTEM_TAG_SOURCE_ID_FIELD = "source_id"
 SYSTEM_TAG_RECORD_ID_FIELD = "record_id"
@@ -29,13 +30,16 @@ IS_EPHEMERAL_COL = "is_ephemeral"
 # 2026, ITL-1471). A function result table has one more
 # component before its layout: the revision of its data function type's own record
 # (``rev1``, declared by the type, ``core/data_function_types.py``).
-PIPELINE_DB_SCHEMA_VERSION = "pdb_v2"
+# The pipeline layout moved to v3 and the operator layout to v4 when every row began
+# to store the node hash of the node that wrote it (``__node_hash``; developer,
+# December 11, 2026, ITL-2237).
+PIPELINE_DB_SCHEMA_VERSION = "pdb_v3"
 # The pipeline repository moved to v2 with its document_hash column (developer,
 # December 9, 2026, ITL-2168); prdb_v1 tables of the release candidates are another layout.
 PIPELINE_REPOSITORY_SCHEMA_VERSION = "prdb_v2"
 RESULT_DB_SCHEMA_VERSION = "rdb_v1"
 TRACKING_DB_SCHEMA_VERSION = "tdb_v2"
-OPERATOR_DB_SCHEMA_VERSION = "odb_v3"
+OPERATOR_DB_SCHEMA_VERSION = "odb_v4"
 SOURCE_DB_SCHEMA_VERSION = "sdb_v2"
 STORED_DATA_CONTEXT = "data_context"
 # The data context of everything Orcapod wrote before v0.3. Its manifest is not shipped:
@@ -109,6 +113,10 @@ class SystemConstant:
     @property
     def NODE_CONTENT_HASH_COL(self) -> str:
         return f"{self._global_prefix}{SYSTEM_COLUMN_PREFIX}{NODE_CONTENT_HASH_COL}"
+
+    @property
+    def NODE_HASH_COL(self) -> str:
+        return f"{self._global_prefix}{SYSTEM_COLUMN_PREFIX}{NODE_HASH_COL}"
 
     @property
     def SYSTEM_TAG_PREFIX(self) -> str:

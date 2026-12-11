@@ -123,7 +123,7 @@ class TestStoredPathsAndKeys:
         _ = _operator_job(store).run()
 
         paths = sorted(store.list_sources())
-        assert sorted(path[-1] for path in paths) == ["odb_v3", "pdb_v2", "rdb_v1"]
+        assert sorted(path[-1] for path in paths) == ["odb_v4", "pdb_v3", "rdb_v1"]
         for path in paths:
             for component in path:
                 assert "semantic_v" not in component, path
@@ -139,7 +139,7 @@ class TestStoredPathsAndKeys:
         store = InMemoryArrowDatabase()
         _ = _operator_job(store).run()
 
-        (path,) = [p for p in store.list_sources() if p[-1] == "odb_v3"]
+        (path,) = [p for p in store.list_sources() if p[-1] == "odb_v4"]
         table = store.get_all_records(path, record_id_column="_record_hash")
         assert table is not None
         keys = cast(list[bytes], table.column("_record_hash").to_pylist())
@@ -179,6 +179,9 @@ class TestReadOnlyOperatorNode:
             input_streams=(),
             databases={"pipeline": store.at(JOB_NAME)},
             job_content_hash=ran.content_hash().to_string(),
+            # A node rebuilt without its inputs reads by the node hash its run's
+            # rows hold, as a saved job records it (``run.node_hashes``, ITL-2237).
+            job_node_hash=ran.node_hash().to_string(),
         )
 
     def test_it_names_the_data_context_saved_with_it(self, tmp_path: pathlib.Path):
@@ -259,7 +262,7 @@ class TestSideEffectNodeChecksEveryRun:
         _ = job.run()  # nothing new in the database: runs, and delivers nothing again
         assert delivered == []
 
-        old_path = _add_table_written_before_v03(store, "pdb_v2", "pdb_v1")
+        old_path = _add_table_written_before_v03(store, "pdb_v3", "pdb_v1")
 
         job.nodes["notify"].clear_cache()
         with pytest.raises(SideEffectLogDataContextError) as info:

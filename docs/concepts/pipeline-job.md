@@ -930,12 +930,7 @@ discards its saved binding) enters with no content hash, and so does every node
 it feeds: they enter with their pipeline hash and, where it is defined, their
 node hash only. The bound nodes above such a node still enter with theirs, so binding another source to a bound
 slot changes the job hash even when the pipeline's last step reads an unbound
-slot. A node with no defined node hash (a custom operator, and every node below
-it) enters its node hash as null. Its pipeline hash is still defined and names
-the operator, and so is its content hash unless an unbound slot feeds it (then
-null, as above), so two jobs that differ only in their custom operator still
-get different job hashes; the null leaves out only that node's slot-name chain,
-which the source nodes above it enter. Node labels, the
+slot. Node labels, the
 pipeline name, the description, the author, database bindings and run state do
 not enter it, so two versions that differ only in a label or a database binding
 share one job hash. Any change to a node's

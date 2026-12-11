@@ -24,6 +24,10 @@ difference is named by its code and asserted on both sides:
   (ITL-2068).
 - ITL-2073: function configurations record a Python callable separately from the
   logical name and record explicit schema overrides.
+- ITL-2237: pipeline-table and operator-cache rows store ``__node_hash`` under the
+  layouts ``pdb_v3`` and ``odb_v4``, and a saved job's run records ``node_hashes``.
+  The stored tables are compared without the column and under the earlier layout
+  names, and the saved bytes without ``node_hashes`` (checked present here).
 
 Everything else (labels, the compiled DAG, rows, stored tables, saved bytes, bind, rebind,
 unbind and the ITL-1469 refusals) must be identical. The main commit is required: without
@@ -269,12 +273,74 @@ def frozen_run(job: PipelineJob, mode: str) -> dict[str, Any]:
         return run(job, mode)
 
 
+def ids_by_mains_rule(table: Any) -> Any:
+    """Check the ids that cover the node hash, and give them by main's rule.
+
+    ITL-2237 puts the node hash into a pipeline row's record id (and so into the
+    table's key) and into an operator-cache row's ``_record_hash``. Each stored
+    value is checked against this branch's rule, then replaced by the value main
+    gives the same row: the same preimage without ``__node_hash``.
+    """
+    import pyarrow as pa
+
+    from orcapod.contexts import get_default_context
+
+    hasher = get_default_context().arrow_hasher
+    rows = [table.slice(i, 1) for i in range(table.num_rows)]
+    if "__pipeline_record_id" in table.column_names:
+        preimage = [
+            "__node_content_hash",
+            "__node_hash",
+            "__pipeline_instance_id",
+            "__data_id",
+        ]
+        column = "__pipeline_record_id"
+    else:
+        # A Delta table stores the row key (``_record_hash``) as ``__record_id``.
+        column = (
+            "_record_hash" if "_record_hash" in table.column_names else "__record_id"
+        )
+        preimage = [
+            name
+            for name in table.column_names
+            # The writer hashes a row before it appends these columns.
+            if name
+            not in (
+                column,
+                "__pipeline_entry_id",
+                "__recorded_at",
+                "__data_context",
+            )
+        ]
+    mains = {}
+    for row in rows:
+        stored = row[column][0].as_py()
+        assert hasher.hash_table(row.select(preimage)).to_prefixed_digest() == stored
+        without = [name for name in preimage if name != "__node_hash"]
+        mains[stored] = hasher.hash_table(row.select(without)).to_prefixed_digest()
+    for index, field in enumerate(table.schema):
+        if pa.types.is_binary(field.type) or pa.types.is_large_binary(field.type):
+            values = [
+                mains.get(value, value) for value in table[field.name].to_pylist()
+            ]
+            table = table.set_column(index, field, pa.array(values, type=field.type))
+    return table
+
+
 def stored_tables(path: Path) -> dict[str, Any]:
     """Every Delta table under *path*: its schema and its rows, sorted."""
     tables = {}
     for log in sorted(path.rglob("_delta_log")):
         table = DeltaTable(str(log.parent)).to_pyarrow_table()
-        tables[str(log.parent.relative_to(path))] = {
+        # ITL-2237: compared without the writer's node hash, under main's layouts,
+        # with the ids that cover it checked and given again by main's rule.
+        if "__node_hash" in table.column_names:
+            table = ids_by_mains_rule(table).drop(["__node_hash"])
+        name = str(log.parent.relative_to(path))
+        for layout, mains in (("pdb_v3", "pdb_v2"), ("odb_v4", "odb_v3")):
+            if name.endswith(layout):
+                name = name[: -len(layout)] + mains
+        tables[name] = {
             "schema": str(table.schema),
             "rows": sorted(map(repr, table.to_pylist())),
         }
@@ -415,66 +481,6 @@ def bind_case(directory: Path, mode: str) -> dict[str, Any]:
     steps["final"] = [state(), caught(recompile), caught(run_and_read)]
     steps["saved"] = caught(lambda: saved(job, directory / "bound.json"))
     return steps
-
-
-class CommutativeJoin(Join):
-    """A custom operator: no node hash, held under ``legacy:`` and its capture key."""
-
-
-class OrderedJoin(Join):
-    """A custom operator that keeps its inputs in argument order."""
-
-    def argument_symmetry(self, streams: Any) -> Any:
-        """The inputs in argument order."""
-        return tuple(streams)
-
-
-def custom_operator_case(directory: Path, kind: str, mode: str) -> dict[str, Any]:
-    """Two custom joins without a node hash, captured, run and read.
-
-    Args:
-        directory: Unused; every case takes its working directory.
-        kind: ``commutative`` or ``ordered`` (a custom argument symmetry).
-        mode: ``sync`` or ``async``.
-    """
-    operator_class = {"commutative": CommutativeJoin, "ordered": OrderedJoin}[kind]
-    job = PipelineJob("custom", database=InMemoryArrowDatabase())
-    with job:
-        left, right = source("a", 3), source("b", 10, column="y")
-        operator = operator_class()
-        total.pod(
-            SelectDataColumns(["x", "y"])(operator(left, right, label="ab")),
-            label="ab_total",
-        )
-        total.pod(
-            SelectDataColumns(["x", "y"])(operator(right, left, label="ba")),
-            label="ba_total",
-        )
-    outcome: dict[str, Any] = {"listing": listing(job)}
-    # S1: a node without a defined identity raises main's ValueError, type and text.
-    outcome["node_hash"] = {
-        label: caught(lambda label=label: job.nodes[label].node_hash())
-        for label in ("ab", "ab_total")
-    }
-    summary = run(job, mode)
-    if mode == "async":
-        # The two function nodes share one function, so one result store: which of
-        # them computes an input and which reuses it follows the async scheduling
-        # (ITL-1874), on main as here. Each node's rows handled (computed plus
-        # reused), failed and held, and the run's total computed, do not; the
-        # split is left out (``None``), the failed and held counts keep their places.
-        outcome["summary"] = {
-            label: [None, None, counts[2], counts[3]]
-            for label, counts in summary.items()
-        }
-        outcome["handled"] = {
-            label: counts[0] + counts[1] for label, counts in summary.items()
-        }
-        outcome["computed"] = sum(counts[0] for counts in summary.values())
-    else:
-        outcome["summary"] = summary
-    outcome["rows"] = rows(job)
-    return outcome
 
 
 # ---------------------------------------------------------------------------
@@ -943,8 +949,6 @@ def dispatch(args: list[str]) -> Any:
         CASE_SETTINGS["arrangement"] = rest[2]
         case = lifecycle_case if name == "lifecycle" else bind_case
         return case(Path(rest[0]), rest[1])
-    if name == "custom":
-        return custom_operator_case(Path(rest[0]), rest[1], rest[2])
     if name == "membership":
         return membership_case(rest[0])
     if name == "capture":
@@ -975,6 +979,10 @@ def saved_bytes_for_main_comparison(saved_text: str) -> str:
     """Check the new function fields and compare all other saved bytes with main."""
     saved_file = json.loads(saved_text)
     assert json.dumps(saved_file, indent=2) == saved_text
+    if "run" in saved_file:
+        # ITL-2237: every function and operator node's node hash, text or null.
+        node_hashes = saved_file["run"].pop("node_hashes")
+        assert isinstance(node_hashes, dict) and node_hashes
     blueprint = saved_file["pipeline"] if "nodes" not in saved_file else saved_file
     for descriptor in blueprint["nodes"].values():
         if descriptor.get("node_type") == "function":
@@ -1052,22 +1060,6 @@ def test_bind_rebind_unbind_and_itl_1469_refusals_match_main(
         "'right_doubled'. Bind the missing sources with job.bind(sources={slot_name: source})."
     ]
     assert branch == probe(main_package, *args, cwd=tmp_path / "main")
-
-
-@pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize("kind", ["commutative", "ordered"])
-def test_custom_operators_keep_main_nodes_and_rows(
-    main_package: Path, tmp_path: Path, kind: str, mode: str
-) -> None:
-    """Custom operators keep main's nodes, rows and ``node_hash`` error, with no failed row."""
-    branch, main = both(main_package, "custom", str(tmp_path), kind, mode)
-    if kind == "ordered":
-        assert {"ab_total", "ba_total"} <= set(branch["listing"]["labels"])
-    assert no_failed_rows(branch["summary"])
-    # S1: main's exact ValueError, never another error type.
-    assert {error[0] for error in branch["node_hash"].values()} == {"ValueError"}
-    require_no_write_failure(branch)
-    assert branch == main
 
 
 @pytest.mark.parametrize("receiver", ["pipeline", "job"])
@@ -1376,3 +1368,32 @@ if __name__ == "__main__":
     if isinstance(outcome, dict):
         outcome["logged"] = LOGGED
     print(json.dumps(outcome, default=str))
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_ids_by_mains_rule_checks_an_operator_cache_row_as_its_writer_hashed_it(
+    tmp_path: Path, mode: str
+) -> None:
+    """The writer hashes an operator-cache row before it appends ``__data_context``.
+
+    The helper's preimage leaves that column out too, and finds the row key under
+    the name a Delta table stores it by (``__record_id``; review items on PR 762),
+    so every stored key of a logging operator's ``odb_v4`` table checks.
+    """
+    from .test_node_hash_stored_itl_2237 import _job, _run
+
+    database = DeltaTableDatabase(tmp_path / "store")
+    _run(_job(database, "units"), mode)
+    (log,) = [
+        found
+        for found in (tmp_path / "store").rglob("_delta_log")
+        if found.parent.name == "odb_v4"
+    ]
+    table = DeltaTable(str(log.parent)).to_pyarrow_table()
+    assert "__data_context" in table.column_names
+    assert table.num_rows == 3
+    mains = ids_by_mains_rule(table)
+    # Main's rule gives every row another key: the preimage without the node hash.
+    assert set(mains["__record_id"].to_pylist()).isdisjoint(
+        table["__record_id"].to_pylist()
+    )

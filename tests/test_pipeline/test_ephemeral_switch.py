@@ -140,7 +140,7 @@ def _result_tables(database: Any) -> set[tuple[str, ...]]:
 
 def _pipeline_tables(database: Any) -> set[tuple[str, ...]]:
     """The pipeline tables a database holds."""
-    return {path for path in database.list_table_paths() if path[-1] == "pdb_v2"}
+    return {path for path in database.list_table_paths() if path[-1] == "pdb_v3"}
 
 
 EXPECTED_TOTAL = [

@@ -178,7 +178,7 @@ def _run_side_effect(job: PipelineJob, entry: str) -> None:
 
 # The tables a side-effect node reads to decide what it delivers: a sink's invocation
 # log; a context-taking function's pipeline and result tables.
-LOG_LAYOUTS = ("tdb_v2", "pdb_v2", "rdb_v1")
+LOG_LAYOUTS = ("tdb_v2", "pdb_v3", "rdb_v1")
 
 
 def _operator_cache_job(database: Any) -> PipelineJob:

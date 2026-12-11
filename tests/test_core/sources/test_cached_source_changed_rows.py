@@ -1661,7 +1661,7 @@ def test_downstream_ids_do_not_follow_the_time_of_writing(
         # The id the node's pipeline table keeps each row under: the instance id
         # covers the input's tags, system tags, values and source-info tokens.
         (pipeline_path,) = [
-            path for path in database.list_table_paths(()) if path[-1] == "pdb_v2"
+            path for path in database.list_table_paths(()) if path[-1] == "pdb_v3"
         ]
         stored = database.get_all_records(tuple(pipeline_path))
         assert stored is not None

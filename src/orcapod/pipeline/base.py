@@ -187,6 +187,27 @@ def _one_object_on_two_slots(leaf: Any, first: str, second: str) -> str:
     )
 
 
+def _refuse_custom_operator(invocation: PodInvocation) -> None:
+    """Refuse an operator invocation whose operator is not a library operator (ITL-2269).
+
+    One rule for a capture (``_validate_invocation``) and for a graph rebuilt from
+    invocations (``from_invocations``).
+
+    Raises:
+        ValueError: If the invocation's operator is not one of
+            ``BUILTIN_OPERATOR_TYPES``; it names the operator class.
+    """
+    if not isinstance(invocation, OperatorInvocation):
+        return
+    from orcapod.core.operators import BUILTIN_OPERATOR_TYPES
+
+    operator_type = type(invocation.pod)
+    if operator_type not in BUILTIN_OPERATOR_TYPES:
+        raise ValueError(
+            f"{operator_type.__qualname__}: custom operators are not supported for now."
+        )
+
+
 @dataclass(frozen=True)
 class _CompilePlan:
     """A checked compile, ready to publish (ITL-2210).
@@ -547,6 +568,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         """
         from orcapod.pipeline.restrictions import require_one_restriction
 
+        _refuse_custom_operator(invocation)
         inputs = tuple(invocation.input_streams)
         self._validate_capture_sources(inputs)
         uses = tuple(self._source_uses(invocation))
@@ -1764,6 +1786,8 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             A compiled instance of ``cls``.
         """
         instance = cls(name=name)
+        for invocation in graph.invocations:
+            _refuse_custom_operator(invocation)
         inputs = tuple(
             chain(
                 graph.source_streams.values(),

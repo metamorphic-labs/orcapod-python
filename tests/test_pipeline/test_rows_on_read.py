@@ -398,7 +398,9 @@ def test_an_empty_output_is_derived_at_the_edge(
     assert job.nodes["selected"].as_table().num_rows == 0
 
 
-def test_an_operator_with_an_empty_result_is_not_called_again() -> None:
+def test_an_operator_with_an_empty_result_is_not_called_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """An empty result's zero-row form is derived at the edge, never by a second call.
 
     An operator that raises on empty input completes as a leaf, as on ``main``
@@ -408,18 +410,21 @@ def test_an_operator_with_an_empty_result_is_not_called_again() -> None:
 
     calls: list[int] = []
 
-    class EmptyThenRaises(SelectDataColumns):
-        def unary_static_process(self, stream: Any) -> Any:
-            rows = stream.as_table().num_rows
-            calls.append(rows)
-            if rows == 0:
-                raise ValueError("cannot process empty input")
-            result: Any = super().unary_static_process(stream)
-            return result.polars_filter(x=-1)
+    select = SelectDataColumns.unary_static_process
+
+    def empty_then_raise(self: SelectDataColumns, stream: Any) -> Any:
+        rows = stream.as_table().num_rows
+        calls.append(rows)
+        if rows == 0:
+            raise ValueError("cannot process empty input")
+        result: Any = select(self, stream)
+        return result.polars_filter(x=-1)
+
+    monkeypatch.setattr(SelectDataColumns, "unary_static_process", empty_then_raise)
 
     job = PipelineJob(name="empty_result", database=InMemoryArrowDatabase())
     with job:
-        EmptyThenRaises(["x"])(_plain(), label="emptied")
+        SelectDataColumns(["x"])(_plain(), label="emptied")
     observer = _NodeEvents()
     job.run(observer=observer)
     assert ("end", "emptied") in observer.events
@@ -543,22 +548,27 @@ def test_a_filtering_subclass_delivers_only_its_rows() -> None:
     assert job.nodes["selected"].as_table()["x"].to_pylist() == [20]
 
 
-def test_an_operator_result_keeps_its_own_column_order() -> None:
+def test_an_operator_result_keeps_its_own_column_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A result laid out ``y, x`` against a prediction ``x, y`` is kept, stored and
     handed on as ``y, x``, as ``main`` built it from the result's rows."""
     from orcapod.operators import SelectDataColumns
 
-    class Reordered(SelectDataColumns):
-        def unary_static_process(self, stream: Any) -> Any:
-            out: Any = super().unary_static_process(stream)
-            table = out.as_table(columns={"source": True, "system_tags": True})
-            names = [n for n in table.column_names if n not in ("x", "y")]
-            plain = [n for n in names if not n.startswith("_source_")]
-            source = ["_source_y", "_source_x"]
-            rest = [n for n in names if n.startswith("_source_") and n not in source]
-            return ArrowTableStream._from_derived_table(
-                table.select([*plain, "y", "x", *source, *rest]), tag_columns=["k"]
-            )
+    select = SelectDataColumns.unary_static_process
+
+    def reorder(self: SelectDataColumns, stream: Any) -> Any:
+        out: Any = select(self, stream)
+        table = out.as_table(columns={"source": True, "system_tags": True})
+        names = [n for n in table.column_names if n not in ("x", "y")]
+        plain = [n for n in names if not n.startswith("_source_")]
+        source = ["_source_y", "_source_x"]
+        rest = [n for n in names if n.startswith("_source_") and n not in source]
+        return ArrowTableStream._from_derived_table(
+            table.select([*plain, "y", "x", *source, *rest]), tag_columns=["k"]
+        )
+
+    monkeypatch.setattr(SelectDataColumns, "unary_static_process", reorder)
 
     database = InMemoryArrowDatabase()
     job = PipelineJob(name="reordered", database=database)
@@ -569,7 +579,9 @@ def test_an_operator_result_keeps_its_own_column_order() -> None:
             tag_only_columns=True,
             source_id="s",
         )
-        Batch(batch_size=2)(Reordered(["x", "y"])(source, label="reordered"), label="b")
+        Batch(batch_size=2)(
+            SelectDataColumns(["x", "y"])(source, label="reordered"), label="b"
+        )
     job.nodes["reordered"].attach_databases(
         pipeline_database=database.at("log"), cache_mode=CacheMode.LOG
     )
@@ -679,7 +691,7 @@ def _swapped(stream: Any, first: str, second: str, tags: list[str]) -> Any:
 @pytest.mark.parametrize("replay", [False, True], ids=["log", "replay"])
 @pytest.mark.parametrize("layout", ["data", "tags"])
 def test_a_composed_operator_result_keeps_its_own_order(
-    layout: str, replay: bool
+    layout: str, replay: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An operator whose ``static_process`` returns ANOTHER operator's result keeps,
     stores and hands on the order of the rows that result yields, to any depth: data
@@ -693,9 +705,10 @@ def test_a_composed_operator_result_keeps_its_own_order(
                 return _swapped(stream, "x", "y", ["a", "b"])
             return _swapped(stream, "x", "x", ["b", "a"])
 
-    class Composed(SelectDataColumns):
-        def unary_static_process(self, stream: Any) -> Any:
-            return Reordered(["x", "y"]).process(stream)
+    def compose(self: SelectDataColumns, stream: Any) -> Any:
+        return Reordered(["x", "y"]).process(stream)
+
+    monkeypatch.setattr(SelectDataColumns, "unary_static_process", compose)
 
     database = InMemoryArrowDatabase()
     job = PipelineJob(name="composed", database=database)
@@ -706,7 +719,9 @@ def test_a_composed_operator_result_keeps_its_own_order(
             tag_only_columns=True,
             source_id="s",
         )
-        Batch(batch_size=2)(Composed(["x", "y"])(source, label="composed"), label="b")
+        Batch(batch_size=2)(
+            SelectDataColumns(["x", "y"])(source, label="composed"), label="b"
+        )
     node: Any = job.nodes["composed"]
     node.attach_databases(
         pipeline_database=database.at("log"), cache_mode=CacheMode.LOG
@@ -734,16 +749,19 @@ def test_a_composed_operator_result_keeps_its_own_order(
     assert job.nodes["b"].as_table(columns={"source": True}).column_names == kept
 
 
-def test_a_result_of_another_stream_kind_takes_mains_row_path() -> None:
+def test_a_result_of_another_stream_kind_takes_mains_row_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A result that is not exactly an ``ArrowTableStream`` is read as ``main`` read
     it: its rows (here, the ones its iterator yields), never its table."""
     from orcapod.core.streams.base import ZERO_ROW_INPUT_COLUMNS
     from orcapod.operators import SelectDataColumns
 
-    class Filtering(SelectDataColumns):
-        def unary_static_process(self, stream: Any) -> Any:
-            table = stream.as_table(columns=ZERO_ROW_INPUT_COLUMNS)
-            return _FilteringStream._from_derived_table(table, tag_columns=["k"])
+    def filter_rows(self: SelectDataColumns, stream: Any) -> Any:
+        table = stream.as_table(columns=ZERO_ROW_INPUT_COLUMNS)
+        return _FilteringStream._from_derived_table(table, tag_columns=["k"])
+
+    monkeypatch.setattr(SelectDataColumns, "unary_static_process", filter_rows)
 
     database = InMemoryArrowDatabase()
     job = PipelineJob(name="other_kind", database=database)
@@ -754,7 +772,9 @@ def test_a_result_of_another_stream_kind_takes_mains_row_path() -> None:
             tag_only_columns=True,
             source_id="s",
         )
-        Batch(batch_size=2)(Filtering(["x"])(source, label="filtered"), label="b")
+        Batch(batch_size=2)(
+            SelectDataColumns(["x"])(source, label="filtered"), label="b"
+        )
     node: Any = job.nodes["filtered"]
     node.attach_databases(
         pipeline_database=database.at("log"), cache_mode=CacheMode.LOG
@@ -771,7 +791,9 @@ def test_a_result_of_another_stream_kind_takes_mains_row_path() -> None:
 
 
 @pytest.mark.parametrize("how", ["subclass", "instance_reader"])
-def test_a_dynamic_stream_that_is_not_proven_stops_the_chain(how: str) -> None:
+def test_a_dynamic_stream_that_is_not_proven_stops_the_chain(
+    how: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A ``DynamicPodStream`` subclass, or one whose ``iter_data`` is replaced on the
     instance, inside an operator's result is read through its own rows (``[20]``),
     as ``main`` read them: the chain is followed only through proven wrappers."""
@@ -783,16 +805,17 @@ def test_a_dynamic_stream_that_is_not_proven_stops_the_chain(how: str) -> None:
             return _only_above_ten(super().iter_data())
 
     class Inner(SelectDataColumns):
-        pass
+        unary_static_process = SelectDataColumns.unary_static_process
 
-    class Outer(SelectDataColumns):
-        def unary_static_process(self, stream: Any) -> Any:
-            if how == "subclass":
-                return FilteringDynamic(Inner(["x", "y"]), (stream,))
-            inner: Any = Inner(["x", "y"]).process(stream)
-            read = inner.iter_data
-            inner.iter_data = lambda: _only_above_ten(read())
-            return inner
+    def wrap_output(self: SelectDataColumns, stream: Any) -> Any:
+        if how == "subclass":
+            return FilteringDynamic(Inner(["x", "y"]), (stream,))
+        inner: Any = Inner(["x", "y"]).process(stream)
+        read = inner.iter_data
+        inner.iter_data = lambda: _only_above_ten(read())
+        return inner
+
+    monkeypatch.setattr(SelectDataColumns, "unary_static_process", wrap_output)
 
     database = InMemoryArrowDatabase()
     job = PipelineJob(name="unproven", database=database)
@@ -803,7 +826,9 @@ def test_a_dynamic_stream_that_is_not_proven_stops_the_chain(how: str) -> None:
             tag_only_columns=True,
             source_id="s",
         )
-        Batch(batch_size=2)(Outer(["x", "y"])(source, label="outer"), label="b")
+        Batch(batch_size=2)(
+            SelectDataColumns(["x", "y"])(source, label="outer"), label="b"
+        )
     node: Any = job.nodes["outer"]
     node.attach_databases(
         pipeline_database=database.at("log"), cache_mode=CacheMode.LOG
@@ -905,33 +930,28 @@ def test_a_source_in_another_data_context_hands_on_its_own_rows() -> None:
     assert edge[constants.CONTEXT_KEY].to_pylist() == [slot.data_context_key] * 2
 
 
-class _AddSystemTag:
-    """``SelectDataColumns`` whose result carries one more string system tag."""
+def _system_tag_job(
+    values: list[str], exact: bool, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Any, Any]:
+    from orcapod.operators import SelectDataColumns
+    from orcapod.system_constants import constants
 
-    @staticmethod
-    def operator(values: list[str], exact: bool) -> Any:
-        from orcapod.operators import SelectDataColumns
-        from orcapod.system_constants import constants
+    class Unproven(ArrowTableStream):
+        """Reads through the row path."""
 
-        class Unproven(ArrowTableStream):
-            """Reads as ``ArrowTableStream``; not proven: ``main``'s row path."""
+    kind = ArrowTableStream if exact else Unproven
+    select = SelectDataColumns.unary_static_process
 
-        kind = ArrowTableStream if exact else Unproven
+    def add_system_tag(self: SelectDataColumns, stream: Any) -> Any:
+        out: Any = select(self, stream)
+        table = out.as_table(columns={"source": True, "system_tags": True})
+        table = table.append_column(
+            f"{constants.SYSTEM_TAG_PREFIX}region",
+            pa.array(values[: table.num_rows], pa.large_string()),
+        )
+        return kind._from_derived_table(table, tag_columns=["k"])
 
-        class AddSystemTag(SelectDataColumns):
-            def unary_static_process(self, stream: Any) -> Any:
-                out: Any = super().unary_static_process(stream)
-                table = out.as_table(columns={"source": True, "system_tags": True})
-                table = table.append_column(
-                    f"{constants.SYSTEM_TAG_PREFIX}region",
-                    pa.array(values[: table.num_rows], pa.large_string()),
-                )
-                return kind._from_derived_table(table, tag_columns=["k"])
-
-        return AddSystemTag(["x"])
-
-
-def _system_tag_job(values: list[str], exact: bool) -> tuple[Any, Any]:
+    monkeypatch.setattr(SelectDataColumns, "unary_static_process", add_system_tag)
     database = InMemoryArrowDatabase()
     job = PipelineJob(name="system_tag", database=database)
     with job:
@@ -941,22 +961,25 @@ def _system_tag_job(values: list[str], exact: bool) -> tuple[Any, Any]:
             tag_only_columns=True,
             source_id="s",
         )
-        _AddSystemTag.operator(values, exact)(source, label="marked")
+        SelectDataColumns(["x"])(source, label="marked")
     job.nodes["marked"].attach_databases(
         pipeline_database=database.at("log"), cache_mode=CacheMode.LOG
     )
     return job, database
 
 
-def test_a_nullable_raw_system_tag_is_stored_with_its_declared_field() -> None:
+def test_a_nullable_raw_system_tag_is_stored_with_its_declared_field(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Both the exact stream and the fallback row path keep the declared field."""
     from orcapod.system_constants import constants
 
     name = f"{constants.SYSTEM_TAG_PREFIX}region"
     stored: dict[bool, Any] = {}
     for exact in (True, False):
-        job, database = _system_tag_job(["a", "b"], exact)
-        job.run()
+        with monkeypatch.context() as patch:
+            job, database = _system_tag_job(["a", "b"], exact, patch)
+            job.run()
         node: Any = job.nodes["marked"]
         kept = node.as_table(columns={"system_tags": True}).schema.field(name)
         assert kept.equals(pa.field(name, pa.large_string()), check_metadata=True)
@@ -1057,7 +1080,7 @@ def test_a_retained_output_keeps_only_its_rows_once_read(
 @pytest.mark.parametrize("mode", [CacheMode.OFF, CacheMode.LOG], ids=["off", "log"])
 @pytest.mark.parametrize("route", ["eager", "rows"])
 def test_an_operator_runs_once_over_an_undated_upstream(
-    route: str, mode: CacheMode
+    route: str, mode: CacheMode, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Capture one populated execution even when LOG derives a zero-row declaration."""
     from orcapod.core.nodes.operator_node import OperatorJobNode
@@ -1073,19 +1096,22 @@ def test_an_operator_runs_once_over_an_undated_upstream(
     class Unproven(ArrowTableStream):
         """Not proven: ``main``'s row path."""
 
-    class Counting(SelectDataColumns):
-        def unary_static_process(self, stream: Any) -> Any:
-            calls.append(stream.as_table().num_rows)
-            out: Any = super().unary_static_process(stream)
-            if route == "eager":
-                return out
-            table = out.as_table(columns={"source": True, "system_tags": True})
-            return Unproven._from_derived_table(table, tag_columns=["k"])
+    select = SelectDataColumns.unary_static_process
+
+    def count_execution(self: SelectDataColumns, stream: Any) -> Any:
+        calls.append(stream.as_table().num_rows)
+        out: Any = select(self, stream)
+        if route == "eager":
+            return out
+        table = out.as_table(columns={"source": True, "system_tags": True})
+        return Unproven._from_derived_table(table, tag_columns=["k"])
+
+    monkeypatch.setattr(SelectDataColumns, "unary_static_process", count_execution)
 
     table = pa.table({"k": [1, 2], "x": [10, 20], "y": [1, 2]})
     upstream = Undated(table, tag_columns=["k"])
     node = OperatorJobNode(
-        Counting(["x"]),
+        SelectDataColumns(["x"]),
         [upstream],
         pipeline_database=InMemoryArrowDatabase(),
         cache_mode=mode,
@@ -1182,7 +1208,9 @@ _SYSTEM_TAG_CASES = {
 }
 
 
-def _system_tag_outcome(case: str, asynchronous: bool) -> Any:
+def _system_tag_outcome(
+    case: str, asynchronous: bool, monkeypatch: pytest.MonkeyPatch
+) -> Any:
     """A job whose operator returns an exact ``ArrowTableStream`` with one more system
     tag (``case``): what it keeps, stores and hands on, or the error it raises."""
     from orcapod.operators import SelectDataColumns
@@ -1192,13 +1220,16 @@ def _system_tag_outcome(case: str, asynchronous: bool) -> Any:
     values, metadata = _SYSTEM_TAG_CASES[case]
     name = f"{constants.SYSTEM_TAG_PREFIX}extra"
 
-    class AddSystemTag(SelectDataColumns):
-        def unary_static_process(self, stream: Any) -> Any:
-            out: Any = super().unary_static_process(stream)
-            table = out.as_table(columns={"source": True, "system_tags": True})
-            field = pa.field(name, pa.large_string(), nullable=False, metadata=metadata)
-            table = table.append_column(field, pa.array(values, pa.large_string()))
-            return ArrowTableStream._from_derived_table(table, tag_columns=["k"])
+    select = SelectDataColumns.unary_static_process
+
+    def add_system_tag(self: SelectDataColumns, stream: Any) -> Any:
+        out: Any = select(self, stream)
+        table = out.as_table(columns={"source": True, "system_tags": True})
+        field = pa.field(name, pa.large_string(), nullable=False, metadata=metadata)
+        table = table.append_column(field, pa.array(values, pa.large_string()))
+        return ArrowTableStream._from_derived_table(table, tag_columns=["k"])
+
+    monkeypatch.setattr(SelectDataColumns, "unary_static_process", add_system_tag)
 
     database = InMemoryArrowDatabase()
     job = PipelineJob(name="system_tag_kinds", database=database)
@@ -1209,7 +1240,7 @@ def _system_tag_outcome(case: str, asynchronous: bool) -> Any:
             tag_only_columns=True,
             source_id="s",
         )
-        Batch(batch_size=2)(AddSystemTag(["x"])(source, label="marked"), label="b")
+        Batch(batch_size=2)(SelectDataColumns(["x"])(source, label="marked"), label="b")
     node: Any = job.nodes["marked"]
     node.attach_databases(
         pipeline_database=database.at("log"), cache_mode=CacheMode.LOG
@@ -1255,11 +1286,12 @@ def test_a_result_whose_system_tags_rows_retype_is_main_s_row_build(
     or raises its error: the whole-table route is refused for it."""
     from orcapod.core.nodes import operator_node
 
-    got = _system_tag_outcome(case, asynchronous)
+    with monkeypatch.context() as patch:
+        got = _system_tag_outcome(case, asynchronous, patch)
     with monkeypatch.context() as patch:
         # The oracle: the eager route off, every result through main's row path.
         patch.setattr(operator_node, "reads_as_its_class", lambda obj, cls: False)
-        expected = _system_tag_outcome(case, asynchronous)
+        expected = _system_tag_outcome(case, asynchronous, patch)
     assert got == expected
 
 
@@ -1312,10 +1344,10 @@ def _held_job() -> tuple[Any, Any, Any]:
 
 
 def _stored_by_after(after: Any) -> pa.Table:
-    """The pipeline table (``pdb_v2``) the function node ``after`` wrote."""
+    """The pipeline table (``pdb_v3``) the function node ``after`` wrote."""
     database = after._pipeline_database  # pyright: ignore[reportPrivateUsage]  # the stored rows
     database.flush()
-    (path,) = [p for p in database.list_table_paths() if p[-1] == "pdb_v2"]
+    (path,) = [p for p in database.list_table_paths() if p[-1] == "pdb_v3"]
     stored = database.get_all_records(path)
     assert stored is not None
     return stored

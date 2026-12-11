@@ -1628,10 +1628,10 @@ def test_a_failing_scan_leaves_the_rows_before_it_computed(
         table = database.get_all_records(path)
         assert table is not None
         stored[path[-1]] = table
-    assert sorted(stored) == ["pdb_v2", "rdb_v1"]
+    assert sorted(stored) == ["pdb_v3", "rdb_v1"]
     results = cast("list[float]", stored["rdb_v1"].column("x2").to_pylist())
     assert sorted(results) == [2 * x for x in expected]
-    assert stored["pdb_v2"].num_rows == 2
+    assert stored["pdb_v3"].num_rows == 2
 
 
 def test_cancelling_a_run_mid_scan_closes_the_scan_on_its_thread(

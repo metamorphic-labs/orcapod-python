@@ -391,6 +391,9 @@ def _append_recomputed_record(
             record.column("__pipeline_instance_id")[0].as_py()
         ),
         uuid.UUID(bytes=new_record_id),
+        node_hash=ContentHash.from_prefixed_digest(
+            record.column("__node_hash")[0].as_py()
+        ),
     )
     record = replaced(record, "__pipeline_record_id", [new_record.to_prefixed_digest()])
     record = replaced(record, entry_id_col, [new_record.to_prefixed_digest()])
@@ -540,7 +543,7 @@ def test_newer_unavailable_result_does_not_hide_old_persistent_result(
 
     path = _save_small_job(tmp_path, _record_double)
     store = DeltaTableDatabase(str(tmp_path / "store"))
-    (table_path,) = [p for p in store.list_sources() if p[-1] == "pdb_v2"]
+    (table_path,) = [p for p in store.list_sources() if p[-1] == "pdb_v3"]
     records = store.get_all_records(table_path, record_id_column="__rid")
     assert records is not None
     # Public database writes reproduce historical recomputations without executing a pod:
@@ -558,12 +561,14 @@ def test_newer_unavailable_result_does_not_hide_old_persistent_result(
             ContentHash.from_prefixed_digest(node),
             ContentHash.from_prefixed_digest(instance),
             result,
+            node_hash=ContentHash.from_prefixed_digest(names),
         )
-        for node, instance, result in zip(
+        for node, names, instance, result in zip(
             cast(
                 "list[bytes]",
                 records.column(constants.NODE_CONTENT_HASH_COL).to_pylist(),
             ),
+            cast("list[bytes]", records.column(constants.NODE_HASH_COL).to_pylist()),
             cast("list[bytes]", records.column("__pipeline_instance_id").to_pylist()),
             result_ids,
         )

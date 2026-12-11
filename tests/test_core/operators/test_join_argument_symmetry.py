@@ -1,11 +1,8 @@
 """A ``Join`` declares its argument symmetry once, in ``argument_symmetry`` (ITL-1854).
 
-Every identity (pipeline hash, content hash, the capture key of a job, the stored path
-of a node) reads that one declaration. A ``Join`` subclass that declares its inputs
-ordered (a ``tuple``) therefore gives ``op(a, b)`` and ``op(b, a)`` two identities and
-two nodes; before ITL-1854, ``Join`` answered a second, class-fixed declaration and the
-capture kept only the first of the two branches. The built-in operators keep their
-symmetry and their hashes, pinned below.
+Every identity reads that one declaration. The standalone subclass checks the
+hashes of ordered inputs, and the job uses a built-in ordered operator to check
+that the capture keeps both branches. The built-ins' hashes are pinned below.
 """
 
 from __future__ import annotations
@@ -72,11 +69,11 @@ def test_an_ordered_join_subclass_has_one_identity_per_order() -> None:
 
 
 @pytest.mark.parametrize("run_async", [False, True], ids=["sync", "async"])
-def test_an_ordered_join_subclass_keeps_both_branches_in_a_job(
+def test_an_ordered_operator_keeps_both_branches_in_a_job(
     run_async: bool,
 ) -> None:
     a, b = _source("a", "x", "y", 0), _source("b", "u", "v", 100)
-    operator = FirstInputJoin()
+    operator = SemiJoin()
     job = PipelineJob(name="ordered_join", database=InMemoryArrowDatabase())
     with job:
         _ = operator(a, b, label="ab")

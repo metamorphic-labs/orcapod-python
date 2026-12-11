@@ -323,7 +323,7 @@ def test_discovered_sources_match_two_nodes_in_one_pipeline_table(
     _run(job, asynchronous)
     reader = open_database()
     before = _stored_tables(reader)
-    (pipeline,) = [table for path, table in before.items() if path[-1] == "pdb_v2"]
+    (pipeline,) = [table for path, table in before.items() if path[-1] == "pdb_v3"]
     assert pipeline.num_rows == 4
     assert set(pipeline["__node_content_hash"].to_pylist()) == {
         node.content_hash().to_prefixed_digest() for node in nodes
@@ -509,7 +509,7 @@ def test_discovery_preserves_exact_job_and_function_paths(
     (entry,) = discover_function_results(open_database())
     assert entry.pipeline_name == job_name
     assert entry.function_name == function_name
-    assert entry.pipeline_path == (*job_name, *node.node_identity_path, "pdb_v2")
+    assert entry.pipeline_path == (*job_name, *node.node_identity_path, "pdb_v3")
     assert entry.result_path == (*job_name, "_result", *node.node_uri, "rev1", "rdb_v1")
     _assert_equivalent(entry.as_source(), node, rows=2)
 
@@ -731,7 +731,7 @@ def measure(x: int, y: int) -> tuple[int, int]:
     for entry in entries:
         node = function_nodes[entry.node_content_hash]
         assert entry.pipeline_name == job.name
-        assert entry.pipeline_path == (*job.name, *node.node_identity_path, "pdb_v2")
+        assert entry.pipeline_path == (*job.name, *node.node_identity_path, "pdb_v3")
         assert entry.result_path == (
             *job.name,
             "_result",
@@ -944,11 +944,11 @@ def test_discovery_rejects_an_odd_pipeline_digest_with_its_path() -> None:
     _run(job, asynchronous=False)
     database = InMemoryArrowDatabase()
     for path, table in _stored_tables(written).items():
-        if path[-1] == "pdb_v2":
+        if path[-1] == "pdb_v3":
             path = (*path[:-2], "schema:f", path[-1])
         database.add_records(path, table, record_id_column=_ROW_ID, flush=True)
     with pytest.raises(
-        InputValidationError, match="Malformed function pipeline path.*schema:f.*pdb_v2"
+        InputValidationError, match="Malformed function pipeline path.*schema:f.*pdb_v3"
     ):
         discover_function_results(database)
 
@@ -1087,7 +1087,7 @@ def test_incomplete_tables_are_refused_during_discovery(
     job, _ = _job(database, _input("alpha", 10))
     _run(job, asynchronous=False)
     read = database.get_committed_records
-    layout = "rdb_v1" if missing == "result-context" else "pdb_v2"
+    layout = "rdb_v1" if missing == "result-context" else "pdb_v3"
     column = {
         "lineage": "_tag_record_id::",
         "computed": "__computed",
@@ -1198,7 +1198,7 @@ def _copy_stale_tables(
             if path[-1] == "rdb_v1":
                 path = (*path[:-2], "rdb_v2")
             else:
-                assert path[-1] == "pdb_v2"
+                assert path[-1] == "pdb_v3"
                 path = (*path[:-1], "pdb_v1")
             assert path[-1] not in CURRENT_LAYOUTS
             rows = rows.drop(["__data_context"])

@@ -213,7 +213,7 @@ def test_pre_rename_pipeline_table_is_refused(mode: str) -> None:
         for path in database.list_table_paths()
         if path[-1] == PIPELINE_DB_SCHEMA_VERSION
     ]
-    assert path[-1] == "pdb_v2"
+    assert path[-1] == "pdb_v3"
     records = database.get_all_records(path)
     assert records is not None
     previous = records.rename_columns(
@@ -229,7 +229,7 @@ def test_pre_rename_pipeline_table_is_refused(mode: str) -> None:
     seeded = old_database.get_all_records(path)
     assert seeded is not None
     fresh = _job(old_database)
-    error = r"Incompatible input source-info columns.*pdb_v2.*_source_x.*Rebuild"
+    error = r"Incompatible input source-info columns.*pdb_v3.*_source_x.*Rebuild"
     with pytest.raises(StoredTableSchemaError, match=error):
         _ = _node(fresh, "collide").get_all_records(all_info=True)
     for load_only in (True, False):

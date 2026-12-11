@@ -181,7 +181,7 @@ def test_the_table_is_named_from_its_full_path_and_records_it() -> None:
 
 @pytest.mark.usefixtures("root")
 def test_a_path_too_long_for_a_joined_name_is_stored() -> None:
-    long_path = ("f" * 300, H, "v0", "python.function.v1", f"schema:{H}", "pdb_v2")
+    long_path = ("f" * 300, H, "v0", "python.function.v1", f"schema:{H}", "pdb_v3")
     db = ConnectorArrowDatabase(writable_connector())
     db.add_records(long_path, rows(["r0"]), record_id_column="__record_id")
     db.flush()
@@ -761,10 +761,10 @@ def test_a_storage_form_identifier_no_type_is_registered_for_is_kept_as_given() 
 PATHS = [
     RESULT,
     ("my_fn", H, "v0", "python.function.v1", "rev1", "rdb_v0"),
-    ("my_fn", H, "v0", "python.function.v1", f"schema:{H}", "pdb_v2"),
+    ("my_fn", H, "v0", "python.function.v1", f"schema:{H}", "pdb_v3"),
     ("my_fnx", H, "rdb_v1"),
     ("side_effects", "Notify Pod", f"schema:{H}", "tdb_v2"),
-    ("my_op", H, "odb_v3"),
+    ("my_op", H, "odb_v4"),
     ("my", "cache", "sdb_v2"),
 ]
 
@@ -867,7 +867,7 @@ def test_a_table_of_another_table_format_is_listed_with_a_marked_last_component(
     order: str,
 ) -> None:
     """Only that table is marked; the listing of the others goes on."""
-    current = ("my_fn", H, "v0", "python.function.v1", f"schema:{H}", "pdb_v2")
+    current = ("my_fn", H, "v0", "python.function.v1", f"schema:{H}", "pdb_v3")
     outside = ("my_fnx", H, "rdb_v1")
     db = ConnectorArrowDatabase(writable_connector())
     if order == "other_first":
@@ -1306,7 +1306,7 @@ def test_an_existing_empty_table_is_read_as_no_rows() -> None:
 
 JOB = "itl1840"
 SOURCE_ROWS = [{"k": "a", "x": 1}, {"k": "b", "x": 2}, {"k": "c", "x": 3}]
-LAYOUTS = ("pdb_v2", "rdb_v1", "odb_v3", "sdb_v2", "tdb_v2")
+LAYOUTS = ("pdb_v3", "rdb_v1", "odb_v4", "sdb_v2", "tdb_v2")
 
 calls: list[int] = []
 delivered: list[int] = []
