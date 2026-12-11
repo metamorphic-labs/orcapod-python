@@ -20,7 +20,6 @@ from typing_extensions import override
 
 from orcapod.core.base import TraceableBase
 from orcapod.core.nodes.staleness import RunHoldingNode
-from orcapod.utils.marked_job_guard import marked_job_inspection
 import orcapod.core.row_ids as row_ids
 from orcapod.core.nodes.function_node import (
     rows_as_output_stream,
@@ -1435,8 +1434,13 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
         Returns:
             The row count; 0 with no rows from a completed run, as ``iter_data``.
         """
-        with marked_job_inspection():
-            return len(self._current_rows() or ())
+        # An inspection: it counts what is held and drops nothing (ITL-2210).
+        if self._held_rows is None:
+            self._require_live_bindings(inspecting=True)
+            return 0
+        if self.is_stale:
+            return 0
+        return len(self._held_rows)
 
     @override
     def head(
@@ -1526,9 +1530,9 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
             SourceSpecMismatchError: If a bound source now depends on a bindable slot
                 or the live inputs contain a cycle (ITL-1559).
         """
+        self._refuse_if_job_marked("run")
         import sys
 
-        self._refuse_if_job_marked("run")
         skipped = run_job_node(
             self,
             load_only=load_only,

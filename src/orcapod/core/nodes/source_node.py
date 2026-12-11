@@ -87,11 +87,7 @@ from orcapod.protocols.core_protocols import DataProtocol, TagProtocol
 from orcapod.types import ColumnConfig, ContentHash, Schema
 from orcapod.utils import arrow_utils
 from orcapod.utils.arrow_utils import system_tag_column_names
-from orcapod.utils.marked_job_guard import (
-    JobMark,
-    MarkableJobProtocol,
-    marked_job_inspection,
-)
+from orcapod.utils.marked_job_guard import JobMark, MarkableJobProtocol
 from orcapod.utils.schema_utils import (
     arrow_schema_identity,
     compute_schema_hash,
@@ -821,7 +817,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         """Use the declared slot name and follow the binding to a concrete source."""
         if not walk.include_sources:
             return self.name, None
-        return self._binding_identity_leaf(walk, self._bound_stream())
+        return self._binding_identity_leaf(walk, self._inspected_binding())
 
     def _binding_identity_leaf(
         self, walk: IdentityWalkProtocol, bound: StreamProtocol | None
@@ -840,9 +836,17 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         """The concrete stream bound to this slot; a declaration has none."""
         return None
 
+    def _inspected_binding(self) -> "StreamProtocol | None":
+        """The bound stream as an inspection member reads it; a declaration has none.
+
+        Unlike ``_bound_stream`` it refuses nothing on a marked job: it reads the
+        binding, a declared fact, and calls no public member (ITL-2210).
+        """
+        return None
+
     def _schema_binding(self) -> _SourceBinding:
         """Return the binding used for schema and Python identity reads."""
-        return self._bound_stream(), None
+        return self._inspected_binding(), None
 
     def content_hash(self, hasher=None) -> ContentHash:
         """Return the identity of the declared schema with the slot's live binding."""
@@ -2393,13 +2397,25 @@ class SourceJobNode(RefusesWhenJobMarked, ProvenanceMethods, SourceNodeBase):
             require_live_source_bindings((self,))
         return self._bound_source
 
+    def _inspected_binding(self) -> StreamProtocol | None:
+        """Check the live binding as an inspection does and return it (ITL-2210).
+
+        The walk reads the declared structure of a marked job instead of refusing
+        it (``require_live_source_bindings(..., inspecting=True)``); every public
+        member reached otherwise refuses as anywhere.
+        """
+        from orcapod.pipeline.source_consistency import require_live_source_bindings
+
+        if self._bound_source is not None:
+            require_live_source_bindings((self,), inspecting=True)
+        return self._bound_source
+
     def _schema_binding(self) -> _SourceBinding:
         """Use the candidate for schema checks during storage validation."""
-        with marked_job_inspection():
-            bindings = _prospective_bindings.get()
-            if bindings is not None and (binding := bindings.get(id(self))) is not None:
-                return binding
-            return self._bound_stream(), self._declared_form
+        bindings = _prospective_bindings.get()
+        if bindings is not None and (binding := bindings.get(id(self))) is not None:
+            return binding
+        return self._inspected_binding(), self._declared_form
 
     def _bind(self, value: StreamProtocol | None) -> None:
         """Check and install a binding once its independence from slots is checked.
@@ -2457,7 +2473,7 @@ class SourceJobNode(RefusesWhenJobMarked, ProvenanceMethods, SourceNodeBase):
         source object and bind it, or clear the dependent nodes.
         """
         own = self._modified_time
-        source = self._bound_stream()
+        source = self._inspected_binding()
         if source is None:
             return own
         bound = source.last_modified
@@ -2574,20 +2590,19 @@ class SourceJobNode(RefusesWhenJobMarked, ProvenanceMethods, SourceNodeBase):
         self, walk: IdentityWalkProtocol
     ) -> tuple[str, ContentHash | None]:
         """Resolve the proposed or live source identity for this slot."""
-        with marked_job_inspection():
-            if not walk.include_sources:
-                return self.name, None
-            bindings = _prospective_bindings.get()
-            if bindings is not None and (binding := bindings.get(id(self))) is not None:
-                return self._binding_identity_leaf(walk, binding[0])
-            bound = self._bound_source
-            if type(self) is SourceJobNode and isinstance(bound, RootSource):
-                cached = self._memoized_polling_content_hash(
-                    bound, bound.data_context.semantic_hasher
-                )
-                if cached is not None:
-                    return self.name, cached
-            return super()._identity_leaf(walk)
+        if not walk.include_sources:
+            return self.name, None
+        bindings = _prospective_bindings.get()
+        if bindings is not None and (binding := bindings.get(id(self))) is not None:
+            return self._binding_identity_leaf(walk, binding[0])
+        bound = self._bound_source
+        if type(self) is SourceJobNode and isinstance(bound, RootSource):
+            cached = self._memoized_polling_content_hash(
+                bound, bound.data_context.semantic_hasher
+            )
+            if cached is not None:
+                return self.name, cached
+        return super()._identity_leaf(walk)
 
     def _memoized_polling_content_hash(
         self, bound: RootSource, hasher: SemanticHasherProtocol
@@ -2615,14 +2630,13 @@ class SourceJobNode(RefusesWhenJobMarked, ProvenanceMethods, SourceNodeBase):
         and an unbound slot answer with the slot's own keys: their description reports
         its types undeclared (``arrow_types_declared``).
         """
-        with marked_job_inspection():
-            source = self._bound_stream()
-            if source is None or self._declared_form is not None:
-                return self.keys()
-            table = typed_zero_row_input(source)
-            if table is None:
-                return self.keys()
-            return keys_of_rows(table, source.keys())
+        source = self._inspected_binding()
+        if source is None or self._declared_form is not None:
+            return self.keys()
+        table = typed_zero_row_input(source)
+        if table is None:
+            return self.keys()
+        return keys_of_rows(table, source.keys())
 
     def arrow_schema(self) -> pa.Schema:
         """The Arrow schema of the columns this stream passes between job nodes.
@@ -3094,6 +3108,11 @@ class SourceJobNode(RefusesWhenJobMarked, ProvenanceMethods, SourceNodeBase):
         if source is None or form is not None:
             # Unbound, or bound to a narrower source given as the declared schema.
             return super().output_schema(columns=columns, all_info=all_info)
+        # An inspection does no I/O: on a marked job, a schema the source learns
+        # by reading (a polling source not yet polled) is refused (ITL-2210).
+        config = ColumnConfig.handle_config(columns, all_info=all_info)
+        if schema_requires_io(source, config):
+            self._refuse_if_job_marked("read a node of")
         return source.output_schema(columns=columns, all_info=all_info)
 
     def as_table(

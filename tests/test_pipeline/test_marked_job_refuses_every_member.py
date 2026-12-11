@@ -226,6 +226,7 @@ def test_the_inspection_lists_are_the_decided_ones() -> None:
     """
     assert JOB_NODE_INSPECTION == {
         "arrow_schema",
+        "compute_instance_id",
         "computed_label",
         "content_hash",
         "declared_data_tags",
@@ -1042,6 +1043,10 @@ def _inspected(name: str, member: Any, job: PipelineJob) -> Any:
         return member("total")
     if name == "set_active":
         return member(False)  # the job does not stay the active tracker
+    if name == "compute_instance_id":
+        # A row of a source outside the job: the id is computed from it alone.
+        tag, data = next(iter(_slot_source("input", [1, 2, 3]).iter_data()))
+        return member(tag, data)
     try:
         return member()
     except UnboundSourceError:
@@ -1120,3 +1125,271 @@ def test_a_retired_slot_refuses_after_its_marked_job_is_collected(
         slot.run()
     with pytest.raises(RuntimeError, match=refused(READ, COMPILING)):
         slot.as_table()
+
+
+# ----------------------------------------------------------------------------
+# Codex re-check of 05a1305: inspection does no I/O, changes nothing, opens no door
+# ----------------------------------------------------------------------------
+
+
+def test_a_member_reached_while_a_marked_job_is_drawn_still_refuses() -> None:
+    """Drawing a marked job lets no other member through (re-check of 05a1305, 1).
+
+    ``diagram()`` used to set a context variable that every job's check obeyed,
+    so a source's schema callback could read another marked job's slot and
+    stored records and attach a database to the drawn job's own node. The
+    diagram reads declared metadata only; every member reached meanwhile refuses
+    as anywhere else.
+    """
+    drawn = _stored_producer(InMemoryArrowDatabase())
+    other = _stored_producer(InMemoryArrowDatabase())
+    _interrupt_a_bind(drawn)
+    _interrupt_a_bind(other)
+    source = drawn.nodes["input"].bound_source
+    assert source is not None
+    total = drawn.nodes["total"]
+    foreign = other.nodes["total"]
+    assert isinstance(total, FunctionJobNode)
+    assert isinstance(foreign, FunctionJobNode)
+    before = total.ephemeral_result_database
+    replacement = InMemoryArrowDatabase()
+    outcomes: list[str] = []
+    schema_of = source.output_schema
+
+    def attempt(use: Any) -> None:
+        try:
+            use()
+        except RuntimeError as exc:
+            outcomes.append(str(exc))
+        else:
+            outcomes.append("served")
+
+    def schema(*args: Any, **kwargs: Any) -> Any:
+        attempt(lambda: other.nodes["input"].as_table())
+        attempt(foreign.get_all_records)
+        attempt(lambda: total.set_ephemeral_database(replacement))
+        return schema_of(*args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(source, "output_schema", schema)
+        drawn.diagram()
+    assert outcomes, "the diagram asked the bound source for its schema"
+    assert "served" not in outcomes
+    assert all(re.match(ANY_REFUSAL_OF_THE_BIND, text) for text in outcomes)
+    assert total.ephemeral_result_database is before
+
+
+def test_a_task_scheduled_while_a_job_is_drawn_does_not_inherit_an_exemption() -> None:
+    """A task created from a diagram callback reads no marked job (re-check, 1).
+
+    The context variable was copied into an ``asyncio`` task created while an
+    unmarked job was drawn, so the task read a marked job's stored records
+    after the diagram returned.
+    """
+    drawn = _stored_producer(InMemoryArrowDatabase())
+    other = _stored_producer(InMemoryArrowDatabase())
+    _interrupt_a_bind(other)
+    foreign = other.nodes["total"]
+    assert isinstance(foreign, FunctionJobNode)
+    source = drawn.nodes["input"].bound_source
+    assert source is not None
+    schema_of = source.output_schema
+
+    async def read() -> Any:
+        return foreign.get_all_records()
+
+    async def draw() -> list[Any]:
+        tasks: list[asyncio.Task[Any]] = []
+
+        def schema(*args: Any, **kwargs: Any) -> Any:
+            tasks.append(asyncio.ensure_future(read()))
+            return schema_of(*args, **kwargs)
+
+        with pytest.MonkeyPatch.context() as patched:
+            patched.setattr(source, "output_schema", schema)
+            drawn.diagram()
+        return await asyncio.gather(*tasks, return_exceptions=True)
+
+    results = asyncio.run(draw())
+    assert results
+    for result in results:
+        assert isinstance(result, RuntimeError)
+        assert re.match(ANY_REFUSAL_OF_THE_BIND, str(result))
+
+
+def test_a_marked_slots_schema_does_not_poll_its_source() -> None:
+    """A slot's schema on a marked job never fetches (re-check of 05a1305, 2).
+
+    A polling source not yet polled learns its system columns by fetching; the
+    slot's ``output_schema`` and ``keys`` delegated to it on a marked job and
+    fetched a batch. Where the schema needs I/O they refuse; the declared
+    columns still answer.
+    """
+    import pyarrow as pa
+
+    from orcapod.sources import PollingSource
+    from tests.test_channels.test_polling_source import FakeDynamicSource
+
+    schema = pa.schema(
+        [
+            pa.field("k", pa.int64(), nullable=False),
+            pa.field("x", pa.int64(), nullable=False),
+            pa.field("y", pa.int64(), nullable=False),
+        ]
+    )
+    table = pa.Table.from_pylist([{"k": 1, "x": 4, "y": 5}], schema=schema)
+    impl = FakeDynamicSource([table], schema_override=schema)
+    with pytest.warns(Warning):
+        source = PollingSource(
+            impl, tag_columns="k", record_id_columns="k", source_id="poll"
+        )
+    job = PipelineJob("poll_job", InMemoryArrowDatabase())
+    with job:
+        counted_total.pod(source, label="total")
+    assert impl.fetch_cursors == []
+    _interrupt_a_bind(job)
+    slot = job.nodes["poll"]
+    for use in (
+        lambda: slot.output_schema(all_info=True),
+        lambda: slot.keys(all_info=True),
+    ):
+        with pytest.raises(RuntimeError, match=refused(READ, BIND)):
+            use()
+    assert slot.keys()[0] == ("k",)  # the declared columns answer
+    assert impl.fetch_cursors == []
+
+
+def test_a_marked_stale_nodes_held_row_count_changes_nothing() -> None:
+    """``held_row_count`` of a stale node on a marked job clears nothing (re-check, 3).
+
+    It prepared the held read, which cleared the node's cached results, its run
+    counts and its modified time on a marked job.
+    """
+    job = _stored_producer(InMemoryArrowDatabase())
+    node = job.nodes["total"]
+    assert isinstance(node, FunctionJobNode)
+    with _stopping_at_line({("job.py", "_attach_database_views")}, 1):
+        with pytest.raises(KeyboardInterrupt):
+            job.bind(
+                database=InMemoryArrowDatabase(),
+                sources={"input": _slot_source("input", [4, 5, 6])},
+            )
+    assert marked(job)
+    assert node.is_stale
+
+    def state() -> tuple[int, Any, Any]:
+        return (
+            len(node._cached_output_datas),  # pyright: ignore[reportPrivateUsage]  # the cache inspected
+            node._run_entry_counts,  # pyright: ignore[reportPrivateUsage]  # the run counts inspected
+            node.last_modified,
+        )
+
+    before = state()
+    assert before[0] == 3
+    assert node.held_row_count() == 0
+    assert state() == before
+
+
+def test_a_function_node_subclass_computes_the_instance_ids_of_a_run() -> None:
+    """A run uses a configured node class's ``compute_instance_id`` (re-check, 4).
+
+    The run paths called a private helper, so an override was used only by
+    direct calls, not by sync or async runs.
+    """
+    calls: list[int] = []
+
+    class CountingNode(FunctionJobNode):
+        @override
+        def compute_instance_id(self, tag: Any, input_data: Any) -> Any:
+            calls.append(input_data["x"])
+            return super().compute_instance_id(tag, input_data)
+
+    class CountingJob(PipelineJob):
+        function_node_class = CountingNode
+
+    for asynchronous in (False, True):
+        calls.clear()
+        job = CountingJob("counting", InMemoryArrowDatabase(), auto_compile=False)
+        with job:
+            counted_total.pod(_slot_source("input", [1, 2, 3]), label="total")
+        job.compile()
+        assert isinstance(job.nodes["total"], CountingNode)
+        if asynchronous:
+            asyncio.run(job.run_async())
+        else:
+            job.run()
+        assert sorted(calls) == [1, 2, 3], asynchronous
+
+
+def test_a_shallow_copy_of_a_job_shares_its_mark() -> None:
+    """``copy.copy(job)`` aliases the graph, so it shares the mark (re-check, 5).
+
+    The copy holds the same nodes, slots and mark; an interruption of either
+    marks both. A shallow copy is no way to recover a marked job: rebuild it.
+    """
+    import copy
+
+    job = _stored_producer(InMemoryArrowDatabase())
+    alias = copy.copy(job)
+    _interrupt_a_bind(job)
+    assert marked(alias)
+    with pytest.raises(RuntimeError, match=refused("run", BIND)):
+        alias.run()
+
+
+_CHECKS = {
+    "_refuse_if_interrupted",
+    "_refuse_if_job_marked",
+    "_refuse_use_if_interrupted",
+}
+
+
+def _first_statement_checks(function: Any) -> bool:
+    """Whether ``function``'s first statement after its docstring is the job check."""
+    import ast
+    import textwrap
+
+    tree = ast.parse(textwrap.dedent(inspect.getsource(function)))
+    definition = tree.body[0]
+    assert isinstance(definition, (ast.FunctionDef, ast.AsyncFunctionDef))
+    body = definition.body
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        body = body[1:]
+    first = body[0] if body else None
+    return (
+        isinstance(first, ast.Expr)
+        and isinstance(first.value, ast.Call)
+        and isinstance(first.value.func, ast.Attribute)
+        and first.value.func.attr in _CHECKS
+    )
+
+
+def test_every_guarded_member_checks_the_job_as_its_first_statement() -> None:
+    """The check comes before anything else, local imports included (re-check, 6).
+
+    Four members imported a module before their check. Every public method and
+    property setter of the library job node classes and of ``PipelineJob``,
+    outside the inspection lists, now starts with the check.
+    """
+    late: list[str] = []
+    targets: list[tuple[type, frozenset[str]]] = [
+        (cls, JOB_NODE_INSPECTION) for cls in _job_node_classes()
+    ]
+    targets.append((PipelineJob, PIPELINE_JOB_INSPECTION))
+    for cls, inspection in targets:
+        for name, member in _public_members(cls):
+            if name in inspection:
+                continue
+            function = member.fset if isinstance(member, property) else member
+            if function is None or not inspect.isfunction(function):
+                continue
+            if not function.__module__.startswith("orcapod."):
+                continue
+            if not _first_statement_checks(function):
+                late.append(f"{function.__qualname__}")
+    assert sorted(set(late)) == []

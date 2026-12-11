@@ -109,7 +109,7 @@ from orcapod.utils.database_errors import (
     commit_best_effort,
     database_write_path,
 )
-from orcapod.utils.marked_job_guard import JobMark, inspecting_marked_job
+from orcapod.utils.marked_job_guard import JobMark
 from orcapod.utils.schema_utils import ReservedColumnNameError
 
 if TYPE_CHECKING:
@@ -324,6 +324,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
     ``PipelineJob`` can also be created from a ``Pipeline`` via
     ``PipelineJob.from_pipeline(pipeline, sources=..., database=...)`` for the
     "explicit blueprint" workflow.
+
+    A job is not thread-safe for concurrent mutation: two threads changing one
+    job at once (binding, compiling, recording) is unsupported.
 
     Args:
         name: Pipeline name (string or tuple). Used as the path prefix for
@@ -1032,11 +1035,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             RuntimeError: If the job is marked, naming the interrupted operation,
                 unless the calling thread runs an uninterrupted operation of it.
         """
-        if (
-            self._interrupted is None
-            or inspecting_marked_job()
-            or self._in_progress_on_this_thread()
-        ):
+        if self._interrupted is None or self._in_progress_on_this_thread():
             return
         self._refuse_if_interrupted(action)
 
@@ -1319,9 +1318,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             RuntimeError: If an operation that changes the job was interrupted
                 (ITL-2210): the job must be rebuilt.
         """
+        self._refuse_if_interrupted("bind")
         from orcapod.core.nodes.source_node import SourceNodeBase
 
-        self._refuse_if_interrupted("bind")
         result_database_given = not isinstance(result_database, _Unchanged)
         database_changed = (
             database is not None and database is not self._database
@@ -3133,9 +3132,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             RuntimeError: If an operation that changes the job was interrupted
                 (ITL-2210): the job must be rebuilt.
         """
+        self._refuse_if_interrupted("add a template to")
         from pathlib import Path
 
-        self._refuse_if_interrupted("add a template to")
         if self._database is None:
             raise ValueError(
                 "Adding a pipeline job template requires a job with a database."

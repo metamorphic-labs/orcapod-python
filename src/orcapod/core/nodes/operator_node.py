@@ -32,7 +32,6 @@ from typing_extensions import override
 from orcapod import contexts
 from orcapod.core.base import isolating_identity_hashes
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
-from orcapod.utils.marked_job_guard import marked_job_inspection
 from orcapod.core.data_tags import (
     mark_data_tags,
     data_tag_names,
@@ -2320,9 +2319,13 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         Returns:
             The row count.
         """
-        with marked_job_inspection():
-            current = self._current_output()
-            return 0 if current is None else current.as_table().num_rows
+        # An inspection: it counts the held output table (ITL-2210).
+        if self._cached_output_stream is None:
+            self._require_live_bindings(inspecting=True)
+            return 0
+        if self.is_stale:
+            return 0
+        return self._cached_output_stream.as_table().num_rows
 
     def iter_data(self) -> Iterator[tuple[TagProtocol, DataProtocol]]:
         """Return an iterator over the (tag, data) rows of the node's current run.

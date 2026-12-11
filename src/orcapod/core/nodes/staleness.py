@@ -15,11 +15,7 @@ from typing import Any, cast
 
 from orcapod.core.nodes.marked_job_refusal import RefusesWhenJobMarked
 from orcapod.errors import live_input_cycle_error
-from orcapod.utils.marked_job_guard import (
-    JobMark,
-    MarkableJobProtocol,
-    marked_job_inspection,
-)
+from orcapod.utils.marked_job_guard import JobMark, MarkableJobProtocol
 
 
 class RunHoldingNode(RefusesWhenJobMarked):
@@ -79,9 +75,8 @@ class RunHoldingNode(RefusesWhenJobMarked):
         stale (ITL-1095). A stale node reads empty until it runs again. Each node of
         the ancestry is checked once, however many paths lead to it.
         """
-        with marked_job_inspection():
-            self._require_live_bindings()
-            return _stale(self, {})
+        self._require_live_bindings(inspecting=True)
+        return _stale(self, {})
 
     def _own_staleness(self) -> bool:
         """``StreamBase.is_stale`` of this node alone: its inputs and producer."""
@@ -105,18 +100,23 @@ class RunHoldingNode(RefusesWhenJobMarked):
         Returns:
             ``True`` if the node holds a current run for such a run.
         """
-        with marked_job_inspection():
-            self._require_live_bindings()
-            return _current(self, load_only, {}, {})
+        self._require_live_bindings(inspecting=True)
+        return _current(self, load_only, {}, {})
 
-    def _require_live_bindings(self) -> None:
-        """Validate the stream graph even when there are no held rows to check."""
+    def _require_live_bindings(self, *, inspecting: bool = False) -> None:
+        """Validate the stream graph even when there are no held rows to check.
+
+        Args:
+            inspecting: For an inspection member: the walk reads the declared
+                structure of a marked job's nodes instead of refusing them
+                (``require_live_source_bindings``, ITL-2210).
+        """
         # Source consistency sits above this mixin in the import graph and uses it
         # to recognize job nodes. Resolve the module when the graph is checked.
         source_consistency = importlib.import_module(
             "orcapod.pipeline.source_consistency"
         )
-        source_consistency.require_live_source_bindings((self,))
+        source_consistency.require_live_source_bindings((self,), inspecting=inspecting)
 
     def _holds_run(self, *, load_only: bool) -> bool:
         """Whether the node holds the rows of a completed run good for such a run."""

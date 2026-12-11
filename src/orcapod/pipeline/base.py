@@ -13,7 +13,6 @@ from itertools import chain
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast
 from weakref import ReferenceType, ref
 
-from orcapod.utils.marked_job_guard import marked_job_inspection
 from orcapod.core.base import ContentIdentifiableBase
 from orcapod.core.identity_chains import graph_hash
 from orcapod.core.nodes.function_node import FunctionNodeBase
@@ -917,16 +916,15 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             RuntimeError: If the pipeline has not been compiled yet.
             ValueError: If ``highlight`` names a node the pipeline does not have.
         """
-        with marked_job_inspection():
-            from orcapod.pipeline.diagram import PipelineDiagram
+        from orcapod.pipeline.diagram import PipelineDiagram
 
-            return PipelineDiagram(
-                self,
-                direction=direction,
-                collapse=collapse,
-                max_nodes=max_nodes,
-                highlight=highlight,
-            )
+        return PipelineDiagram(
+            self,
+            direction=direction,
+            collapse=collapse,
+            max_nodes=max_nodes,
+            highlight=highlight,
+        )
 
     def _repr_mimebundle_(
         self,

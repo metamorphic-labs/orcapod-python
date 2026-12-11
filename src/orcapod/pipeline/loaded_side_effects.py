@@ -348,11 +348,10 @@ class LoadedSideEffectJobNode(SideEffectJobNode):
             InconsistentSourceError: If distinct source objects share a content
                 hash, or sources with one ID differ in schema or key columns.
         """
+        self._refuse_if_job_marked("run")
         import sys
 
         from orcapod.pipeline.node_run import refuse_interrupted_job_install
-
-        self._refuse_if_job_marked("run")
 
         # A job an interrupted operation marked refuses first (ITL-2210).
         refuse_interrupted_job_install(self)

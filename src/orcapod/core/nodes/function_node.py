@@ -37,7 +37,6 @@ import pyarrow.compute as pc
 from orcapod import contexts
 from orcapod.core.base import isolating_identity_hashes
 from orcapod.core.result_cache import read_stored_result_table
-from orcapod.utils.marked_job_guard import marked_job_inspection
 from orcapod.core.output_bindings import (
     OutputBindings,
     capture_output_bindings,
@@ -4129,7 +4128,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         # A placeholder input computes nothing and records nothing: see
         # ``_empty_data_cache_hit``.
         if instance_id is None:
-            instance_id = self._compute_instance_id(tag, data)
+            instance_id = self.compute_instance_id(tag, data)
         if isinstance(data, EmptyData):
             return self._empty_data_cache_hit(tag, data, instance_id)
 
@@ -4272,7 +4271,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         require_same_data_context(data.data_context_key, self._stored_data_context_key)
         # Guard: same logic as sync _process_data_internal — see inline comment there.
         if instance_id is None:
-            instance_id = self._compute_instance_id(tag, data)
+            instance_id = self.compute_instance_id(tag, data)
         if isinstance(data, EmptyData):
             return self._empty_data_cache_hit(tag, data, instance_id)
 
@@ -4481,7 +4480,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
     ) -> bytes | SpiralDBEntryMissingError:
         """Keep an unresolved entry as a row outcome while other hash errors raise."""
         try:
-            return self._compute_instance_id(tag, data)
+            return self.compute_instance_id(tag, data)
         except SpiralDBEntryMissingError as exc:
             return exc
 
@@ -4512,15 +4511,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         Returns:
             A bytes value in ``b"{method}:{digest}"`` format.
 
-        Raises:
-            RuntimeError: If the node's job was marked by an interrupted operation
-                (ITL-2210).
+        An inspection member (``JOB_NODE_INSPECTION``): a computation from the row
+        alone, with no I/O and no change, so a marked job answers it (ITL-2210).
         """
-        self._refuse_if_job_marked("read a node of")
-        return self._compute_instance_id(tag, input_data)
-
-    def _compute_instance_id(self, tag: TagProtocol, input_data: DataProtocol) -> bytes:
-        """``compute_instance_id`` without the job check: the run's per-row path."""
         return row_ids.instance_id(
             self.data_context.arrow_hasher, tag, input_data
         ).to_prefixed_digest()
@@ -4579,7 +4572,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         self._add_pipeline_record(
             tag,
             input_data,
-            self._compute_instance_id(tag, input_data),
+            self.compute_instance_id(tag, input_data),
             data_record_id=data_record_id,
             computed=computed,
             is_ephemeral=is_ephemeral,
@@ -5761,16 +5754,23 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         Raises:
             RuntimeError: If ``load_status`` is UNAVAILABLE.
         """
-        with marked_job_inspection():
-            self._prepare_held_read()
-            counts = self._run_entry_counts
-            if counts is None:
-                return 0
-            return sum(
-                counts.get(entry_id, 0)
-                for entry_id, (_, data) in self._cached_output_datas.items()
-                if data is not None
-            )
+        from orcapod.pipeline.serialization import LoadStatus
+
+        # An inspection: it counts what ``iter_data`` would yield and drops nothing;
+        # a stale node's rows read as none (ITL-2210).
+        status = self.load_status
+        if status == LoadStatus.UNAVAILABLE:
+            raise self._no_database_error()
+        if status != LoadStatus.CACHE_ONLY and self.is_stale:
+            return 0
+        counts = self._run_entry_counts
+        if counts is None:
+            return 0
+        return sum(
+            counts.get(entry_id, 0)
+            for entry_id, (_, data) in self._cached_output_datas.items()
+            if data is not None
+        )
 
     def _prepare_held_read(self) -> None:
         """What every read of the held rows does first: refuse a node with no database

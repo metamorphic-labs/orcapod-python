@@ -3784,7 +3784,7 @@ def test_a_plain_input_is_hashed_row_by_row_before_the_next_is_read(load_only: b
         events.append("hash first row")
         raise ValueError("synthetic row hash failure")
 
-    node._compute_instance_id = cannot_hash  # the run's per-row path
+    node.compute_instance_id = cannot_hash
     with pytest.raises(ValueError, match="synthetic row hash failure"):
         node.execute(_input_failing_after_one_row(source, events), load_only=load_only)
     assert events == ["yield first row", "hash first row"]
@@ -4334,7 +4334,7 @@ def test_fail_fast_reports_the_first_missing_input_entry_not_a_later_error(
     with job:
         size.pod(source, label="size")
     node: Any = job.nodes["size"]
-    real = node._compute_instance_id
+    real = node.compute_instance_id
     hashed: list[int] = []
 
     def hash_or_fail_later(tag: Any, data: Any) -> bytes:
@@ -4343,7 +4343,7 @@ def test_fail_fast_reports_the_first_missing_input_entry_not_a_later_error(
             raise ValueError("synthetic later hash failure")
         return real(tag, data)
 
-    node._compute_instance_id = hash_or_fail_later  # the run's per-row path
+    node.compute_instance_id = hash_or_fail_later
     events = _Events()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -5748,14 +5748,14 @@ def test_an_input_read_error_after_a_missing_entry(
     with job:
         size.pod(source, label="size")
     node: Any = job.nodes["size"]
-    real_hash = node._compute_instance_id
+    real_hash = node.compute_instance_id
     hashed: list[int] = []
 
     def record_hash(tag: Any, data: Any) -> bytes:
         hashed.append(tag.as_dict()["id"])
         return real_hash(tag, data)
 
-    node._compute_instance_id = record_hash  # the run's per-row path
+    node.compute_instance_id = record_hash
 
     class Input:
         def __getattr__(self, name: str) -> Any:

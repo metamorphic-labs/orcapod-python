@@ -210,6 +210,8 @@ def _binding_dependency(
     streams: Iterable[StreamProtocol],
     binding: _Binding | None = None,
     rebinding: Rebinding = (),
+    *,
+    inspecting: bool = False,
 ) -> StreamProtocol | StoredBindingDependency | None:
     """Walk live and stored-result dependencies before a read resolves them.
 
@@ -262,8 +264,10 @@ def _binding_dependency(
             )
         if key in visited:
             continue
-        # A node or slot of a job an interruption marked is not read (ITL-2210).
-        refuse_use_of_interrupted_job(stream, "read a node of")
+        # A node or slot of a job an interruption marked is not read (ITL-2210);
+        # an inspection walks its declared structure only.
+        if not inspecting:
+            refuse_use_of_interrupted_job(stream, "read a node of")
         active[identity] = stream
         pending.append((stream, current_binding, True))
         if (
@@ -318,10 +322,22 @@ def independent_source_dependency(
 
 
 def require_live_source_bindings(
-    streams: Iterable[StreamProtocol], rebinding: Rebinding = ()
+    streams: Iterable[StreamProtocol],
+    rebinding: Rebinding = (),
+    *,
+    inspecting: bool = False,
 ) -> None:
-    """Check live bindings before resolving schemas or hashes, reading rows or running."""
-    _binding_dependency(streams, rebinding=rebinding)
+    """Check live bindings before resolving schemas or hashes, reading rows or running.
+
+    Args:
+        streams: The streams whose bindings are checked.
+        rebinding: Slots paired with the streams a bind in progress gives them.
+        inspecting: The walk serves an inspection member (a schema, an identity,
+            a run flag), which reads only declared structure: a node of a job an
+            interruption marked is walked, not refused (ITL-2210). Every member
+            the walk does not make, a user callback included, still refuses.
+    """
+    _binding_dependency(streams, rebinding=rebinding, inspecting=inspecting)
 
 
 def invocation_source_uses(invocations: Iterable[PodInvocation]) -> Iterable[SourceUse]:

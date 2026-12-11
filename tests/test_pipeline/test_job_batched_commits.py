@@ -457,16 +457,16 @@ def test_instance_id_is_computed_once_per_row(
     orchestrator: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Each row's instance id is computed once, not once per use."""
-    # Counts calls of the node's per-row instance id helper through a class-level
-    # spy; the test is about how often the node computes the id.
+    # Counts calls of a public node method through a class-level spy; the test is
+    # about how often the node computes the id.
     calls = {"n": 0}
-    original = FunctionJobNode._compute_instance_id  # pyright: ignore[reportPrivateUsage]  # the run's per-row path
+    original = FunctionJobNode.compute_instance_id
 
     def counting(self: FunctionJobNode, tag: Any, input_data: Any) -> bytes:
         calls["n"] += 1
         return original(self, tag, input_data)
 
-    monkeypatch.setattr(FunctionJobNode, "_compute_instance_id", counting)
+    monkeypatch.setattr(FunctionJobNode, "compute_instance_id", counting)
     job = build_job(InMemoryArrowDatabase(), 20)
     job.run(orchestrator=ORCHESTRATORS[orchestrator]())
     assert calls["n"] == 20

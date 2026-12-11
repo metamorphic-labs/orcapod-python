@@ -7,44 +7,17 @@ property setter of a job node calls ``_refuse_if_job_marked`` as its first
 statement (in an ``async def`` or a generator, the first statement of its body, so
 the check runs when the work starts). The stream bases answer it with nothing
 (``JobMarkCheck``); the job node bases ask their job (``RefusesWhenJobMarked``).
+
+The inspection members (``JOB_NODE_INSPECTION``, ``PIPELINE_JOB_INSPECTION``) do
+not check: they do no I/O, change nothing and call no checked member, reading
+declared metadata through private helpers. Nothing they do exempts any other
+call: a member reached while one runs (from a source's schema callback, say)
+refuses as anywhere else.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
 from typing import Protocol
-
-# Whether the calling context answers an inspection member (``marked_job_inspection``).
-_INSPECTING: ContextVar[bool] = ContextVar(
-    "orcapod_marked_job_inspection", default=False
-)
-
-
-@contextmanager
-def marked_job_inspection() -> Iterator[None]:
-    """A block in which a marked job's mark refuses no use (ITL-2210).
-
-    The inspection members of a job and its nodes (schemas, identities, labels, the
-    in-memory run flags, the diagram) read no data and change nothing, so a marked
-    job still answers them; what they reach on the way (a slot's binding, the live
-    binding walk) runs in this block. Operations (``_refuse_if_interrupted``)
-    refuse in it as anywhere.
-
-    Yields:
-        Nothing.
-    """
-    token = _INSPECTING.set(True)
-    try:
-        yield
-    finally:
-        _INSPECTING.reset(token)
-
-
-def inspecting_marked_job() -> bool:
-    """Whether the calling context is inside ``marked_job_inspection``."""
-    return _INSPECTING.get()
 
 
 class MarkableJobProtocol(Protocol):
@@ -141,11 +114,9 @@ class JobMark:
             action: What is refused, as the message says it ("read a node of").
 
         Raises:
-            RuntimeError: If the mark stands, naming the interrupted operation,
-                outside ``marked_job_inspection``.
+            RuntimeError: If the mark stands, naming the interrupted operation.
         """
-        if not inspecting_marked_job():
-            self._refuse_if_interrupted(action)
+        self._refuse_if_interrupted(action)
 
 
 class JobMarkCheck:
