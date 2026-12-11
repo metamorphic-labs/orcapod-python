@@ -49,7 +49,8 @@ print(job.bmi.as_table().sort_by("subject_id").to_pylist())
 Use `job.bmi` to reach the node labeled `bmi`. Use `job.nodes[label]` for exact-string
 lookup, including labels held in a variable, labels that cannot be written as
 Python identifiers, labels starting with `_`, and labels that collide with an
-existing attribute such as `run`. Use `sorted(job.nodes)` to list the labels.
+existing attribute such as `run` or `publication`. Use `sorted(job.nodes)` to
+list the labels.
 
 Python normalizes identifiers to NFKC when parsing dot expressions, so dot access
 can select a different saved label. For example, `job.K` looks up `K`, while
@@ -354,6 +355,32 @@ checking for it again. Jobs that share a result database share stored results. A
 call the function again if the result was discarded or deleted. To perform an action for
 each row, use a
 [`SideEffectPod`](function-pods.md#side-effects-in-a-job-delivered-by-a-run-never-by-a-read).
+
+### Reading a job's databases
+
+Three read-only properties say where a job keeps what it writes. Change the first two with
+`job.bind(...)` and the third with `job.set_ephemeral_database(...)`.
+
+- `job.database`: the database the job writes its nodes' records to (each function node's
+  pipeline records, operator caches, side-effect logs), under the job's name, and its
+  function results too unless `result_database` is set. `None` for a job created without
+  one, and for a loaded job whose saved database binding could not be opened (bind one with
+  `job.bind(database=...)`).
+- `job.result_database`: the separate database for function results, as given, or `None`
+  when the results are kept in `job.database` under `<job name>/_result`. Also `None` for a
+  loaded job whose saved separate result database could not be opened; its function results
+  are then not read from `<job name>/_result` either (bind one with
+  `job.bind(result_database=...)`).
+- `job.ephemeral_database`: the database that holds the results of ephemeral steps for the
+  session, or `None` while the job has none. It is never saved: a loaded job starts with a
+  new one.
+
+```python
+print(job.database is database, job.result_database, job.ephemeral_database)
+# True None None
+print(study.database is not None, study.result_database is results)
+# True True
+```
 
 ### Result commit ordering
 
@@ -860,6 +887,29 @@ versions start again at 1. A database that cannot list its tables gives a
 warning instead, and the read goes on.
 Use `list_versions(name)` for the history and `load(name, ver=...)` for a
 specific version. Omitting `ver` loads the latest version.
+`publication(name, ver=...)` reads the record of one publication (the latest
+when `ver` is omitted) and raises `KeyError` when there is none.
+
+A job keeps the record of its publication in `job.publication`: the record
+`publish` returned, or the record of the publication `load` read, for a full
+load and a `read_only=True` view alike. Publishing again replaces it. It
+records that event only: a job changed after it was published or loaded keeps
+the record until it is published again. A new job, a job saved to or loaded
+from a file, and a job a template was added to have `None`. A publication
+whose record cannot be read still loads, with `None` and a logged warning.
+If a node is labeled `publication`, use `job.nodes["publication"]` to reach it,
+or `view.nodes["publication"]` to read its stored results from a read-only view.
+
+```python
+print(job.publication == publication)
+# True
+print(reader.publication(publication.name) == publication)
+# True
+print(published_job.publication == publication, published_sources.publication == publication)
+# True True
+print(loaded.publication)
+# None
+```
 A change confined to the run ID, status, unbound-source list, or advisory row
 counts keeps the same version. Changes to input rows that leave the saved job's
 identities unchanged also keep the same version. Any other change to the saved

@@ -129,7 +129,7 @@ if TYPE_CHECKING:
     from orcapod.pipeline.graph import Pipeline
     from orcapod.pipeline.observer_losses import LostObserverEvents
     from orcapod.pipeline.pod_invocation import PodInvocation
-    from orcapod.pipeline.repository import PipelineRepository
+    from orcapod.pipeline.repository import PipelinePublication, PipelineRepository
     from orcapod.pipeline.restrictions import Rebinding
     from orcapod.pipeline.source_consistency import SourceUse
     from orcapod.pipeline.sync_orchestrator import SyncPipelineOrchestrator
@@ -421,6 +421,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # Saved configs for untouched slots whose sources could not be rebuilt on load.
         self._unresolved_sources: dict[str, dict[str, Any]] = {}
         self._publication_source_configs: dict[str, dict[str, Any]] = {}
+        # The record of the publication this job was loaded from or last
+        # published as (``publication``; ITL-2260).
+        self._publication: "PipelinePublication | None" = None
         self._rebound_source_keys: set[str] = set()
         self._sources_as_captured: dict[str, cp.StreamProtocol | None] = {}
         # A saved but unavailable source can establish its original binding once.
@@ -1170,20 +1173,53 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
     @property
     def database(self) -> "ArrowDatabaseProtocol | None":
-        """The job's database: pipeline records, operator caches, side-effect logs.
+        """The database the job writes its nodes' records to, read-only.
 
-        It also holds the function results unless ``result_database`` is set.
+        It holds each function node's pipeline records, the operator caches and
+        the side-effect logs, under the job's name, and the function results too
+        unless ``result_database`` is set. Change it with ``bind(database=...)``.
+
+        Returns:
+            The database as given, or ``None`` for a job created without one and
+            for a loaded job whose saved database binding could not be opened.
         """
         return self._database
 
     @property
     def result_database(self) -> "ArrowDatabaseProtocol | None":
-        """The separate database for function results, or ``None`` when not given.
+        """The separate database for function results, read-only.
 
-        ``None`` means the results are stored in the job's own database, under
-        ``<name>/_result`` (ITL-1408).
+        Change it with ``bind(result_database=...)``.
+
+        Returns:
+            The database as given, or ``None`` when the results are stored in the
+            job's own ``database``, under ``<name>/_result`` (ITL-1408), and for a
+            loaded job whose saved separate result database could not be opened:
+            its function results are then not read from ``<name>/_result`` either
+            (bind one with ``bind(result_database=...)``).
         """
         return self._result_database
+
+    @property
+    def publication(self) -> "PipelinePublication | None":
+        """The record of the publication this job came from, read-only.
+
+        Set when the job is loaded from a pipeline repository
+        (``PipelineRepository.load``) and when it is published to one: the record
+        ``PipelineRepository.publish`` returned. Publishing again replaces it. It
+        records that event and is not tracked against later edits: a job changed
+        after it was loaded or published keeps the record until it is published
+        again.
+
+        Use `job.nodes["publication"]` for a node with that label.
+
+        Returns:
+            The publication record, or ``None`` for a job never loaded from or
+            published to a repository: a new job, a job saved to or loaded from
+            a file, and a job a template was added to. Also ``None`` for a job
+            loaded from a publication whose record cannot be read.
+        """
+        return self._publication
 
     @property
     def execution_context(self) -> "ExecutionContext | None":

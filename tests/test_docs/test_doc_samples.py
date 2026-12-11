@@ -342,11 +342,14 @@ def test_discovery_sample_uses_multiple_tags_and_outputs() -> None:
 
 
 def test_pipeline_job_docs_explain_node_label_lookup() -> None:
+    """Document exact lookups for normalized and colliding labels."""
     page = (REPO_ROOT / "docs/concepts/pipeline-job.md").read_text(encoding="utf-8")
     normalized_page = " ".join(page.split())
     assert "Python normalizes identifiers to NFKC" in normalized_page
     assert "`job.K` looks up `K`" in normalized_page
     assert '`job.nodes["K"]` looks up the exact string' in normalized_page
+    assert '`job.nodes["publication"]`' in normalized_page
+    assert '`view.nodes["publication"]`' in normalized_page
 
     read_only = normalized_page.split("## Inspecting a saved job as sources", 1)[1]
     read_only = read_only.split("## The database", 1)[0]
