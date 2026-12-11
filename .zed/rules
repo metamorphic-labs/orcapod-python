@@ -1940,6 +1940,11 @@ data. The rules:
   Arrow range, no conversion) and combines it with where='s, applied by SpiralDB in the
   scan. where() is _copy() then _apply_restriction() in place on the copy, the future
   public copy() and apply_restriction(); other source kinds and limit() are ITL-1219.
+  PollingSource.where(...) (ITL-2254) takes the same conditions (where_condition in
+  types/condition.py, check_restriction against the declared schema, which it
+  requires) and matches every polled batch exactly in Orcapod (filter_mask.filter_table,
+  tuple memberships included) before its rows are committed; every polled key is still
+  recorded, so a repeated key is refused in a non-matching row too.
   A source states its restriction through two read-only members of SourceProtocol,
   condition (the empty Condition when it reads every row) and row_limit (None
   for none): RootSource answers the defaults, SpiralDBTableSource its own, and a

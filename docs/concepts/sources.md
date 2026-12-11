@@ -900,8 +900,9 @@ window of each wanted probe is read. Without such a range the scan may also filt
 values each column outside the prefix may hold (`unit_id` in `{5, 9, 12}`), so only those
 rows are transferred; a column's filter is left out when the SDK cannot encode its values
 or they exceed the scan's shared budget of 512 membership equalities. Either way the whole tuple is matched exactly after the read, on the
-values as stored (dates and timestamps by their stored counts), before any `limit`. Only `SpiralDBTableSource.where`
-takes this form; `filter` refuses it. Conditions
+values as stored (dates and timestamps by their stored counts), before any `limit`. Only a
+source's `where` takes this form (`SpiralDBTableSource`, and `PollingSource`, below);
+`filter` refuses it. Conditions
 joined by `|` are not taken (a follow-up may add them).
 
 Use `filter` for float ranges. Orcapod evaluates `filter` after the read, treating `0.0` and
@@ -1952,6 +1953,81 @@ default. For a source with `tag_columns=["site", "event", "region"]`, set
 `event`. A job saves this setting with the source and preserves the tag roles in its
 loaded schema. To resume reading from that source, rebuild it with
 `PollingSource.from_config()` using its trusted config, then bind it to the loaded job.
+
+### Restricting a `PollingSource`
+
+`PollingSource.where(...)` restricts a polling source as `SpiralDBTableSource.where` restricts
+a table (ITL-2254): the same `Condition`, the same forms (equalities, `col(c).is_in(...)`,
+`cols(a, b).is_in(tuples)`, ranges of integer, timestamp and date columns) and the same
+refusals. It is a restriction, not an operator: the restricted source has the unrestricted
+one's source id, content hash, pipeline hash, schema, system tags and record ids, and adds no
+step to a pipeline. Every batch `fetch()` returns is matched exactly, in Orcapod, before its
+rows are committed, on the sync and the async path alike; the implementation is not told the
+condition and still fetches every row. A batch is checked whole first, so a key polled again
+is refused even when its row does not match. A float value matches `-0.0` as well as `0.0`,
+as `filter` compares floats. The condition is checked against the declared schema, so the
+implementation must declare one (`impl.schema()`).
+
+```python
+import pyarrow as pa
+from orcapod.sources import PollingSource
+from orcapod.types import Cursor, cols
+
+
+class ServiceList:
+    """A service returning (unit, trial) pairs in batches."""
+
+    batches = [
+        {"unit": ["a", "a", "b"], "trial": [1, 2, 1], "score": [0.5, 1.5, 2.5]},
+        {"unit": ["b", "c"], "trial": [2, 1], "score": [3.5, 4.5]},
+    ]
+
+    def identity(self):
+        return "service-list"
+
+    def to_config(self):
+        return None
+
+    @classmethod
+    def from_config(cls, config):
+        return cls()
+
+    def schema(self):
+        return pa.schema(
+            [("unit", pa.large_string()), ("trial", pa.int64()), ("score", pa.float64())]
+        )
+
+    async def poll(self, cursor=None):
+        return (cursor.value if cursor else 0) < len(self.batches)
+
+    async def fetch(self, cursor=None):
+        index = cursor.value if cursor else 0
+        return Cursor(value=index + 1), self.batches[index]
+
+    async def close(self):
+        pass
+
+
+service = PollingSource(
+    ServiceList(),
+    tag_columns=["unit", "trial"],
+    record_id_columns=["unit", "trial"],
+    tag_only_columns=True,
+    source_id="service_list",
+)
+wanted = service.where(cols("unit", "trial").is_in({("a", 1), ("b", 2)}))
+for _ in range(2):
+    wanted.check_for_new_data()
+print(sorted(wanted.as_table().to_pylist(), key=lambda r: r["unit"]))
+# [{'unit': 'a', 'trial': 1, 'score': 0.5}, {'unit': 'b', 'trial': 2, 'score': 3.5}]
+print(wanted.content_hash() == service.content_hash())
+# True
+```
+
+Only the pairs asked for are kept, never `(a, 2)` or `(b, 1)`, which
+`where(unit=["a", "b"], trial=[1, 2])` would also keep. A job saves the condition with the
+source (`where` in its config) and reports it in `RunSummary.conditions`, and one source is
+read under one restriction in a pipeline, as for a SpiralDB table.
 
 ## How sources add provenance columns
 

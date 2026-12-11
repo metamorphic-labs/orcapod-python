@@ -478,7 +478,7 @@ class RootSource(StreamBase):
         """The row conditions this source reads under (ITL-1218).
 
         The empty ``Condition``: a source reads every row unless its kind can be
-        restricted (``SpiralDBTableSource.where``). A source that reads through
+        restricted (``SpiralDBTableSource.where``, ``PollingSource.where``). A source that reads through
         another (``CachedSource``, ``SourceProxy``) answers for itself only; what
         it reads through is reached by the restriction walk
         (``orcapod.pipeline.restrictions``).

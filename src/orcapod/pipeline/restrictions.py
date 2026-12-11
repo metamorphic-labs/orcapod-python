@@ -2,7 +2,8 @@
 
 A restriction is attached to a source and chooses which of its rows flow; it changes no
 row, schema, DAG node or identity. A source states its own (``SourceProtocol.condition``
-and ``SourceProtocol.row_limit``); only ``SpiralDBTableSource`` can be restricted today.
+and ``SourceProtocol.row_limit``); ``SpiralDBTableSource`` and ``PollingSource``
+(``where``, ITL-2254) can be restricted today.
 This module holds every rule that reads them:
 
 - the walk from streams down to the sources they read (``restrictions_beneath``,
@@ -419,8 +420,8 @@ def restrictions_in_force(
     meets. Every check (the operator-cache refusal, the
     one-restriction rule) still reads both.
 
-    Only a ``SpiralDBTableSource`` can be restricted today (``restriction_of``;
-    every source kind when restrictions are generalized, ITL-1219).
+    Only a ``SpiralDBTableSource`` or a ``PollingSource`` can be restricted today
+    (``restriction_of``; every source kind when restrictions are generalized, ITL-1219).
 
     Args:
         streams: The nodes of a run, or the node whose ``run()`` it is.

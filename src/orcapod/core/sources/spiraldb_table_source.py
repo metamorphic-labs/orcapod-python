@@ -108,7 +108,11 @@ from orcapod.databases.spiraldb_keyed.connector import (
 from orcapod.errors import InputValidationError, RowIdentifierError, SourceTooLargeError
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, ColumnRef, Condition
-from orcapod.types.condition import check_float_equalities, check_restriction, col
+from orcapod.types.condition import (
+    check_float_equalities,
+    check_restriction,
+    where_condition,
+)
 from orcapod.utils import arrow_utils
 from orcapod.utils.schema_utils import _normalize_column_list
 
@@ -220,43 +224,6 @@ def spiraldb_table_address(
     if SPIRALDB_SOURCE_ID_HAS_TABLE_ID:
         address = joined_location("@", address, table_id)
     return address
-
-
-def _where_condition(
-    *conditions: Mapping[str, object] | Condition | ColumnRef | None,
-    **columns: object,
-) -> Condition:
-    """Expand mappings at their argument positions, followed by keywords."""
-    scalar_mappings: list[dict[str, object]] = []
-    scalar_positions: dict[int, str] = {}
-    ordered: list[Condition | ColumnRef | None] = []
-
-    def split(mapping: Mapping[str, object]) -> dict[str, object]:
-        scalar: dict[str, object] = {}
-        for column, value in mapping.items():
-            if isinstance(value, (list, tuple, set, frozenset)):
-                ordered.append(col(column).is_in(value))
-            else:
-                scalar[column] = value
-                scalar_positions[len(ordered)] = column
-                ordered.append(None)
-        return scalar
-
-    for argument in conditions:
-        if isinstance(argument, Mapping):
-            scalar_mappings.append(split(argument))
-        else:
-            ordered.append(argument)
-    keywords = split(columns)
-    if all(part is None for part in ordered):
-        return Condition.of(*conditions, **columns)
-
-    if scalar_positions:
-        # Check repeated scalar values across all mappings and keywords together.
-        equalities = Condition.of(*scalar_mappings, **keywords).equalities
-        for index, column in scalar_positions.items():
-            ordered[index] = col(column) == equalities[column]
-    return Condition.of(*ordered)
 
 
 class SpiralDBTableSource(RootSource):
@@ -418,7 +385,7 @@ class SpiralDBTableSource(RootSource):
         if isinstance(where, Condition):
             requested = where
         else:
-            requested = _where_condition(where) if where else Condition()
+            requested = where_condition(where) if where else Condition()
         if not _is_positive_int(batch_rows):
             raise ValueError(
                 f"batch_rows must be a positive integer, got {batch_rows!r}"
@@ -818,7 +785,7 @@ class SpiralDBTableSource(RootSource):
             check_float_equalities(conditions, columns)
         except TypeError as exc:
             raise TypeError(f"SpiralDB table {self._qualified!r}: {exc}") from exc
-        condition = _where_condition(*conditions, **columns)
+        condition = where_condition(*conditions, **columns)
         restricted = self._copy()
         try:
             restricted._apply_restriction(condition)

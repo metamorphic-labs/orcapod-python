@@ -156,8 +156,9 @@ class TupleMembership(NamedTuple):
     ``a`` with another's ``b`` (which ``col(a).is_in(...) & col(b).is_in(...)``
     would admit). Held canonically: ``paths`` sorted by column name, each row's values
     permuted to match, rows unique, so ``cols("a", "b").is_in({(1, 2)})`` and
-    ``cols("b", "a").is_in({(2, 1)})`` are one node. Only a SpiralDB table source's
-    restriction (``where``) takes it; ``Filter`` refuses it.
+    ``cols("b", "a").is_in({(2, 1)})`` are one node. Only a source's
+    restriction takes it (``SpiralDBTableSource.where``, ``PollingSource.where``,
+    ITL-2254); ``Filter`` refuses it.
 
     Compare with ``same_node``, never ``==``.
     """
@@ -671,7 +672,7 @@ def check_condition(condition: Condition, schema: pa.Schema) -> None:
         ValueError: If a column or field is missing.
         TypeError: If a value or a column's type does not fit its term, or the
             condition holds a tuple membership (``cols(...).is_in``), which only a
-            SpiralDB table source's ``where()`` takes.
+            source's ``where()`` takes.
     """
     _refuse_tuple_memberships(condition)
     for term in condition.terms():
@@ -680,12 +681,12 @@ def check_condition(condition: Condition, schema: pa.Schema) -> None:
 
 
 def _refuse_tuple_memberships(condition: Condition) -> None:
-    """Refuse ``cols(...).is_in`` outside a SpiralDB restriction (ITL-2242)."""
+    """Refuse ``cols(...).is_in`` outside a source's restriction (ITL-2242)."""
     for membership in condition.tuple_memberships():
         columns = ", ".join(repr(path.column) for path in membership.paths)
         raise TypeError(
-            f"cols({columns}).is_in(...) is taken only by a SpiralDB table source's "
-            "where(); to keep the rows whose columns together are one of several "
+            f"cols({columns}).is_in(...) is taken only by a source's where() "
+            "(SpiralDBTableSource, PollingSource); to keep the rows whose columns together are one of several "
             "tuples here, semi-join with a source of the wanted tuples"
         )
 
@@ -1463,8 +1464,8 @@ def cols(*names: str) -> ColumnsRef:
 
     ``col(a).is_in(...) & col(b).is_in(...)`` keeps every combination of the two sets
     (their cross product). ``cols(a, b).is_in(tuples)`` keeps only the rows whose
-    ``(a, b)`` is one of ``tuples`` (ITL-2242). Only ``SpiralDBTableSource.where()``
-    takes it.
+    ``(a, b)`` is one of ``tuples`` (ITL-2242). Only a source's ``where()`` takes it
+    (``SpiralDBTableSource``, ``PollingSource``, ITL-2254).
 
     Example::
 
@@ -1482,6 +1483,56 @@ def cols(*names: str) -> ColumnsRef:
 # -----------------------------------------------------------------------------
 # The condition
 # -----------------------------------------------------------------------------
+
+
+def where_condition(
+    *conditions: "Mapping[str, object] | Condition | ColumnRef | None",
+    **columns: object,
+) -> Condition:
+    """Return the condition a source's ``where()`` is given, as one ``Condition``.
+
+    The one argument rule of every ``where()`` (``SpiralDBTableSource``,
+    ``PollingSource``): mappings are expanded at their argument positions, then the
+    keywords; a list, tuple, set or frozenset value means membership
+    (``col(c).is_in``), any other value equality.
+
+    Args:
+        *conditions: Mappings of column name to value, and conditions.
+        **columns: Column name to value.
+
+    Returns:
+        The combined condition (``Condition.of``).
+    """
+    scalar_mappings: list[dict[str, object]] = []
+    scalar_positions: dict[int, str] = {}
+    ordered: list[Condition | ColumnRef | None] = []
+
+    def split(mapping: Mapping[str, object]) -> dict[str, object]:
+        scalar: dict[str, object] = {}
+        for column, value in mapping.items():
+            if isinstance(value, (list, tuple, set, frozenset)):
+                ordered.append(col(column).is_in(value))
+            else:
+                scalar[column] = value
+                scalar_positions[len(ordered)] = column
+                ordered.append(None)
+        return scalar
+
+    for argument in conditions:
+        if isinstance(argument, Mapping):
+            scalar_mappings.append(split(argument))
+        else:
+            ordered.append(argument)
+    keywords = split(columns)
+    if all(part is None for part in ordered):
+        return Condition.of(*conditions, **columns)
+
+    if scalar_positions:
+        # Check repeated scalar values across all mappings and keywords together.
+        equalities = Condition.of(*scalar_mappings, **keywords).equalities
+        for index, column in scalar_positions.items():
+            ordered[index] = col(column) == equalities[column]
+    return Condition.of(*ordered)
 
 
 def same_node(a: Node, b: Node) -> bool:
@@ -1519,7 +1570,8 @@ class Condition:
     not. ``Condition.of`` builds the equalities ``where()`` takes; ``col(name)`` builds
     the rest; ``&``, ``|`` and ``~`` combine conditions. It knows nothing of a source, a
     limit or an identity. A source uses one to choose which of its rows are read
-    (``SpiralDBTableSource.where``: equalities, memberships and ranges), a restriction in no hash;
+    (``SpiralDBTableSource.where``, ``PollingSource.where``: equalities, memberships
+    and ranges), a restriction in no hash;
     the ``Filter`` operator takes one as a step of the pipeline, its identity the
     condition's ``canonical_form()`` (ITL-1374).
 

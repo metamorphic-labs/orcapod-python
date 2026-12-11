@@ -10,11 +10,12 @@ implementation only supplies ``identity``, ``to_config``, ``from_config``,
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import functools
 import logging
 import threading
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from math import floor
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast
 
@@ -51,7 +52,21 @@ from orcapod.errors import (
     SchemaInconsistencyError,
 )
 from orcapod.logical_types.canonical_form import declaration_form_schema
-from orcapod.types import ColumnConfig, ContentHash, Cursor, PollingConfig, Schema
+from orcapod.core.operators.filter_mask import filter_table
+from orcapod.types import (
+    ColumnConfig,
+    ColumnRef,
+    Condition,
+    ContentHash,
+    Cursor,
+    PollingConfig,
+    Schema,
+)
+from orcapod.types.condition import (
+    check_float_equalities,
+    check_restriction,
+    where_condition,
+)
 from orcapod.utils import arrow_utils
 from orcapod.utils.arrow_utils import system_tag_column_names
 from orcapod.semantic_types.narrow_float_keys import (
@@ -335,6 +350,9 @@ class PollingSource(RootSource, Generic[T]):
         self._committed_record_ids: set[str] = set()
         self._state_lock: threading.Lock = threading.Lock()
         self._canonical_arrow_schema: pa.Schema | None = None
+        # The restriction (``where``, ITL-2254): applied to every polled batch before
+        # its rows are committed. Part of no identity.
+        self._condition: Condition = Condition()
         # The default name is the semantic hash of the impl's identity: a hash, never
         # the identity's repr, which is not stable (ITL-1154).
         if self._source_name is None:
@@ -506,6 +524,144 @@ class PollingSource(RootSource, Generic[T]):
             tuple(sorted(self._tag_columns)),
             self._key_columns,
         )
+
+    # -------------------------------------------------------------------------
+    # Restriction (ITL-2254)
+    # -------------------------------------------------------------------------
+
+    def where(
+        self,
+        /,
+        *conditions: "Mapping[str, object] | Condition | ColumnRef | None",
+        **columns: object,
+    ) -> "PollingSource[T]":
+        """Return a new source over the same implementation that keeps only the
+        matching rows.
+
+        A restriction, not an operator, with the conditions and rules of
+        ``SpiralDBTableSource.where``: it chooses which polled rows flow and changes
+        nothing else. The new source has this source's content hash, pipeline hash,
+        source id, schema and system-tag columns, and every row it keeps is the row
+        this source holds, record id included; it adds no step to a pipeline. A
+        pipeline that must select rows as part of what it computes uses an operator
+        (``SemiJoin``, ``Filter``) instead.
+
+        Every batch ``fetch()`` returns is matched exactly, in Orcapod, before its
+        rows are committed, on the sync and the async path alike; the
+        implementation is not told the condition and still fetches every row. A
+        batch is checked as a whole first (declared types, keys polled once, also
+        keys of rows that do not match), so a restricted source refuses exactly the
+        batches the unrestricted one refuses. The modified time moves only when a
+        batch holds a matching row.
+
+        All conditions must hold. A column can be equal to a value (a keyword, a
+        mapping, ``col(c) == v``), a member of a nonempty set
+        (``col(c).is_in(values)``; a list, tuple, set or frozenset in a mapping or
+        keyword means the same), or in a range of an integer, timestamp or date
+        column (``col("t") >= start``, ``col("t") < stop``, ``col("t").between(a,
+        b)``). Several columns can be restricted together to a set of tuples,
+        ``cols("a", "b").is_in({(1, "x"), (2, "y")})``: only rows whose ``(a, b)`` is
+        one of the tuples are kept, never the cross product that two single-column
+        memberships admit. A null meets no condition. Values are checked exactly
+        against the declared column types and never converted; equality to ``-0.0``,
+        a NaN or a float the column cannot hold exactly, float ranges, and every
+        other form (``!=``, ``is_null()``, two columns, ``|``, negation) are refused,
+        as by ``SpiralDBTableSource.where``. A float value equals ``-0.0`` as well as
+        ``0.0``, as ``Filter`` compares floats. A column restricted to two different
+        values is refused.
+
+        The condition is checked against the declared schema, so the implementation
+        must declare one (``impl.schema()``). Rows already polled are carried over,
+        restricted; the copy polls from this source's cursor with the same
+        implementation. Calling ``where()`` again adds conditions
+        (``Condition.combined``). Each call makes a new source object: call it once
+        and reuse the result where the same restriction feeds several parts of a
+        pipeline.
+
+        Args:
+            *conditions: Mappings of column name to value, and conditions (built with
+                ``col``, ``cols`` or ``Condition.of``). Positional only, so every
+                column name can also be given as a keyword.
+            **columns: Column name to value, added to ``conditions``.
+
+        Returns:
+            The restricted source; its modified time is the moment it was made.
+
+        Raises:
+            ValueError: If no condition is given, the source declares no schema, a
+                column is not declared, a value is ``None``, or a column must equal
+                two different values.
+            TypeError: If a value has the wrong Python type or cannot be held exactly
+                by its column's Arrow type, or the condition takes an unsupported form.
+        """
+        try:
+            check_float_equalities(conditions, columns)
+        except TypeError as exc:
+            raise TypeError(f"PollingSource {self.source_id!r}: {exc}") from exc
+        condition = where_condition(*conditions, **columns)
+        if condition.is_empty:
+            raise ValueError(
+                f"PollingSource {self.source_id!r}: where() needs at least one condition"
+            )
+        restricted = self._copy()
+        restricted._apply_restriction(condition)
+        return restricted
+
+    def _copy(self) -> "PollingSource[T]":
+        """Return a new source over the same implementation, at this source's state.
+
+        Shared, because immutable or meant to be shared: the implementation, the
+        polling config, the declared schemas, the data context and the condition.
+        Copied: the cursor, the polled batches and the record ids committed, so the
+        copy holds the rows this source holds and polls on from its cursor. Reset:
+        the state lock and the hash caches (recomputed, equal, on first use).
+        """
+        with self._state_lock:
+            duplicate = copy.copy(self)
+            duplicate._batches = list(self._batches)
+            duplicate._committed_record_ids = set(self._committed_record_ids)
+        duplicate._state_lock = threading.Lock()
+        duplicate._content_hash_cache = {}
+        duplicate._pipeline_hash_cache = {}
+        return duplicate
+
+    def _apply_restriction(self, condition: Condition) -> None:
+        """Add ``condition`` to the condition this source keeps rows under, in place.
+
+        Checked against the declared schema (``check_restriction``, the rule of
+        every source's restriction), then combined with the one in force
+        (``Condition.combined``) and checked again. The batches already polled are
+        restricted to the matching rows, and the modified time moves: other rows flow
+        from now on. The identity is unchanged.
+
+        Raises:
+            ValueError: If the source declares no schema, a column is not declared,
+                or a column must equal two different values.
+            TypeError: If the condition is not a restriction or a value does not fit
+                its column.
+        """
+        if self._declared_arrow is None:
+            raise ValueError(
+                f"PollingSource {self.source_id!r}: where() checks its condition "
+                "against the declared columns; declare them in impl.schema()"
+            )
+        try:
+            check_restriction(condition, self._declared_arrow)
+            combined = self._condition.combined(condition)
+            check_restriction(combined, self._declared_arrow)
+        except (ValueError, TypeError) as exc:
+            raise type(exc)(f"PollingSource {self.source_id!r}: {exc}") from exc
+        self._condition = combined
+        with self._state_lock:
+            self._batches = [self._matching_rows(batch) for batch in self._batches]
+        self._update_modified_time()
+
+    @property
+    @override
+    def condition(self) -> Condition:
+        """The row conditions this source keeps polled rows under (``where``): the
+        empty ``Condition`` when it keeps every row. Part of no identity."""
+        return self._condition
 
     # -------------------------------------------------------------------------
     # Sync stream delegation
@@ -779,6 +935,11 @@ class PollingSource(RootSource, Generic[T]):
             "record_id_columns": list(self._record_id_columns),
             "polling_config": dataclasses.asdict(self._polling_config),
             **self._source_id_config(),
+            **(
+                {}
+                if self._condition.is_empty
+                else {"where": self._condition.to_config()}
+            ),
             "impl_config": self._impl.to_config(),
         }
 
@@ -822,17 +983,27 @@ class PollingSource(RootSource, Generic[T]):
             impl = impl_class.from_config(impl_config)
 
         polling_config = PollingConfig(**config.get("polling_config", {}))
-        return cls._from_saved_name(
-            config,
-            lambda name: cls(
+        saved_where = config.get("where")
+        condition = (
+            Condition.from_config(saved_where)
+            if isinstance(saved_where, Mapping)
+            else Condition()
+        )
+
+        def build(name: str | None) -> PollingSource[Any]:
+            source = cls(
                 impl=impl,
                 tag_columns=config["tag_columns"],
                 polling_config=polling_config,
                 source_id=name,
                 record_id_columns=config.get("record_id_columns"),
                 tag_only_columns=saved_tag_only_columns(config),
-            ),
-        )
+            )
+            if not condition.is_empty:
+                source._apply_restriction(condition)
+            return source
+
+        return cls._from_saved_name(config, build)
 
     # -------------------------------------------------------------------------
     # Internal sync helpers
@@ -868,13 +1039,14 @@ class PollingSource(RootSource, Generic[T]):
                 if self._tag_schema is not None or self._data_schema is not None:
                     self._validate_against_declared_schemas(new_stream)
             committed = False
+            kept: ArrowTableStream | None = None
             with self._state_lock:
                 if self._cursor is None:
                     if new_stream is not None:
-                        self._commit_batch(new_stream)
+                        kept = self._commit_batch(new_stream)
                     self._cursor = new_cursor
                     committed = True
-            return committed and self._mark_new_rows(new_stream)
+            return committed and self._mark_new_rows(kept)
         else:
             has_new = _run_sync(self._impl.poll, cursor=cursor_snapshot)
             if has_new:
@@ -890,26 +1062,33 @@ class PollingSource(RootSource, Generic[T]):
                     if self._batches:
                         self._validate_combining_schemas(self._batches[0], new_stream)
                 committed = False
+                kept: ArrowTableStream | None = None
                 with self._state_lock:
                     if self._cursor == cursor_snapshot:
                         if new_stream is not None:
-                            self._commit_batch(new_stream)
+                            kept = self._commit_batch(new_stream)
                         self._cursor = new_cursor
                         committed = True
-                return committed and self._mark_new_rows(new_stream)
+                return committed and self._mark_new_rows(kept)
             logger.debug(
                 "PollingSource %r: sync poll — cache still valid", self.source_id
             )
             return False
 
-    def _commit_batch(self, new_stream: ArrowTableStream) -> None:
+    def _commit_batch(self, new_stream: ArrowTableStream) -> ArrowTableStream:
         """Append a polled batch, refusing a key that an earlier batch already holds.
 
         Called with ``_state_lock`` held. A polled row is identified by its key alone,
         so the same key polled twice would give two rows one record id (ITL-1154).
+        Under a restriction (``where``, ITL-2254) only the batch's matching rows are
+        appended, but every polled key is checked and recorded, matching or not: a
+        restricted source refuses exactly the batches the unrestricted one refuses.
 
         Args:
             new_stream: The batch to commit; its own keys are already unique.
+
+        Returns:
+            The rows appended: the batch, or its matching rows under a restriction.
 
         Raises:
             RowIdentifierError: If a row of the batch has the record id of a row
@@ -927,8 +1106,28 @@ class PollingSource(RootSource, Generic[T]):
                 "in all). A polled row is identified by its key alone, so a key is "
                 "polled once; give the update a new key or start a new source."
             )
+        kept = self._matching_rows(new_stream)
         self._committed_record_ids.update(record_ids)
-        self._batches.append(new_stream)
+        self._batches.append(kept)
+        return kept
+
+    def _matching_rows(self, stream: ArrowTableStream) -> ArrowTableStream:
+        """Return the rows of a polled batch that meet this source's condition.
+
+        Matched exactly, in Orcapod (``filter_mask``, the kernel of ``Filter``), on
+        the values as polled: nothing is converted, and every column, system tags and
+        source info included, is the batch's own, so a kept row is the row the
+        unrestricted source holds. Without a condition the batch is returned as it is.
+        """
+        if self._condition.is_empty:
+            return stream
+        table = stream.as_table(columns=_STREAM_COMBINE_COLUMNS)
+        return ArrowTableStream._from_derived_table(
+            table=validate_source_table(filter_table(table, self._condition)),
+            tag_columns=self._tag_columns,
+            data_tags=self._data_tags,
+            generated_record_id_column=stream.generated_record_id_column,
+        )
 
     def _get_combined_stream(self) -> ArrowTableStream:
         """Return all committed batches concatenated as a single stream.
@@ -1306,10 +1505,11 @@ class PollingSource(RootSource, Generic[T]):
 
                         # Brief lock: check cursor then commit atomically.
                         committed = False
+                        kept: ArrowTableStream | None = None
                         with self._state_lock:
                             if self._cursor == cursor_snapshot:
                                 if new_stream is not None:
-                                    self._commit_batch(new_stream)
+                                    kept = self._commit_batch(new_stream)
                                 self._cursor = new_cursor
                                 committed = True
                             # else: sync caller already advanced cursor —
@@ -1317,12 +1517,10 @@ class PollingSource(RootSource, Generic[T]):
                             # will yield it at the top of the next iteration.
 
                         if committed:
-                            _ = self._mark_new_rows(new_stream)
+                            _ = self._mark_new_rows(kept)
                             if logger.isEnabledFor(logging.DEBUG):
                                 emitted_count = (
-                                    new_stream.as_table().num_rows
-                                    if new_stream is not None
-                                    else 0
+                                    kept.as_table().num_rows if kept is not None else 0
                                 )
                                 logger.debug(
                                     "PollingSource %r: committed %d row(s)",
