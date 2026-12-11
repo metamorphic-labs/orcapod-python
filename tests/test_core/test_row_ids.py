@@ -324,9 +324,9 @@ class TestRecordId:
         result_id = uuid.uuid4()
         records = {
             row_ids.record_id(HASHER, self.NODE, instance, result_id, node_hash=names)
-            for names in (self.NAMES, self.OTHER_NAMES, None)
+            for names in (self.NAMES, self.OTHER_NAMES)
         }
-        assert len(records) == 3
+        assert len(records) == 2
 
     def test_another_result_of_one_instance_is_another_record(self) -> None:
         instance = row_ids.instance_id(HASHER, _tag(), _data())
@@ -372,7 +372,9 @@ class TestRecordId:
         for value in (
             row_ids.entry_id(HASHER, tag, data),
             instance,
-            row_ids.record_id(HASHER, instance, instance, uuid.uuid4(), node_hash=None),
+            row_ids.record_id(
+                HASHER, instance, instance, uuid.uuid4(), node_hash=self.NAMES
+            ),
         ):
             assert value.to_prefixed_digest().startswith(b"arrow_v1:")
 

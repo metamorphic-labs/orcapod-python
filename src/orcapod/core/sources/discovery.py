@@ -68,9 +68,7 @@ class StoredFunctionResult:
     function_major: int
     function_type: str
     node_content_hash: ContentHash
-    # ``None`` for rows written by a node without a node hash (a step after a
-    # custom operator).
-    node_hash: ContentHash | None
+    node_hash: ContentHash
     arrow_schemas: tuple[pa.Schema, pa.Schema]
     pipeline_record_count: int
     _node: FunctionJobNode = field(repr=False, compare=False)
@@ -96,12 +94,12 @@ class StoredFunctionResult:
             return self._node.as_source()
         name = (pipeline_name,) if isinstance(pipeline_name, str) else pipeline_name
         return self._node.as_source(
-            source_id=derived_source_name(name, self.node_content_hash)
+            source_id=derived_source_name(name, self.node_content_hash, self.node_hash)
         )
 
 
 # A stored node: its content hash and its node hash (ITL-2237).
-_StoredNodeKey = tuple[ContentHash, ContentHash | None]
+_StoredNodeKey = tuple[ContentHash, ContentHash]
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,8 +254,7 @@ def _entry(
         databases={"pipeline": database, "result": result_database},
         job_content_hash=node_content_hash.to_string(),
         stored_tables=StoredFunctionTables(pipeline.path, result_path, schemas),
-        job_node_hash=None if node_hash is None else node_hash.to_string(),
-        node_hash_saved=True,
+        job_node_hash=node_hash.to_string(),
     )
     reader.job_name = pipeline_name
     return StoredFunctionResult(
@@ -359,7 +356,7 @@ def _pipeline_records_by_node(
         if ephemeral:
             continue
         content_hash = _stored_hash(raw_content_hash)
-        node_hash = None if raw_node_hash is None else _stored_hash(raw_node_hash)
+        node_hash = _stored_hash(raw_node_hash)
         if not isinstance(result_id, bytes) or len(result_id) != 16:
             raise InputValidationError("Invalid result ID.")
         if instance_digest is not None and content_hash.to_hex() != instance_digest:
@@ -531,7 +528,7 @@ def discover_function_results(
                 entry.function_major,
                 entry.function_type,
                 entry.node_content_hash.to_string(),
-                "" if entry.node_hash is None else entry.node_hash.to_string(),
+                entry.node_hash.to_string(),
             ),
         )
     )

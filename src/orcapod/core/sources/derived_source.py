@@ -569,9 +569,15 @@ class DerivedSource(RootSource):
             if self._source_name is None:
                 origin = self._origin
                 assert not isinstance(origin, RootSource)
+                run_hash = self._origin_stored_run_hash
                 self._source_name = derived_source_name(
                     origin.job_name,
-                    self._origin_stored_run_hash or origin.content_hash(),
+                    run_hash or origin.content_hash(),
+                    # The writer of the rows read: the selected run's, or the
+                    # live wiring's (ITL-2237).
+                    origin._stored_view_node_hash()  # pyright: ignore[reportPrivateUsage]  # the stored view's writer
+                    if run_hash is not None
+                    else origin._live_node_hash(),  # pyright: ignore[reportPrivateUsage]  # the live wiring's writer
                 )
             return super().source_name
 

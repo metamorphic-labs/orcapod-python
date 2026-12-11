@@ -483,66 +483,6 @@ def bind_case(directory: Path, mode: str) -> dict[str, Any]:
     return steps
 
 
-class CommutativeJoin(Join):
-    """A custom operator: no node hash, held under ``legacy:`` and its capture key."""
-
-
-class OrderedJoin(Join):
-    """A custom operator that keeps its inputs in argument order."""
-
-    def argument_symmetry(self, streams: Any) -> Any:
-        """The inputs in argument order."""
-        return tuple(streams)
-
-
-def custom_operator_case(directory: Path, kind: str, mode: str) -> dict[str, Any]:
-    """Two custom joins without a node hash, captured, run and read.
-
-    Args:
-        directory: Unused; every case takes its working directory.
-        kind: ``commutative`` or ``ordered`` (a custom argument symmetry).
-        mode: ``sync`` or ``async``.
-    """
-    operator_class = {"commutative": CommutativeJoin, "ordered": OrderedJoin}[kind]
-    job = PipelineJob("custom", database=InMemoryArrowDatabase())
-    with job:
-        left, right = source("a", 3), source("b", 10, column="y")
-        operator = operator_class()
-        total.pod(
-            SelectDataColumns(["x", "y"])(operator(left, right, label="ab")),
-            label="ab_total",
-        )
-        total.pod(
-            SelectDataColumns(["x", "y"])(operator(right, left, label="ba")),
-            label="ba_total",
-        )
-    outcome: dict[str, Any] = {"listing": listing(job)}
-    # S1: a node without a defined identity raises main's ValueError, type and text.
-    outcome["node_hash"] = {
-        label: caught(lambda label=label: job.nodes[label].node_hash())
-        for label in ("ab", "ab_total")
-    }
-    summary = run(job, mode)
-    if mode == "async":
-        # The two function nodes share one function, so one result store: which of
-        # them computes an input and which reuses it follows the async scheduling
-        # (ITL-1874), on main as here. Each node's rows handled (computed plus
-        # reused), failed and held, and the run's total computed, do not; the
-        # split is left out (``None``), the failed and held counts keep their places.
-        outcome["summary"] = {
-            label: [None, None, counts[2], counts[3]]
-            for label, counts in summary.items()
-        }
-        outcome["handled"] = {
-            label: counts[0] + counts[1] for label, counts in summary.items()
-        }
-        outcome["computed"] = sum(counts[0] for counts in summary.values())
-    else:
-        outcome["summary"] = summary
-    outcome["rows"] = rows(job)
-    return outcome
-
-
 # ---------------------------------------------------------------------------
 # Cases with an accepted difference
 # ---------------------------------------------------------------------------
@@ -1009,8 +949,6 @@ def dispatch(args: list[str]) -> Any:
         CASE_SETTINGS["arrangement"] = rest[2]
         case = lifecycle_case if name == "lifecycle" else bind_case
         return case(Path(rest[0]), rest[1])
-    if name == "custom":
-        return custom_operator_case(Path(rest[0]), rest[1], rest[2])
     if name == "membership":
         return membership_case(rest[0])
     if name == "capture":
@@ -1122,22 +1060,6 @@ def test_bind_rebind_unbind_and_itl_1469_refusals_match_main(
         "'right_doubled'. Bind the missing sources with job.bind(sources={slot_name: source})."
     ]
     assert branch == probe(main_package, *args, cwd=tmp_path / "main")
-
-
-@pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize("kind", ["commutative", "ordered"])
-def test_custom_operators_keep_main_nodes_and_rows(
-    main_package: Path, tmp_path: Path, kind: str, mode: str
-) -> None:
-    """Custom operators keep main's nodes, rows and ``node_hash`` error, with no failed row."""
-    branch, main = both(main_package, "custom", str(tmp_path), kind, mode)
-    if kind == "ordered":
-        assert {"ab_total", "ba_total"} <= set(branch["listing"]["labels"])
-    assert no_failed_rows(branch["summary"])
-    # S1: main's exact ValueError, never another error type.
-    assert {error[0] for error in branch["node_hash"].values()} == {"ValueError"}
-    require_no_write_failure(branch)
-    assert branch == main
 
 
 @pytest.mark.parametrize("receiver", ["pipeline", "job"])

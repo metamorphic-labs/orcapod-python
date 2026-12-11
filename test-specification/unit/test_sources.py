@@ -407,6 +407,10 @@ class TestDerivedSource:
         mock_origin.content_hash.return_value = context.semantic_hasher.hash_object(
             "mock_origin"
         )
+        # The writer of the rows read: the live wiring's node hash (ITL-2237).
+        mock_origin._live_node_hash.return_value = context.semantic_hasher.hash_object(
+            "mock_writer"
+        )
         mock_origin.output_schema.return_value = (
             Schema({"tag_col": str}),
             Schema({"data_col": int}),
@@ -437,11 +441,12 @@ class TestDerivedSource:
         assert "data_col" in table.column_names
 
     def test_source_id_derived_prefix(self):
-        """DerivedSource defaults to the versioned kind, job path and node hash."""
+        """DerivedSource defaults to the kind, job path, content and writer hash."""
         mock_origin = self._make_mock_origin(records=None)
         source = DerivedSource(origin=mock_origin)
         assert source.source_id == (
             f"derived_v1:demo/stored:{mock_origin.content_hash().to_string()}"
+            f":{mock_origin._live_node_hash().to_string()}"
         )
 
     def test_explicit_source_id(self):

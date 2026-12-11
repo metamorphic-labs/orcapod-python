@@ -996,36 +996,28 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
 
     _PUBLICATION_UNAVAILABLE = "publications do not include operator results"
 
-    _committed_run_content_hash: ContentHash | None = None
-    # The node hash of the node that wrote the rows a reopened node reads (a
-    # loaded job, a stored binding), when it was saved with it: ``None`` saved
-    # means the writer had no node hash (ITL-2237).
+    _committed_run: tuple[ContentHash, ContentHash, tuple[str, ...]] | None = None
+    # The writer of the saved run of a reopened node.
     _saved_node_hash: str | None = None
-    _node_hash_saved: bool = False
 
-    def _stored_view_node_hash(self) -> ContentHash | None:
-        """Return the node hash this node's cached rows store (ITL-2237).
+    def _live_node_hash(self) -> ContentHash:
+        """Identify the current wiring, or the writer of a read-only node's rows."""
+        if self._operator is None and self._saved_node_hash is not None:
+            return ContentHash.from_string(self._saved_node_hash)
+        return self.node_hash()
 
-        A reopened node uses the node hash saved with it; every other node its own
-        ``node_hash()``, which does not depend on the bindings. ``None`` where the
-        node hash is undefined (a custom operator, or a step after one): such rows
-        store a null node hash.
+    def _stored_view_node_hash(self) -> ContentHash:
+        """Return the node hash of the rows the stored view reads (ITL-2237).
+
+        The run this node committed in this process is read under the node hash
+        it was written with; a reopened node's saved run under the node hash
+        saved with it; any other node's under its live node hash.
         """
-        if self._node_hash_saved:
-            return (
-                None
-                if self._saved_node_hash is None
-                else ContentHash.from_string(self._saved_node_hash)
-            )
-        from orcapod.pipeline.graph_keys import defined_node_hash
-
-        defined = defined_node_hash(self)
-        return None if defined is None else ContentHash.from_string(defined)
-
-    def _own_node_hash_value(self) -> bytes | None:
-        """The stored ``__node_hash`` value of this node's rows (ITL-2237)."""
-        node_hash = self._stored_view_node_hash()
-        return None if node_hash is None else node_hash.to_prefixed_digest()
+        if self._committed_run is not None:
+            return self._committed_run[1]
+        if self._saved_node_hash is not None:
+            return ContentHash.from_string(self._saved_node_hash)
+        return self._live_node_hash()
 
     def _object_hash(self) -> ContentHash:
         """Key a runnable operator by its bindings independently of the stored run."""
@@ -1039,8 +1031,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
     @property
     def _stored_run_content_hash(self) -> ContentHash | None:
         """Resolve the stored view's key independently of the live inputs."""
-        if self._committed_run_content_hash is not None:
-            return self._committed_run_content_hash
+        if self._committed_run is not None:
+            return self._committed_run[0]
         if self._saved_run_content_hash is not None:
             return ContentHash.from_string(self._saved_run_content_hash)
         return None
@@ -1053,6 +1045,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
     @property
     def _stored_view_table_path(self) -> tuple[str, ...]:
         """Path of the cache table selected by the stored view."""
+        if self._committed_run is not None:
+            return self._committed_run[2]
         run_hash = self._stored_run_content_hash
         if self._operator is None or run_hash is None:
             return self._stored_table_path
@@ -1261,7 +1255,6 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         fresh_run: bool = False,
         excluded_from_publication: bool = False,
         job_node_hash: str | None = None,
-        node_hash_saved: bool = False,
     ) -> OperatorJobNode:
         """Construct an OperatorJobNode from a serialized descriptor.
 
@@ -1290,12 +1283,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 load that skips reconstructing the operator.
             fresh_run: Use the restored operator as a fresh step in a pipeline job template.
             excluded_from_publication: Keep graph metadata without opening an operator reader.
-            job_node_hash: The node hash of the node that wrote the rows being read
-                (a loaded job, a stored binding); its stored view selects rows by it
-                (ITL-2237). Read only with ``node_hash_saved``; ``None`` then means
-                the writer had none.
-            node_hash_saved: Whether ``job_node_hash`` was saved. Without it the
-                node uses its own ``node_hash()``.
+            job_node_hash: The labelled node hash of the writer of the saved rows.
 
         Returns:
             A new ``OperatorJobNode`` instance.
@@ -1345,7 +1333,6 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             node._stored_pipeline_hash = descriptor.get("pipeline_hash")
             node._saved_run_content_hash = job_content_hash
             node._saved_node_hash = job_node_hash
-            node._node_hash_saved = node_hash_saved
             node._expected_row_count = expected_row_count
             node._load_status = LoadStatus.FULL
             node._loaded = not fresh_run
@@ -1404,7 +1391,6 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         node._stored_schema = descriptor.get("output_schema", {})
         node._saved_run_content_hash = job_content_hash
         node._saved_node_hash = job_node_hash
-        node._node_hash_saved = node_hash_saved
         node._expected_row_count = expected_row_count
         node._stored_pipeline_hash = descriptor.get("pipeline_hash")
         node._stored_pipeline_path = tuple(descriptor.get("pipeline_path", ()))
@@ -1586,7 +1572,10 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         )
 
     def _filter_by_content_hash(
-        self, table: pa.Table, content_hash: ContentHash
+        self,
+        table: pa.Table,
+        content_hash: ContentHash,
+        node_hash: ContentHash,
     ) -> pa.Table:
         """Filter *table* to the rows of the run: its content hash and node hash.
 
@@ -1622,7 +1611,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 table,
                 {
                     col_name: content_hash.to_prefixed_digest(),
-                    constants.NODE_HASH_COL: self._own_node_hash_value(),
+                    constants.NODE_HASH_COL: node_hash.to_prefixed_digest(),
                 },
             )
         )
@@ -1715,8 +1704,11 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         # have one content hash and two node hashes, and each keeps its rows. It
         # selects a stored view with the content hash.
         output_table = output_table.append_column(
-            constants.NODE_HASH_COL,
-            pa.array([self._own_node_hash_value()] * n_rows, type=pa.large_binary()),
+            pa.field(constants.NODE_HASH_COL, pa.large_binary()),
+            pa.array(
+                [self._live_node_hash().to_prefixed_digest()] * n_rows,
+                type=pa.large_binary(),
+            ),
         )
 
         # Per-row record hashes for dedup:
@@ -1796,7 +1788,13 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 previous_hash = self._stored_run_content_hash
                 run_hash = self.content_hash()
                 publication.stage(
-                    self, _committed_run_content_hash=run_hash, _expected_row_count=None
+                    self,
+                    _committed_run=(
+                        run_hash,
+                        self._live_node_hash(),
+                        self._stored_table_path,
+                    ),
+                    _expected_row_count=None,
                 )
                 if run_hash != previous_hash:
                     publication.invalidations.append(self._invalidate_identity_chains)
@@ -1951,7 +1949,13 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         if stored is None:
             return stored
         run_hash = self._stored_run_content_hash if stored_view else None
-        return self._filter_by_content_hash(stored, run_hash or self.content_hash())
+        if run_hash is None:
+            return self._filter_by_content_hash(
+                stored, self.content_hash(), self._live_node_hash()
+            )
+        return self._filter_by_content_hash(
+            stored, run_hash, self._stored_view_node_hash()
+        )
 
     def _load_cached_stream_from_db(
         self, *, stored_view: bool
@@ -2593,8 +2597,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         """Return a DerivedSource backed by the DB records of this node.
 
         The default id in both forms is
-        ``derived_v1:<job path>:<algorithm label>:<hex>``, using the job name and
-        this node's content hash.
+        ``derived_v1:<job path>:<label>:<hex>:<label>:<hex>``, using the job name,
+        the content hash and the writer's node hash.
 
         Args:
             tags_as_data: Maps a tag column of this node to the name of a data

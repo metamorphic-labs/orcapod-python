@@ -511,6 +511,15 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         """
         from orcapod.pipeline.restrictions import require_one_restriction
 
+        if isinstance(invocation, OperatorInvocation):
+            from orcapod.core.operators import BUILTIN_OPERATOR_TYPES
+
+            operator_type = type(invocation.pod)
+            if operator_type not in BUILTIN_OPERATOR_TYPES:
+                raise ValueError(
+                    f"{operator_type.__qualname__}: custom operators are not supported for now."
+                )
+
         inputs = tuple(invocation.input_streams)
         self._validate_capture_sources(inputs)
         uses = tuple(self._source_uses(invocation))

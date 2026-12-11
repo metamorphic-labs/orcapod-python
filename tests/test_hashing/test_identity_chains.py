@@ -735,16 +735,12 @@ def test_equal_structure_join_pipeline_hash_depends_only_on_structure(
     assert len(upstreams) == 2 and upstreams[0] is upstreams[1]
 
 
-@pytest.mark.parametrize("missing_builtin", [False, True])
 def test_loaded_commutative_stub_requires_unsaved_symmetry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing_builtin: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The saved legacy hashes are available when the new chains are undefined."""
     from orcapod.pipeline.serialization import OPERATOR_REGISTRY
     from orcapod.sources import CSVSource
-
-    class UnregisteredJoin(Join):
-        """An operator whose config has no registered loader."""
 
     inputs = []
     for name, value in (("a", "x"), ("b", "y")):
@@ -755,13 +751,12 @@ def test_loaded_commutative_stub_requires_unsaved_symmetry(
     assert inputs[0].pipeline_hash() != inputs[1].pipeline_hash()
     job = PipelineJob(name="saved_symmetry", database=InMemoryArrowDatabase())
     with job:
-        (Join() if missing_builtin else UnregisteredJoin())(*inputs, label="joined")
+        Join()(*inputs, label="joined")
     job.run()
     original = job.nodes["joined"]
     path = tmp_path / "job.json"
     job.save(path)
-    if missing_builtin:
-        monkeypatch.delitem(OPERATOR_REGISTRY, "Join")
+    monkeypatch.delitem(OPERATOR_REGISTRY, "Join")
     for _ in range(2):
         loaded = PipelineJob.load(path, database=job.database)
         node = loaded.nodes["joined"]
@@ -1377,25 +1372,31 @@ def test_row_materialization_keeps_both_chains(has_rows: bool) -> None:
     assert _hashes(wrapped.built()) == _hashes(source)
 
 
-def test_async_batch_input_keeps_both_chains() -> None:
-    """A barrier operator's row-built input reports the original job slot hashes."""
+def test_async_batch_input_keeps_both_chains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A barrier operator's row-built input reports the original job slot hashes.
+
+    The library ``Batch`` is observed by wrapping its processing step: a job
+    refuses a custom operator subclass (ITL-2269).
+    """
     from orcapod.operators import Batch
 
     seen: list[tuple[object, object]] = []
+    process = Batch.unary_static_process
 
-    class InspectBatch(Batch):
-        """Read the rebuilt input identities when processing the rows."""
+    def inspect(self: Batch, stream: StreamProtocol) -> StreamProtocol:
+        seen.append(_hashes(stream))
+        return process(self, stream)
 
-        def unary_static_process(self, stream: StreamProtocol) -> StreamProtocol:
-            seen.append(_hashes(stream))
-            return super().unary_static_process(stream)
-
+    monkeypatch.setattr(Batch, "unary_static_process", inspect)
     source = _source("reading", False)
     job = PipelineJob(name="batch_input_identity", database=InMemoryArrowDatabase())
     with job:
-        InspectBatch(2)(source)
+        Batch(2)(source)
     _run(job, run_async=True)
-    assert seen == [_hashes(job.nodes["reading"])]
+    assert _hashes(job.nodes["reading"]) in seen
+    assert all(hashes == _hashes(job.nodes["reading"]) for hashes in seen)
 
 
 def test_copying_a_slot_under_a_new_name_recomputes_the_name_chain() -> None:
@@ -1413,8 +1414,8 @@ def test_copying_a_slot_under_a_new_name_recomputes_the_name_chain() -> None:
     assert _hashes(original) == before
 
 
-def test_custom_operator_symmetry_receives_streams(tmp_path: Path) -> None:
-    """Legacy hashing and save pass concrete streams to a custom callback."""
+def test_standalone_custom_operator_symmetry_receives_streams() -> None:
+    """A standalone custom operator can use live streams for its legacy hash."""
     from orcapod.core.nodes.source_node import SourceNodeBase
 
     class StreamCheckingJoin(Join):
@@ -1434,29 +1435,14 @@ def test_custom_operator_symmetry_receives_streams(tmp_path: Path) -> None:
     right = _source("right", False, right=True)
     operator = StreamCheckingJoin()
     plain = operator(left, right)
-    job = PipelineJob(name="custom_symmetry", database=InMemoryArrowDatabase())
-    with job:
-        _ = operator(left, right, label="joined")
-    invocation = next(
-        inv for inv in job._invocation_lut.values() if inv.label == "joined"
-    )
-    _ = job.run()
-    path = tmp_path / "job.json"
-    job.save(path)
-    assert path.is_file()
     _ = left.content_hash(), right.content_hash()
-    for element in (plain, invocation, job.nodes["joined"]):
-        legacy = element.pipeline_hash()
-        before = operator.calls
-        assert element.pipeline_hash() == legacy
-        for accessor in (
-            element.node_hash,
-            element.name_chain,
-            element.source_chain,
-        ):
-            with pytest.raises(ValueError, match="undefined.*custom operator"):
-                _ = accessor()
-        assert operator.calls == before
+    legacy = plain.pipeline_hash()
+    before = operator.calls
+    assert plain.pipeline_hash() == legacy
+    for accessor in (plain.node_hash, plain.name_chain, plain.source_chain):
+        with pytest.raises(ValueError, match="undefined.*custom operator"):
+            _ = accessor()
+    assert operator.calls == before
 
 
 def test_overlapping_identity_read_cannot_publish_stale_chain(

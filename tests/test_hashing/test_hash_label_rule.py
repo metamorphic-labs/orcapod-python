@@ -671,12 +671,17 @@ class TestNamesHoldBareDigests:
         job, _ = _run_job()
         node = job.nodes["double"]
         labelled = node.content_hash().to_string()
-        from orcapod.core.identity_chains import CONTENT_HASH_LABEL
+        from orcapod.core.identity_chains import CONTENT_HASH_LABEL, NODE_HASH_LABEL
 
         assert labelled.startswith(f"{CONTENT_HASH_LABEL}:")
 
+        labelled_writer = node.node_hash().to_string()
+        assert labelled_writer.startswith(f"{NODE_HASH_LABEL}:")
+
         from_node = node.as_source()
-        assert from_node.source_id == f"derived_v1:label_rule_job:{labelled}"
+        assert from_node.source_id == (
+            f"derived_v1:label_rule_job:{labelled}:{labelled_writer}"
+        )
 
         plain = DerivedSource(origin=node)
         assert plain.source_id == from_node.source_id

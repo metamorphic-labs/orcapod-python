@@ -689,8 +689,10 @@ algorithm produced it.**
   identity, system-tag column names in an entry-id table) is still a name.
 - Source ids: every source id is `<kind>_v<N>:<name>` (ITL-1425). A default name built from
   a hash is `<label>:<hex>` (via `to_string()`, never a label literal; built by
-  `hash_source_name`). A job-backed derived source prefixes the labelled node hash with the
-  job path, giving `derived_v1:<job path>:<label>:<hex>` (`derived_source_name`, ITL-1564).
+  `hash_source_name`). A job-backed derived source prefixes the labelled node content hash
+  and the labelled writer hash of its rows with the job path, giving
+  `derived_v1:<job path>:<label>:<hex>:<label>:<hex>` (`derived_source_name`, ITL-1564,
+  ITL-2237).
   A value folded by an operation is
   `<operation label>:<hex>` (`batch_v1:` / `group_v1:`, for the folded source id and record id
   alike).
@@ -990,8 +992,9 @@ tokens, ITL-1425), and with the sorted mapping the source id is the source's ide
 origin enters only through the schema). The
 config type key stays `derived`. `DerivedSource` without `tags_as_data` (a job node's stored records)
 uses the root source identity: full source id, Arrow schema identity and an empty key
-tuple. The default source id carries the job path and the node's labelled content hash
-(ITL-1564). A given source name also enters the content hash. Both forms put the
+tuple. The default source id carries the job path, the node's labelled content hash and
+the labelled writer hash of its rows (ITL-1564, ITL-2237). A given source name also
+enters the content hash. Both forms put the
 record-id policy into the content hash when it is not key columns: the marker
 `("record_id_policy", "lineage_fold")` for the default fold, `"position"` for explicit
 `record_id_columns=()`, so a cache kept under the hash never mixes two policies' rows.
@@ -1127,11 +1130,11 @@ are also provisional and will be designed alongside the side-effect log (ITL-947
   of the node that wrote it (`to_prefixed_digest()`, `large_binary`; developer, December 11,
   2026, ITL-2237), and the layouts moved to `pdb_v3` and `odb_v4`. A stored view (stored
   source, load-only run, read-only load, discovery, provenance) keeps the rows that hold
-  both its content hash and its node hash. A node without a node hash (a custom operator,
-  a step after one) stores a null and reads a null. A saved job records each function and
-  operator node's node hash (`run.node_hashes`), a stored-binding locator its own, and a
-  reopened node (a loaded job, a stored binding, a discovered table) reads by the saved
-  value (`job_node_hash`, `node_hash_saved`), never by one it computes. The
+  both its content hash and its node hash in either table scope. Custom operators
+  are not supported for now (ITL-2269). A saved job records each function and
+  operator node's node hash (`run.node_hashes`), and a stored-binding locator
+  records the writer's node hash. Reopened nodes read a saved run by its saved
+  hash. A new run writes and reads under the node hash of its current wiring. The
   result tables (`rdb_v1`) did not move: a run over a new `pdb_v3` table rebuilds its rows
   from stored results with no function call. No migration of older tables.
 - A plain function's result table is at
@@ -1220,7 +1223,7 @@ are defined in one module, `core/row_ids.py`; never build one of these preimages
 |---|---|---|
 | entry id | user tags, system tags, the labelled input data hash | `__pipeline_entry_id` |
 | instance id | the entry id (labelled), the input's source-info tokens in name order | `__pipeline_instance_id` |
-| record id | the node's content hash (labelled), the node hash (labelled, or null; ITL-2237), the instance id (labelled), the result id (`__data_id`) | `__pipeline_record_id` |
+| record id | the node's content hash (labelled), the node hash (labelled; ITL-2237), the instance id (labelled), the result id (`__data_id`) | `__pipeline_record_id` |
 
 - A function node identifies a row by its **instance id** (tokens included): it is the plain
   lookup column of the pipeline table and the key of the node's in-memory cache. A new instance
