@@ -4511,9 +4511,14 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         Returns:
             A bytes value in ``b"{method}:{digest}"`` format.
 
-        An inspection member (``JOB_NODE_INSPECTION``): a computation from the row
-        alone, with no I/O and no change, so a marked job answers it (ITL-2210).
+        Raises:
+            RuntimeError: If the node's job was marked by an interrupted operation
+                (ITL-2210). Hashing the input data can fetch a payload (a cold
+                SpiralDB entry reference scans its table), so the check comes
+                first. The run paths call this method too, so a subclass's
+                override is used; the check is cheap per row.
         """
+        self._refuse_if_job_marked("read a node of")
         return row_ids.instance_id(
             self.data_context.arrow_hasher, tag, input_data
         ).to_prefixed_digest()
@@ -5756,13 +5761,19 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         """
         from orcapod.pipeline.serialization import LoadStatus
 
-        # An inspection: it counts what ``iter_data`` would yield and drops nothing;
-        # a stale node's rows read as none (ITL-2210).
-        status = self.load_status
-        if status == LoadStatus.UNAVAILABLE:
-            raise self._no_database_error()
-        if status != LoadStatus.CACHE_ONLY and self.is_stale:
-            return 0
+        # An inspection (ITL-2210). On an unmarked job it prepares the held read, as
+        # ``iter_data`` does: a stale node drops its held run. On a marked job it
+        # changes nothing: a stale node's rows read as none and stay held.
+        try:
+            self._refuse_if_job_marked("read a node of")
+        except RuntimeError:
+            status = self.load_status
+            if status == LoadStatus.UNAVAILABLE:
+                raise self._no_database_error() from None
+            if status != LoadStatus.CACHE_ONLY and self.is_stale:
+                return 0
+        else:
+            self._prepare_held_read()
         counts = self._run_entry_counts
         if counts is None:
             return 0

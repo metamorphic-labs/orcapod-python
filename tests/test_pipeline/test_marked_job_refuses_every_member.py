@@ -54,7 +54,7 @@ from orcapod.databases import InMemoryArrowDatabase
 from orcapod.errors import UnboundSourceError
 from orcapod.pipeline.job import PIPELINE_JOB_INSPECTION
 from orcapod.side_effects import SideEffectJobNode, SideEffectPod, tap_pod
-from orcapod.sources import CSVSource
+from orcapod.sources import CSVSource, PollingSource
 from orcapod.types import NodeConfig
 from tests.test_pipeline.interrupted_jobs import marked, refused
 from tests.test_pipeline.test_interruption_marks_first import (
@@ -226,7 +226,6 @@ def test_the_inspection_lists_are_the_decided_ones() -> None:
     """
     assert JOB_NODE_INSPECTION == {
         "arrow_schema",
-        "compute_instance_id",
         "computed_label",
         "content_hash",
         "declared_data_tags",
@@ -998,13 +997,15 @@ def _rows_source(rows: int) -> Any:
 
 
 @pytest.mark.parametrize("run", ["sync", "async"])
-def test_a_run_checks_the_job_a_fixed_number_of_times(
+def test_a_run_checks_the_job_once_per_row_beyond_a_fixed_number(
     run: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The checks a run makes do not grow with its rows.
+    """A run's checks grow by one per row: ``compute_instance_id``'s, and no other.
 
-    Review of cbb61d4: ``compute_instance_id`` was checked once per row of a run.
-    The run uses the unchecked helper; only a caller's own call is checked.
+    Review of cbb61d4 found the per-row check of ``compute_instance_id``; the final
+    check of 92d199b showed it must stay (hashing a row can fetch a payload), and
+    the cost is accepted. Every other check of a run is made a fixed number of
+    times.
     """
     original = PipelineJob._refuse_use_if_interrupted  # pyright: ignore[reportPrivateUsage]  # the check under count
     counts: list[int] = []
@@ -1024,7 +1025,7 @@ def test_a_run_checks_the_job_a_fixed_number_of_times(
             job.run()
         else:
             asyncio.run(job.run_async())
-    assert counts[0] == counts[1]
+    assert counts[1] - counts[0] == 30 - 3
     assert len(CALLS) == 33
 
 
@@ -1043,10 +1044,6 @@ def _inspected(name: str, member: Any, job: PipelineJob) -> Any:
         return member("total")
     if name == "set_active":
         return member(False)  # the job does not stay the active tracker
-    if name == "compute_instance_id":
-        # A row of a source outside the job: the id is computed from it alone.
-        tag, data = next(iter(_slot_source("input", [1, 2, 3]).iter_data()))
-        return member(tag, data)
     try:
         return member()
     except UnboundSourceError:
@@ -1393,3 +1390,74 @@ def test_every_guarded_member_checks_the_job_as_its_first_statement() -> None:
             if not _first_statement_checks(function):
                 late.append(f"{function.__qualname__}")
     assert sorted(set(late)) == []
+
+
+# ----------------------------------------------------------------------------
+# Final check of 92d199b: hashing a row can fetch; an unmarked count still prepares
+# ----------------------------------------------------------------------------
+
+
+def test_a_marked_job_refuses_an_instance_id_before_any_payload_scan(
+    tmp_path: Path,
+) -> None:
+    """``compute_instance_id`` refuses on a marked job before hashing the row.
+
+    Final check of 92d199b, finding 1: it was an inspection member, but hashing
+    the input data can fetch a payload: a cold SpiralDB entry reference scans its
+    keyed table for the payload. On a marked job the call scanned and returned an
+    id; it now refuses first, and no payload is scanned.
+    """
+    from orcapod.core.datagrams import Data
+    from tests.test_core.sources.test_spiraldb_table_source_encoded import (
+        _entries,  # pyright: ignore[reportPrivateUsage]  # shared fixture
+        _entry_scans,  # pyright: ignore[reportPrivateUsage]  # shared fixture
+        _make_tables,  # pyright: ignore[reportPrivateUsage]  # shared fixture
+        _source,  # pyright: ignore[reportPrivateUsage]  # shared fixture
+        _table,  # pyright: ignore[reportPrivateUsage]  # shared fixture
+    )
+    from tests.test_databases import fake_spiral_sdk
+
+    with fake_spiral_sdk.install(tmp_path / "spiral"):
+        _make_tables()
+        reference = _entries(_table(_source()), "vector")[0]
+        tag, _ = next(iter(_slot_source("outside", [4, 5, 6]).iter_data()))
+        data = Data({"ref": reference})  # pyright: ignore[reportArgumentType]  # an entry reference is a value the data context stores
+        job = _stored_producer(InMemoryArrowDatabase())
+        _interrupt_a_bind(job)
+        fake_spiral_sdk.count_log.clear()
+        assert not _entry_scans()
+        with pytest.raises(RuntimeError, match=refused(READ, BIND)):
+            job.nodes["total"].compute_instance_id(tag, data)  # pyright: ignore[reportAttributeAccessIssue]  # a function node
+        assert not _entry_scans()
+
+
+def test_an_unmarked_stale_nodes_held_row_count_drops_its_stale_run() -> None:
+    """On an unmarked job, ``held_row_count`` prepares the held read, as on main.
+
+    Final check of 92d199b, finding 2: the count stopped preparing the read on
+    every job, so after an ordinary poll made the node stale the count was zero
+    but ``held_instance_ids()`` still gave the three old ids and
+    ``last_modified`` kept the obsolete run time. Only a marked job keeps them
+    (``test_a_marked_stale_nodes_held_row_count_changes_nothing``).
+    """
+    from tests.test_pipeline.test_run_checks_sources import (
+        _GrowingImpl,  # pyright: ignore[reportPrivateUsage]  # shared fixture
+        _polling_job,  # pyright: ignore[reportPrivateUsage]  # shared fixture
+    )
+
+    impl = _GrowingImpl()
+    job = _polling_job(impl)
+    assert job.run().ok
+    node = job.nodes["rowwise"]
+    assert isinstance(node, FunctionJobNode)
+    assert len(node.held_instance_ids()) == 3
+    impl.rows.append({"k": 3, "x": 30})
+    source = job.sources["growing"]
+    assert isinstance(source, PollingSource)
+    assert source.check_for_new_data()
+    assert node.is_stale
+    assert node.last_modified is not None
+    assert not marked(job)
+    assert node.held_row_count() == 0
+    assert len(node.held_instance_ids()) == 0
+    assert node.last_modified is None

@@ -24,7 +24,6 @@ from orcapod.utils.marked_job_guard import JobMarkCheck, MarkableJobProtocol
 JOB_NODE_INSPECTION: frozenset[str] = frozenset(
     {
         "arrow_schema",
-        "compute_instance_id",
         "computed_label",
         "content_hash",
         "declared_data_tags",
