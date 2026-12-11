@@ -39,7 +39,6 @@ from orcapod.system_constants import (
     PIPELINE_DB_SCHEMA_VERSION,
     RESULT_DB_SCHEMA_VERSION,
 )
-from orcapod.types import NodeConfig
 from tests.test_databases.test_connector_arrow_database import MockDBConnector
 
 RUN_ID = "__pipeline_run_id"
@@ -82,10 +81,13 @@ def job_and_node(
         name="record_metadata", database=store, result_database=result_database
     )
     with job:
-        _ = summarize.pod(source(count, reverse=reverse), label="summarize")
+        _ = summarize.pod(
+            source(count, reverse=reverse),
+            label="summarize",
+            ephemeral=ephemeral is not None,
+        )
     if ephemeral is not None:
         job.set_ephemeral_database(ephemeral)
-        job.apply_node_config(NodeConfig(is_result_ephemeral=True))
     node = job.nodes["summarize"]
     assert isinstance(node, FunctionJobNode)
     return job, node

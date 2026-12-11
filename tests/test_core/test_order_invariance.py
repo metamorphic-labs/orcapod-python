@@ -118,6 +118,7 @@ from orcapod.side_effects import SideEffectPod
 from orcapod.sources import (
     ArrowTableSource,
     CachedSource,
+    Constant,
     CSVSource,
     DBTableSource,
     DataFrameSource,
@@ -856,6 +857,16 @@ def _list_source(_role: str, order: int, _layout: str, _tmp: Path) -> Any:
     )
 
 
+def _constant(_role: str, order: int, layout: str, _tmp: Path) -> Any:
+    """A Constant of three values, given in an order the arrangement picks (ITL-2213)."""
+    names = ["threshold", "mode", "flag"]
+    names = names[order:] + names[:order]
+    if layout != TAGS_FIRST:
+        names.reverse()
+    values: dict[str, Any] = {"threshold": 0.5, "mode": "fast", "flag": True}
+    return Constant("params", **{name: values[name] for name in names})
+
+
 def _csv_source(role: str, order: int, layout: str, tmp: Path) -> Any:
     path = tmp / "rows.csv"  # one path: the location-based default id is the same
     pa_csv.write_csv(table(MAIN, order, layout), path)
@@ -993,6 +1004,8 @@ STREAM_CASES: tuple[StreamCase, ...] = (
     StreamCase("dict_source", _dict_source),
     StreamCase("data_frame_source", _data_frame_source),
     StreamCase("list_source", _list_source, roles=(PLAIN,)),
+    # No tag column: an arrangement is the order the values are given in.
+    StreamCase("constant", _constant, roles=(PLAIN,)),
     StreamCase("csv_source", _csv_source),
     StreamCase("delta_table_source", _delta_source),
     StreamCase("sqlite_table_source", _sqlite_source),
@@ -1015,6 +1028,7 @@ KIND_CASES: dict[str, str] = {
     "DictSource": "dict_source",
     "DataFrameSource": "data_frame_source",
     "ListSource": "list_source",
+    "Constant": "constant",
     "CSVSource": "csv_source",
     "DeltaTableSource": "delta_table_source",
     "SQLiteTableSource": "sqlite_table_source",

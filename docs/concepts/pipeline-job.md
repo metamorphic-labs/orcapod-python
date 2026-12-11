@@ -255,6 +255,10 @@ run and computes nothing on a second `run()`.
 A job created without a database can be recorded but not run. Give it one later with
 `job.bind(database=...)`; `run()` without a database raises `ValueError`.
 
+A step recorded with `ephemeral=True` (`pod(stream, label="...", ephemeral=True)`) is the
+exception: its results are held for the session in the job's in-memory ephemeral database and
+not stored. [Ephemeral Results](ephemeral-results.md) explains when to use it.
+
 ### Sharing function results between jobs
 
 A function's results depend only on the function and its input values, not on the job

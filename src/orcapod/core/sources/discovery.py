@@ -20,6 +20,7 @@ from orcapod.contexts.stored import (
 from orcapod.core.data_function import declaration_for, function_output_schema_hash
 from orcapod.core.data_tags import stored_data_tags, without_tag_kind_marks
 from orcapod.core.nodes.function_node import (
+    EPHEMERAL_KEY,
     FunctionJobNode,
     StoredFunctionTables,
     require_discoverable_pipeline_records,
@@ -248,6 +249,9 @@ def _entry(
             FALL_THROUGH_TAGS_KEY: tuple(
                 key for key in tags.names if key in data.names
             ),
+            # A discovered node only reads stored results and never computes, so
+            # it holds no session's results.
+            EPHEMERAL_KEY: False,
         },
         databases={"pipeline": database, "result": result_database},
         job_content_hash=node_content_hash.to_string(),

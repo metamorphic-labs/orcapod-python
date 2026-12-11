@@ -37,7 +37,6 @@ from orcapod.contexts import get_default_context
 from orcapod.core.sources import ArrowTableSource
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.pipeline import SyncPipelineOrchestrator
-from orcapod.types import NodeConfig
 
 CTX = get_default_context()
 
@@ -80,10 +79,9 @@ def source(rows: list[int]) -> ArrowTableSource:
 def build(db: Any, rows: list[int], ephemeral: Any | None) -> PipelineJob:
     job = PipelineJob(name="itl1295dump", database=db)
     with job:
-        two_outputs.pod(source(rows), label="node")
+        two_outputs.pod(source(rows), label="node", ephemeral=ephemeral is not None)
     if ephemeral is not None:
         job.set_ephemeral_database(ephemeral)
-        job.apply_node_config(NodeConfig(is_result_ephemeral=True))
     return job
 
 

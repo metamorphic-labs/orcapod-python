@@ -424,7 +424,6 @@ class TestFunctionJobNodeAsyncExecuteEphemeral:
     async def test_ephemeral_pipeline_records_have_is_ephemeral_true(self):
         """Ephemeral execution writes pipeline records with is_ephemeral=True."""
         from orcapod.system_constants import constants
-        from orcapod.types import NodeConfig
 
         def double(value: int) -> int:
             return value * 2
@@ -435,9 +434,12 @@ class TestFunctionJobNodeAsyncExecuteEphemeral:
         result_db = InMemoryArrowDatabase()
         ephemeral_db = InMemoryArrowDatabase()
         node = FunctionJobNode(
-            pod, src, pipeline_database=pipeline_db, result_database=result_db
+            pod,
+            src,
+            pipeline_database=pipeline_db,
+            result_database=result_db,
+            ephemeral=True,
         )
-        node.node_config = NodeConfig(is_result_ephemeral=True)
         node.set_ephemeral_database(ephemeral_db)
 
         results = await _run_node(node)
@@ -452,8 +454,7 @@ class TestFunctionJobNodeAsyncExecuteEphemeral:
 
     @pytest.mark.asyncio
     async def test_ephemeral_missing_store_raises_runtime_error(self):
-        """Raises RuntimeError when is_result_ephemeral=True but no database set."""
-        from orcapod.types import NodeConfig
+        """An ephemeral node given no database runs on its own in-memory one (ITL-2184)."""
 
         def double(value: int) -> int:
             return value * 2
@@ -463,10 +464,14 @@ class TestFunctionJobNodeAsyncExecuteEphemeral:
         pipeline_db = InMemoryArrowDatabase()
         result_db = InMemoryArrowDatabase()
         node = FunctionJobNode(
-            pod, src, pipeline_database=pipeline_db, result_database=result_db
+            pod,
+            src,
+            pipeline_database=pipeline_db,
+            result_database=result_db,
+            ephemeral=True,
         )
-        node.node_config = NodeConfig(is_result_ephemeral=True)
         # Deliberately do NOT call set_ephemeral_database()
 
-        with pytest.raises(RuntimeError, match="ephemeral"):
-            await _run_node(node)
+        results = await _run_node(node)
+        assert len(results) == 1
+        assert isinstance(node.ephemeral_result_database, InMemoryArrowDatabase)

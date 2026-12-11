@@ -53,7 +53,7 @@ from orcapod.semantic_types import UniversalTypeConverter
 from orcapod.side_effects import SideEffectPod
 from orcapod.sources import DictSource
 from orcapod.system_constants import constants
-from orcapod.types import CacheMode, ContentHash, NodeConfig
+from orcapod.types import CacheMode, ContentHash
 
 HASHER = get_default_context().arrow_hasher
 ORCHESTRATORS = {"sync": SyncPipelineOrchestrator, "async": AsyncPipelineOrchestrator}
@@ -136,10 +136,11 @@ def _job(
     """``rows -> f -> g -> tell``, ``f``'s results kept in ``ephemeral``."""
     job = PipelineJob(name="ids", database=database)
     with job:
-        g: Any = add.pod(inc.pod(_source(arrangement), label="f"), label="g")
+        g: Any = add.pod(
+            inc.pod(_source(arrangement), label="f", ephemeral=True), label="g"
+        )
         tell.process(g, label="tell")
     job.set_ephemeral_database(ephemeral)
-    job.nodes["f"].node_config = NodeConfig(is_result_ephemeral=True)  # pyright: ignore[reportAttributeAccessIssue]  # job.nodes is typed by the node protocol; "f" is a function node
     return job
 
 
@@ -634,8 +635,7 @@ def check_pipeline_record_timestamp_tie(
             source = DictSource(
                 [{"k": 1, "x": 0}], tag_columns=["k"], source_id="test_rows"
             )
-            compute.pod(source, label="compute")
-        job.apply_node_config(NodeConfig(is_result_ephemeral=True))
+            compute.pod(source, label="compute", ephemeral=True)
         job.set_ephemeral_database(ephemeral)
         return job
 
@@ -893,12 +893,13 @@ def _replay_fall_through(
         job = PipelineJob(name="fall_through_hash", database=database)
         with job:
             # Use process so the consumer itself has no fall-through columns to restore.
-            score.pod.process(inc.pod(source, label="producer"), label="consumer")
+            score.pod.process(
+                inc.pod(source, label="producer", ephemeral=True), label="consumer"
+            )
         job.set_ephemeral_database(ephemeral)
         producer, consumer = job.nodes["producer"], job.nodes["consumer"]
         assert isinstance(producer, FunctionJobNode)
         assert isinstance(consumer, FunctionJobNode)
-        producer.node_config = NodeConfig(is_result_ephemeral=True)
         return producer, consumer
 
     def execute(

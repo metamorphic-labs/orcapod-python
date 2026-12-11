@@ -16,7 +16,6 @@ from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.sources import ArrowTableSource
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.databases import InMemoryArrowDatabase
-from orcapod.types import NodeConfig
 
 
 # ---------------------------------------------------------------------------
@@ -77,9 +76,8 @@ def _make_node(
         input_stream=stream,
         pipeline_database=pipeline_db,
         result_database=result_db if result_db is not None else pipeline_db,
+        ephemeral=is_result_ephemeral,
     )
-    if is_result_ephemeral:
-        node.node_config = NodeConfig(is_result_ephemeral=True)
     return node, pipeline_db
 
 
@@ -207,8 +205,8 @@ class TestBulkResolution:
             input_stream=stream,
             pipeline_database=pipeline_db,
             result_database=result_db,
+            ephemeral=True,
         )
-        node.node_config = NodeConfig(is_result_ephemeral=True)
         node.set_ephemeral_database(ephemeral_store)
         results = list(node.execute(stream).iter_data())
 
@@ -240,8 +238,8 @@ class TestBulkResolution:
             function_pod=pod,
             input_stream=stream,
             pipeline_database=pipeline_db,
+            ephemeral=True,
         )
-        node.node_config = NodeConfig(is_result_ephemeral=True)
         node.set_ephemeral_database(ephemeral_store)
 
         node.execute(stream)
@@ -270,8 +268,8 @@ class TestBulkResolution:
             function_pod=pod,
             input_stream=stream,
             pipeline_database=pipeline_db,
+            ephemeral=True,
         )
-        node.node_config = NodeConfig(is_result_ephemeral=True)
         node.set_ephemeral_database(InMemoryArrowDatabase())
         node.execute(stream)
         assert call_count["n"] == 1
@@ -283,8 +281,8 @@ class TestBulkResolution:
             function_pod=pod2,
             input_stream=stream,
             pipeline_database=pipeline_db,
+            ephemeral=True,
         )
-        node2.node_config = NodeConfig(is_result_ephemeral=True)
         node2.set_ephemeral_database(InMemoryArrowDatabase())  # fresh database
         node2.execute(stream)
         assert call_count["n"] == 2  # recomputed
@@ -350,8 +348,8 @@ class TestBulkResolution:
             function_pod=pod,
             input_stream=stream_b,
             pipeline_database=pipeline_db,
+            ephemeral=True,
         )
-        node_e.node_config = NodeConfig(is_result_ephemeral=True)
         node_e.set_ephemeral_database(ephemeral_store)
         node_e.execute(stream_b)
 
@@ -368,8 +366,8 @@ class TestBulkResolution:
             function_pod=pod,
             input_stream=stream_both,
             pipeline_database=pipeline_db,
+            ephemeral=True,
         )
-        node_both.node_config = NodeConfig(is_result_ephemeral=True)
         node_both.set_ephemeral_database(ephemeral_store)
         node_both._cached_output_datas.clear()
 
@@ -501,8 +499,9 @@ class TestBulkResolution:
 
 
 class TestEphemeralWritePath:
-    def test_store_not_assigned_raises(self):
-        """is_result_ephemeral=True but ephemeral_result_database=None raises RuntimeError."""
+    def test_an_ephemeral_node_given_no_database_holds_its_own(self):
+        """An ephemeral node built without an ephemeral database holds its results in
+        its own in-memory one and runs, never raising mid-run (ITL-2184)."""
         stream = _make_stream([{"id": 0, "x": 10}])
         pod = _make_pod()
         pipeline_db = InMemoryArrowDatabase()
@@ -510,11 +509,13 @@ class TestEphemeralWritePath:
             function_pod=pod,
             input_stream=stream,
             pipeline_database=pipeline_db,
+            ephemeral=True,
         )
-        node.node_config = NodeConfig(is_result_ephemeral=True)
-        # set_ephemeral_database never called → ephemeral_result_database is None
-        with pytest.raises(RuntimeError, match="is_result_ephemeral=True"):
-            node.execute(stream, error_policy="fail_fast")
+        assert isinstance(node.ephemeral_result_database, InMemoryArrowDatabase)
+        results = list(node.execute(stream, error_policy="fail_fast").iter_data())
+        assert [data.as_dict()["result"] for _, data in results] == [20]
+        with pytest.raises(ValueError, match="ephemeral"):
+            node.set_ephemeral_database(None)
 
     def test_ephemeral_only_node(self):
         """result_database=None, is_result_ephemeral=True: end-to-end works."""
@@ -527,8 +528,8 @@ class TestEphemeralWritePath:
             function_pod=pod,
             input_stream=stream,
             pipeline_database=pipeline_db,
+            ephemeral=True,
         )
-        node.node_config = NodeConfig(is_result_ephemeral=True)
         node.set_ephemeral_database(ephemeral_store)
         results = list(node.execute(stream).iter_data())
         assert len(results) == 1
@@ -552,8 +553,8 @@ class TestEphemeralWritePath:
             function_pod=pod,
             input_stream=stream,
             pipeline_database=pipeline_db,
+            ephemeral=True,
         )
-        node1.node_config = NodeConfig(is_result_ephemeral=True)
         node1.set_ephemeral_database(InMemoryArrowDatabase())
         node1.execute(stream)
         assert call_count["n"] == 1
@@ -566,8 +567,8 @@ class TestEphemeralWritePath:
             function_pod=pod2,
             input_stream=stream,
             pipeline_database=pipeline_db,
+            ephemeral=True,
         )
-        node2.node_config = NodeConfig(is_result_ephemeral=True)
         node2.set_ephemeral_database(ephemeral2)
         node2.execute(stream)
         assert call_count["n"] == 2
@@ -579,8 +580,8 @@ class TestEphemeralWritePath:
             function_pod=pod3,
             input_stream=stream,
             pipeline_database=pipeline_db,
+            ephemeral=True,
         )
-        node3.node_config = NodeConfig(is_result_ephemeral=True)
         node3.set_ephemeral_database(ephemeral2)  # reuse session 2's store
         node3._cached_output_datas.clear()
         node3.execute(stream)
@@ -611,8 +612,8 @@ class TestEphemeralWritePath:
             function_pod=pod,
             input_stream=stream,
             pipeline_database=pipeline_db,
+            ephemeral=True,
         )
-        node1.node_config = NodeConfig(is_result_ephemeral=True)
         node1.set_ephemeral_database(InMemoryArrowDatabase())
         node1.execute(stream)
         assert call_count["n"] == 1
@@ -625,8 +626,8 @@ class TestEphemeralWritePath:
             function_pod=pod2,
             input_stream=stream,
             pipeline_database=pipeline_db,
+            ephemeral=True,
         )
-        node2.node_config = NodeConfig(is_result_ephemeral=True)
         node2.set_ephemeral_database(ephemeral2)
         node2.execute(stream)
         assert call_count["n"] == 2  # recomputed once due to cross-session miss
@@ -808,7 +809,7 @@ class TestPersistentMissWarning:
 
 class TestEphemeralOnlyNode:
     def test_ephemeral_only_node_no_persistent_db(self):
-        """NodeConfig(is_result_ephemeral=True) with no result_database works end-to-end."""
+        """An ephemeral node with no result_database works end-to-end."""
         stream = _make_stream([{"id": 0, "x": 10}, {"id": 1, "x": 20}])
         pipeline_db = InMemoryArrowDatabase()
         ephemeral_store = InMemoryArrowDatabase()
@@ -820,8 +821,8 @@ class TestEphemeralOnlyNode:
             function_pod=pod,
             input_stream=stream,
             pipeline_database=pipeline_db,
+            ephemeral=True,
         )
-        node.node_config = NodeConfig(is_result_ephemeral=True)
         node.set_ephemeral_database(ephemeral_store)
         results = list(node.execute(stream).iter_data())
 
@@ -849,8 +850,8 @@ class TestAsyncEphemeralExecution:
             function_pod=pod,
             input_stream=stream,
             pipeline_database=pipeline_db,
+            ephemeral=True,
         )
-        node.node_config = NodeConfig(is_result_ephemeral=True)
         node.set_ephemeral_database(ephemeral_store)
 
         input_ch = Channel(buffer_size=16)
@@ -875,8 +876,9 @@ class TestAsyncEphemeralExecution:
         assert eph_records.num_rows == 2
 
     @pytest.mark.asyncio
-    async def test_async_process_data_internal_raises_when_no_store(self):
-        """_async_process_data_internal raises RuntimeError when is_result_ephemeral=True but no database."""
+    async def test_async_process_data_internal_uses_the_nodes_own_store(self):
+        """_async_process_data_internal of an ephemeral node given no database computes
+        into the node's own in-memory database (ITL-2184)."""
         stream = _make_stream([{"id": 0, "x": 5}])
         pipeline_db = InMemoryArrowDatabase()
 
@@ -886,13 +888,11 @@ class TestAsyncEphemeralExecution:
             function_pod=pod,
             input_stream=stream,
             pipeline_database=pipeline_db,
+            ephemeral=True,
         )
-        node.node_config = NodeConfig(is_result_ephemeral=True)
-        # set_ephemeral_database never called → _ephemeral_cached_pod is None
-
         tag, data = next(iter(stream.iter_data()))
-        with pytest.raises(RuntimeError, match="is_result_ephemeral=True"):
-            await node._async_process_data_internal(tag, data)
+        _, out = await node._async_process_data_internal(tag, data)
+        assert out is not None and out.as_dict()["result"] == 10
 
 
 # ---------------------------------------------------------------------------

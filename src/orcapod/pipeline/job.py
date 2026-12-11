@@ -7,7 +7,7 @@ import enum
 import logging
 import sys
 import uuid
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from functools import partial
@@ -23,7 +23,10 @@ from orcapod.core.database_writes import (
 )
 from orcapod.core.identity_chains import argument_occurrences, graph_hash
 from orcapod.core.nodes import JobNode
-from orcapod.core.nodes.function_node import FunctionJobNode
+from orcapod.core.nodes.function_node import (
+    FunctionJobNode,
+    require_ephemeral_steps_store_nothing,
+)
 from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.nodes.source_node import (
     SourceJobNode,
@@ -93,7 +96,6 @@ from orcapod.pipeline.source_only_job import SourceOnlyPipelineJob
 from orcapod.pipeline.stored_source import prospective_stored_source_database_views
 from orcapod.protocols import core_protocols as cp
 from orcapod.side_effects import SideEffectJobNode, SideEffectNode
-from orcapod.types import NodeConfig
 from orcapod.utils.database_errors import (
     commit_best_effort,
     database_write_path,
@@ -365,6 +367,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # completes: a bind gives every node the job's databases but does not finish
         # the graph, so runs still refuse (ITL-2202).
         self._interrupted_compile = False
+        # A change of the function nodes' ephemeral database (the job's setter, a
+        # node's setter on a node of this job, a template import) interrupted before
+        # it ended: every run, compile, import, save and publish refuse, and nothing
+        # clears it; build the job again (ITL-2184; the decision INTERRUPT-B).
+        self._interrupted_switch = False
         # Slots a compile replaced, held until a compile completes and releases
         # them, so one interrupted before releasing them leaves no stale owner
         # (ITL-2206).
@@ -379,6 +386,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # The same for the job's own database: the saved configuration of one that
         # could not be rebuilt, written back by a save until one is given (ITL-1391).
         self._unresolved_database: dict[str, Any] | None = None
+        # The ephemeral result database: the one given to set_ephemeral_database, or
+        # the job's own in-memory one, made when a node first needs it (ITL-2184).
+        # Never saved: a loaded job starts a new session.
+        self._ephemeral_database: "ArrowDatabaseProtocol | None" = None
         self._execution_context = execution_context
         self._auto_compile = auto_compile
         self._has_uncompiled_invocations = False
@@ -708,13 +719,17 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         the job's databases. After an interrupted compile, running is refused until
         a compile completes too (ITL-2202): a bind does not finish its graph. In a
         job without a database, an interrupted compile needs only that compile.
+        A compile interrupted while its new function nodes receive the job's
+        ephemeral database leaves the job marked in the same way (ITL-2184).
 
         A node is rebuilt when a loaded job is first extended, and when its step is
         recorded again with another pod object of the same identity. A rebuilt node
         would lose a database of its own, so the compile is refused instead. The
         recording stays pending, and compiling again is refused until the node
-        stores only in the job's databases: remove an ephemeral database with
-        ``node.set_ephemeral_database(None)``, and give the job's views back with
+        stores only in the job's databases: give an ephemeral node the job's
+        ephemeral database (``node.set_ephemeral_database(job.ephemeral_database)``)
+        and remove one from any other node (``node.set_ephemeral_database(None)``),
+        and give the job's views back with
         ``job.bind(database=...)`` and a database other than the current one, which
         applies to every node of the job. Then compile, and attach the database
         again.
@@ -769,6 +784,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             if validate_nodes is not None:
                 validate_nodes(nodes)
             self._refuse_dropped_attachments(nodes)
+            require_ephemeral_steps_store_nothing(nodes)
+            # The ephemeral database is checked here too, on every new node before
+            # any is published or attached, so a refusal leaves the job as it was
+            # (ITL-2184).
+            self._require_storable_ephemeral_results(nodes)
             if database_views is not None:
                 # A node kept from the last compile keeps what is attached to it
                 # (ITL-2122): the job's databases go to new nodes only.
@@ -875,7 +895,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     if id(node) not in self._kept_node_ids
                 ],
             )
+        # Every node has the job's databases: from here only the ephemeral
+        # attachment is left, under the compile mark (ITL-2184, ITL-2202).
         self._interrupted_install = None
+        # The new nodes take the job's ephemeral database before the compile mark
+        # is cleared, so an interruption here leaves the job marked and every run
+        # refuses (ITL-2184, ITL-2202).
+        self._attach_ephemeral_database(kept=self._kept_node_ids)
         self._interrupted_compile = False
 
     def _refuse_interrupted_install(
@@ -894,6 +920,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 was interrupted before every node it reached received them, or a
                 compile was interrupted and none has completed since.
         """
+        if self._interrupted_switch:
+            raise RuntimeError(
+                f"Cannot {action} job {self.name!r}: a change of its ephemeral "
+                "database was interrupted before every function node had it "
+                "(ITL-2184). Nothing completes it, a compile or a bind included: "
+                "build the job again."
+            )
         if self._interrupted_install is None and (
             compile_finishes or not self._interrupted_compile
         ):
@@ -952,14 +985,17 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         for prev in self._persistent_node_map.values():
             if id(prev) in new:
                 continue
-            # The job never sets an ephemeral database, so one is always the node's
-            # own, even when it is the job's separately given result database.
+            # The job's own ephemeral database is given to the rebuilt node again
+            # (ITL-2184); any other is the node's own, even when it is the job's
+            # separately given result database.
             ephemeral = (
                 prev.ephemeral_result_database
                 if isinstance(prev, FunctionJobNode)
                 else None
             )
-            if ephemeral is not None or any(
+            if (
+                ephemeral is not None and ephemeral is not self._ephemeral_database
+            ) or any(
                 (role, id(database)) not in job_views
                 for role, database in _stored_in(prev)
             ):
@@ -969,8 +1005,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     "compiling would rebuild the node without it (ITL-2122). A node "
                     "is rebuilt when a loaded job is first extended, or when its step "
                     "is recorded again with another pod object. The recording stays "
-                    "pending: remove an ephemeral database with "
-                    "node.set_ephemeral_database(None), and give the job's databases "
+                    "pending: give an ephemeral node the job's ephemeral database "
+                    "(node.set_ephemeral_database(job.ephemeral_database)) and remove "
+                    "one from any other node (node.set_ephemeral_database(None)), "
+                    "and give the job's databases "
                     "back with job.bind(database=...) and a database other than the "
                     "current one, which applies to every node of the job. Then "
                     "compile, and attach the database again."
@@ -1537,7 +1575,153 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             node._attach_database(pipeline_db)  # pyright: ignore[reportPrivateUsage]  # checked for all nodes before attaching any
 
     # ------------------------------------------------------------------
-    # _iter_function_job_nodes() / apply_node_config()
+    # Ephemeral results (ITL-2184)
+    # ------------------------------------------------------------------
+
+    @property
+    def ephemeral_database(self) -> "ArrowDatabaseProtocol | None":
+        """The database that holds ephemeral function results for this session.
+
+        The one given to ``set_ephemeral_database``, or, once a function node of
+        the job is ephemeral, the job's own ``InMemoryArrowDatabase``. ``None``
+        while neither exists. It is never saved: a loaded job starts with a new one.
+        """
+        return self._ephemeral_database
+
+    def set_ephemeral_database(self, database: "ArrowDatabaseProtocol | None") -> None:
+        """Replace the database that holds ephemeral function results.
+
+        A job holds the results of its ephemeral steps (``pod(stream,
+        ephemeral=True)``) in its own ``InMemoryArrowDatabase`` unless another is
+        given here. Every function node is given the database, so a node that is
+        not ephemeral can still read the results the session holds.
+
+        The job is marked before any node changes. If the setter is interrupted,
+        every run, compile, template import, save and publish of the job is
+        refused, a compile or a bind clearing nothing (ITL-2184); build the job
+        again.
+
+        Args:
+            database: The database to hold ephemeral results, or ``None`` to detach
+                it from a job that has no ephemeral step.
+
+        Raises:
+            ValueError: If *database* is ``None`` and a function node of the job is
+                ephemeral; no node is changed.
+            UnstorableColumnError: If *database* cannot store a function node's
+                result table (ITL-1162); no node is changed.
+        """
+        if database is None:
+            ephemeral = sorted(
+                node.label for node in self._iter_function_job_nodes() if node.ephemeral
+            )
+            if ephemeral:
+                raise ValueError(
+                    "set_ephemeral_database(None) is refused: the job's function "
+                    f"nodes {ephemeral} are ephemeral and need an ephemeral database. "
+                    "Give another database to replace the current one."
+                )
+        else:
+            # Every function node is checked before anything changes, so a refused
+            # database leaves the job as it was, unmarked (ITL-1162).
+            self._require_storable_ephemeral_results(
+                self._iter_function_job_nodes(), database
+            )
+        # The job is marked first: an interruption before every node has the
+        # database leaves the job refusing every run, compile and save (ITL-2184;
+        # the decision INTERRUPT-B, ITL-2210).
+        with self._marked_change():
+            self._ephemeral_database = database
+            for node in self._iter_function_job_nodes():
+                node.set_ephemeral_database(database)
+
+    @contextlib.contextmanager
+    def _marked_change(self) -> Iterator[None]:
+        """Mark the job for the length of a change to its nodes (ITL-2184).
+
+        The job is marked (``_interrupted_switch``) and given back the mark it had
+        on entry only when the change ends normally: an exception or an
+        interruption inside leaves the job marked, refusing every run, compile,
+        template import, save and publish (the decision INTERRUPT-B; the whole
+        rule is ITL-2210). Unlike an interrupted compile's mark (ITL-2202), no
+        compile or bind clears it. Used by every setter that changes the ephemeral
+        database of the job's nodes: the job's, a node's own on a node the job
+        owns, and a template import's attachment.
+        """
+        marked_before = self._interrupted_switch
+        self._interrupted_switch = True
+        yield
+        self._interrupted_switch = marked_before
+
+    def _require_storable_ephemeral_results(
+        self, nodes: Iterable[JobNode], database: "ArrowDatabaseProtocol | None" = None
+    ) -> None:
+        """Refuse an ephemeral database that cannot store a node's result table.
+
+        Checks every function node of *nodes* before anything changes; the job's
+        own default (an ``InMemoryArrowDatabase``) stores every result table.
+
+        Args:
+            nodes: The nodes to check.
+            database: The ephemeral database the nodes would take, the job's own
+                when ``None``.
+
+        Raises:
+            UnstorableColumnError: If the database cannot store a node's result
+                table (ITL-1162).
+        """
+        if database is None:
+            database = self._ephemeral_database
+        if database is None:
+            return
+        for node in nodes:
+            if isinstance(node, FunctionJobNode):
+                node.require_storable_results(database)
+
+    def _ephemeral_database_for(
+        self, nodes: Iterable[JobNode]
+    ) -> "ArrowDatabaseProtocol | None":
+        """The ephemeral database *nodes* would take, without changing the job.
+
+        The job's own, or a new ``InMemoryArrowDatabase`` when none exists and a
+        function node of *nodes* is ephemeral; ``None`` when neither.
+        """
+        if self._ephemeral_database is not None:
+            return self._ephemeral_database
+        if any(isinstance(node, FunctionJobNode) and node.ephemeral for node in nodes):
+            from orcapod.databases import InMemoryArrowDatabase
+
+            return InMemoryArrowDatabase()
+        return None
+
+    def _attach_ephemeral_database(self, *, kept: Container[int] = ()) -> None:
+        """Give the function nodes the job's ephemeral database (ITL-2184).
+
+        When a node is ephemeral and no database was given, the job makes its own
+        ``InMemoryArrowDatabase`` first. A job with neither leaves its nodes as
+        they are.
+
+        Args:
+            kept: Ids of the nodes a compile kept. A kept node with an ephemeral
+                database attached to it directly keeps it (ITL-2122), so the
+                results it holds stay readable; one with none takes the job's.
+        """
+        nodes = tuple(self._iter_function_job_nodes())
+        if self._ephemeral_database is None:
+            if not any(node.ephemeral for node in nodes):
+                return
+            from orcapod.databases import InMemoryArrowDatabase
+
+            self._ephemeral_database = InMemoryArrowDatabase()
+        for node in nodes:
+            current = node.ephemeral_result_database
+            if id(node) in kept and current is not None:
+                continue
+            if current is not self._ephemeral_database:
+                node.set_ephemeral_database(self._ephemeral_database)
+
+    # ------------------------------------------------------------------
+    # _iter_function_job_nodes()
     # ------------------------------------------------------------------
 
     def _iter_function_job_nodes(self) -> Iterator[FunctionJobNode]:
@@ -1551,37 +1735,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             for node in (self._persistent_node_map or {}).values()
             if isinstance(node, FunctionJobNode)
         )
-
-    def apply_node_config(
-        self,
-        node_config: NodeConfig,
-        replace_existing: bool = False,
-    ) -> None:
-        """Apply a ``NodeConfig`` to all ``FunctionJobNode``s in this pipeline.
-
-        Args:
-            node_config: The config to apply.
-            replace_existing: If ``False``, directly sets ``node_config`` on
-                every node, replacing whatever config each node currently holds.
-                If ``True``, merges ``node_config`` into each node's existing
-                config — non-``None`` fields in ``node_config`` override the
-                node's current values, while ``None`` fields leave existing
-                values unchanged.
-
-        Raises:
-            RuntimeError: If the job has not been compiled yet (use ``with job:``
-                to record a DAG before applying node config).
-        """
-        if not self._compiled:
-            raise RuntimeError(
-                "No compiled pipeline — use 'with job:' to record a DAG before "
-                "calling apply_node_config()."
-            )
-        for node in self._iter_function_job_nodes():
-            if replace_existing:
-                node.node_config = node.node_config.merge(node_config)
-            else:
-                node.node_config = node_config
 
     # ------------------------------------------------------------------
     # as_pipeline()
@@ -1644,7 +1797,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 upstream = cast("cp.StreamProtocol", node_map[upstream_bp_hash])
                 if self._initial_nodes and job_node._descriptor:
                     node_map[node_hash] = FunctionNode.from_descriptor(
-                        {**job_node._descriptor, "label": job_node.label},
+                        {
+                            **job_node._descriptor,
+                            "label": job_node.label,
+                            "ephemeral": job_node.ephemeral,
+                        },
                         function_pod=job_node.producer,
                         input_stream=upstream,
                         databases={},
@@ -1660,6 +1817,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                             job_node._table_scope,
                         ),
                         tracker_manager=job_node.tracker_manager,
+                        ephemeral=job_node.ephemeral,
                     )
 
             elif isinstance(job_node, OperatorJobNode):
@@ -1995,7 +2153,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 node has an input that requires computation, or a bind that changes
                 the job's databases (or a compile) was interrupted and no bind has
                 completed since (ITL-2122), or a compile was interrupted and no
-                compile has completed since (ITL-2202).
+                compile has completed since (ITL-2202), or a
+                ``set_ephemeral_database`` call was interrupted (ITL-2184).
             OrcapodDatabaseWriteError: If a node's results or records could not be written
                 to the database, whatever the orchestrator's ``error_policy``. The run
                 stops at the first failed write. Writes that succeeded before it
@@ -2232,6 +2391,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 "PipelineJob has no compiled pipeline. "
                 "Record invocations inside a 'with job:' block first."
             )
+        # An ephemeral step whose function, through a proxy's binding, would store
+        # its results is refused before any source is read (ITL-2184).
+        require_ephemeral_steps_store_nothing(self._persistent_node_map.values())
         # Live inputs can change in place after a binding has been checked.
         require_live_source_bindings(self._persistent_node_map.values())
 
@@ -2787,7 +2949,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # have a compiled_pipeline from exec graph construction).
         if not self._compiled and self._compiled_pipeline is None:
             raise ValueError("No compiled pipeline to save.")
-
         pipeline = self.compiled_pipeline
 
         # Save the pipeline blueprint inline via a temporary file
@@ -3018,7 +3179,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             RuntimeError: If a bind that changes the job's databases (or a compile)
                 was interrupted and no bind has completed since (ITL-2122), or a
                 compile was interrupted and no compile has completed since
-                (ITL-2202).
+                (ITL-2202), or a
+                ``set_ephemeral_database`` call was interrupted (ITL-2184).
         """
         from pathlib import Path
 
@@ -3112,10 +3274,39 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # own attachment, so it is not checked against them.
         added_nodes = [node for node in nodes if id(node) not in existing_ids]
         staged._require_storable_tables(*destination_views, nodes=added_nodes)
+        # Imported nodes take THIS job's ephemeral database (its given one, or its
+        # default, made if needed), never the one the template's temporary job
+        # made; checked before anything changes (ITL-2184).
+        ephemeral_database = self._ephemeral_database_for(nodes)
+        require_ephemeral_steps_store_nothing(added_nodes)
+        self._require_storable_ephemeral_results(added_nodes, ephemeral_database)
         staged._attach_database_views(*destination_views, nodes=added_nodes)
+        if ephemeral_database is not None:
+            for node in added_nodes:
+                if isinstance(node, FunctionJobNode):
+                    node.set_ephemeral_database(ephemeral_database)
 
         staged_ids = {id(node) for node in nodes}
         previous_nodes = self._persistent_node_map
+        # From here the job itself changes: it is marked first and given back its
+        # entry mark only at the normal end, so an interruption (between two
+        # retained nodes taking the ephemeral database, or part way through
+        # publishing the merged graph) leaves the job refusing every run, import,
+        # save and publish (ITL-2184; the decision INTERRUPT-B, ITL-2210).
+        marked_before = self._interrupted_switch
+        self._interrupted_switch = True
+        if ephemeral_database is not None and self._ephemeral_database is None:
+            # The default made for an ephemeral imported node. A retained function
+            # node with no ephemeral database takes it too; one with a database
+            # attached to it directly keeps it, so what it holds stays readable.
+            self._ephemeral_database = ephemeral_database
+            for node in nodes:
+                if (
+                    isinstance(node, FunctionJobNode)
+                    and id(node) in existing_ids
+                    and node.ephemeral_result_database is None
+                ):
+                    node.set_ephemeral_database(ephemeral_database)
         self._hash_graph = staged._hash_graph
         self._nodes = staged._nodes
         self._persistent_node_map = staged._persistent_node_map
@@ -3163,6 +3354,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 node._set_binding_owner(None)  # pyright: ignore[reportPrivateUsage]  # detach replaced slots
         self._set_restored_node_owners()
         self._compiled = True
+        self._interrupted_switch = marked_before
         return labels
 
     def _template_source_matches(
@@ -4299,6 +4491,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 )
             else:
                 job._distribute_databases()
+
+        job._attach_ephemeral_database()
 
         if read_only:
             saved_descriptors = {

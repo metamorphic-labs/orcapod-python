@@ -1037,6 +1037,9 @@ def saved_bytes_for_main_comparison(saved_text: str) -> str:
         assert isinstance(node_hashes, dict) and node_hashes
     blueprint = saved_file["pipeline"] if "nodes" not in saved_file else saved_file
     for descriptor in blueprint["nodes"].values():
+        if descriptor.get("node_type") == "function":
+            # ITL-2184: every saved function node holds its ephemeral flag.
+            assert descriptor.pop("ephemeral") is False
         if function := descriptor.get("function_config"):
             config = function["data_function"]["config"]
             assert config.pop("function_name") == config["callable_name"]
@@ -1396,8 +1399,16 @@ def test_load_dup_refuses_a_file_main_writes_with_two_nodes_of_one_hash(
     path = tmp_path / "dup.json"
     written = probe(main_package, "save-dup", str(path))
     assert written["saved"][0] == "ok"
-    branch = probe(ROOT / "src", "load", str(path))
     main = probe(main_package, "load", str(path))
+    # Main writes no ephemeral flag, which this branch requires (ITL-2184); add it so
+    # the load reaches the node-hash check this test is about.
+    document = json.loads(path.read_text())
+    blueprint = document["pipeline"] if "nodes" not in document else document
+    for descriptor in blueprint["nodes"].values():
+        if descriptor.get("node_type") == "function":
+            descriptor["ephemeral"] = False
+    path.write_text(json.dumps(document, indent=2))
+    branch = probe(ROOT / "src", "load", str(path))
     assert main["pipeline"][0] == "ok"
     assert branch["pipeline"] == [  # LOAD-DUP
         "InconsistentSourceError",

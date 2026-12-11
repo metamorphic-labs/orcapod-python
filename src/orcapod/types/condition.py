@@ -33,12 +33,17 @@ from typing import Any, Literal, NamedTuple, Never, TypeAlias, TypeVar
 import pyarrow as pa
 from typing_extensions import override
 
+from orcapod.types.float_values import (
+    FLOAT_CONFIG_KEY,
+    non_finite_float_config,
+    non_finite_float_from_config,
+)
 from orcapod.utils.datetime_utils import instant_microseconds
 
 
 # How a datetime, date or bytes value of a condition is written in a saved config, and a
 # NaN or infinite float, which JSON has no number for (a finite float is written as is).
-_FLOAT_KEY = "float"
+_FLOAT_KEY = FLOAT_CONFIG_KEY
 _DATETIME_KEY = "datetime"
 _DATE_KEY = "date"
 _BYTES_KEY = "bytes"
@@ -193,9 +198,7 @@ def _condition_value_to_config(value: object) -> object:
     """Return a condition value in its JSON form (date, datetime, bytes and a NaN or
     infinite float tagged: ``{"float": "nan" | "inf" | "-inf"}``; ``-0.0`` as ``0.0``)."""
     if isinstance(value, float) and not math.isfinite(value):
-        return {
-            _FLOAT_KEY: "nan" if value != value else ("inf" if value > 0 else "-inf")
-        }
+        return non_finite_float_config(value)
     if isinstance(value, float) and value == 0.0:
         # -0.0 is 0.0 (the float rule), so two equal conditions save one form.
         return 0.0
@@ -243,8 +246,8 @@ def _condition_value_from_config(saved: object) -> object:
             return date.fromisoformat(text)
         if key == _BYTES_KEY:
             return bytes.fromhex(text)
-        if key == _FLOAT_KEY and text in ("nan", "inf", "-inf"):
-            return float(text)
+        if (number := non_finite_float_from_config(saved)) is not None:
+            return number
     return saved
 
 
