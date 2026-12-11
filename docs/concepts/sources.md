@@ -1969,9 +1969,12 @@ rows of its declared schema on both paths (without the option, a sync read of a 
 that has fetched no rows raises `ValueError`). `duration` and the error and overrun
 limits still apply to the async loop, and an exception that is not transient (a
 `CursorInvalidatedError`, a schema mismatch) ends it at once. The backend's `close()`
-runs to its end even when the run is cancelled while it closes. An idle exit waits for
-active sync reads before closing the backend. A sync read that starts while idle
-shutdown is closing the backend raises `RuntimeError` before polling or fetching.
+runs to its end even when the run is cancelled while it closes. With `stop_when_idle`,
+the last active reader closes the backend after an async iterator exits. This covers
+sync and async readers of the source and its `where()` views. Reads that start during
+shutdown or after an idle close raise `RuntimeError` before polling or fetching.
+Use `head()` to inspect held rows after idle shutdown. To poll again, build a new
+source with a working backend.
 This is the async
 route of the polling source itself; a `CachedSource` or `DerivedSource` over it reads
 it with sync reads. A saved job keeps the option with the source's `polling_config`.

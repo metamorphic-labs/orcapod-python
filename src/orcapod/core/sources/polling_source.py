@@ -103,12 +103,50 @@ class _SyncPollResult(Enum):
 
 @dataclasses.dataclass
 class _IdleShutdown:
-    """Coordinate sync reads and idle close across views of the same backend."""
+    """Coordinate readers across views of a backend with ``stop_when_idle``."""
 
     lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
+    active_reads: int = 0
     active_sync_reads: int = 0
     sync_reads_done: Future[None] | None = None
-    close_done: Future[None] | None = None
+    close_requested: bool = False
+    idle_close_requested: bool = False
+    closing: bool = False
+
+    def begin_read(self, *, sync: bool) -> None:
+        """Register a reader before it can start backend I/O."""
+        with self.lock:
+            if self.closing:
+                raise RuntimeError(
+                    "Cannot read a PollingSource while shutdown is closing its backend."
+                )
+            if self.idle_close_requested and self.active_reads == 0:
+                raise RuntimeError(
+                    "PollingSource idle shutdown closed its backend. Use head() or rebuild."
+                )
+            self.active_reads += 1
+            if sync:
+                if self.active_sync_reads == 0:
+                    self.sync_reads_done = Future()
+                self.active_sync_reads += 1
+
+    def finish_read(self, *, sync: bool, stopped_at_idle: bool = False) -> bool:
+        """Release a reader and reserve any requested close for the last reader."""
+        with self.lock:
+            self.active_reads -= 1
+            if sync:
+                self.active_sync_reads -= 1
+                if self.active_sync_reads == 0 and self.sync_reads_done is not None:
+                    self.sync_reads_done.set_result(None)
+                    self.sync_reads_done = None
+            else:
+                self.close_requested = True
+                self.idle_close_requested |= stopped_at_idle
+            if self.active_reads == 0 and self.close_requested:
+                self.close_requested = False
+                self.closing = True
+                return True
+            return False
 
 
 # ---------------------------------------------------------------------------
@@ -1085,25 +1123,12 @@ class PollingSource(RootSource, Generic[T]):
             return self._sync_poll_once() is _SyncPollResult.COMMITTED_ROWS
 
         shutdown = self._idle_shutdown
-        with shutdown.lock:
-            if shutdown.close_done is not None:
-                raise RuntimeError(
-                    "Cannot read a PollingSource synchronously while idle shutdown "
-                    "is closing its backend."
-                )
-            shutdown.active_sync_reads += 1
-
+        shutdown.begin_read(sync=True)
         try:
             return self._sync_poll_until_idle()
         finally:
-            with shutdown.lock:
-                shutdown.active_sync_reads -= 1
-                if (
-                    shutdown.active_sync_reads == 0
-                    and shutdown.sync_reads_done is not None
-                ):
-                    shutdown.sync_reads_done.set_result(None)
-                    shutdown.sync_reads_done = None
+            if shutdown.finish_read(sync=True):
+                _run_sync(self._close_backend)
 
     def _sync_poll_until_idle(self) -> bool:
         """Drain backend batches within the duration of one sync read."""
@@ -1555,28 +1580,16 @@ class PollingSource(RootSource, Generic[T]):
     # Async mode — full polling loop
     # -------------------------------------------------------------------------
 
-    async def _close_at_idle(self) -> None:
-        """Wait for sync reads and reserve the backend for idle shutdown."""
-        shutdown = self._idle_shutdown
-        while True:
-            with shutdown.lock:
-                pending = shutdown.close_done
-                if pending is None:
-                    if shutdown.active_sync_reads == 0:
-                        close_done: Future[None] = Future()
-                        shutdown.close_done = close_done
-                        break
-                    if shutdown.sync_reads_done is None:
-                        shutdown.sync_reads_done = Future()
-                    pending = shutdown.sync_reads_done
-            await asyncio.wrap_future(pending)
-
+    async def _close_backend(self) -> None:
+        """Close the backend and release the shutdown reservation, if held."""
         try:
+            logger.debug("PollingSource %r: calling impl.close()", self.source_id)
             await self._impl.close()
+            logger.info("PollingSource %r: closed.", self.source_id)
         finally:
-            with shutdown.lock:
-                shutdown.close_done = None
-                close_done.set_result(None)
+            if self._polling_config.stop_when_idle:
+                with self._idle_shutdown.lock:
+                    self._idle_shutdown.closing = False
 
     async def async_iter_data(self):
         """Async generator that continuously emits (tag, data) pairs.
@@ -1591,8 +1604,9 @@ class PollingSource(RootSource, Generic[T]):
         — prevents TOCTOU races without ever holding ``_state_lock`` across an
         ``await``.
 
-        ``impl.close()`` is always awaited before returning or raising. An idle
-        exit lets active sync reads finish before closing the backend.
+        With ``stop_when_idle``, the last reader closes the backend when an
+        async iterator has exited. An idle exit also drains rows committed by
+        any sync reads still in progress.
         """
         # local_batch_idx tracks the next _batches index to yield.
         # Starting at 0 means the first drain covers any pre-existing batches
@@ -1615,6 +1629,9 @@ class PollingSource(RootSource, Generic[T]):
             cfg.duration,
         )
 
+        shutdown = self._idle_shutdown
+        if cfg.stop_when_idle:
+            shutdown.begin_read(sync=False)
         try:
             while True:
                 # ── 1. Drain: yield any batches not yet emitted ──────────────
@@ -1797,14 +1814,17 @@ class PollingSource(RootSource, Generic[T]):
             )
 
         finally:
-            logger.debug("PollingSource %r: calling impl.close()", self.source_id)
-            await _close_completely(
-                self._close_at_idle if stopped_at_idle else self._impl.close
-            )
-            logger.info("PollingSource %r: closed.", self.source_id)
+            if not cfg.stop_when_idle or shutdown.finish_read(
+                sync=False, stopped_at_idle=stopped_at_idle
+            ):
+                await _close_completely(self._close_backend)
 
         if stopped_at_idle:
             # Include batches committed by sync readers during idle shutdown.
+            with shutdown.lock:
+                sync_reads_done = shutdown.sync_reads_done
+            if sync_reads_done is not None:
+                await asyncio.shield(asyncio.wrap_future(sync_reads_done))
             for batch_idx in range(local_batch_idx, len(self._batches)):
                 for item in self._batches[batch_idx].iter_data():
                     yield item

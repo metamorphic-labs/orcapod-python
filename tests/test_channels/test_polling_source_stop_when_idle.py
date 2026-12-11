@@ -14,6 +14,7 @@ from typing import Any, ClassVar, cast
 
 import pyarrow as pa
 import pytest
+from typing_extensions import override
 
 from orcapod import function_pod
 from orcapod.core.sources.polling_source import PollingSource, _close_completely
@@ -298,24 +299,75 @@ async def test_idle_close_waits_for_an_in_flight_sync_read() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("restricted", [False, True])
-async def test_sync_read_arriving_during_idle_close_is_refused(
+async def test_idle_close_leaves_another_async_iterator_active(
+    restricted: bool,
+) -> None:
+    """Each iterator finishes its rows before their shared backend closes."""
+
+    class Backend(_TwoBatches):
+        closes: int = 0
+
+        @override
+        async def poll(self, cursor: Cursor[int] | None = None) -> bool:
+            assert self.closes == 0
+            return await super().poll(cursor)
+
+        @override
+        async def fetch(
+            self, cursor: Cursor[int] | None = None
+        ) -> tuple[Cursor[int], dict[str, list[object]]]:
+            assert self.closes == 0
+            return await super().fetch(cursor)
+
+        @override
+        async def close(self) -> None:
+            self.closes += 1
+
+    backend = Backend()
+    source = _source(backend, ("site", "event"), stop_when_idle=True, interval=0.01)
+    expected = [1, 2, 3, 4]
+    reader = source.where(event=expected) if restricted else source
+    other_rows = reader.async_iter_data()
+
+    async def collect() -> None:
+        try:
+            tag, _ = await anext(other_rows)
+            assert tag["event"] == expected[0]
+            assert [
+                tag["event"] async for tag, _ in source.async_iter_data()
+            ] == expected
+            assert backend.closes == 0
+            assert [tag["event"] async for tag, _ in other_rows] == expected[1:]
+            assert backend.closes == 1
+        finally:
+            await other_rows.aclose()
+
+    await asyncio.wait_for(collect(), timeout=TIMEOUT)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restricted", [False, True])
+async def test_reads_during_and_after_idle_close_are_refused(
     restricted: bool,
 ) -> None:
     class Backend(_Batches):
+        @override
         async def poll(self, cursor: Cursor[int] | None = None) -> bool:
             assert not closed
             return await super().poll(cursor)
 
+        @override
         async def close(self) -> None:
             nonlocal closed
             close_started.set()
-            await release_close.wait()
+            _ = await release_close.wait()
             closed = True
 
     close_started = asyncio.Event()
     release_close = asyncio.Event()
     closed = False
-    source = _source(Backend(), ("site", "event"), stop_when_idle=True, interval=0.01)
+    backend = Backend()
+    source = _source(backend, ("site", "event"), stop_when_idle=True, interval=0.01)
     reader = source.where(site="a") if restricted else source
 
     async def collect() -> int:
@@ -323,12 +375,26 @@ async def test_sync_read_arriving_during_idle_close_is_refused(
 
     async_read = asyncio.create_task(collect())
     try:
-        await asyncio.wait_for(close_started.wait(), timeout=TIMEOUT)
-        with pytest.raises(RuntimeError, match="idle shutdown is closing its backend"):
-            await asyncio.wait_for(asyncio.to_thread(reader.as_table), timeout=2)
+        _ = await asyncio.wait_for(close_started.wait(), timeout=TIMEOUT)
+        with pytest.raises(RuntimeError, match="shutdown is closing its backend"):
+            _ = await asyncio.wait_for(asyncio.to_thread(reader.as_table), timeout=2)
+        with pytest.raises(RuntimeError, match="shutdown is closing its backend"):
+            _ = await asyncio.wait_for(anext(reader.async_iter_data()), timeout=2)
     finally:
         release_close.set()
         assert await asyncio.wait_for(async_read, timeout=TIMEOUT) == 2
+
+    polls_before = backend.polls
+    with pytest.raises(
+        RuntimeError, match=r"idle shutdown closed its backend.*head\(\)"
+    ):
+        _ = reader.as_table()
+    with pytest.raises(
+        RuntimeError, match=r"idle shutdown closed its backend.*head\(\)"
+    ):
+        _ = await anext(reader.async_iter_data())
+    assert backend.polls == polls_before
+    assert source.head().total_rows == 2
 
 
 @pytest.mark.asyncio
