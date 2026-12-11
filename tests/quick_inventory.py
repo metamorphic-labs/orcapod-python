@@ -22,7 +22,6 @@ QUICK_FILES = frozenset(
     tests/test_core/test_regression_fixes.py
     tests/test_core/test_empty_data.py
     tests/test_core/alignment/test_nodes.py
-    tests/test_core/data_function/test_ray_native_threads.py
     tests/test_core/data_tags/test_several_items.py
     tests/test_core/function_pod/test_several_items.py
     tests/test_core/sources/test_several_items.py
