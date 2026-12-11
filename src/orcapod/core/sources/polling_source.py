@@ -15,7 +15,10 @@ import dataclasses
 import functools
 import logging
 import threading
-from collections.abc import Collection, Mapping
+import time
+from collections.abc import Awaitable, Callable, Collection, Mapping
+from concurrent.futures import Future
+from enum import Enum, auto
 from math import floor
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast
 
@@ -91,6 +94,61 @@ T = TypeVar("T")
 
 logger = logging.getLogger(__name__)
 
+
+class _SyncPollResult(Enum):
+    IDLE = auto()
+    RETRY = auto()
+    COMMITTED_ROWS = auto()
+
+
+@dataclasses.dataclass
+class _IdleShutdown:
+    """Coordinate readers across views of a backend with ``stop_when_idle``."""
+
+    lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
+    active_reads: int = 0
+    active_sync_reads: int = 0
+    sync_reads_done: Future[None] | None = None
+    close_requested: bool = False
+    idle_close_requested: bool = False
+    closing: bool = False
+
+    def begin_read(self, *, sync: bool) -> None:
+        """Register a reader before it can start backend I/O."""
+        with self.lock:
+            if self.closing:
+                raise RuntimeError(
+                    "Cannot read a PollingSource while shutdown is closing its backend."
+                )
+            if self.idle_close_requested and self.active_reads == 0:
+                raise RuntimeError(
+                    "PollingSource idle shutdown closed its backend. Use head() or rebuild."
+                )
+            self.active_reads += 1
+            if sync:
+                if self.active_sync_reads == 0:
+                    self.sync_reads_done = Future()
+                self.active_sync_reads += 1
+
+    def finish_read(self, *, sync: bool, stopped_at_idle: bool = False) -> bool:
+        """Release a reader and reserve any requested close for the last reader."""
+        with self.lock:
+            self.active_reads -= 1
+            if sync:
+                self.active_sync_reads -= 1
+                if self.active_sync_reads == 0 and self.sync_reads_done is not None:
+                    self.sync_reads_done.set_result(None)
+                    self.sync_reads_done = None
+            else:
+                self.close_requested = True
+                self.idle_close_requested |= stopped_at_idle
+            if self.active_reads == 0 and self.close_requested:
+                self.close_requested = False
+                self.closing = True
+                return True
+            return False
+
+
 # ---------------------------------------------------------------------------
 # Module-level sync executor (mirrors data_function.py pattern)
 # ---------------------------------------------------------------------------
@@ -132,6 +190,34 @@ def _run_sync(async_fn, *args, **kwargs):
             .submit(lambda: asyncio.run(async_fn(*args, **kwargs)))
             .result()
         )
+
+
+async def _close_completely(close: Callable[[], Awaitable[None]]) -> None:
+    """Await ``close()`` to its end, even when the caller is cancelled meanwhile.
+
+    A cancellation that arrives while the backend closes does not interrupt the close
+    (its cleanup finishes); it is raised once the close has ended, also when the close
+    ended before the cancelled caller resumed, and also when the close then raised
+    (that exception is logged). Without a cancellation an exception the close raises
+    propagates.
+
+    Args:
+        close: The backend's ``close`` method.
+    """
+    task = asyncio.ensure_future(close())
+    interrupted = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            interrupted = True
+        except Exception:  # noqa: BLE001 - the task holds it; raised or logged below
+            break
+    if interrupted:
+        if not task.cancelled() and task.exception() is not None:
+            logger.error("PollingSource: impl.close() raised: %s", task.exception())
+        raise asyncio.CancelledError
+    task.result()
 
 
 def _assert_schema_match(
@@ -206,7 +292,11 @@ class PollingSource(RootSource, Generic[T]):
     consumed while the previous poll iteration was still executing — i.e. the
     loop fell behind its scheduled tick), retries up to 3 consecutive
     ``poll()``/``fetch()`` errors with 1-second exponential backoff, and
-    resets error and overrun counters on every clean tick.
+    resets error and overrun counters on every clean tick. An async run over
+    such a source ends only when ``duration`` elapses, a limit is reached or the
+    run is cancelled; for a backend that runs out of rows, set
+    ``PollingConfig(stop_when_idle=True)`` to end at the first poll that finds
+    nothing new (ITL-2253).
 
     Schema declaration:
         ``impl.schema()`` can declare the unified column schema as a Python
@@ -349,6 +439,7 @@ class PollingSource(RootSource, Generic[T]):
         # alone, so a key polled again is refused (ITL-1154).
         self._committed_record_ids: set[str] = set()
         self._state_lock: threading.Lock = threading.Lock()
+        self._idle_shutdown = _IdleShutdown()
         self._canonical_arrow_schema: pa.Schema | None = None
         # The restriction (``where``, ITL-2254): applied to every polled batch before
         # its rows are committed. Part of no identity.
@@ -611,7 +702,8 @@ class PollingSource(RootSource, Generic[T]):
         """Return a new source over the same implementation, at this source's state.
 
         Shared, because immutable or meant to be shared: the implementation, the
-        polling config, the declared schemas, the data context and the condition.
+        polling config, idle shutdown coordination, the declared schemas, the data
+        context and the condition.
         Copied: the cursor, the polled batches and the record ids committed, so the
         copy holds the rows this source holds and polls on from its cursor. Reset:
         the state lock and the hash caches (recomputed, equal, on first use).
@@ -776,19 +868,8 @@ class PollingSource(RootSource, Generic[T]):
         """
         batches = list(self._batches)  # snapshot, as in ``_get_combined_stream``
         if not batches:
-            if self._declared_arrow is None:
-                return None
-            declared = self._declared_arrow
-            built = SourceStreamBuilder(self.data_context).build(
-                declared.empty_table(),
-                tag_columns=self._tag_columns,
-                data_tags=self._data_tags,
-                source_name=self._source_name,
-                kind_part=self.kind_part(),
-                record_id_columns=self._record_id_columns,
-                input_schema=declared,
-            )
-            return typed_zero_row_table(built.stream)
+            declared = self._declared_zero_row_stream()
+            return None if declared is None else typed_zero_row_table(declared)
         # Each batch with no rows, combined as the batches themselves are (the same
         # schema check and promotion), so the cost does not grow with the rows polled.
         result: ArrowTableStream | None = None
@@ -803,6 +884,25 @@ class PollingSource(RootSource, Generic[T]):
             )
             result = zero_rows if result is None else self._combine(result, zero_rows)
         return typed_zero_row_table(result)
+
+    def _declared_zero_row_stream(self) -> ArrowTableStream | None:
+        """The stream of zero rows a poll would give, from the declared Arrow schema.
+
+        ``None`` when the source declared no schema. Reads and polls nothing.
+        """
+        declared = self._declared_arrow
+        if declared is None:
+            return None
+        built = SourceStreamBuilder(self.data_context).build(
+            declared.empty_table(),
+            tag_columns=self._tag_columns,
+            data_tags=self._data_tags,
+            source_name=self._source_name,
+            kind_part=self.kind_part(),
+            record_id_columns=self._record_id_columns,
+            input_schema=declared,
+        )
+        return built.stream
 
     def _schema_requires_io(self, config: ColumnConfig) -> bool:
         """Whether reading the schema with ``config`` would poll.
@@ -1007,17 +1107,57 @@ class PollingSource(RootSource, Generic[T]):
     # -------------------------------------------------------------------------
 
     def _sync_poll_and_commit(self) -> bool:
-        """Poll for new data and commit a new batch under the optimistic lock.
+        """Poll once, or with ``stop_when_idle`` until a poll finds nothing new.
 
-        Returns whether this call committed a batch with at least one row, which moves
-        the source's modified time (``_mark_new_rows``).
+        Without ``stop_when_idle`` one poll (``_sync_poll_once``). With it the poll and
+        fetch repeat until a poll finds no new rows, as the async loop does, so a sync
+        read takes in the rows an async run gives (ITL-2253); ``duration`` (when
+        positive) caps the repetition in wall-clock seconds, counted from before the
+        first poll, as it caps the async loop: no poll starts after it elapses, but a
+        poll or fetch already started is not interrupted.
+
+        Returns:
+            Whether a batch with at least one row was committed.
+        """
+        if not self._polling_config.stop_when_idle:
+            return self._sync_poll_once() is _SyncPollResult.COMMITTED_ROWS
+
+        shutdown = self._idle_shutdown
+        shutdown.begin_read(sync=True)
+        try:
+            return self._sync_poll_until_idle()
+        finally:
+            if shutdown.finish_read(sync=True):
+                _run_sync(self._close_backend)
+
+    def _sync_poll_until_idle(self) -> bool:
+        """Drain backend batches within the duration of one sync read."""
+        started = time.monotonic()
+        cfg = self._polling_config
+        any_found = False
+        while True:
+            result = self._sync_poll_once()
+            if result is _SyncPollResult.IDLE:
+                break
+            any_found |= result is _SyncPollResult.COMMITTED_ROWS
+            if cfg.duration > 0 and time.monotonic() - started >= cfg.duration:
+                logger.info(
+                    "PollingSource %r: duration limit (%.1fs) reached in a sync read.",
+                    self.source_id,
+                    cfg.duration,
+                )
+                break
+        return any_found
+
+    def _sync_poll_once(self) -> _SyncPollResult:
+        """Poll for new data and commit a new batch under the optimistic lock.
 
         Implements the check-snapshot → I/O → check-and-commit protocol:
         reads the cursor snapshot under a brief lock, performs poll and fetch
         with no lock held, then commits only if the cursor has not changed.
         If another caller advanced the cursor in between (winning the commit
-        race), this call discards its fetched data — the batch is already in
-        ``_batches`` and will be visible on the next read.
+        race), this call discards its fetched data and reports that the drain should
+        retry. A nonempty batch wholly excluded by ``where`` also warrants another poll.
 
         Safe to call concurrently with ``async_iter_data``.
         """
@@ -1030,47 +1170,37 @@ class PollingSource(RootSource, Generic[T]):
             logger.debug(
                 "PollingSource %r: first sync access — fetching", self.source_id
             )
-            new_cursor, data = _run_sync(self._impl.fetch, cursor=None)
-            new_stream = self._try_build_stream(data)
-            if new_stream is not None:
-                if self._tag_schema is not None or self._data_schema is not None:
-                    self._validate_against_declared_schemas(new_stream)
-            committed = False
-            kept: ArrowTableStream | None = None
-            with self._state_lock:
-                if self._cursor is None:
-                    if new_stream is not None:
-                        kept = self._commit_batch(new_stream)
-                    self._cursor = new_cursor
-                    committed = True
-            return committed and self._mark_new_rows(kept)
         else:
-            has_new = _run_sync(self._impl.poll, cursor=cursor_snapshot)
-            if has_new:
+            if not _run_sync(self._impl.poll, cursor=cursor_snapshot):
                 logger.debug(
-                    "PollingSource %r: sync poll found new data — fetching",
-                    self.source_id,
+                    "PollingSource %r: sync poll — cache still valid", self.source_id
                 )
-                new_cursor, data = _run_sync(self._impl.fetch, cursor=cursor_snapshot)
-                new_stream = self._try_build_stream(data)
-                if new_stream is not None:
-                    if self._tag_schema is not None or self._data_schema is not None:
-                        self._validate_against_declared_schemas(new_stream)
-                    if self._batches:
-                        self._validate_combining_schemas(self._batches[0], new_stream)
-                committed = False
-                kept: ArrowTableStream | None = None
-                with self._state_lock:
-                    if self._cursor == cursor_snapshot:
-                        if new_stream is not None:
-                            kept = self._commit_batch(new_stream)
-                        self._cursor = new_cursor
-                        committed = True
-                return committed and self._mark_new_rows(kept)
+                return _SyncPollResult.IDLE
             logger.debug(
-                "PollingSource %r: sync poll — cache still valid", self.source_id
+                "PollingSource %r: sync poll found new data — fetching", self.source_id
             )
-            return False
+
+        new_cursor, data = _run_sync(self._impl.fetch, cursor=cursor_snapshot)
+        new_stream = self._try_build_stream(data)
+        if new_stream is not None:
+            if self._tag_schema is not None or self._data_schema is not None:
+                self._validate_against_declared_schemas(new_stream)
+            if cursor_snapshot is not None and self._batches:
+                self._validate_combining_schemas(self._batches[0], new_stream)
+
+        kept: ArrowTableStream | None = None
+        with self._state_lock:
+            if self._cursor != cursor_snapshot:
+                return _SyncPollResult.RETRY
+            if new_stream is not None:
+                kept = self._commit_batch(new_stream)
+            self._cursor = new_cursor
+
+        if self._mark_new_rows(kept):
+            return _SyncPollResult.COMMITTED_ROWS
+        if new_stream is not None and new_stream.as_table().num_rows > 0:
+            return _SyncPollResult.RETRY
+        return _SyncPollResult.IDLE
 
     def _commit_batch(self, new_stream: ArrowTableStream) -> ArrowTableStream:
         """Append a polled batch, refusing a key that an earlier batch already holds.
@@ -1137,9 +1267,17 @@ class PollingSource(RootSource, Generic[T]):
             A single ``ArrowTableStream`` containing all rows from all batches.
 
         Raises:
-            ValueError: If no data has been fetched yet (``_batches`` is empty).
+            ValueError: If no data has been fetched yet (``_batches`` is empty),
+                unless ``stop_when_idle`` is set and a schema is declared: then the
+                declared zero-row stream.
         """
         batches = list(self._batches)  # snapshot — safe, list is append-only
+        if not batches and self._polling_config.stop_when_idle:
+            # A finite backend with no rows gives zero typed rows, as the async loop
+            # ends with none (ITL-2253).
+            declared = self._declared_zero_row_stream()
+            if declared is not None:
+                return declared
         if not batches:
             raise ValueError(
                 "PollingSource: no data available yet — first fetch returned empty data."
@@ -1155,6 +1293,9 @@ class PollingSource(RootSource, Generic[T]):
         Returns:
             ``ArrowTableStream`` if data has rows and columns, ``None`` otherwise.
         """
+        # Python values (a mapping of lists, a list of rows) declare no types: Polars
+        # infers them, and reads an empty list as a Null column.
+        python_values = isinstance(data, (Mapping, list, tuple))
         arrow_frame = read_arrow_frame_input(data)
         input_schema = None
         if arrow_frame is not None:
@@ -1163,6 +1304,18 @@ class PollingSource(RootSource, Generic[T]):
         if len(df.columns) == 0:
             logger.debug(
                 "PollingSource %r: fetch returned data with no columns — skipping stream build",
+                self.source_id,
+            )
+            return None
+        if python_values and df.height == 0:
+            # Empty Python values (named empty lists) are no rows, as ``{}`` is: no
+            # stream is built, so the Null columns Polars inferred are never
+            # validated (ITL-2253). Their names are still checked. A typed empty
+            # frame is validated as before: its types are declared.
+            require_source_column_names(df.columns)
+            self._require_declared_columns(df.columns)
+            logger.debug(
+                "PollingSource %r: fetch returned no rows — skipping stream build",
                 self.source_id,
             )
             return None
@@ -1266,16 +1419,7 @@ class PollingSource(RootSource, Generic[T]):
         if self._declared_arrow is None:
             return
         given = arrow_table.schema
-        undeclared = [
-            name for name in given.names if name not in self._declared_arrow.names
-        ]
-        if undeclared:
-            raise SchemaInconsistencyError(
-                f"PollingSource {self.source_id!r}: the fetched columns {undeclared} "
-                f"are not in the declared schema {self._declared_arrow.names} (its "
-                "identity was fixed by the declared schema; declare them in "
-                "impl.schema(), or fetch only the declared columns)."
-            )
+        self._require_declared_columns(given.names)
         hasher = self.data_context.arrow_hasher
         for declared in self._declared_arrow:
             if declared.name not in given.names:
@@ -1291,6 +1435,20 @@ class PollingSource(RootSource, Generic[T]):
                 f"declares {declared.type} (its identity was fixed by the declared "
                 "schema; a Python type means one Arrow type, so declare impl.schema() "
                 "with a pa.Schema of the fetched types, or fetch the declared types)."
+            )
+
+    def _require_declared_columns(self, names: Collection[str]) -> None:
+        """Refuse column names outside the declared schema, even on empty fetches."""
+        if self._declared_arrow is None:
+            return
+        declared = self._declared_arrow.names
+        undeclared = [name for name in names if name not in declared]
+        if undeclared:
+            raise SchemaInconsistencyError(
+                f"PollingSource {self.source_id!r}: the fetched columns {undeclared} "
+                f"are not in the declared schema {declared} (its identity was fixed "
+                "by the declared schema; declare them in impl.schema(), or fetch "
+                "only the declared columns)."
             )
 
     def _validate_against_declared_schemas(self, stream: ArrowTableStream) -> None:
@@ -1408,7 +1566,8 @@ class PollingSource(RootSource, Generic[T]):
         """Poll once; take in what the poll finds and move the modified time if it has rows.
 
         The start-of-run check (ITL-1102): one poll, and a fetch when the poll reports
-        new data, as one synchronous read does (the first check fetches unconditionally).
+        new data, as one synchronous read does (the first check fetches unconditionally;
+        with ``stop_when_idle`` it repeats until a poll finds no new rows).
         A poll or fetch that raises propagates: the run warns and goes on with the rows
         already polled, and the cursor, rows and modified time stay as they were.
 
@@ -1420,6 +1579,17 @@ class PollingSource(RootSource, Generic[T]):
     # -------------------------------------------------------------------------
     # Async mode — full polling loop
     # -------------------------------------------------------------------------
+
+    async def _close_backend(self) -> None:
+        """Close the backend and release the shutdown reservation, if held."""
+        try:
+            logger.debug("PollingSource %r: calling impl.close()", self.source_id)
+            await self._impl.close()
+            logger.info("PollingSource %r: closed.", self.source_id)
+        finally:
+            if self._polling_config.stop_when_idle:
+                with self._idle_shutdown.lock:
+                    self._idle_shutdown.closing = False
 
     async def async_iter_data(self):
         """Async generator that continuously emits (tag, data) pairs.
@@ -1434,7 +1604,9 @@ class PollingSource(RootSource, Generic[T]):
         — prevents TOCTOU races without ever holding ``_state_lock`` across an
         ``await``.
 
-        ``impl.close()`` is always awaited before returning or raising.
+        With ``stop_when_idle``, the last reader closes the backend when an
+        async iterator has exited. An idle exit also drains rows committed by
+        any sync reads still in progress.
         """
         # local_batch_idx tracks the next _batches index to yield.
         # Starting at 0 means the first drain covers any pre-existing batches
@@ -1444,9 +1616,11 @@ class PollingSource(RootSource, Generic[T]):
         cfg = self._polling_config
         loop = asyncio.get_running_loop()
         start_time = loop.time()
+        deadline = start_time + cfg.duration if cfg.duration > 0 else float("inf")
         next_tick = start_time
         consecutive_misses = 0
         consecutive_errors = 0
+        stopped_at_idle = False
 
         logger.info(
             "PollingSource %r starting (interval=%.2fs, duration=%.1fs)",
@@ -1455,6 +1629,9 @@ class PollingSource(RootSource, Generic[T]):
             cfg.duration,
         )
 
+        shutdown = self._idle_shutdown
+        if cfg.stop_when_idle:
+            shutdown.begin_read(sync=False)
         try:
             while True:
                 # ── 1. Drain: yield any batches not yet emitted ──────────────
@@ -1466,11 +1643,21 @@ class PollingSource(RootSource, Generic[T]):
                     local_batch_idx += 1
 
                 # ── 2. Sleep to next scheduled tick ──────────────────────────
-                now = loop.time()
-                if next_tick > now:
-                    await asyncio.sleep(next_tick - now)
+                remaining_wait = min(next_tick, deadline) - loop.time()
+                if remaining_wait > 0:
+                    await asyncio.sleep(remaining_wait)
+                if loop.time() >= deadline:
+                    logger.info(
+                        "PollingSource %r: duration limit (%.1fs) reached. "
+                        "Terminating source.",
+                        self.source_id,
+                        cfg.duration,
+                    )
+                    break
 
                 # ── 3. Poll + fetch + commit (optimistic lock) ───────────────
+                found_rows = False
+                new_stream: ArrowTableStream | None = None
                 try:
                     # Brief lock: snapshot cursor only.
                     with self._state_lock:
@@ -1532,6 +1719,9 @@ class PollingSource(RootSource, Generic[T]):
                         )
 
                     consecutive_errors = 0
+                    found_rows = (
+                        new_stream is not None and new_stream.as_table().num_rows > 0
+                    )
 
                 except asyncio.CancelledError:
                     raise
@@ -1567,8 +1757,21 @@ class PollingSource(RootSource, Generic[T]):
                             cfg.max_consecutive_errors,
                         )
                         break
-                    await asyncio.sleep(backoff)
+                    await asyncio.sleep(min(backoff, deadline - loop.time()))
                     continue  # retry — do not advance next_tick
+
+                # ── 3b. Idle check (``stop_when_idle``, ITL-2253) ────────────
+                # A poll that found nothing new ends a finite source; rows a
+                # concurrent sync caller committed are yielded by the final
+                # drain below.
+                if cfg.stop_when_idle and not found_rows:
+                    stopped_at_idle = True
+                    logger.info(
+                        "PollingSource %r: no new rows and stop_when_idle is set. "
+                        "Terminating source.",
+                        self.source_id,
+                    )
+                    break
 
                 # ── 4. Tick advancement (start-to-start) ─────────────────────
                 now = loop.time()
@@ -1594,19 +1797,9 @@ class PollingSource(RootSource, Generic[T]):
                     consecutive_misses = 0
                 next_tick += (intervals_consumed + 1) * cfg.interval
 
-                # ── 5. Duration check ─────────────────────────────────────────
-                if cfg.duration > 0 and (loop.time() - start_time) >= cfg.duration:
-                    logger.info(
-                        "PollingSource %r: duration limit (%.1fs) reached. "
-                        "Terminating source.",
-                        self.source_id,
-                        cfg.duration,
-                    )
-                    break
-
             # ── Final drain ───────────────────────────────────────────────────
             # Yield any batch committed in the last iteration before a
-            # duration/overrun/max-errors break.  CancelledError and fatal
+            # duration/overrun/max-errors/idle break.  CancelledError and fatal
             # raises skip this intentionally — their consumers will not read
             # further items.
             while local_batch_idx < len(self._batches):
@@ -1621,9 +1814,20 @@ class PollingSource(RootSource, Generic[T]):
             )
 
         finally:
-            logger.debug("PollingSource %r: calling impl.close()", self.source_id)
-            await self._impl.close()
-            logger.info("PollingSource %r: closed.", self.source_id)
+            if not cfg.stop_when_idle or shutdown.finish_read(
+                sync=False, stopped_at_idle=stopped_at_idle
+            ):
+                await _close_completely(self._close_backend)
+
+        if stopped_at_idle:
+            # Include batches committed by sync readers during idle shutdown.
+            with shutdown.lock:
+                sync_reads_done = shutdown.sync_reads_done
+            if sync_reads_done is not None:
+                await asyncio.shield(asyncio.wrap_future(sync_reads_done))
+            for batch_idx in range(local_batch_idx, len(self._batches)):
+                for item in self._batches[batch_idx].iter_data():
+                    yield item
 
 
 def _saved_condition(config: Mapping[str, Any]) -> Condition | None:
