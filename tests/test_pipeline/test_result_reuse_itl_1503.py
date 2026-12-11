@@ -46,7 +46,7 @@ from orcapod.errors import (
 from orcapod.pipeline.observer import NoOpObserver
 from orcapod.protocols.core_protocols import DataProtocol, TagProtocol
 from orcapod.system_constants import constants
-from orcapod.types import NodeConfig, PodConfig
+from orcapod.types import PodConfig
 
 # The name the first version of this fix put on a tag as an internal marker.
 OLD_MARKER = "_orcapod_result_from_fallback"
@@ -195,9 +195,12 @@ def _ephemeral_node(
     ephemeral: Any,
 ) -> FunctionJobNode:
     node = FunctionJobNode(
-        counted.pod, source, pipeline_database=pipeline, result_database=persistent
+        counted.pod,
+        source,
+        pipeline_database=pipeline,
+        result_database=persistent,
+        ephemeral=True,
     )
-    node.node_config = NodeConfig(is_result_ephemeral=True)
     node.set_ephemeral_database(ephemeral)
     return node
 
@@ -508,8 +511,9 @@ def test_ephemeral_store_only_is_unchanged() -> None:
     ephemeral = InMemoryArrowDatabase()
 
     def run_once() -> dict[str, tuple[bytes, int, float]]:
-        node = FunctionJobNode(counted.pod, source, ephemeral_database=ephemeral)
-        node.node_config = NodeConfig(is_result_ephemeral=True)
+        node = FunctionJobNode(
+            counted.pod, source, ephemeral_database=ephemeral, ephemeral=True
+        )
         return _delivered([node.execute_data(*pair) for pair in source.iter_data()])
 
     first = run_once()
@@ -594,10 +598,13 @@ def test_equal_inputs_started_together_store_one_result(ephemeral_mode: bool) ->
     source = _repeated_input(["a", "a", "b"], 10)
     pipeline, persistent, ephemeral = (InMemoryArrowDatabase() for _ in range(3))
     node = FunctionJobNode(
-        pod, source, pipeline_database=pipeline, result_database=persistent
+        pod,
+        source,
+        pipeline_database=pipeline,
+        result_database=persistent,
+        ephemeral=ephemeral_mode,
     )
     if ephemeral_mode:
-        node.node_config = NodeConfig(is_result_ephemeral=True)
         node.set_ephemeral_database(ephemeral)
     assert len({node.compute_instance_id(*pair) for pair in source.iter_data()}) == 2
 
@@ -781,8 +788,8 @@ def test_async_readback_is_what_each_occurrence_delivered(
         source,
         pipeline_database=InMemoryArrowDatabase(),
         result_database=persistent,
+        ephemeral=True,
     )
-    node.node_config = NodeConfig(is_result_ephemeral=True)
     node.set_ephemeral_database(ephemeral)
     published: list[bytes] = []
 
@@ -1159,8 +1166,9 @@ def test_async_execute_without_a_persistent_store_runs_the_plain_pod() -> None:
         )
         source = _input({"a": 2})
         ephemeral = InMemoryArrowDatabase()
-        node = FunctionJobNode(counted.pod, source, ephemeral_database=ephemeral)
-        node.node_config = NodeConfig(is_result_ephemeral=True)
+        node = FunctionJobNode(
+            counted.pod, source, ephemeral_database=ephemeral, ephemeral=True
+        )
         if path == "sync row":
             _ = node.execute_data(*next(iter(source.iter_data())))
         else:
@@ -1368,8 +1376,8 @@ def _events_with_lookups(use_async: bool, case: str) -> list[str]:
         source,
         pipeline_database=InMemoryArrowDatabase(),
         result_database=persistent,
+        ephemeral=True,
     )
-    node.node_config = NodeConfig(is_result_ephemeral=True)
     node.set_ephemeral_database(ephemeral)
     observer = _RowEvents()
     lookup = persistent.get_records_with_column_value
@@ -1511,8 +1519,8 @@ def test_persistent_hit_keeps_the_row_s_own_data_tags(
         source,
         pipeline_database=InMemoryArrowDatabase(),
         result_database=persistent,
+        ephemeral=True,
     )
-    node.node_config = NodeConfig(is_result_ephemeral=True)
     node.set_ephemeral_database(ephemeral)
     rows = _run(node, source, use_async)
 
@@ -1635,9 +1643,8 @@ def test_a_job_s_async_run_keeps_a_cold_ephemeral_row_s_events_in_one_task(
         name="scoped", database=InMemoryArrowDatabase(), result_database=persistent
     )
     with job:
-        pod(source, label="scaled")
+        pod(source, label="scaled", ephemeral=True)
     job.set_ephemeral_database(ephemeral)
-    job.apply_node_config(NodeConfig(is_result_ephemeral=True))
     observer = _ScopedAndPaired()
 
     _ = asyncio.run(job.run_async(observer=observer))  # pyright: ignore[reportArgumentType]  # a recording observer
@@ -1666,8 +1673,8 @@ def test_async_miss_gives_a_fall_through_pod_s_observer_one_input(fails: bool) -
         source,
         pipeline_database=InMemoryArrowDatabase(),
         result_database=InMemoryArrowDatabase(),
+        ephemeral=True,
     )
-    node.node_config = NodeConfig(is_result_ephemeral=True)
     node.set_ephemeral_database(InMemoryArrowDatabase())
     observer = _ScopedAndPaired()
 
@@ -1712,8 +1719,8 @@ def test_a_failing_persistent_lookup_keeps_the_row_s_events_in_one_task(
         source,
         pipeline_database=InMemoryArrowDatabase(),
         result_database=persistent,
+        ephemeral=True,
     )
-    node.node_config = NodeConfig(is_result_ephemeral=True)
     node.set_ephemeral_database(InMemoryArrowDatabase())
 
     def broken(*args: Any, **kwargs: Any) -> Any:

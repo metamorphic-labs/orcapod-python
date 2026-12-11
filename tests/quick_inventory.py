@@ -71,6 +71,7 @@ QUICK_FILES = frozenset(
     tests/test_pipeline/test_compiled_dag.py
     tests/test_pipeline/test_current_run_review_fixes.py
     tests/test_pipeline/test_deep_capture.py
+    tests/test_pipeline/test_ephemeral_switch.py
     tests/test_pipeline/test_error_policy_continue.py
     tests/test_pipeline/test_integration_smoke.py
     tests/test_pipeline/test_job_crash_recovery.py

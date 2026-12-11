@@ -80,6 +80,23 @@ def refuse_interrupted_job_install(node: Any) -> None:
             refuse("run")
 
 
+def refuse_ephemeral_steps_that_store(node: Any) -> None:
+    """Refuse a node's run when an ephemeral step it reaches would store results.
+
+    Checks ``node`` and every job node it depends on, as ``PipelineJob.run`` checks
+    the whole job (``require_ephemeral_steps_store_nothing``, ITL-2184).
+
+    Args:
+        node: The job node whose ``run()`` is called.
+
+    Raises:
+        ValueError: As ``require_ephemeral_steps_store_nothing`` raises.
+    """
+    from orcapod.core.nodes.function_node import require_ephemeral_steps_store_nothing
+
+    require_ephemeral_steps_store_nothing(_job_nodes_under([node]))
+
+
 def excluded_by_unbound_sources(
     graph: OrcaDAG[_Node], unbound: Iterable[_Node]
 ) -> set[_Node]:

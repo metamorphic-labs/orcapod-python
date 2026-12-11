@@ -29,7 +29,6 @@ from orcapod.pipeline import RunSummary
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.sources import DictSource
 from orcapod.system_constants import DATA_RECORD_ID
-from orcapod.types import NodeConfig
 
 KEY = "__key"
 NODE_LOGGER = "orcapod.core.nodes.function_node"
@@ -117,9 +116,8 @@ class Fixture:
         )
         with job:
             source = DictSource(self._rows, tag_columns=self._tags, source_id="rows")
-            self._compute.pod(source, label="compute")
+            self._compute.pod(source, label="compute", ephemeral=ephemeral)
         if ephemeral:
-            job.apply_node_config(NodeConfig(is_result_ephemeral=True))
             job.set_ephemeral_database(results)
         return job
 

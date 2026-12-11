@@ -78,8 +78,6 @@ identity may change in a later release.
 
 ::: orcapod.types.PodConfig
 
-::: orcapod.types.NodeConfig
-
 ::: orcapod.types.CacheMode
 
 ## Files and directories

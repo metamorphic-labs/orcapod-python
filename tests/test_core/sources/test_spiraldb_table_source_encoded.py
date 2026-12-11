@@ -883,7 +883,7 @@ def test_a_fetching_fall_through_column_is_prefetched_before_recording(
     from orcapod.hashing.prefetch import ExtensionLookupProtocol
     from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
     from orcapod.sources import DictSource
-    from orcapod.types import DataValue, NodeConfig
+    from orcapod.types import DataValue
 
     entries = _entries(_table(_source()), "vector")
     source = DictSource(
@@ -909,9 +909,8 @@ def test_a_fetching_fall_through_column_is_prefetched_before_recording(
     database = InMemoryArrowDatabase()
     job = PipelineJob(name="referenced_tags", database=database)
     with job:
-        scalar.pod(source, label="producer")
+        scalar.pod(source, label="producer", ephemeral=True)
     job.set_ephemeral_database(InMemoryArrowDatabase())
-    job.apply_node_config(NodeConfig(is_result_ephemeral=True))
 
     output_keys: list[str] = []
     prefetch = function_node.prefetched_rows
@@ -2763,6 +2762,7 @@ def _picking_job(
     calls: list[int],
     *,
     pod_config: PodConfig | None = None,
+    ephemeral: bool = False,
 ) -> Any:
     """A job whose node ``pick`` returns ``returned[slot]`` for rows ``id = slot``,
     recording the slots it is called with."""
@@ -2781,7 +2781,7 @@ def _picking_job(
     job = PipelineJob(name="out", database=DeltaTableDatabase(tmp_path / "db"))
     with job:
         FunctionPod.from_fn(pick, output_keys=["ref", "count"], pod_config=pod_config)(
-            plain, label="pick"
+            plain, label="pick", ephemeral=ephemeral
         )
     return job
 
@@ -3430,18 +3430,14 @@ def test_a_stored_result_naming_a_missing_entry_has_one_terminal_event(
     """CodeRabbit on 4ce0a09 (function_node.py:5206): in ephemeral mode, a result
     the persistent store holds that names a missing entry is reported as a crash
     only on the async path, never also as ended."""
-    from orcapod.databases import InMemoryArrowDatabase
-    from orcapod.types import NodeConfig
-
     entries = _entries(_table(_source()), "vector")
     calls: list[int] = []
     returned = [entries[0], _missing_reference(entries[0]), entries[1]]
     job = _picking_job(tmp_path, returned, calls)
     first = _run(job, "async")
     assert first.nodes["pick"].failed == 1
-    node = job.nodes["pick"]
-    node.node_config = NodeConfig(is_result_ephemeral=True)
-    node.set_ephemeral_database(InMemoryArrowDatabase())
+    # The same step, ephemeral, over the same database.
+    job = _picking_job(tmp_path, returned, calls, ephemeral=True)
     events = _Events()
     calls.clear()
     summary = _run_observed(job, "async", "continue", events)
@@ -5828,16 +5824,14 @@ def test_an_aborted_async_record_stage_ends_every_held_row(
     The first run stores the three results but records none (their references name
     a missing entry), so the second run finds them in the result store."""
     import orcapod.core.sources.spiraldb_entries as spiraldb_entries
-    from orcapod.databases import InMemoryArrowDatabase
-    from orcapod.types import NodeConfig
 
     entries = _entries(_table(_source()), "vector")
     calls: list[int] = []
-    job = _picking_job(tmp_path, [_missing_reference(entries[0])] * 3, calls)
+    returned = [_missing_reference(entries[0])] * 3
+    job = _picking_job(tmp_path, returned, calls)
     assert _run(job, "async").nodes["pick"].failed == 3
-    node = job.nodes["pick"]
-    node.node_config = NodeConfig(is_result_ephemeral=True)
-    node.set_ephemeral_database(InMemoryArrowDatabase())
+    # The same step, ephemeral, over the same database.
+    job = _picking_job(tmp_path, returned, calls, ephemeral=True)
 
     def broken(*args: Any, **kwargs: Any) -> Any:
         raise ValueError("synthetic scan failure")
@@ -5868,16 +5862,14 @@ def test_an_observer_failing_on_a_held_crash_keeps_the_run_error(
     reported, and the run raises the scan failure, with the observer's failure noted
     on it."""
     import orcapod.core.sources.spiraldb_entries as spiraldb_entries
-    from orcapod.databases import InMemoryArrowDatabase
-    from orcapod.types import NodeConfig
 
     entries = _entries(_table(_source()), "vector")
     calls: list[int] = []
-    job = _picking_job(tmp_path, [_missing_reference(entries[0])] * 3, calls)
+    returned = [_missing_reference(entries[0])] * 3
+    job = _picking_job(tmp_path, returned, calls)
     assert _run(job, "async").nodes["pick"].failed == 3
-    node = job.nodes["pick"]
-    node.node_config = NodeConfig(is_result_ephemeral=True)
-    node.set_ephemeral_database(InMemoryArrowDatabase())
+    # The same step, ephemeral, over the same database.
+    job = _picking_job(tmp_path, returned, calls, ephemeral=True)
 
     def broken(*args: Any, **kwargs: Any) -> Any:
         raise ValueError("synthetic scan failure")

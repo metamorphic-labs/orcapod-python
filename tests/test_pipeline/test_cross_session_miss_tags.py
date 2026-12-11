@@ -43,7 +43,6 @@ from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.protocols.core_protocols import TagProtocol
 from orcapod.system_constants import constants
-from orcapod.types import NodeConfig
 
 CTX = get_default_context()
 PATH_TYPE = cast(
@@ -130,12 +129,12 @@ def _job(
 ) -> PipelineJob:
     job = PipelineJob(name="itl1298", database=database)
     with job:
-        dbl.pod(inc.pod(_source(tags, role, layout, rows), label="one"), label="two")
+        dbl.pod(
+            inc.pod(_source(tags, role, layout, rows), label="one", ephemeral=True),
+            label="two",
+            ephemeral=config == BOTH_EPHEMERAL,
+        )
     job.set_ephemeral_database(ephemeral)
-    if config == BOTH_EPHEMERAL:
-        job.apply_node_config(NodeConfig(is_result_ephemeral=True))
-    else:
-        job.nodes["one"].node_config = NodeConfig(is_result_ephemeral=True)  # pyright: ignore[reportAttributeAccessIssue]
     return job
 
 

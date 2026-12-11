@@ -32,7 +32,7 @@ from orcapod.pipeline import (
     SyncPipelineOrchestrator,
 )
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
-from orcapod.types import CacheMode, NodeConfig
+from orcapod.types import CacheMode
 from orcapod.utils.schema_utils import arrow_schema_identity
 
 JOB = "derived"
@@ -150,9 +150,8 @@ def test_as_source_keeps_the_bindings_when_results_are_ephemeral() -> None:
     store = InMemoryArrowDatabase()
     job = PipelineJob(name=JOB, database=store)
     with job:
-        double.pod(_source(), label="double")
+        double.pod(_source(), label="double", ephemeral=True)
     node = job.nodes["double"]
-    node.node_config = NodeConfig(is_result_ephemeral=True)
     job.set_ephemeral_database(InMemoryArrowDatabase())
     job.run()
     records = node.get_all_records()
