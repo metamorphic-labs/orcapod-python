@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -92,3 +93,38 @@ def test_an_encoded_column_with_no_chunk_is_written_as_no_rows(
         assert staged.schema.field("v").type == pa.string()  # its values' type
         written = table.append(rows)
         assert written.scan().to_table().num_rows == 0
+
+
+@pytest.mark.parametrize("writers", [2, 8])
+def test_concurrent_upserts_of_different_keys_are_all_kept(
+    tmp_path: Path, writers: int
+) -> None:
+    # The service applies each upsert to the latest rows at once (ITL-2257): writers
+    # on several threads, each through its own client, all keep their keys.
+    with fake.install(tmp_path):
+        key = pa.schema([pa.field("k", pa.large_string(), False)])
+        _ = fake.FakeClient().project("p").create_keyed_table("d", "t", key)
+        barrier = threading.Barrier(writers)
+        errors: list[BaseException] = []
+
+        def write(position: int) -> None:
+            try:
+                table = fake.FakeClient().keyed_table("p", "d", "t")
+                _ = barrier.wait(timeout=30)
+                for round_number in range(5):
+                    _ = table.append(
+                        pa.table({"k": [f"{position}-{round_number}"], "v": [position]})
+                    )
+            except BaseException as error:  # noqa: BLE001  # reported below
+                errors.append(error)
+
+        threads = [threading.Thread(target=write, args=(p,)) for p in range(writers)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+        assert not errors
+        rows = fake.FakeClient().keyed_table("p", "d", "t").scan(["k"]).to_table()
+    assert sorted(str(k) for k in rows["k"].to_pylist()) == sorted(
+        f"{p}-{r}" for p in range(writers) for r in range(5)
+    )

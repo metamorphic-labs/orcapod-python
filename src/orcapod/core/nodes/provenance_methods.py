@@ -5,11 +5,13 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
+from orcapod.utils.marked_job_guard import JobMarkCheck
+
 if TYPE_CHECKING:
     from orcapod.types.provenance import Absence, Trace
 
 
-class ProvenanceMethods:
+class ProvenanceMethods(JobMarkCheck):
     """Mixin of the job nodes (source, operator, function) that can be traced.
 
     Both methods read only what the job's nodes hold and what their databases store:
@@ -50,6 +52,7 @@ class ProvenanceMethods:
             ProvenanceInconsistencyError: If a link cannot be proven from what the job
                 holds and stores (a group whose members do not fold to its values).
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.pipeline.provenance import trace
 
         return trace(self, row, column)
@@ -88,6 +91,7 @@ class ProvenanceMethods:
                 that names one.
             ProvenanceInconsistencyError: If a group's members cannot be proven.
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.pipeline.provenance import why_missing
 
         return why_missing(self, source, record_id)

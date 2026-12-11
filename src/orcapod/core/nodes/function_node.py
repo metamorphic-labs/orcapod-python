@@ -85,6 +85,7 @@ from orcapod.core.streams.view import (
     StreamView,
 )
 from orcapod.core.tracker import DEFAULT_TRACKER_MANAGER
+from orcapod.core.nodes.marked_job_refusal import clean_up_after_refusal
 from orcapod.core.nodes.staleness import RunHoldingNode
 import orcapod.core.row_ids as row_ids
 from orcapod.core.data_function import output_source_info
@@ -709,9 +710,10 @@ def run_job_node(
         require_live_source_bindings,
     )
 
+    # A job an interrupted operation marked refuses first (ITL-2210).
+    refuse_interrupted_job_install(node)
     require_live_source_bindings([node])
     require_consistent_sources([(f"node {node.label!r}", node)])
-    refuse_interrupted_job_install(node)
     # An ephemeral step whose function, through a proxy's binding, would store its
     # results is refused before any source is read (ITL-2184).
     refuse_ephemeral_steps_that_store(node)
@@ -964,6 +966,7 @@ class FunctionNodeBase(StreamBase):
     @executor.setter
     def executor(self, executor: DataFunctionExecutorProtocol | None) -> None:
         """Set or clear the executor on the underlying data function."""
+        self._refuse_if_job_marked("change a node of")
         self._data_function.executor = executor
 
     @property
@@ -982,6 +985,7 @@ class FunctionNodeBase(StreamBase):
                 an input and ``value`` holds another input (ITL-1848); nothing
                 changes.
         """
+        self._refuse_if_job_marked("change a node of")
         if len(value) != 1:
             raise ValueError("FunctionPod can only have one upstream")
         if self._captured_rewire_is_noop(tuple(value)):
@@ -1434,6 +1438,7 @@ class FunctionNodeBase(StreamBase):
             UnstorableColumnError: If the database cannot store a column, naming
                 this node.
         """
+        self._refuse_if_job_marked("read a node of")
         if self._function_pod is None:
             return
         try:
@@ -2232,6 +2237,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             UnstorableColumnError: If a database cannot store a column, naming
                 this node.
         """
+        self._refuse_if_job_marked("read a node of")
         if self._function_pod is None:
             return
         require_storable_path(
@@ -2296,53 +2302,67 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 ``set_ephemeral_database(ephemeral_database)`` after
                 ``attach_databases()``.
         """
+        self._refuse_if_job_marked("change a node of")
         if pipeline_database is not None:
             # A database that cannot store this node's tables refuses them now,
             # before anything runs or changes (ITL-1162).
             self.require_storable_tables(pipeline_database, result_database)
         if ephemeral_database is not None:
             self.require_storable_results(ephemeral_database)
-        self._attach_databases(pipeline_database, result_database)
-        if ephemeral_database is not None:
-            self.set_ephemeral_database(ephemeral_database)
+        # A node a job owns changes its job: the job is marked first and unmarked
+        # only when the whole installation (the ephemeral database included) ends
+        # normally, so an interruption at any later line leaves the job refusing
+        # every use (ITL-2210). A node no job owns has no job to mark: its
+        # installation is atomic instead, every new value stored by one call,
+        # so an interruption leaves the previous databases or the new
+        # ones, never a writer of one beside a pipeline database of another.
+        job = self._pipeline_job() if self._pipeline_job is not None else None
+        mark_interrupted = getattr(job, "_mark_interrupted", None)
+        with (
+            mark_interrupted("attaching databases to a node")
+            if mark_interrupted is not None
+            else contextlib.nullcontext()
+        ):
+            self._attach_databases(
+                pipeline_database, result_database, ephemeral_database
+            )
 
     def _attach_databases(
         self,
         pipeline_database: ArrowDatabaseProtocol | None,
         result_database: ArrowDatabaseProtocol | None,
+        ephemeral_database: ArrowDatabaseProtocol | None = None,
     ) -> None:
-        """Install the validated pipeline and result databases."""
+        """Install the validated databases, every new value in one call.
+
+        Everything is built first; the writers and the database references are
+        then stored by one dictionary update, so a stop at any line leaves either
+        the previous set or the new one (ITL-2210).
+        """
         from orcapod.pipeline.serialization import LoadStatus
 
-        # Another database has its own tables of other generations to account for.
-        self._stale_tables_checked = False
-        self._current_tables_checked = False
-        self._pipeline_preflight_checked = False
-        self._token_column_types = None
-        self._unlisted_store_reported = False
-        self._skipped_rows_reported = False
-        # ... and its own rows to compare with the job file's expected count.
-        self._row_count_checked = False
+        cached_pod: Any = self._cached_function_pod
+        load_status = self._load_status
+        new_pipeline_database = self._pipeline_database
         if pipeline_database is not None:
             if result_database is None:
                 # Default result database is pipeline_database scoped to "_result"
                 # so that results are stored separately from pipeline-level records.
                 result_database = pipeline_database.at("_result")
-
             if self._function_pod is not None:
                 # Normal path: wrap in CachedFunctionPod for compute + cache.
                 # A fall-through pod's results are its plain pod's (ITL-1023).
-                self._cached_function_pod = CachedFunctionPod(
+                cached_pod = CachedFunctionPod(
                     result_pod(self._function_pod),
                     result_database=result_database,
                 )
-                self._load_status = LoadStatus.FULL
+                load_status = LoadStatus.FULL
             else:
                 # Read-only stub path (loaded job without a live function pod).
                 # Use the record path stored from the descriptor so that
                 # get_all_records() / _load_cached_entries() can query the DB.
                 storage = self._discovered_storage
-                self._cached_function_pod = _ResultDatabaseReader(  # pyright: ignore[reportAttributeAccessIssue]  # read-only stubs use only the reader's database and path
+                cached_pod = _ResultDatabaseReader(
                     result_database=result_database,
                     record_path=(
                         self._stored_result_record_path
@@ -2353,13 +2373,48 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 )
                 # With a database attached, the stub can serve the results its saved
                 # run stored, though it still cannot compute.
-                self._load_status = LoadStatus.READ_ONLY
+                load_status = LoadStatus.READ_ONLY
+            new_pipeline_database = pipeline_database
+        ephemeral_pod = self._ephemeral_cached_pod
+        new_ephemeral_database = self.ephemeral_result_database
+        if ephemeral_database is not None:
+            ephemeral_pod = self._ephemeral_writer(ephemeral_database)
+            new_ephemeral_database = ephemeral_database
+        ephemeral_changes = new_ephemeral_database is not self.ephemeral_result_database
 
-            self._pipeline_database = pipeline_database
-
-            # Clear all caches
+        # Another database has its own tables of other generations to account for.
+        self._stale_tables_checked = False
+        self._current_tables_checked = False
+        self._pipeline_preflight_checked = False
+        self._token_column_types = None
+        self._unlisted_store_reported = False
+        self._skipped_rows_reported = False
+        # ... and its own rows to compare with the job file's expected count.
+        self._row_count_checked = False
+        if pipeline_database is not None or ephemeral_changes:
+            # What the node holds was read with the previous databases: it is
+            # dropped before any reference moves, so no stop leaves it beside the
+            # new ones.
             self._node_identity_path_cache = None
             self.clear_cache()
+        if ephemeral_changes:
+            # As in ``_switch_ephemeral_database``: every change of ephemeral
+            # database is a change a source over the node sees (ITL-2184).
+            self._update_modified_time()
+        # One call: the new values are stored by one dictionary update, with no
+        # Python line between two of its stores, so a stop (or a signal) leaves
+        # the previous set or the new one. Assigning them one by one, or by a
+        # tuple assignment over several lines, would let a stop fall between two.
+        vars(self).update(
+            {
+                "_cached_function_pod": cached_pod,
+                "_load_status": load_status,
+                "_pipeline_database": new_pipeline_database,
+                "_ephemeral_cached_pod": ephemeral_pod,
+                "ephemeral_result_database": new_ephemeral_database,
+            }
+        )
+        if pipeline_database is not None:
             self._invalidate_content_hash_cache()
             self._invalidate_pipeline_hash_cache()
 
@@ -2546,6 +2601,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         The node then holds no run: it is stale and reads empty, as before its first run
         in this process (ITL-1095). Its stored results stay stored (``as_source()``).
         """
+        self._refuse_if_job_marked("change a node of")
         super().clear_cache()
         self._cached_output_datas.clear()
         self._cached_output_table = None
@@ -2595,6 +2651,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         Returns:
             The labelled digests, or ``[]`` when the node holds no run.
         """
+        self._refuse_if_job_marked("read a node of")
         if self._run_entry_counts is None:
             return []
         cache = self._cached_output_datas
@@ -2681,6 +2738,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         self, rows: Iterable[tuple[TagProtocol, DataProtocol]]
     ) -> bool:
         """Check the inputs of a read-only node against its stored entries."""
+        self._refuse_if_job_marked("read a node of")
         self._refresh_stored_tables()
         with self._input_entries(rows) as (inputs, _):
             ids = [eid for _, _, eid in inputs if isinstance(eid, bytes)]
@@ -2885,6 +2943,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 have nowhere to hold its results (ITL-2184).
             UnstorableColumnError: If *database* cannot store the result table.
         """
+        self._refuse_if_job_marked("change a node of")
         if database is None and self._ephemeral:
             raise ValueError(
                 f"Function node {self.label!r} is ephemeral and needs an ephemeral "
@@ -2899,8 +2958,12 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         # only when this setter ends normally, so an interruption at any later line
         # leaves the job refusing every run and save (ITL-2184; INTERRUPT-B).
         job = self._pipeline_job() if self._pipeline_job is not None else None
-        marked_change = getattr(job, "_marked_change", None)
-        with marked_change() if marked_change is not None else contextlib.nullcontext():
+        mark_interrupted = getattr(job, "_mark_interrupted", None)
+        with (
+            mark_interrupted("changing the ephemeral database of a node")
+            if mark_interrupted is not None
+            else contextlib.nullcontext()
+        ):
             self._switch_ephemeral_database(database)
 
     def _switch_ephemeral_database(
@@ -2930,14 +2993,24 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         # ephemeral attachment) applies this setter again, so an interruption at
         # any line never leaves the reference naming *database* while the writer
         # still writes to the previous one (ITL-2184).
-        if database is not None and self._function_pod is not None:
-            self._ephemeral_cached_pod = CachedFunctionPod(
-                result_pod(self._function_pod),
-                result_database=database,
-            )
-        else:
-            self._ephemeral_cached_pod = None
+        self._ephemeral_cached_pod = (
+            None if database is None else self._ephemeral_writer(database)
+        )
         self.ephemeral_result_database = database
+
+    def _ephemeral_writer(
+        self, database: "ArrowDatabaseProtocol"
+    ) -> CachedFunctionPod | None:
+        """The pod that writes this node's results to ephemeral *database*.
+
+        Returns:
+            ``None`` for a read-only node, which computes nothing.
+        """
+        if self._function_pod is None:
+            return None
+        return CachedFunctionPod(
+            result_pod(self._function_pod), result_database=database
+        )
 
     def _require_ephemeral_pod(self) -> CachedFunctionPod:
         """Return the pod that computes and stores this ephemeral node's results.
@@ -3345,6 +3418,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             label, table scope, and tracker manager.  Its ``content_hash()`` /
             ``pipeline_hash()`` are identical to those of this ``FunctionJobNode``.
         """
+        self._refuse_if_job_marked("read a node of")
         return FunctionNode(
             function_pod=self._function_pod,
             input_stream=self._input_stream,
@@ -3387,6 +3461,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         Returns:
             A ``(tag, output_data)`` tuple.
         """
+        self._refuse_if_job_marked("run")
         tag_out, result = self._process_data_internal(tag, data)
         return tag_out, result
 
@@ -3436,6 +3511,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 than this node; raised before any row is processed, whatever the
                 error policy.
         """
+        self._refuse_if_job_marked("run")
         from orcapod.databases.spiraldb_keyed.write_scope import invocation_writes
         from orcapod.pipeline.observer import NoOpObserver
 
@@ -4382,6 +4458,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             Empty dict if no DB is attached, ``instance_ids`` is empty, or no
             matches are found.
         """
+        self._refuse_if_job_marked("read a node of")
         if self._cached_function_pod is None or not instance_ids:
             return {}
 
@@ -4675,7 +4752,15 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         Returns:
             A bytes value in ``b"{method}:{digest}"`` format.
+
+        Raises:
+            RuntimeError: If the node's job was marked by an interrupted operation
+                (ITL-2210). Hashing the input data can fetch a payload (a cold
+                SpiralDB entry reference scans its table), so the check comes
+                first. The run paths call this method too, so a subclass's
+                override is used; the check is cheap per row.
         """
+        self._refuse_if_job_marked("read a node of")
         return row_ids.instance_id(
             self.data_context.arrow_hasher, tag, input_data
         ).to_prefixed_digest()
@@ -4730,6 +4815,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 result keyed by the same hash (= the downstream's ``INPUT_DATA_HASH_COL``).
             run_id: ID of the run recording the entry, if any.
         """
+        self._refuse_if_job_marked("change a node of")
         self._add_pipeline_record(
             tag,
             input_data,
@@ -5007,6 +5093,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 that records another number of pipeline records for its run than the
                 database holds. The database is the source of truth.
         """
+        self._refuse_if_job_marked("read a node of")
         self._require_readable_stub()
         if self._saved_view_hash is not None and self._committed_run is None:
             _ = self._read_saved_output_schema()
@@ -5104,6 +5191,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             InputValidationError: If ``tags_as_data`` is not valid for this
                 node's columns.
         """
+        self._refuse_if_job_marked("read a node of")
         if self._pipeline_database is None:
             raise RuntimeError("Cannot create a DerivedSource without a database")
 
@@ -5848,6 +5936,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         (or ``all_info``) the head is exactly ``as_table(...).slice(0, n)``, whatever
         order the rows were computed in. See ``StreamBase.head``.
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.pipeline.serialization import LoadStatus
 
         check_head_size(n)
@@ -5896,6 +5985,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         Raises:
             RuntimeError: If the node was loaded and no database is attached.
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.pipeline.serialization import LoadStatus
 
         if self.load_status == LoadStatus.UNAVAILABLE:
@@ -5918,6 +6008,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         Raises:
             RuntimeError: If ``load_status`` is UNAVAILABLE.
         """
+        self._refuse_if_job_marked("read a node of")
         self._prepare_held_read()
         yield from self._held_pairs()
 
@@ -5933,7 +6024,21 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         Raises:
             RuntimeError: If ``load_status`` is UNAVAILABLE.
         """
-        self._prepare_held_read()
+        from orcapod.pipeline.serialization import LoadStatus
+
+        # An inspection (ITL-2210). On an unmarked job it prepares the held read, as
+        # ``iter_data`` does: a stale node drops its held run. On a marked job it
+        # changes nothing: a stale node's rows read as none and stay held.
+        try:
+            self._refuse_if_job_marked("read a node of")
+        except RuntimeError:
+            status = self.load_status
+            if status == LoadStatus.UNAVAILABLE:
+                raise self._no_database_error() from None
+            if status != LoadStatus.CACHE_ONLY and self.is_stale:
+                return 0
+        else:
+            self._prepare_held_read()
         counts = self._run_entry_counts
         if counts is None:
             return 0
@@ -5994,8 +6099,12 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             SourceSpecMismatchError: If a bound source now depends on a bindable slot
                 or the live inputs contain a cycle (ITL-1559).
         """
+        self._refuse_if_job_marked("run")
+        from orcapod.pipeline.node_run import refuse_interrupted_job_install
         from orcapod.pipeline.serialization import LoadStatus
 
+        # A job an interrupted operation marked refuses first (ITL-2210).
+        refuse_interrupted_job_install(self)
         status = self._load_status
         if status == LoadStatus.UNAVAILABLE:
             raise self._no_database_error()
@@ -6171,6 +6280,12 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             RuntimeError: If a read-only node has an input that needs computation
                 in a full run, or cannot read its database. *output* is closed first.
         """
+        try:
+            self._refuse_if_job_marked("run")
+        except BaseException as error:
+            # The output is closed, so no reader waits on a refused run (ITL-2210).
+            await clean_up_after_refusal(error, lambda: output.close())
+            raise
         from orcapod.pipeline.serialization import LoadStatus
 
         if load_only or self._function_pod is None:

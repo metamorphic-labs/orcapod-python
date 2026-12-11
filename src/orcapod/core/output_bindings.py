@@ -33,6 +33,8 @@ class _BindingSlot(_UpstreamElement, Protocol):
     @property
     def bound_source(self) -> _UpstreamElement | None: ...
 
+    def _refuse_if_job_marked(self, action: str) -> None: ...
+
 
 OutputBindings: TypeAlias = tuple[tuple[_BindingSlot, int], ...]
 _Row = TypeVar("_Row")
@@ -57,6 +59,16 @@ def require_current_bindings(bindings: OutputBindings) -> None:
             )
 
 
+def require_unmarked_jobs(bindings: OutputBindings) -> None:
+    """Refuse kept rows of a slot whose job an interruption marked (ITL-2210).
+
+    A kept result is served without reading its slots again, so their job's mark
+    is checked here, before any kept row is returned.
+    """
+    for slot, _ in bindings:
+        slot._refuse_if_job_marked("read a node of")  # pyright: ignore[reportPrivateUsage]  # the slot's own job check
+
+
 def binding_checked_rows(
     rows: Iterator[_Row], bindings: OutputBindings
 ) -> Iterator[_Row]:
@@ -67,6 +79,9 @@ def binding_checked_rows(
 
 
 def _iter_bound_rows(rows: Iterator[_Row], bindings: OutputBindings) -> Iterator[_Row]:
+    # Checked when first advanced: an iterator taken before an interruption reads
+    # nothing after it (ITL-2210).
+    require_unmarked_jobs(bindings)
     for row in rows:
         require_current_bindings(bindings)
         yield row

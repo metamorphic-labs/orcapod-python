@@ -76,6 +76,7 @@ from orcapod.core.streams.view import (
     head_of,
 )
 from orcapod.core.tracker import DEFAULT_TRACKER_MANAGER
+from orcapod.core.nodes.marked_job_refusal import clean_up_after_refusal
 from orcapod.core.nodes.staleness import RunHoldingNode
 from orcapod.core.database_writes import track_database_write
 from orcapod.errors import (
@@ -462,6 +463,7 @@ class OperatorNodeBase(StreamBase):
             ValueError: If the node caches (``LOG`` or ``REPLAY``) and a source
                 feeding ``value`` is restricted (ITL-1218); nothing changes.
         """
+        self._refuse_if_job_marked("change a node of")
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
 
         if self._captured_rewire_is_noop(tuple(value)):
@@ -1088,6 +1090,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             label, table scope, and tracker manager.  Its ``content_hash()`` /
             ``pipeline_hash()`` are identical to those of this ``OperatorJobNode``.
         """
+        self._refuse_if_job_marked("read a node of")
         return OperatorNode(
             operator=self._operator,
             input_streams=self._input_streams,
@@ -1098,6 +1101,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
 
     def set_ephemeral_database(self, database: "ArrowDatabaseProtocol | None") -> None:
         """No-op — full ephemeral support for operators is deferred to ITL-509."""
+        self._refuse_if_job_marked("change a node of")
 
     # ------------------------------------------------------------------
     # Override clear_cache to also clear output stream caches
@@ -1109,6 +1113,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         The node then holds no run: it is stale and reads empty, as before its first run
         in this process (ITL-1095). Rows it stored stay stored (``as_source()``).
         """
+        self._refuse_if_job_marked("change a node of")
         super().clear_cache()  # clears _node_identity_path_cache + _update_modified_time
         self._cached_output_stream = None
         self._cached_output_table = None
@@ -1140,6 +1145,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             UnstorableColumnError: If the database cannot store a column, naming
                 this node.
         """
+        self._refuse_if_job_marked("read a node of")
         if self._excluded_from_publication or cache_mode == CacheMode.OFF:
             return
         require_database_keeps_marker(pipeline_database, stream_data_tags(self))
@@ -1188,6 +1194,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 the cache is kept under the node's identity, which a restriction is
                 not part of. Nothing is attached.
         """
+        self._refuse_if_job_marked("change a node of")
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
 
         refuse_restricted_operator_cache(self, cache_mode)
@@ -1917,6 +1924,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
 
     def get_cached_output(self) -> StreamProtocol | None:
         """Read the stored view in REPLAY mode, without holding a run's output."""
+        self._refuse_if_job_marked("read a node of")
         return self._load_cached_stream_from_db(stored_view=True)
 
     def execute(
@@ -1946,6 +1954,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 feeding ``input_streams`` is restricted (ITL-1218); nothing is
                 read, computed or written.
         """
+        self._refuse_if_job_marked("run")
         from orcapod.pipeline.observer import NoOpObserver
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
 
@@ -2145,6 +2154,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             SourceSpecMismatchError: If a bound source now depends on a bindable slot
                 or the live inputs contain a cycle (ITL-1559).
         """
+        self._refuse_if_job_marked("run")
         from orcapod.pipeline.node_run import (
             database_write_scope,
             refuse_ephemeral_steps_that_store,
@@ -2156,11 +2166,12 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             require_live_source_bindings,
         )
 
+        # A job an interrupted operation marked refuses first (ITL-2210).
+        refuse_interrupted_job_install(self)
         if self._excluded_from_publication or self._operator is None:
             raise self._cannot_compute_error()
         require_live_source_bindings([self])
         require_consistent_sources([(f"node {self.label!r}", self)])
-        refuse_interrupted_job_install(self)
         # An ephemeral step it depends on whose function, through a proxy's binding,
         # would store its results is refused before any source is read (ITL-2184).
         refuse_ephemeral_steps_that_store(self)
@@ -2313,8 +2324,13 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         Returns:
             The row count.
         """
-        current = self._current_output()
-        return 0 if current is None else current.as_table().num_rows
+        # An inspection: it counts the held output table (ITL-2210).
+        if self._cached_output_stream is None:
+            self._require_live_bindings(inspecting=True)
+            return 0
+        if self.is_stale:
+            return 0
+        return self._cached_output_stream.as_table().num_rows
 
     def iter_data(self) -> Iterator[tuple[TagProtocol, DataProtocol]]:
         """Return an iterator over the (tag, data) rows of the node's current run.
@@ -2323,11 +2339,15 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         latest ``run()``, ``execute()`` or ``async_execute()``; nothing before a run in
         this process, after ``clear_cache()`` or once the node is stale, in every cache
         mode (ITL-1095). ``as_source()`` reads what the node stored (``LOG``).
+
+        A generator: the job is checked when the iterator is first advanced, so an
+        iterator taken before an interruption reads nothing after it (ITL-2210).
         """
+        self._refuse_if_job_marked("read a node of")
         current = self._current_output()
         if current is None:
-            return iter([])
-        return current.iter_data()
+            return
+        yield from current.iter_data()
 
     def as_table(
         self,
@@ -2354,6 +2374,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         built from the node's Python output schema: an ``int8`` column reads as
         ``int64`` and the system-tag columns are absent (ITL-1089, ITL-985).
         """
+        self._refuse_if_job_marked("read a node of")
         if self._excluded_from_publication:
             raise self._cannot_compute_error()
         current = self._current_output()
@@ -2383,6 +2404,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         and to ``as_source()``, in every cache mode; once stale it says its inputs
         changed (ITL-1095). The database is never read. See ``StreamBase.head``.
         """
+        self._refuse_if_job_marked("read a node of")
         check_head_size(n)
         config = ColumnConfig.handle_config(columns, all_info=all_info)
         if self._excluded_from_publication:
@@ -2440,6 +2462,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             InputValidationError: If the stored table and the node disagree on which
                 tags are data-tags.
         """
+        self._refuse_if_job_marked("read a node of")
         if self._pipeline_database is None:
             return None
 
@@ -2537,6 +2560,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             InputValidationError: If ``tags_as_data`` is not valid for this
                 node's columns.
         """
+        self._refuse_if_job_marked("read a node of")
         if self._excluded_from_publication:
             raise self._cannot_compute_error()
         if self._pipeline_database is None:
@@ -2592,6 +2616,12 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 feeding its ``upstreams`` (which the channels carry) is restricted
                 (ITL-1218); the output is closed, nothing read or written.
         """
+        try:
+            self._refuse_if_job_marked("run")
+        except BaseException as error:
+            # The output is closed, so no reader waits on a refused run (ITL-2210).
+            await clean_up_after_refusal(error, lambda: output.close())
+            raise
         from orcapod.pipeline.observer import NoOpObserver
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
 
@@ -2775,6 +2805,19 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 feeding its ``upstreams`` is restricted (ITL-1218); nothing is
                 read or written, and the output fails.
         """
+        try:
+            self._refuse_if_job_marked("run")
+        except BaseException as error:
+            # The output fails and every input closes, so no reader waits on a
+            # refused run (ITL-2210).
+            from orcapod.core.operators.static_output_pod import close_inputs
+
+            await clean_up_after_refusal(
+                error,
+                lambda failed=error: output.fail(failed),
+                lambda failed=error: close_inputs(inputs, failed),
+            )
+            raise
         from orcapod.core.operators.static_output_pod import close_inputs
         from orcapod.pipeline.observer import NoOpObserver
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache

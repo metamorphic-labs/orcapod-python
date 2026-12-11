@@ -13,6 +13,7 @@ spiral-sdk 0.16.78 on November 26, 2026 (ITL-1495, ITL-1497).
 
 from __future__ import annotations
 
+import fcntl
 import json
 import operator
 import os
@@ -101,9 +102,12 @@ RULES = {
 }
 
 _MAX_METADATA_KEY_BYTES = 255
-# Upserts of metadata are atomic on the service (two clients' keys are all kept); the
-# fake's stores are in one process.
-_metadata_lock = threading.Lock()
+# A create, an upsert of rows and an upsert of metadata are each atomic on the service:
+# two clients' creates of one name make one table, and two clients' upserts are applied
+# one after the other to the latest rows, so the keys of both are kept (the last value
+# of a key wins). The fake serializes them across threads and processes (ITL-2257).
+_store_lock = threading.RLock()
+_store_lock_depth = threading.local()
 _MAX_METADATA_ENTRY_BYTES = 8192
 
 _ROOT_ENV = "FAKE_SPIRAL_SDK_ROOT"
@@ -137,6 +141,11 @@ class ScanRecord:
     closed: bool = False
     key_ranges: Sequence[FakeKeyRange] | None = None
     rows_read: int = 0
+    # The rows the key ranges alone select, before the filter (the whole snapshot
+    # without ranges): what pruning by key saves, whatever the filter (ITL-2242).
+    range_rows: int = 0
+    # Whether ``Scan.splits()`` was asked for (ITL-2259).
+    splits_asked: bool = False
 
     @property
     def kwargs(self) -> dict[str, Any]:
@@ -150,6 +159,10 @@ scan_log: list[ScanRecord] = []
 count_log: list[ScanRecord] = []
 # Every read of a schema table's rows.
 schema_scan_log: list[ScanRecord] = []
+# The ``estimated_bytes`` of each split ``Scan.splits()`` reports, or ``None`` for the
+# default: one split estimated at the bytes of the rows the key ranges select (the whole
+# snapshot without ranges). An entry ``None`` is a split with no estimate (ITL-2259).
+split_estimates: list[int | None] | None = None
 # Rows per batch a scan hands out (the service's batches follow its stored fragments).
 scan_batch_rows = 2
 # Tables per page of the listing.
@@ -503,6 +516,29 @@ class _Store:
         self.root = root
         root.mkdir(parents=True, exist_ok=True)
 
+    @contextmanager
+    def serialized(self) -> Iterator[None]:
+        """Hold the store's lock, which every thread and process using ``root``
+        shares (a create, an upsert of rows or metadata is atomic on the service).
+        Reentrant in a thread."""
+        with _store_lock:
+            depth = getattr(_store_lock_depth, "value", 0)
+            if depth:
+                _store_lock_depth.value = depth + 1
+                try:
+                    yield
+                finally:
+                    _store_lock_depth.value = depth
+                return
+            with open(self.root / ".store.lock", "a+b") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                _store_lock_depth.value = 1
+                try:
+                    yield
+                finally:
+                    _store_lock_depth.value = 0
+                    fcntl.flock(handle, fcntl.LOCK_UN)
+
     def tables(self) -> list[dict[str, Any]]:
         """Return every table's description."""
         return [
@@ -536,7 +572,7 @@ class _Store:
         folder = self.root / table_id
         folder.mkdir()
         keys = pa.schema([pa.field(f.name, _stored_type(f.type)) for f in key_schema])
-        (folder / "keys.arrow").write_bytes(keys.serialize().to_pybytes())
+        _write_whole(folder / "keys.arrow", keys.serialize().to_pybytes())
         table = {
             "id": table_id,
             "project": project,
@@ -544,7 +580,8 @@ class _Store:
             "name": name,
             "keys": keys.names,
         }
-        (folder / "table.json").write_text(json.dumps(table))
+        # Written last: a table is listed only once its keys are in place.
+        _write_whole(folder / "table.json", json.dumps(table).encode())
         return table
 
     def drop(self, table_id: str) -> None:
@@ -572,14 +609,13 @@ class _Store:
                 or size + len(value) > _MAX_METADATA_ENTRY_BYTES
             ):
                 raise _status(400)
-        with _metadata_lock:  # one upsert at a time: concurrent keys are all kept
+        with self.serialized():  # one upsert at a time: concurrent keys are all kept
             stored = self.metadata(table_id)
             stored.update(entries)
-            # Written beside, then put in place: a reader sees a whole mapping.
-            target = self.root / table_id / "metadata.json"
-            written = target.with_suffix(".json.tmp")
-            _ = written.write_text(json.dumps({k: v.hex() for k, v in stored.items()}))
-            _ = written.replace(target)
+            _write_whole(
+                self.root / table_id / "metadata.json",
+                json.dumps({k: v.hex() for k, v in stored.items()}).encode(),
+            )
 
     def keys(self, table_id: str) -> pa.Schema:
         """Return a table's key schema."""
@@ -601,14 +637,25 @@ class _Store:
 
     def write(self, table_id: str, rows: pa.Table) -> int:
         """Store ``rows`` as a table's next version."""
-        if not (self.root / table_id).exists():
-            raise _status(404)
-        version = max([0, *self.versions(table_id)]) + 1
-        with pa.ipc.new_file(
-            str(self.root / table_id / f"v{version}.arrow"), rows.schema
-        ) as writer:
-            writer.write_table(rows)
-        return version
+        with self.serialized():
+            if not (self.root / table_id).exists():
+                raise _status(404)
+            version = max([0, *self.versions(table_id)]) + 1
+            sink = pa.BufferOutputStream()
+            with pa.ipc.new_file(sink, rows.schema) as writer:
+                writer.write_table(rows)
+            _write_whole(
+                self.root / table_id / f"v{version}.arrow", sink.getvalue().to_pybytes()
+            )
+            return version
+
+
+def _write_whole(target: Path, data: bytes) -> None:
+    """Write ``data`` beside ``target``, then put it in place: a reader in another
+    thread or process sees the whole file or none of it."""
+    written = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    _ = written.write_bytes(data)
+    _ = written.replace(target)
 
 
 def _check_list_child_offsets(array: Any) -> None:
@@ -1013,12 +1060,40 @@ class FakeReader:
         self._record.closed = True
 
 
+class FakeSplit(NamedTuple):
+    """Stands in for ``spiral.tables.Split``: the estimates of one unit of work."""
+
+    fragment: int
+    start: int
+    end: int
+    estimated_rows: int | None
+    estimated_bytes: int | None
+
+
 class FakeScan:
     """Stands in for ``spiral.tables.Scan``: rows are read when asked for."""
 
-    def __init__(self, rows: pa.Table, record: ScanRecord, batch_rows: int) -> None:
+    def __init__(
+        self,
+        rows: pa.Table,
+        record: ScanRecord,
+        batch_rows: int,
+        ranged_bytes: int = 0,
+    ) -> None:
         """Hold the parts it is made of."""
         self._rows, self._record, self._batch_rows = rows, record, batch_rows
+        self._ranged_bytes = ranged_bytes
+
+    def splits(self) -> list[FakeSplit]:
+        """Return the planned splits and their estimates (``split_estimates``)."""
+        self._record.splits_asked = True
+        if split_estimates is None:
+            rows = self._record.range_rows
+            return [FakeSplit(0, 0, rows, rows, self._ranged_bytes)]
+        return [
+            FakeSplit(i, 0, 1, None if estimate is None else 1, estimate)
+            for i, estimate in enumerate(split_estimates)
+        ]
 
     def to_reader(self) -> FakeReader:
         """Return a reader of the rows, ``scan_batch_rows`` at most per batch."""
@@ -1082,10 +1157,19 @@ class FakeKeyedTable:
         """Plan a scan (``rows``, ``literal``, ``float-eq``, ``float-order``,
         ``key-range``)."""
         rows = self._store.read(self.resource_id, self._version)
+        ranged = (
+            None
+            if key_ranges is None
+            else _replay_key_ranges(rows, self.key_columns, key_ranges)
+        )
+        range_rows = rows.num_rows if ranged is None else ranged.num_rows
+        ranged_bytes = rows.nbytes if ranged is None else ranged.nbytes
         if filter is not None:
             rows = rows.filter(_predicate_mask(rows, filter))
-        if key_ranges is not None:
-            rows = _replay_key_ranges(rows, self.key_columns, key_ranges)
+            if key_ranges is not None:
+                rows = _replay_key_ranges(rows, self.key_columns, key_ranges)
+        elif ranged is not None:
+            rows = ranged  # without a filter the replay above is the result
         if columns is not None:
             rows = rows.select(columns)
         if limit is not None:
@@ -1097,11 +1181,12 @@ class FakeKeyedTable:
             filter,
             limit,
             key_ranges=key_ranges,
+            range_rows=range_rows,
         )
         size = (
             scan_batch_rows if batch_rows is None else min(batch_rows, scan_batch_rows)
         )
-        return FakeScan(rows, record, size)
+        return FakeScan(rows, record, size, ranged_bytes)
 
     def append(self, data: pa.Table) -> FakeKeyedTable:
         """Upsert rows and return the new snapshot."""
@@ -1129,16 +1214,18 @@ class FakeWriter:
         self._parts.append(_staged(data, self._table["keys"], latest.schema))
 
     def finish(self) -> FakeKeyedTable:
-        """Publish what was staged (``zero-rows``)."""
-        self._store.by_id(self._table["id"])
-        keys = self._table["keys"]
-        rows = self._latest()
-        before = rows
-        for part in self._parts:
-            if part.num_rows:
-                rows = _upserted(rows, part, keys)
-        if rows is not before:
-            self._store.write(self._table["id"], rows)
+        """Publish what was staged (``zero-rows``), applied to the latest rows at
+        once (``upsert``)."""
+        with self._store.serialized():
+            self._store.by_id(self._table["id"])
+            keys = self._table["keys"]
+            rows = self._latest()
+            before = rows
+            for part in self._parts:
+                if part.num_rows:
+                    rows = _upserted(rows, part, keys)
+            if rows is not before:
+                self._store.write(self._table["id"], rows)
         return _open(self._store, self._table, None)
 
     def abort(self) -> None:
@@ -1205,14 +1292,15 @@ class FakeProject:
                     f"Keyed creation does not support type {t} for key column "
                     f"'{field.name}'"
                 )
-        table = self._store.find(self._project, dataset, name)
-        if table is not None:
-            asked = [(f.name, _stored_type(f.type)) for f in key_schema]
-            found = [(f.name, f.type) for f in self._store.keys(table["id"])]
-            if not exist_ok or asked != found:
-                raise _status(409)
-            return _open(self._store, table, None)
-        created = self._store.create(self._project, dataset, name, key_schema)
+        with self._store.serialized():
+            table = self._store.find(self._project, dataset, name)
+            if table is not None:
+                asked = [(f.name, _stored_type(f.type)) for f in key_schema]
+                found = [(f.name, f.type) for f in self._store.keys(table["id"])]
+                if not exist_ok or asked != found:
+                    raise _status(409)
+                return _open(self._store, table, None)
+            created = self._store.create(self._project, dataset, name, key_schema)
         return _open(self._store, created, None)
 
 
