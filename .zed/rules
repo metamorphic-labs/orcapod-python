@@ -1109,6 +1109,8 @@ are also provisional and will be designed alongside the side-effect log (ITL-947
   from stored results with no function call. `orcapod migrate-node-hash` (ITL-2239,
   `pipeline/node_hash_migration.py`) carries `pdb_v2` / `odb_v3` rows over from saved jobs,
   Delta and writable SpiralDB only: values bit for bit, only the row key recomputed.
+  Best effort (developer, December 11, 2026): a row goes only to a job it traces to through
+  the results its result stores hold; refuse rather than guess; `__computed` stays as stored.
 - A plain function's result table is at
   <function>/<output schema hash>/v<function major>/python.function.v1/rev1/rdb_v1, three
   components with three owners (docs/reference/data-function-types.md):

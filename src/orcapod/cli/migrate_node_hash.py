@@ -27,22 +27,24 @@ def migrate_node_hash(
 ) -> None:
     """Carry stored rows into the node-hash layout (pdb_v3, odb_v4).
 
-    Works on Delta Lake and writable SpiralDB databases only. Never deletes or
-    changes a table of the earlier layout and never touches a result table. A
-    second run writes nothing new.
+    Best effort: carries only the rows it can trace to each job, bit for bit, and
+    refuses rather than guesses. Works on Delta Lake and writable SpiralDB
+    databases only. Never deletes or changes a table of the earlier layout and
+    never writes a result table. A second run writes nothing new.
     """
     from orcapod.pipeline.node_hash_migration import (
+        NodeHashMigrationError,
         NodeHashMigrationVerificationError,
-        UnsupportedMigrationDatabaseError,
         migrate_node_hash_layout,
     )
 
     try:
         report = migrate_node_hash_layout(jobs, dry_run=dry_run)
-    except (
-        UnsupportedMigrationDatabaseError,
-        NodeHashMigrationVerificationError,
-    ) as exc:
+    except NodeHashMigrationError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    except NodeHashMigrationVerificationError as exc:
+        typer.echo(exc.report.summary())
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
     typer.echo(report.summary())

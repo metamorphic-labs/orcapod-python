@@ -122,3 +122,128 @@ def write_fixture(root: Path) -> None:
         path = root / f"job_{slot_name}.json"
         built.save(path)
         path.write_text(path.read_text().replace(str(root.resolve()), "."))
+
+
+# ------------------------------------------------- further stores (Codex review)
+
+SEPARATE_FIXTURE = Path(__file__).parent / "fixtures" / "node_hash_migration_separate"
+NESTED_FIXTURE = Path(__file__).parent / "fixtures" / "node_hash_migration_nested"
+CUSTOM_FIXTURE = Path(__file__).parent / "fixtures" / "node_hash_migration_custom"
+
+
+class KeepColumns(SelectDataColumns):
+    """A custom operator: a subclass of a built-in one, so its node hash is
+    undefined (ITL-2237) and the rows it and every step after it store carry a
+    null node hash."""
+
+
+def separate_job(root: Path, slot_name: str) -> PipelineJob:
+    """``job`` over one pipeline database and a result database of its own.
+
+    The two jobs compute their results apart, so their function results have
+    other ids and the operator rows over them other source info tokens: the
+    shared operator tables hold six rows, three of each job.
+    """
+    from orcapod.databases import DeltaTableDatabase
+
+    database = DeltaTableDatabase(root / "db")
+    results = DeltaTableDatabase(root / f"results_{slot_name}")
+    slot = SourceNode(name=slot_name, tag_schema=TAGS, data_schema=DATA)
+    built = PipelineJob(name=JOB_NAME, database=database, result_database=results)
+    with built:
+        fn: Any = combine.pod(slot, label="fn")
+        sel: Any = SelectDataColumns(["total"])(fn, label="sel")
+        double.pod(sel, label="fn2")
+        SelectDataColumns(["total", "scaled"])(fn, label="keep")
+    built.bind(sources={slot_name: source()})
+    for label in ("sel", "keep"):
+        built.nodes[label].attach_databases(
+            pipeline_database=database.at(JOB_NAME), cache_mode=CacheMode.LOG
+        )
+    return built
+
+
+NESTED_DATA = pa.schema(
+    [
+        pa.field("x", pa.int64(), nullable=False),
+        pa.field("w", pa.float64(), nullable=False),
+    ]
+)
+
+
+def nested_source() -> ArrowTableSource:
+    """Two rows whose ``w`` is a NaN and a ``-0.0``."""
+    table = pa.Table.from_arrays(
+        [
+            pa.array(["m1", "m2"], pa.large_string()),
+            pa.array([1, 2], pa.int64()),
+            pa.array([10, 20], pa.int64()),
+            pa.array([float("nan"), -0.0], pa.float64()),
+        ],
+        schema=pa.schema([*TAGS, *NESTED_DATA]),
+    )
+    return ArrowTableSource(
+        table,
+        tag_columns=["subject", "session"],
+        tag_only_columns=True,
+        source_id="floats",
+    )
+
+
+def nested_job(database: Any) -> PipelineJob:
+    """``slot -> batch (Batch(2), logged)``: one row of two list-valued columns."""
+    from orcapod.core.operators import Batch
+
+    slot = SourceNode(name="floats", tag_schema=TAGS, data_schema=NESTED_DATA)
+    built = PipelineJob(name="nested", database=database)
+    with built:
+        Batch(2)(slot, label="batch")
+    built.bind(sources={"floats": nested_source()})
+    built.nodes["batch"].attach_databases(
+        pipeline_database=database.at("nested"), cache_mode=CacheMode.LOG
+    )
+    return built
+
+
+def custom_job(database: Any) -> PipelineJob:
+    """``slot -> fn -> custom (KeepColumns, logged) -> fn2``."""
+    slot = SourceNode(name="a", tag_schema=TAGS, data_schema=DATA)
+    built = PipelineJob(name="custom", database=database)
+    with built:
+        fn: Any = combine.pod(slot, label="fn")
+        custom: Any = KeepColumns(["total"])(fn, label="custom")
+        double.pod(custom, label="fn2")
+    built.bind(sources={"a": source()})
+    built.nodes["custom"].attach_databases(
+        pipeline_database=database.at("custom"), cache_mode=CacheMode.LOG
+    )
+    return built
+
+
+def _save(built: PipelineJob, root: Path, name: str) -> None:
+    path = root / f"{name}.json"
+    built.save(path)
+    path.write_text(path.read_text().replace(str(root.resolve()), "."))
+
+
+def write_further_fixtures() -> None:
+    """Write ``SEPARATE_FIXTURE``, ``NESTED_FIXTURE`` and ``CUSTOM_FIXTURE``, as
+    ``write_fixture`` writes its store (run with the release before ITL-2237)."""
+    from orcapod.databases import DeltaTableDatabase
+    from orcapod.pipeline.serialization import register_operator
+
+    register_operator("KeepColumns", KeepColumns)
+    for root in (SEPARATE_FIXTURE, NESTED_FIXTURE, CUSTOM_FIXTURE):
+        if root.exists():
+            shutil.rmtree(root)
+        root.mkdir(parents=True)
+    for slot_name in SLOTS:
+        built = separate_job(SEPARATE_FIXTURE, slot_name)
+        _ = built.run()
+        _save(built, SEPARATE_FIXTURE, f"job_{slot_name}")
+    built = nested_job(DeltaTableDatabase(NESTED_FIXTURE / "db"))
+    _ = built.run()
+    _save(built, NESTED_FIXTURE, "job")
+    built = custom_job(DeltaTableDatabase(CUSTOM_FIXTURE / "db"))
+    _ = built.run()
+    _save(built, CUSTOM_FIXTURE, "job")

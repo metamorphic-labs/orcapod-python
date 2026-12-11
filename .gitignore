@@ -13,7 +13,7 @@
 *.csv
 *.parquet
 # The earlier-layout store the node-hash migration tests read (ITL-2239).
-!tests/test_pipeline/fixtures/node_hash_migration/**/*.parquet
+!tests/test_pipeline/fixtures/node_hash_migration*/**/*.parquet
 *.xls
 *.xlsx
 *.txt

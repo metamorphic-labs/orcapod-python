@@ -346,25 +346,65 @@ tables it found. Result tables (`rdb_v1`) did not move.
   `orcapod.pipeline.node_hash_migration` does the same and returns the report. A node's
   node hash cannot be read from its rows: it comes from the job's structure and slot
   names, so the assistant loads each saved job. For each function and operator node, it
-  takes the rows of the earlier table that hold the node's saved run content hash. It
-  writes them with the node hash into the current table. Every stored value is carried
-  bit for bit: tags, data, source-info tokens, entry ids, instance ids, result ids and
-  recording times. Only the row key is computed again, because the node hash is part
-  of it: the record id (`__pipeline_record_id`) of a pipeline row, and the
-  `_record_hash` of an operator cache row. The assistant reads every written row back
-  and checks this.
+  finds the earlier table at the node's path by listing the database under the node's
+  name, takes the rows that hold the node's saved run content hash and can be traced to
+  the job, and writes them with the node hash into the current table. Every stored
+  value is carried bit for bit: tags, data, source-info tokens, entry ids, instance ids,
+  result ids, recording times and flags. Only the row key is computed again, because
+  the node hash is part of it: the record id (`__pipeline_record_id`) of a pipeline
+  row, and the `_record_hash` of an operator cache row. The assistant reads every
+  written row back from committed storage and checks it, floats bit for bit at every
+  depth.
 
-  - It supports Delta Lake databases and writable SpiralDB databases only. Any other
-    database is refused before anything is written; run the job again instead.
-  - It never deletes or changes a table of the earlier layout, and it never reads or
-    writes a result table. Drop the earlier tables yourself once the migrated job
-    reads its rows.
-  - A second run writes nothing new.
-  - Rows that two jobs bound to the same sources under other slot names share (one
-    content hash) cannot be told apart. The assistant claims them for each given job
-    that reads them, writes them under each job's node hash, and reports this as
-    `rows claimed from a shared content hash`. A job migrated alone claims them too;
-    the report then names the node hashes the rows were already migrated under.
+  The migration is **best effort**. The earlier layout did not record which job wrote
+  a row, so the assistant recovers what the stored rows let it trace, and refuses
+  rather than guesses. It guarantees:
+
+  - **No row is given to a job it cannot be traced to.** A pipeline row belongs to a
+    job when the job's result store holds the row's result and every function result
+    its source-info tokens name. An operator cache row belongs to a job when the job's
+    result stores hold every function result its source-info tokens name. Two jobs
+    with their own result stores get their own rows only. A row naming a result the
+    job's stores do not hold (another job's, or a deleted one) is left out and
+    counted. A row whose tokens name only sources cannot tell two jobs apart, and is
+    carried for each job that reads it, as the earlier layout showed it to each.
+  - **Rows two jobs share are claimed for each.** Jobs bound to the same sources under
+    other slot names, with one result store, stored one row per entry. The assistant
+    writes it under each job's node hash, and reports this as `rows claimed from a
+    shared content hash`, naming the other jobs given, or the node hashes an earlier
+    migration wrote the rows under. Rows a run of this version wrote are never
+    reported as claims.
+  - **Values are the stored values.** A row the current table already holds under a
+    migrated key, written by an earlier migration or by a run, is checked against the
+    earlier row. A run's row may differ only in what a run fills on its own: the
+    recording time, the run id and `__computed`.
+  - **Nothing is written until every job is loaded and every node planned.** A check
+    that fails stops the migration and raises `NodeHashMigrationVerificationError`.
+    Its `report` says which nodes were migrated, which failed and which were not
+    attempted. A second run checks the rows already written again.
+  - **Only the migrated tables are committed.** Other writes pending on the database
+    handle stay pending.
+
+  What it does not recover is what the earlier layout could not record per job. A
+  claimed row keeps its provenance flags as stored. `__computed` is `true` for every
+  job that claims a row the first job computed, and the provenance of the second job
+  then reports `computed_here=True` where a run of this version would record
+  `false`. `__computed` is provenance metadata: no cache lookup reads it.
+
+  - It supports Delta Lake databases and writable SpiralDB databases that can list
+    their tables. Any other database is refused before anything is written; run the
+    job again instead.
+  - A node after a custom operator has no node hash; its rows are carried with a null
+    node hash, as a run of this version writes them. Register the custom operator
+    (`orcapod.pipeline.serialization.register_operator`) before migrating: a job
+    holding an operator that is not registered is refused, naming it, before anything
+    is written.
+  - A node whose earlier table is not at its own path is skipped. The report names
+    the earlier-layout tables under the node's name, and none of them is read.
+  - It never deletes or changes a table of the earlier layout, and it never writes a
+    result table (it reads them, to trace rows). Drop the earlier tables yourself once
+    the migrated job reads its rows.
+  - A second run writes nothing new. A job given twice is migrated once.
   - It skips, and counts, rows written under another data context, and rows whose
     stored key is not the earlier recipe's over their own columns.
 

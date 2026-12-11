@@ -137,16 +137,45 @@ def _stored_only_fields() -> "tuple[pa.Field[Any], pa.Field[Any]]":
     )
 
 
+def operator_row_preimage(
+    rows: "pa.Table", node_content_hash: bytes, node_hash: bytes | None
+) -> "pa.Table":
+    """Return an operator's output rows as their row keys hash them (ITL-2237).
+
+    The rows as the operator gave them (tags, system tags, data and source-info
+    columns), then ``__node_content_hash`` and ``__node_hash`` (null where the node
+    hash is undefined), each with its label. The writer stores these columns; the
+    migration assistant (``orcapod.pipeline.node_hash_migration``) builds a row's
+    key from the same columns, and the key of the ``odb_v3`` layout from them without
+    ``__node_hash``.
+
+    Args:
+        rows: The operator's output rows, without bookkeeping columns.
+        node_content_hash: The writing node's content hash, ``to_prefixed_digest()``.
+        node_hash: The writing node's node hash, ``to_prefixed_digest()``, or ``None``.
+
+    Returns:
+        The rows with the two columns appended.
+    """
+    n_rows = rows.num_rows
+    return rows.append_column(
+        constants.NODE_CONTENT_HASH_COL,
+        pa.array([node_content_hash] * n_rows, type=pa.large_binary()),
+    ).append_column(
+        constants.NODE_HASH_COL,
+        pa.array([node_hash] * n_rows, type=pa.large_binary()),
+    )
+
+
 def operator_row_key(
     hasher: "ArrowHasherProtocol", row: "pa.Table | pa.RecordBatch"
 ) -> bytes:
     """Return an operator cache row's key, ``_record_hash`` (ITL-1471, ITL-2237).
 
-    The key is the hash of the row as the operator gave it (its tags, system
-    tags, data and source-info columns), then ``__node_content_hash`` and
-    ``__node_hash``, in that order; the entry id, the insertion time and the data
-    context column are stored beside it and are no part of it. The writer and the
-    migration assistant (``orcapod.pipeline.node_hash_migration``) use it.
+    The key is the hash of one row of ``operator_row_preimage``; the entry id, the
+    insertion time and the data context column are stored beside it and are no
+    part of it. The writer and the migration assistant
+    (``orcapod.pipeline.node_hash_migration``) use it.
 
     Args:
         hasher: The Arrow hasher of the row's data context.
@@ -1726,22 +1755,15 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         n_rows = output_table.num_rows
         node_content_hash = self.content_hash()
         # The node content hash enters the hashed row as it is stored, with its label:
-        # a hash fed into another hash carries its label (ITL-1154).
-        output_table = output_table.append_column(
-            constants.NODE_CONTENT_HASH_COL,
-            pa.array(
-                [node_content_hash.to_prefixed_digest()] * n_rows,
-                type=pa.large_binary(),
-            ),
-        )
-
-        # The node hash of the node that writes the rows (ITL-2237) is part of the
-        # row key too: two jobs that bind the same sources under other slot names
-        # have one content hash and two node hashes, and each keeps its rows. It
-        # selects a stored view with the content hash.
-        output_table = output_table.append_column(
-            constants.NODE_HASH_COL,
-            pa.array([self._own_node_hash_value()] * n_rows, type=pa.large_binary()),
+        # a hash fed into another hash carries its label (ITL-1154). The node hash of
+        # the node that writes the rows (ITL-2237) is part of the row key too: two
+        # jobs that bind the same sources under other slot names have one content
+        # hash and two node hashes, and each keeps its rows. It selects a stored view
+        # with the content hash.
+        output_table = operator_row_preimage(
+            output_table,
+            node_content_hash.to_prefixed_digest(),
+            self._own_node_hash_value(),
         )
 
         # Per-row record hashes for dedup:

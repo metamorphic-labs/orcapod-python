@@ -1,0 +1,153 @@
+{
+  "orcapod_pipeline_job_version": "0.4.0",
+  "orcapod_version": "0.4.0rc99",
+  "run": {
+    "run_id": "465301ff38f44db8",
+    "status": "complete",
+    "unbound_sources": [],
+    "node_job_content_hashes": {
+      "batch": "content_hash_v1:1560c920788db2284effd3c36b56f0c03a06002b257fd8a359ee54e2e9781b25"
+    },
+    "expected_rows": {
+      "batch": 1
+    }
+  },
+  "pipeline": {
+    "orcapod_pipeline_version": "0.4.0",
+    "orcapod_version": "0.4.0rc99",
+    "pipeline": {
+      "name": [
+        "nested"
+      ]
+    },
+    "nodes": {
+      "node_hash_v1:32395764a1e904af9146cc25cf695907b480fba5c18c4e9111c73df579802e02": {
+        "node_type": "source",
+        "label": "floats",
+        "content_hash": "node_hash_v1:32395764a1e904af9146cc25cf695907b480fba5c18c4e9111c73df579802e02",
+        "pipeline_hash": "semantic_v1:2ae3c32518c49601eaf0014f764848eec4e887240c56eaf8c050c788e0c5a3ca",
+        "output_schema": {
+          "tag": {
+            "subject": "large_string",
+            "session": "int64"
+          },
+          "data": {
+            "x": "int64",
+            "w": "double"
+          },
+          "nullable": {
+            "tag": [],
+            "data": []
+          }
+        },
+        "node_uri": [
+          "source_node",
+          "floats"
+        ],
+        "data_context_key": "std:v1:default",
+        "config": null,
+        "source_config": {
+          "source_type": "node",
+          "name": "floats",
+          "tag_schema": {
+            "subject": "large_string",
+            "session": "int64"
+          },
+          "data_schema": {
+            "x": "int64",
+            "w": "double"
+          },
+          "nullable": {
+            "tag": [],
+            "data": []
+          }
+        },
+        "reconstructable": true
+      },
+      "node_hash_v1:59b67b3989b3a559b5e387e01bbb26695e5f7b42420b7008a0a7047267ff38f5": {
+        "node_type": "operator",
+        "label": "batch",
+        "content_hash": "node_hash_v1:59b67b3989b3a559b5e387e01bbb26695e5f7b42420b7008a0a7047267ff38f5",
+        "pipeline_hash": "semantic_v1:2393e71a9a6cc49837903fb3eb91e28d0d23e062fae00604c22325064b68dfed",
+        "output_schema": {
+          "tag": {
+            "subject": "large_list<item: large_string>",
+            "session": "large_list<item: int64>"
+          },
+          "data": {
+            "x": "large_list<item: int64>",
+            "w": "large_list<item: double>"
+          },
+          "nullable": {
+            "tag": [],
+            "data": []
+          }
+        },
+        "node_uri": [
+          "Batch",
+          "6e9c57aad5dff25ff6f3ebd1b87f34e3966a230b4bcbbc19314975b6b460c855"
+        ],
+        "data_context_key": "std:v1:default",
+        "config": null,
+        "inputs": [
+          "node_hash_v1:32395764a1e904af9146cc25cf695907b480fba5c18c4e9111c73df579802e02"
+        ],
+        "operator_config": {
+          "class_name": "Batch",
+          "module_path": "orcapod.core.operators.batch",
+          "config": {
+            "batch_size": 2,
+            "drop_partial_batch": false
+          }
+        },
+        "table_scope": "pipeline_hash"
+      }
+    },
+    "edges": [
+      [
+        "node_hash_v1:32395764a1e904af9146cc25cf695907b480fba5c18c4e9111c73df579802e02",
+        "node_hash_v1:59b67b3989b3a559b5e387e01bbb26695e5f7b42420b7008a0a7047267ff38f5"
+      ]
+    ]
+  },
+  "bindings": {
+    "sources": {
+      "floats": {
+        "source_type": "arrow_table",
+        "tag_columns": [
+          "subject",
+          "session"
+        ],
+        "record_id_columns": null,
+        "tag_only_columns": true,
+        "source_name": "floats",
+        "source_name_given": true,
+        "source_version": 1,
+        "full_source_id": "arrow_table_v1:floats",
+        "content_hash": "semantic_v1:dbd06b1b1f310bf1a35968940afa4c07c949af074a24b2abc46cc56c8d721aa7",
+        "pipeline_hash": "semantic_v1:2ae3c32518c49601eaf0014f764848eec4e887240c56eaf8c050c788e0c5a3ca",
+        "tag_schema": {
+          "subject": "large_string",
+          "session": "int64"
+        },
+        "data_schema": {
+          "x": "int64",
+          "w": "double"
+        },
+        "nullable": {
+          "tag": [],
+          "data": []
+        }
+      }
+    },
+    "database": {
+      "type": "delta_table",
+      "root_uri": "./db",
+      "base_path": [],
+      "batch_size": 1000,
+      "max_hierarchy_depth": 10,
+      "allow_schema_evolution": true
+    },
+    "result_database": null
+  }
+}
