@@ -2162,6 +2162,9 @@ class SpiralDBTable:
         has_local = bool(local or local_memberships or checks)
         wanted: list[str] | None = None
         scanned: list[str] | None = None
+        # The bound check names the leading key column, which a projection may
+        # leave out: it reads the snapshot's stored schema, taken before projecting.
+        stored_schema = reading.found
         if columns is not None:
             keep = set(columns)
             needed = (
@@ -2196,7 +2199,7 @@ class SpiralDBTable:
             assert max_scan_bytes is not None and where is not None
             try:
                 _require_bounded_scan(
-                    splits, max_scan_bytes, key_columns[0], reading.found
+                    splits, max_scan_bytes, key_columns[0], stored_schema
                 )
             except SpiralDBScanTooLargeError as exc:
                 raise SpiralDBScanTooLargeError(

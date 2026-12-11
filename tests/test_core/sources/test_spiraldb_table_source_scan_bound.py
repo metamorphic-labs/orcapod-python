@@ -24,8 +24,9 @@ from orcapod.errors import (
     SpiralDBScanEstimateWarning,
     SpiralDBScanTooLargeError,
 )
+from orcapod.databases import SpiralDBKeyedConnector
 from orcapod.sources import SpiralDBTableSource
-from orcapod.types import col, cols
+from orcapod.types import Condition, col, cols
 from tests.test_databases import fake_spiral_sdk
 
 _PROJECT = "scan-bound-sample"
@@ -379,3 +380,41 @@ class TestOption:
     def test_a_bound_that_is_not_a_positive_integer_is_refused(self, project, bad):
         with pytest.raises(ValueError, match="max_scan_bytes"):
             _source(max_scan_bytes=bad)
+
+
+class TestProjection:
+    """A projected read without the leading key column is still checked (review items
+    on PR 769).
+
+    The source always scans its key columns, so this is reached through the table's
+    own ``scan_batches``: the bound check names the leading key column from the
+    stored schema, not from the projected one.
+    """
+
+    def _scan(self, **kwargs: Any) -> pa.Table:
+        with SpiralDBKeyedConnector(_PROJECT) as connector:
+            table = connector.lookup_table("wide")
+            return pa.Table.from_batches(
+                list(
+                    table.scan_batches(
+                        where=Condition.of(unit=3), columns=["value"], **kwargs
+                    )
+                )
+            )
+
+    def test_below_the_bound_reads(self, project, estimates):
+        estimates(1)
+        read = self._scan(max_scan_bytes=512 * _MIB)
+        assert read.column_names == ["value"]
+        assert read.num_rows == 12
+
+    def test_above_the_bound_names_the_leading_key(self, project, estimates):
+        estimates(_HUGE)
+        with pytest.raises(SpiralDBScanTooLargeError, match="'group'"):
+            self._scan(max_scan_bytes=512 * _MIB)
+
+    def test_no_estimate_warns_and_reads(self, project, estimates):
+        estimates(None)
+        with pytest.warns(SpiralDBScanEstimateWarning, match="'group'"):
+            read = self._scan(max_scan_bytes=512 * _MIB)
+        assert read.num_rows == 12
