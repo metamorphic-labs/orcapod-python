@@ -1,6 +1,7 @@
 # ITL-1553: source equivalence replaces one source object per content hash
 
-Status: decisions recorded (developer, 2026-12-10, section 8); ready for approval. No
+Status: decisions recorded (developer, 2026-12-10, section 8; second revision the same
+day: pinned markers only, `PollingSource`, `Constant`, record ids); ready for approval. No
 implementation yet. No hash, stored path, saved format or golden value moves.
 
 ## Summary
@@ -22,10 +23,14 @@ The design in one place:
 - In-memory sources compare their rows under that rule: the ordinary `arrow_v1` table
   hash, at most once per object and only when two objects collide. Rows are compared in
   key order when the source has key columns (Q2).
-- Readers compare where they read and how (location, read settings) and a snapshot
-  marker, and read no row. Every source that can drift compares a snapshot marker (Q7).
+- Readers compare where they read and how (location, read settings), and read no row
+  and no file state. A snapshot marker counts only for a source pinned to a version (a
+  SpiralDB table read at a given `asof`); a source that follows its place compares
+  location and settings only, so the answer never depends on when it is asked (Q7).
 - Wrappers unwrap or compare what they wrap, plus their own settings. A cache is never
   equivalent to the source it caches.
+- Two distinct `PollingSource` objects are never equivalent (Q3).
+- A `Constant` compares by name and values under the float rule (Q9).
 - The check stays where it is today (one function, every existing call site). Only the
   line `if first is not source` changes.
 
@@ -72,7 +77,7 @@ Every use, with what it needs:
 | Run graphs and results | `pipeline/node_run.py:676`, `:747-750`, `:1004-1013`; `pipeline/sync_orchestrator.py:109`; `pipeline/async_orchestrator.py:254-357`; `pipeline/result.py:83`; `pipeline/run_summary.py:663` | dicts keyed by job nodes | the DAG's equality; job nodes only, never root sources |
 | Identity-chain edges, reported diagnostics | `core/identity_chains.py:418-425`; `core/data_tags.py:65` | `WeakValueDictionary` keyed by `id()` | identity |
 | Global source registry | `core/sources/source_registry.py:55` | `is` under a source id | identity; only warns (5.8) |
-| Constant interning (PR 753) | `WeakValueDictionary` keyed by the constant's name and values | value tuple | not source `__eq__` |
+| Constants (PR 753) | no interning: until this issue lands, two separately built `Constant` objects with one name in one job are refused by the one-object rule | the rule above | **changes with the rule** (3.4) |
 | Tests that rely on equality | `tests/test_hashing/test_identity_chains.py:1593-1595` (`source == slot`, `hash(source) == hash(slot)`, `{source: 1}[slot]`) | `__eq__`, `__hash__` | content-hash equality |
 
 What the survey shows:
@@ -121,8 +126,8 @@ unaffected. The only behaviour change is the one rule, in one function.
 ### 3.1 The float rule for compared values
 
 What counts as equivalent is each source's own implementation. Wherever an
-implementation compares values as they are presented to Orcapod (held rows, a
-`Constant`'s values, a condition), it uses Orcapod's float rule: `0.0` equals `-0.0`,
+implementation compares values as they are presented to Orcapod (an in-memory source's
+rows, a `Constant`'s values, a condition), it uses Orcapod's float rule: `0.0` equals `-0.0`,
 and every NaN equals every NaN. This is the rule `arrow_v1` hashing and Polars matching
 already apply (`docs/reference/hashing.md`, section 9). There is no strict, bit-for-bit
 comparison of rows.
@@ -144,8 +149,9 @@ their own way (3.5).
 2. Same data context key.
 3. Same restriction: `condition` (the `Condition` value equality, already defined) and
    `row_limit`.
-4. The kind's own record (3.3, 3.4), compared field by field in a fixed order, the
-   snapshot marker last. The first differing field is the difference.
+4. The kind's own record (3.3, 3.4), compared field by field in a fixed order; a pinned
+   version, where the kind has one, is a field of that record. The first differing
+   field is the difference.
 
 Source id, Arrow schema and key columns are not compared again. The check runs only when
 the content hashes are equal, and the content hash covers them.
@@ -154,33 +160,39 @@ A test guards the records against drift: every key a kind's `to_config()` writes
 either in its equivalence record or on that kind's short exclusion list (for example
 `batch_rows`, which changes how rows travel, not which rows).
 
-### 3.3 Readers: location, read settings and snapshot marker, no row read
+### 3.3 Readers: location and read settings, no row read
 
-| Kind | Compared | Snapshot marker | Never read | Cost |
+A reader either follows its place (each run takes in what the place holds then) or is
+pinned to a version. Only a pinned version is compared beyond location and settings
+(decision Q7):
+
+- **A source that follows its place** compares location and read settings only. Nothing
+  it holds from its last read (rows, a file's size and modification time, a table
+  version it loaded) is compared, and nothing is read for the comparison. The answer is
+  then the same whenever it is asked: at capture, at bind and at run start.
+- **A source pinned to a version** compares the pinned version as one of its settings.
+  Today that is a `SpiralDBTableSource` built with `asof`. `DeltaTableSource` takes no
+  version argument and always follows its table; a version argument added later is
+  compared the same way.
+
+| Kind | Compared | Pinned version | Never read | Cost |
 |---|---|---|---|---|
-| `CSVSource` | resolved file path (`_access_path`, the path pinned at build, never the text as given); declared `schema` (exact Arrow schema, metadata included) or none; `tag_columns`; `tag_only_columns`; `record_id_columns` | file state `_file_state` (size and modification time) | file contents | O(1) |
-| `DeltaTableSource` | resolved path or URI; `tag_columns`; `tag_only_columns`; `record_id_columns` | loaded table version `_version` | table files | O(1) |
-| `SQLiteTableSource` | resolved database path; table name; `tag_columns`; `tag_only_columns`; `record_id_columns` | the rows it holds (below) | the database | O(rows) on collision |
-| `PostgreSQLTableSource` | the server the connection reached (host, port, database; the same normalisation as its default name); schema and table; tag, tag-only and key columns | the rows it holds (below) | the database, credentials | O(rows) on collision |
-| `DBTableSource` (generic connector) | connector configuration; table name; tag, tag-only and key columns | the rows it holds (below) | the database | O(rows) on collision |
-| `SpiralDBTableSource` | project, dataset, table name, table id, overrides; `tags_as_data`; tag, tag-only and key columns; given `asof`; `max_rows`; condition and limit (3.2) | pinned version `_asof` | rows | O(1) |
-| `PollingSource` | nothing: two distinct objects are never equivalent (decision Q3) | the cursor, which is why | nothing is polled | O(1) |
+| `CSVSource` | resolved file path (`_access_path`, the path pinned at build, never the text as given); declared `schema` (exact Arrow schema, metadata included) or none; `tag_columns`; `tag_only_columns`; `record_id_columns` | none: follows its file | file contents, file state | O(1) |
+| `DeltaTableSource` | resolved path or URI; `tag_columns`; `tag_only_columns`; `record_id_columns` | none: follows its table (no version argument today) | table files, the Delta log | O(1) |
+| `SQLiteTableSource` | resolved database path; table name; `tag_columns`; `tag_only_columns`; `record_id_columns` | none: follows its table | the database, held rows | O(1) |
+| `PostgreSQLTableSource` | the server the connection reached (host, port, database; the same normalisation as its default name); schema and table; tag, tag-only and key columns | none: follows its table | the database, credentials, held rows | O(1) |
+| `DBTableSource` (generic connector) | connector configuration; table name; tag, tag-only and key columns | none: follows its table | the database, held rows | O(1) |
+| `SpiralDBTableSource` | project, dataset, table name, table id, overrides; `tags_as_data`; tag, tag-only and key columns; `max_rows`; condition and limit (3.2) | the given `asof` (`None` when not given: it follows its table, and the version it loaded at build is not compared) | rows | O(1) |
+| `PollingSource` | nothing: two distinct objects are never equivalent (decision Q3) | none | nothing is polled; the cursor is not used | O(1) |
 
-A snapshot marker is part of the read: two readers of one place built before and after
-it changed hold different rows, so they are not equivalent. The remedy in the error is
-to build the source once. At run start the check runs after the sources are checked for
-new data (ITL-1102), so two readers that both took in the change pass.
-
-The database table sources (`SQLiteTableSource`, `PostgreSQLTableSource`,
-`DBTableSource`) have no cheap marker: they hold the rows they read at build, and
-`check_for_new_data` reads the table again to compare. Their marker is those held rows,
-compared as in-memory rows are (3.4), with nothing read from the database. The
-comparison runs only when two such objects collide, once per object.
+Two followers of one place can hold different rows for a while (one built before the
+place changed, one after). They are accepted, as the "briefly" cases of section 4
+(decision Q4): a run checks its sources for new data first (ITL-1102), so within a run
+both take in the same state.
 
 `PollingSource` implements its own `equivalence_difference`: `None` for itself, and for
-any other object "two PollingSource objects poll separately and keep their own cursors".
-Two objects poll separately, keep their own cursors and delivered rows, and that state
-cannot be compared without polling. This is the kind's own rule, not a framework case.
+any other object "two PollingSource objects poll separately". Its cursor is not
+consulted. This is the kind's own rule, not a framework case.
 
 No connection string, password or credential ever appears in an error text. A difference
 in connection settings is reported as "the connection differs".
@@ -231,28 +243,31 @@ shown or put into a name. The hash-site inventory gets a new class for it (decis
 section 9).
 
 **`Constant`** (PR 753, being reworked). A `Constant` is always named,
-`Constant(name, **values)`, its source id is `constant_v1:<name>`, and its record id is
-built from its values. Two `Constant` objects with one name are equivalent when their
-values are equal under the float rule (3.1): `-0.0` and `0.0`, NaN and NaN, and equal
-infinities. Different values under one name are refused, "whose values differ".
-Interning makes equal values one object in the common case, so the check usually stops
-at `a is b`; correctness does not depend on interning.
+`Constant(name, **values)`, and its source id is `constant_v1:<name>`. Its record id is
+an opaque identifier string, like every record id: it is never treated as a hash of
+anything, whatever it is derived from. There is no interning. Until this issue lands,
+two separately built `Constant` objects with one name in one job are refused by the
+one-object rule (build it once and reuse the object). Under this issue a `Constant`
+compares by name and values: two objects with one name are equivalent when their values
+are equal under Orcapod's float rule (3.1): `-0.0` equals `0.0`, NaN equals NaN, and
+equal infinities are equal. Different values under one name are refused, "whose values
+differ".
 
 ### 3.5 Wrappers
 
-| Wrapper | Rule | Snapshot marker |
+| Wrapper | Rule | Pinned version |
 |---|---|---|
-| `CachedSource` vs `CachedSource` | Equivalent when the wrapped sources are equivalent (recursively) **and** the cache database is the same (same object, or equal database configuration) **and** the resolved cache table path is the same (`cache_path`, `cache_path_prefix`, `cache_path_given`). | the wrapped source's (recursively); both read one cache table |
+| `CachedSource` vs `CachedSource` | Equivalent when the wrapped sources are equivalent (recursively) **and** the cache database is the same (same object, or equal database configuration) **and** the resolved cache table path is the same (`cache_path`, `cache_path_prefix`, `cache_path_given`). | none of its own: follows its cache table; the wrapped source's settings (a pinned version included) through the recursion |
 | `CachedSource` vs a plain source (its own or any other) | Never equivalent. A cache can present rows its source no longer has, and lack rows the source has gained. | none |
 | `SourceProxy`, bound | Compares its delegate in its place, on either side of the pair. | the delegate's |
 | `SourceProxy`, unbound | Equivalent to nothing but itself. It has no rows; the error says to bind it. | none |
-| `DerivedSource` over a job node (`node.as_source()`, `stored_source()`) | Same origin (the same node object, or the same stored scope: job path, node content hash, database location), same `record_id_columns`, same given source name. | the origin's modified time it last read (`_origin_seen`) |
-| `DerivedSource(tags_as_data=...)` over a source | Origins equivalent (recursively), same sorted mapping, same `record_id_columns`, same given source name. | the origin's (recursively) and `_origin_seen` |
+| `DerivedSource` over a job node (`node.as_source()`, `stored_source()`) | Same origin (the same node object, or the same stored scope: job path, node content hash, database location), same `record_id_columns`, same given source name. | none: follows the node's stored results; the origin time it last read (`_origin_seen`) is not compared |
+| `DerivedSource(tags_as_data=...)` over a source | Origins equivalent (recursively), same sorted mapping, same `record_id_columns`, same given source name. | the origin's, through the recursion; `_origin_seen` is not compared |
 | A restricted source (`where()`, `limit`) | The unrestricted rules, plus condition and limit (3.2). Two `where()` calls with equal conditions give equivalent objects. | the unrestricted kind's |
 | `Constant` | 3.4. | none: it cannot drift |
 
-The in-memory kinds and `Constant` cannot drift (their rows are fixed at build), so they
-have no marker beyond the rows themselves.
+The in-memory kinds and `Constant` cannot drift (their rows are fixed at build): they
+compare their rows or values (3.4) and have no pinned version.
 
 ## 4. The ITL-1553 wrapper cases
 
@@ -263,14 +278,15 @@ have no marker beyond the rows themselves.
 | Two `CachedSource` over one source, different databases or paths | Refused | Yes: two tables | Error names "cache database" or "cache path". |
 | Cache over cache, vs the inner cache | Refused | Yes, as for a cache and its source | |
 | Two identical cache-over-cache stacks | Accepted | As for two caches | Recursive rule. |
-| Two `node.as_source()` on one node | Accepted | Briefly: two snapshots. Each re-reads when the node's modified time moves (the wrapper rule in CLAUDE.md). | The job reads through the first object. |
+| Two `node.as_source()` (or `stored_source()`) on one node | Accepted | Briefly: two snapshots. Each re-reads when the node's modified time moves (the wrapper rule in CLAUDE.md). | The job reads through the first object. |
 | Two `DerivedSource` with equal arguments | Accepted (job node: as above; `tags_as_data`: origins equivalent) | As above | |
 | A source and a `SourceProxy` restored for it, proxy bound to it or to an equivalent source | Accepted | No: the proxy reads through its delegate | |
 | A source and an unbound `SourceProxy` | Refused | The proxy has no rows | Error: bind the proxy. |
 | A cache and a proxy restored for the cache | As for two caches, through the delegate | | |
 
 The "briefly" cases are accepted (decision Q4): both objects read the same place and
-catch up at the same signal. A run checks its sources first (ITL-1102), so within a run
+catch up at the same signal. The same holds for two followers of one place (3.3): two
+CSV, Delta or database table sources of one place, or a SpiralDB table without `asof`. A run checks its sources first (ITL-1102), so within a run
 they agree. A `head()` between runs may show the older snapshot of one of them. The
 `CachedSource` freshness check guarantees nothing for two caches sharing one table
 (ITL-1143); that limit is unchanged here.
@@ -334,11 +350,12 @@ never reach it. A direct source and a compiled slot over an equivalent source st
 would. This issue keeps that refusal and changes its message to name the slot model
 (ITL-1559) only.
 
-### 5.8 Constant interning and the global registry
+### 5.8 Constants and the global registry
 
-Interning stays: it makes the common case `a is b`. Correctness no longer depends on
-it. Two `Constant` objects with different values under one name stay refused, now with
-"whose values differ". `SourceRegistry.register` keeps its identity test and warning:
+There is no `Constant` interning (PR 753). Until this issue lands, two separately built
+`Constant` objects with one name in one job are refused by the one-object rule. Under
+this issue they are accepted when their values are equal under the float rule, and
+refused with "whose values differ" otherwise. `SourceRegistry.register` keeps its identity test and warning:
 nothing in the library reads it.
 
 ## 6. Where the check runs, and the error
@@ -373,11 +390,10 @@ Error text (one sentence per part, both objects named, what differs, the remedy)
 > object, or give each its own source_id.
 
 Other differences read, for example: "whose rows differ", "whose values differ",
-"whose snapshot differs (the file changed after the first was built)", "whose condition
+"whose pinned version differs (asof 1700000000000000 and 1700000500000000)", "whose condition
 differs (unit == 'a' and unit == 'b')", "a CachedSource and the source it caches (a
 cache is not equivalent to its source)", "an unbound SourceProxy (bind it first)",
-"two PollingSource objects poll separately and keep their own cursors", "whose
-connection differs". Values are shortened; a connection is never printed.
+"two PollingSource objects poll separately", "whose connection differs". Values are shortened; a connection is never printed.
 
 ## 7. Test plan
 
@@ -402,18 +418,22 @@ Per kind:
   holding `-0.0` against one holding `0.0` refused: the float rule does not reach inside
   a library value); a SpiralDB entry column compared without fetching; the row hash
   computed at most once per object and not at all for two default ids (counted).
-- `Constant`: one name, equal values accepted; `-0.0` against `0.0`, NaN against NaN and
-  equal infinities accepted; different values refused.
-- Readers: equal settings and marker accepted with no row read (the reader is patched to
-  fail if called after build); each setting changed alone is refused; a CSV given as two
-  relative paths from two working directories is refused; each marker (CSV file state,
-  Delta version, SpiralDB pinned version) changed between two builds is refused, and the
-  same pair passes at run start once both took in the change; two database table
-  sources built before and after a row change are refused without reading the database
-  at the check; a PostgreSQL difference never prints the connection.
+- `Constant`: one name, equal values accepted (two separately built objects, no
+  interning); `-0.0` against `0.0`, NaN against NaN and equal infinities accepted;
+  different values refused.
+- Readers: equal settings accepted with no row read and no file state read (the reader
+  and the file-state helper are patched to fail if called after build); each setting
+  changed alone is refused; a CSV given as two relative paths from two working
+  directories is refused.
+- Followers give the same answer whenever asked: a CSV file, a Delta table and a SQLite
+  table changed between two builds of one place are accepted at capture, at bind and at
+  run start alike, without reading the place for the check, and the run reads one state.
+- Pinned versions: two SpiralDB sources with different `asof` refused; one with `asof`
+  and one without refused; two without `asof` built before and after a write accepted.
 - `PollingSource`: one object accepted; two objects with equal settings refused, with the
-  kind's own message, and nothing polled.
-- Wrappers: every case of section 4, both orders; `DerivedSource` markers.
+  kind's own message; nothing polled and the cursor not read.
+- Wrappers: every case of section 4, both orders; two caches or two `as_source()` built
+  before and after the origin changed accepted, with `_origin_seen` not compared.
 - Restrictions: equal `where()` conditions accepted, different refused; limits.
 - Drift guard: every `to_config()` key of every kind is in its record or its exclusion
   list.
@@ -433,13 +453,15 @@ Developer, 2026-12-10.
 |---|---|---|---|
 | Q1 | (A) `__eq__` or (B) a named comparison? | (B), a named comparison. | `SourceProtocol.equivalence_difference`, through `source_consistency.source_difference` (section 2). `__eq__` and `__hash__` stay as they are. A follow-up audit of every equality and equivalence use is [ITL-2230](https://linear.app/metamorphic/issue/ITL-2230). |
 | Q2 | In-memory rows with key columns: compare in key order, or as given? | Key order. | A source with key columns hashes its rows in key order for the comparison; positional ids keep the order (3.4). |
-| Q3 | `PollingSource`: accept two objects on equal settings? | No framework special case. `PollingSource` implements its own equivalence as "not equivalent" for two distinct objects. | The method is each kind's own; `source_difference` holds no per-kind rule (section 2, 3.3). |
-| Q4 | Two objects that read one place but hold different snapshots for a while (two caches, two `as_source()`): accept? | Accepted. | Within a run they agree; a `head()` between runs may differ (section 4). |
+| Q3 | `PollingSource`: accept two objects on equal settings? | No. The cursor is not used; two distinct objects are not equivalent. No framework special case: `PollingSource` implements this as its own equivalence. | The method is each kind's own; `source_difference` holds no per-kind rule (section 2, 3.3). |
+| Q4 | Two objects that read one place but hold different snapshots for a while (two caches, two `as_source()`): accept? | Accepted. | The same holds for two followers of one place (CSV, Delta, database tables, SpiralDB without `asof`; 3.3). Within a run they agree; a `head()` between runs may differ (section 4). |
 | Q5 | Should an equivalent object count as the original in `_require_original_bindings`? | Keep identity. | Unchanged in this issue; re-evaluation is [ITL-2231](https://linear.app/metamorphic/issue/ITL-2231) (5.1). |
 | Q6 | Which hash-site inventory class for the in-memory row digest? | A comparison-only digest enters no record; the class "comparison only" is fine. | The digest is the ordinary `arrow_v1` table hash (decision FLOAT); its new call site is listed under the new class "comparison only" (section 9, step 6). |
-| Q7 | Snapshot markers: compare them, or only the location? | Every source that can drift compares a snapshot marker. | The marker per kind is listed in 3.3 and 3.5: CSV file state, Delta version, SpiralDB pinned version, database tables' held rows, `DerivedSource`'s origin time, the wrapped source's for a cache; `PollingSource`'s cursor is why two objects are never equivalent. |
+| Q7 | Snapshot markers: compare them, or only the location? | A snapshot marker counts only for a source pinned to a version (Delta or SpiralDB at a fixed version or `asof`). Sources that follow their place (CSV, latest-state database tables, caches, `as_source()` / `stored_source()`) compare location and settings only, so the answer never depends on when it is asked (capture or run start). | No row reads and no file-state reads for the comparison. Today the one pinned kind is a SpiralDB table with `asof`; Delta has no version argument (3.3, 3.5). Followers of one place that hold different rows for a while are accepted as in Q4. |
 | Q8 | Timing relative to 0.4.0 | Implementation follows approval of this spec. The aim is before 0.4.0, not a hard limit. | Nothing here moves a hash or a stored format, and it only accepts more than today, so it can also land after 0.4.0 without a migration. |
-| FLOAT | Strict bit-for-bit rows (the first draft's 3.3)? | Overridden. What counts as equivalent is each source's own implementation, but wherever values are compared as presented to Orcapod, `0.0 == -0.0` and NaN == NaN. | In-memory rows are compared with the ordinary `arrow_v1` table hash (or an equivalent compare); there is no strict digest (3.1, 3.4). `Constant` (PR 753) accepts `-0.0`, NaN and infinities by equivalence, with the shared float rule moved out of `Condition`. |
+| Q9 | `Constant` (PR 753, reworked) | No interning. Until this issue lands, two separately built `Constant` objects with one name in one job are refused (build once, reuse). Under this issue a `Constant` compares by name and values under Orcapod's float rule. | `-0.0` equals `0.0` and NaN equals NaN in a `Constant`'s values (3.4, 5.8). |
+| Q10 | Record ids | A record id is an opaque identifier string, never treated as a hash of anything, whatever it is derived from (wording in CLAUDE.md, PR 753). | No comparison reads meaning into a record id, and no sentence of this spec calls one a hash (3.4). |
+| FLOAT | Strict bit-for-bit rows (the first draft's 3.3)? | Overridden. What counts as equivalent is each source's own implementation, but wherever values are compared as presented to Orcapod, `0.0 == -0.0` and NaN == NaN. | In-memory rows are compared with the ordinary `arrow_v1` table hash (or an equivalent compare); there is no strict digest (3.1, 3.4). `Constant` (PR 753) compares its values with the shared float rule moved out of `Condition` (Q9). |
 
 ## 9. Implementation plan
 
@@ -460,11 +482,13 @@ fragment check and the design-issues check.
    `hashing/starfix_digest.py`); `DictSource`, `ListSource` and `DataFrameSource`
    delegate to their internal `ArrowTableSource` and add their own settings
    (`ListSource`'s name). `Constant` compares name and values under the float rule.
-4. **Readers.** `CSVSource`, `DeltaTableSource`, `SpiralDBTableSource` compare their
-   record and marker (3.3); `DBTableSource` (and its SQLite and PostgreSQL subclasses)
-   compare their record and their held rows with the step 3 row comparison;
-   `PollingSource` returns `None` only for itself.
-5. **Wrappers.** `CachedSource`, `SourceProxy` and `DerivedSource` implement 3.5; a
+4. **Readers.** `CSVSource`, `DeltaTableSource`, `DBTableSource` (and its SQLite and
+   PostgreSQL subclasses) compare location and read settings only (3.3), with no row,
+   file-state or version read; `SpiralDBTableSource` adds its given `asof` (the one
+   pinned version today), never the version it loaded; `PollingSource` returns `None`
+   only for itself and never reads its cursor.
+5. **Wrappers.** `CachedSource`, `SourceProxy` and `DerivedSource` implement 3.5
+   (location and settings, never `_origin_seen`); a
    plain kind's method returns "a cache is not equivalent to its source" or delegates
    through a bound proxy, so both orders agree.
 6. **The rule.** Replace `first is not source` in `require_consistent_sources` with the
@@ -487,10 +511,11 @@ fragment check and the design-issues check.
      must be equivalent (ITL-1553): `SourceProtocol.equivalence_difference`, through
      `source_consistency.source_difference`; each kind defines its own. Values are
      compared under the float rule (0.0 equals -0.0, NaN equals NaN): in-memory sources
-     by the `arrow_v1` hash of their rows (key order with key columns), readers by
-     location, read settings and snapshot marker without reading rows, wrappers by what
-     they wrap. A cache is never equivalent to its source; two `PollingSource` objects
-     never are. Non-equivalent objects raise `InconsistentSourceError` naming both kinds
+     by the `arrow_v1` hash of their rows (key order with key columns), a `Constant` by
+     name and values, readers by location and read settings without reading rows or file
+     state (a pinned version, such as a SpiralDB `asof`, is a setting; a follower's
+     loaded state never counts), wrappers by what they wrap. A cache is never equivalent
+     to its source; two `PollingSource` objects never are. Non-equivalent objects raise `InconsistentSourceError` naming both kinds
      and what differs."
    - "Call where() once and reuse the resulting object. A source object conflict raises
      InconsistentSourceError before the separate restriction check" becomes: "Two
