@@ -262,9 +262,39 @@ def test_repository_publication_refuses_a_missing_or_invalid_version() -> None:
         _ = repository.publication(())
 
 
+def _with_unconvertible_publication_time(rows: pa.Table) -> pa.Table:
+    """Replace the publication time with an Arrow value outside Python's range."""
+    index = rows.column_names.index("published_at")
+    unreadable = pa.array([2**63 - 1] * rows.num_rows, pa.timestamp("s"))
+    return rows.set_column(index, rows.field(index).name, unreadable)
+
+
+def test_a_pinned_template_import_survives_unconvertible_publication_metadata() -> None:
+    repository_database = InMemoryArrowDatabase()
+    repository = PipelineRepository(repository_database)
+    template = _job(InMemoryArrowDatabase(), 1)
+    first = repository.publish(template, name=NAME)
+    second = repository.publish(_job(InMemoryArrowDatabase(), 2), name=NAME)
+    assert second.version > first.version
+    read = repository_database.get_record_by_id
+
+    def with_unconvertible_time(path: Any, record_id: str, **kwargs: Any) -> Any:
+        rows = read(path, record_id, **kwargs)
+        return None if rows is None else _with_unconvertible_publication_time(rows)
+
+    destination = PipelineJob(name="destination", database=InMemoryArrowDatabase())
+    with patch.object(repository_database, "get_record_by_id", with_unconvertible_time):
+        imported = destination.add_from_template(repository, NAME, ver=first.version)
+
+    assert imported == {label: label for label in template.nodes}
+    assert set(destination.nodes) == set(template.nodes)
+    assert destination.publication is None
+
+
+@pytest.mark.parametrize("unconvertible_time", [False, True])
 @pytest.mark.parametrize("read_only", [False, True])
 def test_a_publication_whose_record_cannot_be_read_still_loads(
-    read_only: bool, caplog: pytest.LogCaptureFixture
+    read_only: bool, unconvertible_time: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A publication whose record (here its time) cannot be decoded still loads
     from its readable saved job, with ``publication`` unset and a logged warning,
@@ -281,6 +311,8 @@ def test_a_publication_whose_record_cannot_be_read_still_loads(
         rows = read(path, record_id, **kwargs)
         if rows is None or "published_at" not in rows.column_names:
             return rows
+        if unconvertible_time:
+            return _with_unconvertible_publication_time(rows)
         index = rows.column_names.index("published_at")
         unreadable = pa.array(["not a time"] * rows.num_rows, pa.large_string())
         return rows.set_column(index, rows.field(index).name, unreadable)

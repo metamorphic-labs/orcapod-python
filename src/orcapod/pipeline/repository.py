@@ -313,15 +313,15 @@ def _publication_from_row(
 
 
 # What decoding a stored publication row (its saved job included) can raise.
-_DECODE_ERRORS = (ValueError, KeyError, TypeError, AttributeError)
+_DECODE_ERRORS = (ValueError, KeyError, TypeError, AttributeError, OverflowError)
 
 
 def _decoded_publication(
-    name: tuple[str, ...], version: int, row: dict[str, object]
+    name: tuple[str, ...], version: int, row: pa.Table
 ) -> PipelinePublication:
     """Decode one stored publication row, naming the publication when it cannot."""
     try:
-        return _publication_from_row(row)
+        return _publication_from_row(row.to_pylist()[0])
     except _DECODE_ERRORS as exc:
         raise _unreadable_publication(name, version) from exc
 
@@ -777,7 +777,7 @@ class PipelineRepository:
         name, ver, row = self._publication_row(name, ver)
         try:
             job = PipelineJob._load_saved_job(
-                StringIO(cast(str, row[_SAVED_JOB])),
+                StringIO(cast(str, row[_SAVED_JOB][0].as_py())),
                 database=database,
                 result_database=result_database,
                 read_only=read_only,
@@ -790,8 +790,8 @@ class PipelineRepository:
         # that cannot be decoded leaves ``publication`` unset, never refuses an
         # otherwise readable job (CodeRabbit on PR 766).
         try:
-            publication = _publication_from_row(row)
-        except _DECODE_ERRORS:
+            publication = _decoded_publication(name, ver, row)
+        except RuntimeError:
             logger.warning(
                 "Pipeline %r at version %s is loaded without its publication "
                 "record, which cannot be read.",
@@ -830,12 +830,12 @@ class PipelineRepository:
     ) -> tuple[tuple[str, ...], int, str]:
         """Return the name, version, and saved job text of a publication."""
         name, ver, row = self._publication_row(name, ver)
-        return name, ver, cast(str, row[_SAVED_JOB])
+        return name, ver, cast(str, row[_SAVED_JOB][0].as_py())
 
     def _publication_row(
         self, name: str | tuple[str, ...], ver: int | None
-    ) -> tuple[tuple[str, ...], int, dict[str, object]]:
-        """Return the name, version, and stored row (saved job included) of a publication."""
+    ) -> tuple[tuple[str, ...], int, pa.Table]:
+        """Return the name, version, and stored Arrow row of a publication."""
         name = _name_tuple(name)
         if ver is None:
             latest = self._latest(name)
@@ -850,4 +850,4 @@ class PipelineRepository:
         rows = self._publication_rows(name, ver)
         if rows is None or not rows.num_rows:
             raise KeyError(f"Pipeline {name!r} has no publication at version {ver}.")
-        return name, ver, rows.slice(0, 1).to_pylist()[0]
+        return name, ver, rows.slice(0, 1)
