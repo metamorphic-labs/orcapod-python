@@ -800,7 +800,10 @@ class PollingConfig:
             option a sync read also polls and fetches until a poll finds no new
             rows (a positive ``duration`` caps it), so sync and async reads give
             the same rows, and a backend with no rows gives zero rows of the
-            declared schema; without it a sync read polls once (ITL-2253).
+            declared schema; without it a sync read polls once (ITL-2253). On
+            both paths ``duration`` decides only whether another poll starts: a
+            ``poll()`` or ``fetch()`` already running is not interrupted, so a
+            hard deadline needs a timeout in the backend itself.
     """
 
     interval: float = 1.0

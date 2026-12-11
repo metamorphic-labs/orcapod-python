@@ -1911,7 +1911,10 @@ new rows (`poll()` returns `False`, or `fetch()` returns no rows), after passing
 row fetched. A sync read of such a source (the start-of-run check, `job.run()`,
 `node.run()`, `as_table()`) also polls and fetches until a poll finds no new rows, so
 the sync and the async run give the same rows; a positive `duration` caps that sync
-read in wall-clock seconds too. An empty fetch, in any form (`{}`, columns of empty
+read in wall-clock seconds too, counted from before its first poll. On both paths
+`duration` decides only whether another poll starts: a `poll()` or `fetch()` already
+running is not interrupted, so a hard deadline needs a timeout in the backend itself.
+An empty fetch, in any form (`{}`, columns of empty
 lists, an empty Arrow table), is no new rows. A backend with no rows at all gives zero
 rows of its declared schema on both paths (without the option, a sync read of a source
 that has fetched no rows raises `ValueError`). `duration` and the error and overrun

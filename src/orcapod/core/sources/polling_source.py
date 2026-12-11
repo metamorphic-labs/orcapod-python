@@ -124,8 +124,10 @@ async def _close_completely(close: Callable[[], Awaitable[None]]) -> None:
     """Await ``close()`` to its end, even when the caller is cancelled meanwhile.
 
     A cancellation that arrives while the backend closes does not interrupt the close
-    (its cleanup finishes); it is raised once the close has ended. An exception the
-    close raises propagates.
+    (its cleanup finishes); it is raised once the close has ended, also when the close
+    ended before the cancelled caller resumed, and also when the close then raised
+    (that exception is logged). Without a cancellation an exception the close raises
+    propagates.
 
     Args:
         close: The backend's ``close`` method.
@@ -136,9 +138,9 @@ async def _close_completely(close: Callable[[], Awaitable[None]]) -> None:
         try:
             await asyncio.shield(task)
         except asyncio.CancelledError:
-            if task.done():
-                break
             interrupted = True
+        except Exception:  # noqa: BLE001 - the task holds it; raised or logged below
+            break
     if interrupted:
         if not task.cancelled() and task.exception() is not None:
             logger.error("PollingSource: impl.close() raised: %s", task.exception())
@@ -883,16 +885,18 @@ class PollingSource(RootSource, Generic[T]):
         Without ``stop_when_idle`` one poll (``_sync_poll_once``). With it the poll and
         fetch repeat until a poll finds no new rows, as the async loop does, so a sync
         read takes in the rows an async run gives (ITL-2253); ``duration`` (when
-        positive) caps the repetition in wall-clock seconds, as it caps the async loop.
+        positive) caps the repetition in wall-clock seconds, counted from before the
+        first poll, as it caps the async loop: no poll starts after it elapses, but a
+        poll or fetch already started is not interrupted.
 
         Returns:
             Whether a batch with at least one row was committed.
         """
+        started = time.monotonic()
         found = self._sync_poll_once()
         cfg = self._polling_config
         if not cfg.stop_when_idle:
             return found
-        started = time.monotonic()
         any_found = found
         while found:
             if cfg.duration > 0 and time.monotonic() - started >= cfg.duration:

@@ -15,7 +15,7 @@ import pyarrow as pa
 import pytest
 
 from orcapod import function_pod
-from orcapod.core.sources.polling_source import PollingSource
+from orcapod.core.sources.polling_source import PollingSource, _close_completely
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.pipeline.job import PipelineJob
 from orcapod.types import Cursor, PollingConfig, Schema
@@ -497,3 +497,87 @@ async def test_a_cancellation_during_close_lets_the_close_finish(
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(consumer, timeout=TIMEOUT)
     assert backend.closes_finished == 1
+
+
+class _SlowFirstFetch(_NeverIdle):
+    """Never idle; its first fetch takes longer than the ``duration`` of the read."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fetches = 0
+
+    async def fetch(
+        self, cursor: Cursor[int] | None = None
+    ) -> tuple[Cursor[int], dict[str, list[Any]]]:
+        self.fetches += 1
+        if cursor is None:
+            await asyncio.sleep(0.3)
+        return await super().fetch(cursor)
+
+
+def test_the_sync_duration_counts_the_first_poll() -> None:
+    """CodeRabbit (PR 765, line 895): the sync ``duration`` clock starts before the first poll.
+
+    A first fetch that outlasts ``duration`` used to be followed by another poll and fetch,
+    because the clock started after it returned.
+    """
+    backend = _SlowFirstFetch()
+    source = _source(
+        backend, ("site", "event"), stop_when_idle=True, interval=0.01, duration=0.1
+    )
+
+    assert source.as_table().num_rows == 1
+    assert backend.fetches == 1
+    assert backend.polls == 0
+
+
+@pytest.mark.asyncio
+async def test_a_cancellation_is_raised_when_the_close_ends_before_the_caller_resumes() -> (
+    None
+):
+    """CodeRabbit (PR 765, line 141): a cancellation is never lost to a close that just ended."""
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def close() -> None:
+        started.set()
+        await release.wait()
+
+    caller = asyncio.ensure_future(_close_completely(close))
+    await asyncio.wait_for(started.wait(), timeout=TIMEOUT)
+    # The close ends in the loop step before the cancelled caller resumes.
+    release.set()
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(caller, timeout=TIMEOUT)
+
+
+@pytest.mark.asyncio
+async def test_a_cancellation_is_raised_when_the_close_then_fails() -> None:
+    """CodeRabbit (PR 765, line 137): a close that raises after a cancellation keeps it."""
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def close() -> None:
+        started.set()
+        await release.wait()
+        raise RuntimeError("close failed")
+
+    caller = asyncio.ensure_future(_close_completely(close))
+    await asyncio.wait_for(started.wait(), timeout=TIMEOUT)
+    caller.cancel()
+    await asyncio.sleep(0.01)
+    assert not caller.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(caller, timeout=TIMEOUT)
+
+
+@pytest.mark.asyncio
+async def test_a_close_failure_without_a_cancellation_propagates() -> None:
+    async def close() -> None:
+        await asyncio.sleep(0)
+        raise RuntimeError("close failed")
+
+    with pytest.raises(RuntimeError, match="close failed"):
+        await asyncio.wait_for(_close_completely(close), timeout=TIMEOUT)
