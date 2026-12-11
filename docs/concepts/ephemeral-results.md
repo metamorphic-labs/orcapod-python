@@ -106,8 +106,13 @@ computes the rest. After a full run on database A, a full run on database B and 
 back to A, a load-only run serves A's results: the newest record whose result A holds,
 although a newer record names a result only B holds; a full run back on A finds them too
 and computes nothing. Every change of database counts as a change, so a source over the node
-(`node.as_source()`) reads again at its next check, however often the node switches. If a switch is interrupted part way, the
-job refuses every operation, as after any interrupted change to a job: build it again.
+(`node.as_source()`) reads again at its next check, however often the node switches.
+
+If a switch is interrupted part way, as after any interrupted change to a job, the job
+refuses runs, data reads and changes. Inspection still works: `job.diagram()` draws the
+pipeline, and `job.is_runnable(label)` returns `False` for every step. Build the job again,
+or load it afresh with `PipelineJob.load`, before using it; what the job's databases store
+is unaffected.
 
 What an ephemeral step still writes to the job's database:
 

@@ -158,7 +158,7 @@ def test_a_prebuilt_stream_over_a_slot_of_a_marked_job_refuses() -> None:
         CALLS.clear()
 
         def bind(job: PipelineJob = job) -> None:
-            job.bind(sources=_new_sources("input-first"))
+            job.bind(sources=_new_sources())
 
         if not _stopped(bind, BIND_LINES, line):
             break

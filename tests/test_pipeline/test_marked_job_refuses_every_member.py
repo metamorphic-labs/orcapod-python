@@ -40,7 +40,7 @@ import pytest
 from typing_extensions import override
 
 import orcapod.pipeline.loaded_side_effects  # noqa: F401  # registers LoadedSideEffectJobNode for the class walk
-from orcapod import PipelineJob
+from orcapod import PipelineJob, function_pod
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.marked_job_refusal import (
     JOB_NODE_INSPECTION,
@@ -51,7 +51,7 @@ from orcapod.core.nodes.source_node import SourceJobNode
 from orcapod.core.nodes.staleness import RunHoldingNode
 from orcapod.core.operators import SelectDataColumns
 from orcapod.databases import InMemoryArrowDatabase
-from orcapod.errors import UnboundSourceError
+from orcapod.errors import RowFailuresWarning, UnboundSourceError
 from orcapod.pipeline.job import PIPELINE_JOB_INSPECTION
 from orcapod.side_effects import SideEffectJobNode, SideEffectPod, tap_pod
 from orcapod.sources import CSVSource, PollingSource
@@ -582,7 +582,7 @@ def test_another_thread_is_refused_while_an_operation_is_in_progress() -> None:
     reads the slot it changes.
     """
     job = _compiled_job(InMemoryArrowDatabase())
-    replacement = _new_sources("input-first")["input"]
+    replacement = _new_sources()["input"]
     slot = job.nodes["input"]
     assert isinstance(slot, SourceJobNode)
     prebuilt = counted_total.pod(slot)
@@ -1002,31 +1002,67 @@ def _record_frames_taken(event: str, args: tuple[Any, ...]) -> None:
         _frames_taken.append(args[0])
 
 
+@function_pod(output_keys="total")
+def _total_failing_on_two(x: int, y: int) -> int:
+    """Add the inputs; fail the row where ``x`` is 2."""
+    if x == 2:
+        raise ValueError("a failing row")
+    return x + y
+
+
+def _job_with_a_failing_row() -> PipelineJob:
+    """A job whose one function node fails one of its three rows.
+
+    A run that fails a row warns at its caller's line, and so takes that frame.
+    """
+    import pyarrow as pa
+
+    from orcapod.core.sources import ArrowTableSource
+
+    schema = pa.schema(
+        [
+            pa.field("k", pa.large_string(), nullable=False),
+            pa.field("x", pa.int64(), nullable=False),
+            pa.field("y", pa.int64(), nullable=False),
+        ]
+    )
+    source = ArrowTableSource(
+        pa.table({"k": ["a", "b", "c"], "x": [1, 2, 3], "y": [4, 5, 6]}, schema=schema),
+        tag_columns=["k"],
+        tag_only_columns=True,
+        source_id="input",
+    )
+    job = PipelineJob("job", InMemoryArrowDatabase())
+    with job:
+        _total_failing_on_two.pod(source, label="total")
+    return job
+
+
 def test_runs_take_only_their_callers_frame() -> None:
-    """A run asks ``sys._getframe`` for its caller's frame only.
+    """A run asks ``sys._getframe`` for its caller's frame only, and once.
 
     Review of cbb61d4, finding 7: attribution past the guard wrapper took an
     intermediate frame first (``_warn_run_completion``), an extra audit event a
     hook could deny. With no wrapper, each run takes its caller's frame once.
+    Review of #756: the test's own ``sys._getframe`` was recorded too, so it
+    passed with runs that took no frame. ``here`` is now taken before recording
+    starts, each run is recorded on its own, and each run fails a row, so it
+    warns at its caller's line and must take exactly that frame.
     """
     global _frames_taken
-    job = _job_of_every_kind(InMemoryArrowDatabase())
+    job = _job_with_a_failing_row()
+    here = sys._getframe()  # pyright: ignore[reportPrivateUsage]  # the caller a run takes
     # An audit hook is permanent; this one records only while the list is set.
     sys.addaudithook(_record_frames_taken)
-    _frames_taken = taken = []
-    try:
-        here = sys._getframe()  # pyright: ignore[reportPrivateUsage]  # the caller a run takes
-        job.run()
-        job.nodes["total"].run()
-    finally:
-        _frames_taken = None
-    library = str(Path(inspect.getfile(PipelineJob)).parents[1])
-    assert here in taken
-    assert [
-        frame.f_code.co_qualname
-        for frame in taken
-        if frame.f_code.co_filename.startswith(library)
-    ] == []
+    node = job.nodes["total"]
+    for run in (job.run, node.run):
+        _frames_taken = taken = []
+        try:
+            with pytest.warns(RowFailuresWarning):
+                run()
+        finally:
+            _frames_taken = None
+        assert taken == [here], run
 
 
 def _rows_source(rows: int) -> Any:

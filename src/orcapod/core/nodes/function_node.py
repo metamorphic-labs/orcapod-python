@@ -2309,47 +2309,60 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             self.require_storable_tables(pipeline_database, result_database)
         if ephemeral_database is not None:
             self.require_storable_results(ephemeral_database)
-        self._attach_databases(pipeline_database, result_database)
-        if ephemeral_database is not None:
-            self.set_ephemeral_database(ephemeral_database)
+        # A node a job owns changes its job: the job is marked first and unmarked
+        # only when the whole installation (the ephemeral database included) ends
+        # normally, so an interruption at any later line leaves the job refusing
+        # every use (ITL-2210). A node no job owns has no job to mark: its
+        # installation is atomic instead, every new value stored by one call,
+        # so an interruption leaves the previous databases or the new
+        # ones, never a writer of one beside a pipeline database of another.
+        job = self._pipeline_job() if self._pipeline_job is not None else None
+        mark_interrupted = getattr(job, "_mark_interrupted", None)
+        with (
+            mark_interrupted("attaching databases to a node")
+            if mark_interrupted is not None
+            else contextlib.nullcontext()
+        ):
+            self._attach_databases(
+                pipeline_database, result_database, ephemeral_database
+            )
 
     def _attach_databases(
         self,
         pipeline_database: ArrowDatabaseProtocol | None,
         result_database: ArrowDatabaseProtocol | None,
+        ephemeral_database: ArrowDatabaseProtocol | None = None,
     ) -> None:
-        """Install the validated pipeline and result databases."""
+        """Install the validated databases, every new value in one call.
+
+        Everything is built first; the writers and the database references are
+        then stored by one dictionary update, so a stop at any line leaves either
+        the previous set or the new one (ITL-2210).
+        """
         from orcapod.pipeline.serialization import LoadStatus
 
-        # Another database has its own tables of other generations to account for.
-        self._stale_tables_checked = False
-        self._current_tables_checked = False
-        self._pipeline_preflight_checked = False
-        self._token_column_types = None
-        self._unlisted_store_reported = False
-        self._skipped_rows_reported = False
-        # ... and its own rows to compare with the job file's expected count.
-        self._row_count_checked = False
+        cached_pod: Any = self._cached_function_pod
+        load_status = self._load_status
+        new_pipeline_database = self._pipeline_database
         if pipeline_database is not None:
             if result_database is None:
                 # Default result database is pipeline_database scoped to "_result"
                 # so that results are stored separately from pipeline-level records.
                 result_database = pipeline_database.at("_result")
-
             if self._function_pod is not None:
                 # Normal path: wrap in CachedFunctionPod for compute + cache.
                 # A fall-through pod's results are its plain pod's (ITL-1023).
-                self._cached_function_pod = CachedFunctionPod(
+                cached_pod = CachedFunctionPod(
                     result_pod(self._function_pod),
                     result_database=result_database,
                 )
-                self._load_status = LoadStatus.FULL
+                load_status = LoadStatus.FULL
             else:
                 # Read-only stub path (loaded job without a live function pod).
                 # Use the record path stored from the descriptor so that
                 # get_all_records() / _load_cached_entries() can query the DB.
                 storage = self._discovered_storage
-                self._cached_function_pod = _ResultDatabaseReader(  # pyright: ignore[reportAttributeAccessIssue]  # read-only stubs use only the reader's database and path
+                cached_pod = _ResultDatabaseReader(
                     result_database=result_database,
                     record_path=(
                         self._stored_result_record_path
@@ -2360,13 +2373,48 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 )
                 # With a database attached, the stub can serve the results its saved
                 # run stored, though it still cannot compute.
-                self._load_status = LoadStatus.READ_ONLY
+                load_status = LoadStatus.READ_ONLY
+            new_pipeline_database = pipeline_database
+        ephemeral_pod = self._ephemeral_cached_pod
+        new_ephemeral_database = self.ephemeral_result_database
+        if ephemeral_database is not None:
+            ephemeral_pod = self._ephemeral_writer(ephemeral_database)
+            new_ephemeral_database = ephemeral_database
+        ephemeral_changes = new_ephemeral_database is not self.ephemeral_result_database
 
-            self._pipeline_database = pipeline_database
-
-            # Clear all caches
+        # Another database has its own tables of other generations to account for.
+        self._stale_tables_checked = False
+        self._current_tables_checked = False
+        self._pipeline_preflight_checked = False
+        self._token_column_types = None
+        self._unlisted_store_reported = False
+        self._skipped_rows_reported = False
+        # ... and its own rows to compare with the job file's expected count.
+        self._row_count_checked = False
+        if pipeline_database is not None or ephemeral_changes:
+            # What the node holds was read with the previous databases: it is
+            # dropped before any reference moves, so no stop leaves it beside the
+            # new ones.
             self._node_identity_path_cache = None
             self.clear_cache()
+        if ephemeral_changes:
+            # As in ``_switch_ephemeral_database``: every change of ephemeral
+            # database is a change a source over the node sees (ITL-2184).
+            self._update_modified_time()
+        # One call: the new values are stored by one dictionary update, with no
+        # Python line between two of its stores, so a stop (or a signal) leaves
+        # the previous set or the new one. Assigning them one by one, or by a
+        # tuple assignment over several lines, would let a stop fall between two.
+        vars(self).update(
+            {
+                "_cached_function_pod": cached_pod,
+                "_load_status": load_status,
+                "_pipeline_database": new_pipeline_database,
+                "_ephemeral_cached_pod": ephemeral_pod,
+                "ephemeral_result_database": new_ephemeral_database,
+            }
+        )
+        if pipeline_database is not None:
             self._invalidate_content_hash_cache()
             self._invalidate_pipeline_hash_cache()
 
@@ -2945,14 +2993,24 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         # ephemeral attachment) applies this setter again, so an interruption at
         # any line never leaves the reference naming *database* while the writer
         # still writes to the previous one (ITL-2184).
-        if database is not None and self._function_pod is not None:
-            self._ephemeral_cached_pod = CachedFunctionPod(
-                result_pod(self._function_pod),
-                result_database=database,
-            )
-        else:
-            self._ephemeral_cached_pod = None
+        self._ephemeral_cached_pod = (
+            None if database is None else self._ephemeral_writer(database)
+        )
         self.ephemeral_result_database = database
+
+    def _ephemeral_writer(
+        self, database: "ArrowDatabaseProtocol"
+    ) -> CachedFunctionPod | None:
+        """The pod that writes this node's results to ephemeral *database*.
+
+        Returns:
+            ``None`` for a read-only node, which computes nothing.
+        """
+        if self._function_pod is None:
+            return None
+        return CachedFunctionPod(
+            result_pod(self._function_pod), result_database=database
+        )
 
     def _require_ephemeral_pod(self) -> CachedFunctionPod:
         """Return the pod that computes and stores this ephemeral node's results.

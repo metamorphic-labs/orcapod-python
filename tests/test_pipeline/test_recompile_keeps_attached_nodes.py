@@ -1104,7 +1104,9 @@ PUBLISH_STOPS = {
 }
 
 
-def _job_with_pending_steps(database: InMemoryArrowDatabase | None) -> PipelineJob:
+def _job_with_pending_steps(
+    database: InMemoryArrowDatabase | None, other_name: str = "other"
+) -> PipelineJob:
     """A compiled job over two slots, with steps recorded but not compiled.
 
     The slot ``input`` is bound and feeds ``total``; the pending steps are
@@ -1112,6 +1114,8 @@ def _job_with_pending_steps(database: InMemoryArrowDatabase | None) -> PipelineJ
 
     Args:
         database: The job's database, or ``None`` for a job without one.
+        other_name: The name of the unbound slot (slots are kept in name order,
+            so a name before ``input`` puts that slot first).
 
     Returns:
         The job, with its pending steps recorded.
@@ -1124,7 +1128,7 @@ def _job_with_pending_steps(database: InMemoryArrowDatabase | None) -> PipelineJ
         total = counted_total.pod(source, label="total")
     job.compile()
     other = SourceNode(
-        "other",
+        other_name,
         tag_schema=pa.schema(
             [
                 pa.field("site", pa.large_string(), nullable=False),

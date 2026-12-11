@@ -108,20 +108,41 @@ def _slot_source(source_id: str, xs: list[int]) -> ArrowTableSource:
     )
 
 
-def _new_sources(order: str) -> dict[str, Any]:
-    """New sources for both slots, in the given mapping order."""
-    sources: dict[str, Any] = {
+# The name of the unbound slot for each installation order: a job keeps its slots
+# in name order, and ``bind`` replaces them in that order, so ``aux`` is replaced
+# before ``input`` and ``other`` after it.
+UNBOUND_SLOT = {"bound-slot-first": "other", "unbound-slot-first": "aux"}
+
+
+def _new_sources(order: str = "bound-slot-first") -> dict[str, Any]:
+    """New sources for both slots of the job built for ``order``."""
+    return {
         "input": _slot_source("new_input", [100, 200, 300]),
-        "other": _slot_source("new_other", [1, 2, 3]),
+        UNBOUND_SLOT[order]: _slot_source("new_other", [1, 2, 3]),
     }
-    return sources if order == "input-first" else dict(reversed(sources.items()))
 
 
-def _compiled_job(database: InMemoryArrowDatabase | None) -> PipelineJob:
-    """The two-slot job compiled: ``input`` bound, ``other`` unbound."""
-    job = _job_with_pending_steps(database)
+def _compiled_job(
+    database: InMemoryArrowDatabase | None, order: str = "bound-slot-first"
+) -> PipelineJob:
+    """The two-slot job compiled: ``input`` bound, the other slot unbound.
+
+    Args:
+        database: The job's database, or ``None``.
+        order: Which slot ``bind`` replaces first (``UNBOUND_SLOT``).
+    """
+    job = _job_with_pending_steps(database, UNBOUND_SLOT[order])
     job.compile()
     return job
+
+
+def _installation_order(job: PipelineJob) -> list[str]:
+    """The slots in the order ``bind`` replaces them: the job's node order."""
+    return [
+        node.name
+        for node in job._persistent_node_map.values()  # pyright: ignore[reportPrivateUsage]  # the order bind walks
+        if isinstance(node, SourceJobNode)
+    ]
 
 
 def _state(job: PipelineJob) -> tuple[Any, ...]:
@@ -255,7 +276,7 @@ BIND_LINES = {
 
 
 @pytest.mark.parametrize("runner", RUNNERS)
-@pytest.mark.parametrize("order", ["input-first", "other-first"])
+@pytest.mark.parametrize("order", ["bound-slot-first", "unbound-slot-first"])
 @pytest.mark.parametrize(
     "database", ["unchanged", "changed", "none"], ids=["same-db", "new-db", "no-db"]
 )
@@ -277,7 +298,13 @@ def test_a_bind_stopped_at_any_line_leaves_the_job_unchanged_or_refusing(
         line += 1
         CALLS.clear()
         db = None if database == "none" else InMemoryArrowDatabase()
-        job = _compiled_job(db)
+        job = _compiled_job(db, order)
+        # Each order replaces its own slot first: the sweep reaches a partial
+        # batch with either binding installed alone.
+        expected = ["input", UNBOUND_SLOT[order]]
+        if order == "unbound-slot-first":
+            expected.reverse()
+        assert _installation_order(job) == expected
         before = _state(job)
         new_db = InMemoryArrowDatabase() if database == "changed" else None
 
@@ -300,7 +327,7 @@ def test_a_bind_stopped_at_any_line_leaves_the_job_unchanged_or_refusing(
     assert unmarked_stops > 3  # the sweep stopped before the first change
     assert marked_stops > 5  # and at the slot changes
 
-    rebuilt = _compiled_job(InMemoryArrowDatabase())
+    rebuilt = _compiled_job(InMemoryArrowDatabase(), order)
     rebuilt.bind(sources=_new_sources(order))
     _runs_on_new_sources(rebuilt, runner)
 
@@ -323,7 +350,7 @@ def test_a_bound_source_setter_stopped_at_any_line_leaves_the_job_unchanged_or_r
         line += 1
         CALLS.clear()
         job = _compiled_job(InMemoryArrowDatabase())
-        new = _new_sources("input-first")
+        new = _new_sources()
         job.bind(sources={name: new[name] for name in new if name != slot_name})
         before = _state(job)
         slot = job.nodes[slot_name]
@@ -358,9 +385,7 @@ def test_a_bind_refused_by_its_checks_leaves_no_mark() -> None:
         source_id="wrong",
     )
     with pytest.raises(SourceSpecMismatchError):
-        job.bind(
-            sources={"input": _new_sources("input-first")["input"], "other": wrong}
-        )
+        job.bind(sources={"input": _new_sources()["input"], "other": wrong})
     with pytest.raises(ValueError, match="no matching source slot"):
         job.bind(sources={"missing": wrong})
     slot = job.nodes["other"]
@@ -369,7 +394,7 @@ def test_a_bind_refused_by_its_checks_leaves_no_mark() -> None:
         slot.bound_source = wrong
     assert not marked(job)
     assert _same_state(_state(job), before)
-    job.bind(sources=_new_sources("input-first"))
+    job.bind(sources=_new_sources())
     _runs_on_new_sources(job, "sync")
 
 
@@ -709,6 +734,110 @@ def test_an_ephemeral_database_switch_stopped_at_any_line_refuses(level: str) ->
     assert marked_stops > 0
 
 
+ATTACH_LINES = {
+    ("function_node.py", "attach_databases"),
+    ("function_node.py", "_attach_databases"),
+    ("function_node.py", "_ephemeral_writer"),
+    ("function_node.py", "clear_cache"),
+    MARK,
+}
+
+
+def _stored_tables(database: InMemoryArrowDatabase) -> int:
+    """How many tables ``database`` (its whole root) holds."""
+    return len(database.list_table_paths())
+
+
+def _root(database: Any) -> int | None:
+    """The store a database view writes to: views of one root share its tables."""
+    return None if database is None else id(database._tables)  # pyright: ignore[reportPrivateUsage]  # the store under test
+
+
+def _references(node: FunctionJobNode) -> tuple[int | None, ...]:
+    """The stores of the node's result writer, pipeline and ephemeral databases."""
+    writer = node._cached_function_pod  # pyright: ignore[reportPrivateUsage]  # the writer under test
+    ephemeral_writer = node._ephemeral_cached_pod  # pyright: ignore[reportPrivateUsage]  # the writer under test
+    return (
+        _root(None if writer is None else writer.result_database),
+        _root(node._pipeline_database),  # pyright: ignore[reportPrivateUsage]  # the reference under test
+        _root(node.ephemeral_result_database),
+        _root(None if ephemeral_writer is None else ephemeral_writer.result_database),
+    )
+
+
+@pytest.mark.parametrize("owner", ["job", "none"])
+def test_a_database_attachment_stopped_at_any_line_never_mixes_stores(
+    owner: str,
+) -> None:
+    """A node's attachment stopped anywhere never writes to two sets of stores.
+
+    Review of #756: ``attach_databases(B)`` on a node attached to A, stopped after
+    replacing the result writer but before the pipeline database, left the node
+    usable with a writer for B and a pipeline database of A; a later run wrote to
+    both. A node a job owns marks its job for the whole installation, the
+    ephemeral database included: a stop before the first change leaves the
+    previous databases, every other stop leaves the job refusing every use. A
+    node no job owns installs atomically: every stop leaves the previous
+    databases or the new ones, and a run writes to that one set only.
+    """
+    line = 0
+    marked_stops = previous_stops = new_stops = 0
+    while True:
+        line += 1
+        old_db, new_db, new_ephemeral = (
+            InMemoryArrowDatabase(),
+            InMemoryArrowDatabase(),
+            InMemoryArrowDatabase(),
+        )
+        if owner == "job":
+            job: PipelineJob | None = _compiled_job(old_db)
+            node = job.nodes["total"]
+        else:
+            job = None
+            node = FunctionJobNode(
+                counted_total.pod,  # pyright: ignore[reportArgumentType]  # a function pod; the protocol's to_config is not declared on its base
+                _source(),
+                pipeline_database=old_db,
+            )
+        assert isinstance(node, FunctionJobNode)
+        previous = (_root(old_db), _root(old_db), None, None)
+        new = (_root(new_db), _root(new_db), _root(new_ephemeral), _root(new_ephemeral))
+        assert _references(node) == previous
+
+        def attach(node: FunctionJobNode = node) -> None:
+            node.attach_databases(new_db, ephemeral_database=new_ephemeral)
+
+        if not _stopped(attach, ATTACH_LINES, line):
+            assert _references(node) == new
+            break
+        if job is not None and marked(job):
+            marked_stops += 1
+            refuses_every_operation(job)
+            continue
+        after = _references(node)
+        if after == previous:
+            previous_stops += 1
+            node.run()
+            assert _stored_tables(new_db) == 0
+            assert _stored_tables(new_ephemeral) == 0
+            assert _stored_tables(old_db) > 0
+            continue
+        # Only a node no job owns may stop with its databases changed, and then
+        # every reference names the new set.
+        assert job is None, f"unmarked change at {line}"
+        assert after == new, f"mixed stores at {line}"
+        new_stops += 1
+        node.run()
+        assert _stored_tables(old_db) == 0
+        assert _stored_tables(new_db) > 0
+    if owner == "job":
+        assert previous_stops > 0
+        assert marked_stops > 5  # the sweep stopped inside the installation
+    else:
+        assert previous_stops > 5  # every stop before the one statement
+        assert new_stops > 0  # and after it
+
+
 def _template_file(tmp_path: Path) -> Path:
     """A saved job with one step over its own slot, to import as a template."""
     path = tmp_path / "template.json"
@@ -792,11 +921,11 @@ def test_completed_operations_leave_no_mark(tmp_path: Path) -> None:
     job.compile()
     job.add_from_template(_template_file(tmp_path))
     job.set_ephemeral_database(InMemoryArrowDatabase())
-    job.bind(sources=_new_sources("other-first"))
-    job.bind(sources=_new_sources("input-first"), database=InMemoryArrowDatabase())
+    job.bind(sources=_new_sources())
+    job.bind(sources=_new_sources(), database=InMemoryArrowDatabase())
     slot = job.nodes["other"]
     assert isinstance(slot, SourceJobNode)
-    slot.bound_source = _new_sources("input-first")["other"]
+    slot.bound_source = _new_sources()["other"]
     assert not marked(job)
     assert all(job.is_runnable(label) for label in ("doubled", "product", "extra"))
     _runs_on_new_sources(job, "sync")
@@ -806,13 +935,13 @@ def test_completed_operations_leave_no_mark(tmp_path: Path) -> None:
 def test_is_runnable_is_false_for_every_node_of_a_marked_job() -> None:
     """ITL-2211: ``is_runnable`` says false for every node of a marked job."""
     job = _compiled_job(InMemoryArrowDatabase())
-    job.bind(sources=_new_sources("input-first"))
+    job.bind(sources=_new_sources())
     assert all(job.is_runnable(label) for label in job.nodes)
     slot = job.nodes["other"]
     assert isinstance(slot, SourceJobNode)
     with _stopping_at_line({("job.py", "_apply_source_bindings")}, 1):
         with pytest.raises(KeyboardInterrupt):
-            slot.bound_source = _new_sources("input-first")["other"]
+            slot.bound_source = _new_sources()["other"]
     assert marked(job)
     assert not any(job.is_runnable(label) for label in job.nodes)
 
@@ -976,7 +1105,7 @@ def test_an_async_run_of_a_marked_job_refuses() -> None:
     job = _compiled_job(InMemoryArrowDatabase())
     with _stopping_at_line({("job.py", "_apply_source_bindings")}, 1):
         with pytest.raises(KeyboardInterrupt):
-            job.bind(sources=_new_sources("input-first"))
+            job.bind(sources=_new_sources())
     with pytest.raises(RuntimeError, match=refused("run", BIND)):
         asyncio.run(job.run_async())
     assert CALLS == []
@@ -1029,7 +1158,7 @@ def test_an_outer_operation_does_not_clear_a_nested_interruption(
         return original(self, *args, **kwargs)
 
     monkeypatch.setattr(owner, name, with_a_caught_nested_interruption)
-    new = _new_sources("input-first")
+    new = _new_sources()
     try:
         if outer == "bind":
             job.bind(sources=new)
