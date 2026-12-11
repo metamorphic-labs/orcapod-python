@@ -2248,7 +2248,10 @@ hashes. Every row of an `odb_v4` operator cache and of a `pdb_v3` pipeline table
 stores `__node_hash`, the labelled node hash of the node that wrote it (ITL-2237): one
 table holds the rows of every node with one pipeline hash, also of jobs that bind the
 same sources under other slot names (one content hash, two node hashes), and a stored
-view keeps the rows that hold both its content hash and its node hash. `odb_v3` and
+view keeps the rows that hold both its content hash and its node hash. A node without a
+node hash (a custom operator, or a step after one) stores a null and reads the rows with
+a null. A saved job records each function and operator node's node hash
+(`run.node_hashes`), and a loaded node reads by it. `odb_v3` and
 `pdb_v2` tables (and older) are reported as an older layout and left untouched. LOG
 computes fresh records for the new layout; a function node rebuilds its pipeline rows
 from the result tables (`rdb_v1`, unchanged) without calling the function.

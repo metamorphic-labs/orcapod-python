@@ -125,10 +125,10 @@ def test_rebinding_refreshes_content_hashes_downstream(run_async: bool) -> None:
     assert bind_and_hash(a) == first
 
 
-@pytest.mark.parametrize("run_async", [False, True])
-def test_equal_content_nodes_share_the_first_writers_records(run_async: bool) -> None:
-    """Distinct graphs with equal bound hashes reuse the same stored rows."""
-    database = InMemoryArrowDatabase()
+def _equal_content_jobs(
+    database: InMemoryArrowDatabase,
+) -> tuple[PipelineJob, PipelineJob]:
+    """Two jobs over one source under two slot names: one content hash, two node hashes."""
     source = _source("reading", False)
 
     def build(slot_name: str) -> PipelineJob:
@@ -139,7 +139,19 @@ def test_equal_content_nodes_share_the_first_writers_records(run_async: bool) ->
             pipeline, database=database, sources={slot_name: source}
         )
 
-    first, second = build("left"), build("right")
+    return build("left"), build("right")
+
+
+@pytest.mark.parametrize("run_async", [False, True])
+def test_equal_content_nodes_share_a_table_but_not_their_rows(run_async: bool) -> None:
+    """Distinct graphs with equal bound hashes share one table, not each other's rows.
+
+    Each row stores the node hash of the node that wrote it (ITL-2237), and a
+    stored view keeps the rows of its own node hash: before it runs, the second
+    job sees none of the first job's rows.
+    """
+    database = InMemoryArrowDatabase()
+    first, second = _equal_content_jobs(database)
     writer, reader = first.nodes["sum"], second.nodes["sum"]
     assert writer.node_hash() != reader.node_hash()
     assert writer.pipeline_hash() == reader.pipeline_hash()
@@ -148,9 +160,29 @@ def test_equal_content_nodes_share_the_first_writers_records(run_async: bool) ->
     (path,) = [p for p in database.list_table_paths() if p[-1] == "pdb_v3"]
     before = database.get_all_records(path, record_id_column="key")
     assert before is not None and before.num_rows == 2
-    assert reader.get_all_records() == writer.get_all_records()
+    assert writer.get_all_records() is not None
+    assert reader.get_all_records() is None
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "ITL-2237: the record id does not cover the node hash, so the second job's "
+        "rows are skipped as duplicates; awaiting the developer's decision"
+    ),
+)
+@pytest.mark.parametrize("run_async", [False, True])
+def test_equal_content_nodes_each_store_their_rows(run_async: bool) -> None:
+    """After both runs each job reads its own rows of the shared table."""
+    database = InMemoryArrowDatabase()
+    first, second = _equal_content_jobs(database)
+    writer, reader = first.nodes["sum"], second.nodes["sum"]
+    _run(first, run_async)
     _run(second, run_async)
-    assert database.get_all_records(path, record_id_column="key") == before
+    (path,) = [p for p in database.list_table_paths() if p[-1] == "pdb_v3"]
+    stored = database.get_all_records(path, record_id_column="key")
+    assert stored is not None and stored.num_rows == 4
+    assert reader.get_all_records() == writer.get_all_records()
 
 
 def test_partially_bound_job_records_absent_content_hash(tmp_path: Path) -> None:
@@ -799,6 +831,7 @@ def test_saved_job_changes_only_hash_fields(
             (labels[src], labels[dst]) for src, dst in pipeline["edges"]
         )
         del payload["run"]["node_job_content_hashes"]
+        payload["run"].pop("node_hashes", None)
         return payload
 
     assert without_hashes(path, has_source_recording=True) == without_hashes(expected)

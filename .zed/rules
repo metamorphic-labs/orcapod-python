@@ -1092,8 +1092,11 @@ are also provisional and will be designed alongside the side-effect log (ITL-947
   of the node that wrote it (`to_prefixed_digest()`, `large_binary`; developer, December 11,
   2026, ITL-2237), and the layouts moved to `pdb_v3` and `odb_v4`. A stored view (stored
   source, load-only run, read-only load, discovery, provenance) keeps the rows that hold
-  both its content hash and its node hash. A node reopened without its upstreams (a stored
-  binding, a discovered table) reads by the node hash saved with it (`job_node_hash`). The
+  both its content hash and its node hash. A node without a node hash (a custom operator,
+  a step after one) stores a null and reads a null. A saved job records each function and
+  operator node's node hash (`run.node_hashes`), a stored-binding locator its own, and a
+  reopened node (a loaded job, a stored binding, a discovered table) reads by the saved
+  value (`job_node_hash`, `node_hash_saved`), never by one it computes. The
   result tables (`rdb_v1`) did not move: a run over a new `pdb_v3` table rebuilds its rows
   from stored results with no function call. No migration of older tables.
 - A plain function's result table is at
