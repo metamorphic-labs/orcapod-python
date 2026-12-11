@@ -1247,21 +1247,20 @@ def test_the_fake_never_shows_a_half_written_metadata_file(
         table = fake.FakeClient().project("p").create_keyed_table("d", "t", key)
         table.set_metadata({"a": b"1"})
         seen: list[dict[str, bytes]] = []
-        original = Path.write_text
+        original = Path.write_bytes
 
-        def write_text_with_a_reader(
-            self: Path, data: str, *args: Any, **kw: Any
-        ) -> int:
-            with self.open("w") as handle:
+        def write_bytes_with_a_reader(self: Path, data: Any) -> int:
+            with self.open("wb") as handle:
                 handle.flush()
                 seen.append(
                     fake.FakeClient()
                     .keyed_table_by_id(table.resource_id)
                     .get_metadata()
                 )
-            return original(self, data, *args, **kw)
+            return original(self, data)
 
-        monkeypatch.setattr(Path, "write_text", write_text_with_a_reader)
+        # The fake writes every file with ``write_bytes`` (ITL-2257).
+        monkeypatch.setattr(Path, "write_bytes", write_bytes_with_a_reader)
         table.set_metadata({"b": b"2"})
         monkeypatch.undo()
         assert seen == [{"a": b"1"}]

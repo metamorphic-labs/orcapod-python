@@ -898,13 +898,43 @@ time, `pipeline_identity_v1` job hash, author, and optional description. Set `au
 explicitly or let it default to the PostgreSQL session user or authenticated SpiralDB principal.
 When the backend cannot report an identity, the default is `None`.
 
-Publish to each repository name from one writer at a time. If two writers
-choose the same version, `publish` checks the committed row whether the
-duplicate is detected during the add or at commit. A matching job hash and
-document hash return the stored publication with its original metadata,
+### Publishing from several places at once
+
+Several publishers can publish under the same name at the same time, on threads
+or in separate processes. Each opens its own `PipelineRepository` on the shared store.
+
+- When all publishers submit the same job definition, they get the same publication.
+- When each publisher submits a different definition, each gets its own version
+  after any required retry. Versions are numbered without a gap.
+- No successful publication is lost and each version has one stored row.
+- A publisher that loses the race for a version either receives the stored
+  publication, when it holds the same definition, or gets
+  `PipelinePublicationConflictError`. Publishing again uses the current history.
+
+Identical publishes reuse the latest matching publication when it is still the
+latest version. Interleaving different definitions can create a new version of a
+previously published definition, just as publishing an older definition again does
+when publishing sequentially.
+
+Within one process, the repository serializes each write and its committed readback.
+
+These guarantees hold for Delta Lake (`DeltaTableDatabase`), SQLite and PostgreSQL
+repositories. On a SpiralDB repository
+(`SpiralDBKeyedConnector(..., writable=True)`), it holds across processes only
+when every publisher's connector uses one shared `WriteLock` (see
+[the SpiralDB keyed database](spiraldb-keyed-database.md#optional-write-lock)).
+Without a shared write lock, SpiralDB keeps the last write of a version. Two
+publishers in separate processes can then both be told they published the same
+version while only one publication is stored, with no error. In that case,
+publish to a SpiralDB repository from one process at a time.
+
+Publishing writes only the repository's own table: no pipeline or result rows.
+
+When two publishers choose the same version, `publish` checks the committed row
+whether the duplicate is detected during the add or at commit. A matching job hash
+and document hash return the stored publication with its original metadata,
 including when the saved run IDs differ. Anything else raises
-`PipelinePublicationConflictError`. The losing writer can publish again
-against the current version.
+`PipelinePublicationConflictError`.
 If a flush fails before committing, retry the same publication on the same
 repository instance to reuse its original saved text and publication metadata.
 If readback fails and a newer job has a different hash, the retry can

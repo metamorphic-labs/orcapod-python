@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
 from collections.abc import Mapping, Set
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -79,6 +80,11 @@ _PUBLICATION_SCHEMA = pa.schema(
         pa.field(_SAVED_JOB, pa.large_string(), nullable=False),
     ]
 )
+
+# One publication write (stage, flush and readback) at a time in this process, so
+# publishers on several threads never open two write scopes of one SpiralDB dataset
+# at once (ITL-2257). Reentrant: a publish may be called from inside another's write.
+_PUBLICATION_WRITE_LOCK = threading.RLock()
 
 PIPELINE_IDENTITY_HASH_LABEL = "pipeline_identity_v1"
 PIPELINE_DOCUMENT_HASH_LABEL = "pipeline_document_v1"
@@ -327,9 +333,17 @@ def _unreadable_publication(name: tuple[str, ...], version: object) -> RuntimeEr
 class PipelineRepository:
     """Store saved jobs in a database, with a version history for each name.
 
-    Publish to a given name from one writer at a time. The repository database
-    holds job definitions and publication metadata. A loaded job's saved
-    bindings and database overrides determine where its node results live.
+    Each concurrent publisher opens its own repository on the shared store
+    (ITL-2257). A publisher that loses the race for a version gets the matching
+    stored publication or ``PipelinePublicationConflictError``. Within one process,
+    publication writes and their readbacks are serialized. Delta Lake, SQLite and
+    PostgreSQL support concurrent publishing across processes. For SpiralDB, every
+    publisher's connector must use a shared ``WriteLock`` for that guarantee.
+    Without one, publishers in separate processes can lose a version with no error.
+
+    The repository database holds job definitions and publication metadata. A
+    loaded job's saved bindings and database overrides determine where its node
+    results live.
     """
 
     def __init__(self, database: ArrowDatabaseProtocol) -> None:
@@ -493,6 +507,13 @@ class PipelineRepository:
         self, publication: PipelinePublication, saved_text: str
     ) -> PipelinePublication:
         """Stage one candidate and resolve its outcome from committed storage."""
+        with _PUBLICATION_WRITE_LOCK:
+            return self._write_publication_now(publication, saved_text)
+
+    def _write_publication_now(
+        self, publication: PipelinePublication, saved_text: str
+    ) -> PipelinePublication:
+        """Write one candidate while holding the process's publication lock."""
         record_id = self._record_id(publication.name, publication.version)
         document_hash = _document_hash(saved_text).to_string()
         retry_key = (publication.name, publication.job_hash, document_hash)

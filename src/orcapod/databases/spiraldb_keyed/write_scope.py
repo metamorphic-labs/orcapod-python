@@ -315,14 +315,24 @@ class _DatasetScope:
             self._holding.append(tables)
             tables.attach_run(self.state)
 
-    def _acquire(self) -> None:
+    def _acquire(self) -> bool:
         """Acquire the write lock on first use (under the state's lock, so racing
-        first writes on other threads acquire it once)."""
+        first writes on other threads acquire it once).
+
+        Before a shared ``WriteLock`` is held, another process may have written the
+        dataset: on its first acquisition the scope forgets what it read before
+        (``RunState.forget_reads``), and the caller judges its write again under the
+        lock (ITL-2257).
+
+        Returns:
+            Whether this call acquired a ``WriteLock`` other than ``NoWriteLock`` and
+            forgot the scope's reads.
+        """
         with self.state.lock:
             if self.refused is not None:
                 raise OrcapodDatabaseWriteError(()) from self.refused
             if self._handle is not None:
-                return
+                return False
             try:
                 self._handle = self._lock.acquire(self._project_id, self._dataset)
             except (Exception, CancelledError) as refusal:
@@ -330,6 +340,10 @@ class _DatasetScope:
                 # The orchestrators must treat a lock refusal as a database failure
                 # even when acquisition happens in a function's per-row path.
                 raise OrcapodDatabaseWriteError(()) from refusal
+            if type(self._lock) is NoWriteLock:
+                return False
+            self.state.forget_reads()
+            return True
 
     def close(self) -> list[BaseException]:
         """Detach every tables object, forget what the scope read, release the lock if
