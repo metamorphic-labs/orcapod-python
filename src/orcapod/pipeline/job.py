@@ -406,6 +406,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._saved_operator_invocation_labels: dict[str, str | None] = {}
         # Record the capture keys of rebuilt operator nodes as they are recompiled.
         self._restored_step_keys: dict[int, str] = {}
+        # The same keys as a set, for membership tests per compiled step.
+        self._restored_key_set: frozenset[str] = frozenset()
         self._has_run: bool = False
         # True only while the last run started has finished and committed its writes:
         # what the database then holds for each node is what that run left (ITL-1043).
@@ -603,25 +605,37 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             capture_key: self._compiled_key(saved_key)
             for saved_key, capture_key in capture_keys.items()
         }
-        self._hash_graph = relabel_nodes(self._hash_graph, capture_keys)
-        self._graph_key_of = graph_keys
-        self._capture_key_of = {graph: capture for capture, graph in graph_keys.items()}
+        relabelled = relabel_nodes(self._hash_graph, capture_keys)
+        capture_key_of = {graph: capture for capture, graph in graph_keys.items()}
+        restored_step_keys = {
+            identity: capture_keys[key]
+            for identity, key in keys.items()
+            if key in invocations
+        }
+        lookup = {
+            capture_keys[key]: invocation for key, invocation in invocations.items()
+        }
+        # Publication. The operator lookup, filled last, marks the restoration
+        # done; until then the next extension restores again from the state
+        # published so far, so every line below leaves a state it can restore
+        # from: the graph and its two key maps change in one statement, and the
+        # restored step keys are known before the lookup (review of PR 751).
+        self._hash_graph, self._graph_key_of, self._capture_key_of = (
+            relabelled,
+            graph_keys,
+            capture_key_of,
+        )
         self._commit_capture_leaves(leaves, ())
         self._source_streams.update(
             (capture_keys[key], slot) for key, slot in slots.items()
-        )
-        self._invocation_lut.update(
-            (capture_keys[key], invocation) for key, invocation in invocations.items()
         )
         self._invocation_input_keys.update(
             (capture_keys[key], tuple(capture_keys[upstream] for upstream in upstreams))
             for key, upstreams in input_keys.items()
         )
-        self._restored_step_keys = {
-            identity: capture_keys[key]
-            for identity, key in keys.items()
-            if key in invocations
-        }
+        self._restored_step_keys = restored_step_keys
+        self._restored_key_set = frozenset(restored_step_keys.values())
+        self._invocation_lut.update(lookup)
 
     def _source_uses(self, extra: PodInvocation | None = None) -> Iterator[SourceUse]:
         """Validate actual graph leaves after a binding replaces a captured input."""
@@ -670,10 +684,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
     ) -> OperatorJobNode:
         """Restore the table scope and cache mode of an existing operator."""
         previous = self._persistent_node_map.get(self._compiled_key(key))
-        if (
-            isinstance(previous, OperatorJobNode)
-            and id(previous) in self._restored_step_keys
-        ):
+        # A restored step is known by its key: a compile interrupted after it
+        # published its nodes leaves new node objects under the same keys (ITL-2207).
+        if isinstance(previous, OperatorJobNode) and key in self._restored_key_set:
             node = self.operator_node_class(
                 operator=invocation.pod,
                 input_streams=inputs,
@@ -851,6 +864,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             id(self._persistent_node_map[self._compiled_key(key)]): key
             for key in restored_keys
         }
+        self._restored_key_set = frozenset(self._restored_step_keys.values())
         if self._loaded:
             self._loaded = False
             self._saved_run = None
