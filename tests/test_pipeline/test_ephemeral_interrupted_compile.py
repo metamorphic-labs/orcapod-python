@@ -8,8 +8,9 @@ results went there instead of to ``job.ephemeral_database``.
 
 The rule (developer decision INTERRUPT-B; ITL-2202 for the mark, ITL-2210 for the
 whole rule): an interrupted compile leaves the job marked, and every kind of run, a
-template import, a save and a publish are refused, a bind notwithstanding. Recovery
-is not part of this PR (ITL-2212).
+template import, a save and a publish are refused. Since the merge with ITL-2210 the
+bind is refused too, so nothing clears the mark. Recovery is not part of this PR
+(ITL-2212).
 """
 
 from __future__ import annotations
@@ -161,10 +162,11 @@ def _refuses_every_run(job: PipelineJob, tmp_path: Path) -> None:
 def test_an_interrupted_compile_leaves_the_job_marked(
     interruption: str, given: bool, tmp_path: Path
 ) -> None:
-    """Every kind of run is refused, and still refused after a bind."""
+    """Every kind of run is refused, and so is a bind, which clears nothing."""
     job, database = _interrupted_job(interruption, given)
     _refuses_every_run(job, tmp_path)
-    job.bind(database=database)
+    with pytest.raises(RuntimeError, match="interrupted while compiling"):
+        job.bind(database=database)
     _refuses_every_run(job, tmp_path)
 
 
@@ -290,15 +292,16 @@ def _results_only_in_the_ephemeral_database(job: PipelineJob) -> None:
 def test_an_attachment_stopped_at_any_line_leaves_the_job_marked(
     swept: str, given: bool, with_database: bool, tmp_path: Path
 ) -> None:
-    """Stopped at every line of the attachment: every kind of run is refused, also
-    after a bind."""
+    """Stopped at every line of the attachment: every kind of run is refused, and
+    so is a bind (ITL-2210)."""
     at = 1
     while True:
         job, fired = _job_interrupted_at(swept, at, given, with_database)
         if not fired:
             break
         _refuses_every_run(job, tmp_path)
-        job.bind(database=InMemoryArrowDatabase())
+        with pytest.raises(RuntimeError, match="interrupted"):
+            job.bind(database=InMemoryArrowDatabase())
         _refuses_every_run(job, tmp_path)
         at += 1
     assert at > 2, "the sweep never reached the swept code"

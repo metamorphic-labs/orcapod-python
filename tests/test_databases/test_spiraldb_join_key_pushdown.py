@@ -21,6 +21,7 @@ import pytest
 
 from orcapod import PipelineJob, function_pod
 from orcapod.core.nodes.source_node import SourceJobNode
+from orcapod.core.sources.spiraldb_table_source import DEFAULT_MAX_SCAN_BYTES
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.databases.spiraldb_keyed import connector as connector_module
 from orcapod.errors import (
@@ -28,6 +29,7 @@ from orcapod.errors import (
     RowFailuresWarning,
     RowIdentifierError,
     SourceTooLargeError,
+    SpiralDBScanTooLargeError,
 )
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.pipeline import key_demand
@@ -111,6 +113,7 @@ _WANTED = [("A", 3), ("A", 17), ("C", 3), ("D", 24)]
 
 
 def _small(tag_order: tuple[str, str], rows: list[tuple[str, int]] = _WANTED) -> Any:
+    """Build the small join input in the requested tag order."""
     return DictSource(
         [
             {"group": g, "unit": u, "weight": float(u) / 2, "note": f"n{g}{u}"}
@@ -124,6 +127,7 @@ def _small(tag_order: tuple[str, str], rows: list[tuple[str, int]] = _WANTED) ->
 
 @function_pod(output_keys=("score", "flag"))
 def score(weight: float, note: str) -> tuple[float, bool]:
+    """Compute two data columns for the small side of the join."""
     return weight * 3, note.endswith("3")
 
 
@@ -131,14 +135,24 @@ Steps = Callable[[Any], None]
 """Builds a job's steps over the small input."""
 
 
-def _view(table: str = "wide", **source_args: Any) -> Steps:
+def _view(
+    table: str = "wide",
+    *,
+    max_scan_bytes: int | None = DEFAULT_MAX_SCAN_BYTES,
+    **source_args: Any,
+) -> Steps:
     """The per-unit view: a function's results over the small input, joined with the
     keyed table (``where``, ``limit`` and the like given to the table source)."""
 
     def steps(small: Any) -> None:
+        """Join the scoring pod's output to the configured source."""
         results: Any = score.pod(small, label="results")
         big = SpiralDBTableSource(
-            "p", table, tag_only_columns=True, max_rows=source_args.get("max_rows")
+            "p",
+            table,
+            tag_only_columns=True,
+            max_rows=source_args.get("max_rows"),
+            max_scan_bytes=max_scan_bytes,
         )
         restrict = source_args.get("restrict")
         if restrict is not None:
@@ -179,6 +193,7 @@ def _sorted_rows(table: pa.Table | None) -> list[tuple[Any, ...]]:
 
 
 def _frozen(value: Any) -> Any:
+    """Convert nested lists and dictionaries to comparable tuples."""
     if isinstance(value, list):
         return tuple(_frozen(v) for v in value)
     if isinstance(value, dict):
@@ -187,6 +202,7 @@ def _frozen(value: Any) -> Any:
 
 
 def _schema(table: pa.Table) -> dict[str, pa.DataType]:
+    """Return the types of the columns participating in row comparisons."""
     return {f.name: f.type for f in table.schema if f.name not in _UNREPEATABLE}
 
 
@@ -201,6 +217,20 @@ def _run(
     rows: list[tuple[str, int]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> dict[str, Any]:
+    """Run a job and capture its scans before materializing lazy node outputs.
+
+    Args:
+        steps: Callback that builds the job from the small input.
+        route: Entry point used to run the job.
+        pushdown: Whether to enable join-key pushdown.
+        tag_order: Order of the small input's tag columns.
+        rows: Key tuples for the small input.
+        monkeypatch: Fixture used to disable planning for implicit orchestrators.
+
+    Returns:
+        The scans, run conditions, source configurations, node rows, schemas,
+        hashes, and stored rows used for comparison between runs.
+    """
     job = PipelineJob(name="j", database=InMemoryArrowDatabase())
     with job:
         steps(_small(tag_order, rows))
@@ -291,6 +321,7 @@ TAG_ORDERS = [("group", "unit"), ("unit", "group")]
 
 
 def _expected_view(rows: list[tuple[str, int]]) -> int:
+    """Count the joined rows over all times for the distinct requested pairs."""
     return len({r for r in rows}) * _TIMES
 
 
@@ -302,6 +333,7 @@ def test_a_join_reads_only_the_small_inputs_keys(
     route: Route,
     tag_order: tuple[str, str],
 ) -> None:
+    """Use only the demanded group and unit pairs to join the wide table."""
     got, expected = _compare(monkeypatch, _view(), route, tag_order)
     (scan,) = got["scans"]
     # The key is (group, t, unit): one point range per wanted group, the units
@@ -328,6 +360,7 @@ def test_a_table_keyed_by_the_join_keys_reads_exactly_the_wanted_rows(
 ) -> None:
     # ``units`` is keyed (unit, group): both join keys form its whole key, in the
     # other order than the small input's tags.
+    """Read one matching row for each demand when the join covers the primary key."""
     got, expected = _compare(monkeypatch, _view("units"), route, tag_order)
     (scan,) = got["scans"]
     assert scan.key_ranges is not None and len(scan.key_ranges) == len(_WANTED)
@@ -341,6 +374,7 @@ def test_a_table_keyed_by_the_join_keys_reads_exactly_the_wanted_rows(
 def test_more_keys_than_the_threshold_read_the_table_whole(
     project: Any, monkeypatch: pytest.MonkeyPatch, route: Route, limit: str
 ) -> None:
+    """Fall back to the whole read when either pushdown threshold is exceeded."""
     monkeypatch.setattr(key_demand, limit, len(_WANTED) - 1)
     got, _ = _compare(monkeypatch, _view(), route)
     assert [(s.key_ranges, s.rows_read) for s in got["scans"]] == [(None, _WIDE_ROWS)]
@@ -350,6 +384,7 @@ def test_more_keys_than_the_threshold_read_the_table_whole(
 def test_keys_at_the_threshold_are_pushed(
     project: Any, monkeypatch: pytest.MonkeyPatch, route: Route
 ) -> None:
+    """Push demands that meet both inclusive thresholds."""
     monkeypatch.setattr(key_demand, "MAX_KEY_TUPLES", len(_WANTED))
     monkeypatch.setattr(key_demand, "MAX_KEY_ROWS", len(_WANTED))
     got, _ = _compare(monkeypatch, _view(), route)
@@ -359,6 +394,7 @@ def test_keys_at_the_threshold_are_pushed(
 
 @pytest.mark.parametrize("route", ["sync", "async"])
 def test_pushdown_preserves_the_sources_row_cap(project: Any, route: Route) -> None:
+    """Keep the source's row cap in effect with either pushdown setting."""
     job = PipelineJob(name="capped", database=InMemoryArrowDatabase())
     with job:
         _view(max_rows=100)(_small(("group", "unit")))
@@ -371,6 +407,45 @@ def test_pushdown_preserves_the_sources_row_cap(project: Any, route: Route) -> N
 
 
 @pytest.mark.parametrize("route", ["sync", "async"])
+def test_pushdown_does_not_bypass_the_sources_scan_budget(
+    project: Any, route: Route
+) -> None:
+    """A leading join key cannot make an over-budget public restriction succeed."""
+    orchestrator = (
+        SyncPipelineOrchestrator if route == "sync" else AsyncPipelineOrchestrator
+    )
+    for pushdown in (True, False):
+        job = PipelineJob(name="scan_budget", database=InMemoryArrowDatabase())
+        with job:
+            big = SpiralDBTableSource(
+                "p", "wide", tag_only_columns=True, max_rows=None, max_scan_bytes=1
+            ).where(col("t") < 3)
+            _small(("group", "unit")).join(big, label="view")
+        with pytest.raises(SpiralDBScanTooLargeError, match="max_scan_bytes=1"):
+            job.run(orchestrator=orchestrator(join_key_pushdown=pushdown))
+    assert fake.scan_log == []
+
+
+@pytest.mark.parametrize("route", ["sync", "async"])
+def test_pushdown_does_not_introduce_a_scan_budget(
+    project: Any, monkeypatch: pytest.MonkeyPatch, route: Route
+) -> None:
+    """A join on a nonleading column keeps an unrestricted read under a byte cap."""
+
+    def steps(_small_input: Any) -> None:
+        """Build a join on ``unit`` alone, leaving the source's leading key free."""
+        other = DictSource([{"unit": 3, "note": "match"}], tag_columns=["unit"])
+        big = SpiralDBTableSource(
+            "p", "wide", tag_only_columns=True, max_rows=None, max_scan_bytes=1
+        )
+        other.join(big, label="view")
+
+    got, _ = _compare(monkeypatch, steps, route)
+    assert [scan.rows_read for scan in got["scans"]] == [_WIDE_ROWS]
+    assert len(got["rows"]["view"]) == len(_GROUPS) * _TIMES
+
+
+@pytest.mark.parametrize("route", ["sync", "async"])
 @pytest.mark.parametrize("tag_order", TAG_ORDERS)
 def test_the_sources_own_restriction_is_combined(
     project: Any,
@@ -380,6 +455,7 @@ def test_the_sources_own_restriction_is_combined(
 ) -> None:
     # The table's own where() keeps groups A and D and the first times: the join
     # sees its rows only, with or without the pushdown.
+    """Intersect the pushed keys with the source's existing restriction."""
     restrict = col("group").is_in(["A", "D"]) & (col("t") < 3)
     got, expected = _compare(monkeypatch, _view(restrict=restrict), route, tag_order)
     (scan,) = got["scans"]
@@ -399,7 +475,10 @@ def test_the_sources_own_restriction_is_combined(
 def test_a_source_with_a_limit_is_read_as_before(
     project: Any, monkeypatch: pytest.MonkeyPatch, route: Route
 ) -> None:
+    """Apply the source's row limit before matching join keys."""
+
     def steps(small: Any) -> None:
+        """Join the scoring results to a source with a row limit."""
         results: Any = score.pod(small, label="results")
         big = SpiralDBTableSource("p", "wide", tag_only_columns=True, limit=200)
         results.join(big, label="view")
@@ -413,7 +492,10 @@ def test_a_source_with_a_limit_is_read_as_before(
 def test_a_source_with_another_successor_is_read_whole(
     project: Any, monkeypatch: pytest.MonkeyPatch, route: Route
 ) -> None:
+    """Keep the full read when another branch also consumes the source."""
+
     def steps(small: Any) -> None:
+        """Use the keyed source in both a join and a tag projection."""
         results: Any = score.pod(small, label="results")
         big = SpiralDBTableSource("p", "wide", tag_only_columns=True, max_rows=None)
         results.join(big, label="view")
@@ -427,7 +509,10 @@ def test_a_source_with_another_successor_is_read_whole(
 def test_two_keyed_tables_joined_are_both_read_whole(
     project: Any, monkeypatch: pytest.MonkeyPatch, route: Route
 ) -> None:
+    """Read both keyed tables whole when neither supplies a small input."""
+
     def steps(small: Any) -> None:
+        """Join two independently scanned keyed tables."""
         score.pod(small, label="results")
         wide = SpiralDBTableSource("p", "wide", tag_only_columns=True, max_rows=None)
         counts = SpiralDBTableSource(
@@ -446,7 +531,10 @@ def test_two_keyed_tables_joined_are_both_read_whole(
 def test_an_input_with_no_row_reads_the_table_whole(
     project: Any, monkeypatch: pytest.MonkeyPatch, route: Route
 ) -> None:
+    """Keep the full read when the other input supplies no keys."""
+
     def steps(small: Any) -> None:
+        """Join the keyed source to a filter that produces no rows."""
         results: Any = score.pod(small, label="results")
         # No unit 99: the filter keeps no row of the small input.
         empty = results.filter(col("unit") == 99, label="none")
@@ -463,8 +551,12 @@ def test_an_input_with_no_row_reads_the_table_whole(
 def test_a_restricted_scan_with_no_matching_rows(
     project: Any, monkeypatch: pytest.MonkeyPatch, route: Route
 ) -> None:
+    """Keep the same empty join result when no pushed key exists in the table."""
     got, _ = _compare(
-        monkeypatch, _view(restrict=col("t") < 3), route, rows=[("Z", 3), ("Z", 17)]
+        monkeypatch,
+        _view(restrict=col("t") < 3, max_scan_bytes=None),
+        route,
+        rows=[("Z", 3), ("Z", 17)],
     )
     assert got["rows"]["view"] == []
     (scan,) = got["scans"]
@@ -485,6 +577,7 @@ def test_a_join_over_stored_results_of_another_job(
     stored = first.nodes["results"].as_source()
 
     def steps(small: Any) -> None:
+        """Join the prior job's stored output to the keyed source."""
         big = SpiralDBTableSource("p", "wide", tag_only_columns=True, max_rows=None)
         stored.join(big, label="view")
 
@@ -499,6 +592,7 @@ def test_the_switch_is_an_orchestrator_argument(
 ) -> None:
     # Off on either orchestrator: the table is read whole (the comparisons above
     # turn it off the same way); on by default.
+    """Check the default and the disabled behavior on both orchestrators."""
     assert SyncPipelineOrchestrator()._join_key_pushdown is True  # pyright: ignore[reportPrivateUsage]
     assert AsyncPipelineOrchestrator()._join_key_pushdown is True  # pyright: ignore[reportPrivateUsage]
     for route in ("sync", "async"):
@@ -517,13 +611,19 @@ def test_the_source_nodes_own_output_is_its_whole_read(
     results: list[Any] = []
 
     class KeepingSync(SyncPipelineOrchestrator):
+        """Capture the sync run result for inspection."""
+
         def run(self, graph: Any, **kwargs: Any) -> Any:  # pyright: ignore[reportImplicitOverride, reportIncompatibleMethodOverride]
+            """Save and return the sync run result."""
             result = super().run(graph, **kwargs)
             results.append(result)
             return result
 
     class KeepingAsync(AsyncPipelineOrchestrator):
+        """Capture the async run result for inspection."""
+
         async def run_async(self, graph: Any, **kwargs: Any) -> Any:  # pyright: ignore[reportImplicitOverride, reportIncompatibleMethodOverride]
+            """Save and return the async run result."""
             result = await super().run_async(graph, **kwargs)
             results.append(result)
             return result
@@ -589,6 +689,7 @@ def test_typed_join_keys_with_nulls_match_the_whole_read(
     arrow_type: pa.DataType,
     values: list[Any],
 ) -> None:
+    """Match typed keys exactly and exclude null keys from the demand."""
     first, second = values
     table = pa.table(
         {
@@ -608,12 +709,14 @@ def test_typed_join_keys_with_nulls_match_the_whole_read(
     def capture_where(
         source: SpiralDBTableSource, condition: Condition
     ) -> SpiralDBTableSource:
+        """Record and apply the private condition passed to the source."""
         restrictions.append(condition)
         return where(source, condition)
 
     monkeypatch.setattr(SpiralDBTableSource, "where", capture_where)
 
     def steps(_small_input: Any) -> None:
+        """Join typed keys, including a null, against the registered table."""
         tags = ["unit", "key", "probe"] if multiple else ["key"]
         small_table = pa.table(
             {
@@ -636,6 +739,7 @@ def test_typed_join_keys_with_nulls_match_the_whole_read(
             "p",
             "typed",
             max_rows=None,
+            max_scan_bytes=None,
             tag_columns=["probe", "key", "unit"] if multiple else ["key"],
             tag_only_columns=True,
         )
@@ -674,12 +778,14 @@ def test_a_temporal_key_outside_python_range_falls_back_to_the_whole_read(
     arrow_type: pa.DataType,
     outside_python: int,
 ) -> None:
+    """Use a whole read when a temporal demand cannot be represented in Python."""
     table = pa.table(
         {"row_key": [1, 2], "key": pa.array([0, 1], arrow_type), "value": [10, 20]}
     )
     _write_key_table(project, table, ("row_key",))
 
     def steps(_small_input: Any) -> None:
+        """Build a join whose small input has an out-of-range temporal key."""
         other = ArrowTableSource(
             pa.table(
                 {
@@ -692,7 +798,12 @@ def test_a_temporal_key_outside_python_range_falls_back_to_the_whole_read(
             source_id="temporal_small",
         )
         big = SpiralDBTableSource(
-            "p", "typed", max_rows=None, tag_columns=["key"], tag_only_columns=True
+            "p",
+            "typed",
+            max_rows=None,
+            max_scan_bytes=None,
+            tag_columns=["key"],
+            tag_only_columns=True,
         )
         other.join(big, label="view")
 
@@ -709,6 +820,7 @@ def test_a_temporal_key_outside_python_range_falls_back_to_the_whole_read(
 def test_mismatched_join_key_types_are_refused_with_or_without_pushdown(
     project: Any, route: Route
 ) -> None:
+    """Raise the same validation error for mismatched Arrow key types."""
     orchestrator = (
         SyncPipelineOrchestrator if route == "sync" else AsyncPipelineOrchestrator
     )
@@ -756,6 +868,7 @@ def test_the_join_does_not_skip_source_record_id_validation(
     values: list[int | None] | pa.Array[Any],
     message: str,
 ) -> None:
+    """Raise the same error for invalid record IDs outside the demanded keys."""
     table = pa.table({"row_key": [1, 2], "rid": values, "key": ["wanted", "other"]})
     _write_key_table(project, table, primary)
     orchestrator = (
@@ -793,7 +906,10 @@ def test_custom_record_id_columns_covering_the_primary_key_allow_pushdown(
     route: Route,
     record_id_columns: tuple[str, str],
 ) -> None:
+    """Allow pushdown when custom record IDs still cover the full primary key."""
+
     def steps(small: Any) -> None:
+        """Join the small input to a source with custom record ID columns."""
         big = SpiralDBTableSource(
             "p",
             "units",
@@ -810,6 +926,7 @@ def test_custom_record_id_columns_covering_the_primary_key_allow_pushdown(
 
 @function_pod(output_keys=("score", "flag"))
 def score_or_fail(weight: float, note: str) -> tuple[float, bool]:
+    """Score the row unless its note identifies the test failure."""
     if note == "nA17":
         raise RuntimeError("the join's other input failed")
     return weight * 3, note.endswith("3")
@@ -819,7 +936,10 @@ def score_or_fail(weight: float, note: str) -> tuple[float, bool]:
 def test_a_failed_row_on_the_other_input_is_skipped_under_continue(
     project: Any, monkeypatch: pytest.MonkeyPatch, route: Route
 ) -> None:
+    """Join the successful rows when the other input has a failed row."""
+
     def steps(small: Any) -> None:
+        """Join the keyed source to a pod with one failing input row."""
         results: Any = score_or_fail.pod(small, label="results")
         big = SpiralDBTableSource("p", "wide", tag_only_columns=True, max_rows=None)
         results.join(big, label="view")
@@ -838,6 +958,7 @@ def test_a_failed_row_on_the_other_input_is_skipped_under_continue(
 def test_a_failure_on_the_other_input_is_raised_under_fail_fast(
     project: Any, route: Route
 ) -> None:
+    """Propagate a failing input row under either fail-fast orchestrator."""
     for pushdown in (True, False):
         job = PipelineJob(name="failing_other", database=InMemoryArrowDatabase())
         with job:
@@ -869,11 +990,13 @@ def test_a_failure_on_the_other_input_is_raised_under_fail_fast(
 async def test_the_async_run_can_be_cancelled_before_the_other_input_yields_keys(
     project: Any, pushdown: bool
 ) -> None:
+    """Allow cancellation while the other input has produced no demand."""
     started = asyncio.Event()
     release = asyncio.Event()
 
     @function_pod(output_keys=("score", "flag"))
     async def waiting_score(weight: float, note: str) -> tuple[float, bool]:
+        """Signal that scoring started and wait for the test to release it."""
         started.set()
         await release.wait()
         return weight * 3, note.endswith("3")
@@ -920,10 +1043,12 @@ async def test_the_async_run_can_be_cancelled_before_the_other_input_yields_keys
 def test_only_exactly_matched_key_types_are_pushed(
     arrow_type: pa.DataType, pushed: bool
 ) -> None:
+    """Admit only Arrow key types supported by exact pushdown."""
     assert key_demand.exact_key_type(arrow_type) is pushed
 
 
 def test_key_tuples_leave_out_nulls_and_repeats_in_any_column_order() -> None:
+    """Extract distinct, non-null tuples in the requested column order."""
     table = pa.table(
         {
             "unit": pa.array([3, 3, None, 17, 3], pa.int64()),
@@ -950,11 +1075,17 @@ def test_a_key_restricted_read_joins_the_scans_small_batches(project: Any) -> No
     batches of up to ``batch_rows`` rows (each batch pays a read's per-batch work
     once), with the same rows in the same order."""
     source = SpiralDBTableSource(
-        "p", "units", tag_only_columns=True, batch_rows=3, max_rows=None
+        "p",
+        "units",
+        tag_only_columns=True,
+        batch_rows=3,
+        max_rows=None,
+        max_scan_bytes=123,
     )
     tuples = [(unit, group) for group, unit in _WANTED]
     restricted = source.restricted_to_keys(("unit", "group"), tuples)
     assert restricted is not None
+    assert restricted.to_config()["max_scan_bytes"] == 123
     streams = list(restricted.snapshot_batch_streams())
     # Four key ranges, one row each: two batches of up to three rows, not four.
     assert [s.as_table().num_rows for s in streams] == [3, 1]
@@ -974,6 +1105,7 @@ def test_a_key_restricted_read_joins_the_scans_small_batches(project: Any) -> No
 
 
 def test_only_a_restrictable_source_answers_restricted_to_keys(project: Any) -> None:
+    """Check eligibility and the identity of a private single-key copy."""
     small = _small(("group", "unit"))
     assert small.restricted_to_keys(("group", "unit"), _WANTED) is None
     limited = SpiralDBTableSource("p", "wide", tag_only_columns=True, limit=5)

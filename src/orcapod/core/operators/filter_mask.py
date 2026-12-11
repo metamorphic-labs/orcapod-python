@@ -114,6 +114,10 @@ def _literal_scalar(arrow_type: pa.DataType, value: object) -> _Values:
     a timestamp is the count of the column's unit since the epoch.
     """
     if pa.types.is_floating(arrow_type):
+        if type(value) is int:
+            # A source's restriction takes an int for a float column when the column
+            # holds it exactly (``check_restriction``).
+            value = float(value)
         assert isinstance(value, float)
         if pa.types.is_float64(arrow_type):
             return pa.scalar(value, type=pa.float64())
@@ -222,14 +226,64 @@ def _term_mask(table: pa.Table, term: Term) -> _Values:
     return _compare(term.operator, computed.cast(scalar.type), scalar, floats)
 
 
+def _tuple_membership_key(
+    values: _Values, scalars: Sequence[_Values]
+) -> tuple[_Values, _Values]:
+    """Return ``values`` and the wanted ``scalars`` as one comparable type: a float as
+    a ``float64`` with ``-0.0`` read as ``0.0`` (Orcapod's float rule), any other
+    value in its literal's type (a string as a large string)."""
+    if pa.types.is_floating(values.type):
+        zero = pa.scalar(0.0, type=pa.float64())  # -0.0 + 0.0 is 0.0
+        column = pc.add(values.cast(pa.float64()), zero)
+        wanted = pc.add(pa.array([s.as_py() for s in scalars], type=pa.float64()), zero)
+        return column, wanted
+    set_type = scalars[0].type
+    wanted = pa.array([s.as_py() for s in scalars], type=set_type)
+    return values.cast(set_type), wanted
+
+
+def _tuple_membership_mask(table: pa.Table, node: TupleMembership) -> _Values:
+    """Return where the columns of ``node`` together are one of its tuples (ITL-2254).
+
+    Never a combination of one tuple's value in a column with another's in the next:
+    each row's values are coded column by column (the index among the wanted values of
+    each column, folded into one code per column prefix, renumbered at each step so a
+    code never outgrows the number of wanted tuples) and the code looked up among the
+    wanted tuples' codes. Values compare as ``Filter`` compares them (``0.0`` equals
+    ``-0.0``); a null in any of the columns is no match (``False``).
+    """
+    code: _Values = None
+    wanted_code: _Values = None
+    for index, path in enumerate(node.paths):
+        values = _compute_form(_resolve(table, path))
+        scalars = [_literal_scalar(values.type, row[index]) for row in node.rows]
+        column, wanted = _tuple_membership_key(values, scalars)
+        distinct = pc.unique(wanted)
+        row_index = pc.index_in(column, value_set=distinct).cast(pa.int64())
+        wanted_index = pc.index_in(wanted, value_set=distinct).cast(pa.int64())
+        if code is None:
+            code, wanted_code = row_index, wanted_index
+            continue
+        width = pa.scalar(len(distinct), type=pa.int64())
+        wanted_combined = pc.add(pc.multiply(wanted_code, width), wanted_index)
+        stage = pc.unique(wanted_combined)
+        wanted_code = pc.index_in(wanted_combined, value_set=stage).cast(pa.int64())
+        combined = pc.add(pc.multiply(code, width), row_index)
+        code = pc.index_in(combined, value_set=stage).cast(pa.int64())
+    return pc.fill_null(
+        pc.is_in(code, value_set=wanted_code), pa.scalar(False, type=pa.bool_())
+    )
+
+
 def _node_mask(table: pa.Table, node: Node) -> _Values:
     if isinstance(node, Term):
         return _term_mask(table, node)
     if isinstance(node, Negation):
         return pc.invert(_node_mask(table, node.child))
     if isinstance(node, TupleMembership):
-        # check_filter_condition refuses it first (ITL-2242).
-        raise TypeError("Filter takes no tuple membership (cols(...).is_in)")
+        # Only a source's restriction reaches here: check_filter_condition refuses a
+        # tuple membership first (ITL-2242).
+        return _tuple_membership_mask(table, node)
     if not node.children:
         # An empty AND holds everywhere; an empty OR nowhere.
         return pa.chunked_array(
