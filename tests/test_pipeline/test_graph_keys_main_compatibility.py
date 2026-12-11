@@ -24,6 +24,10 @@ difference is named by its code and asserted on both sides:
   (ITL-2068).
 - ITL-2073: function configurations record a Python callable separately from the
   logical name and record explicit schema overrides.
+- ITL-2237: pipeline-table and operator-cache rows store ``__node_hash`` under the
+  layouts ``pdb_v3`` and ``odb_v4``, and a saved job's run records ``node_hashes``.
+  The stored tables are compared without the column and under the earlier layout
+  names, and the saved bytes without ``node_hashes`` (checked present here).
 
 Everything else (labels, the compiled DAG, rows, stored tables, saved bytes, bind, rebind,
 unbind and the ITL-1469 refusals) must be identical. The main commit is required: without
@@ -274,7 +278,14 @@ def stored_tables(path: Path) -> dict[str, Any]:
     tables = {}
     for log in sorted(path.rglob("_delta_log")):
         table = DeltaTable(str(log.parent)).to_pyarrow_table()
-        tables[str(log.parent.relative_to(path))] = {
+        # ITL-2237: compared without the writer's node hash, under main's layouts.
+        if "__node_hash" in table.column_names:
+            table = table.drop(["__node_hash"])
+        name = str(log.parent.relative_to(path))
+        for layout, mains in (("pdb_v3", "pdb_v2"), ("odb_v4", "odb_v3")):
+            if name.endswith(layout):
+                name = name[: -len(layout)] + mains
+        tables[name] = {
             "schema": str(table.schema),
             "rows": sorted(map(repr, table.to_pylist())),
         }
@@ -975,6 +986,10 @@ def saved_bytes_for_main_comparison(saved_text: str) -> str:
     """Check the new function fields and compare all other saved bytes with main."""
     saved_file = json.loads(saved_text)
     assert json.dumps(saved_file, indent=2) == saved_text
+    if "run" in saved_file:
+        # ITL-2237: every function and operator node's node hash, text or null.
+        node_hashes = saved_file["run"].pop("node_hashes")
+        assert isinstance(node_hashes, dict) and node_hashes
     blueprint = saved_file["pipeline"] if "nodes" not in saved_file else saved_file
     for descriptor in blueprint["nodes"].values():
         if function := descriptor.get("function_config"):

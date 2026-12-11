@@ -352,10 +352,78 @@ def test_two_jobs_with_other_slot_names_each_see_their_own_rows(
     for index, job in enumerate((first, second)):
         job.save(tmp_path / f"{index}.json")
         loaded = PipelineJob.load(tmp_path / f"{index}.json", database)
-        _ = loaded.run(load_only=True)
+        slot = "units" if index == 0 else "cells"
+        loaded.bind(sources={slot: _source()})
+        _ = loaded.run(orchestrator=ORCHESTRATORS[orchestrator](), load_only=True)
         assert _totals(loaded.nodes["fn"].as_table()) == TOTALS
         view = PipelineJob.load(tmp_path / f"{index}.json", database, read_only=True)
         assert _totals(view.nodes["fn"].as_table()) == TOTALS
     for layout in ("pdb_v3", "odb_v4"):
         hashes = pc.unique(_table(database, layout).column(constants.NODE_HASH_COL))
         assert len(hashes) == 2, layout
+
+
+class _CustomSelect(SelectDataColumns):
+    """A user's operator: it has no node hash (its identity is not defined)."""
+
+
+@ORCHESTRATOR
+def test_rows_of_a_node_without_a_node_hash_store_a_null(orchestrator: str) -> None:
+    """A custom operator, and a function after it, store a null node hash and read it."""
+    database = InMemoryArrowDatabase()
+    slot = SourceNode(name="units", tag_schema=TAGS, data_schema=DATA)
+    job = PipelineJob(name="shared", database=database)
+    with job:
+        picked: Any = _CustomSelect(["x", "w"])(slot, label="pick")
+        combine.pod(picked, label="fn")
+    job.bind(sources={"units": _source()})
+    job.nodes["pick"].attach_databases(  # pyright: ignore[reportAttributeAccessIssue]  # an operator node
+        pipeline_database=database.at("shared"), cache_mode=CacheMode.LOG
+    )
+    _run(job, orchestrator)
+    database.flush()
+    for layout in ("pdb_v3", "odb_v4"):
+        stored = _table(database, layout)
+        assert stored.num_rows == 3
+        assert stored.column(constants.NODE_HASH_COL).null_count == 3, layout
+    assert _totals(job.nodes["fn"].as_source().as_table()) == TOTALS
+    assert sorted(
+        cast("list[int]", job.nodes["pick"].as_source().as_table()["x"].to_pylist())
+    ) == [10, 20, 30]
+
+
+@ORCHESTRATOR
+def test_a_loaded_job_reads_by_the_node_hashes_its_file_records(
+    orchestrator: str, tmp_path: Path
+) -> None:
+    """``run.node_hashes`` records each node's node hash; a loaded job reads by it.
+
+    Rows of the same content hash under another node hash, written after the save,
+    stay out of the loaded job's views: a read-only load and a load-only run.
+    """
+    import json
+
+    database = DeltaTableDatabase(tmp_path / "store")
+    job = _job(database, "units")
+    _run(job, orchestrator)
+    job.save(tmp_path / "job.json")
+    saved = json.loads((tmp_path / "job.json").read_text())
+    assert saved["run"]["node_hashes"] == {
+        label: job.nodes[label].node_hash().to_string() for label in ("fn", "sel")
+    }
+    (path,) = _paths(database, "pdb_v3")
+    stored = database.get_all_records(path, record_id_column=KEY)
+    assert stored is not None
+    database.add_records(
+        path,
+        _foreign_copy(stored, FOREIGN, [KEY, row_ids.RECORD_ID_COL]),
+        record_id_column=KEY,
+    )
+    database.flush()
+    view = PipelineJob.load(tmp_path / "job.json", database, read_only=True)
+    assert _totals(view.nodes["fn"].as_table()) == TOTALS
+    loaded = PipelineJob.load(tmp_path / "job.json", database)
+    loaded.bind(sources={"units": _source()})
+    _ = loaded.run(orchestrator=ORCHESTRATORS[orchestrator](), load_only=True)
+    assert _totals(loaded.nodes["fn"].as_table()) == TOTALS
+    assert _totals(loaded.nodes["fn"].as_source().as_table()) == TOTALS

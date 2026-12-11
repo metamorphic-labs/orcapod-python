@@ -67,7 +67,9 @@ class StoredFunctionResult:
     function_major: int
     function_type: str
     node_content_hash: ContentHash
-    node_hash: ContentHash
+    # ``None`` for rows written by a node without a node hash (a step after a
+    # custom operator).
+    node_hash: ContentHash | None
     arrow_schemas: tuple[pa.Schema, pa.Schema]
     pipeline_record_count: int
     _node: FunctionJobNode = field(repr=False, compare=False)
@@ -98,7 +100,7 @@ class StoredFunctionResult:
 
 
 # A stored node: its content hash and its node hash (ITL-2237).
-_StoredNodeKey = tuple[ContentHash, ContentHash]
+_StoredNodeKey = tuple[ContentHash, ContentHash | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,7 +252,8 @@ def _entry(
         databases={"pipeline": database, "result": result_database},
         job_content_hash=node_content_hash.to_string(),
         stored_tables=StoredFunctionTables(pipeline.path, result_path, schemas),
-        job_node_hash=node_hash.to_string(),
+        job_node_hash=None if node_hash is None else node_hash.to_string(),
+        node_hash_saved=True,
     )
     reader.job_name = pipeline_name
     return StoredFunctionResult(
@@ -352,7 +355,7 @@ def _pipeline_records_by_node(
         if ephemeral:
             continue
         content_hash = _stored_hash(raw_content_hash)
-        node_hash = _stored_hash(raw_node_hash)
+        node_hash = None if raw_node_hash is None else _stored_hash(raw_node_hash)
         if not isinstance(result_id, bytes) or len(result_id) != 16:
             raise InputValidationError("Invalid result ID.")
         if instance_digest is not None and content_hash.to_hex() != instance_digest:
@@ -524,7 +527,7 @@ def discover_function_results(
                 entry.function_major,
                 entry.function_type,
                 entry.node_content_hash.to_string(),
-                entry.node_hash.to_string(),
+                "" if entry.node_hash is None else entry.node_hash.to_string(),
             ),
         )
     )

@@ -179,6 +179,10 @@ class TestReadOnlyOperatorNode:
             input_streams=(),
             databases={"pipeline": store.at(JOB_NAME)},
             job_content_hash=ran.content_hash().to_string(),
+            # A node rebuilt without its inputs reads by the node hash its run's
+            # rows hold, as a saved job records it (``run.node_hashes``, ITL-2237).
+            job_node_hash=ran.node_hash().to_string(),
+            node_hash_saved=True,
         )
 
     def test_it_names_the_data_context_saved_with_it(self, tmp_path: pathlib.Path):

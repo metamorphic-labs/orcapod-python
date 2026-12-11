@@ -446,28 +446,36 @@ def _pipeline_meta_schema() -> pa.Schema:
     )
 
 
-def _own_rows_mask(table: pa.Table, own: Mapping[str, bytes]) -> Any:
+def own_rows_mask(table: pa.Table, own: Mapping[str, bytes | None]) -> Any:
     """Return whether each row of ``table`` holds every value of ``own`` (ITL-2237).
 
+    A ``None`` value matches a null.
+
     Args:
-        table: A stored pipeline table.
-        own: A node's values (``FunctionJobNode._own_row_values``).
+        table: A stored pipeline or operator-cache table.
+        own: Column to the labelled hash the node's rows hold
+            (``FunctionJobNode._own_row_values``).
     """
     mask: Any = pa.chunked_array([pa.repeat(True, table.num_rows)], pa.bool_())
     for column, value in own.items():
-        mask = pc.and_(
-            mask, pc.equal(table[column], pa.scalar(value, pa.large_binary()))
+        holds = (
+            pc.is_null(table[column])
+            if value is None
+            else pc.fill_null(
+                pc.equal(table[column], pa.scalar(value, pa.large_binary())), False
+            )
         )
-    return pc.fill_null(mask, False)
+        mask = pc.and_(mask, holds)
+    return mask
 
 
-def _own_rows(table: pa.Table, own: Mapping[str, bytes]) -> pa.Table:
+def _own_rows(table: pa.Table, own: Mapping[str, bytes | None]) -> pa.Table:
     """Return the rows of ``table`` that are the node's of ``own`` (ITL-2237)."""
-    return table.filter(_own_rows_mask(table, own))
+    return table.filter(own_rows_mask(table, own))
 
 
 def require_discoverable_pipeline_records(
-    table: pa.Table, *, own: Mapping[str, bytes] | None = None
+    table: pa.Table, *, own: Mapping[str, bytes | None] | None = None
 ) -> None:
     """Validate the table bookkeeping and read lineage for the selected node.
 
@@ -496,7 +504,7 @@ def require_discoverable_pipeline_records(
     if own is None:
         read_stored_lineage(table)
     else:
-        read_stored_lineage(table, rows=pc.indices_nonzero(_own_rows_mask(table, own)))
+        read_stored_lineage(table, rows=pc.indices_nonzero(own_rows_mask(table, own)))
 
 
 def _large_layout(table: "pa.Table") -> "pa.Table":
@@ -1871,38 +1879,52 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
     # A restored node's latest committed run, independent of held output and
     # of later bindings. Its path can differ from the descriptor's path.
     _committed_run: tuple[ContentHash, tuple[str, ...]] | None = None
-    # The node hash a node reopened without its upstreams (a stored binding, a
-    # discovered table) reads its rows by: the node hash of the node that wrote
-    # them, saved with the locator or read from the table (ITL-2237).
+    # The node hash of the node that wrote the rows a reopened node reads (a
+    # loaded job, a stored binding, a discovered table), when it was saved with
+    # it: ``None`` saved means the writer had no node hash (ITL-2237).
     _saved_node_hash: str | None = None
+    _node_hash_saved: bool = False
 
-    def _stored_view_node_hash(self) -> ContentHash:
-        """Return the node hash the stored view selects pipeline rows by (ITL-2237).
+    def _stored_view_node_hash(self) -> ContentHash | None:
+        """Return the node hash this node's pipeline rows store (ITL-2237).
 
-        A node reopened without its upstreams uses the node hash it was reopened
-        with; every other node uses its own ``node_hash()``, which does not depend
-        on the bindings.
+        A reopened node uses the node hash saved with it; every other node its own
+        ``node_hash()``, which does not depend on the bindings. ``None`` where the
+        node hash is undefined (a step after a custom operator): such rows store
+        a null node hash.
         """
-        if self._saved_node_hash is not None:
-            return ContentHash.from_string(self._saved_node_hash)
-        return self.node_hash()
+        if self._node_hash_saved:
+            return (
+                None
+                if self._saved_node_hash is None
+                else ContentHash.from_string(self._saved_node_hash)
+            )
+        from orcapod.pipeline.graph_keys import defined_node_hash
 
-    def _own_row_values(self, saved_hash: ContentHash | None) -> dict[str, bytes]:
+        defined = defined_node_hash(self)
+        return None if defined is None else ContentHash.from_string(defined)
+
+    def _own_row_values(
+        self, saved_hash: ContentHash | None
+    ) -> dict[str, bytes | None]:
         """Return the stored values that make a pipeline row this node's (ITL-2237).
 
         A row is this node's when it holds both this node's content hash (or the
         selected saved run's) and its node hash: one table holds the rows of
         every node with one pipeline hash, also of nodes bound to the same
-        sources under other slot names.
+        sources under other slot names. A null node hash matches a null.
 
         Args:
             saved_hash: The saved run's content hash, or ``None`` for the live one.
         """
+        node_hash = self._stored_view_node_hash()
         return {
             constants.NODE_CONTENT_HASH_COL: (
                 saved_hash or self.content_hash()
             ).to_prefixed_digest(),
-            constants.NODE_HASH_COL: self._stored_view_node_hash().to_prefixed_digest(),
+            constants.NODE_HASH_COL: None
+            if node_hash is None
+            else node_hash.to_prefixed_digest(),
         }
 
     @property
@@ -2351,6 +2373,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         stored_tables: StoredFunctionTables | None = None,
         function_pod: FunctionPodProtocol | None = None,
         job_node_hash: str | None = None,
+        node_hash_saved: bool = False,
     ) -> "FunctionJobNode":
         """Restore a function job node and its saved run's database metadata.
 
@@ -2377,9 +2400,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             stored_tables: Paths and schemas recovered directly from a database.
             function_pod: The restored function pod, if available.
             job_node_hash: The node hash of the node that wrote the records being
-                read, for a node reopened without its upstreams (a stored binding,
-                a discovered table); its stored view selects rows by it
-                (ITL-2237). ``None`` uses the node's own ``node_hash()``.
+                read (a loaded job, a stored binding, a discovered table); its
+                stored view selects rows by it (ITL-2237). Read only with
+                ``node_hash_saved``; ``None`` then means the writer had none.
+            node_hash_saved: Whether ``job_node_hash`` was saved. Without it the
+                node uses its own ``node_hash()``.
 
         Returns:
             A runnable node or a node that can only replay stored results.
@@ -2412,6 +2437,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             node._descriptor = descriptor
             node._stored_content_hash = job_content_hash
             node._saved_node_hash = job_node_hash
+            node._node_hash_saved = node_hash_saved
             node._stored_schema = descriptor.get("output_schema", {})
             node._expected_row_count = expected_row_count
             if node._pipeline_database is None:
@@ -2450,6 +2476,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         # A run hash names historical rows. An unbound branch has no run hash.
         node._stored_content_hash = job_content_hash
         node._saved_node_hash = job_node_hash
+        node._node_hash_saved = node_hash_saved
         node._discovered_storage = stored_tables
         node._stored_pipeline_hash = descriptor.get("pipeline_hash")
         node._stored_schema = descriptor.get("output_schema", {})
@@ -4681,7 +4708,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 constants.NODE_CONTENT_HASH_COL: [
                     self.content_hash().to_prefixed_digest()
                 ],
-                constants.NODE_HASH_COL: [self.node_hash().to_prefixed_digest()],
+                constants.NODE_HASH_COL: [
+                    self._own_row_values(None)[constants.NODE_HASH_COL]
+                ],
                 constants.INPUT_DATA_HASH_COL: [
                     input_data.content_hash().to_prefixed_digest()
                 ],
@@ -5179,7 +5208,12 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         # filter to rows written by this node to prevent cross-node contamination.
         if own_values is not None:
             taginfo_df = taginfo_df.filter(
-                *(pl.col(column) == value for column, value in own_values.items())
+                *(
+                    pl.col(column).is_null()
+                    if value is None
+                    else pl.col(column) == value
+                    for column, value in own_values.items()
+                )
             )
 
         # Partition by IS_EPHEMERAL_COL (backward-compat: missing col → all persistent)
