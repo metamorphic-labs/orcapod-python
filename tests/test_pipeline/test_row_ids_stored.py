@@ -1,8 +1,8 @@
 """The three row ids as a job stores them (ITL-1471, stage 1 of ITL-1466).
 
-A function node's pipeline table (``pdb_v2``) holds, for every row, its instance id
+A function node's pipeline table (``pdb_v3``) holds, for every row, its instance id
 (``__pipeline_instance_id``) and, as its key, its record id. A side-effect log
-(``tdb_v2``) is keyed by the entry id. The operator cache (``odb_v3``) stores the entry
+(``tdb_v2``) is keyed by the entry id. The operator cache (``odb_v4``) stores the entry
 id and an insertion time beside its row key.
 
 The job is ``rows -> f -> g -> tell``: ``f`` has two outputs, so ``g``'s input has two
@@ -219,7 +219,7 @@ def test_every_pipeline_row_gives_its_instance_and_record_id_again(
     """Recomputed from the columns a row stores, each id is the stored one."""
     database = InMemoryArrowDatabase()
     _run(_job(database, InMemoryArrowDatabase(), arrangement), orchestrator)
-    stored = _table(database, function, "pdb_v2")
+    stored = _table(database, function, "pdb_v3")
     assert stored.num_rows == 3
     assert "__pipeline_entry_id" not in stored.column_names
     assert "__pipeline_recomputation_index" not in stored.column_names
@@ -271,7 +271,7 @@ def test_the_stored_instance_ids_are_those_of_the_rows_the_node_was_given(
         row_ids.instance_id(HASHER, tag, data).to_prefixed_digest()
         for tag, data in job.nodes["f"].iter_data()
     }
-    stored = _table(database, "add", "pdb_v2")
+    stored = _table(database, "add", "pdb_v3")
     assert set(_values(stored, "__pipeline_instance_id")) == given
     assert len(given) == 3
 
@@ -284,7 +284,7 @@ def test_the_two_arrangements_store_the_same_instance_ids(orchestrator: str) -> 
         database = InMemoryArrowDatabase()
         _run(_job(database, InMemoryArrowDatabase(), arrangement), orchestrator)
         seen.append(
-            sorted(_values(_table(database, "inc", "pdb_v2"), "__pipeline_instance_id"))
+            sorted(_values(_table(database, "inc", "pdb_v3"), "__pipeline_instance_id"))
         )
     assert seen[0] == seen[1]
 
@@ -374,8 +374,8 @@ def test_a_token_only_change_records_new_instances_and_computes_and_delivers_not
     database = InMemoryArrowDatabase()
     _run(_job(database, InMemoryArrowDatabase(), arrangement), orchestrator)
     assert (calls["f"], calls["g"], len(delivered)) == (3, 3, 3)
-    g_before = _table(database, "add", "pdb_v2")
-    f_before = _table(database, "inc", "pdb_v2")
+    g_before = _table(database, "add", "pdb_v3")
+    f_before = _table(database, "inc", "pdb_v3")
     log_before = _table(database, "tdb_v2")
 
     # A later session: the ephemeral results of ``f`` are gone, so ``f`` computes
@@ -386,7 +386,7 @@ def test_a_token_only_change_records_new_instances_and_computes_and_delivers_not
     assert calls["g"] == 3, "g was called again for an input it has a result for"
     assert len(delivered) == 3, "a side effect was delivered again"
 
-    g_after = _table(database, "add", "pdb_v2")
+    g_after = _table(database, "add", "pdb_v3")
     assert g_after.num_rows == 6
     assert len(set(_values(g_after, "__pipeline_instance_id"))) == 6
     assert len(set(_values(g_after, KEY))) == 6
@@ -415,7 +415,7 @@ def test_a_token_only_change_records_new_instances_and_computes_and_delivers_not
     )
 
     # ``f`` recomputed: a new row per instance, under the same instance id.
-    f_after = _table(database, "inc", "pdb_v2")
+    f_after = _table(database, "inc", "pdb_v3")
     assert f_after.num_rows == 6
     assert set(_values(f_after, "__pipeline_instance_id")) == set(
         _values(f_before, "__pipeline_instance_id")
@@ -434,12 +434,12 @@ def test_an_identical_repeat_writes_no_row(orchestrator: str) -> None:
     database, ephemeral = InMemoryArrowDatabase(), InMemoryArrowDatabase()
     _run(_job(database, ephemeral), orchestrator)
     before = {
-        name: _table(database, name, "pdb_v2").sort_by(KEY) for name in ("inc", "add")
+        name: _table(database, name, "pdb_v3").sort_by(KEY) for name in ("inc", "add")
     }
     _run(_job(database, ephemeral), orchestrator)
     assert (calls["f"], calls["g"], len(delivered)) == (3, 3, 3)
     for name, table in before.items():
-        assert _table(database, name, "pdb_v2").sort_by(KEY).equals(table), name
+        assert _table(database, name, "pdb_v3").sort_by(KEY).equals(table), name
 
 
 def test_recording_one_instance_and_result_again_is_skipped() -> None:
@@ -448,7 +448,7 @@ def test_recording_one_instance_and_result_again_is_skipped() -> None:
     job = _job(database, InMemoryArrowDatabase())
     _run(job, "sync")
     node: Any = job.nodes["g"]
-    before = _table(database, "add", "pdb_v2").sort_by(KEY)
+    before = _table(database, "add", "pdb_v3").sort_by(KEY)
     result_ids = {
         instance: uuid.UUID(bytes=result_id)
         for instance, result_id in zip(
@@ -464,7 +464,7 @@ def test_recording_one_instance_and_result_again_is_skipped() -> None:
             computed=False,
         )
     database.flush()
-    assert _table(database, "add", "pdb_v2").sort_by(KEY).equals(before)
+    assert _table(database, "add", "pdb_v3").sort_by(KEY).equals(before)
 
 
 # ---------------------------------------------------------------------------
@@ -493,7 +493,7 @@ def test_the_operator_cache_stores_the_entry_id_of_every_row(
     database = InMemoryArrowDatabase()
     job = _operator_job(database, arrangement)
     _run(job, orchestrator)
-    stored = _table(database, "odb_v3")
+    stored = _table(database, "odb_v4")
     assert stored.num_rows == 3
     assert stored.schema.field("__pipeline_entry_id").type == pa.large_binary()
     assert not stored.schema.field("__pipeline_entry_id").nullable
@@ -518,9 +518,15 @@ def test_neither_stored_column_is_part_of_the_row_key(orchestrator: str) -> None
     """The row key is the hash of the row without the entry id and the time."""
     database = InMemoryArrowDatabase()
     _run(_operator_job(database, "as_declared"), orchestrator)
-    stored = _table(database, "odb_v3")
+    stored = _table(database, "odb_v4")
     hashed = stored.drop(
-        [KEY, "__pipeline_entry_id", "__recorded_at", constants.DATA_CONTEXT_COL]
+        [
+            KEY,
+            "__pipeline_entry_id",
+            "__recorded_at",
+            constants.DATA_CONTEXT_COL,
+            constants.NODE_HASH_COL,
+        ]
     )
     for i in range(stored.num_rows):
         assert (
@@ -535,12 +541,12 @@ def test_a_row_passed_again_keeps_its_first_insertion_time(orchestrator: str) ->
     database = InMemoryArrowDatabase()
     job = _operator_job(database, "as_declared")
     _run(job, orchestrator)
-    first = _table(database, "odb_v3").sort_by(KEY)
+    first = _table(database, "odb_v4").sort_by(KEY)
     # The same job runs again over the same rows (cleared, or nothing would run).
     for label in ("f", "sel"):
         job.nodes[label].clear_cache()  # pyright: ignore[reportAttributeAccessIssue]  # job.nodes is typed by the node protocol; every job node has clear_cache
     _run(job, orchestrator)
-    assert _table(database, "odb_v3").sort_by(KEY).equals(first)
+    assert _table(database, "odb_v4").sort_by(KEY).equals(first)
     assert calls["f"] == 3
 
 
@@ -781,7 +787,7 @@ def test_a_node_given_a_placeholder_finds_its_result_by_the_input_hash(
         (tag.as_dict()["subject"], tag.as_dict()["session"]): data.as_dict()["z"]
         for tag, data in first.nodes["g"].iter_data()
     }
-    stored_before = _table(database, "add", "pdb_v2").sort_by(KEY)
+    stored_before = _table(database, "add", "pdb_v3").sort_by(KEY)
     stored_instances = set(_values(stored_before, "__pipeline_instance_id"))
     calls.clear()
 
@@ -805,7 +811,7 @@ def test_a_node_given_a_placeholder_finds_its_result_by_the_input_hash(
     assert calls == Counter(), "a function was called for a placeholder input"
     database.flush()
     # No pipeline row is written for a placeholder input (ITL-1475 reconsiders it).
-    assert _table(database, "add", "pdb_v2").sort_by(KEY).equals(stored_before)
+    assert _table(database, "add", "pdb_v3").sort_by(KEY).equals(stored_before)
 
 
 def _through_channels(
@@ -941,7 +947,7 @@ def _replay_fall_through(
     )
     assert calls == computed
 
-    stored = _table(database, "inc", "pdb_v2")
+    stored = _table(database, "inc", "pdb_v3")
     by_tag = {(tag["subject"], tag["session"]): row for tag, row in emitted}
     hashes_by_instance: dict[bytes, bytes] = {}
     for record in stored.to_pylist():
@@ -980,7 +986,7 @@ def test_placeholders_fed_through_the_async_route_find_their_results(
         (tag.as_dict()["subject"], tag.as_dict()["session"]): data.as_dict()["z"]
         for tag, data in first.nodes["g"].iter_data()
     }
-    stored_before = _table(database, "add", "pdb_v2").sort_by(KEY)
+    stored_before = _table(database, "add", "pdb_v3").sort_by(KEY)
     calls.clear()
 
     later = _job(database, InMemoryArrowDatabase(), arrangement)
@@ -996,7 +1002,7 @@ def test_placeholders_fed_through_the_async_route_find_their_results(
     assert len(sent) == 3
     assert calls == Counter(), "a function was called for a placeholder input"
     database.flush()
-    assert _table(database, "add", "pdb_v2").sort_by(KEY).equals(stored_before)
+    assert _table(database, "add", "pdb_v3").sort_by(KEY).equals(stored_before)
 
 
 @pytest.mark.parametrize("path", ["sync", "async"])
@@ -1009,7 +1015,7 @@ def test_a_placeholder_whose_result_is_not_stored_is_refused(path: str) -> None:
     """
     database = InMemoryArrowDatabase()
     _run(_job(database, InMemoryArrowDatabase()), "sync")
-    stored_before = _table(database, "add", "pdb_v2").sort_by(KEY)
+    stored_before = _table(database, "add", "pdb_v3").sort_by(KEY)
     calls.clear()
 
     later = _job(database, InMemoryArrowDatabase())
@@ -1031,7 +1037,7 @@ def test_a_placeholder_whose_result_is_not_stored_is_refused(path: str) -> None:
             assert error.subgroup(EphemeralResultMissingError) is not None
     assert calls == Counter()
     database.flush()
-    assert _table(database, "add", "pdb_v2").sort_by(KEY).equals(stored_before)
+    assert _table(database, "add", "pdb_v3").sort_by(KEY).equals(stored_before)
 
 
 # ---------------------------------------------------------------------------
@@ -1062,7 +1068,7 @@ def test_each_jobs_trace_finds_its_own_record_after_a_token_only_rerun(
     assert len(before) == 3
     second = _job(database, InMemoryArrowDatabase(), arrangement)
     _run(second, orchestrator)
-    stored = _table(database, "add", "pdb_v2")
+    stored = _table(database, "add", "pdb_v3")
     assert stored.num_rows == 6
 
     records: dict[str, set[str]] = {}
@@ -1218,7 +1224,7 @@ def test_a_stored_row_keeps_the_token_columns_its_instance_id_was_made_from(
     assert calls["combine"] == 3
     database.flush()
 
-    stored = _table(database, function.__name__, "pdb_v2")
+    stored = _table(database, function.__name__, "pdb_v3")
     assert stored.num_rows == 3
     # The stored token columns have the stream's types, in every row.
     token_a, token_b = TOKEN_COLUMNS[tokens]
@@ -1256,7 +1262,7 @@ def test_a_stored_row_keeps_the_token_columns_its_instance_id_was_made_from(
     )
     assert calls == Counter()
     database.flush()
-    assert _table(database, function.__name__, "pdb_v2").num_rows == 3
+    assert _table(database, function.__name__, "pdb_v3").num_rows == 3
 
 
 def _ordinary_streams() -> dict[str, Any]:
@@ -1367,7 +1373,7 @@ def test_rows_with_no_token_store_null_tokens_and_recompute_their_ids(
         out = _through_channels(node, rows)
     assert len(out) == 3 and calls["combine"] == 3
     database.flush()
-    stored = _table(database, "combine_nested_lists", "pdb_v2")
+    stored = _table(database, "combine_nested_lists", "pdb_v3")
     assert stored.num_rows == 3
     tokens = [n for n in stored.column_names if n.startswith("_input_source_")]
     assert tokens == ["_input_source_a", "_input_source_b"]

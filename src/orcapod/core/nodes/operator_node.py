@@ -997,6 +997,20 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
     _PUBLICATION_UNAVAILABLE = "publications do not include operator results"
 
     _committed_run_content_hash: ContentHash | None = None
+    # The node hash a node reopened without its upstreams (a stored binding)
+    # reads its rows by: the node hash of the node that wrote them (ITL-2237).
+    _saved_node_hash: str | None = None
+
+    def _stored_view_node_hash(self) -> ContentHash:
+        """Return the node hash the stored view selects cached rows by (ITL-2237).
+
+        A node reopened without its upstreams uses the node hash it was reopened
+        with; every other node uses its own ``node_hash()``, which does not depend
+        on the bindings.
+        """
+        if self._saved_node_hash is not None:
+            return ContentHash.from_string(self._saved_node_hash)
+        return self.node_hash()
 
     def _object_hash(self) -> ContentHash:
         """Key a runnable operator by its bindings independently of the stored run."""
@@ -1128,6 +1142,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         """Refuse a database that cannot store this node's cache (ITL-1162).
 
         With caching on, checks the cache's own columns (``__node_content_hash``,
+        ``__node_hash``,
         ``__data_context``, and the entry id and insertion time every row is stored
         with, ``_stored_only_fields``). For writable SpiralDB, it also checks the
         output columns whose Arrow types are known without reading rows.
@@ -1154,6 +1169,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 pa.schema(
                     [
                         pa.field(constants.NODE_CONTENT_HASH_COL, pa.large_binary()),
+                        pa.field(constants.NODE_HASH_COL, pa.large_binary()),
                         data_context_field(),
                         *_stored_only_fields(),
                     ]
@@ -1229,6 +1245,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         restore_cache_path: bool = False,
         fresh_run: bool = False,
         excluded_from_publication: bool = False,
+        job_node_hash: str | None = None,
     ) -> OperatorJobNode:
         """Construct an OperatorJobNode from a serialized descriptor.
 
@@ -1257,6 +1274,10 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 load that skips reconstructing the operator.
             fresh_run: Use the restored operator as a fresh step in a pipeline job template.
             excluded_from_publication: Keep graph metadata without opening an operator reader.
+            job_node_hash: The node hash of the node that wrote the rows being read,
+                for a node reopened without its upstreams (a stored binding); its
+                stored view selects rows by it (ITL-2237). ``None`` uses the node's
+                own ``node_hash()``.
 
         Returns:
             A new ``OperatorJobNode`` instance.
@@ -1305,6 +1326,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             # names the table the run's rows are stored in.
             node._stored_pipeline_hash = descriptor.get("pipeline_hash")
             node._saved_run_content_hash = job_content_hash
+            node._saved_node_hash = job_node_hash
             node._expected_row_count = expected_row_count
             node._load_status = LoadStatus.FULL
             node._loaded = not fresh_run
@@ -1362,6 +1384,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         node._descriptor = descriptor
         node._stored_schema = descriptor.get("output_schema", {})
         node._saved_run_content_hash = job_content_hash
+        node._saved_node_hash = job_node_hash
         node._expected_row_count = expected_row_count
         node._stored_pipeline_hash = descriptor.get("pipeline_hash")
         node._stored_pipeline_path = tuple(descriptor.get("pipeline_path", ()))
@@ -1545,7 +1568,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
     def _filter_by_content_hash(
         self, table: pa.Table, content_hash: ContentHash
     ) -> pa.Table:
-        """Filter *table* to rows whose ``NODE_CONTENT_HASH_COL`` matches the run.
+        """Filter *table* to the rows of the run: its content hash and node hash.
 
         Only applied when ``table_scope="pipeline_hash"`` because in that mode
         multiple runs share the same DB table and must be disambiguated at read
@@ -1569,9 +1592,20 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 "this column as large_string. Drop and recreate the affected pipeline "
                 "DB tables (see docs/dev/design_issues/ ON1)."
             )
-        own_hash = content_hash.to_prefixed_digest()
-        mask = pc.equal(table.column(col_name), own_hash)
-        return table.filter(mask)
+        # One table holds the rows of every node with one pipeline hash, also of
+        # nodes bound to the same sources under other slot names: a row is this
+        # node's when it holds its content hash and its node hash (ITL-2237).
+        own = {
+            col_name: content_hash.to_prefixed_digest(),
+            constants.NODE_HASH_COL: self._stored_view_node_hash().to_prefixed_digest(),
+        }
+        mask: Any = pa.chunked_array([pa.repeat(True, table.num_rows)], pa.bool_())
+        for column, value in own.items():
+            mask = pc.and_(
+                mask,
+                pc.equal(table.column(column), pa.scalar(value, pa.large_binary())),
+            )
+        return table.filter(pc.fill_null(mask, False))
 
     # ------------------------------------------------------------------
     # Computation and caching
@@ -1658,6 +1692,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         )
 
         # Per-row record hashes for dedup: hash(tag + data + system_tags + node_content_hash).
+        # The node hash of the node that writes the rows (ITL-2237) is stored
+        # beside them and read back to select a stored view.
         # The same pass gives each row its entry id: its tags, system tags and the
         # hash of its data (``row_ids.entry_id``), the id a side effect keys the
         # row by. It is no part of the row key.
@@ -1680,6 +1716,12 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             0,
             self.HASH_COLUMN_NAME,
             pa.array(record_hashes, type=pa.large_binary()),
+        ).append_column(
+            constants.NODE_HASH_COL,
+            pa.array(
+                [self._stored_view_node_hash().to_prefixed_digest()] * n_rows,
+                type=pa.large_binary(),
+            ),
         )
         # Appended after the row key is computed, so neither enters it: the entry
         # id, and the time of insertion. A row already stored is skipped below and
@@ -1719,7 +1761,11 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             raise OrcapodDatabaseWriteError(path, node_label=self.label) from exc
 
         self._cached_output_table = output_table.drop(
-            [self.HASH_COLUMN_NAME, constants.NODE_CONTENT_HASH_COL]
+            [
+                self.HASH_COLUMN_NAME,
+                constants.NODE_CONTENT_HASH_COL,
+                constants.NODE_HASH_COL,
+            ]
         )
 
     def _stage_committed_run(self, publication: RunPublication) -> None:
@@ -1765,7 +1811,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         A derived source can retain the time to choose which stored row to serve.
 
         Returns:
-            The rows, with ``HASH_COLUMN_NAME`` and ``NODE_CONTENT_HASH_COL`` and without
+            The rows, with ``HASH_COLUMN_NAME``, ``NODE_CONTENT_HASH_COL`` and
+            ``NODE_HASH_COL`` and without
             the ``__data_context`` column, or ``None`` when the table does not exist.
 
         Raises:
@@ -1791,6 +1838,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 (
                     self.HASH_COLUMN_NAME,
                     constants.NODE_CONTENT_HASH_COL,
+                    constants.NODE_HASH_COL,
                     constants.DATA_CONTEXT_COL,
                     *_STORED_ONLY_COLUMNS,
                 ),
@@ -1908,7 +1956,11 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             # Drop internal columns that must not surface to stream consumers.
             cols_to_drop = [
                 c
-                for c in [constants.NODE_CONTENT_HASH_COL, self.HASH_COLUMN_NAME]
+                for c in [
+                    constants.NODE_CONTENT_HASH_COL,
+                    constants.NODE_HASH_COL,
+                    self.HASH_COLUMN_NAME,
+                ]
                 if c in records_table.column_names
             ]
             if cols_to_drop:
@@ -2453,7 +2505,11 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         # Always drop internal row-level columns.
         drop_columns = [
             c
-            for c in [constants.NODE_CONTENT_HASH_COL, self.HASH_COLUMN_NAME]
+            for c in [
+                constants.NODE_CONTENT_HASH_COL,
+                constants.NODE_HASH_COL,
+                self.HASH_COLUMN_NAME,
+            ]
             if c in results.column_names
         ]
         if not column_config.meta and not column_config.all_info:

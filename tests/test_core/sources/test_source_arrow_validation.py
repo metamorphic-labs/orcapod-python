@@ -1966,7 +1966,7 @@ def test_derived_source_checks_reserved_columns_before_filtering_storage(
         ) -> pa.Table | None:
             """Add a reserved column to the stored operator table."""
             table = super().get_all_records(record_path, *args, **kwargs)
-            if table is not None and record_path[-1] == "odb_v3":
+            if table is not None and record_path[-1] == "odb_v4":
                 return table.append_column("__raw_missing", pa.nulls(table.num_rows))
             return table
 
@@ -1991,7 +1991,7 @@ def test_derived_source_checks_reserved_columns_before_filtering_storage(
     )
     with pytest.raises(
         InputValidationError,
-        match=r"'__raw_missing'.*reserved.*odb_v3",
+        match=r"'__raw_missing'.*reserved.*odb_v4",
     ):
         derived.as_table()
 
@@ -2373,12 +2373,12 @@ def test_operator_storage_refuses_reserved_user_columns(
 
     def read_legacy_rows(path: tuple[str, ...], *args: Any, **kwargs: Any):
         table = read(path, *args, **kwargs)
-        if table is not None and path[-1] == "odb_v3":
+        if table is not None and path[-1] == "odb_v4":
             return table.append_column("_foo", pa.array([4] * table.num_rows))
         return table
 
     monkeypatch.setattr(store, "get_all_records", read_legacy_rows)
-    with pytest.raises(InputValidationError, match="'_foo'.*reserved.*odb_v3"):
+    with pytest.raises(InputValidationError, match="'_foo'.*reserved.*odb_v4"):
         if view == "operator-records":
             node.get_all_records()
         elif view == "derived":
@@ -2473,7 +2473,7 @@ def test_stored_operator_checks_user_names_from_descriptor() -> None:
     job.run()
 
     legacy_name = "_tag_legacy"
-    path = (*node.node_identity_path, "odb_v3")
+    path = (*node.node_identity_path, "odb_v4")
     records = store.get_all_records(path, record_id_column=node.HASH_COLUMN_NAME)
     assert records is not None
     legacy_records = records.append_column(legacy_name, pa.array([4, 5]))
@@ -2494,7 +2494,7 @@ def test_stored_operator_checks_user_names_from_descriptor() -> None:
         databases={"pipeline": legacy_store},
         job_content_hash=node.content_hash().to_string(),
     )
-    with pytest.raises(InputValidationError, match="'_tag_legacy'.*reserved.*odb_v3"):
+    with pytest.raises(InputValidationError, match="'_tag_legacy'.*reserved.*odb_v4"):
         loaded.get_all_records(all_info=True)
 
 

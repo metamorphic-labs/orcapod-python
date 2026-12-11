@@ -82,7 +82,7 @@ pytestmark = [
 ]
 
 JOB = "itl1844"
-LAYOUTS = ("odb_v3", "pdb_v2", "rdb_v1", "sdb_v2", "tdb_v2")
+LAYOUTS = ("odb_v4", "pdb_v3", "rdb_v1", "sdb_v2", "tdb_v2")
 # Filled by each run with its own time or a random id.
 VOLATILE = {
     "__data_id",
@@ -1045,7 +1045,7 @@ def test_a_retried_attachment_flush_runs_under_its_dataset_scope() -> None:
     _ = job.run()
     assert checks
     # The retry wrote the old attachment's operator cache, under a scope of its dataset.
-    assert [p[-1] for p in _database("a").list_table_paths()] == ["odb_v3"]
+    assert [p[-1] for p in _database("a").list_table_paths()] == ["odb_v4"]
 
 
 def _wrapped(database: Any) -> ExtensionAwareDatabase:
@@ -2061,7 +2061,7 @@ def test_a_permanent_result_failure_keeps_the_rows_before_it(
             )
     totals = [] if results is None else cast("list[int]", results["total"].to_pylist())
     assert sorted(totals) == kept
-    records = stored.get("pdb_v2")
+    records = stored.get("pdb_v3")
     result_ids = (
         [] if results is None else cast("list[bytes]", results["result_id"].to_pylist())
     )
@@ -2128,7 +2128,7 @@ def test_a_partly_accepted_result_batch_leaves_no_dangling_pipeline_record(
     results = stored.get("rdb_v1")
     assert results is not None
     assert results["total"].to_pylist() == [batch[-1]]
-    records = stored.get("pdb_v2")
+    records = stored.get("pdb_v3")
     assert records is None or records.num_rows == 0
 
 
@@ -2197,7 +2197,7 @@ def test_an_ambiguous_batch_reply_keeps_the_accepted_prefix_recoverable(
                 cast("list[int]", tables["rdb_v1"]["total"].to_pylist()),
             )
         )
-        records = tables.get("pdb_v2")
+        records = tables.get("pdb_v3")
         ids = (
             []
             if records is None
@@ -3161,7 +3161,7 @@ def test_node_run_retries_rejected_pipeline_records_in_order(
         record = spiral_database_identity.read_table_identity_metadata(
             table.get_metadata()
         )
-        if record is not None and record.path[-1] == "pdb_v2":
+        if record is not None and record.path[-1] == "pdb_v3":
             keys = cast("list[bytes]", batch["__record_id"].to_pylist())
             attempts.append(keys)
             if len(keys) > 1:
@@ -3184,7 +3184,7 @@ def test_node_run_retries_rejected_pipeline_records_in_order(
     fresh = _database()
     paths = {path[-1]: path for path in fresh.list_table_paths()}
     results = fresh.get_all_records(paths["rdb_v1"], record_id_column="__record_id")
-    records = fresh.get_all_records(paths["pdb_v2"], record_id_column="__record_id")
+    records = fresh.get_all_records(paths["pdb_v3"], record_id_column="__record_id")
     assert results is not None and results.num_rows == 3
     assert records is not None
     assert set(records["__record_id"].to_pylist()) == set(
@@ -3196,7 +3196,7 @@ def test_node_run_retries_rejected_pipeline_records_in_order(
 
 
 @pytest.mark.usefixtures("root")
-@pytest.mark.parametrize("before", ["rdb_v1", "pdb_v2"])
+@pytest.mark.parametrize("before", ["rdb_v1", "pdb_v3"])
 @pytest.mark.parametrize("in_memory_results", [False, True])
 def test_interrupted_batched_node_run_withdraws_its_pending_writes(
     monkeypatch: pytest.MonkeyPatch, before: str, in_memory_results: bool
@@ -3239,7 +3239,7 @@ def test_interrupted_batched_node_run_withdraws_its_pending_writes(
     fresh = _database()
     assert unrelated in database.list_table_paths()
     assert unrelated not in fresh.list_table_paths()
-    assert all(path[-1] != "pdb_v2" for path in database.list_table_paths())
+    assert all(path[-1] != "pdb_v3" for path in database.list_table_paths())
 
     def result_paths(store: ArrowDatabaseProtocol) -> set[tuple[str, ...]]:
         return {
@@ -3248,11 +3248,11 @@ def test_interrupted_batched_node_run_withdraws_its_pending_writes(
             if path[-1] == "rdb_v1" and path != unrelated
         }
 
-    assert bool(result_paths(result_store)) == (before == "pdb_v2")
+    assert bool(result_paths(result_store)) == (before == "pdb_v3")
     with database_writes([database]):
         result_store.flush()
         if result_store is not database:
             database.flush()
     assert unrelated in fresh.list_table_paths()
-    assert all(path[-1] != "pdb_v2" for path in fresh.list_table_paths())
-    assert bool(result_paths(result_store)) == (before == "pdb_v2")
+    assert all(path[-1] != "pdb_v3" for path in fresh.list_table_paths())
+    assert bool(result_paths(result_store)) == (before == "pdb_v3")

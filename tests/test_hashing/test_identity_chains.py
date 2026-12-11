@@ -145,7 +145,7 @@ def test_equal_content_nodes_share_the_first_writers_records(run_async: bool) ->
     assert writer.pipeline_hash() == reader.pipeline_hash()
     assert writer.content_hash() == reader.content_hash()
     _run(first, run_async)
-    (path,) = [p for p in database.list_table_paths() if p[-1] == "pdb_v2"]
+    (path,) = [p for p in database.list_table_paths() if p[-1] == "pdb_v3"]
     before = database.get_all_records(path, record_id_column="key")
     assert before is not None and before.num_rows == 2
     assert reader.get_all_records() == writer.get_all_records()

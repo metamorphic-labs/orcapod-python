@@ -145,7 +145,7 @@ async def test_a_manually_attached_function_store_is_committed(
     await _run(job, runner)
     assert (tmp_path / "mine" / "pending" / "_delta_log").is_dir()
     logs = list((tmp_path / "mine").rglob("_delta_log"))
-    assert {log.parent.name for log in logs} == {"pdb_v2", "rdb_v1", "pending"}
+    assert {log.parent.name for log in logs} == {"pdb_v3", "rdb_v1", "pending"}
     assert all(
         deltalake.DeltaTable(str(log.parent)).to_pyarrow_table().num_rows == 2
         for log in logs

@@ -482,7 +482,7 @@ def _source_laid_out(layout: str) -> ArrowTableSource:
 
 
 def _operator_tables(database: InMemoryArrowDatabase) -> list[tuple[str, ...]]:
-    return [path for path in database.list_table_paths() if path[-1] == "odb_v3"]
+    return [path for path in database.list_table_paths() if path[-1] == "odb_v4"]
 
 
 @pytest.mark.parametrize("runner", ["sync", "async"])

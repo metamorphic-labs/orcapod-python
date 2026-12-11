@@ -613,7 +613,7 @@ class TestIdentityPinned:
     """Pin the ordinary source-fed node's identities and declared-fields record keys."""
 
     def test_operator_node_identity_and_row_zero_record_hash(self):
-        """The node identities are stable and odb_v3 keys include nullable token fields."""
+        """The node identities are stable and odb_v4 keys include nullable token fields."""
         src = _pin_source()
         node = OperatorJobNode(
             SelectDataColumns(["x"]),

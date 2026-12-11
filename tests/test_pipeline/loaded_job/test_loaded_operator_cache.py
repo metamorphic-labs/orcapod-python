@@ -722,7 +722,7 @@ def test_source_fed_job_pins_its_pipeline_record_keys(
     store = InMemoryArrowDatabase()
     _run(store, "non_null")
     store.flush()
-    (path,) = [path for path in store.list_table_paths() if path[-1] == "pdb_v2"]
+    (path,) = [path for path in store.list_table_paths() if path[-1] == "pdb_v3"]
     records = store.get_all_records(path, record_id_column="key")
     assert records is not None
     keys = records["key"].to_pylist()
@@ -773,7 +773,7 @@ def test_arrow_dataframe_job_pins_ids_for_nullable_input(
         job.run()
     store.flush()
 
-    (pipeline_path,) = [p for p in store.list_table_paths() if p[-1] == "pdb_v2"]
+    (pipeline_path,) = [p for p in store.list_table_paths() if p[-1] == "pdb_v3"]
     (result_path,) = [p for p in store.list_table_paths() if p[-1] == "rdb_v1"]
     records = store.get_all_records(pipeline_path, record_id_column="key")
     results = store.get_all_records(result_path, record_id_column="key")
@@ -830,5 +830,5 @@ def test_arrow_dataframe_job_pins_ids_for_nullable_input(
         if data_tag
         else "schema:c176c6181dd962538daa5559149fecd0ef6c858cb8b455154e16cfaf14cb0ea2"
     )
-    assert pipeline_path == ("df", *common, schema, "pdb_v2")
+    assert pipeline_path == ("df", *common, schema, "pdb_v3")
     assert result_path == ("df", "_result", *common, "rev1", "rdb_v1")

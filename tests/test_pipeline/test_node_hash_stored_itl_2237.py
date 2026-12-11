@@ -1,0 +1,361 @@
+"""Every stored pipeline and operator-cache row holds its writer's node hash (ITL-2237).
+
+A function node's pipeline table (``pdb_v3``) and an operator node's cache
+(``odb_v4``) are scoped by the pipeline hash, so one table holds the rows of every
+node with that structure, also of nodes bound to the same sources under other
+slot names (one content hash, two node hashes). Each row stores the node hash of
+the node that wrote it, labelled (``__node_hash``, ``large_binary``), and a stored
+view keeps the rows that hold both its content hash and its node hash.
+
+Every test has two tag columns and two data columns (and two outputs), and runs
+on the sync and the async route.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections import Counter
+from pathlib import Path
+from typing import Any, cast
+
+import pyarrow as pa
+import pyarrow.compute as pc
+import pytest
+
+from orcapod import PipelineJob, discover_function_results, function_pod
+from orcapod.contexts.stored import CURRENT_LAYOUTS, tables_of_another_layout
+from orcapod.core import row_ids
+from orcapod.core.nodes import SourceNode
+from orcapod.core.operators import SelectDataColumns
+from orcapod.core.sources import ArrowTableSource
+from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
+from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
+from orcapod.system_constants import (
+    OPERATOR_DB_SCHEMA_VERSION,
+    PIPELINE_DB_SCHEMA_VERSION,
+    constants,
+)
+from orcapod.types import CacheMode
+
+ORCHESTRATORS = {"sync": SyncPipelineOrchestrator, "async": AsyncPipelineOrchestrator}
+ORCHESTRATOR = pytest.mark.parametrize("orchestrator", ["sync", "async"])
+KEY = "__key"
+
+calls: Counter[tuple[int, float]] = Counter()
+
+
+@pytest.fixture(autouse=True)
+def _reset() -> None:
+    calls.clear()
+
+
+@function_pod(output_keys=["total", "scaled"])
+def combine(x: int, w: float) -> tuple[float, float]:
+    calls[(x, w)] += 1
+    return x + w, x * w
+
+
+TAGS = pa.schema(
+    [
+        pa.field("subject", pa.large_string(), nullable=False),
+        pa.field("session", pa.int64(), nullable=False),
+    ]
+)
+DATA = pa.schema(
+    [
+        pa.field("x", pa.int64(), nullable=False),
+        pa.field("w", pa.float64(), nullable=False),
+    ]
+)
+
+
+def _source(source_id: str = "units") -> ArrowTableSource:
+    """Three rows, two tags and two data columns."""
+    table = pa.Table.from_arrays(
+        [
+            pa.array(["m1", "m1", "m2"], pa.large_string()),
+            pa.array([1, 2, 1], pa.int64()),
+            pa.array([10, 20, 30], pa.int64()),
+            pa.array([0.5, 1.5, 2.5], pa.float64()),
+        ],
+        schema=pa.schema([*TAGS, *DATA]),
+    )
+    return ArrowTableSource(
+        table,
+        tag_columns=["subject", "session"],
+        tag_only_columns=True,
+        source_id=source_id,
+    )
+
+
+def _job(
+    database: Any,
+    slot_name: str,
+    *,
+    result_database: Any = None,
+    name: str = "shared",
+) -> PipelineJob:
+    """``slot -> combine (fn) -> sel``, ``sel`` a logging operator, bound to one source."""
+    slot = SourceNode(name=slot_name, tag_schema=TAGS, data_schema=DATA)
+    job = PipelineJob(name=name, database=database, result_database=result_database)
+    with job:
+        fn: Any = combine.pod(slot, label="fn")
+        SelectDataColumns(["total", "scaled"])(fn, label="sel")
+    job.bind(sources={slot_name: _source()})
+    job.nodes["sel"].attach_databases(  # pyright: ignore[reportAttributeAccessIssue]  # an operator node
+        pipeline_database=database.at(name), cache_mode=CacheMode.LOG
+    )
+    return job
+
+
+def _run(job: PipelineJob, orchestrator: str, **options: Any) -> None:
+    _ = job.run(orchestrator=ORCHESTRATORS[orchestrator](), **options)
+
+
+def _paths(database: Any, layout: str) -> list[tuple[str, ...]]:
+    return [p for p in database.list_table_paths(()) if p[-1] == layout]
+
+
+def _table(database: Any, layout: str) -> pa.Table:
+    (path,) = _paths(database, layout)
+    records = database.get_all_records(path, record_id_column=KEY)
+    assert records is not None
+    return records
+
+
+def _totals(rows: pa.Table | None) -> list[float]:
+    return (
+        []
+        if rows is None
+        else sorted(cast("list[float]", rows.column("total").to_pylist()))
+    )
+
+
+def _sorted(table: pa.Table, column: str) -> list[bytes]:
+    return sorted(cast("list[bytes]", table.column(column).to_pylist()))
+
+
+TOTALS = [10.5, 21.5, 32.5]
+
+
+@ORCHESTRATOR
+def test_every_stored_row_holds_its_writers_node_hash(orchestrator: str) -> None:
+    """``pdb_v3`` and ``odb_v4`` rows hold the node hash, labelled, as large_binary."""
+    database = InMemoryArrowDatabase()
+    job = _job(database, "units")
+    _run(job, orchestrator)
+    database.flush()
+    assert PIPELINE_DB_SCHEMA_VERSION == "pdb_v3"
+    assert OPERATOR_DB_SCHEMA_VERSION == "odb_v4"
+    assert {"pdb_v3", "odb_v4"} <= CURRENT_LAYOUTS
+    for layout, label in (("pdb_v3", "fn"), ("odb_v4", "sel")):
+        stored = _table(database, layout)
+        assert stored.num_rows == 3
+        field = stored.schema.field(constants.NODE_HASH_COL)
+        assert field.type == pa.large_binary()
+        node = job.nodes[label]
+        assert set(stored.column(constants.NODE_HASH_COL).to_pylist()) == {
+            node.node_hash().to_prefixed_digest()
+        }
+        # The labelled form: a hash stored as a value carries its label.
+        assert node.node_hash().to_prefixed_digest().startswith(b"node_hash_v1:")
+        # The column never reaches a reader.
+        rows = job.nodes[label].as_table()
+        assert constants.NODE_HASH_COL not in rows.column_names
+        assert constants.NODE_HASH_COL not in (
+            job.nodes[label].as_source().as_table().column_names
+        )
+
+
+@ORCHESTRATOR
+def test_the_node_hash_enters_no_entry_or_instance_id(orchestrator: str) -> None:
+    """Two slot names give two node hashes and the same entry and instance ids."""
+    first_db, second_db = InMemoryArrowDatabase(), InMemoryArrowDatabase()
+    first, second = _job(first_db, "units"), _job(second_db, "cells")
+    _run(first, orchestrator)
+    _run(second, orchestrator)
+    assert first.nodes["fn"].node_hash() != second.nodes["fn"].node_hash()
+    assert first.nodes["fn"].content_hash() == second.nodes["fn"].content_hash()
+    for layout, column in (
+        ("pdb_v3", row_ids.INSTANCE_ID_COL),
+        ("odb_v4", "__pipeline_entry_id"),
+    ):
+        assert _sorted(_table(first_db, layout), column) == _sorted(
+            _table(second_db, layout), column
+        ), layout
+
+
+def _foreign_copy(
+    table: pa.Table, node_hash: bytes, key_columns: list[str]
+) -> pa.Table:
+    """The rows of ``table`` as another node (same content hash) would have stored them."""
+    copy = table.set_column(
+        table.schema.get_field_index(constants.NODE_HASH_COL),
+        table.schema.field(constants.NODE_HASH_COL),
+        pa.array([node_hash] * table.num_rows, pa.large_binary()),
+    )
+    for column in key_columns:
+        copy = copy.set_column(
+            copy.schema.get_field_index(column),
+            copy.schema.field(column),
+            pa.array(
+                [uuid.uuid4().bytes for _ in range(copy.num_rows)], pa.large_binary()
+            ),
+        )
+    return copy
+
+
+FOREIGN = b"node_hash_v1:" + bytes(32)
+
+
+@ORCHESTRATOR
+def test_a_stored_view_leaves_out_rows_of_another_node_hash(orchestrator: str) -> None:
+    """Rows of the same content hash under another node hash are not the node's.
+
+    The rows are written outside the rule (a copy of the node's own rows with
+    another node hash and another key), so each stored view meets rows that only
+    the node hash tells apart.
+    """
+    database = InMemoryArrowDatabase()
+    job = _job(database, "units")
+    _run(job, orchestrator)
+    database.flush()
+    for layout, keys in (
+        ("pdb_v3", [KEY, row_ids.RECORD_ID_COL]),
+        ("odb_v4", [KEY]),
+    ):
+        (path,) = _paths(database, layout)
+        stored = _table(database, layout)
+        database.add_records(
+            path, _foreign_copy(stored, FOREIGN, keys), record_id_column=KEY
+        )
+        database.flush()
+        assert _table(database, layout).num_rows == 6
+    function = job.nodes["fn"]
+    operator = job.nodes["sel"]
+    assert _totals(function.as_source().as_table()) == TOTALS
+    assert _totals(cast(Any, function).get_all_records()) == TOTALS
+    entries, _ = cast(Any, function)._stored_provenance()
+    assert entries.num_rows == 3
+    assert _totals(operator.as_source().as_table()) == TOTALS
+    assert _totals(cast(Any, operator).get_all_records()) == TOTALS
+
+
+def test_discovery_tells_two_node_hashes_of_one_content_hash_apart() -> None:
+    """Discovered results are one entry per content hash and node hash."""
+    database = InMemoryArrowDatabase()
+    job = _job(database, "units")
+    _run(job, "sync")
+    database.flush()
+    (path,) = _paths(database, "pdb_v3")
+    stored = _table(database, "pdb_v3")
+    database.add_records(
+        path,
+        _foreign_copy(stored.slice(0, 2), FOREIGN, [KEY, row_ids.RECORD_ID_COL]),
+        record_id_column=KEY,
+    )
+    database.flush()
+    entries = discover_function_results(database)
+    assert len(entries) == 2
+    assert {entry.node_content_hash for entry in entries} == {
+        job.nodes["fn"].content_hash()
+    }
+    by_node = {entry.node_hash.to_prefixed_digest(): entry for entry in entries}
+    own = by_node[job.nodes["fn"].node_hash().to_prefixed_digest()]
+    foreign = by_node[FOREIGN]
+    assert own.pipeline_record_count == 3
+    assert foreign.pipeline_record_count == 2
+    assert _totals(own.as_source().as_table()) == TOTALS
+    assert _totals(foreign.as_source().as_table()) == TOTALS[:2]
+
+
+@ORCHESTRATOR
+def test_an_empty_pipeline_table_is_rebuilt_from_stored_results_without_a_call(
+    orchestrator: str,
+) -> None:
+    """A run over a new, empty pipeline table reuses the result table (``rdb_v1``).
+
+    The cheap recompute after the layout bump: the result table keeps its path, so
+    every pipeline row is rebuilt from stored results with no function call and
+    with the same instance ids; the operator recomputes its cache.
+    """
+    results = InMemoryArrowDatabase()
+    before = InMemoryArrowDatabase()
+    _run(_job(before, "units", result_database=results), orchestrator)
+    assert sum(calls.values()) == 3
+    calls.clear()
+
+    after = InMemoryArrowDatabase()
+    job = _job(after, "units", result_database=results)
+    _run(job, orchestrator)
+    after.flush()
+    assert sum(calls.values()) == 0
+    assert _totals(job.nodes["fn"].as_source().as_table()) == TOTALS
+    assert _sorted(_table(after, "pdb_v3"), row_ids.INSTANCE_ID_COL) == _sorted(
+        _table(before, "pdb_v3"), row_ids.INSTANCE_ID_COL
+    )
+    assert not _table(after, "pdb_v3").column("__computed").to_pylist().count(True)
+    assert _totals(job.nodes["sel"].as_source().as_table()) == TOTALS
+
+
+@pytest.mark.parametrize("layout", ["pdb_v2", "odb_v3"])
+def test_a_table_at_the_previous_layout_is_another_layout(layout: str) -> None:
+    """The layouts before ITL-2237 are reported as another layout, never read."""
+    assert layout not in CURRENT_LAYOUTS
+    database = InMemoryArrowDatabase()
+    for last in (layout, PIPELINE_DB_SCHEMA_VERSION, OPERATOR_DB_SCHEMA_VERSION):
+        database.add_records(
+            ("fn", "a" * 64, last),
+            pa.table({"v": pa.array([b"k"], pa.large_binary())}),
+            record_id_column="v",
+        )
+    database.flush()
+    assert tables_of_another_layout(database, ("fn",)) == [("fn", "a" * 64, layout)]
+
+
+def _two_slot_names(database: Any) -> tuple[PipelineJob, PipelineJob]:
+    return _job(database, "units"), _job(database, "cells")
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "ITL-2237: the record id (and the operator row key) does not cover the node "
+        "hash, so the second job's rows are skipped as duplicates; awaiting the "
+        "developer's decision"
+    ),
+)
+@ORCHESTRATOR
+def test_two_jobs_with_other_slot_names_each_see_their_own_rows(
+    orchestrator: str, tmp_path: Path
+) -> None:
+    """Two jobs, one name, one source bound under two slot names, one database.
+
+    The nodes share a content hash and a pipeline table, and have two node hashes.
+    Each job's stored view, load-only run and read-only load see exactly its own
+    rows; the second job computes nothing (one result table).
+    """
+    database = DeltaTableDatabase(tmp_path / "store")
+    first, second = _two_slot_names(database)
+    _run(first, orchestrator)
+    _run(second, orchestrator)
+    assert sum(calls.values()) == 3
+    assert first.nodes["fn"].content_hash() == second.nodes["fn"].content_hash()
+    assert first.nodes["fn"].node_hash() != second.nodes["fn"].node_hash()
+    assert len(_paths(database, "pdb_v3")) == 1
+    assert len(_paths(database, "odb_v4")) == 1
+    for job in (first, second):
+        for label in ("fn", "sel"):
+            node = job.nodes[label]
+            stored = node.as_source().as_table()
+            assert _totals(stored) == TOTALS, label
+    for index, job in enumerate((first, second)):
+        job.save(tmp_path / f"{index}.json")
+        loaded = PipelineJob.load(tmp_path / f"{index}.json", database)
+        _ = loaded.run(load_only=True)
+        assert _totals(loaded.nodes["fn"].as_table()) == TOTALS
+        view = PipelineJob.load(tmp_path / f"{index}.json", database, read_only=True)
+        assert _totals(view.nodes["fn"].as_table()) == TOTALS
+    for layout in ("pdb_v3", "odb_v4"):
+        hashes = pc.unique(_table(database, layout).column(constants.NODE_HASH_COL))
+        assert len(hashes) == 2, layout

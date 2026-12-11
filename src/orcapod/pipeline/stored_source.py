@@ -419,6 +419,9 @@ def stored_node_config(
         "node_type": node.node_type,
         "node_uri": list(node.node_uri),
         "content_hash": (run_hash or node.content_hash()).to_string(),
+        # The rows of the stored view also hold the writer's node hash (ITL-2237):
+        # a reopened node has no upstreams to compute it from.
+        "node_hash": node._stored_view_node_hash().to_string(),  # pyright: ignore[reportPrivateUsage]  # selected by the stored view
         "pipeline_hash": _stored_view_pipeline_hash(node),
         "data_context_key": node.data_context_key,
         "table_scope": node._table_scope,  # pyright: ignore[reportPrivateUsage]  # descriptor field
@@ -470,6 +473,7 @@ _REQUIRED_TEXT_FIELDS = (
     "label",
     "node_type",
     "content_hash",
+    "node_hash",
     "pipeline_hash",
     "data_context_key",
     "table_scope",
@@ -486,7 +490,7 @@ def _require_descriptor_fields(descriptor: object) -> None:
         for key in _REQUIRED_TEXT_FIELDS
     ):
         raise InvalidStoredNodeError("invalid stored node descriptor")
-    for key in ("content_hash", "pipeline_hash"):
+    for key in ("content_hash", "node_hash", "pipeline_hash"):
         try:
             _ = ContentHash.from_string(fields[key])
         except ValueError:
@@ -549,6 +553,7 @@ def stored_node_config_for_resave(config: dict[str, Any]) -> dict[str, Any] | No
             "node_type",
             "node_uri",
             "content_hash",
+            "node_hash",
             "pipeline_hash",
             "data_context_key",
             "table_scope",
@@ -819,6 +824,7 @@ def resolve_stored_node(
             databases=databases,
             job_content_hash=content_hash,
             stored_tables=_discovered_tables(descriptor),
+            job_node_hash=descriptor["node_hash"],
         )
         result_reader = node._cached_function_pod  # pyright: ignore[reportPrivateUsage]  # descriptor-backed result table
         assert result_reader is not None
@@ -835,6 +841,7 @@ def resolve_stored_node(
             databases=databases,
             job_content_hash=content_hash,
             restore_cache_path=True,
+            job_node_hash=descriptor["node_hash"],
         )
     else:
         raise ValueError("Unknown stored source node type")

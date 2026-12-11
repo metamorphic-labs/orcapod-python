@@ -945,7 +945,7 @@ def test_a_fetching_fall_through_column_is_prefetched_before_recording(
         tag["site"]: row.content_hash().to_prefixed_digest()
         for tag, row in node.iter_data()
     }
-    (path,) = [p for p in database.list_table_paths() if p[-1] == "pdb_v2"]
+    (path,) = [p for p in database.list_table_paths() if p[-1] == "pdb_v3"]
     records = database.get_all_records(path)
     assert records is not None
     assert len(hashes) == records.num_rows == len(entries)

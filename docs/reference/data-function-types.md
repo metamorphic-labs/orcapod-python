@@ -54,7 +54,7 @@ columns): a new result table, and no hash moves.
 The function's pipeline table carries no revision:
 
 ```text
-<job>/<function>/<output schema hash>/v<function major>/python.function.v1/schema:<pipeline hash>/pdb_v2
+<job>/<function>/<output schema hash>/v<function major>/python.function.v1/schema:<pipeline hash>/pdb_v3
 ```
 
 A saved job names the type and its major only (`"data_function_type_id":
@@ -88,7 +88,7 @@ print(describe_pair.pod.uri[-1])
 for path in sorted(types_store.list_sources()):
     print(path[-4:])
 # ('v0', 'python.function.v1', 'rev1', 'rdb_v1')
-# ('v0', 'python.function.v1', 'schema:...', 'pdb_v2')
+# ('v0', 'python.function.v1', 'schema:...', 'pdb_v3')
 ```
 
 ## The Python function type, `python.function.v1`
@@ -196,7 +196,7 @@ print([name for name in stored.column_names if name.startswith("__pf_var_")])
 # ['__pf_var_function_name', '__pf_var_function_version', '__pf_var_function_module', '__pf_var_function_signature_hash', '__pf_var_function_content_hash', '__pf_var_git_hash', '__pf_var_output_keys']
 ```
 
-## The pipeline columns, `pdb_v2`
+## The pipeline columns, `pdb_v3`
 
 A function node's pipeline table stores the input tags and source-info tokens,
 the input and output hashes, the referenced result record ID, and bookkeeping
@@ -206,6 +206,7 @@ for the entry, including:
 |---|---|---|---|
 | `_input_source_<column>` | the input token's Arrow type | yes | The token of an input data column. The instance id hashes these fields under their stored names. |
 | `__pipeline_instance_id` | `large_binary` | yes | The row's instance id: the hash of its entry id (tags, system tags, input data hash) and the input's source-info tokens. The node looks a row up by it. |
+| `__node_hash` | `large_binary` | yes | The node hash of the node that recorded the row, with its label: the pipeline hash with the slot names. A stored view keeps the rows that hold both its node's content hash and its node hash. It enters no row id. |
 | `__pipeline_record_id` | `large_binary` | yes | The row's record id: the hash of the node's content hash (`__node_content_hash`), its instance id and the id of its result. It is the table's key. |
 | `__pipeline_run_id` | `large_string` | yes | The ID of the job run that recorded the entry. A node run outside a job stores null. |
 | `__recorded_at` | `timestamp[us, tz=UTC]` | no | The UTC time the node recorded the entry. |
@@ -221,8 +222,9 @@ A row is named by its record id, the hash of the node's content hash, its
 instance id and the id of its result
 ([the three ids](hashing.md#3-pipeline-db-entry-keys)), stored in
 `__pipeline_record_id`; it is the table's key. One table holds the rows of every
-node with one pipeline hash, told apart by `__node_content_hash`, and the record
-id covers that hash: two such nodes that record one instance with one stored
+node with one pipeline hash, told apart by `__node_content_hash` and `__node_hash`
+(two jobs can bind the same sources under other slot names: one content hash, two
+node hashes), and the record id covers the content hash: two such nodes that record one instance with one stored
 result have two record ids, and each keeps its row. A row is written unless this node already
 stored that record, so the table keeps every distinct record of every node:
 
@@ -254,7 +256,7 @@ ids: `__pipeline_instance_id` and `__pipeline_record_id` are columns of the
 pipeline table itself, read from the database by the table's path:
 
 ```python
-pipeline_path = next(p for p in types_store.list_sources() if p[-1] == "pdb_v2")
+pipeline_path = next(p for p in types_store.list_sources() if p[-1] == "pdb_v3")
 pipeline_rows = types_store.get_all_records(pipeline_path)
 print([name for name in pipeline_rows.column_names if name.startswith("__pipeline_")])
 # ['__pipeline_instance_id', '__pipeline_record_id', '__pipeline_run_id']
@@ -264,9 +266,10 @@ print([name for name in joined.column_names if name.startswith("__pipeline_")])
 ```
 
 Pipeline tables written by a release candidate before the three ids are at the
-layout `pdb_v1`. Orcapod reports and preserves them. A pre-release `pdb_v2`
-table with the older `_source_<column>` input-token names raises
-`StoredTableSchemaError` and must be rebuilt with the current version.
+layout `pdb_v1`, and those written before rows stored their node hash at `pdb_v2`.
+Orcapod reports and preserves them, and reads neither as current. The result
+tables (`rdb_v1`) did not move, so a run over a new `pdb_v3` table rebuilds its rows
+from the stored results without calling the function.
 
 ## Where it is declared, and how a released declaration is kept
 

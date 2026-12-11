@@ -141,7 +141,7 @@ print(double.pod.uri)
 # ('double', 'ba1e0a0db33c4ca8ffd67ba2b02ce05a00f0fd5b9d16ab8153cc540fd67e55be', 'v0', 'python.function.v1')
 pipeline_table = next(p for p in rule_store.list_sources() if "_result" not in p)
 print("/".join(pipeline_table))
-# my_pipeline/double/ba1e0a0db33c4ca8ffd67ba2b02ce05a00f0fd5b9d16ab8153cc540fd67e55be/v0/python.function.v1/schema:c5017a4872a8f16b99ae544571d5f0459d59cb001451bde11021825f4c2c020f/pdb_v2
+# my_pipeline/double/ba1e0a0db33c4ca8ffd67ba2b02ce05a00f0fd5b9d16ab8153cc540fd67e55be/v0/python.function.v1/schema:c5017a4872a8f16b99ae544571d5f0459d59cb001451bde11021825f4c2c020f/pdb_v3
 
 # Stored columns hold labelled hashes; the system-tag column name holds a bare digest.
 stored = rule_store.get_all_records(pipeline_table)
@@ -149,6 +149,8 @@ print(ContentHash.from_prefixed_digest(stored["__input_data_hash"][0].as_py()))
 # arrow_v1:000002fcbe7eec1821a57679d34084a583d8282798563aa706ecb9c0c24382580de4df
 print(ContentHash.from_prefixed_digest(stored["__node_content_hash"][0].as_py()))
 # content_hash_v1:d688b2f1a0a210237819bf8acbbde5a7f784dff473250504bc7f2d3d1510b17a
+print(ContentHash.from_prefixed_digest(stored["__node_hash"][0].as_py()) == rule_node.node_hash())
+# True
 print([name for name in stored.column_names if name.startswith("_tag_source_id")])
 # ['_tag_source_id::a6cc3f4239c696722e50039db2c30e3fbd35b07dbfe9e07fe406ca71b5035af2']
 ```
@@ -446,6 +448,7 @@ test session with `-p tests.test_hashing.hash_site_trace`.
 |---|---|
 | `__input_data_hash`, `__output_data_hash` | `core/result_cache.py:ResultCache.store`, `core/result_cache.py:ResultCache.lookup`, `core/nodes/function_node.py:FunctionJobNode._add_pipeline_record`, `core/nodes/function_node.py:FunctionJobNode._prefetch_function_input` |
 | `__node_content_hash` (`content_hash_v1` for bound function and operator nodes) | `core/nodes/function_node.py:FunctionJobNode._add_pipeline_record`, `core/nodes/function_node.py:FunctionJobNode._fetch_joined_records`, `core/nodes/function_node.py:FunctionJobNode._stored_record_count`, `core/nodes/operator_node.py:OperatorJobNode._store_output_stream`, `core/nodes/operator_node.py:OperatorJobNode._filter_by_content_hash`, `core/sources/discovery.py:_pipeline_records_by_node` |
+| `__node_hash` (`node_hash_v1` of the node that wrote a pipeline or operator-cache row; ITL-2237) | `core/nodes/function_node.py:FunctionJobNode._add_pipeline_record`, `core/nodes/function_node.py:FunctionJobNode._own_row_values`, `core/nodes/operator_node.py:OperatorJobNode._store_output_stream`, `core/nodes/operator_node.py:OperatorJobNode._filter_by_content_hash`, `core/sources/discovery.py:_pipeline_records_by_node`, `pipeline/stored_source.py:stored_node_config` |
 | `__pipeline_instance_id`, the pipeline record id | `core/nodes/function_node.py:FunctionJobNode.compute_instance_id`, `core/nodes/function_node.py:FunctionJobNode._add_pipeline_record` |
 | `_record_hash` of operator-cache and cached-source tables; the operator cache's `__pipeline_entry_id` | `core/nodes/operator_node.py:OperatorJobNode._store_output_stream`, `core/sources/cached_source.py:CachedSource._live_records` |
 | side-effect log key and `entry_id` | `side_effects.py:_execute_side_effect_row` |
@@ -1425,7 +1428,7 @@ preimage = tag.as_table(columns={"system_tags": True})
 | **Algorithm** | `StarfixArrowHasher.hash_table(preimage)` — single-row Arrow table hash |
 | **Output format** | `ContentHash`; `bytes` in `b"{method}:{digest}"` format where stored |
 | **Uniqueness guarantee** | Unique per `(tag lineage, input_data content)` |
-| **Known exclusions** | `NODE_CONTENT_HASH_COL` excluded: the table path does not determine it (with the default pipeline-hash scope one table holds the rows of several nodes), so a pipeline row stores it in `__node_content_hash` and the record id, the table's key, covers it (Site 8b); the entry id and the instance id are a function of the row alone. The source-info tokens are excluded by design: they are provenance, and enter the instance id. |
+| **Known exclusions** | `NODE_CONTENT_HASH_COL` excluded: the table path does not determine it (with the default pipeline-hash scope one table holds the rows of several nodes), so a pipeline row stores it in `__node_content_hash` and the record id, the table's key, covers it (Site 8b); the entry id and the instance id are a function of the row alone. `__node_hash` (the node hash of the node that wrote the row, ITL-2237) enters no id: it is stored beside the row and selects a stored view. The source-info tokens are excluded by design: they are provenance, and enter the instance id. |
 
 ---
 
@@ -2225,9 +2228,9 @@ Every row Orcapod stores names its data context in the column `__data_context`:
 
 | Table | Layout (last path component) |
 |---|---|
-| Function-node pipeline table | `pdb_v2` |
+| Function-node pipeline table | `pdb_v3` |
 | Function result table | `rdb_v1`, after the revision of the data function type's record (`.../python.function.v1/rev1/rdb_v1`; see [Data function types](data-function-types.md)) |
-| Operator-node cache table | `odb_v3` |
+| Operator-node cache table | `odb_v4` |
 | Cached-source table | `sdb_v2` |
 | Side-effect invocation log | `tdb_v2` (provisional in 0.4.0) |
 
@@ -2241,8 +2244,14 @@ row. It is appended after the row's `_record_hash` is computed, so it is in no h
 no read of the cache presents it.
 
 Operator caches use the output stream's declared Arrow fields for records and their
-hashes under `odb_v3`. An `odb_v2` table is reported as an older layout and left
-untouched. LOG computes fresh records for the new layout.
+hashes. Every row of an `odb_v4` operator cache and of a `pdb_v3` pipeline table also
+stores `__node_hash`, the labelled node hash of the node that wrote it (ITL-2237): one
+table holds the rows of every node with one pipeline hash, also of jobs that bind the
+same sources under other slot names (one content hash, two node hashes), and a stored
+view keeps the rows that hold both its content hash and its node hash. `odb_v3` and
+`pdb_v2` tables (and older) are reported as an older layout and left untouched. LOG
+computes fresh records for the new layout; a function node rebuilds its pipeline rows
+from the result tables (`rdb_v1`, unchanged) without calling the function.
 
 **Rows of the current data context are the current entries.** Key lookups match rows of the
 current data context only, and every read of a whole table (a node's `as_table()`,
@@ -2266,7 +2275,7 @@ current layout. They are not read, so they are reported without a number of rows
 
 ```text
 Found 2 tables written by an earlier version of Orcapod under 'my_job/double' (older table
-layout, data context std:v0.1:default): 'my_job/double/.../pdb_v2', ... They are not used
+layout, data context std:v0.1:default): 'my_job/double/.../pdb_v1', ... They are not used
 and are left unchanged; they can be migrated later. Tables of another function or node with
 the same name are included.
 ```
@@ -2324,7 +2333,7 @@ context_job.run()
 for path in sorted(context_store.list_sources()):
     print(path[-1], stored_data_contexts(context_store, path))
 # rdb_v1 {'std:v1:default': 2}
-# pdb_v2 {'std:v1:default': 2}
+# pdb_v3 {'std:v1:default': 2}
 ```
 
 ```python

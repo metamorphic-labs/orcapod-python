@@ -1219,7 +1219,7 @@ from that database, and no rows under that key is an empty result, not an error.
   order the database returns them; sort them if order matters. `as_source()` selects
   the most recent readable version per lineage. The node's in-memory views
   (`as_table()`, `iter_data()`, `head()`) start empty.
-- Operators (a join, a filter) store outputs only when caching is enabled, under `odb_v3`.
+- Operators (a join, a filter) store outputs only when caching is enabled, under `odb_v4`.
   The saved file does not record an operator's cache mode (follow-up ITL-977), so attach a
   loaded operator node in `CacheMode.REPLAY` to read the rows its run stored:
   `loaded.joined.attach_databases(pipeline_database=store.at("<job name>"),

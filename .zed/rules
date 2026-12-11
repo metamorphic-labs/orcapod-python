@@ -1067,10 +1067,10 @@ Every row Orcapod stores carries __data_context (constants.DATA_CONTEXT_COL, lar
 the key of the data context that wrote it (std:v1:default since v0.3). The key names one
 generation of hashing; rows of the current data context are the current entries.
 
-  Function pipeline — pdb_v2 (PIPELINE_DB_SCHEMA_VERSION)
+  Function pipeline — pdb_v3 (PIPELINE_DB_SCHEMA_VERSION)
   Function result   — rdb_v1, after the type's revision rev1 (RESULT_DB_SCHEMA_VERSION)
   Side-effect log   — tdb_v2 (TRACKING_DB_SCHEMA_VERSION)
-  Operator cache    — odb_v3 (OPERATOR_DB_SCHEMA_VERSION)
+  Operator cache    — odb_v4 (OPERATOR_DB_SCHEMA_VERSION)
   Cached source     — sdb_v2 (SOURCE_DB_SCHEMA_VERSION)
 
 The tdb layout and the SideEffectPod identity are outside the 0.4.0 freeze while the
@@ -1082,12 +1082,20 @@ are also provisional and will be designed alongside the side-effect log (ITL-947
   The pipeline, side-effect log and operator cache layouts moved to v2 before that release,
   with the three row ids (developer, November 25, 2026, ITL-1471; below, "Row ids").
   Before the first release, changes to stored columns may keep the layout marker
-  (decision D33, November 29, 2026). Function pipeline tables keep `pdb_v2` when
-  their input-token columns become `_input_source_<column>` (ITL-1524). Once
+  (decision D33, November 29, 2026). Function pipeline tables kept `pdb_v2` when
+  their input-token columns became `_input_source_<column>` (ITL-1524). Once
   released, a change to the common bookkeeping columns moves the layout version,
   so the table gets a new path.
   ITL-1396 adds `__recorded_at` to the unreleased `sdb_v2` at the same path. An earlier
   prerelease `sdb_v2` table without the column must be rebuilt.
+  Every pipeline-table and operator-cache row stores `__node_hash`, the labelled node hash
+  of the node that wrote it (`to_prefixed_digest()`, `large_binary`; developer, December 11,
+  2026, ITL-2237), and the layouts moved to `pdb_v3` and `odb_v4`. A stored view (stored
+  source, load-only run, read-only load, discovery, provenance) keeps the rows that hold
+  both its content hash and its node hash. A node reopened without its upstreams (a stored
+  binding, a discovered table) reads by the node hash saved with it (`job_node_hash`). The
+  result tables (`rdb_v1`) did not move: a run over a new `pdb_v3` table rebuilds its rows
+  from stored results with no function call. No migration of older tables.
 - A plain function's result table is at
   <function>/<output schema hash>/v<function major>/python.function.v1/rev1/rdb_v1, three
   components with three owners (docs/reference/data-function-types.md):
@@ -1102,7 +1110,7 @@ are also provisional and will be designed alongside the side-effect log (ITL-947
     correct result for the same input? No: a new major. Yes: a new revision (the type's
     columns) or a new rdb version (the common columns). Components are delimited, never parsed
     out of one string; the major is not repeated.
-  - Pipeline tables carry no revision (.../python.function.v1/schema:<pipeline hash>/pdb_v2). A
+  - Pipeline tables carry no revision (.../python.function.v1/schema:<pipeline hash>/pdb_v3). A
     saved job names the type and major only (data_function_type_id); the revision comes from
     the installed library's declaration (declaration_for(type id)).
 - Context-taking result tables start with side_effect_function. They group the output
@@ -1184,7 +1192,9 @@ these preimages anywhere else.
   __node_content_hash, and two of them can record one instance with one cached result, each
   under its own record id. Never take the node's content hash out of the record id: the second
   node's row would be dropped as a duplicate. The row stores __node_content_hash, so it gives
-  its record id again from its own columns. A write skips only a row this node already stored under that record id; a recompute has a new
+  its record id again from its own columns. The row also stores __node_hash (ITL-2237), which
+  enters no row id (entry, instance or record) and selects a stored view with
+  __node_content_hash. A write skips only a row this node already stored under that record id; a recompute has a new
   result id, so it writes a new row. There is no recomputation index: among the rows of one
   instance, __recorded_at says which is the latest.
 - Only side effects and functions that take the invocation context are keyed by the entry id:
@@ -1611,7 +1621,7 @@ data. The rules:
   The top-level flag comes from `arrow_utils.source_info_field` and is independent
   of the token values and of any list item fields. CachedSource writes these fields
   and their record hashes under `sdb_v2`. The operator cache stores and hashes the
-  output stream's declared fields under `odb_v3` (ITL-1562).
+  output stream's declared fields under `odb_v4` (ITL-1562, ITL-2237).
   A cached-source table (`sdb_v2`) also stores `__recorded_at`
   (`cached_source.SOURCE_RECORDED_AT_COL`, `timestamp[us, tz=UTC]`, non-nullable; the
   developer's "written-at" column, November 28, 2026, ITL-1396): when the cache wrote the

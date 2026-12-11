@@ -1099,8 +1099,8 @@ def test_long_non_ascii_paths_fit_postgresql_table_names(
 ) -> None:
     """Keep separate tables even when PostgreSQL would truncate the old names."""
     db = ConnectorArrowDatabase(connector)
-    first = ("job", "é" * 70 + "a", "pdb_v2")
-    second = ("job", "é" * 70 + "b", "pdb_v2")
+    first = ("job", "é" * 70 + "a", "pdb_v3")
+    second = ("job", "é" * 70 + "b", "pdb_v3")
     db.add_record(first, b"one", pa.table({"value": [1]}), flush=True)
     db.add_record(second, b"one", pa.table({"value": [2]}), flush=True)
 
@@ -1144,7 +1144,7 @@ def test_record_write_failure_rolls_back_the_table_and_registration(
 
 @pytest.mark.postgres
 def test_unknown_catalog_entries_are_ignored(connector: PostgreSQLConnector) -> None:
-    path = ("job", "pdb_v2")
+    path = ("job", "pdb_v3")
     store = ConnectorArrowDatabase(connector)
     store.add_record(path, b"one", pa.table({"value": [1]}), flush=True)
     catalog = sql.Identifier(STORE_PATH_CATALOG)
@@ -1175,7 +1175,7 @@ def test_catalog_uses_the_first_schema_on_the_search_path(
     _, _, _, primary = connector.current_location()
     fallback = f'JOIN."%{uuid.uuid4().hex[:12]}'
     base_dsn = _base_dsn()
-    path = ("job", "pdb_v2")
+    path = ("job", "pdb_v3")
     with psycopg.connect(base_dsn, autocommit=True) as admin:
         _ = admin.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(fallback)))
         try:

@@ -109,8 +109,8 @@ class TestConnectorArrowDatabaseWithSQLite:
         self, db: ConnectorArrowDatabase
     ) -> None:
         common = "shared_prefix_" * 12
-        first = ("job", common + ":a", "pdb_v2")
-        second = ("job", common + "-a", "pdb_v2")
+        first = ("job", common + ":a", "pdb_v3")
+        second = ("job", common + "-a", "pdb_v3")
         db.add_record(first, b"one", pa.table({"value": [1]}), flush=True)
         db.add_record(second, b"one", pa.table({"value": [2]}), flush=True)
 
@@ -303,14 +303,14 @@ class TestConnectorArrowDatabaseWithSQLite:
                 ColumnInfo("__record_id", pa.large_binary(), False),
                 ColumnInfo("value", pa.int64(), False),
             ]
-            connector.create_table_if_not_exists("job__pdb_v2", columns, "__record_id")
+            connector.create_table_if_not_exists("job__pdb_v3", columns, "__record_id")
             connector.upsert_records(
-                "job__pdb_v2",
+                "job__pdb_v3",
                 pa.table({"__record_id": [b"one"], "value": [1]}),
                 "__record_id",
             )
             db = ConnectorArrowDatabase(connector)
-            path = ("job", "pdb_v2")
+            path = ("job", "pdb_v3")
             assert not db.table_exists(path)
             assert db.get_table_schema(path) is None
             assert db.get_all_records(path) is None
@@ -319,7 +319,7 @@ class TestConnectorArrowDatabaseWithSQLite:
             db.add_record(path, b"one", pa.table({"value": [2]}), flush=True)
             assert db.list_table_paths(("job",)) == [path]
             old = pa.Table.from_batches(
-                list(connector.iter_batches('SELECT "value" FROM "job__pdb_v2"'))
+                list(connector.iter_batches('SELECT "value" FROM "job__pdb_v3"'))
             )
             assert old.to_pylist() == [{"value": 1}]
 
@@ -358,7 +358,7 @@ class TestConnectorArrowDatabaseWithSQLite:
 
     def test_unknown_catalog_entries_are_ignored(self, tmp_path: Path) -> None:
         location = tmp_path / "store.db"
-        path = ("job", "pdb_v2")
+        path = ("job", "pdb_v3")
         with SQLiteConnector(location) as connector:
             ConnectorArrowDatabase(connector).add_record(
                 path, b"one", pa.table({"value": [1]}), flush=True
