@@ -94,9 +94,9 @@ Built through `SourceStreamBuilder` from the one-row values table:
 - **Pipeline hash**: the Arrow schema identity (names and types), as for every source.
 - `TABLE_IS_ROWS = True`: the sync and async orchestrators take the table route.
 - It is a job slot like any source, named by its name, so
-  `job.bind({"params": Constant("params", threshold=2.0)})` gives the slot another value
-  for a run: every row is computed again; binding back the first value is served from
-  the stored results (the same record ids, so the same entries). Bind's existing check
+  `job.bind({"params": Constant("params", threshold=2.0)})` gives the slot another value,
+  and the next `job.run()` computes every row again; binding back the first value and
+  calling `job.run()` serves its rows from the stored results (the same record ids, so the same entries). Bind's existing check
   requires the same column names and types.
 
 ## Provisional
@@ -145,7 +145,10 @@ is a `ValueError`. A config without a name is refused.
 A `CachedSource` over a `Constant` is refused at construction (`ValueError`), also
 beneath a proxy, another cache or a job slot, and a saved cache config over one is
 refused on load, before the inner source is rebuilt (coordinator decision on the Codex
-review of 471198b). A cache keeps every row it is given under the source's identity,
+review of 471198b). A proxy or slot can be bound to a `Constant` after the cache was
+built, so the check is repeated against the live binding before every read or write of
+the cache (sync and async reads, the freshness check, `head()`, `get_all_records()`;
+CodeRabbit review of 531b4f3): nothing is read or stored. A cache keeps every row it is given under the source's identity,
 which is the name, not the values: two `Constant`s of one name with other values over
 one cache database would read as two rows. A `Constant` has nothing to cache.
 

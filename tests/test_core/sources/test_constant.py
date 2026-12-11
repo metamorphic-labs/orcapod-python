@@ -927,3 +927,81 @@ def test_a_saved_cache_over_a_constant_is_refused_on_load(
     nested = {**cached, "inner_source": cached}
     with pytest.raises(ValueError, match="A Constant cannot be cached"):
         CachedSource.from_config(nested)
+
+
+def _unbound_proxy_of(constant: Constant) -> SourceProxy:
+    return SourceProxy(
+        constant.source_id,
+        constant.content_hash().to_string(),
+        constant.pipeline_hash().to_string(),
+        *constant.output_schema(),
+    )
+
+
+def _read_by(source: CachedSource, how: str) -> object:
+    import asyncio
+
+    if how == "as_table":
+        return source.as_table()
+    if how == "iter_data":
+        return list(source.iter_data())
+    if how == "run":
+        return source.run()
+    if how == "async_iter_data":
+
+        async def collect() -> list[object]:
+            return [pair async for pair in source.async_iter_data()]
+
+        return asyncio.run(collect())
+    if how == "check_for_new_data":
+        return source.check_for_new_data()
+    if how == "head":
+        return source.head()
+    assert how == "get_all_records"
+    return source.get_all_records()
+
+
+_CACHE_READS = (
+    "as_table",
+    "iter_data",
+    "run",
+    "async_iter_data",
+    "check_for_new_data",
+    "head",
+    "get_all_records",
+)
+
+
+@pytest.mark.parametrize("how", _CACHE_READS)
+def test_a_cache_over_a_proxy_bound_to_a_constant_later_refuses_every_read(
+    how: str,
+) -> None:
+    # CodeRabbit review item on PR 753 (531b4f3): a cache built over an unbound proxy
+    # that is later bound to a Constant read and stored the Constant's row. The
+    # refusal is repeated against the live binding before any read or write.
+    constant = Constant("params", x=1, y="a")
+    proxy = _unbound_proxy_of(constant)
+    cache = InMemoryArrowDatabase()
+    cached = CachedSource(proxy, cache_database=cache)
+    proxy.bind(constant)
+    with pytest.raises(ValueError, match="A Constant cannot be cached"):
+        _ = _read_by(cached, how)
+    assert cache.list_table_paths() == []
+
+
+@pytest.mark.parametrize("how", _CACHE_READS)
+def test_nested_caches_over_a_proxy_bound_to_a_constant_later_refuse_every_read(
+    how: str,
+) -> None:
+    constant = Constant("params", x=1, y="a")
+    proxy = _unbound_proxy_of(constant)
+    inner_cache = InMemoryArrowDatabase()
+    outer_cache = InMemoryArrowDatabase()
+    inner = CachedSource(proxy, cache_database=inner_cache)
+    outer = CachedSource(inner, cache_database=outer_cache)
+    proxy.bind(constant)
+    for source in (outer, inner):
+        with pytest.raises(ValueError, match="A Constant cannot be cached"):
+            _ = _read_by(source, how)
+    assert inner_cache.list_table_paths() == []
+    assert outer_cache.list_table_paths() == []

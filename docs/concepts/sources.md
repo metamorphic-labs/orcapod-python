@@ -1770,7 +1770,8 @@ The rules:
   one name are two objects for one source, which a job refuses
   (`InconsistentSourceError`), even when their values are equal.
 - A `Constant` is never cached: `CachedSource` refuses one (`ValueError`), also beneath
-  a proxy or another cache and in a saved job, since a cache kept under the name would
+  a proxy or another cache and in a saved job (a cache over a proxy bound to a `Constant`
+  later refuses every read), since a cache kept under the name would
   hold the rows of every value given that name.
 
 ```python
@@ -1783,9 +1784,9 @@ print(odd.as_table().to_pylist())
 ```
 
 The slot of a `Constant` takes another value with `bind`:
-`job.bind(sources={"settings": Constant("settings", threshold=2.0, mode="fast")})` runs
-the job's steps again with the new value, and binding back the first value is served
-from the stored results. `Constant` is provisional (below).
+`job.bind(sources={"settings": Constant("settings", threshold=2.0, mode="fast")})` gives
+it the new value, and the next `job.run()` computes the job's steps again with it; binding
+back the first value and calling `job.run()` serves its rows from the stored results. `Constant` is provisional (below).
 
 ### Provisional sources
 
