@@ -9,6 +9,7 @@ hanging.
 from __future__ import annotations
 
 import asyncio
+from threading import Event
 from typing import Any, ClassVar, cast
 
 import pyarrow as pa
@@ -225,6 +226,73 @@ async def test_the_default_keeps_polling_after_the_backend_is_idle() -> None:
     assert PollingConfig().stop_when_idle is False
     # One poll found the batch; every later one found nothing and the loop went on.
     assert backend.polls > 3
+
+
+@pytest.mark.parametrize("first_poll_fails", [False, True])
+@pytest.mark.asyncio
+async def test_async_duration_prevents_another_poll(first_poll_fails: bool) -> None:
+    """Neither the next scheduled tick nor an error retry may start after expiry."""
+
+    class Backend(_Batches):
+        async def poll(self, cursor: Cursor[int] | None = None) -> bool:
+            has_new = await super().poll(cursor)
+            if first_poll_fails and self.polls == 1:
+                raise OSError("transient failure")
+            return has_new
+
+    backend = Backend()
+    source = _source(
+        backend, ("site", "event"), stop_when_idle=True, interval=1.0, duration=0.1
+    )
+
+    async def collect() -> int:
+        return len([item async for item in source.async_iter_data()])
+
+    assert await asyncio.wait_for(collect(), timeout=TIMEOUT) == (
+        0 if first_poll_fails else 2
+    )
+    assert backend.polls == 1
+
+
+@pytest.mark.asyncio
+async def test_idle_close_waits_for_an_in_flight_sync_read() -> None:
+    """An idle async poll must leave the backend usable by an active sync read."""
+    loop = asyncio.get_running_loop()
+    sync_read_started = asyncio.Event()
+    async_poll_finished = asyncio.Event()
+    release_sync_read = Event()
+    events: list[str] = []
+
+    class Backend(_TwoBatches):
+        async def poll(self, cursor: Cursor[int] | None = None) -> bool:
+            if asyncio.get_running_loop() is loop:
+                async_poll_finished.set()
+                return False
+            if cursor is not None and cursor.value == 1:
+                loop.call_soon_threadsafe(sync_read_started.set)
+                assert await asyncio.to_thread(release_sync_read.wait, TIMEOUT)
+                events.append("sync poll finished")
+            return await super().poll(cursor)
+
+        async def close(self) -> None:
+            events.append("backend closed")
+
+    source = _source(Backend(), ("site", "event"), stop_when_idle=True)
+
+    async def collect() -> int:
+        return len([item async for item in source.async_iter_data()])
+
+    sync_read = asyncio.create_task(asyncio.to_thread(source.as_table))
+    try:
+        await asyncio.wait_for(sync_read_started.wait(), timeout=TIMEOUT)
+        async_read = asyncio.create_task(collect())
+        await asyncio.wait_for(async_poll_finished.wait(), timeout=TIMEOUT)
+    finally:
+        release_sync_read.set()
+
+    assert (await asyncio.wait_for(sync_read, timeout=TIMEOUT)).num_rows == 4
+    assert await asyncio.wait_for(async_read, timeout=TIMEOUT) == 4
+    assert events == ["sync poll finished", "backend closed"]
 
 
 @pytest.mark.parametrize("stop_when_idle", [True, False])

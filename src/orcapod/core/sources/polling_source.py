@@ -16,6 +16,7 @@ import logging
 import threading
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping
+from concurrent.futures import Future
 from math import floor
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast
 
@@ -367,6 +368,10 @@ class PollingSource(RootSource, Generic[T]):
         # alone, so a key polled again is refused (ITL-1154).
         self._committed_record_ids: set[str] = set()
         self._state_lock: threading.Lock = threading.Lock()
+        self._active_sync_reads = 0
+        self._sync_reads_done: Future[None] | None = None
+        self._idle_close_done: Future[None] | None = None
+        self._idle_close_thread: int | None = None
         self._canonical_arrow_schema: pa.Schema | None = None
         # The default name is the semantic hash of the impl's identity: a hash, never
         # the identity's repr, which is not stable (ITL-1154).
@@ -892,11 +897,36 @@ class PollingSource(RootSource, Generic[T]):
         Returns:
             Whether a batch with at least one row was committed.
         """
+        if not self._polling_config.stop_when_idle:
+            return self._sync_poll_once()
+
+        while True:
+            with self._state_lock:
+                close_done = self._idle_close_done
+                if close_done is None:
+                    self._active_sync_reads += 1
+                    break
+                if self._idle_close_thread == threading.get_ident():
+                    raise RuntimeError(
+                        "Cannot read a PollingSource synchronously on the thread "
+                        "running its idle shutdown."
+                    )
+            close_done.result()
+
+        try:
+            return self._sync_poll_until_idle()
+        finally:
+            with self._state_lock:
+                self._active_sync_reads -= 1
+                if self._active_sync_reads == 0 and self._sync_reads_done is not None:
+                    self._sync_reads_done.set_result(None)
+                    self._sync_reads_done = None
+
+    def _sync_poll_until_idle(self) -> bool:
+        """Drain backend batches within the duration of one sync read."""
         started = time.monotonic()
         found = self._sync_poll_once()
         cfg = self._polling_config
-        if not cfg.stop_when_idle:
-            return found
         any_found = found
         while found:
             if cfg.duration > 0 and time.monotonic() - started >= cfg.duration:
@@ -1319,6 +1349,30 @@ class PollingSource(RootSource, Generic[T]):
     # Async mode — full polling loop
     # -------------------------------------------------------------------------
 
+    async def _close_at_idle(self) -> None:
+        """Wait for sync reads and reserve the backend for idle shutdown."""
+        while True:
+            with self._state_lock:
+                pending = self._idle_close_done
+                if pending is None:
+                    if self._active_sync_reads == 0:
+                        close_done: Future[None] = Future()
+                        self._idle_close_done = close_done
+                        self._idle_close_thread = threading.get_ident()
+                        break
+                    if self._sync_reads_done is None:
+                        self._sync_reads_done = Future()
+                    pending = self._sync_reads_done
+            await asyncio.wrap_future(pending)
+
+        try:
+            await self._impl.close()
+        finally:
+            with self._state_lock:
+                self._idle_close_done = None
+                self._idle_close_thread = None
+                close_done.set_result(None)
+
     async def async_iter_data(self):
         """Async generator that continuously emits (tag, data) pairs.
 
@@ -1332,7 +1386,8 @@ class PollingSource(RootSource, Generic[T]):
         — prevents TOCTOU races without ever holding ``_state_lock`` across an
         ``await``.
 
-        ``impl.close()`` is always awaited before returning or raising.
+        ``impl.close()`` is always awaited before returning or raising. An idle
+        exit lets active sync reads finish before closing the backend.
         """
         # local_batch_idx tracks the next _batches index to yield.
         # Starting at 0 means the first drain covers any pre-existing batches
@@ -1342,9 +1397,11 @@ class PollingSource(RootSource, Generic[T]):
         cfg = self._polling_config
         loop = asyncio.get_running_loop()
         start_time = loop.time()
+        deadline = start_time + cfg.duration if cfg.duration > 0 else float("inf")
         next_tick = start_time
         consecutive_misses = 0
         consecutive_errors = 0
+        stopped_at_idle = False
 
         logger.info(
             "PollingSource %r starting (interval=%.2fs, duration=%.1fs)",
@@ -1364,9 +1421,17 @@ class PollingSource(RootSource, Generic[T]):
                     local_batch_idx += 1
 
                 # ── 2. Sleep to next scheduled tick ──────────────────────────
-                now = loop.time()
-                if next_tick > now:
-                    await asyncio.sleep(next_tick - now)
+                remaining_wait = min(next_tick, deadline) - loop.time()
+                if remaining_wait > 0:
+                    await asyncio.sleep(remaining_wait)
+                if loop.time() >= deadline:
+                    logger.info(
+                        "PollingSource %r: duration limit (%.1fs) reached. "
+                        "Terminating source.",
+                        self.source_id,
+                        cfg.duration,
+                    )
+                    break
 
                 # ── 3. Poll + fetch + commit (optimistic lock) ───────────────
                 found_rows = False
@@ -1471,7 +1536,7 @@ class PollingSource(RootSource, Generic[T]):
                             cfg.max_consecutive_errors,
                         )
                         break
-                    await asyncio.sleep(backoff)
+                    await asyncio.sleep(min(backoff, deadline - loop.time()))
                     continue  # retry — do not advance next_tick
 
                 # ── 3b. Idle check (``stop_when_idle``, ITL-2253) ────────────
@@ -1479,6 +1544,7 @@ class PollingSource(RootSource, Generic[T]):
                 # concurrent sync caller committed are yielded by the final
                 # drain below.
                 if cfg.stop_when_idle and not found_rows:
+                    stopped_at_idle = True
                     logger.info(
                         "PollingSource %r: no new rows and stop_when_idle is set. "
                         "Terminating source.",
@@ -1510,16 +1576,6 @@ class PollingSource(RootSource, Generic[T]):
                     consecutive_misses = 0
                 next_tick += (intervals_consumed + 1) * cfg.interval
 
-                # ── 5. Duration check ─────────────────────────────────────────
-                if cfg.duration > 0 and (loop.time() - start_time) >= cfg.duration:
-                    logger.info(
-                        "PollingSource %r: duration limit (%.1fs) reached. "
-                        "Terminating source.",
-                        self.source_id,
-                        cfg.duration,
-                    )
-                    break
-
             # ── Final drain ───────────────────────────────────────────────────
             # Yield any batch committed in the last iteration before a
             # duration/overrun/max-errors/idle break.  CancelledError and fatal
@@ -1538,5 +1594,13 @@ class PollingSource(RootSource, Generic[T]):
 
         finally:
             logger.debug("PollingSource %r: calling impl.close()", self.source_id)
-            await _close_completely(self._impl.close)
+            await _close_completely(
+                self._close_at_idle if stopped_at_idle else self._impl.close
+            )
             logger.info("PollingSource %r: closed.", self.source_id)
+
+        if stopped_at_idle:
+            # Include batches committed by sync readers during idle shutdown.
+            for batch_idx in range(local_batch_idx, len(self._batches)):
+                for item in self._batches[batch_idx].iter_data():
+                    yield item
