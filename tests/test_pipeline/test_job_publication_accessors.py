@@ -8,11 +8,13 @@ Both are exercised through the public interface only.
 from __future__ import annotations
 
 import logging
+from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 
 from orcapod import (
@@ -31,10 +33,12 @@ NAME = ("reports", "daily")
 
 @function_pod(output_keys="total")
 def add_pair(x: int, y: int) -> int:
+    """Add the two input columns."""
     return x + y
 
 
 def _source(value: int) -> DictSource:
+    """Build a two-row input for the test job."""
     return DictSource(
         data=[
             {"group": "a", "trial": 1, "x": value, "y": 1},
@@ -52,6 +56,7 @@ def _job(
     *,
     result_database: ArrowDatabaseProtocol | None = None,
 ) -> PipelineJob:
+    """Compile a job with one function result."""
     source = _source(value)
     job = PipelineJob(name="daily", database=database, result_database=result_database)
     with job:
@@ -60,6 +65,7 @@ def _job(
 
 
 def test_a_new_job_reports_its_databases_and_no_publication() -> None:
+    """New jobs expose their supplied bindings and have no publication."""
     database = InMemoryArrowDatabase()
     results = InMemoryArrowDatabase()
 
@@ -80,6 +86,7 @@ def test_a_new_job_reports_its_databases_and_no_publication() -> None:
 
 
 def test_bind_changes_what_the_database_properties_report() -> None:
+    """The database properties reflect the latest binding."""
     first = InMemoryArrowDatabase()
     second = InMemoryArrowDatabase()
     results = InMemoryArrowDatabase()
@@ -95,6 +102,7 @@ def test_bind_changes_what_the_database_properties_report() -> None:
 def test_a_job_saved_to_and_loaded_from_a_file_has_no_publication(
     tmp_path: Path,
 ) -> None:
+    """A file round trip carries database bindings but no publication."""
     database = InMemoryArrowDatabase()
     results = InMemoryArrowDatabase()
     job = _job(database, 1, result_database=results)
@@ -116,7 +124,30 @@ def test_a_job_saved_to_and_loaded_from_a_file_has_no_publication(
     assert view.publication is None
 
 
+def test_publication_label_stays_readable_through_nodes(tmp_path: Path) -> None:
+    """A colliding label remains available in compiled jobs and stored views."""
+    database = InMemoryArrowDatabase()
+    job = PipelineJob(name="daily", database=database)
+    with job:
+        _ = add_pair.pod(_source(1), label="publication")
+    _ = job.run()
+    path = tmp_path / "job.json"
+    job.save(path)
+
+    repository = PipelineRepository(InMemoryArrowDatabase())
+    publication = repository.publish(job, name=NAME)
+    assert job.publication == publication
+    compiled_rows = job.nodes["publication"].as_table().sort_by("trial")
+    assert compiled_rows["total"].to_pylist() == [2, 3]
+
+    view = PipelineJob.load(path, database=database, read_only=True)
+    assert view.publication is None
+    stored_rows = view.nodes["publication"].as_table().sort_by("trial")
+    assert stored_rows["total"].to_pylist() == [2, 3]
+
+
 def test_publishing_records_the_returned_publication_on_the_job() -> None:
+    """The most recent publish call sets the job's publication record."""
     database = InMemoryArrowDatabase()
     repository = PipelineRepository(InMemoryArrowDatabase())
     job = _job(database, 1)
@@ -139,6 +170,7 @@ def test_publishing_records_the_returned_publication_on_the_job() -> None:
 
 
 def test_a_record_is_not_tracked_against_later_edits() -> None:
+    """Editing the job preserves its last publication record."""
     database = InMemoryArrowDatabase()
     repository = PipelineRepository(InMemoryArrowDatabase())
     job = _job(database, 1)
@@ -153,6 +185,7 @@ def test_a_record_is_not_tracked_against_later_edits() -> None:
 
 
 def test_a_job_published_by_another_job_object_keeps_its_own_record() -> None:
+    """Publishing a job updates only the object that was published."""
     database = InMemoryArrowDatabase()
     repository = PipelineRepository(InMemoryArrowDatabase())
     published = _job(database, 1)
@@ -165,6 +198,7 @@ def test_a_job_published_by_another_job_object_keeps_its_own_record() -> None:
 def test_a_job_loaded_from_a_repository_has_the_loaded_publication(
     read_only: bool,
 ) -> None:
+    """Both loading modes report the exact publication selected by version."""
     database = InMemoryArrowDatabase()
     results = InMemoryArrowDatabase()
     repository_database = InMemoryArrowDatabase()
@@ -197,6 +231,7 @@ def test_a_job_loaded_from_a_repository_has_the_loaded_publication(
 
 
 def test_a_repository_load_without_bindings_reports_the_saved_ones() -> None:
+    """The publication is available even if the saved binding cannot reopen."""
     database = InMemoryArrowDatabase()
     repository = PipelineRepository(InMemoryArrowDatabase())
     job = _job(database, 1)
@@ -210,6 +245,7 @@ def test_a_repository_load_without_bindings_reports_the_saved_ones() -> None:
 
 
 def test_a_template_import_leaves_the_destination_publication_unchanged() -> None:
+    """An imported template does not replace the destination's publication."""
     repository = PipelineRepository(InMemoryArrowDatabase())
     template = _job(InMemoryArrowDatabase(), 1)
     _ = repository.publish(template, name=NAME)
@@ -227,6 +263,7 @@ def test_a_template_import_leaves_the_destination_publication_unchanged() -> Non
 
 
 def test_repository_publication_reads_one_record() -> None:
+    """Publication lookup accepts pinned versions and defaults to the latest."""
     repository_database = InMemoryArrowDatabase()
     writer = PipelineRepository(repository_database)
     first = writer.publish(_job(InMemoryArrowDatabase(), 1), name=NAME)
@@ -248,6 +285,7 @@ def test_repository_publication_reads_one_record() -> None:
 
 
 def test_repository_publication_refuses_a_missing_or_invalid_version() -> None:
+    """Publication lookup distinguishes invalid requests from missing records."""
     repository = PipelineRepository(InMemoryArrowDatabase())
     _ = repository.publish(_job(InMemoryArrowDatabase(), 1), name=NAME)
 
@@ -262,6 +300,42 @@ def test_repository_publication_refuses_a_missing_or_invalid_version() -> None:
         _ = repository.publication(())
 
 
+def test_latest_publication_ignores_unreadable_metadata_on_older_rows() -> None:
+    """An older row with invalid UTF-8 cannot block the latest publication."""
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(database)
+    first = repository.publish(_job(InMemoryArrowDatabase(), 1), name=NAME)
+    latest = repository.publish(_job(InMemoryArrowDatabase(), 2), name=NAME)
+    read = database.get_records_with_column_value
+
+    def with_corrupt_old_author(
+        path: tuple[str, ...],
+        filters: Mapping[str, str],
+        *,
+        columns: Collection[str],
+        committed_only: bool,
+    ) -> pa.Table | None:
+        """Return invalid UTF-8 in the older row when the scan asks for authors."""
+        rows = read(path, filters, columns=columns, committed_only=committed_only)
+        if rows is None or "author" not in rows.column_names:
+            return rows
+        author = pc.if_else(
+            pc.equal(rows["version"], pa.scalar(first.version)),
+            pa.scalar(b"\xff", type=pa.large_binary()),
+            pc.cast(rows["author"], pa.large_binary()),
+        )
+        return rows.set_column(
+            rows.column_names.index("author"),
+            rows.schema.field("author"),
+            pc.cast(author, pa.large_string(), safe=False),
+        )
+
+    with patch.object(
+        database, "get_records_with_column_value", with_corrupt_old_author
+    ):
+        assert repository.publication(NAME) == latest
+
+
 def _with_unconvertible_publication_time(rows: pa.Table) -> pa.Table:
     """Replace the publication time with an Arrow value outside Python's range."""
     index = rows.column_names.index("published_at")
@@ -270,6 +344,7 @@ def _with_unconvertible_publication_time(rows: pa.Table) -> pa.Table:
 
 
 def test_a_pinned_template_import_survives_unconvertible_publication_metadata() -> None:
+    """Importing a pinned template needs only the saved job payload."""
     repository_database = InMemoryArrowDatabase()
     repository = PipelineRepository(repository_database)
     template = _job(InMemoryArrowDatabase(), 1)
@@ -279,6 +354,7 @@ def test_a_pinned_template_import_survives_unconvertible_publication_metadata() 
     read = repository_database.get_record_by_id
 
     def with_unconvertible_time(path: Any, record_id: str, **kwargs: Any) -> Any:
+        """Replace a record's time before returning it from the database."""
         rows = read(path, record_id, **kwargs)
         return None if rows is None else _with_unconvertible_publication_time(rows)
 
@@ -296,9 +372,7 @@ def test_a_pinned_template_import_survives_unconvertible_publication_metadata() 
 def test_a_publication_whose_record_cannot_be_read_still_loads(
     read_only: bool, unconvertible_time: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A publication whose record (here its time) cannot be decoded still loads
-    from its readable saved job, with ``publication`` unset and a logged warning,
-    never a refusal (CodeRabbit on PR 766)."""
+    """Load a readable saved job and warn when its publication time is unreadable."""
     database = InMemoryArrowDatabase()
     repository_database = InMemoryArrowDatabase()
     repository = PipelineRepository(repository_database)
@@ -308,6 +382,7 @@ def test_a_publication_whose_record_cannot_be_read_still_loads(
     read = repository_database.get_record_by_id
 
     def with_unreadable_time(path: Any, record_id: str, **kwargs: Any) -> Any:
+        """Return a publication time that Arrow or the metadata decoder rejects."""
         rows = read(path, record_id, **kwargs)
         if rows is None or "published_at" not in rows.column_names:
             return rows
@@ -333,8 +408,7 @@ def test_a_publication_whose_record_cannot_be_read_still_loads(
 
 
 def test_an_unopened_saved_result_database_is_reported_as_none() -> None:
-    """A loaded job whose saved separate result database could not be opened
-    reports ``None`` for ``result_database``, as its documentation says."""
+    """Report `None` when the loaded job's separate result database cannot reopen."""
     database = InMemoryArrowDatabase()
     repository = PipelineRepository(InMemoryArrowDatabase())
     job = _job(database, 1, result_database=InMemoryArrowDatabase())

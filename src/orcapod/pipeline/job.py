@@ -1211,6 +1211,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         after it was loaded or published keeps the record until it is published
         again.
 
+        Use `job.nodes["publication"]` for a node with that label.
+
         Returns:
             The publication record, or ``None`` for a job never loaded from or
             published to a repository: a new job, a job saved to or loaded from

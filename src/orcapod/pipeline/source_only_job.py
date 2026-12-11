@@ -158,7 +158,8 @@ class SourceOnlyPipelineJob:
     """A provisional view of saved pipeline sources and results.
 
     Access a stored source by its label, for example `view.summary`. Use
-    `view.nodes[label]` to look up a label by its exact spelling.
+    `view.nodes[label]` to look up a label by its exact spelling, including a
+    label that matches an attribute such as `publication`.
 
     Attributes:
         name: The saved job name, as a tuple of components.

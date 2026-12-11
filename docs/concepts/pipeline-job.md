@@ -49,7 +49,8 @@ print(job.bmi.as_table().sort_by("subject_id").to_pylist())
 Use `job.bmi` to reach the node labeled `bmi`. Use `job.nodes[label]` for exact-string
 lookup, including labels held in a variable, labels that cannot be written as
 Python identifiers, labels starting with `_`, and labels that collide with an
-existing attribute such as `run`. Use `sorted(job.nodes)` to list the labels.
+existing attribute such as `run` or `publication`. Use `sorted(job.nodes)` to
+list the labels.
 
 Python normalizes identifiers to NFKC when parsing dot expressions, so dot access
 can select a different saved label. For example, `job.K` looks up `K`, while
@@ -896,6 +897,8 @@ records that event only: a job changed after it was published or loaded keeps
 the record until it is published again. A new job, a job saved to or loaded
 from a file, and a job a template was added to have `None`. A publication
 whose record cannot be read still loads, with `None` and a logged warning.
+If a node is labeled `publication`, use `job.nodes["publication"]` to reach it,
+or `view.nodes["publication"]` to read its stored results from a read-only view.
 
 ```python
 print(job.publication == publication)

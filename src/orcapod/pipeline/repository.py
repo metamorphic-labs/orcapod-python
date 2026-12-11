@@ -389,7 +389,7 @@ class PipelineRepository:
         self,
         name: tuple[str, ...] | None = None,
         *,
-        include_saved_job: bool = False,
+        columns: tuple[str, ...] = _METADATA_COLUMNS,
     ) -> list[dict[str, object]]:
         """Read publication metadata in the current data context."""
         self._report_old_layouts()
@@ -400,9 +400,7 @@ class PipelineRepository:
         rows = self._database.get_records_with_column_value(
             _TABLE_PATH,
             filters,
-            columns=(*_METADATA_COLUMNS, _SAVED_JOB)
-            if include_saved_job
-            else _METADATA_COLUMNS,
+            columns=columns,
             committed_only=True,
         )
         if rows is None:
@@ -686,7 +684,7 @@ class PipelineRepository:
         """Return publications for the name, sorted by version, or an empty list."""
         name = _name_tuple(name)
         publications: list[PipelinePublication] = []
-        for row in self._publications(name, include_saved_job=True):
+        for row in self._publications(name, columns=(*_METADATA_COLUMNS, _SAVED_JOB)):
             try:
                 publications.append(_publication_from_row(row))
             except _DECODE_ERRORS as exc:
@@ -838,10 +836,12 @@ class PipelineRepository:
         """Return the name, version, and stored Arrow row of a publication."""
         name = _name_tuple(name)
         if ver is None:
-            latest = self._latest(name)
-            if latest is None:
+            # Decode only the selected record's metadata. An older record's
+            # unreadable metadata does not prevent choosing the latest version.
+            versions = self._publications(name, columns=(_VERSION,))
+            if not versions:
                 raise KeyError(f"Pipeline {name!r} has no publications.")
-            ver = cast(int, latest[_VERSION])
+            ver = max(cast(int, row[_VERSION]) for row in versions)
         elif not isinstance(ver, int) or isinstance(ver, bool) or ver < 1:
             raise ValueError("A publication version must be a positive integer.")
         else:
