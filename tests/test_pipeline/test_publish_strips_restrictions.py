@@ -12,10 +12,11 @@ import json
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, ClassVar, cast, final
 
 import pyarrow as pa
 import pytest
+from typing_extensions import override
 
 from orcapod import PipelineJob, function_pod
 from orcapod.core.nodes.source_node import SourceJobNode
@@ -26,10 +27,10 @@ from orcapod.databases import (
     InMemoryArrowDatabase,
     SpiralDBKeyedConnector,
 )
-from orcapod.pipeline import PipelineRepository
+from orcapod.pipeline import PipelineRepository, serialization
 from orcapod.pipeline.serialization import config_without_run_restrictions
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
-from orcapod.sources import SpiralDBTableSource
+from orcapod.sources import ListSource, SpiralDBTableSource
 from orcapod.types import Condition, col
 from tests.test_databases import fake_spiral_sdk
 
@@ -254,6 +255,49 @@ def test_keep_restrictions_takes_a_bool_only(value: Any) -> None:
     repository = PipelineRepository(InMemoryArrowDatabase())
     with pytest.raises(TypeError, match="keep_restrictions must be True or False"):
         repository.publish(job, keep_restrictions=value)
+
+
+def test_publication_keeps_a_custom_sources_fixed_predicate_and_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    @final
+    class FixedSubsetSource(ListSource):
+        SOURCE_KIND: ClassVar[str] = "test_fixed_subset"
+        SOURCE_VERSION: ClassVar[int] = 1
+
+        def __init__(self, where: int, limit: int) -> None:
+            self.where = where
+            self.limit = limit
+            super().__init__("x", list(range(where, 5))[:limit])
+
+        @override
+        def to_config(self, db_registry: object = None) -> dict[str, Any]:
+            return {
+                **super().to_config(db_registry),
+                "where": self.where,
+                "limit": self.limit,
+            }
+
+        @classmethod
+        @override
+        def from_config(
+            cls, config: dict[str, Any], db_registry: object = None
+        ) -> FixedSubsetSource:
+            return cls(config["where"], config["limit"])
+
+    monkeypatch.setattr(
+        serialization, "SOURCE_REGISTRY", serialization.SOURCE_REGISTRY.copy()
+    )
+    serialization.register_source(FixedSubsetSource.SOURCE_KIND, FixedSubsetSource)
+    source = FixedSubsetSource(where=2, limit=1)
+    with PipelineJob("daily", InMemoryArrowDatabase()) as job:
+        _ = source.map_data(x="reading", label="readings")
+    repository = PipelineRepository(InMemoryArrowDatabase())
+    publication = repository.publish(job)
+    (loaded,) = repository.load("daily", ver=publication.version).sources.values()
+    assert isinstance(loaded, FixedSubsetSource)
+    assert loaded.to_config() == source.to_config()
+    assert loaded.as_table()["x"].to_pylist() == [2]
 
 
 # --- a restriction that defines its source ---------------------------------------

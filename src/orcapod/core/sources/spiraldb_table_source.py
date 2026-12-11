@@ -1994,6 +1994,23 @@ class SpiralDBTableSource(RootSource):
     # Serialization
     # -------------------------------------------------------------------------
 
+    @staticmethod
+    @override
+    def strip_run_restrictions(config: dict[str, object]) -> dict[str, object]:
+        """Restore the defining predicate and limit, or their unrestricted defaults."""
+        saved_definition = config.get(DEFINING_RESTRICTION_KEY)
+        defining = (
+            cast("Mapping[str, object]", saved_definition)
+            if isinstance(saved_definition, Mapping)
+            else {}
+        )
+        stripped = config.copy()
+        if "where" in stripped:
+            stripped["where"] = defining.get("where") or Condition().to_config()
+        if "limit" in stripped:
+            stripped["limit"] = defining.get("limit")
+        return stripped
+
     def to_config(self, db_registry=None) -> dict[str, Any]:
         """Serialize source configuration to a JSON-compatible dict.
 

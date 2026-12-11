@@ -244,6 +244,15 @@ class RootSource(StreamBase):
     # (ITL-1019): from format 0.3.0 on such a config always holds it.
     TAKES_TAG_ONLY_COLUMNS: ClassVar[bool] = False
 
+    @staticmethod
+    def strip_run_restrictions(config: dict[str, object]) -> dict[str, object]:
+        """Return the saved config for publication without its run restrictions.
+
+        A source kind opts in by declaring this method on its own class.
+        Implementations leave the given config unchanged.
+        """
+        return config
+
     REPORTS_WHAT_IT_READS: ClassVar[bool] = True
     """Whether the source says what it reads (``explain()``, ITL-1402): its restriction
     (``condition``, ``row_limit``), and with none, its whole table. ``False`` for a source

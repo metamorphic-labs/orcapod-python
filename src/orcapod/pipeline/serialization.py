@@ -925,10 +925,16 @@ def database_config_for_resave(config: dict[str, Any], *, block: str) -> dict[st
 
 def source_config_for_resave(config: dict[str, Any], *, block: str) -> dict[str, Any]:
     """Apply the source's save policy to a retained legacy config."""
+    return _owned_config_for_resave(
+        config, _saved_source_owner(config.get("source_type")), block
+    )
+
+
+def _saved_source_owner(kind: object) -> type | None:
+    """Find the class that owns a saved kind, including manually rebound sources."""
     from orcapod.core.sources.db_table_source import DBTableSource
     from orcapod.core.sources.polling_source import PollingSource
 
-    kind = config.get("source_type")
     owner = SOURCE_REGISTRY.get(kind) if isinstance(kind, str) else None
     if owner is None:
         # These built-in source classes can save but cannot be rebuilt.
@@ -936,7 +942,7 @@ def source_config_for_resave(config: dict[str, Any], *, block: str) -> dict[str,
             owner = DBTableSource
         elif kind == PollingSource.SOURCE_KIND:
             owner = PollingSource
-    return _owned_config_for_resave(config, owner, block)
+    return owner
 
 
 def resolve_operator_from_config(config: dict[str, Any]) -> Any:
@@ -2808,41 +2814,32 @@ def uncached_source_config(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def config_without_run_restrictions(config: dict[str, Any]) -> dict[str, Any]:
-    """Return a saved source config with its run restrictions taken out (ITL-2255).
+    """Apply the saved source kind's publication policy without mutating its config."""
+    from orcapod.core.sources.base import RootSource
+    from orcapod.core.sources.cached_source import CachedSource
+    from orcapod.core.sources.derived_source import DerivedSource
 
-    A run restriction (``where``, ``limit``) chooses which rows a run reads and is
-    part of no identity, so a publication leaves it out by default: the config of
-    a restricted source becomes that of the unrestricted source. A restriction that
-    defines the source (its ``DEFINING_RESTRICTION_KEY`` entry,
-    ``SpiralDBTableSource(restriction_defines_source=True)``) is kept: ``where``
-    and ``limit`` become the defining ones. Nested source configs (a cache's inner
-    source, a derived source's origin) are treated the same way. The input is
-    never changed.
-    """
-    from orcapod.core.sources.base import DEFINING_RESTRICTION_KEY
-    from orcapod.core.sources.polling_source import PollingSource
-    from orcapod.types import Condition
-
-    stripped = {
-        key: config_without_run_restrictions(value)
-        if key in NESTED_SOURCE_CONFIG_KEYS and isinstance(value, dict)
-        else value
-        for key, value in config.items()
-    }
-    defining = config.get(DEFINING_RESTRICTION_KEY)
-    if isinstance(defining, Mapping):
-        where = defining.get("where") or Condition().to_config()
-        limit = defining.get("limit")
+    owner = _saved_source_owner(config.get("source_type"))
+    if owner is CachedSource:
+        nested_key = "inner_source"
+    elif owner is DerivedSource:
+        nested_key = "origin"
+    elif (
+        owner is not None
+        and issubclass(owner, RootSource)
+        and "strip_run_restrictions" in vars(owner)
+    ):
+        return owner.strip_run_restrictions(config)
     else:
-        where, limit = Condition().to_config(), None
-    if config.get("source_type") == PollingSource.SOURCE_KIND:
-        # An unrestricted PollingSource omits where; its loader refuses an empty one.
-        _ = stripped.pop("where", None)
-    elif "where" in stripped:
-        stripped["where"] = where
-    if "limit" in stripped:
-        stripped["limit"] = limit
-    return stripped
+        return config
+
+    nested = config.get(nested_key)
+    if isinstance(nested, dict):
+        return {
+            **config,
+            nested_key: config_without_run_restrictions(cast("dict[str, Any]", nested)),
+        }
+    return config
 
 
 def _matches_saved_source_kinds(
