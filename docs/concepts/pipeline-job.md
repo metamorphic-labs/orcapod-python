@@ -366,7 +366,10 @@ Three read-only properties say where a job keeps what it writes. Change the firs
   one, and for a loaded job whose saved database binding could not be opened (bind one with
   `job.bind(database=...)`).
 - `job.result_database`: the separate database for function results, as given, or `None`
-  when the results are kept in `job.database` under `<job name>/_result`.
+  when the results are kept in `job.database` under `<job name>/_result`. Also `None` for a
+  loaded job whose saved separate result database could not be opened; its function results
+  are then not read from `<job name>/_result` either (bind one with
+  `job.bind(result_database=...)`).
 - `job.ephemeral_database`: the database that holds the results of ephemeral steps for the
   session, or `None` while the job has none. It is never saved: a loaded job starts with a
   new one.
@@ -891,7 +894,8 @@ A job keeps the record of its publication in `job.publication`: the record
 load and a `read_only=True` view alike. Publishing again replaces it. It
 records that event only: a job changed after it was published or loaded keeps
 the record until it is published again. A new job, a job saved to or loaded
-from a file, and a job a template was added to have `None`.
+from a file, and a job a template was added to have `None`. A publication
+whose record cannot be read still loads, with `None` and a logged warning.
 
 ```python
 print(job.publication == publication)

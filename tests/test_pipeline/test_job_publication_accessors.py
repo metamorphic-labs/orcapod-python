@@ -7,8 +7,12 @@ Both are exercised through the public interface only.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
+import pyarrow as pa
 import pytest
 
 from orcapod import (
@@ -256,3 +260,57 @@ def test_repository_publication_refuses_a_missing_or_invalid_version() -> None:
             _ = repository.publication(NAME, bad)
     with pytest.raises(ValueError, match="non-empty"):
         _ = repository.publication(())
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_a_publication_whose_record_cannot_be_read_still_loads(
+    read_only: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A publication whose record (here its time) cannot be decoded still loads
+    from its readable saved job, with ``publication`` unset and a logged warning,
+    never a refusal (CodeRabbit on PR 766)."""
+    database = InMemoryArrowDatabase()
+    repository_database = InMemoryArrowDatabase()
+    repository = PipelineRepository(repository_database)
+    job = _job(database, 1)
+    job.run()
+    _ = repository.publish(job, name=NAME)
+    read = repository_database.get_record_by_id
+
+    def with_unreadable_time(path: Any, record_id: str, **kwargs: Any) -> Any:
+        rows = read(path, record_id, **kwargs)
+        if rows is None or "published_at" not in rows.column_names:
+            return rows
+        index = rows.column_names.index("published_at")
+        unreadable = pa.array(["not a time"] * rows.num_rows, pa.large_string())
+        return rows.set_column(index, rows.field(index).name, unreadable)
+
+    with (
+        patch.object(repository_database, "get_record_by_id", with_unreadable_time),
+        caplog.at_level(logging.WARNING, logger="orcapod.pipeline.repository"),
+    ):
+        loaded = repository.load(NAME, read_only=read_only, database=database)
+        with pytest.raises(RuntimeError, match=r"at version 1"):
+            _ = repository.publication(NAME)
+    assert loaded.publication is None
+    assert isinstance(loaded, SourceOnlyPipelineJob if read_only else PipelineJob)
+    assert "loaded without its publication record" in caplog.text
+    if isinstance(loaded, PipelineJob):
+        assert loaded.database is database
+        assert sorted(loaded.nodes) == sorted(job.nodes)
+
+
+def test_an_unopened_saved_result_database_is_reported_as_none() -> None:
+    """A loaded job whose saved separate result database could not be opened
+    reports ``None`` for ``result_database``, as its documentation says."""
+    database = InMemoryArrowDatabase()
+    repository = PipelineRepository(InMemoryArrowDatabase())
+    job = _job(database, 1, result_database=InMemoryArrowDatabase())
+    job.run()
+    _ = repository.publish(job, name=NAME)
+
+    # An in-memory database cannot be reopened from its saved settings.
+    loaded = repository.load(NAME, database=database)
+    assert isinstance(loaded, PipelineJob)
+    assert loaded.database is database
+    assert loaded.result_database is None

@@ -1097,7 +1097,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         Returns:
             The database as given, or ``None`` when the results are stored in the
-            job's own ``database``, under ``<name>/_result`` (ITL-1408).
+            job's own ``database``, under ``<name>/_result`` (ITL-1408), and for a
+            loaded job whose saved separate result database could not be opened:
+            its function results are then not read from ``<name>/_result`` either
+            (bind one with ``bind(result_database=...)``).
         """
         return self._result_database
 
@@ -1115,7 +1118,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         Returns:
             The publication record, or ``None`` for a job never loaded from or
             published to a repository: a new job, a job saved to or loaded from
-            a file, and a job a template was added to.
+            a file, and a job a template was added to. Also ``None`` for a job
+            loaded from a publication whose record cannot be read.
         """
         return self._publication
 

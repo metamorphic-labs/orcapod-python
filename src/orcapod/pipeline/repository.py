@@ -767,14 +767,14 @@ class PipelineRepository:
         Returns:
             A `PipelineJob` by default, or a `SourceOnlyPipelineJob` when
             `read_only=True`. Its ``publication`` is the loaded publication's
-            record.
+            record, or ``None`` (with a logged warning) when that record cannot
+            be read: the job itself still loads.
 
         Raises:
             KeyError: If the name or requested version has no publication.
             ValueError: If the name or version is invalid, or the job cannot be loaded.
         """
         name, ver, row = self._publication_row(name, ver)
-        publication = _decoded_publication(name, ver, row)
         try:
             job = PipelineJob._load_saved_job(
                 StringIO(cast(str, row[_SAVED_JOB])),
@@ -786,6 +786,20 @@ class PipelineRepository:
         except ValueError as exc:
             exc.add_note(f"Loading pipeline {name!r} at version {ver}.")
             raise
+        # The saved job alone decides whether the job loads: a publication record
+        # that cannot be decoded leaves ``publication`` unset, never refuses an
+        # otherwise readable job (CodeRabbit on PR 766).
+        try:
+            publication = _publication_from_row(row)
+        except _DECODE_ERRORS:
+            logger.warning(
+                "Pipeline %r at version %s is loaded without its publication "
+                "record, which cannot be read.",
+                name,
+                ver,
+                exc_info=True,
+            )
+            return job
         if isinstance(job, SourceOnlyPipelineJob):
             return replace(job, publication=publication)
         job._publication = publication  # pyright: ignore[reportPrivateUsage]  # the record of this load (ITL-2260)
