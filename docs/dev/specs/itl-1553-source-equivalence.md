@@ -1,7 +1,8 @@
 # ITL-1553: source equivalence replaces one source object per content hash
 
 Status: decisions recorded (developer, 2026-12-10, section 8; second revision the same
-day: pinned markers only, `PollingSource`, `Constant`, record ids); ready for approval. No
+day: pinned markers only, `PollingSource`, `Constant`, record ids); one open question,
+Q11 (the PostgreSQL connecting role), with a recommendation; ready for approval. No
 implementation yet. No hash, stored path, saved format or golden value moves.
 
 ## Summary
@@ -66,7 +67,7 @@ Every use, with what it needs:
 | Slot name collisions | `pipeline/base.py:68`, `:1083-1131` | source name, schemas | unchanged (equivalent sources share one content hash, so never reach it) |
 | Slots still as captured (ITL-1559 stopgap) | `pipeline/job.py:451-471` (`_require_original_bindings`) | `is not` | identity, kept (decision Q5) |
 | Prebuilt streams, another job's slots (ITL-1559 stopgaps) | `pipeline/job.py:473-524` | `id()` | identity, unchanged |
-| Template import: same content hash needs same saved config | `pipeline/job.py:3226-3292` | `to_config()` equality | config equality; a precedent for readers (3.2) |
+| Template import: same content hash (or same slot) needs same saved config | `pipeline/job.py:3226-3292` (`_template_source_matches`) | `to_config()` equality | **changes with the rule** where both sides hold a live source: `source_difference` (6.1); saved-config equality stays only where a side is a saved recipe with no source object |
 | Load: sources opened from a saved job | `pipeline/job.py:3846-3852`, `:3974` | `require_consistent_sources` | **changes with the rule** |
 | Bind, slot setter, run start, node runs | `pipeline/job.py:1319`, `:2286`; `core/nodes/source_node.py:2347`, `:2255`; `core/nodes/function_node.py:677`; `core/nodes/operator_node.py:2161` | `require_consistent_sources` | **change with the rule** |
 | Compile, capture, `from_invocations` | `pipeline/base.py:478`, `:986`, `:1572` | `require_consistent_sources` | **change with the rule** |
@@ -180,7 +181,7 @@ pinned to a version. Only a pinned version is compared beyond location and setti
 | `CSVSource` | resolved file path (`_access_path`, the path pinned at build, never the text as given); declared `schema` (exact Arrow schema, metadata included) or none; `tag_columns`; `tag_only_columns`; `record_id_columns` | none: follows its file | file contents, file state | O(1) |
 | `DeltaTableSource` | resolved path or URI; `tag_columns`; `tag_only_columns`; `record_id_columns` | none: follows its table (no version argument today) | table files, the Delta log | O(1) |
 | `SQLiteTableSource` | resolved database path; table name; `tag_columns`; `tag_only_columns`; `record_id_columns` | none: follows its table | the database, held rows | O(1) |
-| `PostgreSQLTableSource` | the server the connection reached (host, port, database; the same normalisation as its default name); schema and table; tag, tag-only and key columns | none: follows its table | the database, credentials, held rows | O(1) |
+| `PostgreSQLTableSource` | the server the connection reached (host, port, database; the same normalisation as its default name); the role the connection logged in as (libpq's `user`, read from the connection's own description, no query; proposed, Q11); schema and table; tag, tag-only and key columns | none: follows its table | the database, passwords and other credentials, held rows | O(1) |
 | `DBTableSource` (generic connector) | connector configuration; table name; tag, tag-only and key columns | none: follows its table | the database, held rows | O(1) |
 | `SpiralDBTableSource` | project, dataset, table name, table id, overrides; `tags_as_data`; tag, tag-only and key columns; `max_rows`; condition and limit (3.2) | the given `asof` (`None` when not given: it follows its table, and the version it loaded at build is not compared) | rows | O(1) |
 | `PollingSource` | nothing: two distinct objects are never equivalent (decision Q3) | none | nothing is polled; the cursor is not used | O(1) |
@@ -196,6 +197,21 @@ consulted. This is the kind's own rule, not a framework case.
 
 No connection string, password or credential ever appears in an error text. A difference
 in connection settings is reported as "the connection differs".
+
+**The connecting role (PostgreSQL; open question Q11).** One table can show different
+rows to different roles (row-level security, a view or grant per role). Two
+`PostgreSQLTableSource` objects at one server and table, logged in as two roles, then
+share one content hash (the role is in neither the source id nor the schema) yet read
+different rows, and a job would read the first one's rows for both. Recommendation:
+compare the role the connection logged in as (libpq reports it with host and port, so
+nothing is queried) and refuse a pair whose roles differ, with "whose connection
+differs" and no role name or other connection text. Limits, stated rather than
+handled: a role changed inside the session (`SET ROLE`, `SET SESSION AUTHORIZATION`) on a
+connection the user passed in is not seen, and a policy reading a session setting is not
+compared. A generic `DBTableSource` connector compares the role only if its connector
+configuration names one; a connector that cannot say compares what it can, and the
+limit is documented beside it. SQLite has no roles. Alternative (not recommended): treat
+two roles as equivalent and document that the job reads the first object's rows.
 
 ### 3.4 In-memory sources: rows under the float rule
 
@@ -367,7 +383,7 @@ The check runs where `require_consistent_sources` runs today, and nowhere else:
 | Capture | `pipeline/base.py:478` (`_validate_invocation`) |
 | Compile | `pipeline/base.py:986` (`_compile_nodes`), `:1572` (`from_invocations`) |
 | Bind | `pipeline/job.py:1319` (`_prepare_source_bindings`), slot setter `core/nodes/source_node.py:2347` |
-| Template import | `pipeline/job.py:3098` |
+| Template import | `pipeline/job.py:3098`; the same-hash and same-slot comparisons of `_template_source_matches` (`pipeline/job.py:3226-3292`, 6.1) |
 | Load | `pipeline/job.py:3847`, `:3974` |
 | Run start | `pipeline/job.py:2286` (`_prepare_run`); node runs `core/nodes/function_node.py:677`, `core/nodes/operator_node.py:2161`, `core/nodes/source_node.py:2255` |
 
@@ -381,6 +397,26 @@ if first is not source and (
 ```
 
 Pairs already compared in one call are memoized by `(id(first), id(source))`.
+
+### 6.1 Template import compares live sources by equivalence
+
+Template import (`_template_source_matches`) refuses, before the call at
+`pipeline/job.py:3098`, an incoming slot whose source has the content hash of an
+existing slot's source (or the same slot name) but a different saved configuration
+(`to_config()` equality). Kept as it is, that check would refuse pairs this rule
+accepts: two `CSVSource` objects over one file, one given a relative path and one an
+absolute path, have one resolved path (3.3) but two saved configurations, since the
+configuration keeps the path as given. Two in-memory sources with one given id and equal
+rows are another case. So:
+
+- Where both sides hold a live source object, the comparison is
+  `source_difference(existing, incoming)`; a difference is reported with the section 6
+  wording. For the same-slot match, the content hash and the slot's node hash are still
+  compared as today, and the saved-configuration equality is replaced by equivalence.
+- Where either side is only a saved recipe (a slot whose source was not opened, so no
+  source object exists), configuration equality stays: there is nothing to ask for its
+  equivalence. Two saved recipes that differ only in the spelling of an equivalent
+  location are then refused until the source is opened; this is stated, not handled.
 
 Error text (one sentence per part, both objects named, what differs, the remedy):
 
@@ -424,7 +460,11 @@ Per kind:
 - Readers: equal settings accepted with no row read and no file state read (the reader
   and the file-state helper are patched to fail if called after build); each setting
   changed alone is refused; a CSV given as two relative paths from two working
-  directories is refused.
+  directories is refused; a CSV given once as a relative and once as an absolute path
+  to one file is accepted, at template import too (6.1).
+- PostgreSQL (as Q11 decides; recommended): one server and table logged in as two roles
+  refused, with "whose connection differs" and no role name in the text; one role
+  accepted (PostgreSQL test job).
 - Followers give the same answer whenever asked: a CSV file, a Delta table and a SQLite
   table changed between two builds of one place are accepted at capture, at bind and at
   run start alike, without reading the place for the check, and the run reads one state.
@@ -461,6 +501,7 @@ Developer, 2026-12-10.
 | Q8 | Timing relative to 0.4.0 | Implementation follows approval of this spec. The aim is before 0.4.0, not a hard limit. | Nothing here moves a hash or a stored format, and it only accepts more than today, so it can also land after 0.4.0 without a migration. |
 | Q9 | `Constant` (PR 753, reworked) | No interning. Until this issue lands, two separately built `Constant` objects with one name in one job are refused (build once, reuse). Under this issue a `Constant` compares by name and values under Orcapod's float rule. | `-0.0` equals `0.0` and NaN equals NaN in a `Constant`'s values (3.4, 5.8). |
 | Q10 | Record ids | A record id is an opaque identifier string, never treated as a hash of anything, whatever it is derived from (wording in CLAUDE.md, PR 753). | No comparison reads meaning into a record id, and no sentence of this spec calls one a hash (3.4). |
+| Q11 | **Open.** PostgreSQL: is the role the connection logged in as part of the compared settings? | Recommended: yes; refuse two roles, never print the role (3.3). | Not decided; implementation follows the recommendation unless the developer decides otherwise. |
 | FLOAT | Strict bit-for-bit rows (the first draft's 3.3)? | Overridden. What counts as equivalent is each source's own implementation, but wherever values are compared as presented to Orcapod, `0.0 == -0.0` and NaN == NaN. | In-memory rows are compared with the ordinary `arrow_v1` table hash (or an equivalent compare); there is no strict digest (3.1, 3.4). `Constant` (PR 753) compares its values with the shared float rule moved out of `Condition` (Q9). |
 
 ## 9. Implementation plan
@@ -484,7 +525,7 @@ fragment check and the design-issues check.
    (`ListSource`'s name). `Constant` compares name and values under the float rule.
 4. **Readers.** `CSVSource`, `DeltaTableSource`, `DBTableSource` (and its SQLite and
    PostgreSQL subclasses) compare location and read settings only (3.3), with no row,
-   file-state or version read; `SpiralDBTableSource` adds its given `asof` (the one
+   file-state or version read (PostgreSQL adds the connecting role, as Q11 decides); `SpiralDBTableSource` adds its given `asof` (the one
    pinned version today), never the version it loaded; `PollingSource` returns `None`
    only for itself and never reads its cursor.
 5. **Wrappers.** `CachedSource`, `SourceProxy` and `DerivedSource` implement 3.5
@@ -492,7 +533,8 @@ fragment check and the design-issues check.
    plain kind's method returns "a cache is not equivalent to its source" or delegates
    through a bound proxy, so both orders agree.
 6. **The rule.** Replace `first is not source` in `require_consistent_sources` with the
-   section 6 condition, memoize pairs per call, and word `InconsistentSourceError` as in
+   section 6 condition; in `_template_source_matches` compare live sources with
+   `source_difference` instead of saved configurations (6.1); memoize pairs per call, and word `InconsistentSourceError` as in
    section 6 (both kinds, what differs, remedy; no connection text). Change the
    `_refuse_shared_node_hash` message (5.7). Drop the "Call where() once" remedy (5.2).
 7. **Hash-site inventory.** In `docs/reference/hashing.md`, add the class
