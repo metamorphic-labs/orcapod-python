@@ -296,12 +296,22 @@ def ids_by_mains_rule(table: Any) -> Any:
         ]
         column = "__pipeline_record_id"
     else:
+        # A Delta table stores the row key (``_record_hash``) as ``__record_id``.
+        column = (
+            "_record_hash" if "_record_hash" in table.column_names else "__record_id"
+        )
         preimage = [
             name
             for name in table.column_names
-            if name not in ("_record_hash", "__pipeline_entry_id", "__recorded_at")
+            # The writer hashes a row before it appends these columns.
+            if name
+            not in (
+                column,
+                "__pipeline_entry_id",
+                "__recorded_at",
+                "__data_context",
+            )
         ]
-        column = "_record_hash"
     mains = {}
     for row in rows:
         stored = row[column][0].as_py()
@@ -1436,3 +1446,32 @@ if __name__ == "__main__":
     if isinstance(outcome, dict):
         outcome["logged"] = LOGGED
     print(json.dumps(outcome, default=str))
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_ids_by_mains_rule_checks_an_operator_cache_row_as_its_writer_hashed_it(
+    tmp_path: Path, mode: str
+) -> None:
+    """The writer hashes an operator-cache row before it appends ``__data_context``.
+
+    The helper's preimage leaves that column out too, and finds the row key under
+    the name a Delta table stores it by (``__record_id``; review items on PR 762),
+    so every stored key of a logging operator's ``odb_v4`` table checks.
+    """
+    from .test_node_hash_stored_itl_2237 import _job, _run
+
+    database = DeltaTableDatabase(tmp_path / "store")
+    _run(_job(database, "units"), mode)
+    (log,) = [
+        found
+        for found in (tmp_path / "store").rglob("_delta_log")
+        if found.parent.name == "odb_v4"
+    ]
+    table = DeltaTable(str(log.parent)).to_pyarrow_table()
+    assert "__data_context" in table.column_names
+    assert table.num_rows == 3
+    mains = ids_by_mains_rule(table)
+    # Main's rule gives every row another key: the preimage without the node hash.
+    assert set(mains["__record_id"].to_pylist()).isdisjoint(
+        table["__record_id"].to_pylist()
+    )

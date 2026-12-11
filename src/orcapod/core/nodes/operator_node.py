@@ -1590,23 +1590,23 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
     ) -> pa.Table:
         """Filter *table* to the rows of the run: its content hash and node hash.
 
-        Only applied when ``table_scope="pipeline_hash"`` because in that mode
-        multiple runs share the same DB table and must be disambiguated at read
-        time.  In ``"content_hash"`` mode every run has its own table.
+        Applied in both table scopes (ITL-2237). In ``"pipeline_hash"`` scope the
+        runs of every node with one pipeline hash share the table; in
+        ``"content_hash"`` scope the table is the content hash's, but two jobs that
+        bind the same sources under other slot names have one content hash and two
+        node hashes, and share it.
         """
-        if self._table_scope != "pipeline_hash":
-            return table
         col_name = constants.NODE_CONTENT_HASH_COL
         if col_name not in table.column_names:
             raise ValueError(
-                f"Cannot isolate records for table_scope='pipeline_hash': "
+                f"Cannot isolate records for table_scope={self._table_scope!r}: "
                 f"required column {col_name!r} is missing from the stored table. "
                 "This may indicate records written by an older version of the code."
             )
         col_type = table.schema.field(col_name).type
         if col_type != pa.large_binary():
             raise ValueError(
-                f"Cannot isolate records for table_scope='pipeline_hash': "
+                f"Cannot isolate records for table_scope={self._table_scope!r}: "
                 f"column {col_name!r} has type {col_type!r}, expected large_binary. "
                 "This table was written by an older version of the code that stored "
                 "this column as large_string. Drop and recreate the affected pipeline "
@@ -1695,10 +1695,9 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         # run-scoped: identical rows from different runs carry a different
         # NODE_CONTENT_HASH_COL value and therefore hash to different record IDs,
         # preventing skip_duplicates=True from silently dropping a later run's rows.
-        # When table_scope="pipeline_hash" this column is also used at read time by
-        # _filter_by_content_hash to isolate rows belonging to the current run.
-        # In content_hash scope each run has its own isolated table so the column
-        # is present in storage but filtering is never applied on reads.
+        # The column is also used at read time by _filter_by_content_hash, with the
+        # node hash below, to isolate the rows of the current run, in both table
+        # scopes (ITL-2237).
         n_rows = output_table.num_rows
         node_content_hash = self.content_hash()
         # The node content hash enters the hashed row as it is stored, with its label:
@@ -1949,7 +1948,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         stored = self._read_current_context_records(
             path, include_recorded_at=include_recorded_at
         )
-        if stored is None or self._table_scope == "content_hash":
+        if stored is None:
             return stored
         run_hash = self._stored_run_content_hash if stored_view else None
         return self._filter_by_content_hash(stored, run_hash or self.content_hash())

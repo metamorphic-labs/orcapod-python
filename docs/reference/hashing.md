@@ -2259,8 +2259,12 @@ node hash (a custom operator, or a step after one) stores a null and reads the r
 a null. A saved job records each function and operator node's node hash
 (`run.node_hashes`), and a loaded node reads by it. `odb_v3` and
 `pdb_v2` tables (and older) are reported as an older layout and left untouched. LOG
-computes fresh records for the new layout; a function node rebuilds its pipeline rows
-from the result tables (`rdb_v1`, unchanged) without calling the function.
+computes fresh records for the new layout; an ordinary function node rebuilds its
+pipeline rows from the result tables (`rdb_v1`, unchanged) without calling the function.
+A function pod that takes the invocation context (`ctx_arg`) is the exception: it finds
+the `pdb_v2` table under its name and raises `SideEffectLogDataContextError` before it
+delivers anything (below, "Tables of another layout"), so its old `pdb_v2` tables must be
+handled first (moved out of the store, accepting that their inputs are delivered again).
 
 **Rows of the current data context are the current entries.** Key lookups match rows of the
 current data context only, and every read of a whole table (a node's `as_table()`,

@@ -5260,8 +5260,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 self._pipeline_database, path, entries.schema
             )
             entries = keep_rows_of_data_context(entries, context_key)
-            if self._table_scope == "pipeline_hash":
-                entries = _own_rows(entries, self._own_row_values(saved_hash))
+            entries = _own_rows(entries, self._own_row_values(saved_hash))
         if not results:
             return entries, None
         found: list[pa.Table] = []
@@ -5370,13 +5369,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         taginfo_columns = tuple(taginfo.column_names)
         taginfo_schema = taginfo.schema
-        own_values = (
-            self._own_row_values(saved_hash)
-            if discovered or self._table_scope == "pipeline_hash"
-            else None
-        )
+        # Both table scopes keep only this node's rows (ITL-2237): in content_hash
+        # scope two jobs that bind the same sources under other slot names share
+        # the table (one content hash) and are told apart by the node hash.
+        own_values = self._own_row_values(saved_hash)
         if discovered:
-            assert own_values is not None
             try:
                 require_discoverable_pipeline_records(taginfo, own=own_values)
             except InputValidationError as exc:
@@ -5389,9 +5386,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         # Polars sees only the bookkeeping columns and row numbers (ITL-1295).
         taginfo_df = _row_frame(taginfo, _TAGINFO_MATCH_COLUMNS, _TAGINFO_ROW)
 
-        # Per-node isolation: when sharing a pipeline table in pipeline_hash scope,
-        # filter to rows written by this node to prevent cross-node contamination.
-        if own_values is not None:
+        # Per-node isolation: filter to rows written by this node to prevent
+        # cross-node contamination.
+        if own_values:
             taginfo_df = taginfo_df.filter(
                 *(
                     pl.col(column).is_null()

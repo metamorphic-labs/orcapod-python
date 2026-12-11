@@ -423,3 +423,53 @@ def test_a_loaded_job_reads_by_the_node_hashes_its_file_records(
     _ = loaded.run(orchestrator=ORCHESTRATORS[orchestrator](), load_only=True)
     assert _totals(loaded.nodes["fn"].as_table()) == TOTALS
     assert _totals(loaded.nodes["fn"].as_source().as_table()) == TOTALS
+
+
+def _in_content_hash_scope(job: PipelineJob) -> PipelineJob:
+    """Put the job's function and operator nodes in ``table_scope="content_hash"``.
+
+    A job builds its nodes in the default scope; the scope is a node's own
+    setting, kept when the job compiles again.
+    """
+    for label in ("fn", "sel"):
+        node = cast(Any, job.nodes[label])
+        node._table_scope = "content_hash"
+        node._node_identity_path_cache = None
+    return job
+
+
+@ORCHESTRATOR
+def test_two_jobs_with_other_slot_names_each_see_their_own_rows_in_content_hash_scope(
+    orchestrator: str, tmp_path: Path
+) -> None:
+    """In ``content_hash`` scope the table is the content hash's, so two jobs that
+    bind one source under two slot names share it too (review items on PR 762).
+
+    Every stored view of each job (the function's stored source, records and
+    provenance, the operator's stored source and records) keeps the rows of its
+    own node hash only.
+    """
+    database = DeltaTableDatabase(tmp_path / "store")
+    first = _in_content_hash_scope(_job(database, "units"))
+    second = _in_content_hash_scope(_job(database, "cells"))
+    _run(first, orchestrator)
+    _run(second, orchestrator)
+    assert sum(calls.values()) == 3
+    assert first.nodes["fn"].content_hash() == second.nodes["fn"].content_hash()
+    assert first.nodes["fn"].node_hash() != second.nodes["fn"].node_hash()
+    for layout in ("pdb_v3", "odb_v4"):
+        (path,) = _paths(database, layout)
+        assert any(part.startswith("instance:") for part in path), path
+        stored = _table(database, layout)
+        assert stored.num_rows == 6, layout
+        assert len(pc.unique(stored.column(constants.NODE_HASH_COL))) == 2, layout
+    for job in (first, second):
+        for label in ("fn", "sel"):
+            node = cast(Any, job.nodes[label])
+            assert _totals(node.as_source().as_table()) == TOTALS, label
+            assert _totals(node.get_all_records()) == TOTALS, label
+        entries, _ = cast(Any, job.nodes["fn"])._stored_provenance()
+        assert entries.num_rows == 3
+        assert set(entries.column(constants.NODE_HASH_COL).to_pylist()) == {
+            job.nodes["fn"].node_hash().to_prefixed_digest()
+        }
