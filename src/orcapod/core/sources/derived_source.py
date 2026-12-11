@@ -554,6 +554,7 @@ class DerivedSource(RootSource):
             )
             self._origin_lineage_version = output_lineage_version()
             self._origin_stored_run_hash = self._stored_origin_run_hash()
+            self._origin_stored_writer = self._stored_origin_writer()
         self._origin_rebound = False
 
     # -------------------------------------------------------------------------
@@ -954,21 +955,46 @@ class DerivedSource(RootSource):
         run_hash = getattr(self._origin, "_stored_run_content_hash", None)
         return run_hash if isinstance(run_hash, ContentHash) else None
 
+    def _stored_origin_writer(self) -> "ContentHash | None":
+        """Return the node hash of the rows the origin's stored view reads (ITL-2237).
+
+        Only for an origin that tracks a stored run (``_stored_origin_run_hash``):
+        a reopened node's saved run and the run it then commits can share a
+        content hash and differ in the node hash that wrote them.
+        """
+        if self._stored_origin_run_hash() is None:
+            return None
+        writer = getattr(self._origin, "_stored_view_node_hash", None)
+        if writer is None:
+            return None
+        node_hash = writer()
+        return node_hash if isinstance(node_hash, ContentHash) else None
+
     def _refresh_origin_bindings(self) -> bool:
-        """Drop cached rows when the origin's bindings or stored run change."""
+        """Drop cached rows when the origin's bindings or stored run change.
+
+        The stored run is its content hash and the node hash of its writer: a
+        reopened origin that commits a run of another wiring under the same content
+        hash reads the new writer's rows, so the default name moves with it.
+        """
         if self._detached_origin:
             return False
         if (
             self._origin_lineage_version == output_lineage_version()
             and not bindings_changed(self._origin_bindings)
             and self._origin_stored_run_hash == self._stored_origin_run_hash()
+            and self._origin_stored_writer == self._stored_origin_writer()
         ):
             return False
         with identity_lock:
             version = output_lineage_version()
             previous = self._origin_bindings
             run_hash = self._stored_origin_run_hash()
-            same_run = self._origin_stored_run_hash == run_hash
+            writer = self._stored_origin_writer()
+            same_run = (
+                self._origin_stored_run_hash == run_hash
+                and self._origin_stored_writer == writer
+            )
             if (
                 same_run
                 and self._origin_lineage_version == version
@@ -1002,6 +1028,7 @@ class DerivedSource(RootSource):
             self._origin_bindings = current
             self._origin_lineage_version = version
             self._origin_stored_run_hash = run_hash
+            self._origin_stored_writer = writer
             return True
 
     @property

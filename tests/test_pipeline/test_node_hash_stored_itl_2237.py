@@ -32,6 +32,8 @@ from orcapod.core.operators import Join, SelectDataColumns
 from orcapod.core.sources import ArrowTableSource, CachedSource, DerivedSource
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
+from orcapod.pipeline.base import InvocationGraph
+from orcapod.pipeline.pod_invocation import OperatorInvocation
 from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.system_constants import (
     OPERATOR_DB_SCHEMA_VERSION,
@@ -372,6 +374,7 @@ class _CustomSelect(SelectDataColumns):
 
 @pytest.mark.parametrize("graph_type", [Pipeline, PipelineJob])
 def test_recording_a_custom_operator_is_refused(graph_type: type) -> None:
+    """A capture refuses an operator class defined outside the library (ITL-2269)."""
     graph = graph_type(name="shared")
     with graph:
         with pytest.raises(
@@ -382,6 +385,28 @@ def test_recording_a_custom_operator_is_refused(graph_type: type) -> None:
         SelectDataColumns(["x", "w"])(_source(), label="library")
     assert "custom" not in graph.nodes
     assert "library" in graph.nodes
+
+
+@pytest.mark.parametrize("graph_type", [Pipeline, PipelineJob])
+def test_rebuilding_from_invocations_refuses_a_custom_operator(
+    graph_type: type,
+) -> None:
+    """``from_invocations`` applies the capture's custom-operator refusal (PR 762)."""
+    pipeline = Pipeline(name="shared")
+    with pipeline:
+        SelectDataColumns(["x", "w"])(_source(), label="library")
+    graph = pipeline.to_invocations()
+    (library,) = graph.invocations
+    custom = OperatorInvocation(
+        _CustomSelect(["x", "w"]), tuple(library.input_streams), label="custom"
+    )
+    with pytest.raises(
+        ValueError,
+        match=r"_CustomSelect: custom operators are not supported for now",
+    ):
+        graph_type.from_invocations(
+            InvocationGraph((library, custom), graph.source_streams), name="shared"
+        )
 
 
 @ORCHESTRATOR
@@ -510,11 +535,21 @@ def test_a_rewired_loaded_job_writes_under_its_new_node_hash(
     for label in ("fn", "sel"):
         assert rewired[label] != saved[label], label
     assert loaded.nodes["fn"].content_hash() == job.nodes["fn"].content_hash()
+    retained = {}
     for label in ("fn", "sel"):
         node = loaded.nodes[label]
         assert node.as_source().source_id.endswith(saved[label].to_string())
         assert _totals(node.as_source().as_table()) == TOTALS
+        retained[label] = node.as_source()
+        assert retained[label].source_id.endswith(saved[label].to_string())
     _run(loaded, orchestrator)
+    # A source kept from before the run names the run's writer once the node
+    # reads that run's rows (CodeRabbit on PR 762), as a fresh source does.
+    for label in ("fn", "sel"):
+        assert retained[label].source_id.endswith(rewired[label].to_string()), label
+        assert retained[label].source_id == loaded.nodes[label].as_source().source_id, (
+            label
+        )
     database.flush()
     for layout, label in (("pdb_v3", "fn"), ("odb_v4", "sel")):
         stored = _table(database, layout)
@@ -569,6 +604,11 @@ _offset: list[float] = [0.0]
 
 @function_pod(output_keys=["total", "scaled"])
 def shifted(x: int, w: float) -> tuple[float, float]:
+    """``combine`` plus ``_offset``, which its identity does not see.
+
+    Two jobs that run it with other offsets store other values under one
+    function identity, so a read that served another writer's rows would show.
+    """
     return x + w + _offset[0], x * w
 
 
@@ -577,6 +617,12 @@ def _multi_slot_job(
     result_database: DeltaTableDatabase,
     slots: tuple[str, str],
 ) -> PipelineJob:
+    """``Join`` of two slots, then ``shifted`` (fn) and a logging ``sel``.
+
+    Each job gets its own result database: ``shifted``'s results are memoized by
+    input hash, and the offset is outside its identity, so a shared result
+    database would serve the first job's values to the second.
+    """
     left_name, right_name = slots
     left = SourceNode(
         name=left_name, tag_schema=TAGS, data_schema=pa.schema([DATA.field("x")])
@@ -597,6 +643,7 @@ def _multi_slot_job(
 
 
 def _multi_slot_sources(slots: tuple[str, str]) -> dict[str, StreamProtocol]:
+    """The tag columns with ``x`` for the first slot and with ``w`` for the second."""
     table = _source().as_table()
     return {
         slot: ArrowTableSource(
@@ -620,6 +667,7 @@ SLOTS = (("units", "probes"), ("cells", "sensors"))
 def test_two_multi_slot_jobs_read_only_their_own_distinct_values(
     orchestrator: str, order: tuple[int, int], scope: str, tmp_path: Path
 ) -> None:
+    """Two jobs, one content hash, two node hashes, other values: each reads its own."""
     database = DeltaTableDatabase(tmp_path / "store")
     results = [DeltaTableDatabase(tmp_path / f"result{index}") for index in (0, 1)]
     jobs = [_multi_slot_job(database, results[index], SLOTS[index]) for index in (0, 1)]
@@ -679,12 +727,18 @@ _fail_on: set[int] = set()
 
 @function_pod(output_keys=["total", "scaled"])
 def flaky(x: int, w: float) -> tuple[float, float]:
+    """``combine``, failing on the rows in ``_fail_on``.
+
+    Failing one row makes one writer store fewer rows than the other, so a
+    cache that served the other writer's rows would show it in the row count.
+    """
     if x in _fail_on:
         raise RuntimeError("fails on purpose")
     return x + w, x * w
 
 
 def _flaky_job(database: Any, slot_name: str) -> PipelineJob:
+    """``slot -> flaky (fn)``, bound to the three-row source."""
     slot = SourceNode(name=slot_name, tag_schema=TAGS, data_schema=DATA)
     job = PipelineJob(name="shared", database=database)
     with job:

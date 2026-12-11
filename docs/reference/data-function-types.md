@@ -269,7 +269,11 @@ Pipeline tables written by a release candidate before the three ids are at the
 layout `pdb_v1`, and those written before rows stored their node hash at `pdb_v2`.
 Orcapod reports and preserves them, and reads neither as current. The result
 tables (`rdb_v1`) did not move, so a run over a new `pdb_v3` table rebuilds its rows
-from the stored results without calling the function.
+from the stored results without calling the function. A function that takes the
+invocation context (`ctx_arg`) is the exception: finding a `pdb_v2` table under its
+name, its run raises `SideEffectLogDataContextError` before it delivers anything, so
+that table has to be moved out of the store first, accepting that its inputs are
+delivered again ([the data context of a stored row](hashing.md#the-data-context-of-a-stored-row)).
 
 ## Where it is declared, and how a released declaration is kept
 
