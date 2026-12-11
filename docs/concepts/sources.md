@@ -1162,6 +1162,34 @@ whose schema is known without a scan.
 - A table that has only its key columns (for example one never written to) has no data
   column and cannot be a source.
 
+#### A restriction that defines a source
+
+A restriction usually only chooses which rows one run reads, and publishing a job
+(`PipelineRepository.publish`) leaves it out. Sometimes the restriction is what a source
+is: a dataset defined as some rows of a larger table, with a name of its own. Say so with
+`restriction_defines_source=True`; it needs a `source_id` (the dataset is not the table,
+so it does not take the table's name) and a `where=` or a `limit=`:
+
+<!-- docs-test: skip -->
+```python
+calibration = SpiralDBTableSource(
+    "my-project-123456",
+    "sensor_reading",
+    dataset="my_dataset",
+    where={"site_id": 2},
+    source_id="calibration_readings",
+    restriction_defines_source=True,
+)
+one_sensor = calibration.where(sensor_id=106)  # a run restriction on top
+```
+
+A publication keeps the defining restriction (`where=` and `limit=` given when the source
+was built) and leaves out the conditions a later `where()` added, so a job over
+`one_sensor` publishes `calibration` as it was built. The source's saved configuration holds
+the definition apart (`defining_restriction`), and `restriction_defines_source` reads the
+flag. The definition is still part of no hash: the given `source_id` is what tells this
+dataset apart from the table.
+
 #### The schema of a Spiral table
 
 SpiralDB reports every column as nullable, key columns included, and every field of a struct

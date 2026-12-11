@@ -32,7 +32,10 @@ from orcapod.hashing.labelled_hash import canonical_json
 from orcapod.core.nodes.source_node import SourceNodeBase
 from orcapod.pipeline.graph import saved_slot_name
 from orcapod.pipeline.job import PipelineJob
-from orcapod.pipeline.serialization import saved_source_identifiers
+from orcapod.pipeline.serialization import (
+    config_without_run_restrictions,
+    saved_source_identifiers,
+)
 from orcapod.pipeline.source_only_job import SourceOnlyPipelineJob
 from orcapod.protocols.database_protocols import PublisherIdentityProtocol
 from orcapod.system_constants import PIPELINE_REPOSITORY_SCHEMA_VERSION, constants
@@ -209,6 +212,29 @@ def _publication_hash(job: PipelineJob) -> ContentHash:
         method=PIPELINE_IDENTITY_HASH_LABEL,
         digest=hashlib.sha256(canonical_json(nodes)).digest(),
     )
+
+
+def _without_run_restrictions(
+    saved_text: str, document: dict[str, Any]
+) -> tuple[str, dict[str, Any]]:
+    """Take the run restrictions out of a saved job's source bindings (ITL-2255).
+
+    Returns the saved text and document unchanged when no binding holds one, so
+    an unrestricted job publishes exactly the text ``PipelineJob.save`` writes.
+    """
+    sources = document["bindings"]["sources"]
+    stripped = {
+        name: config_without_run_restrictions(config)
+        for name, config in sources.items()
+    }
+    if stripped == sources:
+        return saved_text, document
+    document = {
+        **document,
+        "bindings": {**document["bindings"], "sources": stripped},
+    }
+    # The same encoding as ``PipelineJob._saved_text``.
+    return json.dumps(document, indent=2), document
 
 
 def _document_hash(saved_text: str) -> ContentHash:
@@ -405,8 +431,17 @@ class PipelineRepository:
         name: str | tuple[str, ...] | None = None,
         author: str | None = None,
         description: str | None = None,
+        *,
+        keep_restrictions: bool = False,
     ) -> PipelinePublication:
         """Publish a saved snapshot and return its publication.
+
+        A restriction (``SpiralDBTableSource.where``, ``limit=``) only chooses
+        which rows a run reads and is part of no identity, so by default the
+        publication saves each source without it: runs of one pipeline over
+        different subsets publish one version, and the loaded job reads the
+        unrestricted sources. A restriction that defines its source
+        (``restriction_defines_source=True``) is always kept.
 
         A saved document identical to the latest publication's returns that
         publication and preserves its version, timestamp, author and
@@ -419,6 +454,11 @@ class PipelineRepository:
             author: Publication author. Defaults to the authenticated identity
                 when available, or `None`.
             description: Optional free text for the new publication.
+            keep_restrictions: Keyword-only. ``True`` publishes the sources with
+                the restrictions they read under, as ``PipelineJob.save`` writes
+                them; a version of its own when they differ from the latest
+                publication's. Default ``False``: every restriction but a
+                defining one is left out.
 
         Raises:
             PipelinePublicationConflictError: If another writer stored a
@@ -435,8 +475,14 @@ class PipelineRepository:
         name = _name_tuple(job.name if name is None else name)
         if not self._database.stores_records:
             raise ValueError("Publishing requires a database that stores records.")
+        if keep_restrictions is not False and keep_restrictions is not True:
+            raise TypeError(
+                f"keep_restrictions must be True or False, got {keep_restrictions!r}"
+            )
         saved_text = job._saved_text()
         document = json.loads(saved_text)
+        if not keep_restrictions:
+            saved_text, document = _without_run_restrictions(saved_text, document)
         job_hash = _publication_hash(job).to_string()
         document_hash = _document_hash(saved_text).to_string()
         latest = self._latest(name, for_publish=True)

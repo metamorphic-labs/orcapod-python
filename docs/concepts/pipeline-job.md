@@ -861,7 +861,16 @@ warning instead, and the read goes on.
 Use `list_versions(name)` for the history and `load(name, ver=...)` for a
 specific version. Omitting `ver` loads the latest version.
 A change confined to the run ID, status, unbound-source list, or advisory row
-counts keeps the same version. Changes to input rows that leave the saved job's
+counts keeps the same version. So does a change of restriction: by default
+`publish` saves each source without its run restriction (a `where()` subset, a
+`limit=`), since a restriction is in no identity, so a team that runs one pipeline
+over several key subsets and publishes after each run gets one version, and a
+loaded publication reads the unrestricted sources. Pass `keep_restrictions=True`
+to publish the restricted form (a version of its own when its restrictions differ
+from the latest publication's). A restriction that defines its source
+(`SpiralDBTableSource(..., source_id=..., restriction_defines_source=True)`, see
+[Sources](sources.md#a-restriction-that-defines-a-source)) is always kept: only the
+restrictions added on top of it are left out. Changes to input rows that leave the saved job's
 identities unchanged also keep the same version. Any other change to the saved
 document, such as a node label or a database binding, creates a new version.
 
@@ -936,7 +945,7 @@ running the loaded job to replay stored results and skip misses. Use
 Pass `read_only=True` with either the latest or a pinned version to get a
 provisional `SourceOnlyPipelineJob` that reads sources and function results together
 in `published_sources.nodes` without importing function modules. A publication holds
-each source's configuration exactly as its `to_config()` writes it, so source implementations must keep
+each source's configuration as its `to_config()` writes it (without its run restriction, as above), so source implementations must keep
 secrets and rows out of that configuration. The read-only view opens a source under the
 reader's own access and bypasses source caches when you look up its slot. Listing the
 available readers or unavailable entries checks every slot. Reading stored function

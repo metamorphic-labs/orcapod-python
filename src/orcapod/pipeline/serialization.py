@@ -2807,6 +2807,40 @@ def uncached_source_config(config: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def config_without_run_restrictions(config: dict[str, Any]) -> dict[str, Any]:
+    """Return a saved source config with its run restrictions taken out (ITL-2255).
+
+    A run restriction (``where``, ``limit``) chooses which rows a run reads and is
+    part of no identity, so a publication leaves it out by default: the config of
+    a restricted source becomes that of the unrestricted source. A restriction that
+    defines the source (its ``DEFINING_RESTRICTION_KEY`` entry,
+    ``SpiralDBTableSource(restriction_defines_source=True)``) is kept: ``where``
+    and ``limit`` become the defining ones. Nested source configs (a cache's inner
+    source, a derived source's origin) are treated the same way. The input is
+    never changed.
+    """
+    from orcapod.core.sources.base import DEFINING_RESTRICTION_KEY
+    from orcapod.types import Condition
+
+    stripped = {
+        key: config_without_run_restrictions(value)
+        if key in NESTED_SOURCE_CONFIG_KEYS and isinstance(value, dict)
+        else value
+        for key, value in config.items()
+    }
+    defining = config.get(DEFINING_RESTRICTION_KEY)
+    if isinstance(defining, Mapping):
+        where = defining.get("where") or Condition().to_config()
+        limit = defining.get("limit")
+    else:
+        where, limit = Condition().to_config(), None
+    if "where" in stripped:
+        stripped["where"] = where
+    if "limit" in stripped:
+        stripped["limit"] = limit
+    return stripped
+
+
 def _matches_saved_source_kinds(
     source: SourceProtocol, config: Mapping[str, object]
 ) -> bool:

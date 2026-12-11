@@ -56,6 +56,12 @@ def source_path_text(path: str | bytes | os.PathLike[str] | os.PathLike[bytes]) 
 
 _URI_START = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
 
+DEFINING_RESTRICTION_KEY = "defining_restriction"
+"""The saved source config entry of a restriction that defines its source
+(ITL-2255): ``{"where": <condition config>, "limit": <int or None>}``. Present only
+for such a source. ``PipelineRepository.publish`` keeps it in place of the source's
+``where`` and ``limit``, and strips every other restriction."""
+
 
 def is_uri(text: str) -> bool:
     """Return whether a source path text is a URI (a scheme followed by ``://``).
@@ -472,6 +478,9 @@ class RootSource(StreamBase):
     # -------------------------------------------------------------------------
     # Restriction (ITL-1218)
     # -------------------------------------------------------------------------
+    # A saved source config names its restriction with ``where`` and ``limit``; a
+    # restriction that defines the source is also saved under
+    # ``DEFINING_RESTRICTION_KEY`` (ITL-2255), which a publication keeps.
 
     @property
     def condition(self) -> Condition:
