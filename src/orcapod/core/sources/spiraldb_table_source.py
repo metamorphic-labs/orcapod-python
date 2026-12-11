@@ -751,7 +751,8 @@ class SpiralDBTableSource(RootSource):
         only rows whose ``(a, b)`` is one of the tuples are read, never the cross
         product that two single-column memberships admit. Each value follows the
         membership rules below. SpiralDB reads one point range per tuple over the
-        leading key columns the tuples and equalities fix; the rest of each tuple is
+        leading key columns the tuples and equalities fix (one per distinct prefix,
+        narrowed by a range on the next key column); the rest of each tuple is
         matched exactly after the read, before ``limit``.
 
         Membership uses the equality rules for each value. None and empty sets are

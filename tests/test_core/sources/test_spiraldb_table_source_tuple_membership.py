@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +71,7 @@ def _wide_table() -> pa.Table:
             "t": pa.array(times, pa.int64()),
             "unit": pa.array(units, pa.int64()),
             "value": pa.array(range(len(units)), pa.int64()),
+            "extra": pa.array([f"x{i}" for i in range(len(units))], pa.string()),
         }
     )
 
@@ -412,6 +414,116 @@ class TestKeyPrefixAndRest:
             )
         ) == sorted([(0, 5), (3, 9)] * 4)
         assert fake_spiral_sdk.scan_log[-1].key_ranges is None
+
+
+def _ranges(scan: Any) -> list[tuple[Any, Any]]:
+    """Return each key range as ``(start values, inclusive), (end values, inclusive)``."""
+    assert scan.key_ranges is not None
+    return [
+        (
+            (tuple(v.value for v in r.start.values), r.start.inclusive),
+            (tuple(v.value for v in r.end.values), r.end.inclusive),
+        )
+        for r in scan.key_ranges
+    ]
+
+
+class TestPlan:
+    """The scan plan, pinned: key ranges, the scan's filter, rows transferred (the rows
+    the scan hands out) and rows returned. The rest of each tuple is always compared
+    after the read: an OR per tuple in the scan measured slower on a keyed table.
+
+    Times are printed (``-s``) for the fake SDK only; they say nothing of SpiralDB.
+    """
+
+    @staticmethod
+    def _run(condition: Any, *more: Any) -> tuple[Any, pa.Table, float]:
+        start = time.perf_counter()
+        table = _source("wide").where(condition, *more).as_table()
+        seconds = time.perf_counter() - start
+        return fake_spiral_sdk.scan_log[-1], table, seconds
+
+    def test_a_few_tuples_on_one_prefix(self, project):
+        scan, table, seconds = self._run(
+            cols("group", "unit").is_in({("A", 5), ("A", 9)})
+        )
+        print(f"\nfew tuples, one prefix: {seconds:.3f} s")
+
+        assert _point_ranges(scan) == [("A",)]
+        assert scan.filter is None
+        assert scan.rows_read == _TIMES * 30
+        assert table.num_rows == 2 * _TIMES
+
+    def test_many_tuples_on_one_prefix(self, project):
+        wanted = {("A", u) for u in range(0, 30, 2)}
+        scan, table, seconds = self._run(cols("group", "unit").is_in(wanted))
+        print(f"\nmany tuples, one prefix: {seconds:.3f} s")
+
+        assert _point_ranges(scan) == [("A",)]
+        assert scan.filter is None
+        assert scan.rows_read == _TIMES * 30
+        assert table.num_rows == len(wanted) * _TIMES
+
+    def test_tuples_over_many_prefixes(self, project):
+        wanted = {("A", 1), ("B", 2), ("C", 3), ("D", 4)}
+        scan, table, seconds = self._run(cols("group", "unit").is_in(wanted))
+        print(f"\ntuples over many prefixes: {seconds:.3f} s")
+
+        assert _point_ranges(scan) == [("A",), ("B",), ("C",), ("D",)]
+        assert scan.filter is None
+        assert scan.rows_read == 4 * _TIMES * 30
+        assert table.num_rows == len(wanted) * _TIMES
+
+    @pytest.mark.parametrize(
+        ("bounds", "start_inclusive", "end_inclusive"),
+        [
+            ((col("t") >= 10, col("t") < 20), True, False),
+            ((col("t") > 9, col("t") <= 19), False, True),
+        ],
+    )
+    def test_a_range_on_the_next_key_column_is_folded_into_the_ranges(
+        self, project, bounds, start_inclusive, end_inclusive
+    ):
+        wanted = {("A", 5), ("B", 9)}
+        scan, table, seconds = self._run(cols("group", "unit").is_in(wanted), *bounds)
+        print(f"\ntuples and a later-key range: {seconds:.3f} s")
+
+        low, high = bounds[0].root.children[0].value, bounds[1].root.children[0].value
+        assert _ranges(scan) == [
+            ((("A", low), start_inclusive), (("A", high), end_inclusive)),
+            ((("B", low), start_inclusive), (("B", high), end_inclusive)),
+        ]
+        assert scan.rows_read == 2 * 10 * 30
+        assert sorted(
+            zip(
+                table.column("group").to_pylist(),
+                table.column("t").to_pylist(),
+                table.column("unit").to_pylist(),
+                strict=True,
+            )
+        ) == sorted((g, t, u) for g, u in wanted for t in range(10, 20))
+
+    def test_a_range_with_a_gap_before_it_is_not_folded(self, project):
+        """A range on a key column after the next one stays in the filter only."""
+        scan, table, _ = self._run(
+            cols("group", "unit").is_in({("A", 5)}), col("unit") >= 0
+        )
+
+        assert _point_ranges(scan) == [("A",)]
+        assert table.num_rows == _TIMES
+
+    def test_a_projection_scans_only_the_columns_needed(self, project):
+        restricted = _source("wide").where(cols("group", "unit").is_in({("A", 5)}))
+
+        fake_spiral_sdk.count_log.clear()
+        table = restricted.projected_table(["value"])
+
+        # The fake logs a scan of some columns only in count_log.
+        scan = fake_spiral_sdk.count_log[-1]
+        assert scan.columns is not None
+        assert set(scan.columns) == {"group", "t", "unit", "value"}
+        assert table is not None and table.num_rows == _TIMES
+        assert _point_ranges(scan) == [("A",)]
 
 
 class TestRefusals:

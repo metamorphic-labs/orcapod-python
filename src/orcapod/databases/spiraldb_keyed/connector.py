@@ -1074,7 +1074,9 @@ def _tuple_key_ranges(
     equality type, that the tuple names or an equality fixes; at least one must be a
     tuple column. Each tuple gives one point of the prefix (its own values, and the
     equalities' values); a point is dropped when an equality or a membership on a
-    prefix column excludes it. The points are unique and sorted in key order.
+    prefix column excludes it. The points are unique (one per distinct prefix) and
+    sorted in key order. A range on the next key column (``_next_key_bounds``) is
+    folded into each point's range.
 
     Args:
         scan_tuple: The tuple membership.
@@ -1141,12 +1143,63 @@ def _tuple_key_ranges(
             bound.append(literal)
         else:
             chosen.setdefault(tuple(physical), tuple(bound))
+    lower, upper = _next_key_bounds(terms, key_columns[len(prefix) :], schema)
     ranges: list[sp.KeyRange] = []
     for point in sorted(chosen):
-        bound = sp.KeyBound(chosen[point])
-        ranges.append(sp.KeyRange(bound, bound))
+        literals = chosen[point]
+        start = sp.KeyBound(literals)
+        end = start
+        if lower is not None:
+            start = sp.KeyBound(
+                (*literals, lower.literals[0]), inclusive=lower.operator == ">="
+            )
+        if upper is not None:
+            end = sp.KeyBound(
+                (*literals, upper.literals[0]), inclusive=upper.operator == "<="
+            )
+        ranges.append(sp.KeyRange(start, end))
     whole = all(column in prefix for column in scan_tuple.columns)
     return ranges, handled, whole
+
+
+def _next_key_bounds(
+    terms: Sequence[_ScanTerm], later_keys: Sequence[str], schema: pa.Schema
+) -> tuple[_ScanTerm | None, _ScanTerm | None]:
+    """Return the range on the key column right after a tuple prefix, to fold into
+    each point's key range (ITL-2242), or ``(None, None)``.
+
+    Folded only when that column holds an integer, date or microsecond timestamp
+    and its terms are exactly one lower and/or one upper bound with literals, not
+    empty. The range stays in the scan's filter too, so folding only narrows.
+    """
+    if not later_keys:
+        return None, None
+    column = later_keys[0]
+    on_column = [term for term in terms if term.column == column]
+    if (
+        not on_column
+        or not _is_key_range_type(schema.field(column).type)
+        or any(
+            term.operator not in _COMPARE or term.literals[0] is None
+            for term in on_column
+        )
+    ):
+        return None, None
+    lowers = [t for t in on_column if t.operator in (">", ">=")]
+    uppers = [t for t in on_column if t.operator in ("<", "<=")]
+    if len(lowers) > 1 or len(uppers) > 1:
+        return None, None
+    lower = lowers[0] if lowers else None
+    upper = uppers[0] if uppers else None
+    if lower is not None and upper is not None:
+        kind = schema.field(column).type
+        low = _physical_key_value(lower.values[0], kind)
+        high = _physical_key_value(upper.values[0], kind)
+        if low > high or (
+            low == high and (lower.operator == ">" or upper.operator == "<")
+        ):
+            return None, None
+    return lower, upper
 
 
 def _tuple_physical(value: object, arrow_type: pa.DataType) -> Any:

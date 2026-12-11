@@ -891,7 +891,9 @@ reads one point range per tuple over the leading key columns the tuples (and equ
 with key `(probe, unit_id)` exactly the wanted keys are read. With key
 `(probe, timestamp, unit_id)` only `probe` is a key prefix: SpiralDB reads the rows of the
 wanted probes, and the whole tuple is still matched exactly after the read, before any
-`limit`. Only `SpiralDBTableSource.where`
+`limit`. Tuples that share a prefix share one range. A range on the key column right after
+the prefix (`col("timestamp") >= start`, `< stop`) narrows each tuple's range too, so only
+that window of each wanted probe is read. Only `SpiralDBTableSource.where`
 takes this form; `filter` refuses it. Conditions
 joined by `|` are not taken (a follow-up may add them).
 
