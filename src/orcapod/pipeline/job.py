@@ -6,7 +6,7 @@ import contextlib
 import enum
 import inspect
 import logging
-import sys
+import threading
 import uuid
 import weakref
 from collections.abc import (
@@ -45,6 +45,7 @@ from orcapod.core.sources.derived_source import DerivedSource
 from orcapod.core.streams.base import StreamBase
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
 from orcapod.databases.utils import as_table_committing
+from orcapod.utils.marked_job_guard import caller_frame, refuse_public_members
 from orcapod.errors import (
     InconsistentSourceError,
     OrcapodDatabaseError,
@@ -269,7 +270,9 @@ def _warn_run_completion(summary: RunSummary) -> None:
     row_error: BaseException | None = None
     caller: FrameType | None
     try:
-        caller = sys._getframe(2)  # pyright: ignore[reportPrivateUsage]  # the frame that called, awaited or resumed the run
+        # The frame that called, awaited or resumed the run, past the run's guard
+        # wrapper (ITL-2210).
+        caller = caller_frame(2)
     except Exception as error:
         if not summary.ok:
             if not summary.lost_observer_events:
@@ -373,13 +376,25 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # a marked job refuses every operation for good, and is rebuilt
         # (developer decision INTERRUPT-B, ITL-2210).
         self._interrupted: str | None = None
-        # True once a marked block was left by an exception: from then on no
-        # operation clears the mark, an outer one included (ITL-2210).
-        self._interruption_final = False
-        # The generators of the marked blocks entered: one suspended at its
-        # ``yield`` is an operation in progress, which may use the nodes it
-        # changes (``_refuse_use_if_interrupted``, ITL-2210).
-        self._marked_blocks: weakref.WeakSet[Generator[None]] = weakref.WeakSet()
+        # The marked blocks entered and not completed. A block is counted on entry
+        # and uncounted only after its body completed, so a block left any other
+        # way (its handler skipped too) keeps the count above the blocks in
+        # progress: the mark is then final, and no operation clears it, an outer
+        # one included (ITL-2210).
+        self._unfinished_blocks = 0
+        # Whether the refusal names the first interrupted block's operation.
+        self._interruption_named = False
+        # The generators of the marked blocks entered, with the thread that entered
+        # each: one suspended at its ``yield`` is an operation in progress, which
+        # may use the nodes it changes on its own thread only
+        # (``_refuse_use_if_interrupted``, ITL-2210).
+        self._marked_blocks: weakref.WeakKeyDictionary[Generator[None], int] = (
+            weakref.WeakKeyDictionary()
+        )
+        # A new object each time an operation marks the unmarked job: a slot a
+        # compile or a template import replaced keeps the job's refusals while
+        # the mark of the operation that replaced it stands (ITL-2210).
+        self._mark_episode = object()
         self._retry_attachment_flushes: dict[int, _AttachmentRetry] = {}
         # For a loaded job whose file names a separate result database that is not
         # available (it could not be rebuilt, or it was in memory) and none was given:
@@ -836,13 +851,27 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         with self._mark_interrupted("compiling"):
             self._publish_compile(plan)
             self._finish_compile(restored_keys, database_views)
-            # The compile's last change releases the slots the new graph replaced:
-            # a slot keeps its owner, and with it the job's refusals, until then,
-            # so an interruption leaves no slot of the job outside them (ITL-2210).
+            # The compile's last change releases the slots the new graph replaced;
+            # each keeps the job's refusals while this compile's mark stands, so an
+            # interruption leaves no slot of the job outside them (ITL-2210).
             published = {id(node) for node in self._persistent_node_map.values()}
-            for slot in previous_slots:
-                if id(slot) not in published:
-                    slot._set_binding_owner(None)  # pyright: ignore[reportPrivateUsage]  # the replaced slot no longer belongs to this job
+            self._release_slots(
+                slot for slot in previous_slots if id(slot) not in published
+            )
+
+    def _release_slots(self, slots: Iterable[SourceJobNode]) -> None:
+        """Release the slots an operation replaced from the job (ITL-2210).
+
+        A released slot belongs to no job, but keeps the job's refusals while the
+        mark of the operation releasing it stands: an operation interrupted after
+        releasing a slot leaves that slot refusing with the job, and one that
+        completes leaves it free.
+
+        Args:
+            slots: The slots the operation replaced.
+        """
+        for slot in slots:
+            slot._retire_from(self, self._mark_episode)  # pyright: ignore[reportPrivateUsage]  # the replaced slot no longer belongs to this job
 
     def _finish_compile(
         self,
@@ -901,12 +930,16 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         leaves the job refusing every operation for good. A block inside another
         keeps the outer operation's mark, and a block inside another that is left
         by an exception makes the mark final: the outer operation, even if it
-        catches that exception and completes, does not clear it. There is no
-        recovery: the job is rebuilt (developer decision INTERRUPT-B).
+        catches that exception and completes, does not clear it, and from then on
+        it no longer uses the job's nodes either. A block is counted when entered
+        and uncounted only after its body completed, so the finality depends on no
+        handler a second exception could skip. There is no recovery: the job is
+        rebuilt (developer decision INTERRUPT-B).
 
         While the block's body runs, its generator is suspended at its ``yield``:
         ``_refuse_use_if_interrupted`` reads that state, which the interpreter
-        keeps, so no cleanup a stop could skip decides it.
+        keeps, and the thread that entered the block, so no cleanup a stop could
+        skip decides it and no other thread is exempt.
 
         Args:
             operation: What the block does, as the refusal names it
@@ -916,24 +949,56 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             The block.
         """
         block = self._marked_block(operation)
-        self._marked_blocks.add(block.gen)
+        self._marked_blocks[block.gen] = threading.get_ident()
         return block
 
     @contextlib.contextmanager
     def _marked_block(self, operation: str) -> Iterator[None]:
         """The block ``_mark_interrupted`` returns."""
-        outermost = self._interrupted is None
-        if outermost:
+        # Marked, then counted, and uncounted only after the body completed: a
+        # block left by an exception stays counted whatever its handler ran, so the
+        # mark is final; a stop between the two leaves the mark with no block in
+        # progress, final too.
+        if self._interrupted is None:
+            self._mark_episode = object()
             self._interrupted = operation
+        self._unfinished_blocks += 1
         try:
             yield
         except BaseException:
-            if not self._interruption_final:
+            if not self._interruption_named:
+                self._interruption_named = True
                 self._interrupted = operation
-                self._interruption_final = True
             raise
-        if outermost and not self._interruption_final:
+        self._unfinished_blocks -= 1
+        if self._unfinished_blocks == 0:
+            # The block's last statement: a stop before it leaves the job marked.
             self._interrupted = None
+
+    def _marked_by(self, episode: object) -> bool:
+        """Whether the job is marked by the operation that started ``episode``.
+
+        Args:
+            episode: A ``_mark_episode`` read while that operation ran.
+
+        Returns:
+            Whether the job is marked and no operation completed since.
+        """
+        return self._interrupted is not None and self._mark_episode is episode
+
+    def _in_progress_on_this_thread(self) -> bool:
+        """Whether an uninterrupted operation of the job runs on the calling thread."""
+        suspended = [
+            thread
+            for block, thread in list(self._marked_blocks.items())
+            if inspect.getgeneratorstate(block) == inspect.GEN_SUSPENDED
+        ]
+        # A block that was entered and is neither in progress nor completed was
+        # interrupted: the mark is final, and no operation in progress uses nodes.
+        return (
+            len(suspended) == self._unfinished_blocks
+            and threading.get_ident() in suspended
+        )
 
     def _refuse_if_interrupted(self, action: str) -> None:
         """Refuse ``action`` when an operation that changes the job was interrupted.
@@ -957,26 +1022,25 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         )
 
     def _refuse_use_if_interrupted(self, action: str) -> None:
-        """Refuse a use of the job's nodes once an interruption marked it (ITL-2210).
+        """Refuse a use of the job or its nodes once an interruption marked it (ITL-2210).
 
-        The check every read of a node the job owns reaches (a slot's rows, a node's
-        held rows, a stored-result source over a node: ``source_consistency``'s live
-        binding walk), and a node's own setters. An operation of the job in
-        progress uses the nodes it changes, so while a marked block is open this
-        refuses nothing; the operation's own refusal came first.
+        The check every public member of the job and of its nodes asks first
+        (``utils.marked_job_guard``), and every read through the live binding walk
+        (``source_consistency``). An operation of the job in progress uses the nodes
+        it changes, so on the thread running it, while no block of it was
+        interrupted, this refuses nothing; the operation's own refusal came first.
+        Any other thread is refused while the job is marked.
 
         Args:
             action: What is refused, as the message says it ("read a node of").
 
         Raises:
-            RuntimeError: If the job is marked and no operation of it is in
-                progress, naming the interrupted operation.
+            RuntimeError: If the job is marked, naming the interrupted operation,
+                unless the calling thread runs an uninterrupted operation of it.
         """
-        if not any(
-            inspect.getgeneratorstate(block) == inspect.GEN_SUSPENDED
-            for block in self._marked_blocks
-        ):
-            self._refuse_if_interrupted(action)
+        if self._interrupted is None or self._in_progress_on_this_thread():
+            return
+        self._refuse_if_interrupted(action)
 
     def _keeps_compiled_nodes(self) -> bool:
         """A loaded job's first extension rebuilds its restored nodes as live ones."""
@@ -3212,11 +3276,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             self._has_uncompiled_invocations = False
             self._set_restored_node_owners()
             self._compiled = True
-            # The import's last change releases the slots it replaced: until then
-            # they keep the job's refusals (ITL-2210).
-            for node in previous_nodes.values():
-                if isinstance(node, SourceJobNode) and id(node) not in staged_ids:
-                    node._set_binding_owner(None)  # pyright: ignore[reportPrivateUsage]  # detach replaced slots
+            # The import's last change releases the slots it replaced; each keeps
+            # the job's refusals while this import's mark stands (ITL-2210).
+            self._release_slots(
+                node
+                for node in previous_nodes.values()
+                if isinstance(node, SourceJobNode) and id(node) not in staged_ids
+            )
         return labels
 
     def _template_source_matches(
@@ -4399,6 +4465,56 @@ def _live_source_recipe(source: object) -> dict[str, Any] | None:
         raise
     except Exception:
         return None
+
+
+# The public members of a job that a marked job still answers (ITL-2210): they
+# read no data and change neither the graph, the bindings nor the databases.
+# ``set_active`` only (de)registers the tracker, which a recording block's exit
+# needs; recording itself refuses. Class methods (``load``) use no job and are not
+# wrapped. Every other public method refuses on a marked job
+# (``refuse_public_members``); property getters are attribute reads.
+PIPELINE_JOB_INSPECTION: frozenset[str] = frozenset(
+    {
+        "diagram",
+        "is_active",
+        "is_complete",
+        "is_runnable",
+        "reset",
+        "set_active",
+    }
+)
+
+# The action a refused job method's message names, as its own refusal names it.
+_JOB_ACTIONS: dict[str, str] = {
+    "add_from_template": "add a template to",
+    "apply_node_config": "apply a node config to",
+    "as_pipeline": "export",
+    "bind": "bind",
+    "compile": "compile",
+    "prepare_invocation": "record a step into",
+    "record_function_pod_invocation": "record a step into",
+    "record_operator_pod_invocation": "record a step into",
+    "record_side_effect_pod_invocation": "record a step into",
+    "run": "run",
+    "run_async": "run",
+    "save": "save",
+    "set_ephemeral_database": "change the databases of",
+    "to_invocations": "export",
+}
+
+
+def _refuse_use_of_marked_job(job: PipelineJob, action: str) -> None:
+    """The guard of every public job method: the job's one mark (ITL-2210)."""
+    job._refuse_use_if_interrupted(action)  # pyright: ignore[reportPrivateUsage]  # the job's one mark
+
+
+refuse_public_members(
+    PipelineJob,
+    inspection=PIPELINE_JOB_INSPECTION,
+    action_of=lambda name: _JOB_ACTIONS.get(name, "use"),
+    setter_action_of=lambda name: "change",
+    guard=_refuse_use_of_marked_job,
+)
 
 
 @dataclass(frozen=True, slots=True)

@@ -195,7 +195,9 @@ compile on leaving a `with job:` block, a slot's `bound_source` setter,
 every operation: binds, compiles, recording, runs of every kind, `save()` and
 `publish()`. Reading its slots or nodes is refused the same way (`Cannot read a node of
 job ...`), also from another job whose source is one of its nodes' `as_source()`, and so
-are a node's own settings (`Cannot change a node of job ...`). A call refused by its own
+are a node's own settings and attachments (`Cannot change a node of job ...`) and every
+other public method of the job or its nodes, except the ones that read no data and change
+nothing (schemas, keys, labels, identity hashes, `is_runnable`). A call refused by its own
 checks changes nothing and leaves the job usable.
 
 **Fix.** Rebuild the job: `PipelineJob.load(...)` from its saved file, or run the script

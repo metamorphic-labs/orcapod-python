@@ -6,7 +6,8 @@ interrupted leaves the job marked, and a marked job is unusable. The review of
 source in another job, a stream built over a slot outside recording, a slot a
 stopped compile had detached, ``prepare_invocation`` and the nodes' own setters.
 One check (``source_consistency.refuse_use_of_interrupted_job``) refuses them,
-reached from the live binding walk every read goes through.
+reached from the live binding walk every read goes through; every public member
+of a node asks the job too (``test_marked_job_refuses_every_member``).
 
 The review also found that a loaded job's restoration refused a step only after
 the mark was set, so a user error made the job unusable for good: every check
@@ -54,6 +55,11 @@ from tests.test_pipeline.test_recompile_keeps_attached_nodes import (
 )
 
 RUNNERS = ["sync", "run_async"]
+# The compile's lines, with the release of the slots it replaced.
+RELEASE_LINES = EXTENSION_LINES | {
+    ("job.py", "_release_slots"),
+    ("source_node.py", "_retire_from"),
+}
 READ = "read a node of"
 CHANGE = "change a node of"
 
@@ -278,30 +284,25 @@ def test_a_slot_replaced_by_a_stopped_compile_refuses(
 
     Review of #756, finding 5: a stop after the compile released the replaced
     slot left it ownerless, so ``old_slot.run()`` returned its rows from a
-    marked job. The replaced slot is released by the compile's last change; a
-    slot so released runs as before, outside the job.
+    marked job. Review of 4c3ab8f, finding 2: one stop, in the mark's own
+    cleanup after the release, still read. A released slot keeps the job's
+    refusals while the mark of the compile that released it stands, so every
+    stop that marks the job refuses; a slot released by a completed compile runs
+    as before, outside the job.
     """
     path = _saved_operators(tmp_path)
     line = 0
-    marked_stops = released_after_completion = 0
+    marked_stops = 0
     while True:
         line += 1
         job = _loaded_logging(path, InMemoryArrowDatabase())
         old_slot = job.nodes["input"]
         assert isinstance(old_slot, SourceJobNode)
         if not _stopped(
-            lambda job=job: _extend(job, order), EXTENSION_LINES, line, COMPILING
+            lambda job=job: _extend(job, order), RELEASE_LINES, line, COMPILING
         ):
             break
         if not marked(job):
-            continue
-        if old_slot._get_binding_owner() is None:  # pyright: ignore[reportPrivateUsage]  # the state under test
-            # Released by the compile's last change: the stop fell in the mark's
-            # own cleanup, after every change, so the slot is outside the job,
-            # as after a completed compile.
-            assert "left_x" in job.nodes and "right_z" in job.nodes
-            assert not job._has_uncompiled_invocations  # pyright: ignore[reportPrivateUsage]
-            released_after_completion += 1
             continue
         marked_stops += 1
         with pytest.raises(RuntimeError, match=refused("run", COMPILING)):
@@ -309,7 +310,6 @@ def test_a_slot_replaced_by_a_stopped_compile_refuses(
         with pytest.raises(RuntimeError, match=refused(READ, COMPILING)):
             old_slot.as_table()
     assert marked_stops > 20
-    assert released_after_completion <= 3  # only the mark's cleanup lines
 
     job = _loaded_logging(path, InMemoryArrowDatabase())
     old_slot = job.nodes["input"]

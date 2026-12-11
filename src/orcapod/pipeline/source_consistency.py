@@ -169,15 +169,15 @@ def _saved_dependency(
 def owning_job(stream: object) -> PipelineJob | None:
     """The job that owns a job node or source slot, or ``None``.
 
-    A slot names the job it is bound in (a slot a completed compile or template
-    import released belongs to no job), a run-holding node the job it was
-    compiled or loaded in; any other stream belongs to no job.
+    A slot names the job it is bound in (a slot a compile or template import
+    released belongs to no job once that operation completed), a run-holding node
+    the job it was compiled or loaded in; any other stream belongs to no job.
     """
     from orcapod.core.nodes.source_node import SourceJobNode
     from orcapod.core.nodes.staleness import RunHoldingNode
 
     if isinstance(stream, SourceJobNode):
-        return stream._get_binding_owner()  # pyright: ignore[reportPrivateUsage]  # the slot's owning job
+        return stream._owning_job()  # pyright: ignore[reportPrivateUsage]  # the slot's owning job
     if isinstance(stream, RunHoldingNode):
         job = stream._pipeline_job  # pyright: ignore[reportPrivateUsage]  # the node's owning job
         return cast("PipelineJob | None", job() if job is not None else None)
@@ -187,10 +187,11 @@ def owning_job(stream: object) -> PipelineJob | None:
 def refuse_use_of_interrupted_job(stream: object, action: str) -> None:
     """Refuse ``action`` on a node or slot whose job an interruption marked.
 
-    The one check reached from every read of a job's node or slot (through
-    ``require_live_source_bindings``, which also follows a stored-result source
-    to its live origin and a stream to its upstreams) and from a node's setters
-    (ITL-2210, developer decision INTERRUPT-B).
+    The check of the live binding walk (``require_live_source_bindings``, which
+    also follows a stored-result source to its live origin and a stream to its
+    upstreams), so a stream outside the job that reads one of its nodes refuses;
+    the nodes' own public members ask the job through their base
+    (``RefusesWhenJobMarked``; ITL-2210, developer decision INTERRUPT-B).
 
     Args:
         stream: The node, slot or other stream.

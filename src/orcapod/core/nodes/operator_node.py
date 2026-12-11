@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import sys
 import logging
 from abc import abstractmethod
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
@@ -29,6 +28,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from typing_extensions import override
 
+from orcapod.utils.marked_job_guard import caller_frame
 from orcapod import contexts
 from orcapod.core.base import isolating_identity_hashes
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
@@ -1187,13 +1187,9 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 feeding the node is restricted (a condition or a limit, ITL-1218):
                 the cache is kept under the node's identity, which a restriction is
                 not part of. Nothing is attached.
-            RuntimeError: If the node's job was marked by an interrupted operation
-                (ITL-2210).
         """
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
-        from orcapod.pipeline.source_consistency import refuse_use_of_interrupted_job
 
-        refuse_use_of_interrupted_job(self, "change a node of")
         refuse_restricted_operator_cache(self, cache_mode)
         self.require_storable_tables(pipeline_database, cache_mode)
         self._attach_databases(pipeline_database, cache_mode)
@@ -2174,7 +2170,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         with database_write_scope([self], load_only=load_only):
             return self._run_in_write_scope(
                 load_only=load_only,
-                caller=sys._getframe(1),  # pyright: ignore[reportPrivateUsage]  # the caller's line is where the warning is shown
+                caller=caller_frame(1),  # pyright: ignore[reportPrivateUsage]  # the caller's line is where the warning is shown
             )
 
     def _run_in_write_scope(self, *, load_only: bool, caller: Any) -> StreamView:

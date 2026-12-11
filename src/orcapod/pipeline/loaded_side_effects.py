@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from typing_extensions import override
 
+from orcapod.utils.marked_job_guard import caller_frame
 from orcapod.core.nodes.function_node import run_job_node
 from orcapod.core.provisional_pods import warn_provisional_pod
 from orcapod.side_effects import (
@@ -346,7 +347,6 @@ class LoadedSideEffectJobNode(SideEffectJobNode):
             InconsistentSourceError: If distinct source objects share a content
                 hash, or sources with one ID differ in schema or key columns.
         """
-        import sys
 
         from orcapod.pipeline.node_run import refuse_interrupted_job_install
 
@@ -359,7 +359,7 @@ class LoadedSideEffectJobNode(SideEffectJobNode):
             load_only=True,
             # As the live node: a run alone has no use for the unchecked source ids.
             run_alone=lambda _unchecked: self._run_alone(load_only=True),
-            caller=sys._getframe(1),  # pyright: ignore[reportPrivateUsage]  # the caller's line is where a failure warning is shown
+            caller=caller_frame(1),  # pyright: ignore[reportPrivateUsage]  # the caller's line is where a failure warning is shown
         )
         if skipped is not None:
             return skipped

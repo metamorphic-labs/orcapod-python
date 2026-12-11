@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -986,8 +987,11 @@ def test_an_outer_operation_does_not_clear_a_nested_interruption(
     Review of #745: an operation that set the mark cleared it at its normal end
     even when a nested change (a call from a callback, say) was interrupted
     meanwhile and its exception caught by the callback. A marked block left by
-    an exception makes the mark final: the outer operation completes, and the
-    job still refuses every operation, naming the nested change.
+    an exception makes the mark final: the outer operation completes, or is
+    refused where it uses a node after the nested interruption (review of
+    4c3ab8f, finding 6: no operation in progress uses the nodes of a job whose
+    mark is final), and the job still refuses every operation, naming the
+    nested change.
     """
     job = _job_with_pending_steps(InMemoryArrowDatabase())
     if outer != "compile":
@@ -1009,14 +1013,20 @@ def test_an_outer_operation_does_not_clear_a_nested_interruption(
 
     monkeypatch.setattr(owner, name, with_a_caught_nested_interruption)
     new = _new_sources("input-first")
-    if outer == "bind":
-        job.bind(sources=new)
-    elif outer == "setter":
-        slot = job.nodes["other"]
-        assert isinstance(slot, SourceJobNode)
-        slot.bound_source = new["other"]
-    else:
-        job.compile()
+    try:
+        if outer == "bind":
+            job.bind(sources=new)
+        elif outer == "setter":
+            slot = job.nodes["other"]
+            assert isinstance(slot, SourceJobNode)
+            slot.bound_source = new["other"]
+        else:
+            job.compile()
+    except RuntimeError as refusal:
+        # The compile attaches the job's databases to its nodes after the nested
+        # interruption, through their public ``attach_databases``.
+        assert outer == "compile"
+        assert re.fullmatch(refused("change a node of", NESTED), str(refusal))
     monkeypatch.undo()
     assert nested_calls
     refuses_every_operation(job, NESTED)

@@ -36,6 +36,7 @@ from orcapod import contexts
 from orcapod.semantic_types.narrow_float_keys import (
     require_python_schema_without_narrow_float_keys,
 )
+from orcapod.core.nodes.marked_job_refusal import RefusesWhenJobMarked
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
 from orcapod.config import OrcapodConfig
 from orcapod.core.base import (
@@ -2104,7 +2105,7 @@ def prospective_source_bindings(
         _prospective_bindings.reset(token)
 
 
-class SourceJobNode(ProvenanceMethods, SourceNodeBase):
+class SourceJobNode(RefusesWhenJobMarked, ProvenanceMethods, SourceNodeBase):
     """Execution-ready source node wrapping an optional concrete stream.
 
     Used inside ``PipelineJob._persistent_node_map``.  The ``_concrete``
@@ -2204,6 +2205,11 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         self._binding_generation = 0
         self._declared_form: _DeclaredForm | None = None
         self._binding_owner: weakref.ReferenceType[PipelineJob] | None = None
+        # The job and operation that released this slot, while that operation's
+        # mark may still stand (``_owning_job``, ITL-2210).
+        self._retired_from: tuple[weakref.ReferenceType[PipelineJob], object] | None = (
+            None
+        )
         self._slot_display_position: int | None = None
         # A read-only view's unbound slot keeps what its saved job-backed binding
         # records, so its stored results save the same dependencies (ITL-2072).
@@ -2312,15 +2318,52 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
     def _set_binding_owner(self, owner: PipelineJob | None) -> None:
         """Route changes to a job while this is one of its active slots."""
         self._binding_owner = weakref.ref(owner) if owner is not None else None
+        self._retired_from = None
+
+    def _owning_job(self) -> PipelineJob | None:
+        """The job whose mark refuses this slot's uses, or ``None``.
+
+        The job it belongs to; or, for a slot an operation of a job replaced, that
+        job while the mark of that operation stands (ITL-2210).
+        """
+        owner = self._get_binding_owner()
+        if owner is not None or self._retired_from is None:
+            return owner
+        job_ref, episode = self._retired_from
+        job = job_ref()
+        if job is not None and job._marked_by(episode):  # pyright: ignore[reportPrivateUsage]  # the job's mark of the operation that replaced the slot
+            return job
+        return None
+
+    def _retire_from(self, job: PipelineJob, episode: object) -> None:
+        """Release this slot from ``job``, whose operation ``episode`` replaced it.
+
+        The slot belongs to no job afterwards; it keeps ``job``'s refusals while
+        that operation's mark stands (ITL-2210).
+
+        Args:
+            job: The job releasing the slot.
+            episode: The job's ``_mark_episode`` of the replacing operation.
+        """
+        self._retired_from = (weakref.ref(job), episode)
+        self._binding_owner = None
 
     def _get_binding_owner(self) -> PipelineJob | None:
         """Return the job that owns this active slot, if any."""
         return self._binding_owner() if self._binding_owner is not None else None
 
     def _bound_stream(self) -> StreamProtocol | None:
-        """Resolve the live binding before reading it, even if its rows are cached."""
-        from orcapod.pipeline.source_consistency import require_live_source_bindings
+        """Resolve the live binding before reading it, even if its rows are cached.
 
+        A slot of a job an interruption marked refuses before it says it is
+        unbound: binding it again is refused too (ITL-2210).
+        """
+        from orcapod.pipeline.source_consistency import (
+            refuse_use_of_interrupted_job,
+            require_live_source_bindings,
+        )
+
+        refuse_use_of_interrupted_job(self, "read a node of")
         if self._bound_source is not None:
             require_live_source_bindings((self,))
         return self._bound_source

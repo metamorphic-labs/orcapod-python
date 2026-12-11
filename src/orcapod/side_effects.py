@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 import pyarrow as pa
 from typing_extensions import override
 
+from orcapod.utils.marked_job_guard import caller_frame
 from orcapod.core.base import TraceableBase
 from orcapod.core.nodes.staleness import RunHoldingNode
 import orcapod.core.row_ids as row_ids
@@ -1517,13 +1518,12 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
             SourceSpecMismatchError: If a bound source now depends on a bindable slot
                 or the live inputs contain a cycle (ITL-1559).
         """
-        import sys
 
         skipped = run_job_node(
             self,
             load_only=load_only,
             run_alone=lambda _unchecked: self._run_alone(load_only=load_only),
-            caller=sys._getframe(1),  # pyright: ignore[reportPrivateUsage]  # the caller's line is where a failure warning is shown
+            caller=caller_frame(1),  # pyright: ignore[reportPrivateUsage]  # the caller's line is where a failure warning is shown
         )
         if skipped is not None:
             return skipped

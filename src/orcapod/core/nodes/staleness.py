@@ -11,16 +11,20 @@ from __future__ import annotations
 import importlib
 import weakref
 from collections.abc import Iterable
-from typing import Any
+from typing import Any, cast
 
+from orcapod.core.nodes.marked_job_refusal import RefusesWhenJobMarked
 from orcapod.errors import live_input_cycle_error
+from orcapod.utils.marked_job_guard import MarkableJobProtocol
 
 
-class RunHoldingNode:
+class RunHoldingNode(RefusesWhenJobMarked):
     """Mixin of the job nodes that hold the rows of their current run.
 
     ``FunctionJobNode``, ``OperatorJobNode`` and ``SideEffectJobNode`` mix it in ahead of
-    their stream base, so their ``is_stale`` covers their whole ancestry.
+    their stream base, so their ``is_stale`` covers their whole ancestry. Every public
+    member of such a node refuses once its job is marked by an interrupted operation,
+    except the inspection members (``RefusesWhenJobMarked``, ITL-2210).
     """
 
     # PipelineJob sets this on the nodes that can serve their stored rows as a source.
@@ -34,6 +38,11 @@ class RunHoldingNode:
     def _set_pipeline_job(self, job: object) -> None:
         """Keep a node's job provenance through recompilation without owning the job."""
         self._pipeline_job = weakref.ref(job)
+
+    def _owning_job(self) -> MarkableJobProtocol | None:
+        """The job this node was compiled or loaded in, or ``None``."""
+        job = self._pipeline_job() if self._pipeline_job is not None else None
+        return cast("MarkableJobProtocol | None", job)
 
     def _belongs_to_job(self, job: object) -> bool:
         """Whether this node was compiled or loaded as part of this job."""
