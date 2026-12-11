@@ -896,9 +896,10 @@ reads one point range per tuple over the leading key columns the conditions fix 
 `(probe, timestamp, unit_id)` only `probe` is a key prefix. Tuples that share a prefix share
 one range. A range on the key column right after the prefix (`col("timestamp") >= start`,
 `< stop`; with several bounds, the tightest) narrows each tuple's range too, so only that
-window of each wanted probe is read. Without such a range SpiralDB also filters on the
+window of each wanted probe is read. Without such a range the scan may also filter on the
 values each column outside the prefix may hold (`unit_id` in `{5, 9, 12}`), so only those
-rows are transferred. Either way the whole tuple is matched exactly after the read, on the
+rows are transferred; a column's filter is left out when the SDK cannot encode its values
+or they exceed the scan's shared budget of 512 membership equalities. Either way the whole tuple is matched exactly after the read, on the
 values as stored (dates and timestamps by their stored counts), before any `limit`. Only `SpiralDBTableSource.where`
 takes this form; `filter` refuses it. Conditions
 joined by `|` are not taken (a follow-up may add them).

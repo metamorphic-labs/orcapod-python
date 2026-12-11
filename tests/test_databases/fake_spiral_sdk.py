@@ -1085,15 +1085,18 @@ class FakeKeyedTable:
         """Plan a scan (``rows``, ``literal``, ``float-eq``, ``float-order``,
         ``key-range``)."""
         rows = self._store.read(self.resource_id, self._version)
-        range_rows = (
-            rows.num_rows
+        ranged = (
+            None
             if key_ranges is None
-            else _replay_key_ranges(rows, self.key_columns, key_ranges).num_rows
+            else _replay_key_ranges(rows, self.key_columns, key_ranges)
         )
+        range_rows = rows.num_rows if ranged is None else ranged.num_rows
         if filter is not None:
             rows = rows.filter(_predicate_mask(rows, filter))
-        if key_ranges is not None:
-            rows = _replay_key_ranges(rows, self.key_columns, key_ranges)
+            if key_ranges is not None:
+                rows = _replay_key_ranges(rows, self.key_columns, key_ranges)
+        elif ranged is not None:
+            rows = ranged  # without a filter the replay above is the result
         if columns is not None:
             rows = rows.select(columns)
         if limit is not None:

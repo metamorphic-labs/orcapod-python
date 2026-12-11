@@ -1278,7 +1278,11 @@ def _plan_tuples(
     ) -> tuple[Callable[[tuple[Any, ...]], set[Any] | None], int, dict[Any, Any]]:
         """Return, for the key column after ``prefix``: the values a point allows
         there (``None`` when nothing fixes it), the largest single condition's size,
-        and the literals the tuples give."""
+        and the literals the tuples give.
+
+        When no tuple membership links the column to a prefix column, every point
+        allows the same values: they are computed once, and the same set is returned
+        for every point (callers never change it)."""
         known: dict[Any, Any] = {}
         largest = 0 if allowed is None else len(allowed)
         indexes: list[tuple[list[int], dict[tuple[Any, ...], set[Any]]]] = []
@@ -1298,6 +1302,15 @@ def _plan_tuples(
             largest = max(largest, len(rows))
         if allowed is None and not indexes:
             return lambda point: None, largest, known
+        if not any(places for places, _ in indexes):
+            # The same values for every point: compute them once.
+            found: set[Any] | None = None if allowed is None else set(allowed)
+            for _, index in indexes:
+                got = index.get((), set())
+                found = set(got) if found is None else found & got
+            assert found is not None
+            same = {value for value in found if in_range(column, value)}
+            return lambda point: same, largest, known
 
         def values(point: tuple[Any, ...]) -> set[Any] | None:
             found: set[Any] | None = None if allowed is None else set(allowed)
@@ -1319,15 +1332,18 @@ def _plan_tuples(
         if any(literal is None for literal in known.values()):
             break
         values, largest, from_tuples = options(column, prefix, allowed)
+        # The budget is enforced while the points grow, never after: a product of
+        # two large conditions must not be built only to be dropped.
+        budget = max(len(points), _MAX_KEY_POINTS, largest)
         grown: list[tuple[Any, ...]] = []
-        unfixed = False
+        fits = True
         for point in points:
             got = values(point)
-            if got is None:
-                unfixed = True
+            if got is None or len(grown) + len(got) > budget:
+                fits = False
                 break
             grown.extend((*point, value) for value in got)
-        if unfixed or len(grown) > max(len(points), _MAX_KEY_POINTS, largest):
+        if not fits:
             break
         prefix.append(column)
         points = grown
@@ -1381,6 +1397,9 @@ def _prefix_ranges(
             (fixed if term.operator in (">", ">=") else above).append(bound)
     ranges: list[sp.KeyRange] = []
     narrowed = False
+    bounded: set[Any] | None = None  # the last set bounded, and its bounds
+    least: Any = None
+    most: Any = None
     for point in sorted(points):
         literals = tuple(literal_of[i][value] for i, value in enumerate(point))
         lowers, uppers = list(fixed), list(above)
@@ -1388,7 +1407,9 @@ def _prefix_ranges(
         if got is not None:
             if not got:
                 continue
-            least, most = min(got), max(got)
+            # A set shared by every point (``options``) is bounded once.
+            if got is not bounded:
+                bounded, least, most = got, min(got), max(got)
             lowers.append((least, known[least], True))
             uppers.append((most, known[most], True))
         lower = _tightest(lowers, lower=True)

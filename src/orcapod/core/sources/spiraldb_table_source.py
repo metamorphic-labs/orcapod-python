@@ -753,9 +753,11 @@ class SpiralDBTableSource(RootSource):
         membership rules below. SpiralDB reads one point range per tuple over the
         leading key columns the conditions fix together, whatever their order (one
         per distinct prefix, narrowed by the tightest range on the next key column;
-        without one, the scan also filters on the values the tuples allow outside
-        the prefix); the rest of each tuple is matched exactly after the read, on
-        the stored values, before ``limit``.
+        without one, the scan may also filter on the values the tuples allow outside
+        the prefix: a column's filter is left out when the SDK cannot encode its
+        values or they exceed the scan's shared budget of 512 membership
+        equalities); the rest of each tuple is always matched exactly after the
+        read, on the stored values, before ``limit``.
 
         Membership uses the equality rules for each value. None and empty sets are
         refused. Order and duplicates have no effect. A leading key or a later key

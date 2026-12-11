@@ -25,7 +25,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import date, datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import Any, Literal, NamedTuple, Never, TypeAlias, TypeVar
@@ -1366,7 +1366,7 @@ class ColumnsRef:
         """The column names, in the order given (the order of each tuple's values)."""
         return self._columns
 
-    def is_in(self, rows: Iterable[tuple[object, ...]]) -> Condition:
+    def is_in(self, rows: Iterable[Sequence[object]]) -> Condition:
         """Return the condition that the columns' values together are one of ``rows``.
 
         ``rows`` is a set: order and repeats do not count. Each row is a tuple (or list)
@@ -1375,7 +1375,9 @@ class ColumnsRef:
         and the values of one column of one type (or a mix of integers and floats).
 
         Args:
-            rows: One or more tuples of values.
+            rows: One or more tuples (or lists) of values. The annotation accepts any
+                sequence, so a typed ``list[list[int]]`` checks; a row that is not a
+                tuple or a list is refused when the condition is built.
 
         Returns:
             The condition, held with the columns sorted by name and each tuple's values

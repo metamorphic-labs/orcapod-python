@@ -13,6 +13,7 @@ import asyncio
 import datetime as dt
 import json
 import time
+import tracemalloc
 from pathlib import Path
 from typing import Any, cast
 
@@ -101,6 +102,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 def _source(table: str = "pairs", **kwargs: Any) -> SpiralDBTableSource:
+    kwargs.setdefault("tag_only_columns", True)
     return SpiralDBTableSource(_PROJECT, table, **kwargs)
 
 
@@ -161,6 +163,15 @@ class TestCondition:
         saved = condition.to_config()
         assert Condition.from_config(saved) == condition
         assert len(json.dumps(saved)) > 50 * len('["A", 0]')
+
+    def test_rows_typed_as_lists_are_accepted(self):
+        """A typed ``list[list[int]]`` passes the annotation (checked by basedpyright
+        on this file) and gives the tuples' condition (CodeRabbit, PR 763)."""
+        rows: list[list[int]] = [[1, 5], [2, 9]]
+
+        assert cols("t", "unit").is_in(rows) == cols("t", "unit").is_in(
+            {(1, 5), (2, 9)}
+        )
 
     def test_it_differs_from_the_cross_product(self):
         cross = col("group").is_in(["A", "B"]) & col("unit").is_in([5, 9, 12])
@@ -647,7 +658,7 @@ def _write(
 ) -> SpiralDBTableSource:
     key_schema = pa.schema([rows.schema.field(key) for key in keys])
     project.create_table(f"default.{name}", key_schema=key_schema).write(rows)
-    return SpiralDBTableSource(_PROJECT, name)
+    return SpiralDBTableSource(_PROJECT, name, tag_only_columns=True)
 
 
 def _epoch(zone: str | None) -> dt.datetime:
@@ -988,3 +999,105 @@ def test_residual_matching_in_every_role_layout_and_path(
     sync = [pair(tag, data) for tag, data in restricted.iter_data()]
     assert sorted(sync) == [("A", 5), ("B", 12)]
     assert sorted(asyncio.run(collect())) == sorted(sync)
+
+
+def _wide_keys_source(project: Any, name: str) -> SpiralDBTableSource:
+    rows = pa.table(
+        {
+            "a": pa.array([1, 2, 3, 700], pa.int64()),
+            "b": pa.array([1, 700, 2, 3], pa.int64()),
+            "payload": pa.array([0, 0, 5, 0], pa.int64()),
+        }
+    )
+    return _write(project, name, rows, ["a", "b"])
+
+
+class TestPlanningCost:
+    """Planning a scan stays bounded however large two independent conditions are
+    (CodeRabbit, PR 763)."""
+
+    def test_a_large_product_is_never_built(self, project, monkeypatch):
+        """``(a, payload)`` tuples over 600 values of ``a`` and ``b`` in 600 values:
+        the 360,000 points of ``a`` times ``b`` exceed the budget, and are refused
+        while they grow, never built first."""
+        n = 600
+        restricted = _wide_keys_source(project, "big_product").where(
+            cols("a", "payload").is_in({(i, 0) for i in range(n)}),
+            col("b").is_in(range(n)),
+        )
+        peaks: list[int] = []
+        plan = connector_module._plan_tuples  # pyright: ignore[reportPrivateUsage]  # the test is about it
+
+        def measured(*args: Any, **kwargs: Any) -> Any:
+            tracemalloc.start()
+            try:
+                return plan(*args, **kwargs)
+            finally:
+                peaks.append(tracemalloc.get_traced_memory()[1])
+                tracemalloc.stop()
+
+        monkeypatch.setattr(connector_module, "_plan_tuples", measured)
+        table = restricted.as_table()
+
+        assert sorted(
+            zip(table["a"].to_pylist(), table["b"].to_pylist(), strict=True)
+        ) == [(1, 1)]
+        scan = fake_spiral_sdk.scan_log[-1]
+        # The prefix stops at a: one range per value of a, b bounded inside it.
+        assert scan.key_ranges is not None and len(scan.key_ranges) == n
+        # 360,000 two-value tuples take well over 20 MB; the bounded plan a fraction.
+        assert peaks and max(peaks) < 4_000_000
+
+    def test_values_shared_by_every_point_are_computed_once(self, project, monkeypatch):
+        """``b``'s allowed values do not depend on the point of ``a``: they are
+        filtered by the range on ``b`` once, not once per point."""
+        n = 300
+        restricted = _wide_keys_source(project, "shared_values").where(
+            cols("a", "payload").is_in({(i, 0) for i in range(n)}),
+            col("b").is_in(range(n)),
+            col("b") >= 1,
+        )
+        calls = 0
+        physical = connector_module._physical_key_value  # pyright: ignore[reportPrivateUsage]  # the test is about it
+
+        def counted(*args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            return physical(*args, **kwargs)
+
+        monkeypatch.setattr(connector_module, "_physical_key_value", counted)
+        table = restricted.as_table()
+
+        assert sorted(
+            zip(table["a"].to_pylist(), table["b"].to_pylist(), strict=True)
+        ) == [(1, 1)]
+        # Each range of a covers b from 1 to n - 1 (the range and the membership).
+        assert _ranges(fake_spiral_sdk.scan_log[-1]) == [
+            (((a, 1), True), ((a, n - 1), True)) for a in range(n)
+        ]
+        # Linear in the conditions' sizes, never their product (n * n = 90,000).
+        assert calls < 20 * n
+
+
+def test_an_unfiltered_ranged_fake_scan_replays_its_ranges_once(project, monkeypatch):
+    """The fake replays a scan's key ranges once when no filter runs (CodeRabbit,
+    PR 763)."""
+    calls = 0
+    replay = fake_spiral_sdk._replay_key_ranges  # pyright: ignore[reportPrivateUsage]  # the test is about it
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return replay(*args, **kwargs)
+
+    monkeypatch.setattr(fake_spiral_sdk, "_replay_key_ranges", counted)
+    table = (
+        _source("wide")
+        .where(col("group").is_in(["A"]), cols("t", "unit").is_in({(3, 5), (9, 7)}))
+        .as_table()
+    )
+
+    scans = [s for s in fake_spiral_sdk.scan_log if s.key_ranges is not None]
+    assert scans and all(s.filter is None for s in scans)
+    assert calls == len(scans)
+    assert table.num_rows == 2
