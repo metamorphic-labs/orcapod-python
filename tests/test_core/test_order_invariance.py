@@ -864,7 +864,7 @@ def _constant(_role: str, order: int, layout: str, _tmp: Path) -> Any:
     if layout != TAGS_FIRST:
         names.reverse()
     values: dict[str, Any] = {"threshold": 0.5, "mode": "fast", "flag": True}
-    return Constant(**{name: values[name] for name in names})
+    return Constant("params", **{name: values[name] for name in names})
 
 
 def _csv_source(role: str, order: int, layout: str, tmp: Path) -> Any:

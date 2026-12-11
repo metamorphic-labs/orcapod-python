@@ -892,7 +892,7 @@ def test_exported_sources_reach_stored_form_validation(
         if source_type is ListSource:
             source = ListSource("payload", ["c", "d"])
         elif source_type is Constant:
-            source = Constant(payload="c")
+            source = Constant("payload", payload="c")
         elif source_type is PollingSource:
             source = PollingSource(
                 _Poll(None, pl.DataFrame(table)),

@@ -7,25 +7,21 @@ interface: the source's constructor, its stream methods, a function pod over it,
 
 from __future__ import annotations
 
-import copy
 import datetime
 import decimal
 import json
-import threading
 import gc
 import logging
+import math
 import pathlib
-import subprocess
-import sys
-import textwrap
+import struct
 import warnings
-import weakref
 from typing import Any
 
 import pyarrow as pa
 import pytest
 
-from orcapod import PipelineJob, function_pod
+from orcapod import PipelineJob, contexts, function_pod
 from orcapod.core.operators import AddTags
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.errors import (
@@ -45,7 +41,6 @@ from orcapod.utils.schema_utils import ReservedColumnNameError
 from orcapod.utils.provisional import (
     recording_provisional_uses,
     reset_provisional_use_warnings,
-    warn_provisional_use,
 )
 
 pytestmark = pytest.mark.filterwarnings("ignore::orcapod.errors.ProvisionalHashWarning")
@@ -103,7 +98,9 @@ def _rows(table: pa.Table) -> list[dict[str, Any]]:
 
 
 def test_one_row_no_tags_columns_in_name_order_non_nullable() -> None:
-    source = Constant(threshold=0.5, mode="fast", flag=True, count=3, blob=b"\x00\x01")
+    source = Constant(
+        "params", threshold=0.5, mode="fast", flag=True, count=3, blob=b"\x00\x01"
+    )
     tag_keys, data_keys = source.keys()
     assert tag_keys == ()
     assert data_keys == ("blob", "count", "flag", "mode", "threshold")
@@ -145,75 +142,134 @@ def test_one_row_no_tags_columns_in_name_order_non_nullable() -> None:
     }
 
 
-def test_record_id_is_the_position_and_default_id_is_the_table_hash() -> None:
-    source = Constant(threshold=0.5, mode="fast")
-    assert source.source_id.startswith("constant_v1:arrow_v1:")
-    table = source.as_table(columns={"system_tags": True, "source": True})
-    record_ids = [n for n in table.column_names if n.startswith("_tag_record_id::")]
-    assert len(record_ids) == 1
-    assert table.column(record_ids[0]).to_pylist() == ["row_0"]
-    assert table.column("_source_threshold").to_pylist() == [
-        f"{source.source_id}::row_0::threshold"
-    ]
+def _record_id(source: Constant) -> str:
+    """The record id of the Constant's one row."""
+    table = source.as_table(columns={"system_tags": True})
+    (column,) = [n for n in table.column_names if n.startswith("_tag_record_id::")]
+    (record_id,) = table.column(column).to_pylist()
+    assert isinstance(record_id, str)
+    return record_id
 
 
-def test_a_given_source_id_is_the_name() -> None:
-    source = Constant({"threshold": 0.5}, source_id="default_threshold")
-    assert source.source_id == "constant_v1:default_threshold"
-    assert source.source_name == "default_threshold"
+def _tokens(source: Constant) -> dict[str, list[Any]]:
+    """The source-info tokens of the Constant's one row, by column."""
+    table = source.as_table(columns={"source": True})
+    return {
+        n: table.column(n).to_pylist()
+        for n in sorted(table.column_names)
+        if n.startswith("_source_")
+    }
 
 
-def test_keyword_order_changes_no_hash_or_source_id() -> None:
-    forms = [
-        Constant(threshold=0.5, mode="fast", flag=False),
-        Constant(flag=False, mode="fast", threshold=0.5),
-        Constant(mode="fast", threshold=0.5, flag=False),
-        Constant({"flag": False, "threshold": 0.5, "mode": "fast"}),
-    ]
-    first = forms[0]
-    assert all(form is first for form in forms[1:])
-    # A given name, in several orders, is one source too.
-    named = [
-        Constant(threshold=0.5, mode="fast", source_id="n"),
-        Constant(mode="fast", threshold=0.5, source_id="n"),
-    ]
-    assert named[0] is named[1]
-    # Different objects with the same values in another order give equal identities:
-    # compare against a freshly built source after the first one is gone.
-    identity = (
-        first.source_id,
-        first.content_hash(),
-        first.pipeline_hash(),
-        first.as_table(columns={"all_info": True}),
+def test_source_id_is_the_name_and_record_id_the_hash_of_the_values() -> None:
+    source = Constant("params", threshold=0.5, mode="fast")
+    assert source.source_id == "constant_v1:params"
+    assert source.source_name == "params"
+    values = pa.table(
+        {
+            "mode": pa.array(["fast"], pa.large_string()),
+            "threshold": pa.array([0.5], pa.float64()),
+        },
+        schema=pa.schema(
+            [
+                pa.field("mode", pa.large_string(), False),
+                pa.field("threshold", pa.float64(), False),
+            ]
+        ),
     )
-    gone = weakref.ref(first)
-    del forms, first
-    gc.collect()
-    # The second half is cold: no reference keeps the first object alive.
-    assert gone() is None
-    again = Constant(mode="fast", flag=False, threshold=0.5)
-    assert again.source_id == identity[0]
-    assert again.content_hash() == identity[1]
-    assert again.pipeline_hash() == identity[2]
-    assert again.as_table(columns={"all_info": True}).equals(identity[3])
+    expected = contexts.get_default_context().arrow_hasher.hash_table(values)
+    assert expected.to_string().startswith("arrow_v1:")
+    assert _record_id(source) == expected.to_string()
+    assert _tokens(source) == {
+        "_source_mode": [f"constant_v1:params::{expected.to_string()}::mode"],
+        "_source_threshold": [f"constant_v1:params::{expected.to_string()}::threshold"],
+    }
 
 
-def test_a_value_enters_the_default_source_id_and_the_row_hash() -> None:
-    low, high = Constant(threshold=0.5), Constant(threshold=0.7)
-    assert low.source_id != high.source_id
+@pytest.mark.parametrize(
+    ("name", "error", "match"),
+    [
+        (None, TypeError, "source's name, a str"),
+        (1, TypeError, "source's name, a str"),
+        ({"threshold": 0.5}, TypeError, "source's name, a str"),
+        ("", ValueError, "source name is empty"),
+        ("a::b", ValueError, "contains"),
+        (":a", ValueError, "contains"),
+    ],
+)
+def test_a_missing_or_invalid_name_is_refused(
+    name: Any, error: type, match: str
+) -> None:
+    with pytest.raises(error, match=match):
+        Constant(name, threshold=0.5)
+
+
+def test_an_unnamed_constant_is_refused() -> None:
+    with pytest.raises(TypeError):
+        Constant(threshold=0.5)  # pyright: ignore[reportCallIssue]
+
+
+def test_a_source_id_keyword_is_a_value() -> None:
+    source = Constant("named", source_id="abc", x=1)
+    assert source.keys() == ((), ("source_id", "x"))
+    assert source.source_id == "constant_v1:named"
+    assert source.as_table().to_pylist() == [{"source_id": "abc", "x": 1}]
+
+
+def _identity(source: Constant) -> tuple[Any, ...]:
+    """Everything a Constant's identity and row show, in comparable form."""
+    return (
+        source.source_id,
+        source.content_hash(),
+        source.pipeline_hash(),
+        _record_id(source),
+        _tokens(source),
+        source.keys(),
+        source.as_table(columns={"all_info": True}).to_pylist(),
+    )
+
+
+def test_keyword_and_mapping_order_change_nothing() -> None:
+    forms = [
+        Constant("order", threshold=0.5, mode="fast", flag=False),
+        Constant("order", flag=False, mode="fast", threshold=0.5),
+        Constant("order", mode="fast", threshold=0.5, flag=False),
+        Constant("order", {"flag": False, "threshold": 0.5, "mode": "fast"}),
+        Constant("order", {"threshold": 0.5, "flag": False, "mode": "fast"}),
+    ]
+    first = _identity(forms[0])
+    assert all(_identity(form) == first for form in forms[1:])
+    assert (
+        forms[0].as_table(columns={"all_info": True}).column_names
+        == forms[3].as_table(columns={"all_info": True}).column_names
+    )
+
+
+def test_the_value_is_in_the_record_id_and_not_in_the_content_hash() -> None:
+    low = Constant("t", threshold=0.5, mode="a")
+    high = Constant("t", threshold=0.7, mode="a")
+    assert low is not high
+    assert low.source_id == high.source_id
+    assert low.content_hash() == high.content_hash()
     assert low.pipeline_hash() == high.pipeline_hash()
-    named_low = Constant(threshold=0.5, source_id="t")
-    named_high = Constant(threshold=0.7, source_id="t")
-    assert named_low.source_id == named_high.source_id
-    rows_low = list(named_low.iter_data())
-    rows_high = list(named_high.iter_data())
+    assert _record_id(low) != _record_id(high)
+    rows_low = list(low.iter_data())
+    rows_high = list(high.iter_data())
     assert rows_low[0][1].content_hash() != rows_high[0][1].content_hash()
 
 
+def test_the_content_hash_holds_the_record_id_policy() -> None:
+    # The record-id policy marker: a Constant and a positional source of the same
+    # name, schema and rows would otherwise share one content hash.
+    source = Constant("policy", threshold=0.5)
+    assert source.identity_structure()[-1] == ("record_id_policy", "row_values")
+
+
 def test_bool_int_and_float_are_three_values() -> None:
-    sources = [Constant(x=True), Constant(x=1), Constant(x=1.0)]
+    sources = [Constant("x", x=True), Constant("x", x=1), Constant("x", x=1.0)]
     assert len({id(s) for s in sources}) == 3
-    assert len({s.source_id for s in sources}) == 3
+    assert {s.source_id for s in sources} == {"constant_v1:x"}
+    assert len({_record_id(s) for s in sources}) == 3
     assert [s.as_table().schema.field("x").type for s in sources] == [
         pa.bool_(),
         pa.int64(),
@@ -222,40 +278,24 @@ def test_bool_int_and_float_are_three_values() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Sharing
+# One object per Constant (developer decision: no interning)
 # ---------------------------------------------------------------------------
 
 
-def test_a_second_equal_constant_is_the_same_object_with_unchanged_state() -> None:
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        first = Constant(threshold=0.25, mode="slow", source_id="shared_state")
-        before = (
-            first.source_id,
-            first.content_hash(),
-            first.as_table(columns={"all_info": True}),
-        )
-        second = Constant(mode="slow", threshold=0.25, source_id="shared_state")
-    assert second is first
-    assert (
-        first.source_id,
-        first.content_hash(),
-        first.as_table(columns={"all_info": True}),
-    )[:2] == before[:2]
-    assert first.as_table(columns={"all_info": True}).equals(before[2])
-    assert first.values == {"mode": "slow", "threshold": 0.25}
-    provisional = [w for w in caught if issubclass(w.category, ProvisionalHashWarning)]
-    # At most one warning (none if Constant was built earlier in the process).
-    assert len(provisional) <= 1
+def test_constants_built_separately_are_separate_objects() -> None:
+    first = Constant("separate", threshold=0.5)
+    second = Constant("separate", threshold=0.5)
+    assert first is not second
+    assert _identity(first) == _identity(second)
 
 
 def test_constant_warns_once_per_process() -> None:
     reset_provisional_use_warnings()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        _ = Constant(threshold=0.125)
-        _ = Constant(threshold=0.125)
-        _ = Constant(threshold=0.375)
+        _ = Constant("w", threshold=0.125)
+        _ = Constant("w", threshold=0.125)
+        _ = Constant("w", threshold=0.375)
     provisional_warnings = [
         w for w in caught if issubclass(w.category, ProvisionalHashWarning)
     ]
@@ -265,246 +305,20 @@ def test_constant_warns_once_per_process() -> None:
     assert Constant.PROVISIONAL is True
 
 
-def test_different_values_or_names_are_different_objects() -> None:
-    base = Constant(threshold=0.5)
-    assert Constant(threshold=0.6) is not base
-    assert Constant(threshold=0.5, source_id="named") is not base
-    assert Constant(threshold=0.5, mode="fast") is not base
-
-
-def test_the_shared_map_does_not_keep_a_discarded_constant_alive() -> None:
-    source = Constant(threshold=0.875, source_id="discarded")
-    ref = weakref.ref(source)
-    assert Constant(threshold=0.875, source_id="discarded") is source
-    del source
-    gc.collect()
-    assert ref() is None
-    fresh = Constant(threshold=0.875, source_id="discarded")
-    assert fresh.values == {"threshold": 0.875}
-
-
-@pytest.mark.parametrize(
-    ("attribute", "value"),
-    [
-        ("label", "renamed"),
-        ("label", None),
-        ("data_context", "std:v1:default"),
-        ("data_context", None),
-    ],
-)
-def test_a_constant_cannot_be_changed(attribute: str, value: Any) -> None:
-    # Review item 2 on PR 753: a setter on a shared Constant changed every equal one.
-    source = Constant(x=101, source_id="immutable")
-    before = (source.label, source.data_context, source.data_context_key)
-    with pytest.raises(TypeError, match="shared by every equal construction"):
-        setattr(source, attribute, value)
-    again = Constant(x=101, source_id="immutable")
-    assert again is source
-    assert (again.label, again.data_context, again.data_context_key) == before
-    assert again.label == "Constant"
-    assert again.as_table().column("x").to_pylist() == [101]
-
-
-def test_copies_of_a_constant_are_the_constant() -> None:
-    # Review item 5 on PR 753: copy and deepcopy raised.
-    source = Constant(x=1, mode="fast")
-    assert copy.copy(source) is source
-    assert copy.deepcopy(source) is source
-    assert copy.deepcopy({"s": source})["s"] is source
-
-
-def test_a_constant_built_by_a_warning_handler_is_the_one_object() -> None:
-    # Review item 3 on PR 753: a warning handler building an equal Constant during
-    # the first construction got another object with the same source id.
-    reset_provisional_use_warnings()
-    held: list[Constant] = []
-    original = warnings.showwarning
-    busy = threading.local()
-
-    def handler(*args: Any, **kwargs: Any) -> None:
-        if not getattr(busy, "on", False):
-            busy.on = True
-            try:
-                held.append(Constant(x=771))
-            finally:
-                busy.on = False
-
-    gc.collect()
-    with warnings.catch_warnings():
-        warnings.simplefilter("always")
-        warnings.showwarning = handler
-        try:
-            outer = Constant(x=771)
-        finally:
-            warnings.showwarning = original
-    assert len(held) == 1
-    assert held[0] is outer
-    assert Constant(x=771) is outer
-
-
-def test_a_warning_handler_building_a_constant_sees_one_warning() -> None:
-    # Re-check of review item 3 on PR 753: the once-per-process record was written
-    # after warnings.warn returned, so a handler building a Constant ran twice.
-    reset_provisional_use_warnings()
-    calls: list[str] = []
-    held: list[Constant] = []
-
-    def handler(message: Any, category: type, *args: Any, **kwargs: Any) -> None:
-        calls.append(category.__name__)
-        if len(calls) == 1:
-            held.append(Constant(x=772))
-
-    gc.collect()
-    with warnings.catch_warnings():
-        warnings.simplefilter("always")
-        warnings.showwarning = handler
-        outer = Constant(x=772)
-    assert calls == ["ProvisionalHashWarning"]
-    assert held == [outer]
-    assert held[0] is outer
-
-
-def test_a_warning_handler_building_a_constant_every_time_does_not_recurse() -> None:
-    # Re-check of review item 3 on PR 753: a handler building a Constant on every
-    # call recursed until RecursionError.
-    reset_provisional_use_warnings()
-    held: list[Constant] = []
-
-    def handler(*args: Any, **kwargs: Any) -> None:
-        held.append(Constant(x=773))
-
-    gc.collect()
-    with warnings.catch_warnings():
-        warnings.simplefilter("always")
-        warnings.showwarning = handler
-        outer = Constant(x=773)
-    assert len(held) == 1
-    assert held[0] is outer
-    assert Constant(x=773) is outer
-
-
-_CROSS_THREAD_HANDLER = textwrap.dedent("""
-    import threading
-    import warnings
-
-    from orcapod.core.operators import Batch
-    from orcapod.sources import Constant
-
-    warnings.simplefilter("always")
-    in_handler = threading.Event()
-    built: list[Constant] = []
-
-    def handler(message, category, *args, **kwargs):
-        if "Batch is provisional" not in str(message):
-            return
-        in_handler.set()
-        # Give the other thread time to enter Constant's construction (and, before
-        # the fix, take its interning lock) while this thread holds the
-        # provisional-warning helper's lock; then build a Constant here.
-        lock = Constant._shared_lock
-        for _ in range(200):
-            if not lock.acquire(blocking=False):
-                break
-            lock.release()
-            threading.Event().wait(0.005)
-        built.append(Constant(x=775))
-
-    warnings.showwarning = handler
-    first = threading.Thread(target=lambda: Batch(batch_size=2), daemon=True)
-    first.start()
-    assert in_handler.wait(10)
-    second = threading.Thread(target=lambda: built.append(Constant(x=775)), daemon=True)
-    second.start()
-    first.join(10)
-    second.join(10)
-    assert not first.is_alive() and not second.is_alive(), "deadlock"
-    assert len(built) == 2 and built[0] is built[1], built
-    assert Constant(x=775) is built[0]
-""")
-
-
-def test_a_warning_handler_on_another_thread_building_a_constant_does_not_deadlock() -> (
-    None
-):
-    # Review item on PR 753 (constant_source.py:178): Constant called the
-    # provisional-warning helper under its interning lock, and the helper runs
-    # warning handlers under its own lock; a handler for another provisional
-    # feature building a Constant while another thread built one took the two
-    # locks in opposite orders. In a fresh process, so a deadlock leaves no held
-    # lock behind; the timeout fails the test instead of hanging.
-    result = subprocess.run(
-        [sys.executable, "-c", _CROSS_THREAD_HANDLER],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert result.returncode == 0, result.stderr
-
-
-def test_a_use_on_another_thread_warns_when_the_first_warning_raised() -> None:
-    # Review body item (trivial) on PR 753: the helper marked a name issued before
-    # warnings.warn ran, so a use on another thread returned while the first use's
-    # handler was still running, and was not warned when that handler raised.
-    reset_provisional_use_warnings()
-    calls: list[str] = []
-    other_done = threading.Event()
-    other_errors: list[BaseException] = []
-
-    def other_use() -> None:
-        try:
-            warn_provisional_use(
-                "ConcurrentFeature", "concurrent", record_identity=False
-            )
-        except BaseException as error:  # reported to the main thread
-            other_errors.append(error)
-        finally:
-            other_done.set()
-
-    other = threading.Thread(target=other_use, name="other", daemon=True)
-
-    def handler(message: Any, category: type, *args: Any, **kwargs: Any) -> None:
-        calls.append(threading.current_thread().name)
-        if len(calls) == 1:
-            # A use on another thread while this warning is being shown: it either
-            # returns at once (the defect) or waits for this call to end.
-            other.start()
-            _ = other_done.wait(0.5)
-            raise RuntimeError("handler failed")
-
-    original = warnings.showwarning
-    with warnings.catch_warnings():
-        warnings.simplefilter("always")
-        warnings.showwarning = handler
-        try:
-            with pytest.raises(RuntimeError, match="handler failed"):
-                warn_provisional_use(
-                    "ConcurrentFeature", "concurrent", record_identity=False
-                )
-            other.join(10)
-        finally:
-            warnings.showwarning = original
-    assert not other.is_alive()
-    assert other_errors == []
-    assert len(calls) == 2
-    assert calls[1] == "other"
-
-
 def test_an_error_filter_raises_on_every_use() -> None:
     reset_provisional_use_warnings()
     with warnings.catch_warnings():
         warnings.simplefilter("error", ProvisionalHashWarning)
         with pytest.raises(ProvisionalHashWarning):
-            _ = Constant(x=774)
+            _ = Constant("c774", x=774)
         with pytest.raises(ProvisionalHashWarning):
-            _ = Constant(x=774)
+            _ = Constant("c774", x=774)
 
 
-def test_a_shared_constant_records_its_use_when_built_again() -> None:
-    # Review item 6 on PR 753: an equal construction skipped the provisional record.
-    source = Constant(x=1)
+def test_reading_an_identity_records_the_provisional_use() -> None:
+    source = Constant("recorded", x=1)
     with recording_provisional_uses() as used:
-        again = Constant(x=1)
-    assert again is source
+        _ = source.content_hash()
     assert used == {"Constant"}
 
 
@@ -534,23 +348,19 @@ class _Int(int):
         (_Int(1), TypeError, "'_Int' is not accepted"),
         (2**63, ValueError, "outside the int64 range"),
         (-(2**63) - 1, ValueError, "outside the int64 range"),
-        (float("nan"), ValueError, "must be finite"),
-        (float("inf"), ValueError, "must be finite"),
-        (float("-inf"), ValueError, "must be finite"),
-        (-0.0, ValueError, "hashes it as 0.0"),
     ],
 )
 def test_a_refused_value_is_refused(value: Any, error: type, match: str) -> None:
     with pytest.raises(error, match=match) as raised:
-        Constant(other=1, bad=value)
+        Constant("refused", other=1, bad=value)
     assert "'bad'" in str(raised.value)
     # The mapping form refuses the same value.
     with pytest.raises(error, match=match):
-        Constant({"bad": value})
+        Constant("refused", {"bad": value})
 
 
 def test_int64_bounds_and_zero_are_accepted() -> None:
-    source = Constant(low=-(2**63), high=2**63 - 1, zero=0.0)
+    source = Constant("bounds", low=-(2**63), high=2**63 - 1, zero=0.0)
     assert source.as_table().to_pylist() == [
         {"high": 2**63 - 1, "low": -(2**63), "zero": 0.0}
     ]
@@ -567,33 +377,159 @@ def test_int64_bounds_and_zero_are_accepted() -> None:
 )
 def test_a_refused_name_is_refused(names: dict[Any, Any], error: type) -> None:
     with pytest.raises(error):
-        Constant({"ok": 1, **names})
+        Constant("names", {"ok": 1, **names})
 
 
 def test_an_empty_constant_is_refused() -> None:
     with pytest.raises(ValueError, match="no value given"):
-        Constant()
+        Constant("empty")
     with pytest.raises(ValueError, match="no value given"):
-        Constant({})
-    with pytest.raises(ValueError, match="no value given"):
-        Constant(source_id="named")
+        Constant("empty", {})
 
 
 def test_a_mapping_with_keywords_is_refused() -> None:
     with pytest.raises(TypeError, match="not both"):
-        Constant({"threshold": 0.5}, mode="fast")
+        Constant("mixed", {"threshold": 0.5}, mode="fast")
 
 
 def test_a_positional_argument_that_is_not_a_mapping_is_refused() -> None:
     with pytest.raises(TypeError, match="must be a mapping"):
-        Constant([("threshold", 0.5)])  # pyright: ignore[reportArgumentType]
+        Constant("listed", [("threshold", 0.5)])  # pyright: ignore[reportArgumentType]
 
 
-def test_a_column_named_source_id_is_given_as_a_mapping() -> None:
-    source = Constant({"source_id": "abc", "x": 1}, source_id="named")
-    assert source.keys() == ((), ("source_id", "x"))
-    assert source.source_id == "constant_v1:named"
-    assert source.as_table().to_pylist() == [{"source_id": "abc", "x": 1}]
+def test_a_name_a_keyword_cannot_spell_is_given_as_a_mapping() -> None:
+    source = Constant("named", {"with space": "abc", "x": 1})
+    assert source.keys() == ((), ("with space", "x"))
+    assert source.as_table().to_pylist() == [{"with space": "abc", "x": 1}]
+
+
+# ---------------------------------------------------------------------------
+# -0.0 and 0.0 (developer decision CONSTANT-NEG-ZERO, as revised)
+# ---------------------------------------------------------------------------
+
+
+def _stored_bits(source: Constant, column: str) -> bytes:
+    """The bytes of the one float the Constant's table stores in ``column``."""
+    array = source.as_table().column(column).combine_chunks()
+    (_, values) = array.buffers()
+    assert values is not None
+    return values.to_pybytes()[array.offset * 8 : array.offset * 8 + 8]
+
+
+def test_negative_zero_is_stored_as_given_with_the_identity_of_zero() -> None:
+    negative = Constant("zero", x=-0.0)
+    positive = Constant("zero", x=0.0)
+    assert _stored_bits(negative, "x") == struct.pack("<d", -0.0)
+    assert _stored_bits(positive, "x") == struct.pack("<d", 0.0)
+    held = negative.values["x"]
+    assert isinstance(held, float) and math.copysign(1.0, held) == -1.0
+    assert _record_id(negative) == _record_id(positive)
+    assert negative.content_hash() == positive.content_hash()
+
+
+def test_negative_zero_among_several_values_in_several_orders() -> None:
+    forms = [
+        Constant("zeros", a=1, z=-0.0, m="m"),
+        Constant("zeros", m="m", z=0.0, a=1),
+        Constant("zeros", {"z": -0.0, "m": "m", "a": 1}),
+        Constant("zeros", {"m": "m", "a": 1, "z": 0.0}),
+    ]
+    record_id = _record_id(forms[0])
+    assert all(_record_id(form) == record_id for form in forms[1:])
+    assert all(form.content_hash() == forms[0].content_hash() for form in forms)
+    assert _stored_bits(forms[0], "z") == struct.pack("<d", -0.0)
+    assert _stored_bits(forms[1], "z") == struct.pack("<d", 0.0)
+
+
+# ---------------------------------------------------------------------------
+# NaN and infinities (developer decision CONSTANT-NONFINITE)
+# ---------------------------------------------------------------------------
+
+_NAN_PAYLOAD = struct.unpack("<d", struct.pack("<Q", 0x7FF8_0000_0000_0001))[0]
+
+
+def _bits(value: float) -> bytes:
+    return struct.pack("<d", value)
+
+
+def test_nan_payloads_are_stored_as_given_with_one_identity() -> None:
+    plain = Constant("nan", x=float("nan"))
+    payload = Constant("nan", x=_NAN_PAYLOAD)
+    assert _bits(float("nan")) != _bits(_NAN_PAYLOAD)
+    assert _stored_bits(plain, "x") == _bits(float("nan"))
+    assert _stored_bits(payload, "x") == _bits(_NAN_PAYLOAD)
+    assert _record_id(plain) == _record_id(payload)
+    assert plain.content_hash() == payload.content_hash()
+
+
+def test_inf_and_negative_inf_are_two_values() -> None:
+    positive = Constant("inf", x=float("inf"))
+    negative = Constant("inf", x=float("-inf"))
+    assert _record_id(positive) != _record_id(negative)
+    assert _record_id(Constant("inf", x=float("inf"))) == _record_id(positive)
+    assert _record_id(positive) != _record_id(Constant("inf", x=float("nan")))
+
+
+def test_non_finite_values_among_several_in_several_orders() -> None:
+    forms = [
+        Constant("odd", a=float("nan"), b=float("inf"), c=float("-inf"), d="d"),
+        Constant("odd", d="d", c=float("-inf"), b=float("inf"), a=_NAN_PAYLOAD),
+        Constant(
+            "odd", {"c": float("-inf"), "a": float("nan"), "d": "d", "b": float("inf")}
+        ),
+    ]
+    record_id = _record_id(forms[0])
+    assert all(_record_id(form) == record_id for form in forms[1:])
+    (row,) = forms[0].as_table().to_pylist()
+    assert math.isnan(row["a"])
+    assert row["b"] == math.inf and row["c"] == -math.inf and row["d"] == "d"
+
+
+def test_one_nan_constant_used_twice_in_one_job() -> None:
+    images = _images()
+    constant = Constant("nan", threshold=float("nan"), mode="m")
+    job = PipelineJob(name="one_nan", database=InMemoryArrowDatabase())
+    with job:
+        scaled.pod(images, constant, label="a")
+        thresholded.pod(images, constant, label="b")
+    job.run()
+    for label in ("a", "b"):
+        assert all(math.isnan(r["out"]) for r in _rows(job.nodes[label].as_table()))
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("-inf")])
+def test_a_pod_receives_an_infinite_value(value: float) -> None:
+    stream = thresholded.pod(_images(), Constant("params", threshold=value))
+    outs = [row["out"] for row in _rows(stream.as_table())]
+    assert all(math.isinf(out) and (out > 0) == (value > 0) for out in outs)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), -0.0])
+def test_save_and_load_a_value_json_has_no_number_for(
+    tmp_path: pathlib.Path, value: float
+) -> None:
+    constant = Constant("odd_value", x=value, y=1)
+    job = PipelineJob(name="saved_odd", database=InMemoryArrowDatabase())
+    with job:
+        _ = AddTags({"run": 1})(constant, label="tagged")
+    job.run()
+    path = tmp_path / "job.json"
+    job.save(str(path))
+    # The file is plain JSON: no NaN or Infinity token.
+    _ = json.loads(path.read_text(), parse_constant=lambda token: pytest.fail(token))
+    record_id = _record_id(constant)
+    del job, constant
+    gc.collect()
+    loaded = PipelineJob.load(str(path), database=InMemoryArrowDatabase())
+    (source,) = loaded.sources.values()
+    assert isinstance(source, Constant)
+    loaded_value = source.values["x"]
+    assert type(loaded_value) is float
+    if math.isnan(value):
+        assert math.isnan(loaded_value)
+    else:
+        assert _bits(loaded_value) == _bits(value)
+    assert _record_id(source) == record_id
 
 
 def test_add_tags_wording_is_unchanged() -> None:
@@ -626,7 +562,9 @@ def test_add_tags_wording_is_unchanged() -> None:
 
 @pytest.mark.parametrize("reverse", [False, True])
 def test_every_row_receives_the_values(reverse: bool) -> None:
-    stream = scaled.pod(_images(reverse=reverse), Constant(threshold=0.5, mode="fast"))
+    stream = scaled.pod(
+        _images(reverse=reverse), Constant("params", threshold=0.5, mode="fast")
+    )
     assert set(stream.keys()[0]) == set(TAGS)
     assert stream.keys()[1] == ("out",)
     assert _rows(stream.as_table()) == [
@@ -640,7 +578,7 @@ def test_arrangements_give_one_result() -> None:
     results = []
     for reverse in (False, True):
         stream = scaled.pod(
-            _images(reverse=reverse), Constant(mode="fast", threshold=0.5)
+            _images(reverse=reverse), Constant("params", mode="fast", threshold=0.5)
         )
         # Source info is left out: an output's token holds a random result id.
         table = stream.as_table(columns={"system_tags": True})
@@ -658,7 +596,7 @@ def test_arrangements_give_one_result() -> None:
 def test_an_unused_constant_column_is_dropped_by_the_automatic_select(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    constant = Constant(threshold=0.5, mode="fast")
+    constant = Constant("params", threshold=0.5, mode="fast")
     with caplog.at_level(logging.INFO):
         stream = thresholded.pod(_images(), constant)
     assert any("mode" in record.getMessage() for record in caplog.records)
@@ -694,9 +632,7 @@ def _job_rows(job: PipelineJob) -> list[dict[str, Any]]:
 def test_a_job_over_a_constant_on_both_orchestrators(
     orchestrator: type, reverse: bool
 ) -> None:
-    job = _job(
-        Constant(threshold=0.5, mode="slow", source_id="params"), reverse=reverse
-    )
+    job = _job(Constant("params", threshold=0.5, mode="slow"), reverse=reverse)
     job.run(orchestrator=orchestrator())
     assert _job_rows(job) == [
         {"subject": "m1", "session": 1, "out": 0.5},
@@ -708,7 +644,7 @@ def test_a_job_over_a_constant_on_both_orchestrators(
 def test_rebinding_the_slot_recomputes_and_the_same_value_is_served_from_the_cache() -> (
     None
 ):
-    first = Constant(threshold=0.5, mode="slow", source_id="params")
+    first = Constant("params", threshold=0.5, mode="slow")
     job = _job(first)
     CALLS.clear()
     job.run()
@@ -716,9 +652,7 @@ def test_rebinding_the_slot_recomputes_and_the_same_value_is_served_from_the_cac
     assert [row["out"] for row in _job_rows(job)] == [0.5, 1.0, 1.5]
 
     CALLS.clear()
-    job.bind(
-        sources={"params": Constant(threshold=2.0, mode="slow", source_id="params")}
-    )
+    job.bind(sources={"params": Constant("params", threshold=2.0, mode="slow")})
     job.run()
     assert CALLS == [(2.0, "slow")] * 3
     assert [row["out"] for row in _job_rows(job)] == [2.0, 4.0, 6.0]
@@ -730,15 +664,35 @@ def test_rebinding_the_slot_recomputes_and_the_same_value_is_served_from_the_cac
     assert [row["out"] for row in _job_rows(job)] == [0.5, 1.0, 1.5]
 
 
-def test_two_equal_constants_in_one_job_are_one_source() -> None:
+def test_one_constant_used_twice_in_one_job() -> None:
     images = _images()
-    job = PipelineJob(name="two_equal", database=InMemoryArrowDatabase())
+    constant = Constant("params", threshold=0.5, mode="fast")
+    job = PipelineJob(name="two_uses", database=InMemoryArrowDatabase())
     with job:
-        scaled.pod(images, Constant(threshold=0.5, mode="fast"), label="a")
-        thresholded.pod(images, Constant(mode="fast", threshold=0.5), label="b")
+        scaled.pod(images, constant, label="a")
+        thresholded.pod(images, constant, label="b")
     job.run()
     assert [r["out"] for r in _rows(job.nodes["a"].as_table())] == [1.0, 2.0, 3.0]
     assert [r["out"] for r in _rows(job.nodes["b"].as_table())] == [0.5, 1.0, 1.5]
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        ({"threshold": 0.5}, {"threshold": 0.5}),
+        ({"threshold": 0.0}, {"threshold": -0.0}),
+        ({"threshold": float("nan")}, {"threshold": _NAN_PAYLOAD}),
+    ],
+)
+def test_two_equal_constants_built_separately_are_refused_in_one_job(
+    values: tuple[dict[str, float], dict[str, float]],
+) -> None:
+    """Build a Constant once and reuse it: two objects for one source are refused."""
+    images = _images()
+    with pytest.raises(InconsistentSourceError, match="constant_v1:params"):
+        with PipelineJob(name="equal", database=InMemoryArrowDatabase()):
+            thresholded.pod(images, Constant("params", values[0]), label="a")
+            thresholded.pod(images, Constant("params", values[1]), label="b")
 
 
 def test_two_values_under_one_given_name_are_refused() -> None:
@@ -747,12 +701,8 @@ def test_two_values_under_one_given_name_are_refused() -> None:
     images = _images()
     with pytest.raises(InconsistentSourceError, match="constant_v1:params"):
         with PipelineJob(name="collision", database=InMemoryArrowDatabase()):
-            thresholded.pod(
-                images, Constant(threshold=0.5, source_id="params"), label="a"
-            )
-            thresholded.pod(
-                images, Constant(threshold=0.7, source_id="params"), label="b"
-            )
+            thresholded.pod(images, Constant("params", threshold=0.5), label="a")
+            thresholded.pod(images, Constant("params", threshold=0.7), label="b")
 
 
 def test_two_value_types_under_one_given_name_are_refused() -> None:
@@ -762,12 +712,12 @@ def test_two_value_types_under_one_given_name_are_refused() -> None:
         with PipelineJob(name="collision", database=InMemoryArrowDatabase()):
             scaled.pod(
                 images,
-                Constant(threshold=0.5, mode="fast", source_id="params"),
+                Constant("params", threshold=0.5, mode="fast"),
                 label="a",
             )
             scaled.pod(
                 images,
-                Constant(threshold=0.5, mode=b"fast", source_id="params"),
+                Constant("params", threshold=0.5, mode=b"fast"),
                 label="b",
             )
 
@@ -777,9 +727,7 @@ def test_a_constant_and_another_kind_under_one_name_share_no_slot() -> None:
     images = _images()
     with pytest.raises(SourceSlotNameCollisionError):
         with PipelineJob(name="collision", database=InMemoryArrowDatabase()):
-            thresholded.pod(
-                images, Constant(threshold=0.5, source_id="params"), label="a"
-            )
+            thresholded.pod(images, Constant("params", threshold=0.5), label="a")
             thresholded.pod(
                 images, DictSource([{"threshold": 0.5}], source_id="params"), label="b"
             )
@@ -790,12 +738,12 @@ def test_a_constant_and_another_kind_under_one_name_share_no_slot() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("named", [False, True])
 def test_save_and_load_keep_the_values_and_the_source_id(
-    tmp_path: pathlib.Path, named: bool
+    tmp_path: pathlib.Path,
 ) -> None:
-    kwargs: dict[str, Any] = {"source_id": "params"} if named else {}
-    constant = Constant({"blob": b"\x00\xff", "count": 2, "flag": True}, **kwargs)
+    constant = Constant(
+        "params", {"blob": b"\x00\xff", "count": 2, "flag": True, "zero": -0.0}
+    )
     job = PipelineJob(name="saved", database=InMemoryArrowDatabase())
     with job:
         _ = AddTags({"run": 1})(constant, label="tagged")
@@ -804,12 +752,9 @@ def test_save_and_load_keep_the_values_and_the_source_id(
     job.save(str(path))
     expected_id = constant.source_id
     expected_hash = constant.content_hash()
+    expected_record_id = _record_id(constant)
 
-    loaded = PipelineJob.load(str(path), database=InMemoryArrowDatabase())
-    (source,) = loaded.sources.values()
-    # The live object, while it is alive.
-    assert source is constant
-    del job, loaded, source, constant
+    del job, constant
     gc.collect()
 
     loaded = PipelineJob.load(str(path), database=InMemoryArrowDatabase())
@@ -817,17 +762,27 @@ def test_save_and_load_keep_the_values_and_the_source_id(
     assert isinstance(source, Constant)
     assert source.source_id == expected_id
     assert source.content_hash() == expected_hash
-    assert source.values == {"blob": b"\x00\xff", "count": 2, "flag": True}
+    assert _record_id(source) == expected_record_id
+    assert source.values == {"blob": b"\x00\xff", "count": 2, "flag": True, "zero": 0.0}
+    zero = source.values["zero"]
+    assert isinstance(zero, float) and math.copysign(1.0, zero) == -1.0
+    saved = json.loads(path.read_text())
+    assert "params" in json.dumps(saved)
 
 
-def test_from_config_refuses_an_unknown_type_and_a_changed_default() -> None:
-    config = Constant(x=1).to_config()
+def test_from_config_refuses_an_unknown_type_and_a_missing_name() -> None:
+    config = Constant("saved", x=1).to_config()
+    assert config["source_name"] == "saved"
+    assert config["values"] == [{"name": "x", "type": "int", "value": 1}]
     bad_type = {**config, "values": [{"name": "x", "type": "complex", "value": 1}]}
     with pytest.raises(ValueError, match="unknown saved value type"):
         Constant.from_config(bad_type)
+    unnamed = {k: v for k, v in config.items() if k != "source_name"}
+    with pytest.raises(ValueError, match="holds no source name"):
+        Constant.from_config(unnamed)
+    # Another saved value under the same name is the Constant of that value.
     changed = {**config, "values": [{"name": "x", "type": "int", "value": 2}]}
-    with pytest.raises(ValueError, match="default name"):
-        Constant.from_config(changed)
+    assert _identity(Constant.from_config(changed)) == _identity(Constant("saved", x=2))
 
 
 @pytest.mark.parametrize(
@@ -848,14 +803,19 @@ def test_from_config_refuses_an_unknown_type_and_a_changed_default() -> None:
         ("bytes", 255),
         ("bytes", ["ff"]),
         ("bytes", None),
+        ("float", {"float": "NaN"}),
+        ("float", {"float": "infinity"}),
+        ("float", {"float": "nan", "extra": 1}),
+        ("float", {"value": "nan"}),
+        ("float", "nan"),
+        ("int", {"float": "inf"}),
     ],
 )
-@pytest.mark.parametrize("given_name", [True, False])
 def test_from_config_refuses_a_saved_value_of_another_form(
-    token: str, saved: Any, given_name: bool
+    token: str, saved: Any
 ) -> None:
     # Review item 4 on PR 753: a saved "false" under the bool token was read as True.
-    source = Constant(flag=False, other=1, source_id="params" if given_name else None)
+    source = Constant("params", flag=False, other=1)
     config = json.loads(json.dumps(source.to_config()))
     config["values"] = [
         {"name": "flag", "type": token, "value": saved},
@@ -869,7 +829,7 @@ def test_from_config_refuses_a_saved_value_of_another_form(
     "value", [False, True, 0, -5, 0.5, 1.0, "", "false", b"", b"\x00\xff"]
 )
 def test_from_config_through_json_gives_the_value_back(value: Any) -> None:
-    source = Constant(v=value, source_id="through_json")
+    source = Constant("through_json", v=value)
     loaded = Constant.from_config(json.loads(json.dumps(source.to_config())))
-    assert loaded is source
+    assert _identity(loaded) == _identity(source)
     assert type(loaded.values["v"]) is type(value)

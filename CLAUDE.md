@@ -693,14 +693,21 @@ algorithm produced it.**
   A value folded by an operation is
   `<operation label>:<hex>` (`batch_v1:` / `group_v1:`, for the folded source id and record id
   alike).
-- Record ids (developer, November 16, 2026, ITL-1154): the record-id system tag holds the row
-  identifier itself, as text (`large_string`): `row_<n>`, or the canonical JSON of the key
-  columns in key order (`{"unit":"u1","time":1700000000}`). Build these identifiers only in
-  `stream_builder`. `key_row_identifier` defines the canonical key text row by row.
-  `row_identifiers` writes the same text for whole columns, and a property test in CI checks
-  that the two agree byte for byte over generated keys. Never format a record id by hand
-  or build it with `uuid5`. It is not a hash, holds no source id and carries no label.
-  Derived sources also use the labelled lineage fold (ITL-1564).
+- Record ids (developer, November 16, 2026, ITL-1154; reworded December 10, 2026,
+  ITL-2213): a record id is an opaque identifier string for the record (the record-id
+  system tag, `large_string`), never treated as a hash of anything, whatever it is derived
+  from: a position (`row_<n>`), key text (the canonical JSON of the key columns in key
+  order, `{"unit":"u1","time":1700000000}`), a hash, or a lineage fold. Some record ids
+  carry information that is easy to extract (a position, key values); never rely on it.
+  Build these identifiers only in `stream_builder`. `key_row_identifier` defines the
+  canonical key text row by row. `row_identifiers` writes the same text for whole columns,
+  and a property test in CI checks that the two agree byte for byte over generated keys.
+  Never format a record id by hand or build it with `uuid5`. A record id holds no source
+  id. Derived sources derive theirs from the labelled lineage fold (ITL-1564). The
+  provisional `Constant` (always named, `constant_v1:<name>`) derives the record id of its
+  one row from the labelled `arrow_v1` hash text of its values
+  (`stream_builder.value_row_identifiers`), still an opaque identifier, with the marker
+  `("record_id_policy", "row_values")` in its content hash (ITL-2213).
   A source-info token is `<source id>::<record id>::<column>`.
 - A hash stored as a value in its own column or field carries its label: `to_string()` as
   text, `to_prefixed_digest()` in a binary column.

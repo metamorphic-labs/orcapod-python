@@ -12,6 +12,11 @@ import math
 from collections.abc import Mapping
 from types import MappingProxyType
 
+from orcapod.types.float_values import (
+    non_finite_float_config,
+    non_finite_float_from_config,
+)
+
 ConstantValue = bool | int | float | str | bytes
 """A constant value: its exact Python type is the column's declared type."""
 
@@ -30,7 +35,9 @@ _INT64_MIN = -(2**63)
 _INT64_MAX = 2**63 - 1
 
 
-def checked_constant_value(value: object) -> ConstantValue:
+def checked_constant_value(
+    value: object, *, allow_non_finite: bool = False
+) -> ConstantValue:
     """Return ``value`` if it can be a constant value.
 
     The value's exact type must be ``bool``, ``int``, ``float``, ``str`` or ``bytes``.
@@ -40,6 +47,8 @@ def checked_constant_value(value: object) -> ConstantValue:
 
     Args:
         value: The value.
+        allow_non_finite: Accept a NaN or infinite ``float`` (``Constant`` does;
+            ``AddTags`` does not).
 
     Returns:
         The value.
@@ -47,13 +56,13 @@ def checked_constant_value(value: object) -> ConstantValue:
     Raises:
         TypeError: When the value's type is not accepted.
         ValueError: When an ``int`` is outside the ``int64`` range, or a ``float`` is
-            NaN or infinite.
+            NaN or infinite and ``allow_non_finite`` is not given.
     """
     if type(value) not in CONSTANT_VALUE_TYPES.values():
         raise TypeError(f"a value of type {type(value).__name__!r} is not accepted")
     if type(value) is int and not _INT64_MIN <= value <= _INT64_MAX:
         raise ValueError(f"the int value {value} is outside the int64 range")
-    if type(value) is float and not math.isfinite(value):
+    if type(value) is float and not allow_non_finite and not math.isfinite(value):
         raise ValueError(f"the float value {value} is not accepted")
     return value  # pyright: ignore[reportReturnType]  # checked above
 
@@ -91,8 +100,10 @@ def exact_saved_constant_value(token: str, saved: object) -> ConstantValue:
 
     The saved value, as JSON decodes it, must already be of the form the token names:
     a ``bool`` a JSON boolean, an ``int`` a JSON integer (not a boolean), a ``float`` a
-    JSON number with a fraction or exponent (a Python ``float``), a ``str`` a string and
-    a ``bytes`` value hex text. Anything else is refused, never coerced.
+    JSON number with a fraction or exponent (a Python ``float``) or, for a NaN or
+    infinite float, exactly ``{"float": "nan" | "inf" | "-inf"}`` (``saved_form``), a
+    ``str`` a string and a ``bytes`` value hex text. Anything else is refused, never
+    coerced.
 
     Args:
         token: The saved type token (a key of ``CONSTANT_VALUE_TYPES``).
@@ -108,6 +119,10 @@ def exact_saved_constant_value(token: str, saved: object) -> ConstantValue:
     """
     if token not in CONSTANT_VALUE_TYPES:
         raise ValueError(f"unknown saved value type {token!r}")
+    if token == "float" and type(saved) is dict:
+        tagged = non_finite_float_from_config(saved)
+        if tagged is not None:
+            return tagged
     expected = str if token == "bytes" else CONSTANT_VALUE_TYPES[token]
     if type(saved) is not expected:
         form = "hex text" if token == "bytes" else f"a {expected.__name__}"
@@ -120,6 +135,16 @@ def exact_saved_constant_value(token: str, saved: object) -> ConstantValue:
     return saved  # pyright: ignore[reportReturnType]  # checked above
 
 
-def saved_form(value: ConstantValue) -> ConstantValue:
-    """The saved form of a constant value: a ``bytes`` value as hex text."""
-    return value.hex() if isinstance(value, bytes) else value
+def saved_form(value: ConstantValue) -> object:
+    """The saved (JSON) form of a constant value.
+
+    A ``bytes`` value as hex text; a NaN or infinite float as
+    ``{"float": "nan" | "inf" | "-inf"}``, the form ``Condition`` saves
+    (``float_values.non_finite_float_config``; a NaN's payload is not kept); every
+    other value as itself (``-0.0`` stays ``-0.0``).
+    """
+    if isinstance(value, bytes):
+        return value.hex()
+    if type(value) is float and not math.isfinite(value):
+        return non_finite_float_config(value)
+    return value

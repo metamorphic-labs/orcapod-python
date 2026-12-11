@@ -314,6 +314,11 @@ def run_scenario() -> None:
     _ = joined.node_hash()
     pending = PollingSource(NoArgSource(), tag_columns=["id"], record_id_columns=["id"])
     _ = pending.node_hash()
+    from orcapod.sources import Constant
+
+    # A Constant's record id is the labelled hash of its values (ITL-2213).
+    constant = Constant("trace", threshold=0.5, mode="fast")
+    _ = constant.content_hash()
     hasher = get_default_context().semantic_hasher
     with tempfile.TemporaryDirectory() as tmp:
         root = _Path(tmp)
