@@ -1062,178 +1062,380 @@ def _scan_tuples(where: Condition | None, schema: pa.Schema) -> list[_ScanTuple]
     return tuples
 
 
-def _tuple_key_ranges(
-    scan_tuple: _ScanTuple,
+_MAX_KEY_POINTS = 4_096
+"""The most point ranges a crossing of several conditions may give (ITL-2242).
+
+One condition alone (a membership, a tuple membership) gives one range per value or
+distinct prefix, whatever its size; a key column whose points would multiply past both
+this and the largest condition's own size ends the prefix instead."""
+
+
+class _TupleCheck:
+    """The part of a tuple membership compared after the read (ITL-2242), vectorized.
+
+    Each column's values are compared as SpiralDB stores and matches them (a float by
+    its 64-bit pattern, a date or timestamp by its count), never as Python values. A
+    row's values are coded column by column (its index among the wanted values of
+    each column, folded into one integer per column prefix) and the code looked up in
+    the wanted codes, so a combination of two tuples' values is never admitted.
+
+    Attributes:
+        columns: The columns compared, in the order coded.
+    """
+
+    def __init__(self, columns: Sequence[str], values: Sequence[pa.Array[Any]]) -> None:
+        """Prepare the wanted codes.
+
+        Args:
+            columns: The columns compared.
+            values: Each column's wanted values in their physical form
+                (``_membership_values``), aligned by wanted tuple.
+        """
+        compute: Any = pc
+        self.columns = tuple(columns)
+        self._distinct: list[pa.Array[Any]] = []
+        self._stages: list[pa.Array[Any]] = []
+        code: Any = None
+        for array in values:
+            distinct = compute.unique(array)
+            index = compute.index_in(array, value_set=distinct).cast(pa.int64())
+            self._distinct.append(distinct)
+            if code is None:
+                code = index
+                continue
+            combined = compute.add(compute.multiply(code, len(distinct)), index)
+            stage = compute.unique(combined)
+            self._stages.append(stage)
+            code = compute.index_in(combined, value_set=stage).cast(pa.int64())
+        self._wanted = compute.unique(code)
+
+    def mask(self, batch: pa.RecordBatch) -> Any:
+        """Return where the batch's columns together are one of the wanted tuples; a
+        null in any of them is no match."""
+        compute: Any = pc
+        code: Any = None
+        for i, column in enumerate(self.columns):
+            array = batch.column(column)
+            distinct = self._distinct[i]
+            if pa.types.is_floating(array.type):
+                array = array.cast(pa.float64()).view(pa.uint64())
+            elif distinct.type != array.type:
+                distinct = distinct.cast(array.type)
+            if len(self.columns) == 1:
+                return compute.fill_null(
+                    compute.is_in(array, value_set=distinct), False
+                )
+            index = compute.index_in(array, value_set=distinct).cast(pa.int64())
+            if code is None:
+                code = index
+                continue
+            combined = compute.add(compute.multiply(code, len(distinct)), index)
+            code = compute.index_in(combined, value_set=self._stages[i - 1]).cast(
+                pa.int64()
+            )
+        return compute.fill_null(compute.is_in(code, value_set=self._wanted), False)
+
+
+class _TuplePlan(NamedTuple):
+    """A scan's key ranges with its tuple memberships (``_plan_tuples``).
+
+    Attributes:
+        ranges: The key ranges (empty when no row can match), or ``None`` for none.
+        handled: The single-column memberships the ranges enforce exactly.
+        checks: What remains of each tuple membership, compared after the read.
+    """
+
+    ranges: list[sp.KeyRange] | None
+    handled: set[str]
+    checks: list[_TupleCheck]
+
+
+def _tightest(
+    bounds: Sequence[tuple[Any, Any, bool]], lower: bool
+) -> tuple[Any, Any, bool] | None:
+    """Return the tightest of ``(physical, literal, inclusive)`` bounds of one side."""
+    best: tuple[Any, Any, bool] | None = None
+    for bound in bounds:
+        if best is None:
+            best = bound
+            continue
+        if bound[0] != best[0]:
+            if (bound[0] > best[0]) == lower:
+                best = bound
+        elif not bound[2]:
+            best = bound
+    return best
+
+
+def _plan_tuples(
+    tuples: Sequence[_ScanTuple],
     terms: Sequence[_ScanTerm],
     key_columns: Sequence[str],
     schema: pa.Schema,
-) -> tuple[list[sp.KeyRange], set[str], bool] | None:
-    """Plan point key ranges from a tuple membership on a leading key prefix (ITL-2242).
+) -> _TuplePlan:
+    """Plan the key ranges of a scan with tuple memberships, and what stays to compare
+    after the read (ITL-2242).
 
-    The prefix is the longest run of leading key columns, each of a verified key
-    equality type, that the tuple names or an equality fixes; at least one must be a
-    tuple column. Each tuple gives one point of the prefix (its own values, and the
-    equalities' values); a point is dropped when an equality or a membership on a
-    prefix column excludes it. The points are unique (one per distinct prefix) and
-    sorted in key order. A range on the next key column (``_next_key_bounds``) is
-    folded into each point's range.
+    Every condition is used together, whatever the order ``where()`` was given it:
+    the prefix is the longest run of leading key columns, each of a verified key
+    equality type, whose values the equalities, memberships and tuple memberships fix;
+    its points are the prefix values that satisfy all of them (each tuple membership
+    through its columns in the prefix, each membership and equality on its column, each
+    range term on its column). A key column ends the prefix when nothing fixes it, or
+    when its points would multiply past ``_MAX_KEY_POINTS`` and past every single
+    condition's own size. On the key column after the prefix (an integer, date or
+    microsecond timestamp), each point's range takes the tightest of that column's
+    range terms and of the least and greatest values the conditions allow it there.
+    With no prefix the plan is ``_scan_key_ranges``'s. Every equality and range stays
+    in the scan's filter, so the ranges only narrow what is read.
+
+    A tuple membership whose columns all lie in the prefix is enforced by the ranges.
+    Of any other, only the columns outside the prefix are compared after the read,
+    with the prefix columns beside them only where the wanted values differ between
+    two points the ranges read.
 
     Args:
-        scan_tuple: The tuple membership.
+        tuples: The scan's tuple memberships.
         terms: The scan's other terms.
         key_columns: The table's key columns in key order.
         schema: The stored schema of the snapshot.
-
-    Returns:
-        ``None`` when no point range applies; else the ranges (empty when no tuple can
-        match), the membership columns the points enforce exactly, and whether the
-        points enforce the whole tuple (every tuple column is in the prefix).
     """
-    equalities: dict[str, _ScanTerm] = {}
+    equalities: dict[str, list[_ScanTerm]] = {}
     memberships: dict[str, list[_ScanTerm]] = {}
+    compares: dict[str, list[_ScanTerm]] = {}
     for term in terms:
         if term.operator == EQUALS:
-            equalities[term.column] = term
+            equalities.setdefault(term.column, []).append(term)
         elif term.operator == "is_in":
             memberships.setdefault(term.column, []).append(term)
-    index_of = {column: i for i, column in enumerate(scan_tuple.columns)}
+        else:
+            compares.setdefault(term.column, []).append(term)
+    kinds = {name: schema.field(name).type for name in schema.names}
+    # Each tuple's rows in physical key values (None where not a key value).
+    physical_rows = [
+        [
+            tuple(
+                _physical_key_value(value, kinds[column])
+                if _is_key_equality_type(kinds[column])
+                else None
+                for column, value in zip(scan_tuple.columns, row, strict=True)
+            )
+            for row in scan_tuple.rows
+        ]
+        for scan_tuple in tuples
+    ]
+
+    def single(column: str) -> tuple[dict[Any, Any] | None, dict[Any, Any]]:
+        """The values the column's equalities and memberships allow (physical to
+        literal; ``None`` when none applies), and every literal known for it."""
+        kind = kinds[column]
+        allowed: dict[Any, Any] | None = None
+        known: dict[Any, Any] = {}
+        for term in (*equalities.get(column, ()), *memberships.get(column, ())):
+            typed = {
+                _physical_key_value(value, kind): literal
+                for value, literal in zip(term.values, term.literals, strict=True)
+            }
+            known.update(typed)
+            allowed = (
+                typed
+                if allowed is None
+                else {key: allowed[key] for key in allowed if key in typed}
+            )
+        return allowed, known
+
+    def in_range(column: str, value: Any) -> bool:
+        kind = kinds[column]
+        for term in compares.get(column, ()):
+            bound = _physical_key_value(term.values[0], kind)
+            if not {
+                "<": value < bound,
+                "<=": value <= bound,
+                ">": value > bound,
+                ">=": value >= bound,
+            }[term.operator]:
+                return False
+        return True
+
+    def options(
+        column: str, prefix: Sequence[str], allowed: dict[Any, Any] | None
+    ) -> tuple[Callable[[tuple[Any, ...]], set[Any] | None], int, dict[Any, Any]]:
+        """Return, for the key column after ``prefix``: the values a point allows
+        there (``None`` when nothing fixes it), the largest single condition's size,
+        and the literals the tuples give."""
+        known: dict[Any, Any] = {}
+        largest = 0 if allowed is None else len(allowed)
+        indexes: list[tuple[list[int], dict[tuple[Any, ...], set[Any]]]] = []
+        for scan_tuple, rows in zip(tuples, physical_rows, strict=True):
+            if column not in scan_tuple.columns:
+                continue
+            at = scan_tuple.columns.index(column)
+            if any(literals[at] is None for literals in scan_tuple.literals):
+                continue
+            shared = [c for c in prefix if c in scan_tuple.columns]
+            positions = [scan_tuple.columns.index(c) for c in shared]
+            index: dict[tuple[Any, ...], set[Any]] = {}
+            for row, literals in zip(rows, scan_tuple.literals, strict=True):
+                index.setdefault(tuple(row[p] for p in positions), set()).add(row[at])
+                known.setdefault(row[at], literals[at])
+            indexes.append(([prefix.index(c) for c in shared], index))
+            largest = max(largest, len(rows))
+        if allowed is None and not indexes:
+            return lambda point: None, largest, known
+
+        def values(point: tuple[Any, ...]) -> set[Any] | None:
+            found: set[Any] | None = None if allowed is None else set(allowed)
+            for places, index in indexes:
+                got = index.get(tuple(point[p] for p in places), set())
+                found = set(got) if found is None else found & got
+            assert found is not None
+            return {value for value in found if in_range(column, value)}
+
+        return values, largest, known
+
     prefix: list[str] = []
+    points: list[tuple[Any, ...]] = [()]
+    literal_of: list[dict[Any, Any]] = []
     for column in key_columns:
-        if not _is_key_equality_type(schema.field(column).type):
+        if not _is_key_equality_type(kinds[column]):
             break
-        if column in index_of:
-            if any(row[index_of[column]] is None for row in scan_tuple.literals):
+        allowed, known = single(column)
+        if any(literal is None for literal in known.values()):
+            break
+        values, largest, from_tuples = options(column, prefix, allowed)
+        grown: list[tuple[Any, ...]] = []
+        unfixed = False
+        for point in points:
+            got = values(point)
+            if got is None:
+                unfixed = True
                 break
-        elif column not in equalities or equalities[column].literals[0] is None:
+            grown.extend((*point, value) for value in got)
+        if unfixed or len(grown) > max(len(points), _MAX_KEY_POINTS, largest):
             break
         prefix.append(column)
-    if not any(column in index_of for column in prefix):
-        return None
-    handled: set[str] = set()
-    allowed: dict[str, dict[Any, Any]] = {}
-    for column in prefix:
-        member_sets = memberships.get(column)
-        if member_sets:
-            kind = schema.field(column).type
-            points = _intersect_point_members(member_sets, kind)
-            if points is not None:
-                allowed[column] = points
-                handled.add(column)
-    chosen: dict[tuple[Any, ...], tuple[Any, ...]] = {}
-    for row, literals in zip(scan_tuple.rows, scan_tuple.literals, strict=True):
-        physical: list[Any] = []
-        bound: list[Any] = []
-        for column in prefix:
-            kind = schema.field(column).type
-            if column in index_of:
-                value = _physical_key_value(row[index_of[column]], kind)
-                literal = literals[index_of[column]]
-                equality = equalities.get(column)
-                if equality is not None and value != _physical_key_value(
-                    equality.values[0], kind
-                ):
-                    break
-            else:
-                equality = equalities[column]
-                value = _physical_key_value(equality.values[0], kind)
-                literal = equality.literals[0]
-            if column in allowed and value not in allowed[column]:
-                break
-            physical.append(value)
-            bound.append(literal)
-        else:
-            chosen.setdefault(tuple(physical), tuple(bound))
-    lower, upper = _next_key_bounds(terms, key_columns[len(prefix) :], schema)
+        points = grown
+        literal_of.append({**from_tuples, **known})
+
+    if not prefix:
+        ranges, handled = _scan_key_ranges(terms, key_columns, schema)
+    else:
+        handled = {column for column in prefix if column in memberships}
+        ranges = _prefix_ranges(
+            points, literal_of, prefix, key_columns, kinds, single, options, compares
+        )
+    checks: list[_TupleCheck] = []
+    for scan_tuple in tuples:
+        check = _residual_check(scan_tuple, prefix, points, kinds)
+        if check is not None:
+            checks.append(check)
+    return _TuplePlan(ranges, handled, checks)
+
+
+def _prefix_ranges(
+    points: Sequence[tuple[Any, ...]],
+    literal_of: Sequence[dict[Any, Any]],
+    prefix: Sequence[str],
+    key_columns: Sequence[str],
+    kinds: Mapping[str, pa.DataType],
+    single: Callable[[str], tuple[dict[Any, Any] | None, dict[Any, Any]]],
+    options: Callable[..., Any],
+    compares: Mapping[str, Sequence[_ScanTerm]],
+) -> list[sp.KeyRange]:
+    """Return one key range per prefix point, in key order, each narrowed by the
+    tightest bounds on the next key column (``_plan_tuples``)."""
+    following = key_columns[len(prefix)] if len(key_columns) > len(prefix) else None
+    values: Callable[[tuple[Any, ...]], set[Any] | None] | None = None
+    known: dict[Any, Any] = {}
+    fixed: list[tuple[Any, Any, bool]] = []
+    above: list[tuple[Any, Any, bool]] = []
+    if following is not None and _is_key_range_type(kinds[following]):
+        allowed, known = single(following)
+        if all(literal is not None for literal in known.values()):
+            values, _, from_tuples = options(following, prefix, allowed)
+            known = {**from_tuples, **known}
+        for term in compares.get(following, ()):
+            bound = (
+                _physical_key_value(term.values[0], kinds[following]),
+                term.literals[0],
+                term.operator in ("<=", ">="),
+            )
+            (fixed if term.operator in (">", ">=") else above).append(bound)
     ranges: list[sp.KeyRange] = []
-    for point in sorted(chosen):
-        literals = chosen[point]
+    for point in sorted(points):
+        literals = tuple(literal_of[i][value] for i, value in enumerate(point))
+        lowers, uppers = list(fixed), list(above)
+        got = None if values is None else values(point)
+        if got is not None:
+            if not got:
+                continue
+            least, most = min(got), max(got)
+            lowers.append((least, known[least], True))
+            uppers.append((most, known[most], True))
+        lower = _tightest(lowers, lower=True)
+        upper = _tightest(uppers, lower=False)
+        if (
+            lower is not None
+            and upper is not None
+            and (
+                lower[0] > upper[0]
+                or (lower[0] == upper[0] and not (lower[2] and upper[2]))
+            )
+        ):
+            continue  # no row of this point can match
         start = sp.KeyBound(literals)
         end = start
         if lower is not None:
-            start = sp.KeyBound(
-                (*literals, lower.literals[0]), inclusive=lower.operator == ">="
-            )
+            start = sp.KeyBound((*literals, lower[1]), inclusive=lower[2])
         if upper is not None:
-            end = sp.KeyBound(
-                (*literals, upper.literals[0]), inclusive=upper.operator == "<="
-            )
+            end = sp.KeyBound((*literals, upper[1]), inclusive=upper[2])
         ranges.append(sp.KeyRange(start, end))
-    whole = all(column in prefix for column in scan_tuple.columns)
-    return ranges, handled, whole
+    return ranges
 
 
-def _next_key_bounds(
-    terms: Sequence[_ScanTerm], later_keys: Sequence[str], schema: pa.Schema
-) -> tuple[_ScanTerm | None, _ScanTerm | None]:
-    """Return the range on the key column right after a tuple prefix, to fold into
-    each point's key range (ITL-2242), or ``(None, None)``.
-
-    Folded only when that column holds an integer, date or microsecond timestamp
-    and its terms are exactly one lower and/or one upper bound with literals, not
-    empty. The range stays in the scan's filter too, so folding only narrows.
-    """
-    if not later_keys:
-        return None, None
-    column = later_keys[0]
-    on_column = [term for term in terms if term.column == column]
-    if (
-        not on_column
-        or not _is_key_range_type(schema.field(column).type)
-        or any(
-            term.operator not in _COMPARE or term.literals[0] is None
-            for term in on_column
-        )
-    ):
-        return None, None
-    lowers = [t for t in on_column if t.operator in (">", ">=")]
-    uppers = [t for t in on_column if t.operator in ("<", "<=")]
-    if len(lowers) > 1 or len(uppers) > 1:
-        return None, None
-    lower = lowers[0] if lowers else None
-    upper = uppers[0] if uppers else None
-    if lower is not None and upper is not None:
-        kind = schema.field(column).type
-        low = _physical_key_value(lower.values[0], kind)
-        high = _physical_key_value(upper.values[0], kind)
-        if low > high or (
-            low == high and (lower.operator == ">" or upper.operator == "<")
-        ):
-            return None, None
-    return lower, upper
-
-
-def _tuple_physical(value: object, arrow_type: pa.DataType) -> Any:
-    """Return a tuple member as ``_tuple_mask`` compares it: a float by its 64-bit
-    pattern (as SpiralDB matches it), a timestamp as its count, else the value."""
-    if pa.types.is_floating(arrow_type):
-        return (
-            pa.array([float(cast("float", value))], pa.float64())
-            .view(pa.uint64())[0]
-            .as_py()
-        )
-    if isinstance(arrow_type, pa.TimestampType):
-        return timestamp_count(cast("datetime", value), arrow_type)
-    return value
-
-
-def _tuple_column_values(array: Any) -> list[Any]:
-    """Return a column's values as ``_tuple_physical`` gives a member (nulls as ``None``)."""
-    if pa.types.is_floating(array.type):
-        return array.cast(pa.float64()).view(pa.uint64()).to_pylist()
-    if pa.types.is_timestamp(array.type):
-        return array.cast(pa.int64()).to_pylist()
-    return array.to_pylist()
-
-
-def _tuple_mask(
-    batch: pa.RecordBatch, columns: Sequence[str], wanted: frozenset[tuple[Any, ...]]
-) -> pa.BooleanArray:
-    """Return where the batch's ``columns`` together are one of ``wanted``; a null in
-    any of them is no match."""
-    values = [_tuple_column_values(batch.column(column)) for column in columns]
-    return pa.array(
-        [row in wanted for row in zip(*values, strict=True)], type=pa.bool_()
-    )
+def _residual_check(
+    scan_tuple: _ScanTuple,
+    prefix: Sequence[str],
+    points: Sequence[tuple[Any, ...]],
+    kinds: Mapping[str, pa.DataType],
+) -> _TupleCheck | None:
+    """Return what of a tuple membership is compared after the read, or ``None`` when
+    the prefix's ranges enforce all of it (``_plan_tuples``)."""
+    enforced = [c for c in scan_tuple.columns if c in prefix]
+    rest = [c for c in scan_tuple.columns if c not in prefix]
+    if not rest:
+        return None
+    at = {c: scan_tuple.columns.index(c) for c in scan_tuple.columns}
+    read = {
+        tuple(point[prefix.index(c)] for c in enforced) for point in points
+    }  # the enforced values the ranges read
+    groups: dict[tuple[Any, ...], set[tuple[object, ...]]] = {}
+    for row in scan_tuple.rows:
+        key = tuple(_physical_key_value(row[at[c]], kinds[c]) for c in enforced)
+        if key in read:
+            groups.setdefault(key, set()).add(tuple(row[at[c]] for c in rest))
+    if not groups:
+        rows: list[tuple[object, ...]] = [
+            tuple(row[at[c]] for c in rest) for row in scan_tuple.rows
+        ]
+        columns = rest
+    elif len({frozenset(rows) for rows in groups.values()}) == 1:
+        # Every point read wants the same rest: the prefix need not be compared.
+        rows = list(next(iter(groups.values())))
+        columns = rest
+    else:
+        columns = [*enforced, *rest]
+        rows = [
+            tuple(row[at[c]] for c in columns)
+            for row in scan_tuple.rows
+            if tuple(_physical_key_value(row[at[c]], kinds[c]) for c in enforced)
+            in read
+        ]
+    values = [
+        _membership_values(tuple(row[i] for row in rows), kinds[column])
+        for i, column in enumerate(columns)
+    ]
+    return _TupleCheck(columns, values)
 
 
 class _KeyRangePlan(NamedTuple):
@@ -1722,17 +1924,15 @@ class SpiralDBTable:
         terms = _scan_terms(where, reading.found)
         tuples = _scan_tuples(where, reading.found)
         key_columns = self.key_columns
-        key_ranges, handled = _scan_key_ranges(terms, key_columns, reading.found)
-        # A tuple membership on a leading key prefix gives one point range per tuple
-        # (ITL-2242); its points also enforce the memberships of the prefix columns.
-        for index, scan_tuple in enumerate(tuples):
-            planned = _tuple_key_ranges(scan_tuple, terms, key_columns, reading.found)
-            if planned is None:
-                continue
-            key_ranges, handled, whole = planned
-            if whole:
-                tuples = tuples[:index] + tuples[index + 1 :]
-            break
+        # With tuple memberships every condition plans the key ranges together
+        # (ITL-2242); the ranges also enforce the memberships of the prefix columns.
+        checks: list[_TupleCheck] = []
+        if tuples:
+            key_ranges, handled, checks = _plan_tuples(
+                tuples, terms, key_columns, reading.found
+            )
+        else:
+            key_ranges, handled = _scan_key_ranges(terms, key_columns, reading.found)
         if key_ranges == []:
             return
         terms = [
@@ -1794,21 +1994,6 @@ class SpiralDBTable:
         # set's size (ITL-2242): the key prefix's point ranges already narrow the
         # scan, and an OR of one AND of equalities per tuple measured slower than
         # this comparison on a keyed table.
-        local_tuples: list[tuple[tuple[str, ...], frozenset[tuple[Any, ...]]]] = []
-        for scan_tuple in tuples:
-            types = [reading.found.field(c).type for c in scan_tuple.columns]
-            local_tuples.append(
-                (
-                    scan_tuple.columns,
-                    frozenset(
-                        tuple(
-                            _tuple_physical(value, kind)
-                            for value, kind in zip(row, types, strict=True)
-                        )
-                        for row in scan_tuple.rows
-                    ),
-                )
-            )
         # The bounds only narrow the candidate scan. Skip them if the required
         # comparisons already use the budget, and still check every membership locally.
         for column, (low, high) in fallback_bounds.items():
@@ -1818,7 +2003,7 @@ class SpiralDBTable:
             predicates.extend((sp.gte(field, low[1]), sp.lte(field, high[1])))
             pushed_comparisons += 2
         predicate = _balanced_predicate(predicates, sp.and_)
-        has_local = bool(local or local_memberships or local_tuples)
+        has_local = bool(local or local_memberships or checks)
         wanted: list[str] | None = None
         scanned: list[str] | None = None
         if columns is not None:
@@ -1826,7 +2011,7 @@ class SpiralDBTable:
             needed = (
                 keep
                 | {term.column for term in terms}
-                | {column for t in tuples for column in t.columns}
+                | {column for check in checks for column in check.columns}
             )
             wanted = [name for name in reading.found.names if name in keep]
             scanned = [name for name in reading.found.names if name in needed]
@@ -1851,7 +2036,7 @@ class SpiralDBTable:
                     batch,
                     memberships=local_memberships,
                     equalities=local,
-                    tuples=local_tuples,
+                    tuples=checks,
                     limit=left if has_local else None,
                 )
                 if has_local and left is not None:
@@ -1975,7 +2160,7 @@ class _Reading:
         *,
         memberships: Sequence[tuple[str, pa.Array[Any]]] = (),
         equalities: Sequence[tuple[str, object]] = (),
-        tuples: Sequence[tuple[Sequence[str], frozenset[tuple[Any, ...]]]] = (),
+        tuples: Sequence[_TupleCheck] = (),
         limit: int | None = None,
     ) -> pa.RecordBatch:
         """Check layout, filter and limit the batch, then validate the returned rows.
@@ -1984,8 +2169,7 @@ class _Reading:
             batch: A batch as returned by the SDK.
             memberships: Local membership conditions and their Arrow value sets.
             equalities: Local equality conditions and their literals.
-            tuples: Local tuple memberships (ITL-2242): the columns and the wanted
-                tuples, as ``_tuple_physical`` gives them.
+            tuples: What remains of the tuple memberships (ITL-2242).
             limit: The remaining number of matching rows to return.
 
         Raises:
@@ -2007,8 +2191,8 @@ class _Reading:
             batch = batch.filter(_membership_mask(batch.column(column), values))
         for column, value in equalities:
             batch = batch.filter(_equals(batch.column(column), value))
-        for tuple_columns, wanted in tuples:
-            batch = batch.filter(_tuple_mask(batch, tuple_columns, wanted))
+        for check in tuples:
+            batch = batch.filter(check.mask(batch))
         if limit is not None:
             batch = batch.slice(0, limit)
         with _about_table(self._table):

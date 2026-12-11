@@ -10,10 +10,11 @@ the disk-backed pyspiral fake, on synthetic data.
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import json
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pyarrow as pa
 import pytest
@@ -604,3 +605,123 @@ class TestSaved:
         assert isinstance(loaded_source, SpiralDBTableSource)
         assert loaded_source.condition == restricted.condition
         assert loaded.run(load_only=True).conditions == summary.conditions
+
+
+# -----------------------------------------------------------------------------
+# Codex review of 476758d (ITL-2242): physical residual matching, the plan
+# -----------------------------------------------------------------------------
+
+_MIDNIGHT = dt.date(1970, 1, 1)
+
+
+def _write(
+    project: Any, name: str, rows: pa.Table, keys: list[str]
+) -> SpiralDBTableSource:
+    key_schema = pa.schema([rows.schema.field(key) for key in keys])
+    project.create_table(f"default.{name}", key_schema=key_schema).write(rows)
+    return SpiralDBTableSource(_PROJECT, name)
+
+
+def _epoch(zone: str | None) -> dt.datetime:
+    return dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc if zone else None)
+
+
+# Each case: the stored type, the stored counts (the wanted value's first; the others
+# on the same day or out of Python's range), the wanted value.
+_TEMPORAL = [
+    pytest.param(pa.date64(), [0, 3_600_000, 1], _MIDNIGHT, id="date64"),
+    pytest.param(
+        pa.date32(), [0, 2_147_483_647, -2_147_483_648], _MIDNIGHT, id="date32"
+    ),
+    *(
+        pytest.param(
+            pa.timestamp(unit, tz="UTC") if zone else pa.timestamp(unit),
+            [0, 1, 2**62],
+            _epoch(zone),
+            id=f"timestamp-{unit}-{zone or 'naive'}",
+        )
+        for unit in ("s", "ms", "us", "ns")
+        for zone in (None, "UTC")
+    ),
+]
+
+
+def _temporal_source(project: Any, arrow_type: pa.DataType, counts: list[int]):
+    storage = pa.int32() if arrow_type == pa.date32() else pa.int64()
+    rows = pa.table(
+        {
+            "k": pa.array([1, 2, 3], pa.int64()),
+            "tag": ["z", "z", "z"],
+            "when": pa.array(counts, storage).view(arrow_type),
+            "payload": pa.array([10, 20, 30], pa.int64()),
+        }
+    )
+    return _write(project, "temporal", rows, ["k"])
+
+
+def _payloads(source: SpiralDBTableSource) -> list[int]:
+    return sorted(int(cast("int", v)) for v in source.as_table()["payload"].to_pylist())
+
+
+def _async_payloads(source: SpiralDBTableSource) -> list[int]:
+    async def collect() -> list[int]:
+        return [
+            int(cast("int", data.as_dict()["payload"]))
+            async for _, data in source.async_iter_data()
+        ]
+
+    return sorted(asyncio.run(collect()))
+
+
+class TestPhysicalResidual:
+    """The rest of a tuple is matched on the stored values, as SpiralDB matches them:
+    two counts of one day never compare equal, and a value outside Python's range is
+    compared, never converted (Codex P1 items 1 and 2)."""
+
+    @pytest.mark.parametrize(("arrow_type", "counts", "wanted"), _TEMPORAL)
+    def test_a_non_prefix_temporal_tuple_column_matches_by_its_count(
+        self, project, arrow_type, counts, wanted
+    ):
+        source = _temporal_source(project, arrow_type, counts)
+        whole = cols("tag", "when").is_in([("z", wanted)])
+        short = cols("tag", "payload").is_in([("z", 10), ("z", 20), ("z", 30)])
+
+        singles = source.where(col("tag").is_in(["z"]), col("when").is_in([wanted]))
+        assert _payloads(singles) == [10]
+        for restricted in (
+            source.where(whole),
+            source.where(whole).where(short),
+            source.where(short).where(whole),
+            source.where(short, whole),
+        ):
+            assert _payloads(restricted) == [10]
+            assert _async_payloads(restricted) == [10]
+            loaded = SpiralDBTableSource.from_config(
+                json.loads(json.dumps(restricted.to_config()))
+            )
+            assert _payloads(loaded) == [10]
+
+    def test_date64_on_a_key_prefix_and_in_a_residual_agree(self, project):
+        """The order of ``where()`` once moved the date from the residual check to
+        the key range, and the rows changed with it."""
+        rows = pa.table(
+            {
+                "a": ["X", "X"],
+                "day": pa.array([0, 3_600_000], pa.int64()).view(pa.date64()),
+                "tag": ["z", "z"],
+                "id": pa.array([1, 2], pa.int64()),
+                "payload": pa.array([10, 20], pa.int64()),
+            }
+        )
+        source = _write(project, "days", rows, ["a", "day", "tag", "id"])
+        short = cols("a", "payload").is_in([("X", 10), ("X", 20)])
+        whole = cols("a", "day", "tag").is_in([("X", _MIDNIGHT, "z")])
+
+        first = source.where(short).where(whole)
+        for restricted in (first, source.where(whole).where(short)):
+            assert _payloads(restricted) == [10]
+            assert _async_payloads(restricted) == [10]
+        loaded = SpiralDBTableSource.from_config(
+            json.loads(json.dumps(first.to_config()))
+        )
+        assert _payloads(loaded) == [10]

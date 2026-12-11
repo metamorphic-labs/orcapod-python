@@ -137,6 +137,9 @@ class ScanRecord:
     closed: bool = False
     key_ranges: Sequence[FakeKeyRange] | None = None
     rows_read: int = 0
+    # The rows the key ranges alone select, before the filter (the whole snapshot
+    # without ranges): what pruning by key saves, whatever the filter (ITL-2242).
+    range_rows: int = 0
 
     @property
     def kwargs(self) -> dict[str, Any]:
@@ -1082,6 +1085,11 @@ class FakeKeyedTable:
         """Plan a scan (``rows``, ``literal``, ``float-eq``, ``float-order``,
         ``key-range``)."""
         rows = self._store.read(self.resource_id, self._version)
+        range_rows = (
+            rows.num_rows
+            if key_ranges is None
+            else _replay_key_ranges(rows, self.key_columns, key_ranges).num_rows
+        )
         if filter is not None:
             rows = rows.filter(_predicate_mask(rows, filter))
         if key_ranges is not None:
@@ -1097,6 +1105,7 @@ class FakeKeyedTable:
             filter,
             limit,
             key_ranges=key_ranges,
+            range_rows=range_rows,
         )
         size = (
             scan_batch_rows if batch_rows is None else min(batch_rows, scan_batch_rows)
