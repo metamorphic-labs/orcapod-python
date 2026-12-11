@@ -42,9 +42,21 @@ def result_cache_owners(*roots: object) -> list[object]:
         visited.add(id(pod))
         found.append(pod)
         pods.append(getattr(pod, "_function_pod", None))  # a wrapping pod's inner pod
-        function = getattr(pod, "data_function", None)
-        while function is not None and id(function) not in visited:
-            visited.add(id(function))
-            found.append(function)
-            function = getattr(function, "_data_function", None)  # a wrapper's inner
+        found.extend(_function_chain(getattr(pod, "data_function", None), visited))
+    return found
+
+
+def _function_chain(function: object, visited: set[int]) -> list[object]:
+    """A data function and every function it wraps or delegates to, each once."""
+    found: list[object] = []
+    functions = [function]
+    while functions:
+        function = functions.pop(0)
+        if function is None or id(function) in visited:
+            continue
+        visited.add(id(function))
+        found.append(function)
+        # A wrapper's inner function, and the function bound to a proxy (ITL-2184).
+        functions.append(getattr(function, "_data_function", None))
+        functions.append(getattr(function, "_bound_function", None))
     return found

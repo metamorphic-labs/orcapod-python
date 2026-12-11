@@ -71,7 +71,7 @@ from orcapod.side_effects import (
     sink_pod,
 )
 from orcapod.sources import ArrowTableSource
-from orcapod.types import CacheMode, ColumnConfig, ContentHash, NodeConfig
+from orcapod.types import CacheMode, ColumnConfig, ContentHash
 from tests.test_databases import fake_spiral_sdk as fake
 
 pytestmark = [
@@ -1637,15 +1637,14 @@ def test_an_ephemeral_result_database_on_a_database_is_scoped(
     """A job's ephemeral result database (``set_ephemeral_database``) on a writable SpiralDB database is
     written under the run's scope: the run succeeds, its results are stored there, and
     the scope is closed."""
-    from orcapod.types import NodeConfig
-
     database = InMemoryArrowDatabase() if job_database == "in-memory" else _database()
     ephemeral = _database("e")
     job = PipelineJob(name=JOB, database=database)
     with job:
-        combine.pod(_cached(InMemoryArrowDatabase(), _rows()), label="combine")
+        combine.pod(
+            _cached(InMemoryArrowDatabase(), _rows()), label="combine", ephemeral=True
+        )
     job.set_ephemeral_database(ephemeral)
-    job.nodes["combine"].node_config = NodeConfig(is_result_ephemeral=True)
     assert job.run().ok
     fresh = _database("e")
     paths = fresh.list_table_paths()
@@ -1921,9 +1920,8 @@ def test_a_node_run_over_an_ephemeral_spiral_result_store_appends_once(
         job = PipelineJob(name=JOB, database=InMemoryArrowDatabase())
         with job:
             source = _cached(InMemoryArrowDatabase(), _rows(), order=order)
-            combine.pod(source, label="combine")
+            combine.pod(source, label="combine", ephemeral=True)
         job.set_ephemeral_database(ephemeral)
-        job.nodes["combine"].node_config = NodeConfig(is_result_ephemeral=True)
         with monkeypatch.context() as patch:
             appended = _result_appends(patch)
             _ = job.nodes["combine"].run()
@@ -1956,8 +1954,7 @@ def test_a_standalone_ephemeral_node_commits_results_one_at_a_time(
         if order == "data-tags"
         else plain_pod
     )
-    node = FunctionJobNode(pod, source, ephemeral_database=database)
-    node.node_config = NodeConfig(is_result_ephemeral=True)
+    node = FunctionJobNode(pod, source, ephemeral_database=database, ephemeral=True)
     appended = _result_appends(monkeypatch)
 
     _ = node.run()

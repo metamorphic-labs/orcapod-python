@@ -67,7 +67,6 @@ __all__ = [
     "Explanation",
     "FunctionRun",
     "Highlight",
-    "NodeConfig",
     "OrchestratorType",
     "PathLike",
     "PathSet",
@@ -426,49 +425,6 @@ class PodConfig:
     """
 
     max_concurrency: int | None | Literal["inherit"] = "inherit"
-
-
-@dataclass(frozen=True, slots=True)
-class NodeConfig:
-    """Per-node pipeline execution configuration.
-
-    Attributes:
-        is_result_ephemeral: ``None`` inherits the default (``False``).
-            ``True`` writes new computation results to the pipeline-scoped
-            ephemeral database instead of the persistent result database.
-            Persistent cache hits are still served when available. Raises
-            ``RuntimeError`` at execution time if ``True`` but no ephemeral
-            database has been injected via ``set_ephemeral_database()``.
-    """
-
-    is_result_ephemeral: bool | None = None
-
-    def merge(self, other: "NodeConfig") -> "NodeConfig":
-        """Return a new ``NodeConfig`` with ``other``'s non-``None`` fields overriding self.
-
-        ``None`` fields in ``other`` are treated as "not set" and leave
-        self's value unchanged.
-
-        Args:
-            other: The ``NodeConfig`` whose non-``None`` fields take precedence.
-
-        Returns:
-            A new immutable ``NodeConfig``.
-
-        Example:
-            NodeConfig(is_result_ephemeral=True).merge(NodeConfig())
-            # → NodeConfig(is_result_ephemeral=True)
-
-            NodeConfig(is_result_ephemeral=True).merge(NodeConfig(is_result_ephemeral=False))
-            # → NodeConfig(is_result_ephemeral=False)
-        """
-        return NodeConfig(
-            is_result_ephemeral=(
-                other.is_result_ephemeral
-                if other.is_result_ephemeral is not None
-                else self.is_result_ephemeral
-            ),
-        )
 
 
 def resolve_concurrency(

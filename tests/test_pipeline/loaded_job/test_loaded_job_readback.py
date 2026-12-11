@@ -32,7 +32,6 @@ from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.errors import OrcapodDatabaseContentWarning
 from orcapod.pipeline.serialization import LoadStatus
 from orcapod.sources import DictSource
-from orcapod.types import NodeConfig
 
 SAVE_SCRIPT = pathlib.Path(__file__).with_name("save_job_script.py")
 FUNCTION_NODES = ("dbl", "inc", "half", "sq")
@@ -514,13 +513,11 @@ def test_loaded_node_with_ephemeral_results_does_not_crash(
 
     def record() -> None:
         """Record the pipeline under test."""
-        _ = double.pod(_dict_source(), label="dbl")
+        _ = double.pod(_dict_source(), label="dbl", ephemeral=True)
 
     def make_ephemeral(job: PipelineJob) -> None:
         """Keep the node's results in an in-memory ephemeral database."""
-        node = job.nodes["dbl"]
-        node.node_config = NodeConfig(is_result_ephemeral=True)
-        node.set_ephemeral_database(InMemoryArrowDatabase())
+        job.set_ephemeral_database(InMemoryArrowDatabase())
 
     path = _save_small_job(tmp_path, record, configure=make_ephemeral)
     loaded = PipelineJob.load(path)
@@ -1383,20 +1380,25 @@ def test_latest_readable_result_wins_across_both_stores(
     source = _dict_source()
     pod = function_pod(output_keys="value")(timestamp).pod
     assert isinstance(pod, FunctionPodProtocol)
-    node = FunctionJobNode(
-        pod,
-        source,
-        pipeline_database=InMemoryArrowDatabase(),
-        result_database=InMemoryArrowDatabase(),
-    )
-    node.set_ephemeral_database(InMemoryArrowDatabase())
+    # One node per mode over the same three databases: the flag is fixed when a
+    # node is made (ITL-2184).
+    pipeline, results, ephemeral_results = (InMemoryArrowDatabase() for _ in range(3))
     tag, data = next(source.iter_data())
     expected = None
+    node = None
     for ephemeral in ephemeral_modes:
-        node.node_config = NodeConfig(is_result_ephemeral=ephemeral)
+        node = FunctionJobNode(
+            pod,
+            source,
+            pipeline_database=pipeline,
+            result_database=results,
+            ephemeral_database=ephemeral_results,
+            ephemeral=ephemeral,
+        )
         _, result = node.execute_data(tag, data)
         assert result is not None
         expected = result["value"]
+    assert node is not None
     node.clear_cache()
     # A cleared node is empty until it runs (ITL-1095); the readback of the entry, the
     # lookup a run makes, picks the newest recomputation from whichever database holds it.

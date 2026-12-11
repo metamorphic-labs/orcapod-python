@@ -35,7 +35,7 @@ from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.side_effects import SideEffectPod, SideEffectPodConfig
 from orcapod.sources import ArrowTableSource
-from orcapod.types import CacheMode, NodeConfig
+from orcapod.types import CacheMode
 
 from .test_mixed_function_commits import CommitConnector, ProtocolDatabase
 
@@ -383,17 +383,21 @@ async def test_persistent_cache_hits_leave_the_unused_ephemeral_store_alone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A persistent hit leaves even another pending table in the ephemeral store alone."""
-    job = PipelineJob(name="job", database=InMemoryArrowDatabase())
+    database = InMemoryArrowDatabase()
+    job = PipelineJob(name="job", database=database)
     with job:
         total.pod(source, label="sum")
     await _run(job, runner)
-    node = job.nodes["sum"]
-    node.clear_cache()
 
+    # The same step, ephemeral, over the same database: every result is a
+    # persistent hit.
+    job = PipelineJob(name="job", database=database)
+    with job:
+        total.pod(source, label="sum", ephemeral=True)
+    node = job.nodes["sum"]
     ephemeral = DeltaTableDatabase(tmp_path)
     ephemeral.add_record(("pending",), b"pending", pa.table({"value": [3]}))
     job.set_ephemeral_database(ephemeral)
-    job.apply_node_config(NodeConfig(is_result_ephemeral=True))
 
     def fail() -> None:
         raise OSError("the unused store cannot commit")

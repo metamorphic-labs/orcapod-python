@@ -166,7 +166,8 @@
           "ctx_arg_name": null
         },
         "table_scope": "pipeline_hash",
-        "fall_through_tags": []
+        "fall_through_tags": [],
+        "ephemeral": false
       },
       "semantic_v1:ed95f485c964d7d06671c14d6a0741ef9108338e5276873a830a83bc2fde0fee": {
         "node_type": "function",
@@ -229,7 +230,8 @@
           "ctx_arg_name": null
         },
         "table_scope": "pipeline_hash",
-        "fall_through_tags": []
+        "fall_through_tags": [],
+        "ephemeral": false
       }
     },
     "edges": [

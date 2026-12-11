@@ -49,7 +49,6 @@ from orcapod.system_constants import (
     RESULT_DB_SCHEMA_VERSION,
     constants,
 )
-from orcapod.types import NodeConfig
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "scripts" / "data_function_types.py"
@@ -355,10 +354,9 @@ def test_a_job_joins_legacy_ephemeral_results_with_current_results(
                     record_id_columns=["k", "j"],
                 ),
                 label="fn",
+                ephemeral=write_ephemeral,
             )
         job.set_ephemeral_database(ephemeral)
-        if write_ephemeral:
-            job.apply_node_config(NodeConfig(is_result_ephemeral=True))
         assert job.run(orchestrator=orchestrator()).ok
         return job
 

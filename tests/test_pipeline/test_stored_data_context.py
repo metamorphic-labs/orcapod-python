@@ -51,7 +51,7 @@ from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.side_effects import SideEffectPod, sink_pod
 from orcapod.sources import ArrowTableSource, DictSource
 from orcapod.core.streams import ViewStatus
-from orcapod.types import CacheMode, NodeConfig
+from orcapod.types import CacheMode
 
 Orchestrator = SyncPipelineOrchestrator | AsyncPipelineOrchestrator
 Store = InMemoryArrowDatabase | DeltaTableDatabase
@@ -718,10 +718,8 @@ class TestOldLayout:
         longer exist.
         """
         import orcapod.errors
-        from orcapod.types import NodeConfig
 
         assert not hasattr(orcapod.errors, "SchemaVersionError")
-        assert "ignore_schema" not in NodeConfig.__dataclass_fields__
         with pytest.raises(ModuleNotFoundError):
             __import__("orcapod.migrations")
 
@@ -1185,8 +1183,10 @@ class TestSideEffectFunctionNodes:
             # The node checks its (clean) stores when it first reads them.
             assert job.nodes["notify"].get_all_records() is None
 
+        # A function that takes the invocation context cannot be ephemeral
+        # (ITL-2184), but the job gives every function node its ephemeral database,
+        # and the node checks it before any delivery.
         job.set_ephemeral_database(ephemeral)
-        job.apply_node_config(NodeConfig(is_result_ephemeral=True))
         with pytest.raises(SideEffectLogDataContextError) as info:
             _ = job.run()
 

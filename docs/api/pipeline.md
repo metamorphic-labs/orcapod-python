@@ -7,7 +7,10 @@ code. See site/README.md.
 -->
 
 Top-level objects for composing and executing Orcapod data pipelines. `Pipeline` is a pure
-blueprint; `PipelineJob` binds a pipeline to sources and a database and runs it.
+blueprint; `PipelineJob` binds a pipeline to sources and a database and runs it. A step
+recorded with `ephemeral=True` keeps its results in the job's ephemeral database for the
+session (`PipelineJob.ephemeral_database`, `PipelineJob.set_ephemeral_database`); see
+[Ephemeral Results](../concepts/ephemeral-results.md).
 
 ::: orcapod.pipeline.Pipeline
 

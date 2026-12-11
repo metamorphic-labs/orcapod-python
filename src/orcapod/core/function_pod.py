@@ -132,6 +132,74 @@ _dispatched_row_override: ContextVar[_FunctionPodBase | None] = ContextVar(
 )
 
 
+def require_ephemeral_allowed(
+    pod: object, ctx_arg_name: str | None, ephemeral: bool
+) -> None:
+    """Refuse an ephemeral step that something would keep beyond the session.
+
+    Two kinds of function pod cannot be ephemeral (ITL-2184):
+
+    - one whose function takes the invocation context: its stored results key the
+      actions it delivered, so held for one session only, a later session would
+      deliver them again;
+    - one that declares its own result database (``@function_pod(result_database=...)``
+      or ``pod_cache_database=...``): that database would store the step's results,
+      while ephemeral means nothing of them persists (developer decision
+      ITL-2184-FUNCTION-DB, December 10, 2026).
+
+    Args:
+        pod: The function pod of the step.
+        ctx_arg_name: The pod's invocation-context parameter, or ``None``.
+        ephemeral: The step's ``ephemeral`` flag.
+
+    Raises:
+        ValueError: If *ephemeral* is true and the pod is of either kind.
+    """
+    if not ephemeral:
+        return
+    if ctx_arg_name is not None:
+        raise ValueError(
+            f"A function pod that takes the invocation context ({ctx_arg_name!r}) "
+            "cannot be ephemeral: its stored results record the actions it "
+            "delivered, which a later session would deliver again."
+        )
+    if any(database is not None for database in result_databases_of_pods(pod)):
+        raise ValueError(
+            "A function pod that declares its own result database (result_database= "
+            "or pod_cache_database=) cannot be ephemeral: ephemeral means nothing of "
+            "the step's results persists, and that database would store them. Drop "
+            "ephemeral=True, or build the function pod without its result database."
+        )
+
+
+def require_ephemeral_recorded(
+    tracker_manager: TrackerManagerProtocol, ephemeral: bool
+) -> None:
+    """Refuse ``ephemeral=True`` on a step no job or pipeline records (ITL-2184).
+
+    A pod applied to a stream directly keeps nothing, so the flag would mean
+    nothing: it is refused rather than ignored.
+
+    Args:
+        tracker_manager: The pod's tracker manager.
+        ephemeral: The step's ``ephemeral`` flag.
+
+    Raises:
+        ValueError: If *ephemeral* is true and no active tracker records pipeline
+            steps (no job or pipeline is recording).
+    """
+    if ephemeral and not any(
+        tracker.records_pipeline_steps()
+        for tracker in tracker_manager.get_active_trackers()
+    ):
+        raise ValueError(
+            "ephemeral=True applies to a step recorded in a job or pipeline (inside "
+            "'with job:' or 'with pipeline:'). A pod applied to a stream directly, "
+            "or seen only by a tracker that records no pipeline steps, keeps "
+            "nothing, so there is nothing to make ephemeral."
+        )
+
+
 class _FunctionPodBase(TraceableBase):
     """Base pod that applies a data function to each input data."""
 
@@ -948,7 +1016,10 @@ class _FunctionPodBase(TraceableBase):
 
     @abstractmethod
     def process(
-        self, *streams: StreamProtocol, label: str | None = None
+        self,
+        *streams: StreamProtocol,
+        label: str | None = None,
+        ephemeral: bool = False,
     ) -> StreamProtocol:
         """Invoke the data processor on the input stream(s).
 
@@ -957,6 +1028,9 @@ class _FunctionPodBase(TraceableBase):
         Args:
             *streams: Input streams to process.
             label: Optional label for tracking.
+            ephemeral: Hold the step's new results for the session only, in the
+                job's ephemeral database (ITL-2184). Only for a step recorded in a
+                job or pipeline; part of no identity.
 
         Returns:
             The resulting output stream.
@@ -968,6 +1042,7 @@ class _FunctionPodBase(TraceableBase):
         *streams: StreamProtocol,
         label: str | None = None,
         strict_columns: bool = False,
+        ephemeral: bool = False,
     ) -> StreamProtocol:
         """Apply the pod, dropping the data columns its function does not take.
 
@@ -985,21 +1060,29 @@ class _FunctionPodBase(TraceableBase):
             label: Optional label for tracking.
             strict_columns: If ``True``, an extra data column is an error, as in
                 ``process``. It decides only that; it is part of no identity.
+            ephemeral: Hold the step's new results for the session only, in the
+                job's ephemeral database, instead of storing them (ITL-2184). Only
+                for a step recorded in a job or pipeline; part of no identity.
 
         Returns:
             The resulting output stream.
 
         Raises:
             ValueError: If a parameter without a default has no column, a column's
-                type is incompatible with its parameter, or (``strict_columns=True``) the
-                input carries a data column that is not a parameter.
+                type is incompatible with its parameter, (``strict_columns=True``) the
+                input carries a data column that is not a parameter, or
+                ``ephemeral=True`` is given outside a recording job or pipeline or
+                for a function that takes the invocation context.
         """
+        # Checked before an automatic select is recorded (ITL-2184).
+        require_ephemeral_recorded(self.tracker_manager, ephemeral)
+        require_ephemeral_allowed(self, self.ctx_arg_name, ephemeral)
         logger.debug("Invoking pod %s on streams through __call__: %s", self, streams)
         # A function that accepts arbitrary keywords takes every column, so
         # nothing is unused and no select is added (developer, November 12, 2026,
         # ITL-807). No data function kind accepts them today.
         if strict_columns or self.data_function.accepts_arbitrary_keywords:
-            return self.process(*streams, label=label)
+            return self.process(*streams, label=label, ephemeral=ephemeral)
 
         input_stream = self.handle_input_streams(*streams)
         _, data_schema = input_stream.output_schema()
@@ -1058,9 +1141,9 @@ class _FunctionPodBase(TraceableBase):
                     ) from exc
         if fall_through_pod is not None and data_tags:
             return FallThroughPod(fall_through_pod, data_tags).process(
-                input_stream, label=label
+                input_stream, label=label, ephemeral=ephemeral
             )
-        return self.process(input_stream, label=label)
+        return self.process(input_stream, label=label, ephemeral=ephemeral)
 
     def argument_symmetry(self, streams: Collection[StreamProtocol]) -> ArgumentGroup:
         return self.multi_stream_handler().argument_symmetry(streams)
@@ -1160,17 +1243,28 @@ class FunctionPod(_FunctionPodBase):
         return self._pod_config
 
     def process(
-        self, *streams: StreamProtocol, label: str | None = None
+        self,
+        *streams: StreamProtocol,
+        label: str | None = None,
+        ephemeral: bool = False,
     ) -> FunctionPodStream:
         """Invoke the data processor on the input stream(s).
 
         Args:
             *streams: Input streams to process.
             label: Optional label for tracking.
+            ephemeral: Hold the step's new results for the session only (ITL-2184);
+                see ``__call__``.
 
         Returns:
             A ``FunctionPodStream`` wrapping the computation.
+
+        Raises:
+            ValueError: If ``ephemeral=True`` is given outside a recording job or
+                pipeline, or for a function that takes the invocation context.
         """
+        require_ephemeral_recorded(self.tracker_manager, ephemeral)
+        require_ephemeral_allowed(self, self.ctx_arg_name, ephemeral)
         if self._ctx_arg_name is not None:
             note_provisional_use(CONTEXT_FUNCTION_POD)
         logger.debug("Invoking kernel %s on streams: %s", self, streams)
@@ -1180,7 +1274,7 @@ class FunctionPod(_FunctionPodBase):
         # perform input stream schema validation
         self._validate_input(*input_stream.output_schema())
         self.tracker_manager.record_function_pod_invocation(
-            self, input_stream, label=label
+            self, input_stream, label=label, ephemeral=ephemeral
         )
         output_stream = FunctionPodStream(
             function_pod=self,
@@ -1194,6 +1288,7 @@ class FunctionPod(_FunctionPodBase):
         *streams: StreamProtocol,
         label: str | None = None,
         strict_columns: bool = False,
+        ephemeral: bool = False,
     ) -> FunctionPodStream:
         """Apply the pod, dropping the data columns its function does not take.
 
@@ -1204,13 +1299,19 @@ class FunctionPod(_FunctionPodBase):
             *streams: Input streams to process.
             label: Optional label for tracking.
             strict_columns: If ``True``, an extra data column is an error, as in ``process``.
+            ephemeral: Hold the step's new results for the session only (ITL-2184).
 
         Returns:
             A ``FunctionPodStream`` wrapping the computation.
         """
         return cast(
             FunctionPodStream,
-            super().__call__(*streams, label=label, strict_columns=strict_columns),
+            super().__call__(
+                *streams,
+                label=label,
+                strict_columns=strict_columns,
+                ephemeral=ephemeral,
+            ),
         )
 
     def to_config(self) -> dict[str, Any]:
@@ -2289,9 +2390,12 @@ class WrappedFunctionPod(_FunctionPodBase):
 
     # TODO: reconsider whether to return FunctionPodStream here in the signature
     def process(
-        self, *streams: StreamProtocol, label: str | None = None
+        self,
+        *streams: StreamProtocol,
+        label: str | None = None,
+        ephemeral: bool = False,
     ) -> StreamProtocol:
-        return self._function_pod.process(*streams, label=label)
+        return self._function_pod.process(*streams, label=label, ephemeral=ephemeral)
 
 
 class FallThroughPod(WrappedFunctionPod):
@@ -2502,14 +2606,19 @@ class FallThroughPod(WrappedFunctionPod):
         )
 
     def process(
-        self, *streams: StreamProtocol, label: str | None = None
+        self,
+        *streams: StreamProtocol,
+        label: str | None = None,
+        ephemeral: bool = False,
     ) -> FunctionPodStream:
+        require_ephemeral_recorded(self.tracker_manager, ephemeral)
+        require_ephemeral_allowed(self, self.ctx_arg_name, ephemeral)
         input_stream = self.handle_input_streams(*streams)
         tag_keys, _ = input_stream.keys()
         self._validate_input_schema(input_stream.output_schema()[1])
         self._validate_output_keys(tag_keys)
         self.tracker_manager.record_function_pod_invocation(
-            self, input_stream, label=label
+            self, input_stream, label=label, ephemeral=ephemeral
         )
         return FunctionPodStream(
             function_pod=self, input_stream=input_stream, label=label
