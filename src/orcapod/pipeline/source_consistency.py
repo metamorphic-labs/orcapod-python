@@ -166,6 +166,44 @@ def _saved_dependency(
     return matching[0] if matching else None
 
 
+def owning_job(stream: object) -> PipelineJob | None:
+    """The job that owns a job node or source slot, or ``None``.
+
+    A slot names the job it is bound in (a slot a completed compile or template
+    import released belongs to no job), a run-holding node the job it was
+    compiled or loaded in; any other stream belongs to no job.
+    """
+    from orcapod.core.nodes.source_node import SourceJobNode
+    from orcapod.core.nodes.staleness import RunHoldingNode
+
+    if isinstance(stream, SourceJobNode):
+        return stream._get_binding_owner()  # pyright: ignore[reportPrivateUsage]  # the slot's owning job
+    if isinstance(stream, RunHoldingNode):
+        job = stream._pipeline_job  # pyright: ignore[reportPrivateUsage]  # the node's owning job
+        return cast("PipelineJob | None", job() if job is not None else None)
+    return None
+
+
+def refuse_use_of_interrupted_job(stream: object, action: str) -> None:
+    """Refuse ``action`` on a node or slot whose job an interruption marked.
+
+    The one check reached from every read of a job's node or slot (through
+    ``require_live_source_bindings``, which also follows a stored-result source
+    to its live origin and a stream to its upstreams) and from a node's setters
+    (ITL-2210, developer decision INTERRUPT-B).
+
+    Args:
+        stream: The node, slot or other stream.
+        action: What is refused, as the message says it ("read a node of").
+
+    Raises:
+        RuntimeError: If the owning job is marked, naming that job.
+    """
+    job = owning_job(stream)
+    if job is not None:
+        job._refuse_use_if_interrupted(action)  # pyright: ignore[reportPrivateUsage]  # the job's one mark
+
+
 def _binding_dependency(
     streams: Iterable[StreamProtocol],
     binding: _Binding | None = None,
@@ -222,6 +260,8 @@ def _binding_dependency(
             )
         if key in visited:
             continue
+        # A node or slot of a job an interruption marked is not read (ITL-2210).
+        refuse_use_of_interrupted_job(stream, "read a node of")
         active[identity] = stream
         pending.append((stream, current_binding, True))
         if (

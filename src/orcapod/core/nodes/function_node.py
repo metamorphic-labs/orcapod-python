@@ -1948,6 +1948,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
     @node_config.setter
     def node_config(self, value: NodeConfig) -> None:
+        from orcapod.pipeline.source_consistency import refuse_use_of_interrupted_job
+
+        # A node of a job an interruption marked is not changed (ITL-2210).
+        refuse_use_of_interrupted_job(self, "change a node of")
         self._node_config = value
 
     @property
@@ -2210,7 +2214,14 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 via ``set_ephemeral_database()``. Equivalent to calling
                 ``set_ephemeral_database(ephemeral_database)`` after
                 ``attach_databases()``.
+
+        Raises:
+            RuntimeError: If the node's job was marked by an interrupted operation
+                (ITL-2210).
         """
+        from orcapod.pipeline.source_consistency import refuse_use_of_interrupted_job
+
+        refuse_use_of_interrupted_job(self, "change a node of")
         if pipeline_database is not None:
             # A database that cannot store this node's tables refuses them now,
             # before anything runs or changes (ITL-1162).

@@ -1187,9 +1187,13 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 feeding the node is restricted (a condition or a limit, ITL-1218):
                 the cache is kept under the node's identity, which a restriction is
                 not part of. Nothing is attached.
+            RuntimeError: If the node's job was marked by an interrupted operation
+                (ITL-2210).
         """
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
+        from orcapod.pipeline.source_consistency import refuse_use_of_interrupted_job
 
+        refuse_use_of_interrupted_job(self, "change a node of")
         refuse_restricted_operator_cache(self, cache_mode)
         self.require_storable_tables(pipeline_database, cache_mode)
         self._attach_databases(pipeline_database, cache_mode)

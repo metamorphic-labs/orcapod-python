@@ -4,10 +4,20 @@ from __future__ import annotations
 
 import contextlib
 import enum
+import inspect
 import logging
 import sys
 import uuid
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+import weakref
+from collections.abc import (
+    Callable,
+    Generator,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from contextlib import AbstractContextManager
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from functools import partial
@@ -42,7 +52,7 @@ from orcapod.errors import (
     OrcapodDatabaseWriteError,
     UnboundSourceError,
 )
-from orcapod.pipeline.base import AbstractPipelineBase
+from orcapod.pipeline.base import AbstractPipelineBase, CaptureLeaf
 from orcapod.pipeline.dag import CompiledDAG, OrcaDAG
 from orcapod.pipeline.graph_keys import (
     compiled_graph_key,
@@ -366,6 +376,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # True once a marked block was left by an exception: from then on no
         # operation clears the mark, an outer one included (ITL-2210).
         self._interruption_final = False
+        # The generators of the marked blocks entered: one suspended at its
+        # ``yield`` is an operation in progress, which may use the nodes it
+        # changes (``_refuse_use_if_interrupted``, ITL-2210).
+        self._marked_blocks: weakref.WeakSet[Generator[None]] = weakref.WeakSet()
         self._retry_attachment_flushes: dict[int, _AttachmentRetry] = {}
         # For a loaded job whose file names a separate result database that is not
         # available (it could not be rebuilt, or it was in memory) and none was given:
@@ -522,10 +536,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             pending.extend((upstream, prebuilt) for upstream in streams_beneath(stream))
 
         if self._loaded and not self._invocation_lut:
-            # The restoration changes the job before the step is checked further:
-            # marked from its first change until it completes (ITL-2210).
-            with self._mark_interrupted("restoring the saved steps for a new step"):
-                self._restore_operator_recording()
+            self._restore_operator_recording()
 
     def _restore_operator_recording(self) -> None:
         """Restore the saved graph's inputs so new steps can use its operators."""
@@ -570,8 +581,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 "results in a new job."
             )
 
-        from networkx import relabel_nodes
-
         capture_keys = {
             key: graph_hash(invocation).to_string()
             for key, invocation in invocations.items()
@@ -600,6 +609,26 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             capture_key: self._compiled_key(saved_key)
             for saved_key, capture_key in capture_keys.items()
         }
+        # Every check above refuses with the job as it was, usable; the job is
+        # marked from the first change until the restoration completes (ITL-2210).
+        with self._mark_interrupted("restoring the saved steps for a new step"):
+            self._apply_operator_recording(
+                capture_keys, graph_keys, leaves, slots, invocations, input_keys, keys
+            )
+
+    def _apply_operator_recording(
+        self,
+        capture_keys: dict[str, str],
+        graph_keys: dict[str, str],
+        leaves: list[CaptureLeaf],
+        slots: dict[str, SourceJobNode],
+        invocations: dict[str, OperatorInvocation],
+        input_keys: dict[str, tuple[str, ...]],
+        keys: dict[int, str],
+    ) -> None:
+        """Install a checked restoration of the saved graph's recording state."""
+        from networkx import relabel_nodes
+
         self._hash_graph = relabel_nodes(self._hash_graph, capture_keys)
         self._graph_key_of = graph_keys
         self._capture_key_of = {graph: capture for capture, graph in graph_keys.items()}
@@ -806,12 +835,18 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         plan = self._prepare_compile(validate, initial_nodes=self._initial_nodes)
         with self._mark_interrupted("compiling"):
             self._publish_compile(plan)
-            self._finish_compile(restored_keys, previous_slots, database_views)
+            self._finish_compile(restored_keys, database_views)
+            # The compile's last change releases the slots the new graph replaced:
+            # a slot keeps its owner, and with it the job's refusals, until then,
+            # so an interruption leaves no slot of the job outside them (ITL-2210).
+            published = {id(node) for node in self._persistent_node_map.values()}
+            for slot in previous_slots:
+                if id(slot) not in published:
+                    slot._set_binding_owner(None)  # pyright: ignore[reportPrivateUsage]  # the replaced slot no longer belongs to this job
 
     def _finish_compile(
         self,
         restored_keys: set[str],
-        previous_slots: list[SourceJobNode],
         database_views: tuple[ArrowDatabaseProtocol, ArrowDatabaseProtocol] | None,
     ) -> None:
         """Wire a published compile's bindings, owners and databases."""
@@ -842,13 +877,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 node._set_binding_owner(self)  # pyright: ignore[reportPrivateUsage]  # setters participate in this job's binding transaction
                 if node.bound_source is not None:
                     self._sources[node.name] = node.bound_source
-        # Only now, with every published slot owned, release the slots the new
-        # graph replaced: a kept slot never loses its owner, so an interruption
-        # here leaves its own run() refused, as the job is marked (ITL-2206).
-        published = {id(node) for node in self._persistent_node_map.values()}
-        for slot in previous_slots:
-            if id(slot) not in published:
-                slot._set_binding_owner(None)  # pyright: ignore[reportPrivateUsage]  # the replaced slot no longer belongs to this job
         # Invalidate the lazy compiled_pipeline cache.
         self._compiled_pipeline = None
 
@@ -864,8 +892,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 ],
             )
 
-    @contextlib.contextmanager
-    def _mark_interrupted(self, operation: str) -> Iterator[None]:
+    def _mark_interrupted(self, operation: str) -> AbstractContextManager[None]:
         """Mark the job while ``operation`` changes it (ITL-2210).
 
         Enter the block right before the operation's first change, after every
@@ -877,10 +904,24 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         catches that exception and completes, does not clear it. There is no
         recovery: the job is rebuilt (developer decision INTERRUPT-B).
 
+        While the block's body runs, its generator is suspended at its ``yield``:
+        ``_refuse_use_if_interrupted`` reads that state, which the interpreter
+        keeps, so no cleanup a stop could skip decides it.
+
         Args:
             operation: What the block does, as the refusal names it
                 ("compiling", "binding sources or databases").
+
+        Returns:
+            The block.
         """
+        block = self._marked_block(operation)
+        self._marked_blocks.add(block.gen)
+        return block
+
+    @contextlib.contextmanager
+    def _marked_block(self, operation: str) -> Iterator[None]:
+        """The block ``_mark_interrupted`` returns."""
         outermost = self._interrupted is None
         if outermost:
             self._interrupted = operation
@@ -914,6 +955,28 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             "changed. Rebuild it (PipelineJob.load(...) or run the script again); "
             "stored results are unaffected."
         )
+
+    def _refuse_use_if_interrupted(self, action: str) -> None:
+        """Refuse a use of the job's nodes once an interruption marked it (ITL-2210).
+
+        The check every read of a node the job owns reaches (a slot's rows, a node's
+        held rows, a stored-result source over a node: ``source_consistency``'s live
+        binding walk), and a node's own setters. An operation of the job in
+        progress uses the nodes it changes, so while a marked block is open this
+        refuses nothing; the operation's own refusal came first.
+
+        Args:
+            action: What is refused, as the message says it ("read a node of").
+
+        Raises:
+            RuntimeError: If the job is marked and no operation of it is in
+                progress, naming the interrupted operation.
+        """
+        if not any(
+            inspect.getgeneratorstate(block) == inspect.GEN_SUSPENDED
+            for block in self._marked_blocks
+        ):
+            self._refuse_if_interrupted(action)
 
     def _keeps_compiled_nodes(self) -> bool:
         """A loaded job's first extension rebuilds its restored nodes as live ones."""
@@ -3147,11 +3210,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 self._has_run = False
                 self._run_id = None
             self._has_uncompiled_invocations = False
+            self._set_restored_node_owners()
+            self._compiled = True
+            # The import's last change releases the slots it replaced: until then
+            # they keep the job's refusals (ITL-2210).
             for node in previous_nodes.values():
                 if isinstance(node, SourceJobNode) and id(node) not in staged_ids:
                     node._set_binding_owner(None)  # pyright: ignore[reportPrivateUsage]  # detach replaced slots
-            self._set_restored_node_owners()
-            self._compiled = True
         return labels
 
     def _template_source_matches(

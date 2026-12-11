@@ -370,6 +370,48 @@ def test_a_recompile_labels_its_nodes_as_a_fresh_compile_does() -> None:
     assert sorted(job.nodes) == ["input", "input_1", "input_2"]
 
 
+def _keyed_source(name: str, xs: list[int]) -> ArrowTableSource:
+    """A three-row source, tag ``k`` and data ``x`` and ``y``, all ``int64``."""
+    schema = pa.schema([pa.field(n, pa.int64(), nullable=False) for n in "kxy"])
+    table = pa.table({"k": [1, 2, 3], "x": xs, "y": [4, 5, 6]}, schema=schema)
+    return ArrowTableSource(
+        table, tag_columns=["k"], tag_only_columns=True, source_id=name
+    )
+
+
+@pytest.mark.parametrize("order", ["m-first", "z-first"])
+def test_a_recompile_orders_relabelled_steps_as_a_fresh_compile_does(
+    order: str,
+) -> None:
+    """Steps tied on pipeline hash are ordered by the labels the compile gives.
+
+    CodeRabbit review of #756: two steps over two slots of one schema tie on
+    pipeline hash, and the tie is broken by label. A recompile that gives a kept
+    step a new label (``z`` recorded again as ``a``) ordered it by its old label,
+    so ``job.nodes`` listed ``m, a`` where a fresh compile lists ``a, m``.
+    """
+    first, second = _keyed_source("s1", [1, 2, 3]), _keyed_source("s2", [7, 8, 9])
+    steps = [(first, "m"), (second, "z")]
+    if order == "z-first":
+        steps.reverse()
+    job = PipelineJob("job", InMemoryArrowDatabase(), auto_compile=False)
+    with job:
+        for source, label in steps:
+            counted_total.pod(source, label=label)
+    job.compile()
+    with job:
+        counted_total.pod(second, label="a")
+    job.compile()
+
+    fresh = PipelineJob("job", InMemoryArrowDatabase(), auto_compile=False)
+    with fresh:
+        counted_total.pod(first, label="m")
+        counted_total.pod(second, label="a")
+    fresh.compile()
+
+    assert list(job.nodes) == list(fresh.nodes) == ["s1", "s2", "a", "m"]
+
+
 def test_the_jobs_result_database_attached_as_a_pipeline_database_is_not_dropped() -> (
     None
 ):

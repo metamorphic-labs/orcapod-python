@@ -70,14 +70,12 @@ def refuse_interrupted_job_install(node: Any) -> None:
     Raises:
         RuntimeError: As ``PipelineJob.run`` raises in that state.
     """
+    from orcapod.pipeline.source_consistency import owning_job
+
     for job_node in _job_nodes_under([node]):
-        job_ref = getattr(job_node, "_pipeline_job", None) or getattr(
-            job_node, "_binding_owner", None
-        )
-        job = job_ref() if job_ref is not None else None
-        refuse = getattr(job, "_refuse_if_interrupted", None)
-        if refuse is not None:
-            refuse("run")
+        job = owning_job(job_node)
+        if job is not None:
+            job._refuse_if_interrupted("run")  # pyright: ignore[reportPrivateUsage]  # the job's one mark
 
 
 def excluded_by_unbound_sources(

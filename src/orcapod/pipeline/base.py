@@ -6,7 +6,7 @@ import logging
 from abc import ABC, abstractmethod
 from collections import ChainMap
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from functools import partial
 from itertools import chain
@@ -461,7 +461,9 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
         Raises:
             ValueError: If the invocation cannot be recorded in the current graph.
+            RuntimeError: If an interrupted operation marked the job (ITL-2210).
         """
+        self._refuse_if_interrupted("record a step into")
         self._checked_invocation(invocation)
         return partial(self._record_invocation, invocation)
 
@@ -1262,8 +1264,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             if issubclass(type(node), RunHoldingNode):
                 node.clear_cache()
 
-    @contextmanager
-    def _mark_interrupted(self, operation: str) -> Iterator[None]:
+    def _mark_interrupted(self, operation: str) -> AbstractContextManager[None]:
         """Mark the pipeline while ``operation`` changes it; a pipeline has no mark.
 
         ``PipelineJob`` overrides it: an operation interrupted inside the block
@@ -1271,8 +1272,11 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
         Args:
             operation: What the block does, as a refusal names it.
+
+        Returns:
+            A block that marks nothing.
         """
-        yield
+        return nullcontext()
 
     def _refuse_if_interrupted(self, action: str) -> None:
         """Refuse ``action`` on an interrupted pipeline; a pipeline is never marked.
@@ -1348,7 +1352,9 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         for node in node_map.values():
             if id(node) not in kept:
                 node._label = labels[id(node)]
-        node_map = self._ordered_node_map(node_map, self._hash_graph)
+        # Ties are broken by the label this compile gives, a kept node's too, so a
+        # recompile orders its steps as a fresh compile of the same recording.
+        node_map = self._ordered_node_map(node_map, self._hash_graph, shown)
         if validate_nodes is not None:
             validate_nodes(node_map.values())
         return node_map
@@ -1538,19 +1544,34 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
     @staticmethod
     def _ordered_node_map(
-        nodes: dict[str, Any], graph: nx.DiGraph[str]
+        nodes: dict[str, Any],
+        graph: nx.DiGraph[str],
+        label_of: Callable[[Any], str] | None = None,
     ) -> dict[str, Any]:
-        """Order compiled or restored nodes with slots first and dependencies intact."""
+        """Order compiled or restored nodes with slots first and dependencies intact.
+
+        Args:
+            nodes: The nodes by key.
+            graph: Their dependency graph.
+            label_of: The label each node will show, when it is not its current
+                one (a compile gives a kept node its label at publication).
+
+        Returns:
+            The nodes in that order.
+        """
         from orcapod.core.nodes.source_node import SourceNodeBase
+
+        def label(node: Any) -> str:
+            return label_of(node) if label_of is not None else node.label
 
         def order_key(key: str) -> tuple[int, str, str, str]:
             node = nodes.get(key)
             if isinstance(node, SourceNodeBase):
-                return (0, node.name, node.label, key)
+                return (0, node.name, label(node), key)
             if node is None:  # An unrestored node may still be in the saved graph.
                 return (1, key, "", key)
             # Live and saved nodes share the schema-only pipeline hash.
-            return (1, node.pipeline_hash().to_string(), node.label, key)
+            return (1, node.pipeline_hash().to_string(), label(node), key)
 
         return {
             key: nodes[key]

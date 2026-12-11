@@ -70,7 +70,7 @@ NEW_DOUBLED = [208, 410, 612]
 NEW_PRODUCT = [4, 10, 18]
 # Every mark is set and cleared here; a stop inside it counts as a stop of the
 # operation.
-MARK = ("job.py", "_mark_interrupted")
+MARK = ("job.py", "_marked_block")
 
 
 @pytest.fixture(autouse=True)
@@ -811,7 +811,11 @@ EXTENSION_LINES = {
     ("base.py", "_publish_compiled_nodes"),
     MARK,
 }
-RESTORATION_LINES = {("job.py", "_restore_operator_recording"), MARK}
+RESTORATION_LINES = {
+    ("job.py", "_restore_operator_recording"),
+    ("job.py", "_apply_operator_recording"),
+    MARK,
+}
 RESTORING = "restoring the saved steps for a new step"
 
 
