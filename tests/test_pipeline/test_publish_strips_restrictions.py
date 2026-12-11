@@ -298,23 +298,40 @@ def test_a_defining_restriction_is_kept_and_run_restrictions_stripped(
     assert sorted(cast("list[int]", source.as_table()["k"].to_pylist())) == [2, 3]
 
 
+@pytest.mark.parametrize("with_where", [False, True], ids=["limit", "where_and_limit"])
 def test_a_defining_limit_is_kept(
     repository_database: Callable[[], ArrowDatabaseProtocol],
+    with_where: bool,
 ) -> None:
-    library = _units(limit=3, source_id="first_three", restriction_defines_source=True)
-    job = _job(library.where(g=1))
+    library = _units(
+        where={"g": 1} if with_where else None,
+        limit=1,
+        source_id="first_unit",
+        restriction_defines_source=True,
+    )
+    first_key = 2 if with_where else 0
+    assert library.as_table()["k"].to_pylist() == [first_key]
+    job = _job(library)
     job.run()
     repository = PipelineRepository(repository_database())
     publication = repository.publish(job)
     config = _saved_source(repository, publication.version)
-    assert config["where"] == {}
-    assert config["limit"] == 3
+    assert config["where"] == library.condition.to_config()
+    assert config["limit"] == 1
     loaded = PipelineRepository(repository_database()).load("daily")
     (source,) = loaded.sources.values()
     assert isinstance(source, SpiralDBTableSource)
-    assert source.row_limit == 3
+    assert source.row_limit == 1
     assert source.restriction_defines_source
-    assert source.condition.is_empty
+    assert source.condition == library.condition
+    assert source.as_table()["k"].to_pylist() == [first_key]
+
+    # The next key matches the defining predicate but lies outside the first row.
+    with pytest.raises(ValueError, match="limit defines the dataset"):
+        _ = library.where(k=first_key + 1)
+    effective = library.condition.combined(Condition.of(k=first_key + 1))
+    with pytest.raises(ValueError, match="limit defines the dataset"):
+        _ = SpiralDBTableSource.from_config({**config, "where": effective.to_config()})
 
 
 def test_a_change_of_definition_is_a_new_version(

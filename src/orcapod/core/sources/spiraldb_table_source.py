@@ -337,7 +337,8 @@ class SpiralDBTableSource(RootSource):
             form, named by its own ``source_id`` (required). Publishing a job
             (``PipelineRepository.publish``) keeps this restriction, while it strips
             every other one (a later ``where()``, or ``where=`` and ``limit=`` of a
-            source without this flag). ``False`` (default): the restriction only
+            source without this flag). A defining ``limit=`` prevents later
+            ``where()`` calls. ``False`` (default): the restriction only
             chooses which rows a run reads.
 
     Raises:
@@ -757,7 +758,9 @@ class SpiralDBTableSource(RootSource):
         conditions to any the source already has. Everything else is carried
         over (the pinned table version, ``limit``, ``max_rows``, ``max_scan_bytes``,
         tags, data-tags, ``tags_as_data``, key columns, source id, label, data context).
-        With a ``limit``, the new source reads the first ``limit`` rows that match.
+        With a run-only ``limit``, the new source reads the first ``limit`` rows
+        that match. A defining ``limit`` fixes the dataset's first rows and
+        prevents adding a condition.
 
         All conditions must hold. A column can be equal to a
         value (a keyword, a mapping, ``col(c) == v``; a bare ``col(c)`` of a boolean
@@ -834,8 +837,9 @@ class SpiralDBTableSource(RootSource):
             The restricted source; its modified time is the moment it was made.
 
         Raises:
-            ValueError: If no condition is given, a column is not in the table, a
-                value is ``None``, or a column must equal two different values.
+            ValueError: If the source has a defining limit, no condition is given,
+                a column is not in the table, a value is ``None``, or a column
+                must equal two different values.
             TypeError: If the value has the wrong Python type (for example, a NumPy
                 scalar or a date given as a string) or cannot be held exactly by the
                 column's Arrow type (for example, ``-1`` for an unsigned column).
@@ -906,12 +910,18 @@ class SpiralDBTableSource(RootSource):
             condition: The condition to add.
 
         Raises:
-            ValueError: If a column is not in the table, is a column of entry
-                references, or must equal two different values.
+            ValueError: If the source has a defining limit, a column is not in the
+                table, is a column of entry references, or must equal two different
+                values.
             TypeError: If the condition holds anything but equalities, memberships and ranges, a
                 range names a column of another type, or a value is not of its
                 column's type or does not fit it.
         """
+        if self._defining is not None and self._defining[1] is not None:
+            raise ValueError(
+                "Cannot add a run restriction when the limit defines the dataset: "
+                "filtering before the limit could select rows outside the defining selection"
+            )
         references = sorted(condition.columns & set(self._encoded))
         if references:
             raise ValueError(
@@ -2044,8 +2054,9 @@ class SpiralDBTableSource(RootSource):
         Raises:
             ValueError: If the saved table name now leads to a table with another
                 SpiralDB table id than the one saved (the table was dropped and
-                created again, or another table took the name), or the saved
-                ``limit`` is not the saved defining restriction's.
+                created again, or another table took the name), the saved
+                ``limit`` is not the saved defining restriction's, or a saved run
+                condition accompanies a defining limit.
         """
         defining = config.get(DEFINING_RESTRICTION_KEY)
         where = Condition.from_config(config.get("where") or {})
@@ -2089,7 +2100,7 @@ class SpiralDBTableSource(RootSource):
                 f"{saved_id!r} but that name now leads to table id "
                 f"{source.table_id!r}: it is a different table."
             )
-        if defining is not None and not where.is_empty:
+        if defining is not None and not where.is_empty and where != source.condition:
             try:
                 source._apply_restriction(where)
             except BaseException:

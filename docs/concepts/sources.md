@@ -1238,6 +1238,11 @@ the definition apart (`defining_restriction`), and `restriction_defines_source` 
 flag. The definition is still part of no hash: the given `source_id` is what tells this
 dataset apart from the table.
 
+When `limit=` is part of the definition, the first rows matching that definition form
+the dataset. A later `where()` raises `ValueError` because filtering before the limit
+could select rows outside that dataset. Use a downstream `Filter` to select rows from
+the defined dataset as part of the pipeline.
+
 #### The schema of a Spiral table
 
 SpiralDB reports every column as nullable, key columns included, and every field of a struct
