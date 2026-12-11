@@ -115,16 +115,6 @@ def _point_ranges(scan: Any) -> list[tuple[Any, ...]]:
     return points
 
 
-def _filter_columns(predicate: Any) -> set[str]:
-    """Return every column the scan's filter names."""
-    if predicate is None:
-        return set()
-    names = {name for name, _, _ in predicate.terms}
-    for left, right in predicate.disjunctions:
-        names |= _filter_columns(left) | _filter_columns(right)
-    return names
-
-
 class TestCondition:
     """The condition: one requirement over several columns, held canonically."""
 
@@ -138,6 +128,17 @@ class TestCondition:
         assert forward.to_config() == backward.to_config()
         assert forward.text() == backward.text()
         assert forward.text() == "(group, unit) in [('A', 5), ('A', 9), ('B', 12)]"
+
+    def test_text_summarizes_a_large_set_and_the_config_keeps_it_all(self):
+        wanted = {("A", u) for u in range(50)}
+        condition = cols("group", "unit").is_in(wanted)
+
+        assert condition.text() == (
+            "(group, unit) in [('A', 0), ('A', 1), ('A', 10), ... (50 tuples)]"
+        )
+        saved = condition.to_config()
+        assert Condition.from_config(saved) == condition
+        assert len(json.dumps(saved)) > 50 * len('["A", 0]')
 
     def test_it_differs_from_the_cross_product(self):
         cross = col("group").is_in(["A", "B"]) & col("unit").is_in([5, 9, 12])
@@ -177,6 +178,11 @@ class TestCondition:
                 lambda: cols("a", "b").is_in([(1, 2), ("x", 3)]),
                 TypeError,
                 "of one type",
+            ),
+            (
+                lambda: cols("a", "b").is_in([(1, {"x": 1})]),
+                TypeError,
+                r"column 'b': the value \{'x': 1\} is a dict",
             ),
             (lambda: cols("a").is_in([(1,)]), ValueError, "two or more"),
             (lambda: cols("a", "a"), ValueError, "each column once"),
@@ -305,8 +311,15 @@ class TestWholeKey:
 class TestKeyPrefixAndRest:
     """Key (group, t, unit): only group is a pushed prefix; unit is matched exactly."""
 
-    def test_small_set_prunes_on_the_prefix_and_pushes_the_rest(self, project):
-        restricted = _source("wide").where(cols("group", "unit").is_in(_WANTED))
+    @pytest.mark.parametrize(
+        "wanted", [_WANTED, _WANTED | {("D", u) for u in range(30)}]
+    )
+    def test_the_prefix_is_pushed_and_the_rest_matched_after_the_read(
+        self, project, wanted
+    ):
+        """The plan for a small set and a large one: point ranges on the key prefix,
+        no scan filter, the whole tuple matched exactly after the read."""
+        restricted = _source("wide").where(cols("group", "unit").is_in(wanted))
 
         table = restricted.as_table()
         found = {
@@ -317,11 +330,26 @@ class TestKeyPrefixAndRest:
                 strict=True,
             )
         }
-        assert found == _WANTED
-        assert table.num_rows == len(_WANTED) * _TIMES
+        assert found == wanted
+        assert table.num_rows == len(wanted) * _TIMES
         scan = fake_spiral_sdk.scan_log[-1]
-        assert _point_ranges(scan) == [("A",), ("B",)]
-        assert _filter_columns(scan.filter) == {"group", "unit"}
+        assert _point_ranges(scan) == sorted({(g,) for g, _ in wanted})
+        assert scan.filter is None
+
+    def test_one_range_per_distinct_prefix_on_the_longest_prefix(self, project):
+        """Many tuples sharing a prefix give one range for it; a key column the
+        tuples also fix (``t``) extends the prefix."""
+        many = {("A", u) for u in range(30)} | {("B", 1)}
+        _source("wide").where(cols("group", "unit").is_in(many)).as_table()
+        assert _point_ranges(fake_spiral_sdk.scan_log[-1]) == [("A",), ("B",)]
+
+        fixed = {("A", 3, 1), ("A", 3, 2), ("A", 4, 1), ("C", 0, 7)}
+        table = (
+            _source("wide").where(cols("group", "t", "unit").is_in(fixed)).as_table()
+        )
+        assert _point_ranges(fake_spiral_sdk.scan_log[-1]) == sorted(fixed)
+        assert fake_spiral_sdk.scan_log[-1].filter is None
+        assert table.num_rows == len(fixed)
 
     def test_a_large_set_is_matched_exactly_after_the_scan(
         self, project, monkeypatch: pytest.MonkeyPatch
@@ -347,7 +375,7 @@ class TestKeyPrefixAndRest:
         assert len(found) == len(wanted) * _TIMES
         scan = fake_spiral_sdk.scan_log[-1]
         assert _point_ranges(scan) == [("A",), ("C",), ("D",)]
-        assert "unit" not in _filter_columns(scan.filter)
+        assert scan.filter is None
 
     def test_limit_applies_after_the_exact_match(
         self, project, monkeypatch: pytest.MonkeyPatch
@@ -414,6 +442,15 @@ class TestRefusals:
         with pytest.raises(error, match=match):
             _source().where(condition)
         assert fake_spiral_sdk.scan_log == []
+
+
+def test_a_struct_value_is_refused_naming_its_column(project):
+    """A dict (a struct value) is refused when the condition is built, naming the
+    column and the type, before anything is read."""
+    source = _source()
+    with pytest.raises(TypeError, match=r"column 'group': the value .* is a dict"):
+        source.where(cols("group", "unit").is_in([({"x": 1}, 5)]))
+    assert fake_spiral_sdk.scan_log == []
 
 
 class TestSaved:

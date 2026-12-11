@@ -1688,9 +1688,7 @@ class SpiralDBTable:
             if term.operator != "is_in" or term.column not in handled
         ]
         predicates: list[Any] = []
-        membership_budget = max(
-            0, _MAX_SCAN_COMPARISONS - 2 * (len(terms) + len(tuples))
-        )
+        membership_budget = max(0, _MAX_SCAN_COMPARISONS - 2 * len(terms))
         pushed_comparisons = sum(term.operator != "is_in" for term in terms)
         fallback_bounds: dict[str, tuple[tuple[Any, Any], tuple[Any, Any]]] = {}
         # Every equality compared here, in the order given: two of one column both hold.
@@ -1739,33 +1737,12 @@ class SpiralDBTable:
                 local.append((column, values[0]))
             else:
                 predicates.append(sp.eq(sp.column(column), literal))
-        # The rest of a tuple membership: a balanced OR of one AND of equalities per
-        # tuple when it fits the budget, else compared here, exactly (ITL-2242).
+        # The rest of a tuple membership is compared here, exactly, whatever the
+        # set's size (ITL-2242): the key prefix's point ranges already narrow the
+        # scan, and an OR of one AND of equalities per tuple measured slower than
+        # this comparison on a keyed table.
         local_tuples: list[tuple[tuple[str, ...], frozenset[tuple[Any, ...]]]] = []
         for scan_tuple in tuples:
-            cost = len(scan_tuple.rows) * len(scan_tuple.columns)
-            if cost <= membership_budget and all(
-                literal is not None for row in scan_tuple.literals for literal in row
-            ):
-                fields = [sp.column(column) for column in scan_tuple.columns]
-                predicates.append(
-                    _balanced_predicate(
-                        [
-                            _balanced_predicate(
-                                [
-                                    sp.eq(field, literal)
-                                    for field, literal in zip(fields, row, strict=True)
-                                ],
-                                sp.and_,
-                            )
-                            for row in scan_tuple.literals
-                        ],
-                        sp.or_,
-                    )
-                )
-                membership_budget -= cost
-                pushed_comparisons += cost
-                continue
             types = [reading.found.field(c).type for c in scan_tuple.columns]
             local_tuples.append(
                 (

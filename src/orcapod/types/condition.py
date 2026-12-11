@@ -2211,16 +2211,27 @@ def _node_text(node: Node, canonical: bool = False) -> str:
         return f"{path} {node.operator} {value!r}"
     if isinstance(node, TupleMembership):
         columns = ", ".join(path.text() for path in node.paths)
+        ordered = _canonical_rows(node)
+        shown = ordered if len(ordered) <= _TEXT_TUPLES else ordered[:_TEXT_EXAMPLES]
         rows = ", ".join(
             "(" + ", ".join(repr(_canonical_display(v)) for v in row) + ")"
-            for row in _canonical_rows(node)
+            for row in shown
         )
+        if len(shown) < len(ordered):
+            rows += f", ... ({len(ordered)} tuples)"
         return f"({columns}) in [{rows}]"
     if isinstance(node, Negation):
         return f"not ({_node_text(node.child, canonical)})"
     word = " and " if isinstance(node, AllOf) else " or "
     children = _canonically_sorted(node.children) if canonical else node.children
     return "(" + word.join(_node_text(child, canonical) for child in children) + ")"
+
+
+_TEXT_TUPLES = 20
+"""The most tuples ``text()`` shows of a tuple membership; a larger set is summarized."""
+
+_TEXT_EXAMPLES = 3
+"""The tuples ``text()`` shows of a summarized tuple membership, before the count."""
 
 
 def _canonical_rows(node: TupleMembership) -> list[tuple[object, ...]]:

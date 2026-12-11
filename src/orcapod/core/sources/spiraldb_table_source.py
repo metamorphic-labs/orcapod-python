@@ -752,8 +752,7 @@ class SpiralDBTableSource(RootSource):
         product that two single-column memberships admit. Each value follows the
         membership rules below. SpiralDB reads one point range per tuple over the
         leading key columns the tuples and equalities fix; the rest of each tuple is
-        matched exactly, in the scan when it fits the membership budget and after it
-        otherwise, before ``limit``.
+        matched exactly after the read, before ``limit``.
 
         Membership uses the equality rules for each value. None and empty sets are
         refused. Order and duplicates have no effect. A leading key or a later key
