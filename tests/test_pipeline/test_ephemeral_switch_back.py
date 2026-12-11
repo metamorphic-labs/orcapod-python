@@ -4,12 +4,9 @@ Review items on PR 745 (ITL-2184), Codex re-check of e82701622:
 
 2. Warmed on A, switched to an empty B, a full run on B, then back to A: a
    load-only run holds no row although A still holds every result, because the
-   newest pipeline record of each input names a result only B holds. Whether such
-   a run should serve the older record whose result A holds is ITL-2217, fixed in
-   its own PR; this PR does not change it. The tests pin today's outcome: the
-   inputs are skipped and counted as not stored, and no wrong row is served. When
-   both PRs are merged, the second flips them to A's rows. A full run back on A finds
-   A's results and computes nothing.
+   newest pipeline record of each input names a result only B holds. ITL-2217
+   makes such a run serve the newest record whose result A holds, so the run
+   serves A's rows. A full run back on A finds A's results and computes nothing.
 4. A first attachment, from no ephemeral database to one, kept a held load-only
    run that had read nothing, so another load-only run still read no row. Any
    change of the node's ephemeral database, from none included, now drops what
@@ -42,12 +39,11 @@ from .test_ephemeral_switch_drops_held_runs import (
 
 @pytest.mark.parametrize("setter", ["job", "node"])
 @pytest.mark.parametrize("how", ["sync", "async"])
-def test_a_switch_back_after_a_full_run_elsewhere_skips_load_only(
+def test_a_switch_back_after_a_full_run_elsewhere_loads_the_first_results(
     how: str, setter: str
 ) -> None:
-    """A full, then B full, then back to A: a load-only run skips each ephemeral
-    input and counts it as not stored; it serves no row (ITL-2217 decides whether
-    it should serve A's older record instead)."""
+    """A full, then B full, then back to A: a load-only run serves A's results,
+    the newest record A holds for each input (ITL-2217)."""
     job, first = _warmed_job(how)
     _switch(job, InMemoryArrowDatabase(), setter)
     _run(job, how)
@@ -60,9 +56,9 @@ def test_a_switch_back_after_a_full_run_elsewhere_skips_load_only(
         )
     assert summary.ok
     for label in EPHEMERAL:
-        assert job.nodes[label].as_table().num_rows == 0, label
+        assert job.nodes[label].as_table().num_rows == 3, label
         node = summary.nodes[label]
-        assert (node.computed, node.reused, node.not_stored) == (0, 0, 3), label
+        assert (node.computed, node.reused, node.not_stored) == (0, 3, 0), label
 
 
 @pytest.mark.parametrize("setter", ["job", "node"])
