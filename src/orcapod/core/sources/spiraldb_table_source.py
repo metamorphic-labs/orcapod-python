@@ -118,6 +118,9 @@ if TYPE_CHECKING:
 
 DEFAULT_MAX_ROWS = 100_000
 DEFAULT_BATCH_ROWS = 8_192
+DEFAULT_MAX_SCAN_BYTES = 512 * 1024 * 1024
+"""The default ``max_scan_bytes`` (512 MiB): the SpiralDB service's budget for one
+request (ITL-2259)."""
 # The most rows a notebook display of the source reads.
 PREVIEW_ROWS = 10
 _INSERT_KEY_BATCH_SIZE = 512
@@ -327,6 +330,17 @@ class SpiralDBTableSource(RootSource):
             memory, about 5 KB per row and node.
         batch_rows: The most rows handed on at once while iterating (default 8,192).
             A SpiralDB batch larger than this is held while its slices are handed on.
+        max_scan_bytes: The most bytes a restricted read may scan when its
+            restriction fixes and bounds nothing on the table's leading key column,
+            so no key range is planned and the whole table is scanned and filtered
+            (default 512 MiB, the service's budget for one request; ITL-2259).
+            Before any row is read, SpiralDB's estimate of the planned scan is
+            checked: above the bound, the read raises ``SpiralDBScanTooLargeError``;
+            with no estimate, it warns (``SpiralDBScanEstimateWarning``) and reads.
+            A read with a key range, an unrestricted read (``max_rows`` governs it)
+            and ``head()`` are never checked. ``None`` allows an intended full scan.
+            Keyword-only; saved in the config and kept by ``where()``; not part of
+            the source's identity.
         source_id: The source's name; its id is ``spiraldb_table_v1:<name>``
             (ITL-1425). The name defaults to
             ``<project_id>.<dataset>.<table_name>@<table id>``.
@@ -351,7 +365,8 @@ class SpiralDBTableSource(RootSource):
     Raises:
         ValueError: If the table is not found, has no key schema, a tag column or a
             ``where`` column is not in the table, a ``where`` value is ``None``, or
-            ``limit``, ``max_rows`` or ``batch_rows`` is not a positive integer.
+            ``limit``, ``max_rows``, ``max_scan_bytes`` or ``batch_rows`` is not a
+            positive integer.
         TypeError: If a ``where`` value has the wrong Python type, cannot be held
             exactly by the column's Arrow type, or uses an unsupported condition.
             Float columns without a logical type also take exactly representable
@@ -396,6 +411,7 @@ class SpiralDBTableSource(RootSource):
         *,
         tag_only_columns: TagOnlyColumns = (),
         record_id_columns: str | Collection[str] | None = None,
+        max_scan_bytes: int | None = DEFAULT_MAX_SCAN_BYTES,
     ) -> None:
         given_key = normalize_record_id_columns(record_id_columns)
         if given_key == ():
@@ -404,7 +420,11 @@ class SpiralDBTableSource(RootSource):
                 "record_id_columns=() (the position) is not offered: name key "
                 "columns, or leave record_id_columns unset for the primary key."
             )
-        for name, value in (("limit", limit), ("max_rows", max_rows)):
+        for name, value in (
+            ("limit", limit),
+            ("max_rows", max_rows),
+            ("max_scan_bytes", max_scan_bytes),
+        ):
             if value is not None and not _is_positive_int(value):
                 raise ValueError(
                     f"{name} must be a positive integer or None, got {value!r}"
@@ -440,6 +460,7 @@ class SpiralDBTableSource(RootSource):
         self._condition = Condition()
         self._limit = limit
         self._max_rows = max_rows
+        self._max_scan_bytes = max_scan_bytes
         self._batch_rows = batch_rows
         self._given_asof = asof
         self._tags_as_data: dict[str, str] = dict(tags_as_data) if tags_as_data else {}
@@ -769,7 +790,13 @@ class SpiralDBTableSource(RootSource):
         Larger memberships or unsupported literals are checked locally before
         applying ``limit``. An integer, timestamp or date key can also use a scan range
         from its least to greatest member. With no pushed predicate, the scan may
-        transfer the entire table. ``max_rows`` caps matching output.
+        transfer the entire table. ``max_rows`` caps matching output. A restriction
+        that fixes and bounds nothing on the leading key column plans no key range:
+        SpiralDB scans the whole table and filters it, and the read is refused
+        before it starts when SpiralDB estimates that scan above the source's
+        ``max_scan_bytes`` (512 MiB by default; ``SpiralDBScanTooLargeError``,
+        ITL-2259). Fix that column by an equality or a one-value membership, or
+        bound it by a range; ``max_scan_bytes=None`` allows an intended full scan.
 
         For now, ``where()`` refuses float equality values that the column's Arrow
         type cannot hold exactly. For example, a plain float32 column accepts
@@ -1427,6 +1454,7 @@ class SpiralDBTableSource(RootSource):
             with_source_info=with_source_info,
             table_columns=table_columns,
             count_first=count_first,
+            max_scan_bytes=self._max_scan_bytes,
         )
 
     def _read_batches(
@@ -1439,6 +1467,7 @@ class SpiralDBTableSource(RootSource):
         with_source_info: bool = True,
         table_columns: Sequence[str] | None = None,
         count_first: bool = True,
+        max_scan_bytes: int | None = None,
     ) -> Generator["ArrowTableStream", None, None]:
         """Scan the table once, reading at most ``limit`` rows, in streams of ``batch_rows``.
 
@@ -1460,10 +1489,13 @@ class SpiralDBTableSource(RootSource):
                 caller that hands no row on before the read ends (``as_table`` or
                 ``projected_table``) passes ``False``: the scan then stops one row past
                 ``max_rows`` and raises the same error, with no separate count (ITL-1457).
+            max_scan_bytes: The bound on a restricted read with no key range
+                (``SpiralDBTable.scan_batches``); ``None`` for none (``head()``).
 
         Raises:
             SourceTooLargeError: If the read would return, or returns, more than
-                ``max_rows`` rows.
+                ``max_rows`` rows, or (``SpiralDBScanTooLargeError``) would scan more
+                than ``max_scan_bytes``.
             ValueError: If a batch's columns differ from the source's schema, or a
                 key column holds a null.
         """
@@ -1520,6 +1552,7 @@ class SpiralDBTableSource(RootSource):
             limit=scan_limit,
             asof=asof,
             columns=read_columns,
+            max_scan_bytes=max_scan_bytes,
         ):
             for start in range(0, max(batch.num_rows, 1), self._batch_rows):
                 raw = pa.Table.from_batches([batch.slice(start, self._batch_rows)])
@@ -1958,6 +1991,7 @@ class SpiralDBTableSource(RootSource):
             "limit": self._limit,
             "asof": self._given_asof,
             "max_rows": self._max_rows,
+            "max_scan_bytes": self._max_scan_bytes,
             "batch_rows": self._batch_rows,
             "tags_as_data": dict(self._tags_as_data) or None,
             "record_id_columns": None
@@ -1996,6 +2030,7 @@ class SpiralDBTableSource(RootSource):
                 limit=config.get("limit"),
                 asof=config.get("asof"),
                 max_rows=config.get("max_rows", DEFAULT_MAX_ROWS),
+                max_scan_bytes=config.get("max_scan_bytes", DEFAULT_MAX_SCAN_BYTES),
                 record_id_columns=config.get("record_id_columns"),
                 batch_rows=config.get("batch_rows", DEFAULT_BATCH_ROWS),
                 tags_as_data=config.get("tags_as_data"),

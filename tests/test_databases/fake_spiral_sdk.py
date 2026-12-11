@@ -140,6 +140,8 @@ class ScanRecord:
     # The rows the key ranges alone select, before the filter (the whole snapshot
     # without ranges): what pruning by key saves, whatever the filter (ITL-2242).
     range_rows: int = 0
+    # Whether ``Scan.splits()`` was asked for (ITL-2259).
+    splits_asked: bool = False
 
     @property
     def kwargs(self) -> dict[str, Any]:
@@ -153,6 +155,10 @@ scan_log: list[ScanRecord] = []
 count_log: list[ScanRecord] = []
 # Every read of a schema table's rows.
 schema_scan_log: list[ScanRecord] = []
+# The ``estimated_bytes`` of each split ``Scan.splits()`` reports, or ``None`` for the
+# default: one split estimated at the bytes of the rows the key ranges select (the whole
+# snapshot without ranges). An entry ``None`` is a split with no estimate (ITL-2259).
+split_estimates: list[int | None] | None = None
 # Rows per batch a scan hands out (the service's batches follow its stored fragments).
 scan_batch_rows = 2
 # Tables per page of the listing.
@@ -1016,12 +1022,40 @@ class FakeReader:
         self._record.closed = True
 
 
+class FakeSplit(NamedTuple):
+    """Stands in for ``spiral.tables.Split``: the estimates of one unit of work."""
+
+    fragment: int
+    start: int
+    end: int
+    estimated_rows: int | None
+    estimated_bytes: int | None
+
+
 class FakeScan:
     """Stands in for ``spiral.tables.Scan``: rows are read when asked for."""
 
-    def __init__(self, rows: pa.Table, record: ScanRecord, batch_rows: int) -> None:
+    def __init__(
+        self,
+        rows: pa.Table,
+        record: ScanRecord,
+        batch_rows: int,
+        ranged_bytes: int = 0,
+    ) -> None:
         """Hold the parts it is made of."""
         self._rows, self._record, self._batch_rows = rows, record, batch_rows
+        self._ranged_bytes = ranged_bytes
+
+    def splits(self) -> list[FakeSplit]:
+        """Return the planned splits and their estimates (``split_estimates``)."""
+        self._record.splits_asked = True
+        if split_estimates is None:
+            rows = self._record.range_rows
+            return [FakeSplit(0, 0, rows, rows, self._ranged_bytes)]
+        return [
+            FakeSplit(i, 0, 1, None if estimate is None else 1, estimate)
+            for i, estimate in enumerate(split_estimates)
+        ]
 
     def to_reader(self) -> FakeReader:
         """Return a reader of the rows, ``scan_batch_rows`` at most per batch."""
@@ -1091,6 +1125,7 @@ class FakeKeyedTable:
             else _replay_key_ranges(rows, self.key_columns, key_ranges)
         )
         range_rows = rows.num_rows if ranged is None else ranged.num_rows
+        ranged_bytes = rows.nbytes if ranged is None else ranged.nbytes
         if filter is not None:
             rows = rows.filter(_predicate_mask(rows, filter))
             if key_ranges is not None:
@@ -1113,7 +1148,7 @@ class FakeKeyedTable:
         size = (
             scan_batch_rows if batch_rows is None else min(batch_rows, scan_batch_rows)
         )
-        return FakeScan(rows, record, size)
+        return FakeScan(rows, record, size, ranged_bytes)
 
     def append(self, data: pa.Table) -> FakeKeyedTable:
         """Upsert rows and return the new snapshot."""

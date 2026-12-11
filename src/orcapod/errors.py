@@ -124,6 +124,28 @@ class SourceTooLargeError(ValueError):
     """
 
 
+class SpiralDBScanTooLargeError(SourceTooLargeError):
+    """Raised before a restricted SpiralDB read that would scan more than ``max_scan_bytes``.
+
+    Nothing in the restriction fixes or bounds the table's leading key column, so no
+    key range is planned and the whole table is scanned and filtered. The read is
+    refused before any row is read, when SpiralDB's own estimate of the scan is above
+    the bound (ITL-2259). The message names the leading key column, the estimate, the
+    bound, and the remedies: an equality, a one-value membership or a range on that
+    column, or ``max_scan_bytes=None`` for an intended full scan.
+    """
+
+
+class SpiralDBScanEstimateWarning(UserWarning):
+    """A restricted SpiralDB read scans the whole table, and its size is not known.
+
+    Nothing in the restriction fixes or bounds the table's leading key column, and
+    SpiralDB gave no estimate of the scan, so ``max_scan_bytes`` cannot be checked:
+    the read goes on (ITL-2259). Issued once per such read. The message names the
+    leading key column and the remedies.
+    """
+
+
 class DuplicateTagError(ValueError):
     """Raised when duplicate tag values are found and skip_duplicates=False"""
 

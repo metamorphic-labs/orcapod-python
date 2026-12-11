@@ -50,6 +50,10 @@ These exceptions and warnings report problems identifying, binding, or reading s
 
 ::: orcapod.errors.SourceTooLargeError
 
+::: orcapod.errors.SpiralDBScanTooLargeError
+
+::: orcapod.errors.SpiralDBScanEstimateWarning
+
 ::: orcapod.errors.UnboundSourceError
 
 ::: orcapod.errors.SourceSpecMismatchError

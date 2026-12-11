@@ -58,6 +58,8 @@ from orcapod.databases.write_lock import NoWriteLock, WriteLock
 from orcapod.errors import (
     InputValidationError,
     NullInNonNullableColumnError,
+    SpiralDBScanEstimateWarning,
+    SpiralDBScanTooLargeError,
     SpiralDBUntrustedServiceError,
     SpiralDBWriteNotSupportedError,
     TableSchemaError,
@@ -1708,6 +1710,76 @@ def _scan_key_ranges(
     return (None if interval is None else [_key_range(interval)]), memberships
 
 
+def _scan_estimate(splits: Sequence[Any] | None) -> int | None:
+    """Return the bytes SpiralDB estimates a planned scan reads: the sum of its splits'
+    ``estimated_bytes``, or ``None`` when any split has no estimate."""
+    total = 0
+    for split in splits or ():
+        estimated = split.estimated_bytes
+        if estimated is None:
+            return None
+        total += int(estimated)
+    return total
+
+
+def _key_remedy(column: str, schema: pa.Schema) -> str:
+    """Return the sentence that says how to give a scan a key range on its leading key
+    column."""
+    if _is_key_range_type(schema.field(column).type):
+        return (
+            f"To read less, fix the leading key column {column!r} by an equality "
+            f"(col({column!r}) == value) or a one-value membership, or bound it by a "
+            f"range (col({column!r}) >= start, col({column!r}) < stop)."
+        )
+    if _is_key_equality_type(schema.field(column).type):
+        return (
+            f"To read less, fix the leading key column {column!r} by an equality "
+            f"(col({column!r}) == value) or a one-value membership."
+        )
+    return (
+        f"The leading key column {column!r} has a type that takes no key range, so "
+        "SpiralDB cannot narrow a read of this table by key."
+    )
+
+
+def _require_bounded_scan(
+    splits: Sequence[Any] | None, bound: int, leading: str, schema: pa.Schema
+) -> None:
+    """Refuse, or warn about, a restricted scan with no key range (ITL-2259).
+
+    Raises ``SpiralDBScanTooLargeError`` when SpiralDB's estimate of the planned scan
+    (``_scan_estimate``) is above ``bound``. Refuses only what is certain: when any
+    split has no estimate, issues ``SpiralDBScanEstimateWarning`` and lets the read go
+    on.
+
+    Args:
+        splits: The planned scan's splits (spiral-sdk ``Scan.splits()``).
+        bound: The most bytes the scan may read.
+        leading: The table's leading key column, which nothing fixes or bounds.
+        schema: The stored schema of the snapshot.
+    """
+    estimate = _scan_estimate(splits)
+    remedy = _key_remedy(leading, schema)
+    if estimate is None:
+        warnings.warn(
+            f"the restriction plans no key range on the leading key column "
+            f"{leading!r}, so the read scans the whole table and filters it, and "
+            f"SpiralDB gave no estimate of its size to check against "
+            f"max_scan_bytes={bound:,}. {remedy}",
+            SpiralDBScanEstimateWarning,
+            stacklevel=2,
+        )
+        return
+    if estimate > bound:
+        raise SpiralDBScanTooLargeError(
+            f"the restriction plans no key range on the leading key column "
+            f"{leading!r}, so the read would scan the whole table and filter it: "
+            f"about {estimate:,} bytes (SpiralDB's estimate), more than "
+            f"max_scan_bytes={bound:,}. Nothing was read. {remedy} Pass "
+            "max_scan_bytes=None to scan the whole table on purpose."
+        )
+
+
 def _balanced_predicate(
     predicates: list[Any], combine: Callable[[Any, Any], Any]
 ) -> Any:
@@ -1953,6 +2025,7 @@ class SpiralDBTable:
         limit: int | None = None,
         asof: int | None = None,
         columns: Sequence[str] | None = None,
+        max_scan_bytes: int | None = None,
     ) -> Iterator[pa.RecordBatch]:
         """Yield prepared Arrow batches from this resolved table in key order.
 
@@ -1964,8 +2037,16 @@ class SpiralDBTable:
             columns: The columns to read; ``None`` reads every column. Each batch
                 holds them in the snapshot's order. The columns of ``where`` are
                 scanned too, and removed after any comparison made here (ITL-1776).
+            max_scan_bytes: The most bytes a restricted read may scan when no
+                condition names the leading key column, so no key range is planned
+                and the whole table is scanned and filtered (ITL-2259); ``None``
+                (default) for no bound. Checked against
+                SpiralDB's estimate of the planned scan before any row is read
+                (``_require_bounded_scan``).
 
         Raises:
+            SpiralDBScanTooLargeError: If ``where`` names no leading key column and
+                SpiralDB estimates the scan above ``max_scan_bytes``.
             ValueError: If ``where`` holds anything else, or a range of a column whose
                 type takes none.
             TypeError: If a literal does not fit its stored type exactly, or a
@@ -1989,6 +2070,12 @@ class SpiralDBTable:
             key_ranges, handled = _scan_key_ranges(terms, key_columns, reading.found)
         if key_ranges == []:
             return
+        # Whether any condition names the leading key column: only a restriction that
+        # leaves it free is bounded below (ITL-2259). A planner that declines a range
+        # for another reason (a condition on a later key column after a gap) is not.
+        leading_free = not any(
+            term.column == key_columns[0] for term in terms
+        ) and not any(key_columns[0] in scan_tuple.columns for scan_tuple in tuples)
         terms = [
             term
             for term in terms
@@ -2085,15 +2172,39 @@ class SpiralDBTable:
             wanted = [name for name in reading.found.names if name in keep]
             scanned = [name for name in reading.found.names if name in needed]
             reading = reading.projected(scanned)
+        # A restricted read that leaves the leading key column free plans no key
+        # range: SpiralDB scans the whole table and filters it. Its estimate of the
+        # planned scan is checked before any row is read (ITL-2259).
+        bounded = (
+            max_scan_bytes is not None
+            and key_ranges is None
+            and leading_free
+            and where is not None
+            and not where.is_empty
+        )
         with connector._service_call("read", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
-            reader = table.scan(
+            scan = table.scan(
                 scanned,
                 filter=predicate,
                 # The limit counts rows that match every condition.
                 limit=None if has_local else limit,
                 batch_rows=_SCAN_BATCH_ROWS,
                 **({"key_ranges": key_ranges} if key_ranges is not None else {}),
-            ).to_reader()
+            )
+            splits = scan.splits() if bounded else None
+        if bounded:
+            assert max_scan_bytes is not None and where is not None
+            try:
+                _require_bounded_scan(
+                    splits, max_scan_bytes, key_columns[0], reading.found
+                )
+            except SpiralDBScanTooLargeError as exc:
+                raise SpiralDBScanTooLargeError(
+                    f"SpiralDB table {connector._qualified(self._table_name)!r} under "  # pyright: ignore[reportPrivateUsage]  # owns the handle
+                    f"where {where.text()}: {exc}"
+                ) from None
+        with connector._service_call("read", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
+            reader = scan.to_reader()
         left = limit
         try:
             while left is None or left > 0:
