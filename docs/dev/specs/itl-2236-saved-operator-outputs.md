@@ -100,7 +100,7 @@ columns to `odb_v4`'s, as `odb_v5`.
 |---|---|---|
 | Row-local (each output row comes from one input row, whatever the other rows are) | `SelectTagColumns`, `SelectDataColumns`, `DropTagColumns`, `DropDataColumns`, `SelectColumns`, `DropColumns`, `MapTags`, `MapData`, `MapColumns`, `AddTags`, `DropNulls`, `Index`, `Pick`, `Explode` | `ROW_BY_ROW = True` |
 | Row-local by meaning, not declared | `Filter`, `TagBy` | `ROW_BY_ROW = False` (default) |
-| Not row-local in general | `PolarsFilter` (a predicate may aggregate: `pl.col("x") > pl.col("x").mean()`) | `ROW_BY_ROW = False` |
+| Not row-local in general | `PolarsFilter` (a predicate may aggregate: `pl.col("x") > pl.col("x").mean()`), and every user operator (nothing proves its rows local, whatever it declares) | `ROW_BY_ROW = False` (a user operator may declare `True`) |
 | Matched | `Join`, `SemiJoin`, `MergeJoin`, `Rejoin` | n-ary / binary |
 | Whole-set | `Batch` (input order), `GroupBy` (order-free) | unary barrier |
 | Planned (PRs 759, 760) | `RouteBranch` (row-local, `ROW_BY_ROW`), `Union` and `Reunion` (row-local per input) | specs only |
@@ -284,8 +284,8 @@ D33 would let an unreleased layout keep its marker, but the coordinator's instru
 tables found by name and reported) needs the bump, and an `odb_v4` table read as current would
 fail on its missing columns anyway (`require_stored_stream_column_names`).
 
-New columns, appended after `_record_hash` is computed (none enters the row key, which stays
-ITL-2237's; every read into a stream drops them, like `_STORED_ONLY_COLUMNS`):
+New columns (every read into a stream drops them, like `_STORED_ONLY_COLUMNS`; which of them
+enter the row key is stated after the table):
 
 | Column | Type | Row-local | Whole-set | Matched / reuse off |
 |---|---|---|---|---|
@@ -295,6 +295,31 @@ ITL-2237's; every read into a stream drops them, like `_STORED_ONLY_COLUMNS`):
 
 The key columns are written whenever `save_outputs` is on and the operator's reuse kind is
 not `"none"`, also when reuse is off, so a node can turn reuse on later over rows it saved.
+
+**The row key covers the reuse key.** One output row can be saved under several reuse keys:
+`GroupBy`'s row for group A is the same row (same values, same folded system tags, same
+`_record_hash` under ITL-2237's recipe) in a run over A and in a run over A plus B, whose
+whole-input digests differ; a row-local `SelectDataColumns` gives the same output row for an
+input row whose dropped data value changed between runs (same system tags, another instance
+id). With ITL-2237's key alone, the second write would be skipped as a duplicate and the second
+digest (or instance id) would never have a complete set of rows: a miss on every later run.
+So when the reuse columns are written, `_record_hash` is the hash of the whole output row with
+`__node_content_hash`, `__node_hash`, `__reuse_key` and `__reuse_position` (one recipe, in the
+operator node beside today's; `__reuse_count` is not in it, since key and position fix it).
+When they are null (a `"none"` operator, or saving off) the recipe is ITL-2237's unchanged.
+
+- Each (reuse key, position) is then its own stored row, and every key keeps its complete
+  association: a row shared by two whole-input digests is stored twice, once per digest, with
+  identical user columns. Runs over disjoint row sets share no output row and are unaffected.
+- **A colliding write** (a row whose `_record_hash` the table already holds) is skipped, as
+  today: the key now covers the reuse key and position, so a collision is the same row saved
+  for the same key and position again, never a second key's row.
+- **The stored view** (`as_source()`, publishing) may therefore hold one output row several
+  times, once per key. It already serves the most recent readable row per lineage
+  (`DerivedSource`'s rule); the copies are identical in every column it serves, so which one
+  it picks changes nothing. Two copies with one recording time cannot come from one node (one
+  run writes each output row under one key, since its rows' system tags are unique); a table
+  holding them was written by hand, and the existing tie rule refuses it.
 
 - **A hit** is a key whose stored rows (current data context only, this node's node hash and
   node content hash, as ITL-2237's stored views select) number exactly `__reuse_count`, with positions `0 .. count-1`. A partial write
@@ -315,17 +340,21 @@ not part of. Under this spec:
 
 | Operator kind | Save over a restricted read | Reuse over a restricted read |
 |---|---|---|
-| Row-local | **allowed**: every saved row is a function of its own input row, so rows saved under any restriction are correct rows of the unrestricted output | **allowed**: each input row is looked up on its own; `Asub` gets exactly its rows |
-| Matched | **allowed**: an inner-join row of `Asub ⋈ Bsub` is a row of `A ⋈ B` (same matched input rows, same values and system tags); likewise for `SemiJoin`, `MergeJoin`, `Rejoin` | no reuse |
-| Whole-set | **refused** (as today): a group computed over a subset is not a row of the unrestricted output, and the stored view would list two rows for one group key, one per restriction | the digest is exact, so reuse itself would be correct; but reuse requires saving, which is refused here |
+| Row-local, proven: a builtin operator declaring `ROW_BY_ROW` (in phase 2, `REUSE_KIND = "row"`) | **allowed**: every saved row is a function of its own input row, so rows saved under any restriction are correct rows of the unrestricted output | **allowed**: each input row is looked up on its own; `Asub` gets exactly its rows |
+| Matched, builtin (`Join`, `SemiJoin`, `MergeJoin`, `Rejoin`) | **allowed**: an inner-join row of `Asub ⋈ Bsub` is a row of `A ⋈ B` (same matched input rows, same values and system tags); likewise for `SemiJoin`, `MergeJoin`, `Rejoin` | no reuse |
+| Whole-set (`Batch`, `GroupBy`) | **refused** (as today): a group computed over a subset is not a row of the unrestricted output, and the stored view would list two rows for one group key, one per restriction | the digest is exact, so reuse itself would be correct; but reuse requires saving, which is refused here |
+| Not proven row-local: `PolarsFilter`, `Filter` and `TagBy` until they declare `ROW_BY_ROW` (Q3), and every user operator | **refused**, treated as whole-set: a `PolarsFilter` predicate may aggregate over its whole input. With `pl.col("x") > pl.col("x").mean()`, a restricted input `x = [1, 2]` saves the row `2`, which the unrestricted input `[1, 2, 3]` does not produce (it keeps only `3`), so the stored view would hold a row that is not a row of the unrestricted output. A user operator may declare `ROW_BY_ROW` wrongly, so its declaration proves nothing | no reuse (section 3) |
 
 So `refuse_restricted_operator_cache` becomes `refuse_restricted_saved_outputs(node,
-save_outputs)`, refusing only a whole-set operator, at the same points (setter, `attach_databases`,
-`bind`, the `upstreams` setter, `execute`, `async_execute`, `async_execute_batches`, the start of
-`job.run()`, `run_async()` and a node's `run()`). The `TODO(ITL-1219)` comment moves with it,
-reworded to the remaining case. Lifting the whole-set case needs a stored view that selects
+save_outputs)`, which allows exactly the first two rows of the table (an allow list: a builtin
+operator class declaring `ROW_BY_ROW`, or one of the four builtin matched operators) and
+refuses every other operator, at the same points (setter, `attach_databases`, `bind`, the
+`upstreams` setter, `execute`, `async_execute`, `async_execute_batches`, the start of
+`job.run()`, `run_async()` and a node's `run()`). An operator added later is refused until it
+is added to the allow list with its reason. The `TODO(ITL-1219)` comment moves with it,
+reworded to the remaining cases. Lifting the whole-set case needs a stored view that selects
 rows by run (Q6; recommendation: a later issue, since it touches `DerivedSource`'s selection
-rule).
+rule); the same would lift it for `PolarsFilter` and user operators.
 
 ## 7. Stale tables and old formats
 
@@ -435,7 +464,7 @@ in the same order with the same types:
 | `save_outputs` (phase 1) | frozen at 0.4.0 if it lands before | a plain rename of `LOG`; no hash, no layout |
 | `reuse_saved_outputs` and `REUSE_KIND` (phase 2) | provisional (`warn_provisional_use(..., record_identity=False)`, as for `PipelineJob.load(read_only=True)`) | which operators qualify, and the hit rule, may change |
 | `odb_v5` columns and the labels `operator_input_v1`, `operator_input_row_v1` (phase 2) | frozen with the release that ships them | stored values carry them; changing them needs a new layout and label |
-| Restriction rules (section 6) | as decided; the whole-set refusal is for now (Q6) | |
+| Restriction rules (section 6) | as decided; the refusal for whole-set and not-proven-row-local operators is for now (Q6) | |
 
 No golden hash moves in either phase: no pipeline, content or node hash, source id, record id
 or table path changes; only the layout component of the path (`odb_v4` to `odb_v5`) in phase
@@ -450,7 +479,8 @@ must give identical values.
    `save_outputs` (= `LOG`), `reuse_saved_outputs` defined but refused for every operator
    ("not yet available, ITL-2236") or not added yet (Q8; recommendation: not added yet);
    remove `REPLAY` and its three replay paths; save the setting in the job file; the
-   `cache_mode` refusal on load; restriction refusal narrowed to whole-set operators. No layout
+   `cache_mode` refusal on load; restriction refusal narrowed to operators not proven
+   row-local or matched (section 6). No layout
    change (the current layout stays: `odb_v4` once ITL-2237 lands), no new hash.
 2. **Phase 2, reuse (after 0.4.0).** `REUSE_KIND`, the keys, `odb_v5`, the stale accounting
    of `odb_v3` and `odb_v4`, the three execution paths, the hash-site entries.
@@ -464,7 +494,7 @@ must give identical values.
 | Q3 | `REUSE_KIND` as its own flag, or derived from `ROW_BY_ROW`? `Filter`, `TagBy`? | Derive from `ROW_BY_ROW`; declare it on `Filter` and `TagBy` in their own change; `PolarsFilter` never |
 | Q4 | Reuse for user operators? | Builtin only for now |
 | Q5 | Record zero-output input rows (input ledger table)? | No; a miss recomputes, cheap and correct |
-| Q6 | Save a whole-set operator over a restricted read? | Refuse for now; needs a stored view selecting by run |
+| Q6 | Save a whole-set or not-proven-row-local operator (`PolarsFilter`, user operators) over a restricted read? | Refuse for now; needs a stored view selecting by run |
 | Q7 | Refuse `cache_mode: "off"` on load too? | Yes: refuse every `cache_mode` value |
 | Q8 | In phase 1, add `reuse_saved_outputs` refusing, or not at all? | Not at all until phase 2 |
 | Q9 | Read old `odb_v3` and `odb_v4` tables? | No (section 7.2) |
@@ -511,7 +541,10 @@ batches), several operator kinds.
 - A descriptor with `cache_mode` `log`, `replay` or `off` fails to load with the message naming
   the mode and the replacement; an unknown value fails too (no silent `OFF`).
 - Save over a restricted read: accepted for a row-local operator and for `Join`; refused for
-  `GroupBy` and `Batch` at every refusal point, before anything is read or written.
+  `GroupBy`, `Batch`, `PolarsFilter` and a user operator (one declaring `ROW_BY_ROW` too) at
+  every refusal point, before anything is read or written. In particular a `PolarsFilter`
+  with an aggregate predicate (`pl.col("x") > pl.col("x").mean()`) over a restricted source
+  is refused, and nothing is stored.
 - A published operator output (with ITL-2067) is readable when `save_outputs` is on, absent
   when off.
 
@@ -536,6 +569,11 @@ batches), several operator kinds.
   `PolarsFilter` and a user operator is refused at the setter; `A join B` saved, then
   `Asub join Bsub` computes and gives correct rows.
 - Two stored row sets for one key with different content are refused on read.
+- One output row under two keys: `GroupBy` saved over A, then over A plus B (group A's row is
+  identical in both), then each input again: both reruns reuse, and the table holds group A's
+  row once per digest; likewise a `SelectDataColumns` input row whose dropped value changed
+  between runs. A repeated write of the same row, key and position is skipped. The stored
+  view gives group A's row once.
 - `odb_v3` and `odb_v4` tables under the node's name are reported by stale accounting, never
   read; rows of
   another data context are never reused.
