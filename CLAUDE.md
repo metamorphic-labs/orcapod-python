@@ -1243,7 +1243,8 @@ are defined in one module, `core/row_ids.py`; never build one of these preimages
   id**: the side-effect log's row key and its `entry_id` column, and
   `InvocationContext._entry_id_hash_ch` (`invocation_hash` is `pipeline_hash :: entry id`). A
   token never reaches that key, so a token-only change upstream delivers nothing again.
-- The operator cache keeps its whole-row key (`_record_hash`) and stores, outside that key,
+- The operator cache keeps its whole-row key (`_record_hash`, which covers
+  `__node_content_hash` and `__node_hash`: ITL-2237) and stores, outside that key,
   the row's entry id (`__pipeline_entry_id`) and its insertion time (`__recorded_at`); a row
   passed again is skipped and keeps its first time. Every read of the cache drops both
   (`_STORED_ONLY_COLUMNS`).
