@@ -41,6 +41,7 @@ from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.sources import (
     ArrowTableSource,
     CachedSource,
+    Constant,
     CSVSource,
     DataFrameSource,
     DBTableSource,
@@ -890,6 +891,8 @@ def test_exported_sources_reach_stored_form_validation(
         table = pa.table({"k": [1, 2], "g": ["a", "b"], "payload": ["c", "d"]})
         if source_type is ListSource:
             source = ListSource("payload", ["c", "d"])
+        elif source_type is Constant:
+            source = Constant("payload", payload="c")
         elif source_type is PollingSource:
             source = PollingSource(
                 _Poll(None, pl.DataFrame(table)),

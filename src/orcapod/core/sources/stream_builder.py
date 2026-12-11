@@ -51,6 +51,7 @@ if TYPE_CHECKING:
 
     from orcapod.contexts import DataContext
     from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+    from orcapod.protocols.hashing_protocols import ArrowHasherProtocol
     from orcapod.protocols.semantic_types_protocols import TypeConverterProtocol
 
 
@@ -380,6 +381,40 @@ def key_column_type_allowed(arrow_type: pa.DataType) -> bool:
         or pa.types.is_date32(arrow_type)
         or pa.types.is_date64(arrow_type)
     )
+
+
+RECORD_ID_POLICY_ROW_VALUES = "row_values"
+"""The identity marker of record ids built from each row's values (ITL-2213).
+
+A source whose record ids are ``value_row_identifiers`` carries
+``("record_id_policy", RECORD_ID_POLICY_ROW_VALUES)`` in its content hash, so a cache
+kept under that hash never holds rows of another record-id policy. It is a policy name,
+not a hash label.
+"""
+
+
+def value_row_identifiers(table: pa.Table, hasher: ArrowHasherProtocol) -> list[str]:
+    """Return each row's identifier derived from its values.
+
+    The identifier of a row is the labelled text form (``<label>:<hex>``,
+    ``ContentHash.to_string``) of the Arrow hasher's hash of that row alone, as a
+    one-row table (column names, Arrow types and values; the hash does not depend on
+    column order). Like every record id it is an opaque identifier, never treated as a
+    hash. Two rows hold one identifier exactly when the hasher gives their values and
+    types one hash (``-0.0`` as ``0.0``, every NaN as one NaN).
+    ``Constant`` names its one row this way (ITL-2213).
+
+    Args:
+        table: The source's rows, before any provenance column is added.
+        hasher: The data context's Arrow hasher.
+
+    Returns:
+        One identifier per row, in row order.
+    """
+    return [
+        hasher.hash_table(table.slice(index, 1)).to_string()
+        for index in range(table.num_rows)
+    ]
 
 
 def row_identifiers(
@@ -841,6 +876,7 @@ class SourceStreamBuilder:
         hash_in_key_order: bool = False,
         from_origin: bool = False,
         input_schema: pa.Schema | None = None,
+        record_ids_from_values: bool = False,
     ) -> SourceStreamResult:
         """Run the full enrichment pipeline.
 
@@ -882,6 +918,11 @@ class SourceStreamBuilder:
                 node, after that origin's own validation and decoding.
             input_schema: The Arrow schema to validate for stored logical types
                 when a conversion may have changed the fields in the table.
+            record_ids_from_values: Name each row by its values: its record id is
+                the labelled hash of the row as a one-row table
+                (``value_row_identifiers``), not its position or key. Needs no key
+                columns. The source carries ``RECORD_ID_POLICY_ROW_VALUES`` in its
+                content hash.
 
         Returns:
             SourceStreamResult with enriched stream and metadata.
@@ -958,7 +999,15 @@ class SourceStreamBuilder:
 
         # 3. The row identifiers (validates the key columns: a missing, null or
         # repeated key is refused here, before anything is hashed).
-        identifiers = row_identifiers(table, key_columns)
+        if record_ids_from_values:
+            if key_columns:
+                raise ValueError(
+                    "record_ids_from_values names each row by its values: it takes no "
+                    f"key columns, got {list(key_columns)}"
+                )
+            identifiers = value_row_identifiers(table, self._data_context.arrow_hasher)
+        else:
+            identifiers = row_identifiers(table, key_columns)
 
         # 4. Compute schema hash from the tag/data Arrow schemas (ITL-640).
         # Nullable flags in the incoming table are trusted as-is — callers must

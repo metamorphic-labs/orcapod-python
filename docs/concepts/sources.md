@@ -1704,6 +1704,90 @@ Only a source can do this. An operator rearranges rows and columns, and every da
 emits was already a data value of its input; turning a tag value into a data value creates
 new data, which is what a source is for.
 
+### `Constant`: values every row receives
+
+A function sometimes needs a value that is the same for every row: a threshold, a mode, a
+scale. `Constant` is a named source of one row with no tag column and one data column per
+value. Its name, the first argument, is required.
+Given to a function pod beside a stream with tags, the pod's automatic join is a cross
+product, so every row receives the values. A value is data like any other: it enters each
+row's hash, so stored results stay correct when it changes.
+
+```python
+import pyarrow as pa
+
+from orcapod import function_pod
+from orcapod.sources import ArrowTableSource, Constant
+
+
+@function_pod(output_keys="score")
+def score(brightness: float, threshold: float, mode: str) -> float:
+    factor = 2.0 if mode == "fast" else 1.0
+    return (brightness - threshold) * factor
+
+
+images = ArrowTableSource(
+    pa.table(
+        {
+            "subject": ["m1", "m1", "m2"],
+            "session": [1, 2, 1],
+            "brightness": [0.75, 1.25, 1.5],
+            "exposure": [10, 20, 30],
+        }
+    ),
+    tag_columns=["subject", "session"],
+    tag_only_columns=True,
+    infer_nullable=True,
+    source_id="images",
+)
+settings = Constant("settings", threshold=0.5, mode="fast")
+scores = score.pod(images, settings)
+print(scores.as_table().sort_by([("subject", "ascending"), ("session", "ascending")]).to_pylist())
+# [{'subject': 'm1', 'session': 1, 'score': 0.5}, {'subject': 'm1', 'session': 2, 'score': 1.5}, {'subject': 'm2', 'session': 1, 'score': 2.0}]
+print(settings.keys())
+# ((), ('mode', 'threshold'))
+print(settings.source_id)
+# constant_v1:settings
+```
+
+The rules:
+
+- The name is the source's name: the source id is `constant_v1:<name>`, and in a job the
+  name is the source's slot.
+- A value is exactly a `bool`, `int`, `float`, `str` or `bytes` (Arrow `bool`, `int64`,
+  `double`, `large_string`, `large_binary`), and every column is non-nullable. Anything
+  else is refused when the `Constant` is built, as is an `int` outside the `int64` range.
+  A NaN or infinite `float` is accepted.
+- The columns are in name order, whatever order the values are given in, so the order of
+  the keywords changes nothing. Values are given as keywords or as one mapping, never
+  both; the mapping form is for a name a keyword cannot spell.
+- The row's record id is an opaque identifier derived from the hash of its values (names,
+  Arrow types and values, `arrow_v1:<hex>`), so `True`, `1` and `1.0` give three record
+  ids. Values are compared as Orcapod hashes them: `-0.0` gives the record id of `0.0`,
+  and every NaN the same one; the value itself is stored as given. The source's content
+  hash is an address (its source id and schema), not the values.
+- **Build a `Constant` once and reuse the object.** Two `Constant`s built separately with
+  one name are two objects for one source, which a job refuses
+  (`InconsistentSourceError`), even when their values are equal.
+- A `Constant` is never cached: `CachedSource` refuses one (`ValueError`), also beneath
+  a proxy or another cache and in a saved job (a cache over a proxy bound to a `Constant`
+  later refuses every read), since a cache kept under the name would
+  hold the rows of every value given that name.
+
+```python
+same = Constant("settings", {"mode": "fast", "threshold": 0.5})
+print(same is settings, same.content_hash() == settings.content_hash())
+# False True
+odd = Constant("odd", {"with space": "x", "limit": float("inf")})
+print(odd.as_table().to_pylist())
+# [{'limit': inf, 'with space': 'x'}]
+```
+
+The slot of a `Constant` takes another value with `bind`:
+`job.bind(sources={"settings": Constant("settings", threshold=2.0, mode="fast")})` gives
+it the new value, and the next `job.run()` computes the job's steps again with it; binding
+back the first value and calling `job.run()` serves its rows from the stored results. `Constant` is provisional (below).
+
 ### Provisional sources
 
 Data context v1 freezes the hashes of Orcapod at the 0.4.0 release. A provisional source is
@@ -1716,12 +1800,13 @@ of its rows and of every step downstream of it, which then compute their results
 from orcapod.sources import PROVISIONAL_SOURCES
 
 print(sorted(PROVISIONAL_SOURCES))
-# ['DerivedSource', 'PollingSource']
+# ['Constant', 'DerivedSource', 'PollingSource']
 ```
 
 | Source | What is still open |
 |---|---|
 | `PollingSource` | Its default source id hashes the implementation's identity. Its provisional content hash holds the source id, implementation identity, sorted tag names and record ID columns. The tag and data schemas, including data-tags, enter the pipeline hash. |
+| `Constant` | Its identity, its record ids and its value types (ITL-2213) |
 | `DerivedSource`, both forms | the plain form (`node.as_source()`) hashes its full source id, Arrow schema identity, empty key tuple and record-id policy (ITL-1564); the `tags_as_data` form changed just before this release (ITL-1317) |
 
 So everything built on a `DerivedSource`, whether it came from `node.as_source()` or from
