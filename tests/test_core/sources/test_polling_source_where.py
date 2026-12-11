@@ -11,6 +11,7 @@ record ids.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 from datetime import date
 from pathlib import Path
@@ -20,6 +21,7 @@ import pyarrow as pa
 import pytest
 
 from orcapod import function_pod
+from orcapod.contexts import get_default_context
 from orcapod.core.operators.filter_mask import filter_table
 from orcapod.core.sources.cached_source import CachedSource
 from orcapod.core.sources.polling_source import PollingSource
@@ -363,6 +365,30 @@ def test_async_iteration_keeps_the_rows_the_sync_path_keeps(
     assert asyncio.run(collect()) == sync == [("a", 1), ("b", 2), ("c", 2)]
 
 
+@pytest.mark.parametrize("tag_columns", [("unit", "trial"), ("trial", "unit")])
+def test_async_rows_of_a_restricted_source_keep_its_data_context(
+    tag_columns: tuple[str, ...],
+) -> None:
+    # Review item on PR 768: the kept rows of a batch were rebuilt in the default
+    # data context, so a source of another context yielded rows of the default one.
+    custom = dataclasses.replace(get_default_context(), context_key="review:custom")
+    condition = cols("trial", "unit").is_in({(1, "a"), (2, "c")})
+
+    async def collect(source: PollingSource[int]) -> list[tuple[str, str, str]]:
+        rows: list[tuple[str, str, str]] = []
+        async for tag, data in source.async_iter_data():
+            rows.append((str(tag["unit"]), tag.data_context_key, data.data_context_key))
+        return sorted(rows)
+
+    rows = asyncio.run(
+        collect(_source(tag_columns, data_context=custom).where(condition))
+    )
+    assert rows == [
+        ("a", "review:custom", "review:custom"),
+        ("c", "review:custom", "review:custom"),
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Configs, jobs and the restriction rules
 # ---------------------------------------------------------------------------
@@ -379,6 +405,24 @@ def test_config_round_trips_the_condition() -> None:
     assert rebuilt.condition == restricted.condition
     assert rebuilt.content_hash() == restricted.content_hash()
     assert _keys(_poll_all(rebuilt)) == [("a", 1), ("c", 2)]
+
+
+@pytest.mark.parametrize(
+    "saved_where",
+    [
+        pytest.param({}, id="empty-mapping"),
+        pytest.param([], id="empty-list"),
+        pytest.param("unit = a", id="text"),
+        pytest.param(None, id="null"),
+    ],
+)
+def test_config_with_a_malformed_condition_is_refused(saved_where: object) -> None:
+    # Review item on PR 768: a present but malformed `where` was read as no
+    # restriction, so the loaded source read every row.
+    config = json.loads(json.dumps(_source().where(unit="a").to_config()))
+    config["where"] = saved_where
+    with pytest.raises(ValueError, match="saved PollingSource restriction"):
+        _ = PollingSource.from_config(config)
 
 
 @function_pod(output_keys="doubled")

@@ -962,7 +962,9 @@ class PollingSource(RootSource, Generic[T]):
 
         Raises:
             KeyError: If ``config`` is missing a required key.
-            ValueError: If the config does not state ``tag_only_columns``.
+            ValueError: If the config does not state ``tag_only_columns``, or
+                holds a ``where`` that is not a saved condition of at least one
+                column.
             ImportError: If the impl module cannot be imported.
             AttributeError: If the impl class does not exist in the module.
             TypeError: If the impl class cannot be instantiated.
@@ -983,12 +985,7 @@ class PollingSource(RootSource, Generic[T]):
             impl = impl_class.from_config(impl_config)
 
         polling_config = PollingConfig(**config.get("polling_config", {}))
-        saved_where = config.get("where")
-        condition = (
-            Condition.from_config(saved_where)
-            if isinstance(saved_where, Mapping)
-            else Condition()
-        )
+        condition = _saved_condition(config)
 
         def build(name: str | None) -> PollingSource[Any]:
             source = cls(
@@ -999,7 +996,7 @@ class PollingSource(RootSource, Generic[T]):
                 record_id_columns=config.get("record_id_columns"),
                 tag_only_columns=saved_tag_only_columns(config),
             )
-            if not condition.is_empty:
+            if condition is not None:
                 source._apply_restriction(condition)
             return source
 
@@ -1127,6 +1124,7 @@ class PollingSource(RootSource, Generic[T]):
             tag_columns=self._tag_columns,
             data_tags=self._data_tags,
             generated_record_id_column=stream.generated_record_id_column,
+            data_context=stream.data_context,
         )
 
     def _get_combined_stream(self) -> ArrowTableStream:
@@ -1626,3 +1624,38 @@ class PollingSource(RootSource, Generic[T]):
             logger.debug("PollingSource %r: calling impl.close()", self.source_id)
             await self._impl.close()
             logger.info("PollingSource %r: closed.", self.source_id)
+
+
+def _saved_condition(config: Mapping[str, Any]) -> Condition | None:
+    """Return the restriction a saved ``PollingSource`` config holds, if any.
+
+    An omitted ``where`` is no restriction. A present one must be what ``to_config``
+    writes: a mapping that decodes to a condition of at least one column. Anything
+    else is refused, never read as no restriction, so a malformed config cannot open
+    as a source that reads every row.
+
+    Args:
+        config: The saved source config.
+
+    Returns:
+        The saved condition, or ``None`` when the config holds no ``where``.
+
+    Raises:
+        ValueError: If ``where`` is present but is not a mapping, or decodes to a
+            condition without any column.
+    """
+    if "where" not in config:
+        return None
+    saved = config["where"]
+    if not isinstance(saved, Mapping):
+        raise ValueError(
+            "a saved PollingSource restriction ('where') must be a saved condition "
+            f"mapping; got {type(saved).__name__} {saved!r}"
+        )
+    condition = Condition.from_config(cast("Mapping[str, object]", saved))
+    if condition.is_empty:
+        raise ValueError(
+            "a saved PollingSource restriction ('where') must name at least one "
+            f"column; got {dict(saved)!r}"
+        )
+    return condition
