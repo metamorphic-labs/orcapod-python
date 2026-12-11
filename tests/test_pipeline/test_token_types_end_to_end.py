@@ -213,6 +213,7 @@ def _check_record_ids(stored: pa.Table) -> None:
             ContentHash.from_prefixed_digest(row["__node_content_hash"]),
             ContentHash.from_prefixed_digest(row["__pipeline_instance_id"]),
             uuid.UUID(bytes=row["__data_id"]),
+            node_hash=ContentHash.from_prefixed_digest(row["__node_hash"]),
         ).to_prefixed_digest()
         assert row["__pipeline_record_id"] == record
         assert row[KEY] == record

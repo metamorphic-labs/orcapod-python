@@ -288,15 +288,20 @@ class TestInstanceId:
 class TestRecordId:
     NODE = HASHER.hash_table(pa.table({"node": pa.array(["first"])}))
     OTHER_NODE = HASHER.hash_table(pa.table({"node": pa.array(["second"])}))
+    NAMES = HASHER.hash_table(pa.table({"names": pa.array(["left"])}))
+    OTHER_NAMES = HASHER.hash_table(pa.table({"names": pa.array(["right"])}))
 
     def test_the_preimage_is_the_labelled_node_hash_and_instance_id_and_the_result_id(
         self,
     ) -> None:
         instance = row_ids.instance_id(HASHER, _tag(), _data())
         result_id = uuid.uuid4()
-        preimage = row_ids.record_id_preimage(self.NODE, instance, result_id)
+        preimage = row_ids.record_id_preimage(
+            self.NODE, instance, result_id, node_hash=self.NAMES
+        )
         assert preimage.column_names == [
             "__node_content_hash",
+            "__node_hash",
             "__pipeline_instance_id",
             "__data_id",
         ]
@@ -304,42 +309,62 @@ class TestRecordId:
         assert preimage.to_pylist() == [
             {
                 "__node_content_hash": self.NODE.to_prefixed_digest(),
+                "__node_hash": self.NAMES.to_prefixed_digest(),
                 "__pipeline_instance_id": instance.to_prefixed_digest(),
                 "__data_id": result_id.bytes,
             }
         ]
         assert row_ids.record_id(
-            HASHER, self.NODE, instance, result_id
+            HASHER, self.NODE, instance, result_id, node_hash=self.NAMES
         ) == HASHER.hash_table(preimage)
+
+    def test_one_record_of_two_node_hashes_is_two_records(self) -> None:
+        """ITL-2237: one content hash under two slot-name chains is two records."""
+        instance = row_ids.instance_id(HASHER, _tag(), _data())
+        result_id = uuid.uuid4()
+        records = {
+            row_ids.record_id(HASHER, self.NODE, instance, result_id, node_hash=names)
+            for names in (self.NAMES, self.OTHER_NAMES, None)
+        }
+        assert len(records) == 3
 
     def test_another_result_of_one_instance_is_another_record(self) -> None:
         instance = row_ids.instance_id(HASHER, _tag(), _data())
         first, second = uuid.uuid4(), uuid.uuid4()
         assert row_ids.record_id(
-            HASHER, self.NODE, instance, first
-        ) != row_ids.record_id(HASHER, self.NODE, instance, second)
+            HASHER, self.NODE, instance, first, node_hash=self.NAMES
+        ) != row_ids.record_id(
+            HASHER, self.NODE, instance, second, node_hash=self.NAMES
+        )
         assert row_ids.record_id(
-            HASHER, self.NODE, instance, first
-        ) == row_ids.record_id(HASHER, self.NODE, instance, first)
+            HASHER, self.NODE, instance, first, node_hash=self.NAMES
+        ) == row_ids.record_id(HASHER, self.NODE, instance, first, node_hash=self.NAMES)
 
     def test_one_result_of_two_instances_is_two_records(self) -> None:
         other = {name: f"dict_v1:other::row_9::{name}" for name in DATA_VALUES}
         result_id = uuid.uuid4()
         assert row_ids.record_id(
-            HASHER, self.NODE, row_ids.instance_id(HASHER, _tag(), _data()), result_id
+            HASHER,
+            self.NODE,
+            row_ids.instance_id(HASHER, _tag(), _data()),
+            result_id,
+            node_hash=self.NAMES,
         ) != row_ids.record_id(
             HASHER,
             self.NODE,
             row_ids.instance_id(HASHER, _tag(), _data(tokens=other)),
             result_id,
+            node_hash=self.NAMES,
         )
 
     def test_one_instance_and_result_recorded_by_two_nodes_is_two_records(self) -> None:
         instance = row_ids.instance_id(HASHER, _tag(), _data())
         result_id = uuid.uuid4()
         assert row_ids.record_id(
-            HASHER, self.NODE, instance, result_id
-        ) != row_ids.record_id(HASHER, self.OTHER_NODE, instance, result_id)
+            HASHER, self.NODE, instance, result_id, node_hash=self.NAMES
+        ) != row_ids.record_id(
+            HASHER, self.OTHER_NODE, instance, result_id, node_hash=self.NAMES
+        )
 
     def test_the_three_ids_carry_the_arrow_label(self) -> None:
         tag, data = _tag(), _data()
@@ -347,7 +372,7 @@ class TestRecordId:
         for value in (
             row_ids.entry_id(HASHER, tag, data),
             instance,
-            row_ids.record_id(HASHER, instance, instance, uuid.uuid4()),
+            row_ids.record_id(HASHER, instance, instance, uuid.uuid4(), node_hash=None),
         ):
             assert value.to_prefixed_digest().startswith(b"arrow_v1:")
 

@@ -321,14 +321,6 @@ def _two_slot_names(database: Any) -> tuple[PipelineJob, PipelineJob]:
     return _job(database, "units"), _job(database, "cells")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "ITL-2237: the record id (and the operator row key) does not cover the node "
-        "hash, so the second job's rows are skipped as duplicates; awaiting the "
-        "developer's decision"
-    ),
-)
 @ORCHESTRATOR
 def test_two_jobs_with_other_slot_names_each_see_their_own_rows(
     orchestrator: str, tmp_path: Path

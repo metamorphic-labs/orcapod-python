@@ -189,9 +189,17 @@ def _instance_id_of_stored_row(row: pa.Table) -> ContentHash:
 
 
 def _record_id_of_stored_row(row: pa.Table) -> ContentHash:
-    """The record id, from a stored row: its node, its instance id, its result id."""
+    """The record id, from a stored row: its node (content hash and node hash), its
+    instance id, its result id."""
     return HASHER.hash_table(
-        row.select(["__node_content_hash", "__pipeline_instance_id", "__data_id"])
+        row.select(
+            [
+                "__node_content_hash",
+                "__node_hash",
+                "__pipeline_instance_id",
+                "__data_id",
+            ]
+        )
     )
 
 
@@ -244,12 +252,14 @@ def test_every_pipeline_row_gives_its_instance_and_record_id_again(
         # instance id and result id.
         (result_id,) = _values(row, "__data_id")
         (node_hash,) = _values(row, "__node_content_hash")
+        (names_hash,) = _values(row, "__node_hash")
         assert (
             row_ids.record_id(
                 HASHER,
                 ContentHash.from_prefixed_digest(node_hash),
                 ContentHash.from_prefixed_digest(instance),
                 uuid.UUID(bytes=result_id),
+                node_hash=ContentHash.from_prefixed_digest(names_hash),
             ).to_prefixed_digest()
             == record
         )
@@ -525,7 +535,6 @@ def test_neither_stored_column_is_part_of_the_row_key(orchestrator: str) -> None
             "__pipeline_entry_id",
             "__recorded_at",
             constants.DATA_CONTEXT_COL,
-            constants.NODE_HASH_COL,
         ]
     )
     for i in range(stored.num_rows):

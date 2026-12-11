@@ -631,13 +631,14 @@ class TestIdentityPinned:
         assert node.content_hash().to_string() == (
             "content_hash_v1:0600a518097bcd41bd5c0d67a2bc6bd380e33b35270bd1e988cae5aa52799f2a"
         )
+        # Moved once for ITL-2237: the row key covers the node hash.
         assert {
             key: value.removeprefix(b"arrow_v1:").hex()
             for key, value in _record_ids(node).items()
         } == {
-            "a": "000002714a9d371265fd62efd944a22a22927be8eaac7405b116e90e6cfee4ff90d20f",
-            "b": "000002d02b8d08fb37cac711d38340e4a049331a2c45c98129f2a96d484d216d609db8",
-            "c": "0000024196e163ca94bac72f1954dd686b5276b0c005d1da9912e5c0a7e5b42b78a39e",
+            "a": "00000246145c0b39884185df6f3ef7ee8815bb9994f6c3d66b14b1ea96bace1b57a053",
+            "b": "0000028e098bb9f3f78feceb5e5276769f429c7a8d67dba510511f41165eb1fa59b2c5",
+            "c": "000002911b05e7547840af34631cf8790f396ee1824d13d0dc43e94ce362ffcdb1464c",
         }
 
         records = node.get_all_records(columns={"source": True})

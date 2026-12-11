@@ -201,6 +201,7 @@ def test_two_nodes_sharing_a_table_each_keep_their_row_of_a_shared_instance(
             ContentHash.from_prefixed_digest(row["__node_content_hash"]),
             ContentHash.from_prefixed_digest(row["__pipeline_instance_id"]),
             uuid.UUID(bytes=row["__data_id"]),
+            node_hash=ContentHash.from_prefixed_digest(row["__node_hash"]),
         )
         assert record.to_prefixed_digest() == row[row_ids.RECORD_ID_COL]
         assert row[KEY] == row[row_ids.RECORD_ID_COL]

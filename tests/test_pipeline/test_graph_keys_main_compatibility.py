@@ -273,14 +273,59 @@ def frozen_run(job: PipelineJob, mode: str) -> dict[str, Any]:
         return run(job, mode)
 
 
+def ids_by_mains_rule(table: Any) -> Any:
+    """Check the ids that cover the node hash, and give them by main's rule.
+
+    ITL-2237 puts the node hash into a pipeline row's record id (and so into the
+    table's key) and into an operator-cache row's ``_record_hash``. Each stored
+    value is checked against this branch's rule, then replaced by the value main
+    gives the same row: the same preimage without ``__node_hash``.
+    """
+    import pyarrow as pa
+
+    from orcapod.contexts import get_default_context
+
+    hasher = get_default_context().arrow_hasher
+    rows = [table.slice(i, 1) for i in range(table.num_rows)]
+    if "__pipeline_record_id" in table.column_names:
+        preimage = [
+            "__node_content_hash",
+            "__node_hash",
+            "__pipeline_instance_id",
+            "__data_id",
+        ]
+        column = "__pipeline_record_id"
+    else:
+        preimage = [
+            name
+            for name in table.column_names
+            if name not in ("_record_hash", "__pipeline_entry_id", "__recorded_at")
+        ]
+        column = "_record_hash"
+    mains = {}
+    for row in rows:
+        stored = row[column][0].as_py()
+        assert hasher.hash_table(row.select(preimage)).to_prefixed_digest() == stored
+        without = [name for name in preimage if name != "__node_hash"]
+        mains[stored] = hasher.hash_table(row.select(without)).to_prefixed_digest()
+    for index, field in enumerate(table.schema):
+        if pa.types.is_binary(field.type) or pa.types.is_large_binary(field.type):
+            values = [
+                mains.get(value, value) for value in table[field.name].to_pylist()
+            ]
+            table = table.set_column(index, field, pa.array(values, type=field.type))
+    return table
+
+
 def stored_tables(path: Path) -> dict[str, Any]:
     """Every Delta table under *path*: its schema and its rows, sorted."""
     tables = {}
     for log in sorted(path.rglob("_delta_log")):
         table = DeltaTable(str(log.parent)).to_pyarrow_table()
-        # ITL-2237: compared without the writer's node hash, under main's layouts.
+        # ITL-2237: compared without the writer's node hash, under main's layouts,
+        # with the ids that cover it checked and given again by main's rule.
         if "__node_hash" in table.column_names:
-            table = table.drop(["__node_hash"])
+            table = ids_by_mains_rule(table).drop(["__node_hash"])
         name = str(log.parent.relative_to(path))
         for layout, mains in (("pdb_v3", "pdb_v2"), ("odb_v4", "odb_v3")):
             if name.endswith(layout):

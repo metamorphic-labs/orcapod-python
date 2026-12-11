@@ -1212,7 +1212,7 @@ are defined in one module, `core/row_ids.py`; never build one of these preimages
 |---|---|---|
 | entry id | user tags, system tags, the labelled input data hash | `__pipeline_entry_id` |
 | instance id | the entry id (labelled), the input's source-info tokens in name order | `__pipeline_instance_id` |
-| record id | the node's content hash (labelled), the instance id (labelled), the result id (`__data_id`) | `__pipeline_record_id` |
+| record id | the node's content hash (labelled), the node hash (labelled, or null; ITL-2237), the instance id (labelled), the result id (`__data_id`) | `__pipeline_record_id` |
 
 - A function node identifies a row by its **instance id** (tokens included): it is the plain
   lookup column of the pipeline table and the key of the node's in-memory cache. A new instance
@@ -1225,8 +1225,10 @@ are defined in one module, `core/row_ids.py`; never build one of these preimages
   result, each under its own record id. Never take the node's content hash out of the record
   id: the second node's row would be dropped as a duplicate. The row stores
   `__node_content_hash`, so it gives its record id again from its own columns. The row also
-  stores `__node_hash` (ITL-2237), which enters no row id (entry, instance or record) and
-  selects a stored view with `__node_content_hash`. A write skips only a row this node already stored under that record id; a
+  stores `__node_hash` (ITL-2237, developer decision): it enters the record id (two jobs
+  that bind the same sources under other slot names have one content hash and two node
+  hashes, and each keeps its row) and the operator cache's row key, never the entry or
+  instance id, and it selects a stored view with `__node_content_hash`. A write skips only a row this node already stored under that record id; a
   recompute has a new result id, so it writes a new row. There is no recomputation index:
   among the rows of one instance, `__recorded_at` says which is the latest.
 - Only side effects and functions that take the invocation context are keyed by the **entry

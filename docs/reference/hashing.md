@@ -434,8 +434,8 @@ test session with `-p tests.test_hashing.hash_site_trace`.
 | logical-type cell, scalar and container | a value-hashed cell's value hash | the Arrow table hash | `<identifier>::<label>:<digest>` with the label checked against the identifier; a container cell: count, then per element a marker, a u64 length and the element token | `hashing/visitors.py:SemanticHashingVisitor.visit_extension` |
 | entry-id preimage | the input row's data hash | the entry id, and through it the instance id, the record id and the side-effect log key | `b"<label>:" + digest` | `core/row_ids.py:entry_id_preimage` |
 | instance-id preimage | the row's entry id | the instance id | `b"<label>:" + digest` | `core/row_ids.py:instance_id_preimage` |
-| record-id preimage | the recording node's content hash, the row's instance id | the pipeline record id | `b"<label>:" + digest` | `core/row_ids.py:record_id_preimage` |
-| operator-cache row | the node content hash (`content_hash_v1`) | `_record_hash` | `b"<label>:" + digest` | `core/nodes/operator_node.py:OperatorJobNode._store_output_stream` |
+| record-id preimage | the recording node's content hash and node hash, the row's instance id | the pipeline record id | `b"<label>:" + digest` | `core/row_ids.py:record_id_preimage` |
+| operator-cache row | the node content hash (`content_hash_v1`) and node hash (`node_hash_v1`, or null) | `_record_hash` | `b"<label>:" + digest` | `core/nodes/operator_node.py:OperatorJobNode._store_output_stream` |
 | raw-stream tie-break | the Arrow hash (`arrow_v1`) of each row of a tie group | the canonical row order of a raw stream's identity table (compared as bytes, then the table is hashed whole) | `b"<label>:" + digest` | `utils/arrow_utils.py:canonical_identity_row_order` |
 | run snapshot | sink nodes' content hashes | the snapshot | `"<label>:<hex>"` | `pipeline/job.py:PipelineJob._prepare_run.<locals>.<genexpr>` |
 | pandas value hash | the ordered Arrow digest | the pandas value hash | `b"arrow_ordered_v1:" + digest` | `hashing/pandas_value_hash.py:pandas_frame_content_hash`, `hashing/pandas_value_hash.py:pandas_series_content_hash` |
@@ -1376,7 +1376,7 @@ next preimage with its label (`to_prefixed_digest()`).
 |---|---|---|---|
 | **entry id** | the row's user tags, its system tags and its labelled input data hash | side-effect pods: hit or miss; functions that take the invocation context: `invocation_hash` | the side-effect log (its row key and its `entry_id` column); the operator cache's `__pipeline_entry_id` column |
 | **instance id** | the entry id and the source-info tokens of the row's data, in name order | a function node's lookup: is this instance stored? | the pipeline table's plain column `__pipeline_instance_id` |
-| **record id** | the recording node's `content_hash_v1` hash (`__node_content_hash`), the instance id and the result id (`__data_id`) | names a pipeline table row | the pipeline table's key and its column `__pipeline_record_id` |
+| **record id** | the recording node's `content_hash_v1` hash (`__node_content_hash`), its `node_hash_v1` hash (`__node_hash`, null for a node without one), the instance id and the result id (`__data_id`) | names a pipeline table row | the pipeline table's key and its column `__pipeline_record_id` |
 
 An entry is what arrived: tags and data. An instance is an entry arriving with one provenance:
 when an upstream result is computed again, the same values arrive with new tokens, and that
@@ -1428,7 +1428,7 @@ preimage = tag.as_table(columns={"system_tags": True})
 | **Algorithm** | `StarfixArrowHasher.hash_table(preimage)` — single-row Arrow table hash |
 | **Output format** | `ContentHash`; `bytes` in `b"{method}:{digest}"` format where stored |
 | **Uniqueness guarantee** | Unique per `(tag lineage, input_data content)` |
-| **Known exclusions** | `NODE_CONTENT_HASH_COL` excluded: the table path does not determine it (with the default pipeline-hash scope one table holds the rows of several nodes), so a pipeline row stores it in `__node_content_hash` and the record id, the table's key, covers it (Site 8b); the entry id and the instance id are a function of the row alone. `__node_hash` (the node hash of the node that wrote the row, ITL-2237) enters no id: it is stored beside the row and selects a stored view. The source-info tokens are excluded by design: they are provenance, and enter the instance id. |
+| **Known exclusions** | `NODE_CONTENT_HASH_COL` excluded: the table path does not determine it (with the default pipeline-hash scope one table holds the rows of several nodes), so a pipeline row stores it in `__node_content_hash` and the record id, the table's key, covers it (Site 8b); the entry id and the instance id are a function of the row alone. `__node_hash` (the node hash of the node that wrote the row, ITL-2237) enters the record id, as the content hash does, and no other id: two jobs that bind the same sources under other slot names have one content hash and two node hashes. The source-info tokens are excluded by design: they are provenance, and enter the instance id. |
 
 ---
 
@@ -1609,7 +1609,7 @@ November 26, 2026; to be reconsidered in ITL-1475).
 
 | Field | Value |
 |---|---|
-| **Inputs** | `__node_content_hash` (the recording node's `content_hash_v1` digest with its label, `pa.large_binary()`), `__pipeline_instance_id` (the instance id's labelled digest, `pa.large_binary()`) and `__data_id` (the bytes of the result id, `pa.large_binary()`). A pipeline row stores the three columns, so it gives its record id again from its own columns |
+| **Inputs** | `__node_content_hash` (the recording node's `content_hash_v1` digest with its label, `pa.large_binary()`), `__node_hash` (the recording node's `node_hash_v1` digest with its label, or null, `pa.large_binary()`; ITL-2237), `__pipeline_instance_id` (the instance id's labelled digest, `pa.large_binary()`) and `__data_id` (the bytes of the result id, `pa.large_binary()`). A pipeline row stores the four columns, so it gives its record id again from its own columns |
 | **Algorithm** | `StarfixArrowHasher.hash_table(preimage)` |
 | **Output format** | `bytes` in `b"{method}:{digest}"` format, stored in `__pipeline_record_id`, and the table's key. One table holds the rows of every node with one pipeline hash, and two of them can record one instance with one stored result: the node's content hash in the preimage gives each its own record id, so each keeps its row (developer, November 26, 2026) |
 | **Uniqueness guarantee** | Unique per `(node, instance, result)` |

@@ -206,8 +206,8 @@ for the entry, including:
 |---|---|---|---|
 | `_input_source_<column>` | the input token's Arrow type | yes | The token of an input data column. The instance id hashes these fields under their stored names. |
 | `__pipeline_instance_id` | `large_binary` | yes | The row's instance id: the hash of its entry id (tags, system tags, input data hash) and the input's source-info tokens. The node looks a row up by it. |
-| `__node_hash` | `large_binary` | yes | The node hash of the node that recorded the row, with its label: the pipeline hash with the slot names. A stored view keeps the rows that hold both its node's content hash and its node hash. It enters no row id. Null for a node without a node hash (a step after a custom operator). |
-| `__pipeline_record_id` | `large_binary` | yes | The row's record id: the hash of the node's content hash (`__node_content_hash`), its instance id and the id of its result. It is the table's key. |
+| `__node_hash` | `large_binary` | yes | The node hash of the node that recorded the row, with its label: the pipeline hash with the slot names. A stored view keeps the rows that hold both its node's content hash and its node hash. It enters the record id, not the entry or instance id. Null for a node without a node hash (a step after a custom operator). |
+| `__pipeline_record_id` | `large_binary` | yes | The row's record id: the hash of the node's content hash (`__node_content_hash`), its node hash (`__node_hash`), its instance id and the id of its result. It is the table's key. |
 | `__pipeline_run_id` | `large_string` | yes | The ID of the job run that recorded the entry. A node run outside a job stores null. |
 | `__recorded_at` | `timestamp[us, tz=UTC]` | no | The UTC time the node recorded the entry. |
 
@@ -224,7 +224,7 @@ instance id and the id of its result
 `__pipeline_record_id`; it is the table's key. One table holds the rows of every
 node with one pipeline hash, told apart by `__node_content_hash` and `__node_hash`
 (two jobs can bind the same sources under other slot names: one content hash, two
-node hashes), and the record id covers the content hash: two such nodes that record one instance with one stored
+node hashes), and the record id covers both hashes: two such nodes that record one instance with one stored
 result have two record ids, and each keeps its row. A row is written unless this node already
 stored that record, so the table keeps every distinct record of every node:
 

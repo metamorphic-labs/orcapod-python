@@ -169,7 +169,11 @@ def instance_id(
 
 
 def record_id_preimage(
-    node_content_hash: "ContentHash", instance: "ContentHash", result_id: uuid.UUID
+    node_content_hash: "ContentHash",
+    instance: "ContentHash",
+    result_id: uuid.UUID,
+    *,
+    node_hash: "ContentHash | None",
 ) -> "pa.Table":
     """Build the preimage of a stored row's record id.
 
@@ -177,19 +181,26 @@ def record_id_preimage(
         node_content_hash: The content hash of the node that records the row.
         instance: The row's instance id.
         result_id: The id of the result the row points at.
+        node_hash: The node hash of the node that records the row, or ``None``
+            for a node without one (a step after a custom operator).
 
     Returns:
         A one-row table: ``__node_content_hash`` (``large_binary``, the labelled
-        digest of the node's content hash), then ``__pipeline_instance_id``
-        (``large_binary``, the labelled digest of the instance id), then
-        ``__data_id`` (``large_binary``, the bytes of the result id). A pipeline
-        row stores the three columns as they are here, so it gives its record id
-        again from its own columns.
+        digest of the node's content hash), then ``__node_hash`` (``large_binary``,
+        the labelled digest of the node hash, or null), then
+        ``__pipeline_instance_id`` (``large_binary``, the labelled digest of the
+        instance id), then ``__data_id`` (``large_binary``, the bytes of the
+        result id). A pipeline row stores the four columns as they are here, so it
+        gives its record id again from its own columns.
     """
     return pa.table(
         {
             constants.NODE_CONTENT_HASH_COL: pa.array(
                 [node_content_hash.to_prefixed_digest()], type=pa.large_binary()
+            ),
+            constants.NODE_HASH_COL: pa.array(
+                [None if node_hash is None else node_hash.to_prefixed_digest()],
+                type=pa.large_binary(),
             ),
             INSTANCE_ID_COL: pa.array(
                 [instance.to_prefixed_digest()], type=pa.large_binary()
@@ -206,23 +217,31 @@ def record_id(
     node_content_hash: "ContentHash",
     instance: "ContentHash",
     result_id: uuid.UUID,
+    *,
+    node_hash: "ContentHash | None",
 ) -> "ContentHash":
     """Return a stored row's record id.
 
-    It is the hash of the recording node's content hash, the row's instance id
-    and its result id. One pipeline table holds the rows of every node with one
-    pipeline hash (the default table scope): two such nodes that record the same
-    instance with the same stored result have two record ids, so each keeps its
-    own row, and the record id alone is the table's key (developer, November 26,
-    2026).
+    It is the hash of the recording node's content hash and node hash, the row's
+    instance id and its result id. One pipeline table holds the rows of every
+    node with one pipeline hash (the default table scope): two such nodes that
+    record the same instance with the same stored result have two record ids,
+    so each keeps its own row, and the record id alone is the table's key
+    (developer, November 26, 2026). Two jobs that bind the same sources under
+    other slot names have one content hash and two node hashes, so the node
+    hash is in it too (ITL-2237).
 
     Args:
         hasher: The Arrow hasher of the row's data context.
         node_content_hash: The content hash of the node that records the row.
         instance: The row's instance id.
         result_id: The id of the result the row points at.
+        node_hash: The node hash of the node that records the row, or ``None``
+            for a node without one.
 
     Returns:
         The record id.
     """
-    return hasher.hash_table(record_id_preimage(node_content_hash, instance, result_id))
+    return hasher.hash_table(
+        record_id_preimage(node_content_hash, instance, result_id, node_hash=node_hash)
+    )

@@ -1711,9 +1711,17 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             ),
         )
 
-        # Per-row record hashes for dedup: hash(tag + data + system_tags + node_content_hash).
-        # The node hash of the node that writes the rows (ITL-2237) is stored
-        # beside them and read back to select a stored view.
+        # The node hash of the node that writes the rows (ITL-2237) is part of the
+        # row key too: two jobs that bind the same sources under other slot names
+        # have one content hash and two node hashes, and each keeps its rows. It
+        # selects a stored view with the content hash.
+        output_table = output_table.append_column(
+            constants.NODE_HASH_COL,
+            pa.array([self._own_node_hash_value()] * n_rows, type=pa.large_binary()),
+        )
+
+        # Per-row record hashes for dedup:
+        # hash(tag + data + system_tags + node_content_hash + node_hash).
         # The same pass gives each row its entry id: its tags, system tags and the
         # hash of its data (``row_ids.entry_id``), the id a side effect keys the
         # row by. It is no part of the row key.
@@ -1736,9 +1744,6 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             0,
             self.HASH_COLUMN_NAME,
             pa.array(record_hashes, type=pa.large_binary()),
-        ).append_column(
-            constants.NODE_HASH_COL,
-            pa.array([self._own_node_hash_value()] * n_rows, type=pa.large_binary()),
         )
         # Appended after the row key is computed, so neither enters it: the entry
         # id, and the time of insertion. A row already stored is skipped below and

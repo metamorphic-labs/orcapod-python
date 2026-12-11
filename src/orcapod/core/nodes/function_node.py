@@ -4686,13 +4686,16 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         self._preflight_pipeline_write_schema()
 
         # The table is shared by the nodes of one pipeline hash: the record id
-        # covers this node's content hash, so another node's record of the same
-        # instance and result is another row. The record id is the row's key.
+        # covers this node's content hash and node hash (ITL-2237), so another
+        # node's record of the same instance and result is another row, also one
+        # bound to the same sources under other slot names. The record id is the
+        # row's key.
         record = row_ids.record_id(
             self.data_context.arrow_hasher,
             self.content_hash(),
             ContentHash.from_prefixed_digest(instance_id),
             data_record_id,
+            node_hash=self._stored_view_node_hash(),
         )
         row_key = record.to_prefixed_digest()
 

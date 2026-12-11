@@ -164,13 +164,6 @@ def test_equal_content_nodes_share_a_table_but_not_their_rows(run_async: bool) -
     assert reader.get_all_records() is None
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "ITL-2237: the record id does not cover the node hash, so the second job's "
-        "rows are skipped as duplicates; awaiting the developer's decision"
-    ),
-)
 @pytest.mark.parametrize("run_async", [False, True])
 def test_equal_content_nodes_each_store_their_rows(run_async: bool) -> None:
     """After both runs each job reads its own rows of the shared table."""

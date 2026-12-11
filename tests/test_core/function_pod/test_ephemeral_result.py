@@ -450,7 +450,11 @@ class TestBulkResolution:
             existing["__pipeline_instance_id"][0].as_py()
         )
         record = row_ids.record_id(
-            hasher, node.content_hash(), instance, ephemeral_result_id
+            hasher,
+            node.content_hash(),
+            instance,
+            ephemeral_result_id,
+            node_hash=node.node_hash(),
         )
         recorded = existing["__recorded_at"][0].as_py()
         shift = datetime.timedelta(minutes=1 if later == "ephemeral" else -1)
@@ -922,6 +926,7 @@ class TestAddPipelineRecordIndexed:
             node.content_hash(),
             ContentHash.from_prefixed_digest(node.compute_instance_id(tag, data)),
             result_id,
+            node_hash=node.node_hash(),
         ).to_prefixed_digest()
         assert all_records.column(row_ids.RECORD_ID_COL).to_pylist() == [expected]
         # The table's key is the record id, which covers the node's content hash.
