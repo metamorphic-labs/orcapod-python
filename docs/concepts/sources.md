@@ -1769,6 +1769,9 @@ The rules:
 - **Build a `Constant` once and reuse the object.** Two `Constant`s built separately with
   one name are two objects for one source, which a job refuses
   (`InconsistentSourceError`), even when their values are equal.
+- A `Constant` is never cached: `CachedSource` refuses one (`ValueError`), also beneath
+  a proxy or another cache and in a saved job, since a cache kept under the name would
+  hold the rows of every value given that name.
 
 ```python
 same = Constant("settings", {"mode": "fast", "threshold": 0.5})

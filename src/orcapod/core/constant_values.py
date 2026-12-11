@@ -113,8 +113,9 @@ def exact_saved_constant_value(token: str, saved: object) -> ConstantValue:
         The value, of the type the token names.
 
     Raises:
-        ValueError: When the token names no accepted type, or saved hex text is not
-            hex.
+        ValueError: When the token names no accepted type, saved hex text is not
+            hex, or a saved float is a bare NaN or infinity (only the tagged form
+            is valid).
         TypeError: When the saved value is not of the form the token names.
     """
     if token not in CONSTANT_VALUE_TYPES:
@@ -132,6 +133,13 @@ def exact_saved_constant_value(token: str, saved: object) -> ConstantValue:
         )
     if token == "bytes":
         return bytes.fromhex(saved)  # pyright: ignore[reportArgumentType]  # checked above
+    if token == "float" and not math.isfinite(saved):  # pyright: ignore[reportArgumentType]  # a float, checked above
+        # A bare non-finite number (``1e999`` or ``NaN`` in the JSON text) is not
+        # the saved form: only the tagged form is.
+        raise ValueError(
+            f"a saved NaN or infinite float must be saved as "
+            f'{{"float": "nan" | "inf" | "-inf"}}, got the bare number {saved!r}'
+        )
     return saved  # pyright: ignore[reportReturnType]  # checked above
 
 

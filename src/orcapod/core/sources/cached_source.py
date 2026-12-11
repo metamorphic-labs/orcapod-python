@@ -22,6 +22,7 @@ from orcapod.core.output_bindings import (
 )
 from orcapod.config import OrcapodConfig
 from orcapod.core.sources.base import RootSource
+from orcapod.core.sources.constant_source import Constant
 from orcapod.core.sources.source_proxy import SourceProxy
 from orcapod.core.sources.source_ids import parse_source_id
 from orcapod.core.sources.stream_builder import (
@@ -108,6 +109,61 @@ def _recorded_at_field() -> "pa.Field[pa.DataType]":
     )
 
 
+def _constant_cache_error() -> ValueError:
+    """The refusal of a cache over a ``Constant`` (ITL-2213)."""
+    return ValueError(
+        "A Constant cannot be cached: its one row is built from its values, so a cache "
+        "has nothing to keep, and a cache shared by two Constants of one name would "
+        "present the rows of both. Use the Constant itself."
+    )
+
+
+def _refuse_constant_beneath(source: SourceProtocol) -> None:
+    """Refuse a cache over a ``Constant``, also through a proxy, a cache or a slot.
+
+    A cache keeps every row it was ever given under the source's identity, and a
+    Constant's identity is its name, not its values: two Constants of one name over one
+    cache database would read as two rows (ITL-2213). A Constant has nothing to cache,
+    so a cache over one is refused (when in doubt, refuse).
+
+    Raises:
+        ValueError: If ``source``, or a live source it reads, is a ``Constant``.
+    """
+    from orcapod.pipeline.restrictions import streams_beneath
+
+    visited: list[StreamProtocol] = []
+    pending: list[StreamProtocol] = [source]
+    while pending:
+        current = pending.pop()
+        if any(current is seen for seen in visited):
+            continue
+        visited.append(current)
+        if isinstance(current, Constant):
+            raise _constant_cache_error()
+        pending.extend(streams_beneath(current))
+
+
+def _refuse_saved_constant(config: Mapping[str, Any]) -> None:
+    """Refuse a saved cache config over a ``Constant``, also through nested caches.
+
+    Read from the config before the inner source is rebuilt, since a nested cache that
+    fails to rebuild is replaced by a ``SourceProxy`` that reads no ``Constant``.
+
+    Raises:
+        ValueError: If the saved inner source, or one beneath a saved inner cache, is
+            a ``Constant``.
+    """
+    inner: object = config.get("inner_source")
+    while isinstance(inner, Mapping):
+        saved = cast("Mapping[str, Any]", inner)
+        kind = saved.get("source_type")
+        if kind == Constant.SOURCE_KIND:
+            raise _constant_cache_error()
+        if kind != CachedSource.SOURCE_KIND:
+            return
+        inner = saved.get("inner_source")
+
+
 class CachedSource(RootSource):
     """DB-backed wrapper around a source that caches every data.
 
@@ -189,13 +245,15 @@ class CachedSource(RootSource):
         not another implementation reading the data.
 
         Raises:
-            ValueError: If ``source`` is restricted (a condition or a limit).
+            ValueError: If ``source`` is restricted (a condition or a limit), or is
+                or reads a ``Constant`` (``_refuse_constant_beneath``).
             UnstorableColumnError: If ``cache_database`` cannot store the cache's
                 own columns, as with ``__recorded_at`` on SQLite (ITL-1766).
         """
         from orcapod.pipeline.restrictions import refuse_restricted_cache_input
 
         refuse_restricted_cache_input(source)
+        _refuse_constant_beneath(source)
         if data_context is None:
             data_context = source.data_context_key
         super().__init__(
@@ -306,16 +364,18 @@ class CachedSource(RootSource):
 
     @classmethod
     def check_saved_config(cls, config: dict[str, Any]) -> None:
-        """Refuse unsupported inline cache database configurations on job load.
+        """Refuse unsupported saved cache configurations on job load.
 
         Args:
             config: The saved cached source configuration.
 
         Raises:
-            ValueError: If the cache database has an unsupported SpiralDB config.
+            ValueError: If the cache database has an unsupported SpiralDB config, or
+                the saved inner source is a ``Constant`` (ITL-2213).
         """
         from orcapod.pipeline.serialization import spiraldb_saved_config_refusal
 
+        _refuse_saved_constant(config)
         if (
             reason := spiraldb_saved_config_refusal(config.get("cache_database"))
         ) is not None:
@@ -380,6 +440,7 @@ class CachedSource(RootSource):
         from orcapod.pipeline.restrictions import refuse_restricted_cache_config
 
         refuse_restricted_cache_config(config["inner_source"])
+        _refuse_saved_constant(config)
         inner_source = resolve_source_from_config(
             config["inner_source"], fallback_to_proxy=True, db_registry=db_registry
         )

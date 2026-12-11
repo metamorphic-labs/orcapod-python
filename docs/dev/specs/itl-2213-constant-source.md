@@ -136,7 +136,18 @@ and `non_finite_float_from_config`, the writer and reader pair moved out of
 `types/condition.py` so both share one copy; a NaN's payload is not kept; `-0.0` is saved
 as `-0.0`). `from_config` rebuilds through the constructor, `Constant(name, values)`. A saved value must already be of the form its token names, as JSON decodes it,
 and is never converted (`constant_values.exact_saved_constant_value`): under the `float`
-token a dict is accepted only in exactly that form; an unknown token is a `ValueError`. A config without a name is refused.
+token a dict is accepted only in exactly that form, and a bare non-finite number (JSON
+`1e999` or `NaN`, which `json.loads` reads as a float) is a `ValueError`; an unknown token
+is a `ValueError`. A config without a name is refused.
+
+## No cache
+
+A `CachedSource` over a `Constant` is refused at construction (`ValueError`), also
+beneath a proxy, another cache or a job slot, and a saved cache config over one is
+refused on load, before the inner source is rebuilt (coordinator decision on the Codex
+review of 471198b). A cache keeps every row it is given under the source's identity,
+which is the name, not the values: two `Constant`s of one name with other values over
+one cache database would read as two rows. A `Constant` has nothing to cache.
 
 ## Public API and docs
 

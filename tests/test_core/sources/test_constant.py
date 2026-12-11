@@ -34,9 +34,11 @@ from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.sources import (
     PROVISIONAL_SOURCES,
     ArrowTableSource,
+    CachedSource,
     Constant,
     DictSource,
 )
+from orcapod.core.sources.source_proxy import SourceProxy
 from orcapod.utils.schema_utils import ReservedColumnNameError
 from orcapod.utils.provisional import (
     recording_provisional_uses,
@@ -641,25 +643,29 @@ def test_a_job_over_a_constant_on_both_orchestrators(
     ]
 
 
-def test_rebinding_the_slot_recomputes_and_the_same_value_is_served_from_the_cache() -> (
-    None
-):
+@pytest.mark.parametrize(
+    "orchestrator", [SyncPipelineOrchestrator, AsyncPipelineOrchestrator]
+)
+def test_rebinding_the_slot_recomputes_and_the_same_value_is_served_from_the_cache(
+    orchestrator: type,
+) -> None:
+    # Review item on PR 753 (Codex, 471198b): the async orchestrator too.
     first = Constant("params", threshold=0.5, mode="slow")
     job = _job(first)
     CALLS.clear()
-    job.run()
+    job.run(orchestrator=orchestrator())
     assert len(CALLS) == 3
     assert [row["out"] for row in _job_rows(job)] == [0.5, 1.0, 1.5]
 
     CALLS.clear()
     job.bind(sources={"params": Constant("params", threshold=2.0, mode="slow")})
-    job.run()
+    job.run(orchestrator=orchestrator())
     assert CALLS == [(2.0, "slow")] * 3
     assert [row["out"] for row in _job_rows(job)] == [2.0, 4.0, 6.0]
 
     CALLS.clear()
     job.bind(sources={"params": first})
-    job.run()
+    job.run(orchestrator=orchestrator())
     assert CALLS == []
     assert [row["out"] for row in _job_rows(job)] == [0.5, 1.0, 1.5]
 
@@ -833,3 +839,91 @@ def test_from_config_through_json_gives_the_value_back(value: Any) -> None:
     loaded = Constant.from_config(json.loads(json.dumps(source.to_config())))
     assert _identity(loaded) == _identity(source)
     assert type(loaded.values["v"]) is type(value)
+
+
+@pytest.mark.parametrize(
+    ("saved_text", "match"),
+    [("1e999", "bare number inf"), ("-1e999", "bare number -inf"), ("NaN", "nan")],
+)
+def test_from_config_refuses_a_bare_non_finite_float(
+    saved_text: str, match: str
+) -> None:
+    # Review item on PR 753 (Codex, 471198b): json.loads reads 1e999 as inf and NaN as
+    # nan; only the tagged {"float": ...} form is a saved non-finite float.
+    config = json.loads(json.dumps(Constant("params", x=0.5).to_config()))
+    text = json.dumps(config).replace("0.5", saved_text)
+    loaded = json.loads(text)
+    assert not math.isfinite(loaded["values"][0]["value"])
+    with pytest.raises(ValueError, match=f"saved value 'x'.*{match}"):
+        Constant.from_config(loaded)
+
+
+@pytest.mark.parametrize("value", [math.inf, -math.inf, math.nan])
+def test_from_config_accepts_the_tagged_non_finite_float(value: float) -> None:
+    source = Constant("params", x=value)
+    config = json.loads(json.dumps(source.to_config()))
+    assert type(config["values"][0]["value"]) is dict
+    loaded = Constant.from_config(config)
+    assert loaded.content_hash() == source.content_hash()
+    assert _record_id(loaded) == _record_id(source)
+    assert math.isnan(value) or loaded.values["x"] == value
+
+
+# ---------------------------------------------------------------------------
+# No cache over a Constant
+# ---------------------------------------------------------------------------
+
+
+def test_a_cache_over_a_constant_is_refused() -> None:
+    # Review item on PR 753 (Codex, 471198b): two Constants of one name over one cache
+    # database read as two rows. A Constant has nothing to cache: refused.
+    cache = InMemoryArrowDatabase()
+    with pytest.raises(ValueError, match="A Constant cannot be cached"):
+        CachedSource(Constant("params", x=1), cache_database=cache)
+    with pytest.raises(ValueError, match="A Constant cannot be cached"):
+        CachedSource(Constant("params", x=1, y="a"), cache_database=cache)
+    assert cache.list_table_paths() == []
+
+
+def test_a_cache_over_a_proxy_of_a_constant_is_refused() -> None:
+    constant = Constant("params", x=1)
+    proxy = SourceProxy(
+        constant.source_id,
+        constant.content_hash().to_string(),
+        constant.pipeline_hash().to_string(),
+        *constant.output_schema(),
+    )
+    proxy.bind(constant)
+    with pytest.raises(ValueError, match="A Constant cannot be cached"):
+        CachedSource(proxy, cache_database=InMemoryArrowDatabase())
+
+
+def test_a_saved_cache_over_a_constant_is_refused_on_load(
+    tmp_path: pathlib.Path,
+) -> None:
+    job = PipelineJob(name="saved", database=InMemoryArrowDatabase())
+    with job:
+        _ = AddTags({"run": 1})(Constant("params", x=1, y="a"), label="tagged")
+    path = tmp_path / "job.json"
+    job.save(str(path))
+    saved = json.loads(path.read_text())
+    inner = saved["bindings"]["sources"]["params"]
+    assert inner["source_type"] == "constant"
+    cached = {
+        "source_type": "cached",
+        "inner_source": inner,
+        "cache_database": {
+            "type": "in_memory",
+            "base_path": [],
+            "max_hierarchy_depth": 10,
+        },
+    }
+    saved["bindings"]["sources"]["params"] = cached
+    path.write_text(json.dumps(saved))
+    with pytest.raises(ValueError, match="A Constant cannot be cached"):
+        PipelineJob.load(str(path), database=InMemoryArrowDatabase())
+    with pytest.raises(ValueError, match="A Constant cannot be cached"):
+        CachedSource.from_config(cached)
+    nested = {**cached, "inner_source": cached}
+    with pytest.raises(ValueError, match="A Constant cannot be cached"):
+        CachedSource.from_config(nested)

@@ -612,7 +612,8 @@ Orcapod pins the hashes it stores or embeds in names in the golden folder of the
   "make polling source provisional"; ITL-1331: "Let's also make DerivedSource as
   provisional?", both forms): `orcapod.sources.PROVISIONAL_SOURCES`
   (`core/sources/provisional.py`) is the one list (today `PollingSource`, its identity
-  decided by ITL-1316, and `DerivedSource`, plain and `tags_as_data`, by ITL-1317), each
+  decided by ITL-1316, `DerivedSource`, plain and `tags_as_data`, by ITL-1317, and
+  `Constant`, by ITL-2213), each
   listed class sets `PROVISIONAL = True` (declared on `RootSource`, which warns when one is
   constructed, also through `node.as_source()`, `from_config` and a loaded job), and building
   one issues `ProvisionalHashWarning` once per source kind per process. Everything downstream
