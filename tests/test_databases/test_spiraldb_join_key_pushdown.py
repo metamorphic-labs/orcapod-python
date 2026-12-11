@@ -649,10 +649,10 @@ def test_typed_join_keys_with_nulls_match_the_whole_read(
     if multiple:
         # The scan can return a superset of the requested tuples within these prefixes.
         assert scan.rows_read == 3
-        first_key, second_key = pa.array(values, arrow_type).to_pylist()
+        keys = table.column("key")
         assert restrictions == [
             cols("probe", "unit", "key").is_in(
-                [("A", 1, first_key), ("B", 2, second_key)]
+                [("A", 1, keys[0].as_py()), ("B", 2, keys[1].as_py())]
             )
         ]
     else:
