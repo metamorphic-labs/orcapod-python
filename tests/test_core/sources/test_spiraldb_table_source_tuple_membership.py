@@ -1101,3 +1101,162 @@ def test_an_unfiltered_ranged_fake_scan_replays_its_ranges_once(project, monkeyp
     assert scans and all(s.filter is None for s in scans)
     assert calls == len(scans)
     assert table.num_rows == 2
+
+
+def _planning_work(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Record every planning work counter a scan creates (``_PlanningWork``)."""
+    made: list[Any] = []
+    base = connector_module._PlanningWork  # pyright: ignore[reportPrivateUsage]  # the test is about it
+
+    class Recorded(base):
+        def __init__(self, limit: int) -> None:
+            super().__init__(limit)
+            made.append(self)
+
+    monkeypatch.setattr(connector_module, "_PlanningWork", Recorded)
+    return made
+
+
+def _three_keys_source(
+    project: Any, name: str, keys: list[str], rows: list[tuple[int, ...]]
+) -> SpiralDBTableSource:
+    """Return a source keyed by ``keys`` (int64) holding ``rows``, each followed by its
+    payload, the row's position times ten."""
+    arrays = [pa.array([row[i] for row in rows], pa.int64()) for i in range(len(keys))]
+    arrays.append(pa.array([10 * i for i in range(len(rows))], pa.int64()))
+    table = pa.Table.from_arrays(arrays, names=[*keys, "payload"])
+    return _write(project, name, table, keys)
+
+
+def _sorted_payloads(table: pa.Table) -> list[int]:
+    """Return the table's payloads, sorted."""
+    return sorted(cast("list[int]", table["payload"].to_pylist()))
+
+
+def _planned(work: list[Any]) -> int:
+    """Return the values the last scan's planning examined."""
+    assert work
+    return work[-1].spent
+
+
+class TestPlanningWork:
+    """Planning is linear in the conditions' sizes, counted in values examined, never
+    quadratic in them (Codex round 2 and the coordinator, PR 763)."""
+
+    def test_overlapping_tuple_prefixes_plan_in_linear_work(self, project, monkeypatch):
+        """``(x, a)`` and ``(x, b)`` tuples sharing ``x``: every point of ``(x, a)``
+        allows the same ``n`` values of ``b``. They are computed and bounded once, not
+        copied and rescanned once per point (n * n = 400,000,000 values)."""
+        n = 20_000
+        source = _three_keys_source(
+            project, "overlap", ["x", "a", "b"], [(0, 1, 1), (0, 2, n + 5), (1, 1, 1)]
+        )
+        work = _planning_work(monkeypatch)
+        table = source.where(
+            cols("x", "a").is_in([(0, i) for i in range(n)]),
+            cols("x", "b").is_in([(0, i) for i in range(n)]),
+        ).as_table()
+
+        assert table["payload"].to_pylist() == [0]
+        assert _planned(work) < 10 * n
+        # Point ranges over (x, a), each with b bounded by the values allowed.
+        ranges = _ranges(fake_spiral_sdk.scan_log[-1])
+        assert len(ranges) == n
+        assert ranges[0] == (((0, 0, 0), True), ((0, 0, n - 1), True))
+
+    def test_leading_membership_and_a_large_tuple_set(self, project, monkeypatch):
+        """Three values of the leading key ``v`` and 20,000 ``(a, b)`` tuples: the
+        values of ``b`` each ``a`` allows are computed once per ``a``, not once per
+        ``(v, a)``, and the plan keeps point ranges over ``(v, a)``."""
+        tuples = [(a, b) for a in range(100) for b in range(200)]
+        source = _three_keys_source(
+            project,
+            "leading_in",
+            ["v", "a", "b"],
+            [(1, 5, 7), (2, 5, 250), (4, 5, 7), (3, 99, 199), (2, 100, 0)],
+        )
+        work = _planning_work(monkeypatch)
+        table = source.where(
+            col("v").is_in({1, 2, 3}), cols("a", "b").is_in(tuples)
+        ).as_table()
+
+        assert _sorted_payloads(table) == [0, 30]
+        assert _planned(work) < 4 * len(tuples)
+        ranges = _ranges(fake_spiral_sdk.scan_log[-1])
+        # 3 * 100 points of (v, a); 3 * 20,000 points of (v, a, b) pass the budget.
+        assert ranges == [
+            (((v, a, 0), True), ((v, a, 199), True))
+            for v in (1, 2, 3)
+            for a in range(100)
+        ]
+
+    def test_leading_equality_and_a_large_tuple_set(self, project, monkeypatch):
+        """An equality on ``v`` with the same tuples: one point range per tuple."""
+        tuples = [(a, b) for a in range(100) for b in range(200)]
+        source = _three_keys_source(
+            project,
+            "leading_eq",
+            ["v", "a", "b"],
+            [(2, 5, 7), (2, 5, 250), (1, 5, 7), (2, 99, 199)],
+        )
+        work = _planning_work(monkeypatch)
+        table = source.where(col("v") == 2, cols("a", "b").is_in(tuples)).as_table()
+
+        assert _sorted_payloads(table) == [0, 30]
+        assert _planned(work) < 4 * len(tuples)
+        assert _point_ranges(fake_spiral_sdk.scan_log[-1]) == [
+            (2, a, b) for a, b in tuples
+        ]
+
+    def test_two_constant_equalities_and_a_large_tuple_set(self, project, monkeypatch):
+        """Equalities on two leading key columns and the tuples on the next two: one
+        point range per tuple, in linear work."""
+        tuples = [(a, b) for a in range(100) for b in range(200)]
+        source = _three_keys_source(
+            project,
+            "two_equalities",
+            ["p", "q", "a", "b"],
+            [(1, 2, 5, 7), (1, 3, 5, 7), (1, 2, 5, 250), (1, 2, 99, 199)],
+        )
+        work = _planning_work(monkeypatch)
+        table = source.where(
+            col("p") == 1, col("q") == 2, cols("a", "b").is_in(tuples)
+        ).as_table()
+
+        assert _sorted_payloads(table) == [0, 30]
+        assert _planned(work) < 4 * len(tuples)
+        assert _point_ranges(fake_spiral_sdk.scan_log[-1]) == [
+            (1, 2, a, b) for a, b in tuples
+        ]
+
+    def test_past_the_limit_the_bare_prefix_ranges_keep_the_rows(
+        self, project, monkeypatch
+    ):
+        """Past the work limit the prefix stops and its ranges stay bare; the tuples
+        are matched after the read, so the rows are those of the narrowed plan."""
+        source = _three_keys_source(
+            project,
+            "work_limit",
+            ["x", "a", "b"],
+            [(0, 1, 3), (0, 2, 9), (0, 1, 9), (0, 3, 3), (1, 1, 3)],
+        )
+
+        def rows() -> list[int]:
+            return _sorted_payloads(
+                source.where(
+                    cols("x", "a").is_in({(0, 1), (0, 2)}),
+                    cols("x", "b").is_in({(0, 3), (0, 9)}),
+                ).as_table()
+            )
+
+        narrowed = rows()
+        assert _point_ranges(fake_spiral_sdk.scan_log[-1]) == [
+            (0, 1, 3),
+            (0, 1, 9),
+            (0, 2, 3),
+            (0, 2, 9),
+        ]
+        monkeypatch.setattr(connector_module, "_MAX_PLANNING_WORK", 1)
+        monkeypatch.setattr(connector_module, "_PLANNING_WORK_PER_VALUE", 0)
+        assert rows() == narrowed == [0, 10, 20]
+        assert _ranges(fake_spiral_sdk.scan_log[-1]) == [(((0,), True), ((0,), True))]

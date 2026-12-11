@@ -1069,6 +1069,48 @@ One condition alone (a membership, a tuple membership) gives one range per value
 distinct prefix, whatever its size; a key column whose points would multiply past both
 this and the largest condition's own size ends the prefix instead."""
 
+_MAX_PLANNING_WORK = 1_000_000
+"""The fewest values planning a scan's key ranges may examine (ITL-2242, PR 763 review).
+
+Planning may examine this many, or ``_PLANNING_WORK_PER_VALUE`` per value its conditions
+hold, whichever is more; past it planning stops, and the ranges it has not narrowed yet
+stay bare (``_PlanningWork``)."""
+
+_PLANNING_WORK_PER_VALUE = 4
+"""The values planning may examine per value of the scan's conditions (ITL-2242)."""
+
+
+class _PlanningTooCostly(Exception):
+    """Planning has examined more values than its limit (``_PlanningWork``)."""
+
+
+class _PlanningWork:
+    """Counts the values planning a scan's key ranges examines (ITL-2242).
+
+    Every set of values a point allows on a key column, and every bound taken from one,
+    is charged by its size when it is computed. Past the limit ``charge`` raises
+    ``_PlanningTooCostly``: the prefix stops growing, and the ranges are the bare prefix
+    ranges, the tuples then matched exactly after the read, so the rows never change.
+
+    Attributes:
+        limit: The most values planning may examine.
+        spent: The values examined so far.
+    """
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.spent = 0
+
+    def charge(self, count: int) -> None:
+        """Count ``count`` more values examined.
+
+        Raises:
+            _PlanningTooCostly: When the values examined pass the limit.
+        """
+        self.spent += count
+        if self.spent > self.limit:
+            raise _PlanningTooCostly
+
 
 class _TupleCheck:
     """The part of a tuple membership compared after the read (ITL-2242), vectorized.
@@ -1240,6 +1282,8 @@ def _plan_tuples(
         ]
         for scan_tuple in tuples
     ]
+    size = sum(len(rows) for rows in physical_rows) + sum(len(t.values) for t in terms)
+    work = _PlanningWork(max(_MAX_PLANNING_WORK, _PLANNING_WORK_PER_VALUE * size))
 
     def single(column: str) -> tuple[dict[Any, Any] | None, dict[Any, Any]]:
         """The values the column's equalities and memberships allow (physical to
@@ -1280,9 +1324,11 @@ def _plan_tuples(
         there (``None`` when nothing fixes it), the largest single condition's size,
         and the literals the tuples give.
 
-        When no tuple membership links the column to a prefix column, every point
-        allows the same values: they are computed once, and the same set is returned
-        for every point (callers never change it)."""
+        Points that agree on the prefix columns the tuple memberships link to the
+        column allow the same values: they are computed once per such projection, and
+        the same set is returned for each of those points (callers never change it).
+        Each computation starts from the smallest set involved and is charged to
+        ``work``; it may raise ``_PlanningTooCostly``."""
         known: dict[Any, Any] = {}
         largest = 0 if allowed is None else len(allowed)
         indexes: list[tuple[list[int], dict[tuple[Any, ...], set[Any]]]] = []
@@ -1302,23 +1348,30 @@ def _plan_tuples(
             largest = max(largest, len(rows))
         if allowed is None and not indexes:
             return lambda point: None, largest, known
-        if not any(places for places, _ in indexes):
-            # The same values for every point: compute them once.
-            found: set[Any] | None = None if allowed is None else set(allowed)
-            for _, index in indexes:
-                got = index.get((), set())
-                found = set(got) if found is None else found & got
-            assert found is not None
-            same = {value for value in found if in_range(column, value)}
-            return lambda point: same, largest, known
+        computed: dict[tuple[tuple[Any, ...], ...], set[Any]] = {}
+        empty: set[Any] = set()
 
         def values(point: tuple[Any, ...]) -> set[Any] | None:
-            found: set[Any] | None = None if allowed is None else set(allowed)
-            for places, index in indexes:
-                got = index.get(tuple(point[p] for p in places), set())
-                found = set(got) if found is None else found & got
-            assert found is not None
-            return {value for value in found if in_range(column, value)}
+            projection = tuple(tuple(point[p] for p in places) for places, _ in indexes)
+            found = computed.get(projection)
+            if found is not None:
+                return found
+            sets: list[Any] = [
+                index.get(part, empty)
+                for (_, index), part in zip(indexes, projection, strict=True)
+            ]
+            if allowed is not None:
+                sets.append(allowed)  # a dict: membership by its keys
+            smallest = min(sets, key=len)
+            others = [other for other in sets if other is not smallest]
+            work.charge(len(smallest))
+            found = {
+                value
+                for value in smallest
+                if all(value in other for other in others) and in_range(column, value)
+            }
+            computed[projection] = found
+            return found
 
         return values, largest, known
 
@@ -1338,7 +1391,11 @@ def _plan_tuples(
         grown: list[tuple[Any, ...]] = []
         fits = True
         for point in points:
-            got = values(point)
+            try:
+                got = values(point)
+            except _PlanningTooCostly:
+                fits = False
+                break
             if got is None or len(grown) + len(got) > budget:
                 fits = False
                 break
@@ -1355,7 +1412,15 @@ def _plan_tuples(
     else:
         handled = {column for column in prefix if column in memberships}
         ranges, narrowed = _prefix_ranges(
-            points, literal_of, prefix, key_columns, kinds, single, options, compares
+            points,
+            literal_of,
+            prefix,
+            key_columns,
+            kinds,
+            single,
+            options,
+            compares,
+            work,
         )
     checks: list[_TupleCheck] = []
     for scan_tuple in tuples:
@@ -1374,10 +1439,17 @@ def _prefix_ranges(
     single: Callable[[str], tuple[dict[Any, Any] | None, dict[Any, Any]]],
     options: Callable[..., Any],
     compares: Mapping[str, Sequence[_ScanTerm]],
+    work: _PlanningWork,
 ) -> tuple[list[sp.KeyRange], bool]:
     """Return one key range per prefix point, in key order, each narrowed by the
     tightest bounds on the next key column (``_plan_tuples``), and whether any range
-    is so narrowed."""
+    is so narrowed.
+
+    The values each point allows on the next key column are bounded once per distinct
+    set (``options`` shares one set between points that allow the same values). When
+    that work passes ``work``'s limit, no range is narrowed by those values: each keeps
+    only the next column's range terms, and what the tuples allow there is matched
+    after the read."""
     following = key_columns[len(prefix)] if len(key_columns) > len(prefix) else None
     values: Callable[[tuple[Any, ...]], set[Any] | None] | None = None
     known: dict[Any, Any] = {}
@@ -1395,21 +1467,37 @@ def _prefix_ranges(
                 term.operator in ("<=", ">="),
             )
             (fixed if term.operator in (">", ">=") else above).append(bound)
+    ordered = sorted(points)
+    # The least and greatest value of each point's set, ``None`` for no set; a set
+    # shared by several points is bounded once (keyed by identity: ``options`` keeps
+    # every set it returns alive).
+    allows: list[tuple[Any, ...] | None] = [None] * len(ordered)
+    if values is not None:
+        bounds: dict[int, tuple[Any, Any]] = {}
+        try:
+            for i, point in enumerate(ordered):
+                got = values(point)
+                if got is None:
+                    continue
+                if not got:
+                    allows[i] = ()  # no value: no row of this point can match
+                    continue
+                found = bounds.get(id(got))
+                if found is None:
+                    work.charge(len(got))
+                    found = bounds[id(got)] = (min(got), max(got))
+                allows[i] = found
+        except _PlanningTooCostly:
+            allows = [None] * len(ordered)
     ranges: list[sp.KeyRange] = []
     narrowed = False
-    bounded: set[Any] | None = None  # the last set bounded, and its bounds
-    least: Any = None
-    most: Any = None
-    for point in sorted(points):
+    for point, allowed in zip(ordered, allows, strict=True):
         literals = tuple(literal_of[i][value] for i, value in enumerate(point))
         lowers, uppers = list(fixed), list(above)
-        got = None if values is None else values(point)
-        if got is not None:
-            if not got:
+        if allowed is not None:
+            if not allowed:
                 continue
-            # A set shared by every point (``options``) is bounded once.
-            if got is not bounded:
-                bounded, least, most = got, min(got), max(got)
+            least, most = allowed
             lowers.append((least, known[least], True))
             uppers.append((most, known[most], True))
         lower = _tightest(lowers, lower=True)
