@@ -12,10 +12,10 @@ import pytest
 
 from orcapod.databases import SpiralDBKeyedConnector
 from orcapod.databases.spiraldb_keyed import connector as connector_module
+from orcapod.databases.spiral_scan_terms import ScanTerm
 from orcapod.databases.spiraldb_keyed.connector import (
     _KeyRangePlan,
     _key_range_plan,
-    _ScanTerm,
 )
 from orcapod.sources import SpiralDBTableSource
 from orcapod.types import Condition
@@ -71,12 +71,12 @@ def test_live_fixture_open_failure_is_reported(
         live._preprovisioned_table("configured", "ORCAPOD_SPIRAL_KEY_RANGES_TABLE")
 
 
-def _terms(*conditions: Any, **columns: Any) -> list[_ScanTerm]:
+def _terms(*conditions: Any, **columns: Any) -> list[ScanTerm]:
     terms = []
     for node in Condition.of(*conditions, **columns).root.children:
         assert isinstance(node, Term)
         terms.append(
-            _ScanTerm(node.path.column, node.operator, (node.value,), (node.value,))
+            ScanTerm(node.path.column, node.operator, (node.value,), (node.value,))
         )
     return terms
 
@@ -317,7 +317,7 @@ def test_date_keys_can_supply_prefix_equalities_and_bounds(
 def test_an_unverified_timestamp_unit_uses_the_filter_alone(column: str) -> None:
     assert _plan(col(column) >= _T0, a="x", keys=["a", column]) is None
     assert _plan({column: _T0}, keys=[column, "a"]) is None
-    membership = _ScanTerm(column, "is_in", (_T0,), (_T0,))
+    membership = ScanTerm(column, "is_in", (_T0,), (_T0,))
     assert connector_module._key_point_ranges(
         [membership], [column, "a"], pa.schema(_TYPES)
     ) == (None, set())
@@ -325,7 +325,7 @@ def test_an_unverified_timestamp_unit_uses_the_filter_alone(column: str) -> None
 
 def test_a_range_on_a_string_key_column() -> None:
     # A string range is not a restriction a source takes, and never a key range.
-    terms = [_ScanTerm("a", ">", ("m",), ("m",))]
+    terms = [ScanTerm("a", ">", ("m",), ("m",))]
     assert _key_range_plan(terms, _KEYS, pa.schema(_TYPES)) is None
 
 
@@ -557,7 +557,7 @@ def test_restricted_preview_skips_the_matching_row_count(
     source = SpiralDBTableSource("p", "keyed", tag_only_columns=True).where(restriction)
     monkeypatch.setattr(SpiralDBTableSource, "_preview_reads_rows", not schema_only)
     if local:
-        monkeypatch.setattr(connector_module, "_MAX_SCAN_COMPARISONS", 0)
+        monkeypatch.setattr(connector_module, "MAX_SCAN_COMPARISONS", 0)
     expected = source.as_table().slice(0, 2)
     fake.scan_log.clear()
     fake.count_log.clear()

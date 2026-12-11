@@ -1424,6 +1424,7 @@ def install(root: Path | str):
         with (
             patch.dict(os.environ, {_ROOT_ENV: str(root)}),
             patch("orcapod.databases.spiraldb_keyed.connector.sp", fake_module),
+            patch("orcapod.databases.spiral_scan_terms.sp", fake_module),
             patch(
                 "orcapod.databases.spiraldb_keyed.connector.require_sign_in",
                 lambda: None,

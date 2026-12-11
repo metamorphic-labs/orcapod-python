@@ -18,13 +18,12 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import math
 import os
 import re
 import urllib.parse
 import urllib.request
 import warnings
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import copy
 from threading import Lock, local
@@ -32,9 +31,18 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast
 from weakref import WeakValueDictionary, proxy
 
 import pyarrow as pa
-import pyarrow.compute as pc
 from typing_extensions import override
 
+from orcapod.databases.spiral_scan_terms import (
+    COMPARE,
+    MAX_SCAN_COMPARISONS,
+    ScanTerm,
+    balanced_predicate,
+    equals_as_spiraldb,
+    membership_mask,
+    membership_values,
+    scan_terms,
+)
 from orcapod.databases.spiraldb_keyed import schema_table
 from orcapod.databases.spiraldb_keyed.nullability import (
     cast_changed_columns,
@@ -66,12 +74,7 @@ from orcapod.errors import (
 from orcapod.types import ColumnInfo
 from orcapod.types.condition import (
     EQUALS,
-    ColumnOperand,
     Condition,
-    Operator,
-    Term,
-    check_float_equality,
-    check_value_for_column,
     is_range_type,
     timestamp_count,
 )
@@ -91,9 +94,6 @@ logger = logging.getLogger(__name__)
 
 # The largest batch a scan hands out. SpiralDB's default is 1,024 rows.
 _SCAN_BATCH_ROWS = 8_192
-# ScanDAL accepts up to 4,096 expression nodes. One equality leaf and its OR
-# consume five nodes. Reserve additional space for regular and fallback predicates.
-_MAX_SCAN_COMPARISONS = 512
 _LIST_TIMEOUT_S = 60
 _NO_WRITES = (
     "a plain SpiralDBKeyedConnector only reads SpiralDB tables; nothing was written. A job "
@@ -178,9 +178,9 @@ def _add_note_best_effort(exc: BaseException, note: str) -> None:
 
 
 @contextmanager
-def _service_call(
+def service_call(
     doing: str,
-    health: _Health | None = None,
+    health: ClientHealth | None = None,
     *,
     error_types: tuple[type[Exception], ...] = (Exception,),
 ) -> Iterator[None]:
@@ -190,7 +190,7 @@ def _service_call(
     Args:
         doing: What the call does, and to what.
         health: That of the client the call is made through: a failing call keeps the
-            client from new connectors (``_client_for``).
+            client from new connectors (``client_for``).
         error_types: Exceptions to treat as failed service calls.
     """
     try:
@@ -247,7 +247,7 @@ def _open_keyed_table(
     project_id: str,
     dataset: str,
     name: str,
-    health: _Health | None = None,
+    health: ClientHealth | None = None,
 ) -> Any | None:
     """Return the latest snapshot of a keyed table, or ``None`` if there is none.
 
@@ -262,7 +262,7 @@ def _open_keyed_table(
         name: The plain table name.
         health: Optional connector client health to update on failure.
     """
-    with _service_call(f"open table {project_id}/{dataset}/{name}", health):
+    with service_call(f"open table {project_id}/{dataset}/{name}", health):
         try:
             _ignore_keyed_table_deprecation()
             return client.keyed_table(project_id, dataset, name)
@@ -427,13 +427,13 @@ def _client_class(overrides: Mapping[str, str] | None) -> tuple[str | None, Any]
     return api_url, client_class
 
 
-class _Health:
-    """Whether a call of one SDK client failed (``_SharedClient``)."""
+class ClientHealth:
+    """Whether a call of one SDK client failed (``SharedClient``)."""
 
     failed = False
 
 
-class _SharedClient:
+class SharedClient:
     """One spiral-sdk client, used by every connector of one service address and sign-in
     in a process (ITL-1457).
 
@@ -450,14 +450,14 @@ class _SharedClient:
 
     def __init__(self, sdk: Any) -> None:
         self.sdk = sdk
-        self.health = _Health()
+        self.health = ClientHealth()
         self.counts: dict[tuple[str, str], tuple[int, bool]] = {}
 
 
 # The clients of this process, and the rows of the schema tables it read. A forked child
 # starts with neither (``_forget_in_child``): a client of the parent hangs there, and a
 # lock a thread of the parent held stays locked.
-_clients: WeakValueDictionary[Any, _SharedClient] = WeakValueDictionary()
+_clients: WeakValueDictionary[Any, SharedClient] = WeakValueDictionary()
 _kept_rows: dict[tuple[str | None, str, str], KeptRows] = {}
 _source_write_locks: dict[tuple[str, str, str], Lock] = {}
 _registry_lock = Lock()  # held for the registries' own operations only
@@ -507,7 +507,7 @@ def _sign_in_key() -> Any | None:
     return digest, str(path), state
 
 
-def _client_for(overrides: Mapping[str, str] | None) -> _SharedClient:
+def client_for(overrides: Mapping[str, str] | None) -> SharedClient:
     """Return this process's client of one service address and sign-in, made on first
     use (ITL-1457).
 
@@ -525,7 +525,7 @@ def _client_for(overrides: Mapping[str, str] | None) -> _SharedClient:
         shared = None if sign_in is None else _clients.get(key)
     if shared is not None and not shared.health.failed:
         return shared
-    made = _SharedClient(client_class(api_url=api_url))
+    made = SharedClient(client_class(api_url=api_url))
     if sign_in is None or sign_in != _sign_in_key():
         return made  # the sign-in changed meanwhile: whose it is is not known
     with _registry_lock:
@@ -623,7 +623,7 @@ def client_for_service(service: str) -> Any:  # pyright: ignore[reportExplicitAn
     Only an address this process reached through a connector or source it built is
     signed in to (``require_trusted_service``); the check comes before any client or
     credential is taken. The client is the one the connectors of that address and
-    sign-in share (``_client_for``), held here, for that sign-in only, so that it
+    sign-in share (``client_for``), held here, for that sign-in only, so that it
     outlives them; one client per address is held, the latest sign-in's. Signed in as
     spiral-sdk signs in (``SPIRAL_*`` environment variables, or a saved ``spiral
     login``); it never asks a person to sign in.
@@ -642,7 +642,7 @@ def client_for_service(service: str) -> Any:  # pyright: ignore[reportExplicitAn
     if sign_in is None:
         # Whose sign-in it is cannot be told: nothing is held for a later call. The
         # client is made for the address the trust check matched, not the spelling.
-        return _client_for({"server.url": address}).sdk  # pyright: ignore[reportAny]
+        return client_for({"server.url": address}).sdk  # pyright: ignore[reportAny]
     with _service_clients_lock:
         held = _SERVICE_CLIENTS.get(address)
     if (
@@ -652,7 +652,7 @@ def client_for_service(service: str) -> Any:  # pyright: ignore[reportExplicitAn
         and not held[2].health.failed
     ):
         return held[2].sdk  # pyright: ignore[reportAny]
-    shared = _client_for({"server.url": address})
+    shared = client_for({"server.url": address})
     if _sign_in_key() != sign_in:
         # The sign-in changed meanwhile: whose client it is is not known.
         return shared.sdk  # pyright: ignore[reportAny]
@@ -670,7 +670,7 @@ def sign_in_scope() -> object | None:
     return _sign_in_key()  # pyright: ignore[reportAny]
 
 
-_SERVICE_CLIENTS: dict[str, tuple[Any, int, _SharedClient]] = {}  # pyright: ignore[reportExplicitAny]
+_SERVICE_CLIENTS: dict[str, tuple[Any, int, SharedClient]] = {}  # pyright: ignore[reportExplicitAny]
 """The clients ``client_for_service`` holds: one per trusted address (normalized), with
 the sign-in and the process that got it. A changed sign-in never reuses one; it replaces
 it."""
@@ -723,7 +723,7 @@ def open_table_version(client: Any, table_id: str, version: int) -> Any:  # pyri
         TableVersionNotFoundError: If the table does not exist, or holds no snapshot of
             exactly ``version``.
     """
-    with _service_call(f"open table {table_id} at version {version}"):
+    with service_call(f"open table {table_id} at version {version}"):
         try:
             _ignore_keyed_table_deprecation()
             table = client.keyed_table_by_id(table_id, asof=version)  # pyright: ignore[reportAny]
@@ -811,7 +811,7 @@ def scan_keys(
             rows apart.
         keys: The distinct keys, each as in ``scan_one_key``.
     """
-    with _service_call(f"read {len(keys)} keys of table {table.resource_id}"):  # pyright: ignore[reportAny]
+    with service_call(f"read {len(keys)} keys of table {table.resource_id}"):  # pyright: ignore[reportAny]
         scan = table.scan(  # pyright: ignore[reportAny]
             list(columns), key_ranges=[_full_key_range(key) for key in keys]
         )
@@ -940,84 +940,6 @@ def _list_dataset(client: Any, project_id: str, dataset: str) -> dict[str, str]:
         token = following
 
 
-def _literal(value: Any, arrow_type: pa.DataType) -> Any:
-    """Return ``value`` as a scan literal of exactly ``arrow_type`` (the service refuses
-    another type), or ``None`` when the SDK has no literal that filters as Orcapod does.
-
-    Args:
-        value: A condition value checked against the column.
-        arrow_type: The column's type as SpiralDB stores it.
-    """
-    if pa.types.is_large_string(arrow_type):
-        arrow_type = pa.string()
-    elif pa.types.is_large_binary(arrow_type):
-        arrow_type = pa.binary()
-    if pa.types.is_float32(arrow_type) or pa.types.is_float64(arrow_type):
-        return sp.literal(value, arrow_type)
-    if pa.types.is_timestamp(arrow_type):
-        # As a count of the unit: the SDK takes no datetime between two of them.
-        return sp.literal(timestamp_count(value, arrow_type), arrow_type)
-    if (
-        pa.types.is_string(arrow_type)
-        or pa.types.is_binary(arrow_type)
-        or pa.types.is_boolean(arrow_type)
-        or pa.types.is_integer(arrow_type)
-        or pa.types.is_date(arrow_type)
-    ):
-        return sp.literal(value, arrow_type)
-    return None
-
-
-_COMPARE = {"<": "lt", "<=": "lte", ">": "gt", ">=": "gte"}
-"""The SDK function of each order comparison."""
-
-
-class _ScanTerm(NamedTuple):
-    """A scan requirement with validated values and its available SDK literals."""
-
-    column: str
-    operator: Operator
-    values: tuple[object, ...]
-    literals: tuple[Any, ...]
-
-
-def _scan_terms(where: Condition | None, schema: pa.Schema) -> list[_ScanTerm]:
-    """Validate and encode all scan literals before deciding how to read."""
-    terms: list[_ScanTerm] = []
-    for node in () if where is None else where.root.children:
-        if not (
-            isinstance(node, Term)
-            and not node.path.fields
-            and not isinstance(node.value, ColumnOperand)
-            and (node.operator in (EQUALS, "is_in") or node.operator in _COMPARE)
-        ):
-            raise ValueError(
-                f"a scan applies equalities, memberships and ranges of a column only; got {where}"
-            )
-        column = node.path.column
-        field = schema.field(column)
-        if node.operator in _COMPARE and not is_range_type(field.type):
-            raise ValueError(
-                f"column {column!r} holds {field.type}, which takes no range in a scan"
-            )
-        values: tuple[object, ...] = (node.value,)
-        if node.operator == "is_in":
-            assert isinstance(node.value, tuple) and node.value
-            values = node.value
-
-        literals: list[Any] = []
-        for value in values:
-            if node.operator == "is_in":
-                check_float_equality(column, value)
-            try:
-                check_value_for_column(value, field, require_exact=True)
-                literals.append(_literal(value, field.type))
-            except (TypeError, ValueError, OverflowError) as exc:
-                raise TypeError(f"column {column!r} {exc}") from exc
-        terms.append(_ScanTerm(column, node.operator, values, tuple(literals)))
-    return terms
-
-
 class _KeyRangePlan(NamedTuple):
     """The key interval fixed by a scan's equalities and bounds.
 
@@ -1027,9 +949,9 @@ class _KeyRangePlan(NamedTuple):
         upper: The ``<`` or ``<=`` term of the next key column, if any.
     """
 
-    prefix: tuple[_ScanTerm, ...]
-    lower: _ScanTerm | None
-    upper: _ScanTerm | None
+    prefix: tuple[ScanTerm, ...]
+    lower: ScanTerm | None
+    upper: ScanTerm | None
 
 
 def _is_key_range_type(arrow_type: pa.DataType) -> bool:
@@ -1054,7 +976,7 @@ def _is_key_equality_type(arrow_type: pa.DataType) -> bool:
 
 
 def _key_range_plan(
-    terms: Sequence[_ScanTerm], key_columns: Sequence[str], schema: pa.Schema
+    terms: Sequence[ScanTerm], key_columns: Sequence[str], schema: pa.Schema
 ) -> _KeyRangePlan | None:
     """Decide the key range a scan may send beside its filter, or ``None`` for none.
 
@@ -1077,12 +999,12 @@ def _key_range_plan(
     Returns:
         The plan, or ``None`` when the scan sends the filter alone.
     """
-    by_column: dict[str, list[_ScanTerm]] = {}
+    by_column: dict[str, list[ScanTerm]] = {}
     for term in terms:
         by_column.setdefault(term.column, []).append(term)
-    prefix: list[_ScanTerm] = []
-    lower: _ScanTerm | None = None
-    upper: _ScanTerm | None = None
+    prefix: list[ScanTerm] = []
+    lower: ScanTerm | None = None
+    upper: ScanTerm | None = None
     covered = 0  # the key columns the plan accounts for
     for column in key_columns:
         on_column = by_column.get(column, [])
@@ -1097,7 +1019,7 @@ def _key_range_plan(
             covered += 1
             continue
         if not _is_key_range_type(arrow_type) or any(
-            term.operator not in _COMPARE or term.literals[0] is None
+            term.operator not in COMPARE or term.literals[0] is None
             for term in on_column
         ):
             return None
@@ -1157,7 +1079,7 @@ def _physical_key_value(value: object, arrow_type: pa.DataType) -> Any:
 
 
 def _intersect_point_members(
-    member_sets: Sequence[_ScanTerm], kind: pa.DataType
+    member_sets: Sequence[ScanTerm], kind: pa.DataType
 ) -> dict[Any, Any] | None:
     """Intersect the previously validated membership literals in physical key order."""
     points: dict[Any, Any] | None = None
@@ -1177,7 +1099,7 @@ def _intersect_point_members(
 
 
 def _key_point_ranges(
-    terms: Sequence[_ScanTerm], key_columns: Sequence[str], schema: pa.Schema
+    terms: Sequence[ScanTerm], key_columns: Sequence[str], schema: pa.Schema
 ) -> tuple[list[sp.KeyRange] | None, set[str]]:
     """Return disjoint point ranges and the memberships they enforce.
 
@@ -1185,8 +1107,8 @@ def _key_point_ranges(
     fixed equalities. Those fixed fields must also satisfy any memberships on them.
     An empty range list means the restriction matches no row.
     """
-    memberships: dict[str, list[_ScanTerm]] = {}
-    equalities: dict[str, _ScanTerm] = {}
+    memberships: dict[str, list[ScanTerm]] = {}
+    equalities: dict[str, ScanTerm] = {}
     for term in terms:
         if term.operator == "is_in":
             memberships.setdefault(term.column, []).append(term)
@@ -1225,7 +1147,7 @@ def _key_point_ranges(
 
 
 def _scan_key_ranges(
-    terms: Sequence[_ScanTerm], key_columns: Sequence[str], schema: pa.Schema
+    terms: Sequence[ScanTerm], key_columns: Sequence[str], schema: pa.Schema
 ) -> tuple[list[sp.KeyRange] | None, set[str]]:
     """Plan the SDK key ranges and identify the memberships they enforce."""
     ranges, memberships = _key_point_ranges(terms, key_columns, schema)
@@ -1233,68 +1155,6 @@ def _scan_key_ranges(
         return ranges, memberships
     interval = _key_range_plan(terms, key_columns, schema)
     return (None if interval is None else [_key_range(interval)]), memberships
-
-
-def _balanced_predicate(
-    predicates: list[Any], combine: Callable[[Any, Any], Any]
-) -> Any:
-    """Combine scan predicates in a tree of logarithmic depth."""
-    while len(predicates) > 1:
-        combined = [
-            combine(predicates[i], predicates[i + 1])
-            for i in range(0, len(predicates) - 1, 2)
-        ]
-        if len(predicates) % 2:
-            combined.append(predicates[-1])
-        predicates = combined
-    return predicates[0] if predicates else None
-
-
-def _membership_mask(array: Any, values: pa.Array[Any]) -> Any:
-    """Compare membership locally, using the same signed-zero rule as SpiralDB."""
-    compute: Any = pc
-    if pa.types.is_floating(array.type):
-        array = array.cast(pa.float64()).view(pa.uint64())
-    return compute.is_in(array, value_set=values)
-
-
-def _membership_values(
-    values: tuple[object, ...], arrow_type: pa.DataType
-) -> pa.Array[Any]:
-    """Build a local membership lookup using floating-point bits when needed."""
-    if pa.types.is_floating(arrow_type):
-        floats = [float(value) if isinstance(value, int) else value for value in values]
-        return pa.array(floats, type=pa.float64()).view(pa.uint64())
-    if isinstance(arrow_type, pa.TimestampType):
-        counts = [
-            timestamp_count(cast("datetime", value), arrow_type) for value in values
-        ]
-        return pa.array(counts, type=arrow_type)
-    return pa.array(values, type=arrow_type)
-
-
-def _equals(array: Any, value: Any) -> Any:
-    """Return where ``array`` equals ``value``, as SpiralDB compares: floats as 64-bit
-    numbers, ``0.0`` not equal to ``-0.0`` and NaN equal to NaN; a null is no match.
-
-    Args:
-        array: The column.
-        value: A condition value checked against the column.
-    """
-    compute: Any = pc  # pyarrow's stubs take no plain Python scalar
-    if not pa.types.is_floating(array.type):
-        mask = compute.equal(array, pa.scalar(value, type=array.type))
-        return compute.fill_null(mask, False)
-    doubles = array.cast(pa.float64())
-    if math.isnan(value):
-        return compute.fill_null(compute.is_nan(doubles), False)
-    scalar = pa.scalar(float(value) if type(value) is int else value, pa.float64())
-    mask = compute.equal(doubles, scalar)
-    if value == 0.0:
-        negative = compute.less(compute.divide(1.0, doubles), 0.0)
-        wanted = math.copysign(1.0, value) < 0
-        mask = compute.and_(mask, compute.equal(negative, wanted))
-    return compute.fill_null(mask, False)
 
 
 class SpiralDBTable:
@@ -1501,7 +1361,7 @@ class SpiralDBTable:
         connector = self._connector
         table = self._at(asof)
         reading = self._reading(table)
-        terms = _scan_terms(where, reading.found)
+        terms = scan_terms(where, reading.found)
         key_columns = self.key_columns
         key_ranges, handled = _scan_key_ranges(terms, key_columns, reading.found)
         if key_ranges == []:
@@ -1512,7 +1372,7 @@ class SpiralDBTable:
             if term.operator != "is_in" or term.column not in handled
         ]
         predicates: list[Any] = []
-        membership_budget = max(0, _MAX_SCAN_COMPARISONS - 2 * len(terms))
+        membership_budget = max(0, MAX_SCAN_COMPARISONS - 2 * len(terms))
         pushed_comparisons = sum(term.operator != "is_in" for term in terms)
         fallback_bounds: dict[str, tuple[tuple[Any, Any], tuple[Any, Any]]] = {}
         # Every equality compared here, in the order given: two of one column both hold.
@@ -1526,7 +1386,7 @@ class SpiralDBTable:
                     if all(literal is not None for literal in literals):
                         field = sp.column(column)
                         predicates.append(
-                            _balanced_predicate(
+                            balanced_predicate(
                                 [sp.eq(field, literal) for literal in literals], sp.or_
                             )
                         )
@@ -1536,7 +1396,7 @@ class SpiralDBTable:
                 local_memberships.append(
                     (
                         column,
-                        _membership_values(values, reading.schema.field(column).type),
+                        membership_values(values, reading.schema.field(column).type),
                     )
                 )
                 if column in key_columns and is_range_type(column_type):
@@ -1553,9 +1413,9 @@ class SpiralDBTable:
                     fallback_bounds[column] = low, high
                 continue
             (literal,) = literals
-            if term.operator in _COMPARE:
+            if term.operator in COMPARE:
                 predicates.append(
-                    getattr(sp, _COMPARE[term.operator])(sp.column(column), literal)
+                    getattr(sp, COMPARE[term.operator])(sp.column(column), literal)
                 )
             elif literal is None:
                 local.append((column, values[0]))
@@ -1564,12 +1424,12 @@ class SpiralDBTable:
         # The bounds only narrow the candidate scan. Skip them if the required
         # comparisons already use the budget, and still check every membership locally.
         for column, (low, high) in fallback_bounds.items():
-            if pushed_comparisons + 2 > _MAX_SCAN_COMPARISONS:
+            if pushed_comparisons + 2 > MAX_SCAN_COMPARISONS:
                 break
             field = sp.column(column)
             predicates.extend((sp.gte(field, low[1]), sp.lte(field, high[1])))
             pushed_comparisons += 2
-        predicate = _balanced_predicate(predicates, sp.and_)
+        predicate = balanced_predicate(predicates, sp.and_)
         has_local = bool(local or local_memberships)
         wanted: list[str] | None = None
         scanned: list[str] | None = None
@@ -1748,9 +1608,9 @@ class _Reading:
                 )
             self._accepted = batch.schema
         for column, values in memberships:
-            batch = batch.filter(_membership_mask(batch.column(column), values))
+            batch = batch.filter(membership_mask(batch.column(column), values))
         for column, value in equalities:
-            batch = batch.filter(_equals(batch.column(column), value))
+            batch = batch.filter(equals_as_spiraldb(batch.column(column), value))
         if limit is not None:
             batch = batch.slice(0, limit)
         with _about_table(self._table):
@@ -1815,7 +1675,7 @@ class SpiralDBKeyedConnector:
         self._overrides = overrides
         self._closed = False
         # One client per service address and sign-in in the process (ITL-1457).
-        shared = _client_for(overrides)
+        shared = client_for(overrides)
         self._shared = shared
         self._client = client = shared.sdk
         # References read through this connector may sign in to its service.
@@ -1831,7 +1691,7 @@ class SpiralDBKeyedConnector:
             lambda: _open_keyed_table(
                 client, project_id, dataset, SCHEMA_TABLE, health
             ),
-            lambda doing: _service_call(f"{doing} of {project_id}/{dataset}", health),
+            lambda doing: service_call(f"{doing} of {project_id}/{dataset}", health),
             _kept_rows_for(_api_url(overrides), project_id, dataset),
         )
         # Kept after ``close`` releases the tables, so a closed writable connector never
@@ -1864,7 +1724,7 @@ class SpiralDBKeyedConnector:
                 client, project_id, dataset, name, key, exist_ok=False
             ),
             lambda: _list_dataset(client, project_id, dataset),
-            lambda doing: _service_call(f"{doing} of {project_id}/{dataset}", health),
+            lambda doing: service_call(f"{doing} of {project_id}/{dataset}", health),
             lambda invocation: one_call_scope(connector, invocation=invocation),
         )
 
@@ -1904,7 +1764,7 @@ class SpiralDBKeyedConnector:
         authorization = getattr(self._client, "authorization", None)
         if authorization is None:
             return None
-        with _service_call("read the authenticated caller", self._health):
+        with service_call("read the authenticated caller", self._health):
             principal = authorization.read_caller().principal
             kind = principal.type
             if kind not in (
@@ -1960,7 +1820,7 @@ class SpiralDBKeyedConnector:
 
     def _service_call(self, doing: str, table_name: str) -> Any:
         """Return a context that notes on a failing SDK call what it was doing."""
-        return _service_call(f"{doing} {self._qualified(table_name)}", self._health)
+        return service_call(f"{doing} {self._qualified(table_name)}", self._health)
 
     def _require_user_table(self, table_name: str) -> None:
         """Refuse names reserved for the dataset's internal tables."""
@@ -2014,7 +1874,7 @@ class SpiralDBKeyedConnector:
         key_schema = pa.schema([rows.schema.field(name) for name in key])
         service_errors = (OSError, sp.SpiralError)
         try:
-            with _service_call(
+            with service_call(
                 f"create {self._qualified(table_name)}",
                 self._health,
                 error_types=service_errors,

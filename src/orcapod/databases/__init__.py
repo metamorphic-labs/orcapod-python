@@ -5,6 +5,7 @@ from .in_memory_databases import InMemoryArrowDatabase
 from .noop_database import NoOpArrowDatabase
 from .postgresql_connector import PostgreSQLConnector
 from .spiral_database import SpiralDatabase
+from .spiraldb_arbor.connector import SpiralDBArborConnector
 from .spiraldb_keyed.connector import SpiralDBKeyedConnector
 from .sqlite_connector import SQLiteConnector
 
@@ -15,6 +16,7 @@ __all__ = [
     "InMemoryArrowDatabase",
     "NoOpArrowDatabase",
     "SpiralDatabase",
+    "SpiralDBArborConnector",
     "SpiralDBKeyedConnector",
     "SQLiteConnector",
     "PostgreSQLConnector",

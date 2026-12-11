@@ -739,6 +739,32 @@ class TableSchemaError(ValueError):
         super().__init__(_in_table(f"table schema: {reason}", table))
 
 
+class SpiralDBArborTableNotFoundError(ValueError):
+    """No arbor table of that name is bound at the head of ``main`` (ITL-1904).
+
+    A ``ValueError``, as the keyed backend's missing table is: a source holds the refusal
+    of a table that is gone, and every read refuses with it until a check finds it again.
+    """
+
+
+class SpiralDBArborSchemaError(ValueError):
+    """An arbor table's rows or schema are not what Orcapod reads (ITL-1904).
+
+    Raised for a batch whose columns are not those of the version it was read from, and
+    for a stored type the arbor codec has no rule for.
+
+    Attributes:
+        reason: What is wrong.
+        table: The table, as ``"<project>/<table>"``, added by the caller that knows it;
+            ``None`` otherwise.
+    """
+
+    def __init__(self, reason: str, *, table: str | None = None) -> None:
+        self.reason = reason
+        self.table = table
+        super().__init__(_in_table(f"arbor table: {reason}", table))
+
+
 class SpiralDBWritePermissionError(PermissionError):
     """SpiralDB refused a keyed create or append, suggesting missing write access."""
 
