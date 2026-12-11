@@ -290,6 +290,7 @@ def _build_source_registry() -> dict[str, type]:
     """
     from orcapod.core.sources.arrow_table_source import ArrowTableSource
     from orcapod.core.sources.cached_source import CachedSource
+    from orcapod.core.sources.constant_source import Constant
     from orcapod.core.sources.csv_source import CSVSource
     from orcapod.core.sources.data_frame_source import DataFrameSource
     from orcapod.core.sources.delta_table_source import DeltaTableSource
@@ -308,6 +309,7 @@ def _build_source_registry() -> dict[str, type]:
         DataFrameSource.SOURCE_KIND: DataFrameSource,
         ArrowTableSource.SOURCE_KIND: ArrowTableSource,
         CachedSource.SOURCE_KIND: CachedSource,
+        Constant.SOURCE_KIND: Constant,
         DerivedSource.SOURCE_KIND: DerivedSource,
         SpiralDBTableSource.SOURCE_KIND: SpiralDBTableSource,
         SQLiteTableSource.SOURCE_KIND: SQLiteTableSource,
@@ -680,6 +682,7 @@ def source_rebuild_failure_reason(
 
 _SAVED_SOURCE_DISPLAY_NAMES = {
     "cached": "CachedSource",
+    "constant": "Constant",
     "csv": "CSVSource",
     "delta_table": "DeltaTableSource",
     "derived": "DerivedSource",
