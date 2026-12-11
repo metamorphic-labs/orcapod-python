@@ -107,7 +107,10 @@ from orcapod.protocols.core_protocols import (
 )
 from orcapod.protocols.core_protocols.operator_pod import OperatorPodProtocol
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
-from orcapod.protocols.hashing_protocols import IdentityWalkProtocol
+from orcapod.protocols.hashing_protocols import (
+    ArrowHasherProtocol,
+    IdentityWalkProtocol,
+)
 from orcapod.system_constants import OPERATOR_DB_SCHEMA_VERSION, constants
 import orcapod.core.row_ids as row_ids
 from orcapod.types import CacheMode, ColumnConfig, ContentHash, Schema
@@ -132,6 +135,27 @@ def _stored_only_fields() -> "tuple[pa.Field[Any], pa.Field[Any]]":
             OPERATOR_RECORDED_AT_COL, pa.timestamp("us", tz="UTC"), nullable=False
         ),
     )
+
+
+def operator_row_key(
+    hasher: "ArrowHasherProtocol", row: "pa.Table | pa.RecordBatch"
+) -> bytes:
+    """Return an operator cache row's key, ``_record_hash`` (ITL-1471, ITL-2237).
+
+    The key is the hash of the row as the operator gave it (its tags, system
+    tags, data and source-info columns), then ``__node_content_hash`` and
+    ``__node_hash``, in that order; the entry id, the insertion time and the data
+    context column are stored beside it and are no part of it. The writer and the
+    migration assistant (``orcapod.pipeline.node_hash_migration``) use it.
+
+    Args:
+        hasher: The Arrow hasher of the row's data context.
+        row: The one-row table.
+
+    Returns:
+        The key, with its label: ``b"<label>:<digest>"``.
+    """
+    return hasher.hash_table(row).to_prefixed_digest()
 
 
 if TYPE_CHECKING:
@@ -1731,10 +1755,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         row = 0
         for batch in output_table.to_batches():
             for i in range(len(batch)):
-                # A hash stored as a value carries its label: b"<label>:<digest>".
-                record_hashes.append(
-                    arrow_hasher.hash_table(batch.slice(i, 1)).to_prefixed_digest()
-                )
+                record_hashes.append(operator_row_key(arrow_hasher, batch.slice(i, 1)))
                 entry_ids.append(
                     row_ids.entry_id(arrow_hasher, *rows[row]).to_prefixed_digest()
                 )

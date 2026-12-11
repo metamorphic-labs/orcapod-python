@@ -1133,7 +1133,9 @@ are also provisional and will be designed alongside the side-effect log (ITL-947
   reopened node (a loaded job, a stored binding, a discovered table) reads by the saved
   value (`job_node_hash`, `node_hash_saved`), never by one it computes. The
   result tables (`rdb_v1`) did not move: a run over a new `pdb_v3` table rebuilds its rows
-  from stored results with no function call. No migration of older tables.
+  from stored results with no function call. `orcapod migrate-node-hash` (ITL-2239,
+  `pipeline/node_hash_migration.py`) carries `pdb_v2` / `odb_v3` rows over from saved jobs,
+  Delta and writable SpiralDB only: values bit for bit, only the row key recomputed.
 - A plain function's result table is at
   `<function>/<output schema hash>/v<function major>/python.function.v1/rev1/rdb_v1`, three
   components with three owners (`docs/reference/data-function-types.md`):

@@ -319,6 +319,55 @@ and what the pipeline imports must be there.
 **Fix.** Call `job.run()`, then read `job.nodes[label]`. To see everything the database
 holds for a node, whatever run it came from, use `job.nodes[label].as_source()`.
 
+### After an upgrade, a job's stored rows are not found (`pdb_v2`, `odb_v3`)
+
+**Cause.** Every function node's pipeline row and every operator cache row now stores the
+node hash of the node that wrote it (`__node_hash`), so that two jobs that bind the same
+sources under other slot names keep their rows apart. The tables moved to new layouts:
+`pdb_v2` to `pdb_v3` for pipeline tables, and `odb_v3` to `odb_v4` for operator caches.
+A table at the earlier layout is never read as current. A loaded job's stored view,
+`get_all_records()` and `as_source()` then find nothing, and a run reports the earlier
+tables it found. Result tables (`rdb_v1`) did not move.
+
+**Fix.** Either of these works:
+
+- **Run the job again.** A run rebuilds its pipeline rows from the stored results and
+  calls no function: every result is found by its input hash. An operator node with a
+  cache (`CacheMode.LOG` or `REPLAY`) stores its rows again when it runs.
+- **Migrate the stored rows** without running anything, from the saved jobs. Give every
+  job that shares the database:
+
+  ```bash
+  orcapod migrate-node-hash job_a.json job_b.json --dry-run   # list tables and row counts
+  orcapod migrate-node-hash job_a.json job_b.json             # write, then verify
+  ```
+
+  From Python, `migrate_node_hash_layout(paths, database=None, dry_run=False)` in
+  `orcapod.pipeline.node_hash_migration` does the same and returns the report. A node's
+  node hash cannot be read from its rows: it comes from the job's structure and slot
+  names, so the assistant loads each saved job. For each function and operator node, it
+  takes the rows of the earlier table that hold the node's saved run content hash. It
+  writes them with the node hash into the current table. Every stored value is carried
+  bit for bit: tags, data, source-info tokens, entry ids, instance ids, result ids and
+  recording times. Only the row key is computed again, because the node hash is part
+  of it: the record id (`__pipeline_record_id`) of a pipeline row, and the
+  `_record_hash` of an operator cache row. The assistant reads every written row back
+  and checks this.
+
+  - It supports Delta Lake databases and writable SpiralDB databases only. Any other
+    database is refused before anything is written; run the job again instead.
+  - It never deletes or changes a table of the earlier layout, and it never reads or
+    writes a result table. Drop the earlier tables yourself once the migrated job
+    reads its rows.
+  - A second run writes nothing new.
+  - Rows that two jobs bound to the same sources under other slot names share (one
+    content hash) cannot be told apart. The assistant claims them for each given job
+    that reads them, writes them under each job's node hash, and reports this as
+    `rows claimed from a shared content hash`. A job migrated alone claims them too;
+    the report then names the node hashes the rows were already migrated under.
+  - It skips, and counts, rows written under another data context, and rows whose
+    stored key is not the earlier recipe's over their own columns.
+
 ### My file changed but nothing was recomputed
 
 **Cause.** The column holds `pathlib.Path` values. A `Path` is identified by the path
