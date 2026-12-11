@@ -1358,6 +1358,10 @@ def _first_statement_checks(function: Any) -> bool:
     ):
         body = body[1:]
     first = body[0] if body else None
+    # A producer may hold the check alone in a ``try`` whose handler closes or fails
+    # its output, so no reader waits on a refused run (review of 9769a18).
+    if isinstance(first, ast.Try) and len(first.body) == 1 and not first.orelse:
+        first = first.body[0]
     return (
         isinstance(first, ast.Expr)
         and isinstance(first.value, ast.Call)

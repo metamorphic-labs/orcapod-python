@@ -15,6 +15,9 @@ them itself.
 
 from __future__ import annotations
 
+import inspect
+from collections.abc import Callable
+
 from orcapod.utils.marked_job_guard import JobMarkCheck, MarkableJobProtocol
 
 # The public members of a job node that a marked job still answers: identity,
@@ -69,3 +72,28 @@ class RefusesWhenJobMarked(JobMarkCheck):
     def _owning_job(self) -> MarkableJobProtocol | None:
         """The job that owns this node, or ``None`` outside any job."""
         raise NotImplementedError
+
+
+async def clean_up_after_refusal(
+    error: BaseException, *steps: Callable[[], object]
+) -> None:
+    """Run a refused producer's cleanup so no reader waits on it (ITL-2210).
+
+    A producer refused on a marked job still closes or fails its output and closes
+    its inputs. The refusal is what the caller sees: a step that fails is noted on
+    ``error``, and the next step runs.
+
+    Args:
+        error: The refusal, raised by the caller after this returns.
+        *steps: The cleanup steps, in order; one may return an awaitable.
+    """
+    for step in steps:
+        try:
+            result = step()
+            if inspect.isawaitable(result):
+                await result
+        except Exception as cleanup:  # noqa: BLE001  # the refusal is raised
+            error.add_note(
+                "Cleaning up after the refusal also failed: "
+                + f"{type(cleanup).__name__}: {cleanup}"
+            )

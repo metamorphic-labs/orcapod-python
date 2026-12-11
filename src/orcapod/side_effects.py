@@ -19,6 +19,7 @@ import pyarrow as pa
 from typing_extensions import override
 
 from orcapod.core.base import TraceableBase
+from orcapod.core.nodes.marked_job_refusal import clean_up_after_refusal
 from orcapod.core.nodes.staleness import RunHoldingNode
 import orcapod.core.row_ids as row_ids
 from orcapod.core.nodes.function_node import (
@@ -1404,10 +1405,13 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
 
         Held rows go stale, and are dropped, when an upstream changed after the run: the
         judgement ``FunctionJobNode`` uses for the rows it holds.
+
+        The ordinary walk comes first, held rows or not: an upstream job a later
+        interruption marked refuses the read (ITL-2210), which ``is_stale`` (an
+        inspection) does not.
         """
-        if self._held_rows is None:
-            self._require_live_bindings()
-        elif self.is_stale:
+        self._require_live_bindings()
+        if self._held_rows is not None and self.is_stale:
             self._held_rows = None
         return self._held_rows
 
@@ -1609,7 +1613,12 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
         Raises:
             ValueError: If ``inputs`` does not contain exactly one channel.
         """
-        self._refuse_if_job_marked("run")
+        try:
+            self._refuse_if_job_marked("run")
+        except BaseException as error:
+            # The output is closed, so no reader waits on a refused run (ITL-2210).
+            await clean_up_after_refusal(error, lambda: output.close())
+            raise
         if len(inputs) != 1:
             raise ValueError(
                 f"SideEffectJobNode.async_execute expects exactly 1 input channel; "

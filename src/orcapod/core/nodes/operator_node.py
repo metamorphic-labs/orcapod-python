@@ -76,6 +76,7 @@ from orcapod.core.streams.view import (
     head_of,
 )
 from orcapod.core.tracker import DEFAULT_TRACKER_MANAGER
+from orcapod.core.nodes.marked_job_refusal import clean_up_after_refusal
 from orcapod.core.nodes.staleness import RunHoldingNode
 from orcapod.core.database_writes import track_database_write
 from orcapod.errors import (
@@ -2334,12 +2335,15 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         latest ``run()``, ``execute()`` or ``async_execute()``; nothing before a run in
         this process, after ``clear_cache()`` or once the node is stale, in every cache
         mode (ITL-1095). ``as_source()`` reads what the node stored (``LOG``).
+
+        A generator: the job is checked when the iterator is first advanced, so an
+        iterator taken before an interruption reads nothing after it (ITL-2210).
         """
         self._refuse_if_job_marked("read a node of")
         current = self._current_output()
         if current is None:
-            return iter([])
-        return current.iter_data()
+            return
+        yield from current.iter_data()
 
     def as_table(
         self,
@@ -2608,7 +2612,12 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 feeding its ``upstreams`` (which the channels carry) is restricted
                 (ITL-1218); the output is closed, nothing read or written.
         """
-        self._refuse_if_job_marked("run")
+        try:
+            self._refuse_if_job_marked("run")
+        except BaseException as error:
+            # The output is closed, so no reader waits on a refused run (ITL-2210).
+            await clean_up_after_refusal(error, lambda: output.close())
+            raise
         from orcapod.pipeline.observer import NoOpObserver
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
 
@@ -2792,7 +2801,19 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 feeding its ``upstreams`` is restricted (ITL-1218); nothing is
                 read or written, and the output fails.
         """
-        self._refuse_if_job_marked("run")
+        try:
+            self._refuse_if_job_marked("run")
+        except BaseException as error:
+            # The output fails and every input closes, so no reader waits on a
+            # refused run (ITL-2210).
+            from orcapod.core.operators.static_output_pod import close_inputs
+
+            await clean_up_after_refusal(
+                error,
+                lambda failed=error: output.fail(failed),
+                lambda failed=error: close_inputs(inputs, failed),
+            )
+            raise
         from orcapod.core.operators.static_output_pod import close_inputs
         from orcapod.pipeline.observer import NoOpObserver
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache

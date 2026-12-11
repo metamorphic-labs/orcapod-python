@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from typing_extensions import override
 
 from orcapod.core.nodes.function_node import run_job_node
+from orcapod.core.nodes.marked_job_refusal import clean_up_after_refusal
 from orcapod.core.provisional_pods import warn_provisional_pod
 from orcapod.side_effects import (
     SideEffectJobNode,
@@ -319,7 +320,12 @@ class LoadedSideEffectJobNode(SideEffectJobNode):
             RuntimeError: If ``load_only`` is false; nothing is read then.
             ValueError: If ``inputs`` does not contain exactly one channel.
         """
-        self._refuse_if_job_marked("run")
+        try:
+            self._refuse_if_job_marked("run")
+        except BaseException as error:
+            # The output is closed, so no reader waits on a refused run (ITL-2210).
+            await clean_up_after_refusal(error, lambda: output.close())
+            raise
         if not load_only:
             try:
                 raise cannot_deliver_error(self.label)

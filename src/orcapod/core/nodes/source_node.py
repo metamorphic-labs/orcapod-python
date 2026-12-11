@@ -36,7 +36,10 @@ from orcapod import contexts
 from orcapod.semantic_types.narrow_float_keys import (
     require_python_schema_without_narrow_float_keys,
 )
-from orcapod.core.nodes.marked_job_refusal import RefusesWhenJobMarked
+from orcapod.core.nodes.marked_job_refusal import (
+    RefusesWhenJobMarked,
+    clean_up_after_refusal,
+)
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
 from orcapod.config import OrcapodConfig
 from orcapod.core.base import (
@@ -1619,7 +1622,12 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         Raises:
             UnboundSourceError: When no concrete data is available.
         """
-        self._refuse_if_job_marked("run")
+        try:
+            self._refuse_if_job_marked("run")
+        except BaseException as error:
+            # The output is closed, so no reader waits on a refused run (ITL-2210).
+            await clean_up_after_refusal(error, lambda: output.close())
+            raise
         from orcapod.core.operators.static_output_pod import rows_on_read_of
         from orcapod.core.output_bindings import capture_output_bindings
 
@@ -1826,7 +1834,17 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         Raises:
             UnboundSourceError: When no concrete data is available.
         """
-        self._refuse_if_job_marked("run")
+        try:
+            self._refuse_if_job_marked("run")
+        except BaseException as error:
+            # The unsent snapshot streams close and the output fails, so no reader
+            # waits on a refused run (ITL-2210).
+            await clean_up_after_refusal(
+                error,
+                lambda: _close_unsent(snapshot_streams),
+                lambda failed=error: output.fail(failed),
+            )
+            raise
         from orcapod.core.operators.static_output_pod import (
             BatchStreams,
             rows_on_read,
@@ -2619,6 +2637,11 @@ class SourceJobNode(RefusesWhenJobMarked, ProvenanceMethods, SourceNodeBase):
         track_binding_dependency(self)
         source, _ = self._schema_binding()
         if source is not None:
+            from orcapod.core.sources.cached_source import wraps_polling_source
+
+            if wraps_polling_source(source):
+                # Its identity calls user code: a marked job refuses (ITL-2210).
+                self._refuse_if_job_marked("read a node of")
             return source.identity_structure()
         return super().identity_structure()
 

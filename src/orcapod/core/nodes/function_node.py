@@ -84,6 +84,7 @@ from orcapod.core.streams.view import (
     StreamView,
 )
 from orcapod.core.tracker import DEFAULT_TRACKER_MANAGER
+from orcapod.core.nodes.marked_job_refusal import clean_up_after_refusal
 from orcapod.core.nodes.staleness import RunHoldingNode
 import orcapod.core.row_ids as row_ids
 from orcapod.core.data_function import output_source_info
@@ -6015,7 +6016,12 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             RuntimeError: If a read-only node has an input that needs computation
                 in a full run, or cannot read its database. *output* is closed first.
         """
-        self._refuse_if_job_marked("run")
+        try:
+            self._refuse_if_job_marked("run")
+        except BaseException as error:
+            # The output is closed, so no reader waits on a refused run (ITL-2210).
+            await clean_up_after_refusal(error, lambda: output.close())
+            raise
         from orcapod.pipeline.serialization import LoadStatus
 
         if load_only or self._function_pod is None:

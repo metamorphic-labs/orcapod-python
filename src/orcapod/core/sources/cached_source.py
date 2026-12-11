@@ -1517,6 +1517,18 @@ class CachedSource(RootSource):
         return self._read_cached_records()
 
 
+def wraps_polling_source(stream: StreamProtocol) -> bool:
+    """Whether ``stream`` is a built-in polling source, or caches one.
+
+    Its identity calls the implementation's ``identity()`` callback (user code).
+    """
+    from orcapod.core.sources.polling_source import PollingSource
+
+    while type(stream) is CachedSource:
+        stream = stream._source
+    return isinstance(stream, PollingSource)
+
+
 def memoized_polling_content_hash(
     stream: StreamProtocol,
     hasher: SemanticHasherProtocol,
