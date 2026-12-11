@@ -1963,15 +1963,15 @@ read in wall-clock seconds too, counted from before its first poll. On both path
 `duration` prevents new polls after expiry, including async ticks and retries.
 A `poll()` or `fetch()` already running is allowed to finish, so a hard deadline
 needs a timeout in the backend itself.
-An empty fetch, in any form (`{}`, columns of empty
-lists, an empty Arrow table), is no new rows. A backend with no rows at all gives zero
+An empty fetch (`{}`, columns of empty lists, an empty Arrow table) is no new rows
+when its column names are valid for the source. A backend with no rows at all gives zero
 rows of its declared schema on both paths (without the option, a sync read of a source
 that has fetched no rows raises `ValueError`). `duration` and the error and overrun
 limits still apply to the async loop, and an exception that is not transient (a
 `CursorInvalidatedError`, a schema mismatch) ends it at once. The backend's `close()`
 runs to its end even when the run is cancelled while it closes. An idle exit waits for
-active sync reads before closing the backend. To start a sync read while idle shutdown
-is closing the backend, run it on a separate thread so the event loop can finish closing.
+active sync reads before closing the backend. A sync read that starts while idle
+shutdown is closing the backend raises `RuntimeError` before polling or fetching.
 This is the async
 route of the polling source itself; a `CachedSource` or `DerivedSource` over it reads
 it with sync reads. A saved job keeps the option with the source's `polling_config`.

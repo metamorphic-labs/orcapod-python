@@ -18,6 +18,7 @@ import pytest
 from orcapod import function_pod
 from orcapod.core.sources.polling_source import PollingSource, _close_completely
 from orcapod.databases import InMemoryArrowDatabase
+from orcapod.errors import SchemaInconsistencyError
 from orcapod.pipeline.job import PipelineJob
 from orcapod.types import Cursor, PollingConfig, Schema
 
@@ -295,6 +296,72 @@ async def test_idle_close_waits_for_an_in_flight_sync_read() -> None:
     assert events == ["sync poll finished", "backend closed"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restricted", [False, True])
+async def test_sync_read_arriving_during_idle_close_is_refused(
+    restricted: bool,
+) -> None:
+    class Backend(_Batches):
+        async def poll(self, cursor: Cursor[int] | None = None) -> bool:
+            assert not closed
+            return await super().poll(cursor)
+
+        async def close(self) -> None:
+            nonlocal closed
+            close_started.set()
+            await release_close.wait()
+            closed = True
+
+    close_started = asyncio.Event()
+    release_close = asyncio.Event()
+    closed = False
+    source = _source(Backend(), ("site", "event"), stop_when_idle=True, interval=0.01)
+    reader = source.where(site="a") if restricted else source
+
+    async def collect() -> int:
+        return len([item async for item in source.async_iter_data()])
+
+    async_read = asyncio.create_task(collect())
+    try:
+        await asyncio.wait_for(close_started.wait(), timeout=TIMEOUT)
+        with pytest.raises(RuntimeError, match="idle shutdown is closing its backend"):
+            await asyncio.wait_for(asyncio.to_thread(reader.as_table), timeout=2)
+    finally:
+        release_close.set()
+        assert await asyncio.wait_for(async_read, timeout=TIMEOUT) == 2
+
+
+@pytest.mark.asyncio
+async def test_sync_drain_retries_after_an_async_reader_wins_the_commit() -> None:
+    loop = asyncio.get_running_loop()
+    sync_fetch_started = asyncio.Event()
+    release_sync_fetch = Event()
+
+    class Backend(_TwoBatches):
+        async def fetch(
+            self, cursor: Cursor[int] | None = None
+        ) -> tuple[Cursor[int], dict[str, list[Any]]]:
+            if cursor is None and asyncio.get_running_loop() is not loop:
+                loop.call_soon_threadsafe(sync_fetch_started.set)
+                assert await asyncio.to_thread(release_sync_fetch.wait, TIMEOUT)
+            return await super().fetch(cursor)
+
+    backend = Backend()
+    source = _source(backend, ("site", "event"), stop_when_idle=True)
+    async_rows = source.async_iter_data()
+    sync_read = asyncio.create_task(asyncio.to_thread(source.as_table))
+    try:
+        try:
+            await asyncio.wait_for(sync_fetch_started.wait(), timeout=TIMEOUT)
+            _ = await asyncio.wait_for(anext(async_rows), timeout=TIMEOUT)
+        finally:
+            release_sync_fetch.set()
+        assert (await asyncio.wait_for(sync_read, timeout=TIMEOUT)).num_rows == 4
+        assert backend.polls == 3
+    finally:
+        await async_rows.aclose()
+
+
 @pytest.mark.parametrize("stop_when_idle", [True, False])
 def test_a_saved_source_keeps_the_option(stop_when_idle: bool) -> None:
     source = _source(_Batches(), ("site", "event"), stop_when_idle=stop_when_idle)
@@ -321,6 +388,8 @@ class _NamedEmptyFetch(_Batches):
     rows (Codex review of PR 765, item 1).
     """
 
+    EMPTY_COLUMNS: ClassVar[tuple[str, ...]] = COLUMNS
+
     async def poll(self, cursor: Cursor[int] | None = None) -> bool:
         self.polls += 1
         return True
@@ -330,7 +399,7 @@ class _NamedEmptyFetch(_Batches):
     ) -> tuple[Cursor[int], dict[str, list[Any]]]:
         index = cursor.value if cursor is not None else 0
         if index >= len(self.BATCHES):
-            return Cursor(value=index + 1), {name: [] for name in COLUMNS}
+            return Cursor(value=index + 1), {name: [] for name in self.EMPTY_COLUMNS}
         return Cursor(value=index + 1), self.BATCHES[index]
 
 
@@ -411,7 +480,7 @@ def _expected(backend_type: type[_Batches]) -> list[dict[str, Any]]:
 async def test_an_empty_fetch_of_named_empty_lists_is_no_rows(
     tag_columns: tuple[str, ...],
 ) -> None:
-    """Codex item 1: named empty lists end the run; they are not validated as columns."""
+    """Named empty lists end the run without assigning types to their columns."""
     sync_job = _job(
         _source(_NamedEmptyFetch(), tag_columns, stop_when_idle=True, interval=0.01)
     )
@@ -425,6 +494,35 @@ async def test_an_empty_fetch_of_named_empty_lists_is_no_rows(
     assert _rows(async_job) == _rows(sync_job) == _expected(_NamedEmptyFetch)
     # The empty fetch's cursor was committed: the next fetch starts after it.
     assert source._cursor is not None and source._cursor.value >= 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_read", [False, True])
+async def test_an_undeclared_column_in_an_empty_fetch_leaves_the_cursor_unchanged(
+    async_read: bool,
+) -> None:
+    class Backend(_NamedEmptyFetch):
+        EMPTY_COLUMNS = (*COLUMNS, "undeclared")
+
+    source = _source(Backend(), ("site", "event"), stop_when_idle=True, interval=0.01)
+
+    async def collect() -> None:
+        async for _ in source.async_iter_data():
+            pass
+
+    with pytest.raises(SchemaInconsistencyError, match="undeclared.*declared schema"):
+        if async_read:
+            await asyncio.wait_for(collect(), timeout=TIMEOUT)
+        else:
+            _ = source.as_table()
+    assert source._cursor is not None and source._cursor.value == 1
+
+
+def test_sync_drain_continues_after_a_batch_excluded_by_where() -> None:
+    source = _source(_TwoBatches(), ("site", "event"), stop_when_idle=True)
+    table = source.where(event=[3, 4]).as_table()
+
+    assert sorted(cast("list[int]", table.column("event").to_pylist())) == [3, 4]
 
 
 @pytest.mark.parametrize("tag_columns", TAG_ORDERS)
