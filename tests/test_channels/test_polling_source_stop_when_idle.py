@@ -9,7 +9,7 @@ hanging.
 from __future__ import annotations
 
 import asyncio
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import pyarrow as pa
 import pytest
@@ -19,6 +19,8 @@ from orcapod.core.sources.polling_source import PollingSource
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.pipeline.job import PipelineJob
 from orcapod.types import Cursor, PollingConfig, Schema
+
+COLUMNS = ("site", "event", "val", "weight")
 
 TIMEOUT = 10.0
 """Seconds an async run may take before the test fails (the runs here take far less)."""
@@ -78,6 +80,21 @@ class _TwoBatches(_Batches):
     ]
 
 
+class _ThreeBatches(_Batches):
+    """Three batches: the start-of-run check, the read and the loop each find new rows."""
+
+    BATCHES: ClassVar[list[dict[str, list[Any]]]] = [
+        *_TwoBatches.BATCHES,
+        {"site": ["b"], "event": [5], "val": [50], "weight": [4.5]},
+    ]
+
+
+class _NoBatches(_Batches):
+    """A backend with no rows at all."""
+
+    BATCHES: ClassVar[list[dict[str, list[Any]]]] = []
+
+
 class _EmptyFetch(_Batches):
     """Its poll keeps reporting new data, but a fetch after the first returns no rows."""
 
@@ -98,11 +115,12 @@ def _source(
     stop_when_idle: bool,
     interval: float = 30.0,
     duration: float = 0.0,
+    tag_only_columns: bool = True,
 ) -> PollingSource[int]:
     return PollingSource(
         backend,
         tag_columns=tag_columns,
-        tag_only_columns=True,
+        tag_only_columns=tag_only_columns,
         record_id_columns=("site", "event"),
         polling_config=PollingConfig(
             interval=interval,
@@ -130,7 +148,9 @@ TAG_ORDERS = [("site", "event"), ("event", "site")]
 
 
 @pytest.mark.parametrize("tag_columns", TAG_ORDERS)
-@pytest.mark.parametrize("backend_type", [_Batches, _TwoBatches, _EmptyFetch])
+@pytest.mark.parametrize(
+    "backend_type", [_Batches, _TwoBatches, _ThreeBatches, _NoBatches, _EmptyFetch]
+)
 @pytest.mark.asyncio
 async def test_an_async_run_over_an_idle_backend_ends_with_the_sync_rows(
     backend_type: type[_Batches], tag_columns: tuple[str, ...]
@@ -224,3 +244,256 @@ def test_a_saved_config_without_the_option_loads_live() -> None:
     loaded = PollingSource.from_config(config)
 
     assert loaded.to_config()["polling_config"]["stop_when_idle"] is False
+
+
+class _NamedEmptyFetch(_Batches):
+    """After its batch, the poll reports new data and the fetch returns named empty lists.
+
+    Polars reads empty lists as Null columns; an empty fetch in that form is still no
+    rows (Codex review of PR 765, item 1).
+    """
+
+    async def poll(self, cursor: Cursor[int] | None = None) -> bool:
+        self.polls += 1
+        return True
+
+    async def fetch(
+        self, cursor: Cursor[int] | None = None
+    ) -> tuple[Cursor[int], dict[str, list[Any]]]:
+        index = cursor.value if cursor is not None else 0
+        if index >= len(self.BATCHES):
+            return Cursor(value=index + 1), {name: [] for name in COLUMNS}
+        return Cursor(value=index + 1), self.BATCHES[index]
+
+
+class _ReorderedTables(_TwoBatches):
+    """Serves each batch as an Arrow table, its columns in another order than declared."""
+
+    async def fetch(self, cursor: Cursor[int] | None = None) -> tuple[Cursor[int], Any]:
+        new_cursor, data = await super().fetch(cursor)
+        if not data:
+            return new_cursor, data
+        return new_cursor, pa.table(
+            {
+                "weight": pa.array(data["weight"], pa.float64()),
+                "val": pa.array(data["val"], pa.int64()),
+                "event": pa.array(data["event"], pa.int64()),
+                "site": pa.array(data["site"], pa.large_string()),
+            }
+        )
+
+
+class _NeverIdle(_Batches):
+    """Always has a new row: only ``duration`` ends a read of it."""
+
+    async def poll(self, cursor: Cursor[int] | None = None) -> bool:
+        self.polls += 1
+        return True
+
+    async def fetch(
+        self, cursor: Cursor[int] | None = None
+    ) -> tuple[Cursor[int], dict[str, list[Any]]]:
+        index = cursor.value if cursor is not None else 0
+        await asyncio.sleep(0.005)
+        return Cursor(value=index + 1), {
+            "site": ["a"],
+            "event": [index],
+            "val": [index],
+            "weight": [1.0],
+        }
+
+
+class _RecordsClose(_TwoBatches):
+    """Its ``close()`` awaits, then records that its cleanup finished."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.close_started = asyncio.Event()
+        self.release_close = asyncio.Event()
+        self.closes_finished = 0
+        self.hold_close = False
+
+    async def close(self) -> None:
+        self.close_started.set()
+        if self.hold_close:
+            await self.release_close.wait()
+        await asyncio.sleep(0)
+        self.closes_finished += 1
+
+
+def _expected(backend_type: type[_Batches]) -> list[dict[str, Any]]:
+    return sorted(
+        (
+            {"site": site, "event": event, "score": val * weight}
+            for batch in backend_type.BATCHES
+            for site, event, val, weight in zip(
+                batch["site"],
+                batch["event"],
+                batch["val"],
+                batch["weight"],
+                strict=True,
+            )
+        ),
+        key=lambda row: (row["site"], row["event"]),
+    )
+
+
+@pytest.mark.parametrize("tag_columns", TAG_ORDERS)
+@pytest.mark.asyncio
+async def test_an_empty_fetch_of_named_empty_lists_is_no_rows(
+    tag_columns: tuple[str, ...],
+) -> None:
+    """Codex item 1: named empty lists end the run; they are not validated as columns."""
+    sync_job = _job(
+        _source(_NamedEmptyFetch(), tag_columns, stop_when_idle=True, interval=0.01)
+    )
+    _ = sync_job.run()
+
+    backend = _NamedEmptyFetch()
+    source = _source(backend, tag_columns, stop_when_idle=True, interval=0.01)
+    async_job = _job(source)
+    _ = await asyncio.wait_for(async_job.run_async(), timeout=TIMEOUT)
+
+    assert _rows(async_job) == _rows(sync_job) == _expected(_NamedEmptyFetch)
+    # The empty fetch's cursor was committed: the next fetch starts after it.
+    assert source._cursor is not None and source._cursor.value >= 2
+
+
+@pytest.mark.parametrize("tag_columns", TAG_ORDERS)
+@pytest.mark.parametrize("backend_type", [_ThreeBatches, _NoBatches])
+@pytest.mark.asyncio
+async def test_a_sync_node_run_drains_as_the_async_job_does(
+    backend_type: type[_Batches], tag_columns: tuple[str, ...]
+) -> None:
+    """Codex item 2: ``node.run()`` reads to the first idle poll, as ``run_async`` does."""
+    node_job = _job(
+        _source(backend_type(), tag_columns, stop_when_idle=True, interval=0.01)
+    )
+    _ = node_job.nodes["scored"].run()
+
+    async_job = _job(
+        _source(backend_type(), tag_columns, stop_when_idle=True, interval=0.01)
+    )
+    _ = await asyncio.wait_for(async_job.run_async(), timeout=TIMEOUT)
+
+    assert _rows(node_job) == _rows(async_job) == _expected(backend_type)
+
+
+def test_without_the_option_a_sync_read_still_polls_once() -> None:
+    """The sync drain is the option's: a live source reads one poll per read."""
+    source = _source(_ThreeBatches(), ("site", "event"), stop_when_idle=False)
+
+    table = source.as_table()
+
+    events = cast("list[int]", table.column("event").to_pylist())
+    assert sorted(events) == [1, 2]
+
+
+def test_a_sync_read_of_a_never_idle_backend_ends_at_duration() -> None:
+    """The sync drain honours ``duration`` as a wall-clock cap."""
+    backend = _NeverIdle()
+    source = _source(
+        backend, ("site", "event"), stop_when_idle=True, interval=0.01, duration=0.2
+    )
+
+    rows = source.as_table().num_rows
+
+    assert rows >= 2
+    assert backend.polls < 1000
+
+
+def test_an_empty_backend_without_the_option_keeps_the_error() -> None:
+    source = _source(_NoBatches(), ("site", "event"), stop_when_idle=False)
+
+    with pytest.raises(ValueError, match="no data available yet"):
+        _ = source.as_table()
+
+
+@pytest.mark.parametrize("tag_columns", TAG_ORDERS)
+@pytest.mark.asyncio
+async def test_batches_as_arrow_tables_in_another_column_order(
+    tag_columns: tuple[str, ...],
+) -> None:
+    """Codex item 4: another physical column layout gives the same rows on both paths."""
+    sync_job = _job(
+        _source(_ReorderedTables(), tag_columns, stop_when_idle=True, interval=0.01)
+    )
+    _ = sync_job.run()
+    async_job = _job(
+        _source(_ReorderedTables(), tag_columns, stop_when_idle=True, interval=0.01)
+    )
+    _ = await asyncio.wait_for(async_job.run_async(), timeout=TIMEOUT)
+
+    assert _rows(async_job) == _rows(sync_job) == _expected(_ReorderedTables)
+
+
+@pytest.mark.parametrize("tag_columns", TAG_ORDERS)
+@pytest.mark.asyncio
+async def test_data_tags_end_with_the_sync_rows(tag_columns: tuple[str, ...]) -> None:
+    """Codex item 4: the tags as data-tags (``tag_only_columns=False``)."""
+
+    def job_for() -> PipelineJob:
+        return _job(
+            _source(
+                _ThreeBatches(),
+                tag_columns,
+                stop_when_idle=True,
+                interval=0.01,
+                tag_only_columns=False,
+            )
+        )
+
+    sync_job = job_for()
+    _ = sync_job.run()
+    async_job = job_for()
+    _ = await asyncio.wait_for(async_job.run_async(), timeout=TIMEOUT)
+
+    assert _rows(async_job) == _rows(sync_job) == _expected(_ThreeBatches)
+
+
+@pytest.mark.asyncio
+async def test_the_backend_is_closed_once_at_the_idle_end() -> None:
+    backend = _RecordsClose()
+    source = _source(backend, ("site", "event"), stop_when_idle=True, interval=0.01)
+
+    async def collect() -> int:
+        return len([item async for item in source.async_iter_data()])
+
+    assert await asyncio.wait_for(collect(), timeout=TIMEOUT) == 4
+    assert backend.closes_finished == 1
+
+
+@pytest.mark.parametrize("stop_when_idle", [True, False])
+@pytest.mark.asyncio
+async def test_a_cancellation_during_close_lets_the_close_finish(
+    stop_when_idle: bool,
+) -> None:
+    """Codex item 3: cancelling the consumer while ``close()`` awaits completes the close.
+
+    With ``stop_when_idle`` the idle end closes the backend; without it the
+    ``duration`` end does (the same shutdown code).
+    """
+    backend = _RecordsClose()
+    backend.hold_close = True
+    source = _source(
+        backend,
+        ("site", "event"),
+        stop_when_idle=stop_when_idle,
+        interval=0.01,
+        duration=0.0 if stop_when_idle else 0.1,
+    )
+
+    async def collect() -> None:
+        async for _ in source.async_iter_data():
+            pass
+
+    consumer = asyncio.ensure_future(collect())
+    await asyncio.wait_for(backend.close_started.wait(), timeout=TIMEOUT)
+    consumer.cancel()
+    await asyncio.sleep(0.01)
+    # The close is still running: the cancellation did not interrupt it.
+    assert backend.closes_finished == 0
+    backend.release_close.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(consumer, timeout=TIMEOUT)
+    assert backend.closes_finished == 1

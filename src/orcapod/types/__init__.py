@@ -796,8 +796,11 @@ class PollingConfig:
             no new rows (``poll()`` returns ``False``, or ``fetch()`` returns no
             rows), after yielding every row already fetched. ``False`` (the
             default) keeps polling until ``duration`` elapses or the run is
-            cancelled. ``duration`` and the error limits still apply. Sync
-            reads poll once either way (ITL-2253).
+            cancelled. ``duration`` and the error limits still apply. With the
+            option a sync read also polls and fetches until a poll finds no new
+            rows (a positive ``duration`` caps it), so sync and async reads give
+            the same rows, and a backend with no rows gives zero rows of the
+            declared schema; without it a sync read polls once (ITL-2253).
     """
 
     interval: float = 1.0

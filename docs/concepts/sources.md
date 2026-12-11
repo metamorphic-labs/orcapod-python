@@ -1900,16 +1900,26 @@ below it runs) polls it again, and a poll that fails again raises, as it did bef
 check existed; a run whose nodes are all current proceeds. Reading a polling source's held
 rows after a failed check is ITL-1139.
 
-**How long a `PollingSource` polls (ITL-2253).** A sync run (`job.run()`) reads a polling
-source by polling it once. An async run (`await job.run_async()`) runs the source's polling
+**How long a `PollingSource` polls (ITL-2253).** By default a sync run (`job.run()`)
+reads a polling source by polling it once. An async run (`await job.run_async()`) runs the source's polling
 loop, which by default is live: it polls every `PollingConfig.interval` seconds and ends
 only when `duration` elapses (`duration=0`, the default, never elapses), an error or
 overrun limit is reached, or the run is cancelled. So an async run over a backend that
 has run out of rows does not end on its own. For a backend that is finite, set
 `PollingConfig(stop_when_idle=True)`: the loop then ends at the first poll that finds no
 new rows (`poll()` returns `False`, or `fetch()` returns no rows), after passing on every
-row fetched, and the async run gives the rows a sync run gives. `duration` and the error
-limits still apply. A saved job keeps the option with the source's `polling_config`.
+row fetched. A sync read of such a source (the start-of-run check, `job.run()`,
+`node.run()`, `as_table()`) also polls and fetches until a poll finds no new rows, so
+the sync and the async run give the same rows; a positive `duration` caps that sync
+read in wall-clock seconds too. An empty fetch, in any form (`{}`, columns of empty
+lists, an empty Arrow table), is no new rows. A backend with no rows at all gives zero
+rows of its declared schema on both paths (without the option, a sync read of a source
+that has fetched no rows raises `ValueError`). `duration` and the error and overrun
+limits still apply to the async loop, and an exception that is not transient (a
+`CursorInvalidatedError`, a schema mismatch) ends it at once. The backend's `close()`
+runs to its end even when the run is cancelled while it closes. This is the async
+route of the polling source itself; a `CachedSource` or `DerivedSource` over it reads
+it with sync reads. A saved job keeps the option with the source's `polling_config`.
 
 A source that takes in new data keeps its record id rule. Without key columns, a
 row's record id comes from its position, so a row that moves (a reorder or rows inserted
