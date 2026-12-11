@@ -106,7 +106,7 @@ computes the rest. After a full run on database A, a full run on database B and 
 back to A, a load-only run serves A's results: the newest record whose result A holds,
 although a newer record names a result only B holds; a full run back on A finds them too
 and computes nothing. Every change of database counts as a change, so a source over the node
-(`node.as_source()`) reads again at its next check, however often the node switches.
+(`node.stored_source()`) reads again at its next check, however often the node switches.
 
 If a switch is interrupted part way, as after any interrupted change to a job, the job
 refuses runs, data reads and changes. Inspection still works: `job.diagram()` draws the

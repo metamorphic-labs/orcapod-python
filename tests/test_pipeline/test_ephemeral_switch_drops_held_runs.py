@@ -4,7 +4,7 @@ Review items on PR 745 (ITL-2184), Codex review of 55316be:
 
 1. A node that ran on database A and was switched to an empty database B kept its
    held run and its in-memory results: a full run held the node (B stayed empty), a
-   load-only run returned A's rows, and a warmed ``as_source()`` still returned A's
+   load-only run returned A's rows, and a warmed ``stored_source()`` still returned A's
    rows after ``check_for_new_data()``. A switch now clears the node as
    ``clear_cache()`` does, so the next run computes or loads from B only, and a
    stored-result source reads again.
@@ -173,7 +173,7 @@ def test_a_warmed_stored_result_source_reads_again_after_a_switch(
     """A stored-result source read before the switch reads the new database after
     ``check_for_new_data()``: B holds nothing, so it presents no row."""
     job, _first = _warmed_job(how)
-    sources = {label: job.nodes[label].as_source() for label in EPHEMERAL}
+    sources = {label: job.nodes[label].stored_source() for label in EPHEMERAL}
     for source in sources.values():
         assert source.as_table().num_rows == 3
     _switch(job, InMemoryArrowDatabase(), setter)

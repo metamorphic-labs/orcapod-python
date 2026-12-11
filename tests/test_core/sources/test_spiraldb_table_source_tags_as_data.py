@@ -114,8 +114,8 @@ def test_only_nonempty_mappings_warn_once_per_route(
             _ = _source(tags_as_data={"unit_id": "unit"})
         assert used == set()
         _ = DerivedSource(origin, tags_as_data=_COPY, source_id="derived")
-        _ = job.nodes["total"].as_source(tags_as_data=AS_DATA, source_id="total")
-        _ = job.nodes["picked"].as_source(tags_as_data=AS_DATA, source_id="picked")
+        _ = job.nodes["total"].stored_source(tags_as_data=AS_DATA, source_id="total")
+        _ = job.nodes["picked"].stored_source(tags_as_data=AS_DATA, source_id="picked")
 
     spiral_feature, identity, derived_feature, node_feature = [
         str(w.message) for w in caught if w.category is ProvisionalHashWarning
@@ -126,7 +126,7 @@ def test_only_nonempty_mappings_warn_once_per_route(
     assert derived_feature.startswith("tags_as_data is provisional")
     assert derived_feature.endswith("Used via DerivedSource.")
     assert node_feature.startswith("tags_as_data is provisional")
-    assert node_feature.endswith("Used via node.as_source().")
+    assert node_feature.endswith("Used via node.stored_source().")
 
 
 def _column(name: str, table: pa.Table) -> list[Any]:

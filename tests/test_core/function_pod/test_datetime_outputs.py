@@ -373,7 +373,7 @@ def test_a_job_stores_instants_and_reads_them_back(
     summary = job.run(orchestrator=ORCHESTRATORS[orchestrator]())
     assert "all rows succeeded" in str(summary)
     node = job.nodes["same"]
-    for table in (node.as_table(), node.as_source().as_table()):
+    for table in (node.as_table(), node.stored_source().as_table()):
         assert table.column("a_out").type == STORED
         assert _instants(table, "a_out") == _expected("a", nanos=NANOS_WHOLE_MICRO)
         assert _instants(table, "b_out") == _expected("b", nanos=NANOS_WHOLE_MICRO)
@@ -399,7 +399,7 @@ def test_a_refused_value_fails_its_row_in_a_job(
     with pytest.warns(RowFailuresWarning, match=words):
         summary = job.run(orchestrator=ORCHESTRATORS[orchestrator]())
     assert "2 rows failed" in str(summary)
-    assert job.nodes["same"].as_source().as_table().num_rows == 0
+    assert job.nodes["same"].stored_source().as_table().num_rows == 0
 
 
 # ---------------------------------------------------------------------------
@@ -568,7 +568,7 @@ def test_a_job_stores_the_exact_instant_of_a_fractional_offset(
     with job:
         _ = give.pod(_source("us", "UTC"), label="give")
     _ = job.run(orchestrator=ORCHESTRATORS[orchestrator]())
-    stored = job.nodes["give"].as_source().as_table()
+    stored = job.nodes["give"].stored_source().as_table()
     assert _stored_micros(stored, "first") == [_utc_micros(values[0])] * 2
     assert _stored_micros(stored, "second") == [_utc_micros(values[1])] * 2
 

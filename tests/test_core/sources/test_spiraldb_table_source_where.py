@@ -1356,7 +1356,7 @@ class TestRunsAndSavedJobs:
         assert calls == []
         node = job.nodes["double"]
         assert sorted(node.as_table().column("timestamp").to_pylist()) == [4, 5]
-        assert node.as_source().as_table().num_rows == 5
+        assert node.stored_source().as_table().num_rows == 5
 
     def test_a_saved_job_keeps_the_restriction(self, project, tmp_path):
         """A saved job records the conditions and a loaded job reads with them."""
@@ -1982,7 +1982,7 @@ class TestOperatorCacheEntryPoints:
         )
 
         assert self._keyed(logged) == expected
-        stored = node.as_source().as_table().to_pylist()
+        stored = node.stored_source().as_table().to_pylist()
         assert self._keyed(((row, row) for row in stored)) == expected
 
         if mode is CacheMode.REPLAY:

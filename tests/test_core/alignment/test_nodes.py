@@ -2,7 +2,7 @@
 
 The product: input row order (shuffled, tag-sorted, reverse tag-sorted) x tie scenario
 (unique, duplicate, null tags) x store (in memory, Delta) x entry point and completion
-order x node view (function node ``as_table`` / ``head`` / ``as_source``, operator nodes
+order x node view (function node ``as_table`` / ``head`` / ``stored_source``, operator nodes
 ``joined`` and ``grouped``) x every ``ColumnConfig`` that changes columns or row order.
 Entry points and orders: sync ``run`` (input order); async ``run`` in every forced order
 (``ORDERS``); ``run_async`` and ``run`` inside a running loop in the orders
@@ -161,8 +161,8 @@ def check_every_config(
     failures: list[str] = []
     dropped = DROPPED_TAGS.get(view.node, ())
     node = job.nodes[view.node]
-    if view.call == "as_source":
-        oracle = scaled_source_oracle(node.as_source(), oracle)
+    if view.call == "stored_source":
+        oracle = scaled_source_oracle(node.stored_source(), oracle)
         tokens = None
     kept = set(node.keys()[0]) | set(node.keys()[1]) | set(node.output_schema()[0])
     if present := [t for t in dropped if t in kept]:
@@ -237,7 +237,7 @@ def test_async_equals_sync_row_by_row(
     scenario, input_order, _, _, store_kind = key
     sync = runs((scenario, input_order, "sync", "natural", store_kind))
     run = runs(key)
-    ignore = () if view.call == "as_source" else PER_RUN_COLUMNS
+    ignore = () if view.call == "stored_source" else PER_RUN_COLUMNS
     failures = []
     compared = 0
     for name, config in COLUMN_CONFIGS.items():

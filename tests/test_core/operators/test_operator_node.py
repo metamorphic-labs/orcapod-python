@@ -7,7 +7,7 @@ Tests for OperatorNode covering:
 - run() + get_all_records: DB storage and retrieval
 - iter_data / as_table stream interface
 - Staleness detection
-- as_source (DerivedSource round-trip)
+- stored_source (DerivedSource round-trip)
 - Argument symmetry: commutative operators produce same pipeline_hash regardless of input order
 - StreamProtocol conformance
 """
@@ -401,16 +401,16 @@ class TestOperatorNodeRunAndStorage:
 
 
 class TestOperatorNodeDerivedSource:
-    def test_as_source_returns_derived_source(self, simple_stream, db):
+    def test_stored_source_returns_derived_source(self, simple_stream, db):
         from orcapod.core.sources.derived_source import DerivedSource
 
         op = MapData({"x": "renamed_x"})
         node = _make_node(op, (simple_stream,), db=db, cache_mode=CacheMode.LOG)
         node.run()
-        source = node.as_source(source_id="stored")
+        source = node.stored_source(source_id="stored")
         assert isinstance(source, DerivedSource)
 
-    def test_as_source_round_trip(self, simple_stream, db):
+    def test_stored_source_round_trip(self, simple_stream, db):
         from orcapod.core.sources import ArrowTableSource
 
         origin = ArrowTableSource(
@@ -422,22 +422,22 @@ class TestOperatorNodeDerivedSource:
         op = MapData({"x": "renamed_x"})
         node = _make_node(op, (origin,), db=db, cache_mode=CacheMode.LOG)
         node.run()
-        source = node.as_source(source_id="stored")
+        source = node.stored_source(source_id="stored")
         # iter_data should yield the same data
         data = list(source.iter_data())
         assert len(data) == 3
 
-    def test_as_source_schema_matches(self, simple_stream, db):
+    def test_stored_source_schema_matches(self, simple_stream, db):
         op = MapData({"x": "renamed_x"})
         node = _make_node(op, (simple_stream,), db=db, cache_mode=CacheMode.LOG)
         node.run()
-        source = node.as_source(source_id="stored")
+        source = node.stored_source(source_id="stored")
         assert source.output_schema() == node.output_schema()
 
-    def test_as_source_before_run_returns_empty(self, simple_stream, db):
+    def test_stored_source_before_run_returns_empty(self, simple_stream, db):
         op = MapData({"x": "renamed_x"})
         node = _make_node(op, (simple_stream,), db=db, cache_mode=CacheMode.LOG)
-        source = node.as_source(source_id="stored")
+        source = node.stored_source(source_id="stored")
         # Before run, DerivedSource returns an empty stream (zero rows)
         assert list(source.iter_data()) == []
         table = source.as_table()

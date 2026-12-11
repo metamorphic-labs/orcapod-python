@@ -4,7 +4,7 @@ ITL-1043. The job joins a function node over one in-memory ``ArrowTableSource`` 
 second one and stores the join's output (``CacheMode.LOG``). Columns are declared nullable
 or not. A job file records each column's nullability and the run content hash of every
 operator node, so the loaded job reproduces each node's pipeline hash, content hash, table
-path and output schema, and the stored view (``as_source()``) of a loaded operator node
+path and output schema, and the stored view (``stored_source()``) of a loaded operator node
 attached in ``CacheMode.REPLAY`` reads the rows its run stored. A loaded node itself is
 empty until it runs (ITL-1095). A file without those records is malformed and refused.
 """
@@ -172,7 +172,7 @@ def test_loaded_replay_operator_reads_the_rows_its_run_stored(
     expected = _sorted(job.nodes["joined"].as_table())
     node = _load_replaying(_save(job, tmp_path), store).nodes["joined"]
     assert node.as_table().num_rows == 0
-    stored = node.as_source()
+    stored = node.stored_source()
     if read == "as_table":
         assert _sorted(stored.as_table()).equals(expected)
     elif read == "iter_data":
@@ -308,8 +308,8 @@ def _assert_reads_as_live_with_no_rows(
     only their Python schema, so only the user columns are compared (ITL-1089).
     """
     user_columns = [*live_node.keys()[0], *live_node.keys()[1]]
-    loaded_stored = loaded_node.as_source()
-    live_stored = live_node.as_source()
+    loaded_stored = loaded_node.stored_source()
+    live_stored = live_node.stored_source()
     for config in ({}, {"all_info": True}):
         table = loaded_stored.as_table(**config)
         live = live_stored.as_table(**config)
@@ -530,7 +530,7 @@ READ_NODES = ["inc", "joined"]
 def _read_all(job: PipelineJob, label: str) -> pa.Table:
     """Read a loaded node's stored view three ways and return its table (the node itself
     is empty until it runs, ITL-1095)."""
-    stored = job.nodes[label].as_source()
+    stored = job.nodes[label].stored_source()
     _ = list(stored.iter_data())
     _ = stored.head()
     return stored.as_table()
@@ -610,7 +610,7 @@ def test_matching_counts_and_zero_expected_zero_found_do_not_warn(
             "joined": 0
         }
         node = _load_replaying(empty_saved, InMemoryArrowDatabase()).nodes["joined"]
-        assert node.as_source().as_table().num_rows == 0
+        assert node.stored_source().as_table().num_rows == 0
 
 
 def test_deleting_the_section_by_hand_loads_identically_without_a_check(

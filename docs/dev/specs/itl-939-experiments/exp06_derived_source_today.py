@@ -64,10 +64,10 @@ def task_upper(task_id: str) -> str:
 experiment = fx.src(fx.experiment_table(), fx.KEYS_EXPERIMENT, "experiment")
 
 print("=== 1. where a DerivedSource comes from")
-attempt("RootSource.as_source", lambda: experiment.as_source())  # pyright: ignore[reportAttributeAccessIssue]
+attempt("RootSource.stored_source", lambda: experiment.stored_source())  # pyright: ignore[reportAttributeAccessIssue]
 attempt(
-    "in-memory pod stream .as_source",
-    lambda: task_upper.pod(experiment.select_data_columns(["task_id"])).as_source(),  # pyright: ignore[reportAttributeAccessIssue]
+    "in-memory pod stream .stored_source",
+    lambda: task_upper.pod(experiment.select_data_columns(["task_id"])).stored_source(),  # pyright: ignore[reportAttributeAccessIssue]
 )
 attempt(
     "DerivedSource(origin=<a source>)", lambda: DerivedSource(experiment).as_table()
@@ -79,7 +79,7 @@ with job:
     e = fx.src(fx.experiment_table(), fx.KEYS_EXPERIMENT, "experiment")
     task_upper.pod(e.select_data_columns(["task_id"]), label="upper")
 node = job.nodes["upper"]
-derived = node.as_source()
+derived = node.stored_source()
 print("type:", type(derived).__name__, "| origin:", type(node).__name__)
 
 print("\n=== 2. before the origin has run")
@@ -88,8 +88,8 @@ job.run()
 print(
     "after run, same object rows:", derived.as_table().num_rows, "(cached empty table)"
 )
-derived = node.as_source()
-print("after run, new as_source() rows:", derived.as_table().num_rows)
+derived = node.stored_source()
+print("after run, new stored_source() rows:", derived.as_table().num_rows)
 
 print("\n=== 3. tag/data assignment")
 print("origin keys(): ", node.keys())
@@ -127,7 +127,7 @@ print("\n=== 6. a DerivedSource inside a second PipelineJob")
 for name, orch in (("sync", None), ("async", AsyncPipelineOrchestrator())):
     job2 = PipelineJob(name=f"stage2_{name}", database=InMemoryArrowDatabase())
     with job2:
-        length.pod(node.as_source(), label="len")
+        length.pod(node.stored_source(), label="len")
     attempt(f"{name} run", lambda job=job2, o=orch: job.run(orchestrator=o) and None)
     attempt(f"{name} rows", lambda job=job2: job.nodes["len"].as_table().num_rows)
 
@@ -144,7 +144,7 @@ store = InMemoryArrowDatabase()
 for attempt_no in (1, 2):
     job3 = PipelineJob(name="stage2_records", database=store)
     with job3:
-        length.pod(node.as_source(), label="len")
+        length.pod(node.stored_source(), label="len")
     job3.run()
     stored = job3.nodes["len"].get_all_records()
     print(
@@ -152,5 +152,5 @@ for attempt_no in (1, 2):
         "stored records",
         None if stored is None else stored.num_rows,
         "| input task_upper values:",
-        sorted(node.as_source().as_table()["task_upper"].to_pylist()),
+        sorted(node.stored_source().as_table()["task_upper"].to_pylist()),
     )

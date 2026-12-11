@@ -3,7 +3,7 @@
 Every read of stored results joined the pipeline table and the result table in Polars,
 carrying every column through it and back: a ``date64`` tag came back at midnight (also
 in a list or a struct), and a ``decimal256`` tag made Polars panic, so a second run over
-the same database crashed. The reads are ``node.as_source()``, a run of a new job over
+the same database crashed. The reads are ``node.stored_source()``, a run of a new job over
 the same database (results reused), ``run(load_only=True)`` and a saved and loaded job.
 Downstream, a join of a reused node found nothing, a node added over a reused node
 stored the changed tag, and every reuse added pipeline entries under the changed tag.
@@ -240,7 +240,7 @@ def test_every_read_of_stored_results_gives_the_tag_exactly(
     first.run(orchestrator=make())
     for label in ("one", "two"):
         assert _k(first.nodes[label]) == want, f"after a run: {label}"
-        assert _k(first.nodes[label].as_source()) == want, f"as_source: {label}"
+        assert _k(first.nodes[label].stored_source()) == want, f"stored_source: {label}"
 
     reuse = _job(database, values)
     summary = reuse.run(orchestrator=make())
@@ -257,7 +257,7 @@ def test_every_read_of_stored_results_gives_the_tag_exactly(
     reuse.save(saved)
     loaded = PipelineJob.load(saved, database=database)
     for label in ("one", "two"):
-        assert _k(loaded.nodes[label].as_source()) == want, f"loaded job: {label}"
+        assert _k(loaded.nodes[label].stored_source()) == want, f"loaded job: {label}"
         records = loaded.nodes[label].get_all_records()
         assert sorted(map(repr, _exact(records.column("k")))) == want
 

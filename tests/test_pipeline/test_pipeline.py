@@ -103,7 +103,7 @@ class TestPipelineSourceSpecEnforcement:
         source_nodes = [n for n in pipeline.dag.nodes() if isinstance(n, SourceNode)]
         assert len(source_nodes) == 2
 
-    def test_pipeline_with_concrete_leaf_auto_wraps_as_source_node(self):
+    def test_pipeline_with_concrete_leaf_auto_wraps_stored_source_node(self):
         """Pipeline.compile() auto-wraps concrete leaf streams as SourceNode."""
         src_a, src_b = _make_two_sources()
 
@@ -430,12 +430,12 @@ class TestEndToEnd:
 
 
 # ---------------------------------------------------------------------------
-# Tests: hash chain — detaching via .as_source() breaks chain
+# Tests: hash chain — detaching via .stored_source() breaks chain
 # ---------------------------------------------------------------------------
 
 
 class TestHashChainDetaching:
-    """DerivedSource (via .as_source()) has a different hash chain than direct extension."""
+    """DerivedSource (via .stored_source()) has a different hash chain than direct extension."""
 
     def test_detached_pipeline_hash_differs_from_node(self, pipeline_db):
         """DerivedSource.pipeline_hash() is schema-based, not topology-based."""
@@ -448,7 +448,7 @@ class TestHashChainDetaching:
             pod(joined, label="adder")
         _ = job.run()
         fn_node = job.nodes["adder"]
-        derived = fn_node.as_source()
+        derived = fn_node.stored_source()
         # DerivedSource uses RootSource hash (schema-only), not topology hash
         assert derived.pipeline_hash() != fn_node.pipeline_hash()
 
@@ -463,7 +463,7 @@ class TestHashChainDetaching:
             pod(joined, label="adder")
         _ = job.run()
         fn_node = job.nodes["adder"]
-        derived = fn_node.as_source()
+        derived = fn_node.stored_source()
         assert derived.content_hash() != fn_node.content_hash()
 
     def test_two_derived_sources_from_same_node_share_pipeline_hash(self, pipeline_db):
@@ -477,8 +477,8 @@ class TestHashChainDetaching:
             pod(joined, label="adder")
         _ = job.run()
         fn_node = job.nodes["adder"]
-        derived1 = fn_node.as_source()
-        derived2 = fn_node.as_source()
+        derived1 = fn_node.stored_source()
+        derived2 = fn_node.stored_source()
         assert derived1.pipeline_hash() == derived2.pipeline_hash()
 
 

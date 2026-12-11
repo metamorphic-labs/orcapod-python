@@ -1,7 +1,7 @@
-"""A job node shows the current run; ``node.as_source()`` shows what is stored (ITL-1095).
+"""A job node shows the current run; ``node.stored_source()`` shows what is stored (ITL-1095).
 
 Developer, November 13, 2026: a job node itself (``as_table``, ``iter_data``, the dataframe
-methods, ``flow``, ``head``, the preview, ``run``) is the current run view; ``as_source()``
+methods, ``flow``, ``head``, the preview, ``run``) is the current run view; ``stored_source()``
 is the view of everything stored for the node. Before a run in this process a node is empty
 and stale, whatever its database holds; a run fills it.
 
@@ -98,7 +98,7 @@ def _assert_points_to_run_and_stored_view(node: Any) -> None:
     header = head.header()
     assert "not run" in header
     assert "run()" in header
-    assert "as_source()" in header
+    assert "stored_source()" in header
     assert "not run" in node._repr_html_()
 
 
@@ -125,8 +125,8 @@ class TestFreshJobOverAPopulatedStore:
         db = _populated_store()
         job = _build(ROWS[:3], db)
         # Both earlier runs' rows: 6 rowwise results, 2 + 2 group totals.
-        assert job.nodes["rowwise"].as_source().as_table().num_rows == 6
-        assert job.nodes["summed"].as_source().as_table().num_rows == 4
+        assert job.nodes["rowwise"].stored_source().as_table().num_rows == 6
+        assert job.nodes["summed"].stored_source().as_table().num_rows == 4
         assert job.nodes["rowwise"].as_table().num_rows == 0
 
     def test_every_node_of_a_fresh_job_is_stale(self) -> None:
@@ -195,7 +195,7 @@ class TestAfterARun:
 
 
 def test_a_loaded_job_reads_empty_until_it_runs(tmp_path: Path) -> None:
-    """A loaded job's nodes are empty and do not raise; ``as_source()`` reads the database."""
+    """A loaded job's nodes are empty and do not raise; ``stored_source()`` reads the database."""
     db = InMemoryArrowDatabase()
     job = _build(ROWS, db)
     job.run()
@@ -207,4 +207,4 @@ def test_a_loaded_job_reads_empty_until_it_runs(tmp_path: Path) -> None:
         assert list(node.iter_data()) == [], label
         assert node.head().status is ViewStatus.NOT_COMPUTED, label
         assert "not run" in node.head().header(), label
-    assert loaded.nodes["rowwise"].as_source().as_table().num_rows == 6
+    assert loaded.nodes["rowwise"].stored_source().as_table().num_rows == 6

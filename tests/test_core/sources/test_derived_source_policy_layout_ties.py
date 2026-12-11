@@ -187,7 +187,7 @@ def test_a_cache_written_before_the_fold_is_never_read(tmp_path: Path) -> None:
     cache_db.add_records(old_path, stored, record_id_column="_record_hash")
     cache_db.flush()
 
-    folded = node.as_source(tags_as_data=copies, source_id="stored")
+    folded = node.stored_source(tags_as_data=copies, source_id="stored")
     assert folded.content_hash().to_hex() != _PRE_FOLD_CONTENT_HEX
     cache = folded.cached(cache_db)
     assert cache.cache_path != old_path
@@ -390,7 +390,7 @@ def test_a_function_tie_of_time_and_result_id_is_refused(
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        derived = node.as_source()
+        derived = node.stored_source()
     with pytest.raises(RowIdentifierError) as raised:
         derived.head(1)
     message = str(raised.value)

@@ -102,7 +102,7 @@ def _producer_and_receiver() -> tuple[PipelineJob, PipelineJob]:
     producer.run()
     receiver = PipelineJob("receiver", InMemoryArrowDatabase(), auto_compile=False)
     with receiver:
-        counted_doubled.pod(producer.nodes["total"].as_source(), label="doubled")
+        counted_doubled.pod(producer.nodes["total"].stored_source(), label="doubled")
     receiver.compile()
     return producer, receiver
 

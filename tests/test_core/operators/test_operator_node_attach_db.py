@@ -47,13 +47,13 @@ class TestOperatorJobNodeWithoutDatabase:
         )
         assert node.get_all_records() is None
 
-    def test_as_source_without_database_raises(self):
+    def test_stored_source_without_database_raises(self):
         node = OperatorJobNode(
             operator=Join(),
             input_streams=(_make_stream("a"), _make_stream("b")),
         )
         with pytest.raises(RuntimeError):
-            node.as_source()
+            node.stored_source()
 
 
 class TestOperatorJobNodeAttachDatabases:

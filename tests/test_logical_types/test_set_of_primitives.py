@@ -3,7 +3,7 @@
 ``set[T]`` is stored as the native set container, an Arrow extension type named
 ``set[<element Arrow type>]``, whatever ``T`` is; ``list[T]`` of a primitive stays a plain
 ``large_list``. So a set reads back as a set everywhere: from the node, in a downstream
-pod, from ``as_source()`` and from a job loaded in a fresh process; and a set row never
+pod, from ``stored_source()`` and from a job loaded in a fresh process; and a set row never
 hashes like the list row with the same elements.
 """
 
@@ -104,7 +104,7 @@ def _database(kind: str, tmp_path: Path) -> Any:
 class TestJobRoundTrip:
     """A set of a primitive reads back as a set from every reader in the process."""
 
-    def test_node_downstream_pod_and_as_source_read_a_set(
+    def test_node_downstream_pod_and_stored_source_read_a_set(
         self, element: str, database_kind: str, use_async: bool, tmp_path: Path
     ) -> None:
         element_type, value, _ = PRIMITIVE_SETS[element]
@@ -119,7 +119,7 @@ class TestJobRoundTrip:
         got = job.nodes["consume"].as_table().column("got").to_pylist()
         assert got == ["set"]
 
-        stored = node.as_source()
+        stored = node.stored_source()
         assert stored.output_schema()[1]["out"] == declared
         assert _out_values(stored) == [value]
         assert all(isinstance(v, set) for v in _out_values(stored))
@@ -208,7 +208,7 @@ def test_list_of_a_primitive_is_unchanged(
     node = job.nodes["produce"]
     assert node.as_table().schema.field("out").type == arrow_type
     assert _out_values(node) == [value]
-    assert _out_values(node.as_source()) == [value]
+    assert _out_values(node.stored_source()) == [value]
     assert job.nodes["consume"].as_table().column("got").to_pylist() == [
         "list[" + ",".join(type(x).__name__ for x in value) + "]"
     ]
@@ -250,7 +250,7 @@ def test_nested_and_optional_sets_reach_a_downstream_pod_as_sets(
     """A set inside a list, and an optional set, reach a downstream pod as sets."""
     job = _run_job(InMemoryArrowDatabase(), declared, value, use_async=False)
     assert job.nodes["consume"].as_table().column("got").to_pylist() == [expected]
-    assert _out_values(job.nodes["produce"].as_source()) == [value]
+    assert _out_values(job.nodes["produce"].stored_source()) == [value]
 
 
 def test_a_set_inside_a_dict_value_is_refused() -> None:
@@ -276,7 +276,7 @@ _FRESH_READ = textwrap.dedent(
     from orcapod.databases import DeltaTableDatabase
 
     job = PipelineJob.load(sys.argv[1], database=DeltaTableDatabase(sys.argv[2]))
-    stored = job.nodes["produce"].as_source()
+    stored = job.nodes["produce"].stored_source()
     _, data = next(iter(stored.iter_data()))
     value = data.as_dict()["out"]
     print(json.dumps({
@@ -305,7 +305,7 @@ def test_a_loaded_job_in_a_fresh_process_reads_a_set(case: str, tmp_path: Path) 
     job = _run_job(DeltaTableDatabase(store), declared, value, use_async=False)
     saved = tmp_path / "job.json"
     job.save(saved)
-    _, data = next(iter(job.nodes["produce"].as_source().iter_data()))
+    _, data = next(iter(job.nodes["produce"].stored_source().iter_data()))
     in_process_hash = data.content_hash().to_string()
 
     result = subprocess.run(
@@ -445,7 +445,7 @@ _LOAD_THEN_DECLARE = textwrap.dedent(
     from orcapod.sources import DictSource
 
     job = PipelineJob.load(sys.argv[1], database=DeltaTableDatabase(sys.argv[2]))
-    stored = job.nodes["produce"].as_source()
+    stored = job.nodes["produce"].stored_source()
     _, data = next(iter(stored.iter_data()))
     loaded = data.as_dict()["out"]
     source = DictSource(

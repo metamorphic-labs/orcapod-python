@@ -929,7 +929,7 @@ class TestIdentityPaths:
                             which.nodes[node].content_hash(),
                             which.nodes[node].pipeline_hash(),
                         ]
-                    stored = which.nodes["counted"].as_source()
+                    stored = which.nodes["counted"].stored_source()
                     identity += [*_identity(stored), stored.as_table().num_rows]
                 half = len(identity) // 2
                 assert identity[:half] == identity[half:], (label, path)

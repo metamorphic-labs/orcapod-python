@@ -179,7 +179,7 @@ class View:
 
     Attributes:
         node: The node's label.
-        call: ``as_table``, ``head`` or ``as_source``.
+        call: ``as_table``, ``head`` or ``stored_source``.
     """
 
     node: str
@@ -194,7 +194,7 @@ class View:
 VIEWS = (
     View("scaled", "as_table"),
     View("scaled", "head"),
-    View("scaled", "as_source"),
+    View("scaled", "stored_source"),
     View("joined", "as_table"),
     View("joined", "head"),
     View("grouped", "as_table"),
@@ -209,8 +209,8 @@ def produce(job: PipelineJob, view: View, config: dict[str, Any]) -> pa.Table:
         return node.as_table(**config)
     if view.call == "head":
         return node.head(100, **config).as_table()
-    if view.call == "as_source":
-        return node.as_source().as_table(**config)
+    if view.call == "stored_source":
+        return node.stored_source().as_table(**config)
     raise ValueError(f"unknown call {view.call!r}")
 
 
@@ -267,7 +267,7 @@ def expected_rows(view: View, oracle: Any) -> list[Any]:
     """The rows ``view`` must hold, from the fixtures by each node's rule."""
     from .expectations import groups, pairs, rows
 
-    if view.call == "as_source":
+    if view.call == "stored_source":
         (source_id,) = oracle.schema_hashes
         return rows(oracle, source_id)
     if view.node == "scaled":

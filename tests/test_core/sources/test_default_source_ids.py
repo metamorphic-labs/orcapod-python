@@ -205,7 +205,7 @@ class TestKindsTellSourcesApart:
 
 
 # ---------------------------------------------------------------------------
-# node.as_source() and a plain node-backed DerivedSource
+# node.stored_source() and a plain node-backed DerivedSource
 # ---------------------------------------------------------------------------
 
 
@@ -253,28 +253,32 @@ def test_default_names_the_job_and_node_content(label, tags_as_data):
     assert a.content_hash() == b.content_hash() == c.content_hash()
     assert a.node_hash() == b.node_hash() == c.node_hash()
     labelled_hash = f"{a.content_hash().to_string()}:{a.node_hash().to_string()}"
-    derived = a.as_source(tags_as_data=tags_as_data)
+    derived = a.stored_source(tags_as_data=tags_as_data)
     assert derived.source_id == f"derived_v1:project/first:{labelled_hash}"
-    assert b.as_source().source_id == f"derived_v1:project/second:{labelled_hash}"
-    assert derived.source_id == a.as_source().source_id == c.as_source().source_id
+    assert b.stored_source().source_id == f"derived_v1:project/second:{labelled_hash}"
+    assert (
+        derived.source_id == a.stored_source().source_id == c.stored_source().source_id
+    )
     assert derived.source_id == DerivedSource(a, tags_as_data=tags_as_data).source_id
     assert (
-        derived.content_hash() != b.as_source(tags_as_data=tags_as_data).content_hash()
+        derived.content_hash()
+        != b.stored_source(tags_as_data=tags_as_data).content_hash()
     )
     assert (
-        derived.content_hash() == c.as_source(tags_as_data=tags_as_data).content_hash()
+        derived.content_hash()
+        == c.stored_source(tags_as_data=tags_as_data).content_hash()
     )
     assert (
         derived.pipeline_hash()
-        == b.as_source(tags_as_data=tags_as_data).pipeline_hash()
+        == b.stored_source(tags_as_data=tags_as_data).pipeline_hash()
     )
 
 
 @pytest.mark.parametrize("label", ["double", "rename"])
 def test_plain_content_identity_uses_the_given_source_name(label):
     node = _job("first", InMemoryArrowDatabase()).nodes[label]
-    first = node.as_source(source_id="my:first")
-    second = node.as_source(source_id="my:second")
+    first = node.stored_source(source_id="my:first")
+    second = node.stored_source(source_id="my:second")
     assert first.source_id == "derived_v1:my:first"
     assert first.identity_structure() == (
         *RootSource.identity_structure(first),
@@ -293,8 +297,8 @@ def test_save_and_load_preserve_the_default_name(tmp_path, label):
     saved = tmp_path / "job.json"
     job.save(saved)
     loaded = PipelineJob.load(saved, database=database)
-    original = job.nodes[label].as_source()
-    restored = loaded.nodes[label].as_source()
+    original = job.nodes[label].stored_source()
+    restored = loaded.nodes[label].stored_source()
     assert restored.source_id == original.source_id
     assert restored.content_hash() == original.content_hash()
 
@@ -303,8 +307,8 @@ def test_save_and_load_preserve_the_default_name(tmp_path, label):
 def test_unsafe_job_name_requires_an_explicit_source_id(name):
     node = _job(name, InMemoryArrowDatabase()).nodes["double"]
     with pytest.raises(ValueError, match="give the source a source_id"):
-        node.as_source()
-    assert node.as_source(source_id="my:name").source_id == "derived_v1:my:name"
+        node.stored_source()
+    assert node.stored_source(source_id="my:name").source_id == "derived_v1:my:name"
 
 
 @pytest.mark.parametrize("name", [("project/part",), ("",)])
@@ -339,14 +343,14 @@ def _log_operator_rows(
 def test_latest_operator_history_keeps_earlier_other_inputs():
     database = InMemoryArrowDatabase()
     first = _log_operator_rows(database, [{"id": 1, "x": 10}, {"id": 2, "x": 20}])
-    earlier = first.as_source().as_table(all_info=True)
+    earlier = first.stored_source().as_table(all_info=True)
     second = _log_operator_rows(database, [{"id": 1, "x": 100}])
     records = second.get_all_records()
     assert records is not None and records.num_rows == 3
-    preview = second.as_source().head(1, columns={"sort_by_tags": True})
+    preview = second.stored_source().head(1, columns={"sort_by_tags": True})
     assert preview.total_rows == 2
     assert preview.table["renamed_x"].to_pylist() == [100]
-    derived = second.as_source()
+    derived = second.stored_source()
     after = derived.as_table(all_info=True)
     assert {r["id"]: r["renamed_x"] for r in after.to_pylist()} == {1: 100, 2: 20}
     (record_key,) = [c for c in after.column_names if c.startswith("_tag_record_id")]
@@ -357,7 +361,7 @@ def test_a_cache_refuses_a_changed_lineage_and_writes_none_of_the_delivery() -> 
     database = InMemoryArrowDatabase()
     cache_db = InMemoryArrowDatabase()
     first = _log_operator_rows(database, [{"id": 1, "x": 10}])
-    cached = first.as_source().cached(cache_db)
+    cached = first.stored_source().cached(cache_db)
     assert cached.as_table()["renamed_x"].to_pylist() == [10]
     stored = cache_db.get_all_records(
         cached.cache_path, record_id_column="_record_hash"
@@ -365,7 +369,7 @@ def test_a_cache_refuses_a_changed_lineage_and_writes_none_of_the_delivery() -> 
     assert stored is not None and stored.num_rows == 1
 
     second = _log_operator_rows(database, [{"id": 1, "x": 100}, {"id": 2, "x": 20}])
-    derived = second.as_source()
+    derived = second.stored_source()
     live = derived.as_table(columns={"system_tags": True}).sort_by("id")
     assert live.select(["id", "renamed_x"]).to_pylist() == [
         {"id": 1, "renamed_x": 100},
@@ -426,7 +430,7 @@ def test_unsorted_derived_preview_only_takes_displayed_winners(
             return DerivedSource(
                 node, tags_as_data={"id": "id_copy"}, record_id_columns="id_copy"
             )
-        return node.as_source()
+        return node.stored_source()
 
     expected = source().as_table(columns=columns)
     assert expected["renamed_x"].to_pylist() == [200, 10]
@@ -468,7 +472,7 @@ def test_plain_source_refuses_rows_without_system_lineage():
     node = _function_node()
     node.run()
     with pytest.raises(RowIdentifierError, match="no complete.*pair"):
-        node.as_source(source_id="stored").as_table()
+        node.stored_source(source_id="stored").as_table()
 
 
 def test_latest_function_history_breaks_timestamp_ties_by_result_uuid(monkeypatch):
@@ -494,7 +498,7 @@ def test_latest_function_history_breaks_timestamp_ties_by_result_uuid(monkeypatc
 
     stored = pa.concat_tables([with_result(greater, 100), with_result(lesser, 10)])
     monkeypatch.setattr(node, "get_all_records", lambda **_: stored)
-    assert node.as_source().as_table()["result"].to_pylist() == [100]
+    assert node.stored_source().as_table()["result"].to_pylist() == [100]
 
 
 def test_operator_lineage_tie_is_refused():
@@ -519,7 +523,7 @@ def test_operator_lineage_tie_is_refused():
     with pytest.raises(
         RowIdentifierError, match="replicated.*repeated the same system tags"
     ):
-        node.as_source(source_id="stored").as_table()
+        node.stored_source(source_id="stored").as_table()
 
 
 def test_derived_source_over_join_binds_with_one_pair():
@@ -539,7 +543,7 @@ def test_derived_source_over_join_binds_with_one_pair():
     joined.attach_databases(database.at(*origin.name), cache_mode=CacheMode.LOG)
     origin.run()
     assert len([n for n in joined.keys(all_info=True)[0] if n.startswith("_tag_")]) == 4
-    derived = joined.as_source()
+    derived = joined.stored_source()
 
     consumer = PipelineJob(name="stage2", database=InMemoryArrowDatabase())
     with consumer:
@@ -566,7 +570,7 @@ async def test_plain_source_reads_stored_rows_sync_and_async():
     assert isinstance(node, OperatorJobNode)
     node.attach_databases(database.at(*job.name), cache_mode=CacheMode.LOG)
     job.run()
-    source = node.as_source()
+    source = node.stored_source()
     expected = list(source.iter_data())
     assert [row async for row in source.async_iter_data()] == expected
     assert [dict(tag) for tag, _ in expected] == [{"id": 1, "group": "a"}]
@@ -590,14 +594,14 @@ async def test_plain_source_reads_stored_rows_sync_and_async():
 
 
 @pytest.mark.parametrize("make_node", NODES, ids=NODE_IDS)
-class TestAsSourceDefaultSourceId:
+class TestStoredSourceDefaultSourceId:
     def test_without_a_job_an_explicit_source_id_is_required(self, make_node):
         node = make_node()
         with pytest.raises(ValueError, match="give the source a source_id"):
-            node.as_source()
+            node.stored_source()
         with pytest.raises(ValueError, match="give the source a source_id"):
-            node.as_source(tags_as_data={"id": "id_copy"})
-        assert node.as_source(source_id="my:name").source_id == "derived_v1:my:name"
+            node.stored_source(tags_as_data={"id": "id_copy"})
+        assert node.stored_source(source_id="my:name").source_id == "derived_v1:my:name"
 
     def test_given_name_is_never_changed(self, make_node):
         source = DerivedSource(make_node(), source_id="my:name")

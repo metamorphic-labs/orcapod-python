@@ -148,8 +148,8 @@ def _values(stream: StreamProtocol, column: str) -> list[int]:
 def _write_downstream(root: Path, reverse: bool) -> None:
     upstream = PipelineJob.load(root / "upstream.json")
     sources = {
-        "left_slot": upstream.double.as_source(),
-        "right_slot": upstream.triple.as_source(),
+        "left_slot": upstream.double.stored_source(),
+        "right_slot": upstream.triple.stored_source(),
     }
     if reverse:
         sources = dict(reversed(tuple(sources.items())))
@@ -262,7 +262,7 @@ def test_cached_operator_source_reconnects_and_checks_storage(tmp_path: Path) ->
         node = upstream.selected
         node.attach_databases(database.at(*upstream.name), cache_mode=CacheMode.LOG)
         upstream.run()
-        return node.as_source(tags_as_data={"id": "copied"}, source_id="selected")
+        return node.stored_source(tags_as_data={"id": "copied"}, source_id="selected")
 
     source = produce(4, 8)
     saved = tmp_path / "operator.json"
@@ -274,7 +274,7 @@ def test_cached_operator_source_reconnects_and_checks_storage(tmp_path: Path) ->
         "orcapod.core.sources.derived_source.warn_provisional_tags_as_data"
     ) as warn:
         loaded = PipelineJob.load(saved)
-    warn.assert_called_once_with("node.as_source()")
+    warn.assert_called_once_with("node.stored_source()")
     (restored,) = loaded.sources.values()
     assert isinstance(restored, DerivedSource)
     assert restored.source_id == source.source_id
@@ -308,8 +308,8 @@ def test_stored_source_locators_omit_all_connection_options(tmp_path: Path) -> N
     options = {"AWS_ENDPOINT_URL": f"https://user:{secret}@example.invalid"}
     upstream = _write_upstream(tmp_path, True, storage_options=options)
     sources = {
-        "left_slot": upstream.double.as_source(),
-        "right_slot": upstream.triple.as_source(),
+        "left_slot": upstream.double.stored_source(),
+        "right_slot": upstream.triple.stored_source(),
     }
     job = _build_downstream(tmp_path, sources, True)
     saved = tmp_path / "saved.json"
@@ -434,7 +434,7 @@ def test_reopened_stored_result_cannot_feed_its_own_job(
     tmp_path: Path, kind: str, rebound: bool
 ) -> None:
     producer = _feedback_job(tmp_path / "store", "producer", kind)
-    saved = producer.result.as_source().to_config()
+    saved = producer.result.stored_source().to_config()
     restored = DerivedSource.from_config(saved)
     if rebound:
         path = tmp_path / "producer.json"
@@ -463,9 +463,9 @@ def test_reopened_stored_result_cannot_feed_its_own_job(
 def test_reopened_stored_result_cannot_close_cross_job_feedback(tmp_path: Path) -> None:
     a = _feedback_job(tmp_path, "first")
     b = _feedback_job(tmp_path, "second")
-    a.bind(sources={"first": b.result.as_source()})
+    a.bind(sources={"first": b.result.stored_source()})
     a.run()
-    config = json.loads(json.dumps(a.result.as_source().to_config()))
+    config = json.loads(json.dumps(a.result.stored_source().to_config()))
     del a
     restored = DerivedSource.from_config(config)
     restored = DerivedSource.from_config(restored.to_config())
@@ -483,7 +483,7 @@ def test_reopened_stored_result_uses_attached_node_database(tmp_path: Path) -> N
     producer.result.attach_databases(alternate, cache_mode=CacheMode.LOG)
     producer.run()
     original = producer.sources["producer"]
-    live = producer.result.as_source()
+    live = producer.result.stored_source()
     restored = DerivedSource.from_config(live.to_config())
     for source in (live, restored):
         with pytest.raises(SourceSpecMismatchError, match=r"slot 'producer'.*ITL-1559"):
@@ -514,7 +514,7 @@ def test_reopened_stored_results_can_cross_a_shared_database_view(
 
     producer, receiver = reversed(jobs) if reverse else jobs
     assert producer.result.node_identity_path != receiver.result.node_identity_path
-    live = producer.result.as_source()
+    live = producer.result.stored_source()
     restored = DerivedSource.from_config(live.to_config())
     slot = receiver.name[-1]
     for source in (live, restored):
@@ -572,12 +572,12 @@ def test_reopened_stored_results_can_cross_a_shared_pipeline_table(
         "list[bytes]", records.column(constants.NODE_CONTENT_HASH_COL).to_pylist()
     )
     assert set(stored_content_hashes) == content_hashes
-    live = produced.as_source()
+    live = produced.stored_source()
     restored = DerivedSource.from_config(live.to_config())
     ((slot, original),) = receiver.sources.items()
     expected = [12] if reverse else [4]
 
-    own_output = DerivedSource.from_config(result.as_source().to_config())
+    own_output = DerivedSource.from_config(result.stored_source().to_config())
     with pytest.raises(SourceSpecMismatchError, match=r"node 'result'.*ITL-1559"):
         receiver.bind(sources={slot: own_output})
     assert receiver.sources[slot] is original
@@ -595,7 +595,7 @@ def test_reopened_stored_results_can_cross_a_shared_pipeline_table(
 @pytest.mark.parametrize("route", ["from_pipeline", "capture"])
 def test_construction_refuses_own_restored_result(tmp_path: Path, route: str) -> None:
     producer = _feedback_job(tmp_path, "producer")
-    restored = DerivedSource.from_config(producer.result.as_source().to_config())
+    restored = DerivedSource.from_config(producer.result.stored_source().to_config())
     with pytest.raises(SourceSpecMismatchError, match=r"node 'result'.*ITL-1559"):
         if route == "from_pipeline":
             PipelineJob.from_pipeline(
@@ -612,7 +612,7 @@ def test_bind_checks_restored_source_against_candidate_database(tmp_path: Path) 
     producer = _feedback_job(tmp_path / "original", "producer")
     original_source = producer.sources["producer"]
     original_database = producer.database
-    restored = DerivedSource.from_config(producer.result.as_source().to_config())
+    restored = DerivedSource.from_config(producer.result.stored_source().to_config())
     alternate = DeltaTableDatabase(tmp_path / "alternate")
     producer.bind(database=alternate)
     with pytest.raises(SourceSpecMismatchError, match=r"slot 'producer'.*ITL-1559"):
@@ -652,7 +652,7 @@ def test_bind_checks_restored_source_against_candidate_slots(
     assert isinstance(produced, FunctionJobNode)
     produced.attach_databases(pipeline_database=shared.at("receiver"))
     producer.run()
-    restored = DerivedSource.from_config(produced.as_source().to_config())
+    restored = DerivedSource.from_config(produced.stored_source().to_config())
 
     with PipelineJob(name="receiver", database=original_database) as receiver:
         _ = increment.pod(SourceNode.from_stream(y, name="input"), label="result")
@@ -683,7 +683,7 @@ def _feedback_pair(tmp_path: Path) -> tuple[PipelineJob, PipelineJob, Path]:
     """Save job ``first`` with its slot bound to job ``second``'s stored result."""
     a = _feedback_job(tmp_path / "store", "first")
     b = _feedback_job(tmp_path / "store", "second")
-    a.bind(sources={"first": b.result.as_source()})
+    a.bind(sources={"first": b.result.stored_source()})
     a.run()
     saved = tmp_path / "first.json"
     a.save(saved)
@@ -705,7 +705,7 @@ def _identity(source: StreamProtocol) -> tuple[object, ...]:
 def test_read_only_view_result_saves_as_its_loaded_node_source(
     tmp_path: Path, loader: str
 ) -> None:
-    """A read-only view's stored source is the loaded node's as_source(), saved too."""
+    """A read-only view's stored source is the loaded node's stored_source(), saved too."""
     _, _, saved = _feedback_pair(tmp_path)
     database = DeltaTableDatabase(tmp_path / "store")
     repository = PipelineRepository(DeltaTableDatabase(tmp_path / "repository"))
@@ -720,7 +720,7 @@ def test_read_only_view_result_saves_as_its_loaded_node_source(
     assert isinstance(view_source, DerivedSource)
     loaded = load(False)
     assert isinstance(loaded, PipelineJob)
-    node_source = loaded.result.as_source()
+    node_source = loaded.result.stored_source()
     assert _identity(view_source) == _identity(node_source)
     assert view_source.to_config() == node_source.to_config()
 
@@ -759,7 +759,7 @@ def test_read_only_view_result_records_and_checks_saved_dependencies(
     assert _values(source_only, "value") == [4]
     record = source_only.to_config()["stored_node"]["binding_dependencies"]
     assert {(entry["node"], entry["slot"]) for entry in record} >= {("result", None)}
-    control = PipelineJob.load(saved).result.as_source().to_config()
+    control = PipelineJob.load(saved).result.stored_source().to_config()
     assert record == control["stored_node"]["binding_dependencies"]
 
     restored = DerivedSource.from_config(source_only.to_config())
@@ -798,12 +798,12 @@ def test_result_over_a_read_only_view_keeps_its_saved_record(
     if from_view:
         upstream = PipelineJob.load(saved, read_only=True).nodes["result"]
     else:
-        upstream = PipelineJob.load(saved).result.as_source()
+        upstream = PipelineJob.load(saved).result.stored_source()
     with PipelineJob(name="consumer", database=database) as consumer:
         _ = increment.pod(upstream, label="again")
     consumer.run()
     restored = DerivedSource.from_config(
-        json.loads(json.dumps(consumer.again.as_source().to_config()))
+        json.loads(json.dumps(consumer.again.stored_source().to_config()))
     )
     assert {entry["scope"] for entry in _records(restored)} >= {
         entry["scope"] for entry in _records(upstream)
@@ -818,7 +818,7 @@ def test_result_over_a_read_only_view_keeps_its_saved_record(
 def test_read_only_view_result_cannot_feed_its_own_job(
     tmp_path: Path, kind: str
 ) -> None:
-    """A view's result is the job's own result, as the loaded node's as_source() is."""
+    """A view's result is the job's own result, as the loaded node's stored_source() is."""
     producer = _feedback_job(tmp_path / "store", "producer", kind)
     saved = tmp_path / "producer.json"
     producer.save(saved)
@@ -858,7 +858,7 @@ def test_result_over_a_read_only_view_cannot_feed_the_views_producer(
         _ = increment.pod(view_source, label="again")
     consumer.run()
     restored = DerivedSource.from_config(
-        json.loads(json.dumps(consumer.again.as_source().to_config()))
+        json.loads(json.dumps(consumer.again.stored_source().to_config()))
     )
     assert ("result", None) in {
         (entry["node"], entry["slot"]) for entry in _records(restored)
@@ -876,7 +876,7 @@ def test_read_only_view_records_a_binding_inside_a_cache_wrapper(
     a = _feedback_job(tmp_path / "store", "first")
     b = _feedback_job(tmp_path / "store", "second")
     cached = CachedSource(
-        b.result.as_source(), cache_database=DeltaTableDatabase(tmp_path / "cache")
+        b.result.stored_source(), cache_database=DeltaTableDatabase(tmp_path / "cache")
     )
     a.bind(sources={"first": cached})
     a.run()
@@ -888,7 +888,7 @@ def test_read_only_view_records_a_binding_inside_a_cache_wrapper(
     )
 
     view_source = PipelineJob.load(saved, read_only=True).nodes["result"]
-    control = PipelineJob.load(saved).result.as_source()
+    control = PipelineJob.load(saved).result.stored_source()
     assert _records(view_source)
     assert _records(view_source) == _records(control)
     with pytest.raises(SourceSpecMismatchError, match="ITL-1559"):
@@ -901,10 +901,10 @@ def test_read_only_view_keeps_records_of_an_unavailable_producer(
     """An offline producer keeps what its locator records about its own inputs."""
     c = _feedback_job(tmp_path / "third-store", "third")
     b = _feedback_job(tmp_path / "second-store", "second")
-    b.bind(sources={"second": c.result.as_source()})
+    b.bind(sources={"second": c.result.stored_source()})
     b.run()
     a = _feedback_job(tmp_path / "first-store", "first")
-    a.bind(sources={"first": b.result.as_source()})
+    a.bind(sources={"first": b.result.stored_source()})
     a.run()
     saved = tmp_path / "first.json"
     a.save(saved)
@@ -922,7 +922,7 @@ def test_restored_missing_result_warning_formats_percent_in_slot(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     producer = _feedback_job(tmp_path / "producer", "producer")
-    restored = DerivedSource.from_config(producer.result.as_source().to_config())
+    restored = DerivedSource.from_config(producer.result.stored_source().to_config())
     with PipelineJob(name="receiver") as receiver:
         _ = increment.pod(
             SourceNode.from_stream(restored, name="input%d"), label="result"
@@ -943,7 +943,7 @@ def test_lazy_stream_over_restored_source_reads_in_its_slot(
 ) -> None:
     """A function pod's stream over a restored source reads when first advanced."""
     producer = _feedback_job(tmp_path / "producer", "producer")
-    restored = DerivedSource.from_config(producer.result.as_source().to_config())
+    restored = DerivedSource.from_config(producer.result.stored_source().to_config())
     stream = add_two.pod(restored)
     with PipelineJob(name="receiver") as receiver:
         _ = increment.pod(SourceNode.from_stream(stream, name="lazy"), label="result")
@@ -1046,7 +1046,7 @@ async def test_restored_other_context_warning_names_slot(
 ) -> None:
     upstream = _write_upstream(tmp_path, False)
     _write_downstream(tmp_path, False)
-    locator = upstream.double.as_source().to_config()["stored_node"]
+    locator = upstream.double.stored_source().to_config()["stored_node"]
     database = locator["database"]
     descriptor = locator["node"]
     # The restored node's own pipeline table, matched by its whole node uri: the
@@ -1143,11 +1143,11 @@ def test_saved_binding_scope_preserves_alias_and_refuses_feedback(
     _symlink_directory(alias, target)
     b = _feedback_job(alias, "second")
     a = _feedback_job(tmp_path / "first-store", "first")
-    a.bind(sources={"first": b.result.as_source()})
+    a.bind(sources={"first": b.result.stored_source()})
     a.run()
 
     consumer = _feedback_job(tmp_path / "consumer-store", "consumer")
-    consumer.bind(sources={"consumer": a.result.as_source()})
+    consumer.bind(sources={"consumer": a.result.stored_source()})
     saved = tmp_path / "consumer.json"
     consumer.save(saved)
     config = json.loads(saved.read_text())
@@ -1190,10 +1190,10 @@ def test_a_relative_producer_root_refuses_feedback_from_another_directory(
     monkeypatch.chdir(tmp_path)
     b = _feedback_job(Path("store"), "second")
     a = _feedback_job(Path("first-store"), "first")
-    a.bind(sources={"first": b.result.as_source()})
+    a.bind(sources={"first": b.result.stored_source()})
     a.run()
     consumer = _feedback_job(Path("consumer-store"), "consumer")
-    consumer.bind(sources={"consumer": a.result.as_source()})
+    consumer.bind(sources={"consumer": a.result.stored_source()})
     saved = tmp_path / "consumer.json"
     consumer.save(saved)
     locator = json.loads(saved.read_text())["bindings"]["sources"]["consumer"][
@@ -1224,9 +1224,9 @@ def test_looping_saved_dependency_alias_allows_independent_binding(
     _symlink_directory(alias, target)
     dependency = _feedback_job(alias, "dependency")
     producer = _feedback_job(tmp_path / "producer", "producer")
-    producer.bind(sources={"producer": dependency.result.as_source()})
+    producer.bind(sources={"producer": dependency.result.stored_source()})
     producer.run()
-    config = producer.result.as_source().to_config()
+    config = producer.result.stored_source().to_config()
     alias.unlink()
     _symlink_directory(alias, alias)
     restored = DerivedSource.from_config(config)
@@ -1293,7 +1293,7 @@ def test_discovered_bindings_reopen_their_physical_tables(
     _ = _write_upstream(tmp_path, False)
     entries = discover_function_results(DeltaTableDatabase(tmp_path / "upstream"))
     slots = {"double": "left_slot", "triple": "right_slot"}
-    sources = {slots[entry.function_name]: entry.as_source() for entry in entries}
+    sources = {slots[entry.function_name]: entry.stored_source() for entry in entries}
     job = _build_downstream(tmp_path, sources, False)
     job.save(tmp_path / "downstream.json")
     _ = PipelineRepository(DeltaTableDatabase(tmp_path / "repository")).publish(job)
@@ -1314,8 +1314,8 @@ async def test_downstream_run_refreshes_live_and_reopened_sources(
     upstream = _write_upstream(tmp_path, False)
     _write_downstream(tmp_path, False)
     live = {
-        "left_slot": upstream.double.as_source(),
-        "right_slot": upstream.triple.as_source(),
+        "left_slot": upstream.double.stored_source(),
+        "right_slot": upstream.triple.stored_source(),
     }
     restored = _load_consumer(tmp_path, route).sources
     for sources in (live, restored):
@@ -1348,7 +1348,7 @@ def test_load_refuses_a_malformed_discovered_table_path(
     _ = _write_upstream(tmp_path, False)
     entries = discover_function_results(DeltaTableDatabase(tmp_path / "upstream"))
     slots = {"double": "left_slot", "triple": "right_slot"}
-    sources = {slots[entry.function_name]: entry.as_source() for entry in entries}
+    sources = {slots[entry.function_name]: entry.stored_source() for entry in entries}
     _build_downstream(tmp_path, sources, False).save(tmp_path / "downstream.json")
     saved = tmp_path / "downstream.json"
     config = json.loads(saved.read_text())
@@ -1911,7 +1911,7 @@ def test_stored_locator_saves_the_s3_endpoint_but_no_credential(
     assert config["endpoint"] == "http://store-a.invalid"
 
     upstream = _write_upstream(tmp_path, False)
-    locator = upstream.double.as_source().to_config()["stored_node"]
+    locator = upstream.double.stored_source().to_config()["stored_node"]
     locator["database"] = config
     clean = stored_node_config_for_resave(locator)
     assert clean is not None

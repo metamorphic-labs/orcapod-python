@@ -9,7 +9,7 @@ not registered the extension type). Two forms, one walker
 
 1. ``hash_schema`` hashes the storage form (its tests over every registered type are in
    ``test_schema_hash_storage_form.py``);
-2. a read-only loaded operator (``Index``, ``Pick``) types ``node.as_source()`` from its
+2. a read-only loaded operator (``Index``, ``Pick``) types ``node.stored_source()`` from its
    saved Arrow types;
 3. the saved-schema writer writes the storage form, so a saved schema keeps an
    identifier carried in either form, at any depth;
@@ -378,7 +378,7 @@ def test_a_slot_declared_in_metadata_form_refuses_another_logical_type() -> None
         )
 
 
-# ── 2. a read-only loaded operator types as_source() from its saved types ────
+# ── 2. a read-only loaded operator types stored_source() from its saved types ────
 
 
 def _index(stream: Any) -> Any:
@@ -402,7 +402,7 @@ ORCHESTRATORS: dict[str, Callable[[], Any]] = {
 def test_a_loaded_read_only_operator_keeps_its_arrow_types(
     tmp_path: Path, build: Callable[[Any], Any], orchestrator: str
 ) -> None:
-    """After a save and load, ``as_source()`` keeps the narrow Arrow types."""
+    """After a save and load, ``stored_source()`` keeps the narrow Arrow types."""
     database = InMemoryArrowDatabase()
     job = PipelineJob(name="read_only", database=database)
     with job:
@@ -412,8 +412,8 @@ def test_a_loaded_read_only_operator_keeps_its_arrow_types(
     job.save(path)
     loaded = PipelineJob.load(path, database=database)
 
-    original = job.nodes["ro"].as_source()
-    reloaded = loaded.nodes["ro"].as_source()
+    original = job.nodes["ro"].stored_source()
+    reloaded = loaded.nodes["ro"].stored_source()
     assert reloaded.pipeline_hash() == original.pipeline_hash()
     assert reloaded.content_hash() == original.content_hash()
     assert reloaded.arrow_schemas == original.arrow_schemas

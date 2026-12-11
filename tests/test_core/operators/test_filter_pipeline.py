@@ -111,7 +111,7 @@ class TestSavedJob:
         assert operator.identity_structure() == kept.producer.identity_structure()
         # Everything stored for the node reads back (its run's own view is empty
         # before a run in this process, by design).
-        assert _kept(reloaded.as_source()) == expected
+        assert _kept(reloaded.stored_source()) == expected
 
 
 class TestRestrictedAggregationWarning:

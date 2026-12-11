@@ -95,7 +95,7 @@ def test_a_stored_result_source_reads_the_old_results_after_a_switch_back(
     job.run()
     _switch(job, first, setter)
     for label in EPHEMERAL:
-        assert job.nodes[label].as_source().as_table().num_rows == 3, label
+        assert job.nodes[label].stored_source().as_table().num_rows == 3, label
 
 
 def _reader_job(pipeline_database: Any) -> PipelineJob:

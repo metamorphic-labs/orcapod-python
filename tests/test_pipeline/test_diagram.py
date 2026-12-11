@@ -299,7 +299,7 @@ def test_a_tags_as_data_source_is_drawn_without_reading_its_origin(
 ) -> None:
     """A source over a job node that has stored nothing yet: its columns are predicted."""
     origin = _job()
-    derived = origin.nodes["rates"].as_source(
+    derived = origin.nodes["rates"].stored_source(
         tags_as_data={"k": "k_copy"}, source_id="with_tags_as_data"
     )
     job = PipelineJob(name="second", database=InMemoryArrowDatabase())

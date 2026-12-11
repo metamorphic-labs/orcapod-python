@@ -979,7 +979,7 @@ def test_a_plain_derived_source_refuses_a_stored_row_with_a_repeated_key() -> No
     node.run()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ProvisionalHashWarning)
-        derived = node.as_source(source_id="stored")
+        derived = node.stored_source(source_id="stored")
     with pytest.raises(RepeatedDictKeyError) as info:
         derived.as_table()
     _refused(info, "d", "dup")
@@ -1009,7 +1009,7 @@ def test_a_plain_derived_source_validates_held_rows_once(
     node.run()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ProvisionalHashWarning)
-        derived = node.as_source(source_id="stored")
+        derived = node.stored_source(source_id="stored")
 
     sizes: list[int] = []
     scan = dict_keys.refuse_repeated_dict_keys

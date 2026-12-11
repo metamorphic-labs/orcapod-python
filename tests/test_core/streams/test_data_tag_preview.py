@@ -259,7 +259,7 @@ def test_job_nodes_know_their_data_tags(orchestrator: str) -> None:
             assert view.data_tag_columns == _in_view_order(view), (label, name)
         view = node.run()
         assert view.data_tag_columns == _in_view_order(view), label
-    stored = job.nodes["scaled"].as_source()
+    stored = job.nodes["scaled"].stored_source()
     assert stored.head().data_tag_columns == _data_tags_of(stored)
 
 
@@ -288,7 +288,7 @@ def test_a_loaded_job_knows_its_data_tags(tmp_path: Path) -> None:
     node = loaded.nodes["scaled"]
     assert node.head().status is ViewStatus.NOT_COMPUTED
     assert node.head().data_tag_columns == _data_tags_of(node)
-    stored = node.as_source().head()
+    stored = node.stored_source().head()
     assert stored.data_tag_columns == _in_view_order(stored)
     _ = loaded.run(load_only=True)
     assert CALLS == []
@@ -303,7 +303,7 @@ def test_a_derived_source_view_knows_its_data_tags() -> None:
     with job:
         _ = scale.pod(_source(), label="scaled")
     _ = job.run()
-    derived = job.nodes["scaled"].as_source()
+    derived = job.nodes["scaled"].stored_source()
     assert isinstance(derived, DerivedSource)
     expected = _data_tags_of(derived)
     assert derived.run().data_tag_columns == expected
@@ -683,7 +683,7 @@ def test_job_nodes_show_the_marks(orchestrator: str) -> None:
         _check_display(node.head())
         _check_display(node.run())
         assert HTML_LEGEND["data-tag"] in node._repr_html_()
-    _check_display(job.nodes["scaled"].as_source().head())
+    _check_display(job.nodes["scaled"].stored_source().head())
     # Only the run called the function, once per row.
     assert len(CALLS) == len(ROWS)
 

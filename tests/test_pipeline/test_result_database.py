@@ -127,7 +127,9 @@ def rows(job: PipelineJob, label: str, column: str) -> list[Any]:
 
 def stored_rows(job: PipelineJob, label: str, column: str) -> list[Any]:
     """The values of ``column`` in a node's stored view, sorted."""
-    return sorted(job.nodes[label].as_source().as_table().column(column).to_pylist())
+    return sorted(
+        job.nodes[label].stored_source().as_table().column(column).to_pylist()
+    )
 
 
 class TestPaths:
@@ -245,7 +247,7 @@ class TestEachJobReadsItsOwnRows:
         assert len([p for p in table_paths(results) if "double" in p]) == 1
         return a, b, tmp_path
 
-    def test_as_table_and_as_source(
+    def test_as_table_and_stored_source(
         self, jobs: tuple[PipelineJob, PipelineJob, pathlib.Path]
     ) -> None:
         a, b, _ = jobs
@@ -333,7 +335,7 @@ class TestSaveAndLoad:
         assert "result_database=" in caplog.text
         # The function nodes get no database, never the job's own _result location.
         with pytest.raises(RuntimeError):
-            loaded.nodes["double"].as_source()
+            loaded.nodes["double"].stored_source()
         _ = loaded.bind(result_database=results)
         assert stored_rows(loaded, "shift", "shifted") == [3.0]
 
@@ -599,7 +601,7 @@ class TestUnavailableSavedResultDatabase:
         assert "result_database=" in caplog.text
         assert loaded.result_database is None
         with pytest.raises(RuntimeError):
-            _ = loaded.nodes["out"].as_source()
+            _ = loaded.nodes["out"].stored_source()
         given = PipelineJob.load(path, result_database=results)
         assert stored_rows(given, "out", "doubled") == [2.0, 4.0]
 
@@ -616,7 +618,7 @@ class TestUnavailableSavedResultDatabase:
         assert json.loads(again.read_text())["bindings"]["result_database"] == before
         reloaded = PipelineJob.load(again)
         with pytest.raises(RuntimeError):
-            _ = reloaded.nodes["out"].as_source()
+            _ = reloaded.nodes["out"].stored_source()
 
     @pytest.mark.parametrize("candidate", ["original", "connector", "fresh_in_memory"])
     def test_binding_a_replacement_is_checked_as_the_candidate(
@@ -894,7 +896,7 @@ class TestStoredViewsReadTheStoreNow:
             records = node.get_all_records()
             assert records is not None
             return (
-                sorted(node.as_source().as_table().column("doubled").to_pylist()),
+                sorted(node.stored_source().as_table().column("doubled").to_pylist()),
                 sorted(records.column("doubled").to_pylist()),
             )
 

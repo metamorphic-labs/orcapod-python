@@ -506,7 +506,7 @@ def test_a_saved_and_loaded_job_keeps_the_declared_order(
     node = loaded.nodes["outputs"]
     assert node.node_uri == uri
     assert tuple(k for k in node.output_schema()[1] if k in keys) == keys
-    assert _values(node.as_source(), keys) == _expected_values(mixed3, keys)
+    assert _values(node.stored_source(), keys) == _expected_values(mixed3, keys)
 
 
 @pytest.mark.parametrize(

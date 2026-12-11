@@ -1018,12 +1018,12 @@ def job_elements(
                 )
             out.update(
                 row_elements(
-                    list(loaded.nodes["pod"].as_source().iter_data()),
-                    prefix="loaded: node[pod].as_source() ",
+                    list(loaded.nodes["pod"].stored_source().iter_data()),
+                    prefix="loaded: node[pod].stored_source() ",
                 )
             )
         for label in ("pod", "join"):
-            derived = job.nodes[label].as_source()  # DerivedSource, plain
+            derived = job.nodes[label].stored_source()  # DerivedSource, plain
             out[f"F {mode}: DerivedSource(node[{label}]) content hash"] = (
                 derived.content_hash().to_string()
             )
@@ -1136,7 +1136,7 @@ def subjects() -> list[Subject]:
         ),
         Subject(
             "PipelineJob (pod, join, group_by, tag_by, batch, add_tags, side effect; "
-            "DerivedSource plain = node.as_source)",
+            "DerivedSource plain = node.stored_source)",
             job_elements,
             input_orders=job_input_orders,
         ),

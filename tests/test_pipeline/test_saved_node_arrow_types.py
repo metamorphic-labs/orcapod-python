@@ -4,7 +4,7 @@ A node's saved ``output_schema`` text is its Arrow schema (from its typed zero-r
 table), never types re-derived from Python ones, so an Arrow type with no Python
 counterpart (``time64[ns]``, ``duration[ns]``, a decimal's precision, a fixed-size
 binary width) is saved exactly. A loaded job's nodes then type themselves from that
-text, and ``node.as_source()`` over a loaded node reads its stored rows with exactly
+text, and ``node.stored_source()`` over a loaded node reads its stored rows with exactly
 those types. Two tags and two data columns of each type per stream; sync and async.
 """
 
@@ -110,8 +110,8 @@ def test_saved_text_is_the_arrow_type_and_a_loaded_node_reads_it(
 
     loaded = PipelineJob.load(path, database=database)
     loaded.run(orchestrator=ORCHESTRATORS[orchestrator](), load_only=True)
-    expected_twice = job.nodes["twice"].as_source().as_table()
-    got_twice = loaded.nodes["twice"].as_source().as_table()
+    expected_twice = job.nodes["twice"].stored_source().as_table()
+    got_twice = loaded.nodes["twice"].stored_source().as_table()
     assert _types(got_twice, ["k1", "k2"]) == {"k1": arrow_type, "k2": arrow_type}
     assert got_twice.sort_by("y").equals(expected_twice.sort_by("y"))
 
@@ -139,7 +139,7 @@ def test_an_older_file_with_null_text_loads_and_refuses_only_the_stored_read(
     loaded = PipelineJob.load(path, database=database)
     assert loaded.nodes["twice"].label == "twice"
     with pytest.raises(ValueError, match="'k1' has the saved type 'null'"):
-        loaded.nodes["twice"].as_source().as_table()
+        loaded.nodes["twice"].stored_source().as_table()
 
 
 # ---------------------------------------------------------------------------

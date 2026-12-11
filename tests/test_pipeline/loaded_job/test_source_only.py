@@ -222,7 +222,7 @@ def test_read_only_saved_nodes(
     for label, node_source in view.nodes.items():
         assert isinstance(node_source, DerivedSource)
         actual = tables[label]
-        expected = _table(job.nodes[label].as_source())
+        expected = _table(job.nodes[label].stored_source())
         assert actual.num_rows == expected.num_rows > 0
         assert actual.equals(expected, check_metadata=True)
         assert len(list(node_source.iter_data())) == expected.num_rows
@@ -247,7 +247,7 @@ def test_read_only_saved_nodes(
 
     loaded = PipelineJob.load(saved, override_database, result_database=result_database)
     assert loaded.nodes["cached"].as_table().num_rows == 0
-    assert _table(loaded.nodes["cached"].as_source()).num_rows == 2
+    assert _table(loaded.nodes["cached"].stored_source()).num_rows == 2
     with pytest.raises(RuntimeError, match="source-only pipeline job cannot run"):
         view.run(load_only=True)
 
@@ -351,7 +351,7 @@ def test_read_only_in_fresh_process_without_code_or_source(
     _ = job.run()
     saved = tmp_path / "job.json"
     job.save(saved)
-    expected = _table(job.nodes["summary"].as_source())
+    expected = _table(job.nodes["summary"].stored_source())
     reference = tmp_path / "expected.arrow"
     with pa.ipc.new_file(str(reference), expected.schema) as writer:
         writer.write_table(expected)
@@ -596,7 +596,7 @@ async def test_stored_sources_preserve_arrow_schemas(
     for label in ("cached", "summary"):
         actual = view.nodes[label]
         assert isinstance(actual, DerivedSource)
-        expected = job.nodes[label].as_source()
+        expected = job.nodes[label].stored_source()
         with patch.object(
             type(db), "get_all_records", side_effect=AssertionError("fetched rows")
         ):
@@ -651,7 +651,7 @@ def test_stored_operator_preserves_nested_field_metadata(
     job.save(path)
     stored = PipelineJob.load(path, db, read_only=True).nodes["selection"]
     assert isinstance(stored, DerivedSource)
-    live = original.as_source()
+    live = original.stored_source()
     assert stored.content_hash() == live.content_hash()
     assert stored.pipeline_hash() == live.pipeline_hash()
     with patch.object(
@@ -713,7 +713,7 @@ async def test_stored_source_can_feed_another_job(
     assert isinstance(source, DerivedSource)
     columns = ("x", "y") if stored == "operator" else ("total", "difference")
     control = PipelineJob("control", database=db)
-    original_source = writer.nodes["stored"].as_source()
+    original_source = writer.nodes["stored"].stored_source()
     with control:
         original_source.select_data_columns(columns, label="reuse")
     control_result = await control.run_async() if async_path else control.run()
@@ -777,17 +777,17 @@ def test_view_sources_hide_live_origins(tmp_path: Path, stored: str) -> None:
     saved = tmp_path / "job.json"
     job.save(saved)
 
-    assert node.as_source().stored_result_origin is node
+    assert node.stored_source().stored_result_origin is node
     view_source = PipelineJob.load(saved, db, read_only=True).nodes["stored"]
     assert isinstance(view_source, DerivedSource)
     assert view_source.stored_result_origin is None
 
 
 @pytest.mark.parametrize("node_type", [FunctionJobNode, OperatorJobNode])
-def test_as_source_public_signature(
+def test_stored_source_public_signature(
     node_type: type[FunctionJobNode | OperatorJobNode],
 ) -> None:
-    parameters = inspect.signature(node_type.as_source).parameters
+    parameters = inspect.signature(node_type.stored_source).parameters
     assert tuple(parameters) == ("self", "tags_as_data", "source_id")
     assert parameters["source_id"].kind is inspect.Parameter.KEYWORD_ONLY
 
@@ -826,7 +826,7 @@ def test_read_only_source_uses_latest_result_per_lineage(tmp_path: Path) -> None
     second.save(saved)
 
     source = PipelineJob.load(saved, db, read_only=True).nodes["summary"]
-    assert _table(source).equals(_table(original.as_source()), check_metadata=True)
+    assert _table(source).equals(_table(original.stored_source()), check_metadata=True)
     assert source.as_table().sort_by("unit").to_pylist() == [
         {"unit": "a", "trial": 2, "total": 10, "difference": 8},
         {"unit": "b", "trial": 1, "total": 8, "difference": 4},

@@ -33,7 +33,7 @@ def test_a_stored_result_source_follows_three_switches(how: str, setter: str) ->
     the database the node is on."""
     job, first = _warmed_job(how)
     second = InMemoryArrowDatabase()
-    sources = {label: job.nodes[label].as_source() for label in EPHEMERAL}
+    sources = {label: job.nodes[label].stored_source() for label in EPHEMERAL}
     for source in sources.values():
         assert source.as_table().num_rows == 3
     for database, rows in ((second, 0), (first, 3), (second, 0)):

@@ -389,14 +389,14 @@ both halves). A database that keeps no field metadata is refused when it is atta
 `LOG` or `REPLAY` mode. Source info stays part of each stored row's record hash; the
 marker never enters it.
 
-`node.as_source()` gives the stored rows as a source with the bindings the stored table
+`node.stored_source()` gives the stored rows as a source with the bindings the stored table
 states, in the plain form and with `tags_as_data` (a copy of a data-tag is a new,
 plain data column). Nothing is added to the derived source's identity for the binding: its
 plain form's content hash is the node's, which carries the binding already, and its
 pipeline hash is its output schema, where a data-tag is in both halves.
 
 ```python
-derived = job.scale.as_source()
+derived = job.scale.stored_source()
 print(derived.keys())
 # (('unit', 'time'), ('unit', 'time', 'scaled'))
 print(derived.as_table().column_names)

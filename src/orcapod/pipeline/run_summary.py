@@ -308,7 +308,7 @@ class RunSummary:
                 slot.label for slot in self._unbound_slots if slot.job_backed
             )
             message += (
-                f" For slots {job_backed}, use the upstream job's node.as_source()."
+                f" For slots {job_backed}, use the upstream job's node.stored_source()."
             )
         if any(slot.label.startswith("#") for slot in self._unbound_slots):
             message += " Exact slot names are available in last_run.unbound_sources."

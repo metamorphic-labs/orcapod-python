@@ -3,7 +3,7 @@
 usage: uv run python docs/dev/scripts/itl_1295/measure_loaded_job.py
 
 Runs node ``one`` of ``measure_read_path.py`` over an in-memory database, saves the job,
-loads it over the same database and reads ``one``'s stored view (``as_source``) and
+loads it over the same database and reads ``one``'s stored view (``stored_source``) and
 ``get_all_records()``; ``k`` is compared with the input exactly.
 """
 
@@ -37,8 +37,8 @@ for name in (
         out = []
         for read, action in (
             (
-                "as_source",
-                lambda: loaded.nodes["one"].as_source().as_table().column("k"),
+                "stored_source",
+                lambda: loaded.nodes["one"].stored_source().as_table().column("k"),
             ),
             (
                 "get_all_records",

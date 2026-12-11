@@ -172,7 +172,7 @@ def test_every_stored_row_holds_its_writers_node_hash(orchestrator: str) -> None
         rows = job.nodes[label].as_table()
         assert constants.NODE_HASH_COL not in rows.column_names
         assert constants.NODE_HASH_COL not in (
-            job.nodes[label].as_source().as_table().column_names
+            job.nodes[label].stored_source().as_table().column_names
         )
 
 
@@ -242,11 +242,11 @@ def test_a_stored_view_leaves_out_rows_of_another_node_hash(orchestrator: str) -
         assert _table(database, layout).num_rows == 6
     function = job.nodes["fn"]
     operator = job.nodes["sel"]
-    assert _totals(function.as_source().as_table()) == TOTALS
+    assert _totals(function.stored_source().as_table()) == TOTALS
     assert _totals(cast(Any, function).get_all_records()) == TOTALS
     entries, _ = cast(Any, function)._stored_provenance()
     assert entries.num_rows == 3
-    assert _totals(operator.as_source().as_table()) == TOTALS
+    assert _totals(operator.stored_source().as_table()) == TOTALS
     assert _totals(cast(Any, operator).get_all_records()) == TOTALS
 
 
@@ -278,8 +278,8 @@ def test_discovery_tells_two_node_hashes_of_one_content_hash_apart() -> None:
     foreign = by_node[FOREIGN]
     assert own.pipeline_record_count == 3
     assert foreign.pipeline_record_count == 2
-    assert _totals(own.as_source().as_table()) == TOTALS
-    assert _totals(foreign.as_source().as_table()) == TOTALS[:2]
+    assert _totals(own.stored_source().as_table()) == TOTALS
+    assert _totals(foreign.stored_source().as_table()) == TOTALS[:2]
 
 
 @ORCHESTRATOR
@@ -303,12 +303,12 @@ def test_an_empty_pipeline_table_is_rebuilt_from_stored_results_without_a_call(
     _run(job, orchestrator)
     after.flush()
     assert sum(calls.values()) == 0
-    assert _totals(job.nodes["fn"].as_source().as_table()) == TOTALS
+    assert _totals(job.nodes["fn"].stored_source().as_table()) == TOTALS
     assert _sorted(_table(after, "pdb_v3"), row_ids.INSTANCE_ID_COL) == _sorted(
         _table(before, "pdb_v3"), row_ids.INSTANCE_ID_COL
     )
     assert not _table(after, "pdb_v3").column("__computed").to_pylist().count(True)
-    assert _totals(job.nodes["sel"].as_source().as_table()) == TOTALS
+    assert _totals(job.nodes["sel"].stored_source().as_table()) == TOTALS
 
 
 @pytest.mark.parametrize("layout", ["pdb_v2", "odb_v3"])
@@ -352,7 +352,7 @@ def test_two_jobs_with_other_slot_names_each_see_their_own_rows(
     for job in (first, second):
         for label in ("fn", "sel"):
             node = job.nodes[label]
-            stored = node.as_source().as_table()
+            stored = node.stored_source().as_table()
             assert _totals(stored) == TOTALS, label
     for index, job in enumerate((first, second)):
         job.save(tmp_path / f"{index}.json")
@@ -441,7 +441,7 @@ def test_a_loaded_job_reads_by_the_node_hashes_its_file_records(
     loaded.bind(sources={"units": _source()})
     _ = loaded.run(orchestrator=ORCHESTRATORS[orchestrator](), load_only=True)
     assert _totals(loaded.nodes["fn"].as_table()) == TOTALS
-    assert _totals(loaded.nodes["fn"].as_source().as_table()) == TOTALS
+    assert _totals(loaded.nodes["fn"].stored_source().as_table()) == TOTALS
 
 
 def _in_content_hash_scope(job: PipelineJob) -> PipelineJob:
@@ -485,7 +485,7 @@ def test_two_jobs_with_other_slot_names_each_see_their_own_rows_in_content_hash_
     for job in (first, second):
         for label in ("fn", "sel"):
             node = cast(Any, job.nodes[label])
-            assert _totals(node.as_source().as_table()) == TOTALS, label
+            assert _totals(node.stored_source().as_table()) == TOTALS, label
             assert _totals(node.get_all_records()) == TOTALS, label
         entries, _ = cast(Any, job.nodes["fn"])._stored_provenance()
         assert entries.num_rows == 3
@@ -538,18 +538,18 @@ def test_a_rewired_loaded_job_writes_under_its_new_node_hash(
     retained = {}
     for label in ("fn", "sel"):
         node = loaded.nodes[label]
-        assert node.as_source().source_id.endswith(saved[label].to_string())
-        assert _totals(node.as_source().as_table()) == TOTALS
-        retained[label] = node.as_source()
+        assert node.stored_source().source_id.endswith(saved[label].to_string())
+        assert _totals(node.stored_source().as_table()) == TOTALS
+        retained[label] = node.stored_source()
         assert retained[label].source_id.endswith(saved[label].to_string())
     _run(loaded, orchestrator)
     # A source kept from before the run names the run's writer once the node
     # reads that run's rows (CodeRabbit on PR 762), as a fresh source does.
     for label in ("fn", "sel"):
         assert retained[label].source_id.endswith(rewired[label].to_string()), label
-        assert retained[label].source_id == loaded.nodes[label].as_source().source_id, (
-            label
-        )
+        assert (
+            retained[label].source_id == loaded.nodes[label].stored_source().source_id
+        ), label
     database.flush()
     for layout, label in (("pdb_v3", "fn"), ("odb_v4", "sel")):
         stored = _table(database, layout)
@@ -559,7 +559,7 @@ def test_a_rewired_loaded_job_writes_under_its_new_node_hash(
             saved[label].to_prefixed_digest(): 3,
             rewired[label].to_prefixed_digest(): 3,
         }, layout
-        source = loaded.nodes[label].as_source()
+        source = loaded.nodes[label].stored_source()
         assert source.source_id.endswith(rewired[label].to_string())
         assert _totals(source.as_table()) == TOTALS
     loaded.save(tmp_path / "rewired.json")
@@ -692,7 +692,7 @@ def test_two_multi_slot_jobs_read_only_their_own_distinct_values(
         for label in ("fn", "sel"):
             node = cast(Any, job.nodes[label])
             assert _totals(node.get_all_records()) == expected
-            source = node.as_source()
+            source = node.stored_source()
             assert _totals(source.as_table()) == expected
             assert (
                 _totals(DerivedSource.from_config(source.to_config()).as_table())
@@ -718,7 +718,7 @@ def test_two_multi_slot_jobs_read_only_their_own_distinct_values(
         found = discover_function_results(database, result_database=results[index])
         assert len(found) == 1
         assert found[0].node_hash == job.nodes["fn"].node_hash()
-        assert _totals(found[0].as_source().as_table()) == expected
+        assert _totals(found[0].stored_source().as_table()) == expected
 
 
 # The rows ``flaky`` fails on: a runtime condition its identity does not see.
@@ -770,14 +770,14 @@ def test_a_cache_over_one_jobs_stored_source_never_serves_anothers(
     _run(complete, orchestrator)
     database.flush()
     live = {
-        "complete": complete.nodes["fn"].as_source(),
-        "partial": partial.nodes["fn"].as_source(),
+        "complete": complete.nodes["fn"].stored_source(),
+        "partial": partial.nodes["fn"].stored_source(),
     }
     found = discover_function_results(database)
     assert len(found) == 2
     discovered = {
         "complete" if entry.pipeline_record_count == 3 else "partial": (
-            entry.as_source(pipeline_name="surrogate")
+            entry.stored_source(pipeline_name="surrogate")
         )
         for entry in found
     }

@@ -78,7 +78,7 @@ async def test_committed_run_invalidates_downstream_stored_source_identity(
     origin = parent.nodes["origin"]
     if origin_kind == "operator":
         origin.attach_databases(cache, cache_mode=CacheMode.LOG)
-    source = origin.as_source()
+    source = origin.stored_source()
     double = double_result if origin_kind == "function" else double_value
     with PipelineJob("child", database=database) as child:
         double.pod(source, label="double")
@@ -98,7 +98,7 @@ async def test_committed_run_invalidates_downstream_stored_source_identity(
         await child.run_async()
     else:
         child.run()
-    assert node.as_source().as_table()["doubled"].to_pylist() == [
+    assert node.stored_source().as_table()["doubled"].to_pylist() == [
         4 if origin_kind == "function" else 2
     ]
     child_path = tmp_path / "child.json"
@@ -124,9 +124,10 @@ async def test_committed_run_invalidates_downstream_stored_source_identity(
     expected = [12 if origin_kind == "function" else 10]
     assert node.as_table()["doubled"].to_pylist() == expected
     assert node.content_hash() == fresh.nodes["double"].content_hash() != previous_hash
-    assert node.as_source().as_table()["doubled"].to_pylist() == expected
+    assert node.stored_source().as_table()["doubled"].to_pylist() == expected
     assert (
-        fresh.nodes["double"].as_source().as_table()["doubled"].to_pylist() == expected
+        fresh.nodes["double"].stored_source().as_table()["doubled"].to_pylist()
+        == expected
     )
     child.save(child_path)
     restored_source = next(iter(PipelineJob.load(child_path).sources.values()))
@@ -169,9 +170,9 @@ async def test_rebound_function_load_only_uses_current_binding(
         assert node.as_table()["result"].to_pylist() == [4]
         assert summary.nodes["increment"].not_stored == 0
 
-    assert restored.nodes["increment"].as_source().as_table()["result"].to_pylist() == [
-        3
-    ]
+    assert restored.nodes["increment"].stored_source().as_table()[
+        "result"
+    ].to_pylist() == [3]
 
 
 @pytest.mark.asyncio
@@ -204,11 +205,11 @@ async def test_rebound_operator_matches_fresh_job(
     loaded.bind(sources=bindings)
     selected = loaded.nodes["selected"]
     selected.attach_databases(cache, cache_mode=mode)
-    stored_selection = selected.as_source()
+    stored_selection = selected.stored_source()
     assert stored_selection.as_table()["value"].to_pylist() == [1]
     if mode == CacheMode.LOG:
         assert selected.content_hash() == fresh.nodes["selected"].content_hash()
-    stored_increment = loaded.nodes["increment"].as_source()
+    stored_increment = loaded.nodes["increment"].stored_source()
     assert stored_increment.as_table()["result"].to_pylist() == [2]
     if mode == CacheMode.REPLAY:
         cached = selected.get_cached_output()
@@ -223,9 +224,9 @@ async def test_rebound_operator_matches_fresh_job(
             job.run()
         assert job.nodes["selected"].as_table()["value"].to_pylist() == [5]
         assert job.nodes["increment"].as_table()["result"].to_pylist() == [6]
-        assert job.nodes["increment"].as_source().as_table()["result"].to_pylist() == [
-            6
-        ]
+        assert job.nodes["increment"].stored_source().as_table()[
+            "result"
+        ].to_pylist() == [6]
 
     for label in ("selected", "increment"):
         restored = loaded.nodes[label]
@@ -235,12 +236,16 @@ async def test_rebound_operator_matches_fresh_job(
         assert restored.node_hash() == live.node_hash()
         assert restored.node_identity_path == live.node_identity_path
     assert selected.content_hash() != old_hash
-    assert stored_selection.source_id == fresh.nodes["selected"].as_source().source_id
-    assert stored_increment.source_id == fresh.nodes["increment"].as_source().source_id
+    assert (
+        stored_selection.source_id == fresh.nodes["selected"].stored_source().source_id
+    )
+    assert (
+        stored_increment.source_id == fresh.nodes["increment"].stored_source().source_id
+    )
     assert stored_selection.as_table()["value"].to_pylist() == [5]
     assert stored_increment.as_table()["result"].to_pylist() == [6]
     selected.clear_cache()
-    assert selected.as_source().as_table()["value"].to_pylist() == [5]
+    assert selected.stored_source().as_table()["value"].to_pylist() == [5]
 
 
 @pytest.mark.asyncio
@@ -271,7 +276,7 @@ async def test_rebound_function_stored_view(
     first = loaded.nodes["first"]
     if check == "clear_cache":
         first.clear_cache()
-        assert first.as_source().as_table()["result"].to_pylist() == [12]
+        assert first.stored_source().as_table()["result"].to_pylist() == [12]
         return
 
     loaded.bind(
@@ -320,12 +325,12 @@ async def test_failed_operator_flush_preserves_last_stored_run(
             else:
                 loaded.run()
 
-    assert selected.as_source().as_table()["value"].to_pylist() == [1]
+    assert selected.stored_source().as_table()["value"].to_pylist() == [1]
     if asynchronous:
         await loaded.run_async()
     else:
         loaded.run()
-    assert selected.as_source().as_table()["value"].to_pylist() == [5]
+    assert selected.stored_source().as_table()["value"].to_pylist() == [5]
 
 
 @pytest.mark.asyncio

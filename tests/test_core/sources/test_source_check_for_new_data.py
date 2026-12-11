@@ -550,7 +550,7 @@ def test_derived_source_follows_its_source_origin(delta_path: Path) -> None:
 
 def test_derived_source_follows_its_job_node(csv_path: Path) -> None:
     job = _job(_csv(csv_path))
-    stored = job.nodes["rowwise"].as_source()
+    stored = job.nodes["rowwise"].stored_source()
     assert stored.as_table().num_rows == 0  # nothing stored before the first run
     before = stored.last_modified
     _run(job, "sync")
@@ -674,7 +674,7 @@ def test_two_derived_sources_over_one_source_both_take_in_its_change(
 def test_a_derived_source_retries_a_read_that_raised(csv_path: Path) -> None:
     job = _job(_csv(csv_path))
     _run(job, "sync")
-    stored = job.nodes["rowwise"].as_source()
+    stored = job.nodes["rowwise"].stored_source()
     assert _values(stored, "y") == [1, 11, 21]
     _write_csv(csv_path, [0, 1, 2, 3])
     _run(job, "sync")

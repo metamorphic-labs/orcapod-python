@@ -516,7 +516,7 @@ def test_a_later_session_has_the_pipeline_rows_but_not_the_results(
 def test_a_stored_result_source_saves_the_flag_of_its_node(
     tmp_path: Path, label: str
 ) -> None:
-    """``node.as_source()`` saves its node's descriptor with the flag; a saved
+    """``node.stored_source()`` saves its node's descriptor with the flag; a saved
     descriptor without it is refused when the source config is saved again."""
     from orcapod.pipeline.stored_source import (
         InvalidStoredNodeError,
@@ -526,7 +526,7 @@ def test_a_stored_result_source_saves_the_flag_of_its_node(
     flags = ARRANGEMENTS["first_two"]
     job = _job(DeltaTableDatabase(tmp_path / "store"), flags)
     assert job.run().ok
-    config = job.nodes[label].as_source().to_config()
+    config = job.nodes[label].stored_source().to_config()
     stored = config["stored_node"]
     assert stored["node"]["ephemeral"] is flags[label]
     assert stored_node_config_for_resave(stored) is not None

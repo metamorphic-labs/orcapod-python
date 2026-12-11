@@ -195,7 +195,7 @@ recording a step) was stopped midway, by a
 `KeyboardInterrupt` or another exception. The job may be partly changed, so it refuses
 every operation: binds, compiles, recording, runs of every kind, `save()` and
 `publish()`. Reading its slots or nodes is refused the same way (`Cannot read a node of
-job ...`), also from another job whose source is one of its nodes' `as_source()`, and so
+job ...`), also from another job whose source is one of its nodes' `stored_source()`, and so
 are a node's own settings and attachments (`Cannot change a node of job ...`) and every
 other public method of the job or its nodes, except the ones that read no data and change
 nothing (schemas, keys, labels, identity hashes, `is_runnable`). A call refused by its own
@@ -252,7 +252,7 @@ it.
 **Cause.** The loaded job could not restore the named function, and a node has an input
 without a stored result. `FunctionRestorationWarning` reports the reason at load time.
 
-**Fix.** To read the stored results, use `loaded.nodes[label].as_source()`, or
+**Fix.** To read the stored results, use `loaded.nodes[label].stored_source()`, or
 `loaded.run(load_only=True)` to fill the nodes from the database (bind in-memory sources
 first). To compute missing results, make the named module and function importable and reload.
 
@@ -355,7 +355,7 @@ and what the pipeline imports must be there.
   below them do not run.
 
 **Fix.** Call `job.run()`, then read `job.nodes[label]`. To see everything the database
-holds for a node, whatever run it came from, use `job.nodes[label].as_source()`.
+holds for a node, whatever run it came from, use `job.nodes[label].stored_source()`.
 
 ### My file changed but nothing was recomputed
 

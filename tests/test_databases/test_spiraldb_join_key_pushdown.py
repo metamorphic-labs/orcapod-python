@@ -568,13 +568,13 @@ def test_a_join_over_stored_results_of_another_job(
     project: Any, monkeypatch: pytest.MonkeyPatch, route: Route
 ) -> None:
     """The per-unit view over another job's stored function results
-    (``node.as_source()``): the stored results are the small input."""
+    (``node.stored_source()``): the stored results are the small input."""
     database = InMemoryArrowDatabase()
     first = PipelineJob(name="first", database=database)
     with first:
         score.pod(_small(("unit", "group")), label="results")
     first.run()
-    stored = first.nodes["results"].as_source()
+    stored = first.nodes["results"].stored_source()
 
     def steps(small: Any) -> None:
         """Join the prior job's stored output to the keyed source."""

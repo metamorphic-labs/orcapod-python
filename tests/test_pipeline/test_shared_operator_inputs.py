@@ -131,7 +131,10 @@ def test_shared_slots_and_distinct_sources_share_storage(
         for shared in variant:
             node = job.nodes["a2_out" if shared else "b_out"]
             paths.add(node.node_identity_path)
-            assert sorted(node.as_source().as_table()["result"].to_pylist()) == [2, 4]
+            assert sorted(node.stored_source().as_table()["result"].to_pylist()) == [
+                2,
+                4,
+            ]
     assert len(paths) == 1
 
 
