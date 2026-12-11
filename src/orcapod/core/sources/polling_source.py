@@ -1008,6 +1008,12 @@ class PollingSource(RootSource, Generic[T]):
     # Serialization
     # -------------------------------------------------------------------------
 
+    @staticmethod
+    @override
+    def strip_run_restrictions(config: dict[str, object]) -> dict[str, object]:
+        """Omit ``where`` as in the config of an unrestricted polling source."""
+        return {key: value for key, value in config.items() if key != "where"}
+
     def to_config(self, db_registry: Any = None) -> dict[str, Any]:
         """Serialize this source to a JSON-compatible config dict.
 

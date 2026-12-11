@@ -29,6 +29,7 @@ from orcapod.databases import InMemoryArrowDatabase
 from orcapod.errors import InconsistentSourceError, RowIdentifierError
 from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
 from orcapod.pipeline.job import PipelineJob
+from orcapod.pipeline.serialization import config_without_run_restrictions
 from orcapod.types import Condition, Cursor, PollingConfig, Schema, col, cols
 
 # Three batches, keyed by (unit, trial); two tag columns and three data columns.
@@ -400,7 +401,11 @@ def test_config_round_trips_the_condition() -> None:
     )
     restricted = _source().where(condition)
     config = json.loads(json.dumps(restricted.to_config()))
-    assert "where" not in _source().to_config()
+    unrestricted_config = _source().to_config()
+    assert "where" not in unrestricted_config
+    stripped = config_without_run_restrictions(config)
+    assert stripped == unrestricted_config
+    assert PollingSource.from_config(stripped).condition.is_empty
     rebuilt = PollingSource.from_config(config)
     assert rebuilt.condition == restricted.condition
     assert rebuilt.content_hash() == restricted.content_hash()

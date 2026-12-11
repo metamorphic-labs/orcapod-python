@@ -67,7 +67,11 @@ from typing_extensions import override
 
 from orcapod import contexts
 from orcapod.core.data_tags import TagOnlyColumns, source_data_tags
-from orcapod.core.sources.base import RootSource, saved_tag_only_columns
+from orcapod.core.sources.base import (
+    DEFINING_RESTRICTION_KEY,
+    RootSource,
+    saved_tag_only_columns,
+)
 from orcapod.core.sources.spiraldb_entries import (
     encoded_columns,
     presented_schema,
@@ -331,13 +335,23 @@ class SpiralDBTableSource(RootSource):
             with a data-tag at the source, or start with data and promote it
             to a data-tag if needed.
             :::
+        restriction_defines_source: Keyword-only. ``True`` says that ``where=`` and
+            ``limit=`` define this source: it is the dataset those rows of the table
+            form, named by its own ``source_id`` (required). Publishing a job
+            (``PipelineRepository.publish``) keeps this restriction, while it strips
+            every other one (a later ``where()``, or ``where=`` and ``limit=`` of a
+            source without this flag). A defining ``limit=`` prevents later
+            ``where()`` calls. ``False`` (default): the restriction only
+            chooses which rows a run reads.
 
     Raises:
         ValueError: If the table is not found, has no key schema, a tag column or a
             ``where`` column is not in the table, a ``where`` value is ``None``, or
             ``limit``, ``max_rows``, ``max_scan_bytes`` or ``batch_rows`` is not a
-            positive integer.
-        TypeError: If a ``where`` value has the wrong Python type, cannot be held
+            positive integer, or ``restriction_defines_source`` is ``True`` without
+            a ``source_id`` or without ``where`` or ``limit``.
+        TypeError: If ``restriction_defines_source`` is not a ``bool``, or a
+            ``where`` value has the wrong Python type, cannot be held
             exactly by the column's Arrow type, or uses an unsupported condition.
             Float columns without a logical type also take exactly representable
             Python ints. The refusal of inexact float equalities holds for now
@@ -382,8 +396,22 @@ class SpiralDBTableSource(RootSource):
         tag_only_columns: TagOnlyColumns = (),
         record_id_columns: str | Collection[str] | None = None,
         max_scan_bytes: int | None = DEFAULT_MAX_SCAN_BYTES,
+        restriction_defines_source: bool = False,
     ) -> None:
         given_key = normalize_record_id_columns(record_id_columns)
+        if restriction_defines_source is not False and (
+            restriction_defines_source is not True
+        ):
+            raise TypeError(
+                "restriction_defines_source must be True or False, got "
+                f"{restriction_defines_source!r}"
+            )
+        if restriction_defines_source and source_id is None:
+            raise ValueError(
+                "restriction_defines_source=True needs a source_id: a source defined "
+                "by a restriction of a table is another dataset than the table, so it "
+                "cannot take the table's name."
+            )
         if given_key == ():
             raise ValueError(
                 "a SpiralDB table's scan order does not identify a row, so "
@@ -409,6 +437,11 @@ class SpiralDBTableSource(RootSource):
             requested = where
         else:
             requested = where_condition(where) if where else Condition()
+        if restriction_defines_source and requested.is_empty and limit is None:
+            raise ValueError(
+                "restriction_defines_source=True needs where= or limit=: there is no "
+                "restriction to define the source."
+            )
         if not _is_positive_int(batch_rows):
             raise ValueError(
                 f"batch_rows must be a positive integer, got {batch_rows!r}"
@@ -429,6 +462,10 @@ class SpiralDBTableSource(RootSource):
         self._closed = False
         self._condition = Condition()
         self._limit = limit
+        # The restriction that defines this source (ITL-2255): set below from where=
+        # and limit= when restriction_defines_source, else None. A publication keeps
+        # it and strips every other restriction.
+        self._defining: tuple[Condition, int | None] | None = None
         self._max_rows = max_rows
         self._max_scan_bytes = max_scan_bytes
         self._batch_rows = batch_rows
@@ -588,6 +625,8 @@ class SpiralDBTableSource(RootSource):
                     self._apply_restriction(requested)
                 except (ValueError, TypeError) as exc:
                     raise type(exc)(f"{location}, table {table_name!r}: {exc}") from exc
+            if restriction_defines_source:
+                self._defining = (self._condition, self._limit)
             if self._tags_as_data:
                 try:
                     self._check_tags_as_data(template.stream.keys())
@@ -725,9 +764,11 @@ class SpiralDBTableSource(RootSource):
         (``SemiJoin``, ``Filter``) instead. SpiralDB applies the conditions in
         the scan where possible. Both ``where()`` and the ``where=`` argument add
         conditions to any the source already has. Everything else is carried
-        over (the pinned table version, ``limit``, ``max_rows``, tags, data-tags,
-        ``tags_as_data``, key columns, source id, label, data context). With a
-        ``limit``, the new source reads the first ``limit`` rows that match.
+        over (the pinned table version, ``limit``, ``max_rows``, ``max_scan_bytes``,
+        tags, data-tags, ``tags_as_data``, key columns, source id, label, data context).
+        With a run-only ``limit``, the new source reads the first ``limit`` rows
+        that match. A defining ``limit`` fixes the dataset's first rows and
+        prevents adding a condition.
 
         All conditions must hold. A column can be equal to a
         value (a keyword, a mapping, ``col(c) == v``; a bare ``col(c)`` of a boolean
@@ -804,8 +845,9 @@ class SpiralDBTableSource(RootSource):
             The restricted source; its modified time is the moment it was made.
 
         Raises:
-            ValueError: If no condition is given, a column is not in the table, a
-                value is ``None``, or a column must equal two different values.
+            ValueError: If the source has a defining limit, no condition is given,
+                a column is not in the table, a value is ``None``, or a column
+                must equal two different values.
             TypeError: If the value has the wrong Python type (for example, a NumPy
                 scalar or a date given as a string) or cannot be held exactly by the
                 column's Arrow type (for example, ``-1`` for an unsigned column).
@@ -877,12 +919,18 @@ class SpiralDBTableSource(RootSource):
             condition: The condition to add.
 
         Raises:
-            ValueError: If a column is not in the table, is a column of entry
-                references, or must equal two different values.
+            ValueError: If the source has a defining limit, a column is not in the
+                table, is a column of entry references, or must equal two different
+                values.
             TypeError: If the condition holds anything but equalities, memberships and ranges, a
                 range names a column of another type, or a value is not of its
                 column's type or does not fit it.
         """
+        if self._defining is not None and self._defining[1] is not None:
+            raise ValueError(
+                "Cannot add a run restriction when the limit defines the dataset: "
+                "filtering before the limit could select rows outside the defining selection"
+            )
         references = sorted(condition.columns & set(self._encoded))
         if references:
             raise ValueError(
@@ -909,6 +957,15 @@ class SpiralDBTableSource(RootSource):
         """The most rows this source reads (``limit=``), or ``None`` for no limit.
         Part of no identity (``_restriction_identity``)."""
         return self._limit
+
+    @property
+    def restriction_defines_source(self) -> bool:
+        """Whether the restriction given when this source was built (``where=``,
+        ``limit=``) defines it, so that publishing a job keeps it (ITL-2255).
+
+        A ``where()`` copy keeps the flag and the defining restriction; the conditions
+        it adds are not part of the definition."""
+        return self._defining is not None
 
     def _restriction_identity(self) -> None:
         """Return what ``where``, ``limit`` and ``asof`` add to the source's identity.
@@ -2015,6 +2072,23 @@ class SpiralDBTableSource(RootSource):
     # Serialization
     # -------------------------------------------------------------------------
 
+    @staticmethod
+    @override
+    def strip_run_restrictions(config: dict[str, object]) -> dict[str, object]:
+        """Restore the defining predicate and limit, or their unrestricted defaults."""
+        saved_definition = config.get(DEFINING_RESTRICTION_KEY)
+        defining = (
+            cast("Mapping[str, object]", saved_definition)
+            if isinstance(saved_definition, Mapping)
+            else {}
+        )
+        stripped = config.copy()
+        if "where" in stripped:
+            stripped["where"] = defining.get("where") or Condition().to_config()
+        if "limit" in stripped:
+            stripped["limit"] = defining.get("limit")
+        return stripped
+
     def to_config(self, db_registry=None) -> dict[str, Any]:
         """Serialize source configuration to a JSON-compatible dict.
 
@@ -2034,6 +2108,7 @@ class SpiralDBTableSource(RootSource):
             **self._tag_only_config(),
             "where": self._condition.to_config(),
             "limit": self._limit,
+            **self._defining_config(),
             "asof": self._given_asof,
             "max_rows": self._max_rows,
             "max_scan_bytes": self._max_scan_bytes,
@@ -2044,6 +2119,15 @@ class SpiralDBTableSource(RootSource):
             else list(self._record_id_columns),
             **self._source_id_config(),
             **self._identity_config(),
+        }
+
+    def _defining_config(self) -> dict[str, Any]:
+        """The defining restriction's config entry, present only when one is held."""
+        if self._defining is None:
+            return {}
+        condition, limit = self._defining
+        return {
+            DEFINING_RESTRICTION_KEY: {"where": condition.to_config(), "limit": limit}
         }
 
     @classmethod
@@ -2058,11 +2142,26 @@ class SpiralDBTableSource(RootSource):
         Returns:
             A new ``SpiralDBTableSource`` instance.
 
+        A saved defining restriction (``restriction_defines_source``) is rebuilt as
+        the definition, and the saved ``where`` is applied on top of it, so the
+        conditions a ``where()`` added stay outside the definition.
+
         Raises:
             ValueError: If the saved table name now leads to a table with another
                 SpiralDB table id than the one saved (the table was dropped and
-                created again, or another table took the name).
+                created again, or another table took the name), the saved
+                ``limit`` is not the saved defining restriction's, or a saved run
+                condition accompanies a defining limit.
         """
+        defining = config.get(DEFINING_RESTRICTION_KEY)
+        where = Condition.from_config(config.get("where") or {})
+        limit = config.get("limit")
+        if defining is not None:
+            if defining.get("limit") != limit:
+                raise ValueError(
+                    f"A saved SpiralDB source reads with limit {limit!r}, but the "
+                    f"restriction that defines it has limit {defining.get('limit')!r}"
+                )
         source = cls._from_saved_name(
             config,
             lambda name: cls(
@@ -2071,8 +2170,11 @@ class SpiralDBTableSource(RootSource):
                 dataset=config.get("dataset", "default"),
                 tag_columns=config.get("tag_columns"),
                 tag_only_columns=saved_tag_only_columns(config),
-                where=Condition.from_config(config.get("where") or {}),
-                limit=config.get("limit"),
+                where=where
+                if defining is None
+                else Condition.from_config(defining.get("where") or {}),
+                limit=limit,
+                restriction_defines_source=defining is not None,
                 asof=config.get("asof"),
                 max_rows=config.get("max_rows", DEFAULT_MAX_ROWS),
                 max_scan_bytes=config.get("max_scan_bytes", DEFAULT_MAX_SCAN_BYTES),
@@ -2093,6 +2195,12 @@ class SpiralDBTableSource(RootSource):
                 f"{saved_id!r} but that name now leads to table id "
                 f"{source.table_id!r}: it is a different table."
             )
+        if defining is not None and not where.is_empty and where != source.condition:
+            try:
+                source._apply_restriction(where)
+            except BaseException:
+                source.close()
+                raise
         return source
 
 

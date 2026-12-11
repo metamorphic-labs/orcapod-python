@@ -925,10 +925,16 @@ def database_config_for_resave(config: dict[str, Any], *, block: str) -> dict[st
 
 def source_config_for_resave(config: dict[str, Any], *, block: str) -> dict[str, Any]:
     """Apply the source's save policy to a retained legacy config."""
+    return _owned_config_for_resave(
+        config, _saved_source_owner(config.get("source_type")), block
+    )
+
+
+def _saved_source_owner(kind: object) -> type | None:
+    """Find the class that owns a saved kind, including manually rebound sources."""
     from orcapod.core.sources.db_table_source import DBTableSource
     from orcapod.core.sources.polling_source import PollingSource
 
-    kind = config.get("source_type")
     owner = SOURCE_REGISTRY.get(kind) if isinstance(kind, str) else None
     if owner is None:
         # These built-in source classes can save but cannot be rebuilt.
@@ -936,7 +942,7 @@ def source_config_for_resave(config: dict[str, Any], *, block: str) -> dict[str,
             owner = DBTableSource
         elif kind == PollingSource.SOURCE_KIND:
             owner = PollingSource
-    return _owned_config_for_resave(config, owner, block)
+    return owner
 
 
 def resolve_operator_from_config(config: dict[str, Any]) -> Any:
@@ -2807,6 +2813,35 @@ def uncached_source_config(config: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def config_without_run_restrictions(config: dict[str, Any]) -> dict[str, Any]:
+    """Apply the saved source kind's publication policy without mutating its config."""
+    from orcapod.core.sources.base import RootSource
+    from orcapod.core.sources.cached_source import CachedSource
+    from orcapod.core.sources.derived_source import DerivedSource
+
+    owner = _saved_source_owner(config.get("source_type"))
+    if owner is CachedSource:
+        nested_key = "inner_source"
+    elif owner is DerivedSource:
+        nested_key = "origin"
+    elif (
+        owner is not None
+        and issubclass(owner, RootSource)
+        and "strip_run_restrictions" in vars(owner)
+    ):
+        return owner.strip_run_restrictions(config)
+    else:
+        return config
+
+    nested = config.get(nested_key)
+    if isinstance(nested, dict):
+        return {
+            **config,
+            nested_key: config_without_run_restrictions(cast("dict[str, Any]", nested)),
+        }
+    return config
+
+
 def _matches_saved_source_kinds(
     source: SourceProtocol, config: Mapping[str, object]
 ) -> bool:
@@ -2845,10 +2880,16 @@ def matches_saved_source_binding(source: RootSource, config: dict[str, Any]) -> 
 
 
 def _saved_row_selection(config: dict[str, Any]) -> dict[str, Any]:
-    """Extract saved settings that affect the rows returned under one identity."""
+    """Extract saved settings that affect the rows returned under one identity.
+
+    A defining restriction (ITL-2255) counts too: equal current rows under another
+    definition, or none, publish another dataset, so they restore no saved binding.
+    """
+    from orcapod.core.sources.base import DEFINING_RESTRICTION_KEY
+
     selection = {
         field: config[field]
-        for field in ("where", "limit", "asof", "max_rows")
+        for field in ("where", "limit", "asof", "max_rows", DEFINING_RESTRICTION_KEY)
         if field in config
     }
     for key in NESTED_SOURCE_CONFIG_KEYS:
