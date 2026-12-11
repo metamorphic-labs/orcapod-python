@@ -295,6 +295,26 @@ old results are returned.
 default is `"v0.0"`, and a minor bump (`"v0.1"`) is not enough. Renaming the function also
 works. See the tutorial, [Part 6](tutorial/06-reruns-and-caching.md).
 
+### Numeric pods slow down when run in parallel
+
+A numerical library can use multiple native threads for one pod invocation. When many
+invocations run together, those threads can compete for the same CPUs. For pods that use
+OpenBLAS or MKL on Ray workers, pass `RayExecutor(native_threads_per_worker=1)` as the
+function pod's `executor`. Use a positive integer to adjust the per-worker limit.
+`num_cpus` continues to control Ray's scheduling request independently.
+
+The setting supplies `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`,
+`BLIS_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS`, and `NUMEXPR_NUM_THREADS` to the Ray workers
+when they start. It overrides those names for this executor's tasks and preserves other
+settings from the Ray job's runtime environment. It also works when Ray is already
+initialized. With the default of `None`, Ray uses its usual environment.
+
+Local pods and the async orchestrator's thread pool share the driver's native thread
+pools. Set the variables for the libraries you use before launching the driver. For
+example, to set a limit of one thread for OpenMP, OpenBLAS, and MKL, run
+`OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 uv run python my_pipeline.py`.
+To reduce how many calls an async pod starts at once, set `PodConfig(max_concurrency=2)`.
+
 ### A job with `RayExecutor` hangs and its tasks never start
 
 **Symptom.** With Ray 2.54 or later, a script started with `uv run` hangs on its first function
