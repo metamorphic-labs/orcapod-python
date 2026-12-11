@@ -52,6 +52,7 @@ from collections.abc import (
     AsyncIterator,
     Collection,
     Generator,
+    Iterable,
     Iterator,
     Mapping,
     Sequence,
@@ -111,6 +112,8 @@ from orcapod.types import ColumnConfig, ColumnRef, Condition
 from orcapod.types.condition import (
     check_float_equalities,
     check_restriction,
+    col,
+    cols,
     where_condition,
 )
 from orcapod.utils import arrow_utils
@@ -477,6 +480,11 @@ class SpiralDBTableSource(RootSource):
             # snapshot batch streams refuse, before their first scan, what a read of
             # that source would refuse then. ``None`` for every other source.
             self._snapshot_of: SpiralDBTableSource | None = None
+            # Whether a read joins the scan's small batches into batches of up to
+            # ``batch_rows`` rows (``_coalesced``): only on a key-restricted copy
+            # (``restricted_to_keys``, ITL-2256), whose scan gives one batch per
+            # key range.
+            self._coalesce_batches = False
 
             # The default tags are the primary key, whatever identifies the rows.
             resolved_tags = (
@@ -827,7 +835,7 @@ class SpiralDBTableSource(RootSource):
         The future ``copy()`` (ITL-1219). No metadata is read again, so the copy
         reads the version this source pinned. Shared, because immutable: the table
         location, table id, schema and zero-row template stream, the stream builder,
-        the data context and config, the condition (immutable) and limit, the tuples of
+        the data context and config, the condition (immutable), read bounds, the tuples of
         tag, data-tag and key columns and the pinned version. Copied: the
         ``tags_as_data`` and ``overrides`` mappings. Reset: the content and pipeline
         hash caches (they are recomputed, equal, on first use). Each source owns
@@ -852,6 +860,7 @@ class SpiralDBTableSource(RootSource):
         duplicate._content_hash_cache = {}
         duplicate._pipeline_hash_cache = {}
         duplicate._snapshot_of = None
+        duplicate._coalesce_batches = False
         return duplicate
 
     def _apply_restriction(self, condition: Condition) -> None:
@@ -1514,13 +1523,16 @@ class SpiralDBTableSource(RootSource):
             if table_columns is not None
             else (None if self._read_columns is None else list(self._read_columns))
         )
-        for batch in table.scan_batches(
+        scanned_batches = table.scan_batches(
             where=None if self._condition.is_empty else self._condition,
             limit=scan_limit,
             asof=asof,
             columns=read_columns,
             max_scan_bytes=max_scan_bytes,
-        ):
+        )
+        if self._coalesce_batches:
+            scanned_batches = _coalesced(scanned_batches, self._batch_rows)
+        for batch in scanned_batches:
             for start in range(0, max(batch.num_rows, 1), self._batch_rows):
                 raw = pa.Table.from_batches([batch.slice(start, self._batch_rows)])
                 require_source_column_names(raw.column_names)
@@ -1604,6 +1616,8 @@ class SpiralDBTableSource(RootSource):
         all_info: bool = False,
     ) -> "pa.Table":
         """Scan the table and return its rows as one PyArrow table (all held in memory)."""
+        if self._coalesce_batches and self._snapshot_of is not None:
+            _ = self._snapshot_of._pinned_table()
         config = ColumnConfig.handle_config(columns, all_info=all_info)
         return self._whole_table(
             # The rows are held until the read ends: no separate count (ITL-1457).
@@ -1654,6 +1668,70 @@ class SpiralDBTableSource(RootSource):
         snapshot = self._copy()
         snapshot._snapshot_of = self
         return snapshot
+
+    def _can_restrict_to_keys(self) -> bool:
+        """Whether a private restriction preserves row bounds and record ID checks."""
+        if self._limit is not None or self._max_rows is not None:
+            return False
+        primary_key = set(self._primary_key)
+        record_keys = set(self._key_columns)
+        if not primary_key or not primary_key <= record_keys:
+            return False
+        # A narrowed scan can hide out-of-range temporal IDs or null extra ID columns.
+        for name in record_keys:
+            field = self._table_schema.field(name)
+            if pa.types.is_temporal(field.type) or (
+                name not in primary_key and field.nullable
+            ):
+                return False
+        return True
+
+    @override
+    def restricted_to_keys(
+        self, columns: Sequence[str], rows: Collection[tuple[object, ...]]
+    ) -> "SpiralDBTableSource | None":
+        """A copy reading only the rows whose ``columns`` hold one of ``rows`` (ITL-2256).
+
+        ``where(cols(*columns).is_in(rows))`` (``col(c).is_in`` for one column) on a
+        copy of this source: SpiralDB reads one point range per distinct key prefix
+        the tuples fix (ITL-2242) and matches the rest of each tuple exactly. The copy reads the
+        version this source pinned (on a pinned snapshot, the snapshot's) and refuses,
+        before its first scan, what a read of the origin would refuse then, as the
+        snapshot does. Its record ids, system tags and source info tokens are those of
+        the whole read (a SpiralDB source names its rows by key columns). The
+        restriction is private to the copy: it is in no hash, saved config or run
+        summary, and this source's own ``condition`` is unchanged.
+
+        Returns:
+            The restricted copy, or ``None`` when this source reads under a
+            ``limit`` or ``max_rows``, its record ID columns require a whole-read
+            validation, the restriction could change a scan-budget refusal, there
+            is no tuple, or ``where`` refuses a value it cannot push exactly.
+        """
+        if not self._can_restrict_to_keys() or not rows or not columns:
+            return None
+        if self._max_scan_bytes is not None:
+            # The budget applies only to a nonempty restriction that leaves the
+            # leading key free. A private filter can introduce, bypass, or change
+            # that check by changing the scan plan. Keep the original read when
+            # either condition could be subject to the budget.
+            leading = self._primary_key[0]
+            original_columns = self._condition.columns
+            if leading not in original_columns and (
+                not self._condition.is_empty or leading not in columns
+            ):
+                return None
+        try:
+            if len(columns) == 1:
+                condition = col(columns[0]).is_in([row[0] for row in rows])
+            else:
+                condition = cols(*columns).is_in(rows)
+            restricted = self.where(condition)
+        except (OverflowError, TypeError, ValueError):
+            return None
+        restricted._snapshot_of = self._snapshot_of
+        restricted._coalesce_batches = True
+        return restricted
 
     @override
     def projected_table(
@@ -2016,3 +2094,39 @@ class SpiralDBTableSource(RootSource):
                 f"{source.table_id!r}: it is a different table."
             )
         return source
+
+
+def _coalesced(
+    batches: Iterable[pa.RecordBatch], rows: int
+) -> Generator[pa.RecordBatch, None, None]:
+    """``batches`` joined in order into batches of at least ``rows`` rows (the last
+    may hold fewer); a batch of ``rows`` or more is handed on as it is.
+
+    A scan over many key ranges gives one small batch per range (ITL-2256); every
+    batch then pays the per-batch work of a read (record ids, provenance), which
+    joined batches pay once. The rows, their order and every value are unchanged.
+    """
+    held: list[pa.RecordBatch] = []
+    count = 0
+    try:
+        for batch in batches:
+            if not held and batch.num_rows >= rows:
+                yield batch
+                continue
+            held.append(batch)
+            count += batch.num_rows
+            if count >= rows:
+                yield from _joined(held)
+                held, count = [], 0
+        if held:
+            yield from _joined(held)
+    finally:
+        # The scan is closed when the read stops early, as a direct read closes it.
+        close = getattr(batches, "close", None)
+        if close is not None:
+            close()
+
+
+def _joined(batches: list[pa.RecordBatch]) -> list[pa.RecordBatch]:
+    """``batches`` (one schema) as one batch: their rows in order."""
+    return pa.Table.from_batches(batches).combine_chunks().to_batches()
