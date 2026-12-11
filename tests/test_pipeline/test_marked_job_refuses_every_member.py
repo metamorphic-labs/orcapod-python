@@ -55,7 +55,6 @@ from orcapod.errors import UnboundSourceError
 from orcapod.pipeline.job import PIPELINE_JOB_INSPECTION
 from orcapod.side_effects import SideEffectJobNode, SideEffectPod, tap_pod
 from orcapod.sources import CSVSource, PollingSource
-from orcapod.types import NodeConfig
 from tests.test_pipeline.interrupted_jobs import marked, refused
 from tests.test_pipeline.test_interruption_marks_first import (
     EXTENSION_LINES,
@@ -247,6 +246,8 @@ def test_the_inspection_lists_are_the_decided_ones() -> None:
         "is_active",
         "is_complete",
         "is_runnable",
+        # A constant answer added by #745 (ITL-2184): no I/O, no change.
+        "records_pipeline_steps",
         "reset",
         "set_active",
     }
@@ -324,7 +325,8 @@ def test_every_public_method_of_a_marked_job_refuses() -> None:
         with pytest.raises(RuntimeError, match=ANY_REFUSAL_OF_THE_BIND):
             _called(getattr(job, name))
         checked += 1
-    assert checked >= 14
+    # apply_node_config left with #745 (ITL-2184); set_ephemeral_database counts.
+    assert checked >= 13
     assert marked(job)
 
 
@@ -434,6 +436,50 @@ def test_a_marked_jobs_function_node_keeps_its_ephemeral_database() -> None:
     assert node.ephemeral_result_database is before
 
 
+def test_a_marked_jobs_ephemeral_setters_refuse_and_change_nothing() -> None:
+    """Both ephemeral setters of #745 (ITL-2184) refuse on a marked job.
+
+    Merge of main after #745: the job's ``set_ephemeral_database`` and a function
+    node's own drop the node's held run and in-memory results and move its
+    modified time. On a marked job each refuses first, with ``None`` as with a
+    database, so the held run, the results, the modified time and both
+    databases stay as they were.
+    """
+    job = PipelineJob("ephemeral", InMemoryArrowDatabase(), auto_compile=False)
+    with job:
+        counted_total.pod(
+            _slot_source("input", [1, 2, 3]), label="total", ephemeral=True
+        )
+    job.compile()
+    job.run()
+    node = job.nodes["total"]
+    assert isinstance(node, FunctionJobNode)
+    job_database = job.ephemeral_database
+    node_database = node.ephemeral_result_database
+    assert node_database is not None and node_database is job_database
+    held = node.held_row_count()
+    results = dict(node._cached_output_datas)  # pyright: ignore[reportPrivateUsage]  # what the switch would drop
+    modified = node.last_modified
+    tables = node_database.list_table_paths()
+    assert node.holds_current_run() and held == 3 and results and modified
+    _interrupt_a_bind(job)
+    for database in (InMemoryArrowDatabase(), None):
+        with pytest.raises(
+            RuntimeError, match=refused("change the ephemeral database of", BIND)
+        ):
+            job.set_ephemeral_database(database)
+        with pytest.raises(RuntimeError, match=refused(CHANGE, BIND)):
+            node.set_ephemeral_database(database)
+    assert job.ephemeral_database is job_database
+    assert node.ephemeral_result_database is node_database
+    assert node.holds_current_run()
+    assert node.held_row_count() == held
+    assert node._cached_output_datas == results  # pyright: ignore[reportPrivateUsage]  # nothing dropped
+    assert node.last_modified == modified
+    assert node_database.list_table_paths() == tables
+    assert marked(job)
+
+
 # ----------------------------------------------------------------------------
 # Finding 2: slots a stopped compile released
 # ----------------------------------------------------------------------------
@@ -530,8 +576,9 @@ def test_another_thread_is_refused_while_an_operation_is_in_progress() -> None:
     """While a bind is paused inside its mark, another thread's uses refuse.
 
     Review of 4c3ab8f, finding 3: a second thread computed ``[104, 205, 306]``
-    from a prebuilt stream over the slot and assigned a function's
-    ``node_config`` while the bind was in progress. The bind's own thread still
+    from a prebuilt stream over the slot and changed a function's settings
+    (then ``node_config``, now its ephemeral database, ITL-2184) while the bind
+    was in progress. The bind's own thread still
     reads the slot it changes.
     """
     job = _compiled_job(InMemoryArrowDatabase())
@@ -541,14 +588,17 @@ def test_another_thread_is_refused_while_an_operation_is_in_progress() -> None:
     prebuilt = counted_total.pod(slot)
     node = job.nodes["total"]
     assert isinstance(node, FunctionJobNode)
-    config = node.node_config
+    ephemeral = node.ephemeral_result_database
     outcomes: dict[str, str] = {}
     same_thread: list[int] = []
 
     def other_thread() -> None:
         for what, use in (
             ("read", lambda: prebuilt.as_table()),
-            ("setting", lambda: setattr(node, "node_config", NodeConfig())),
+            (
+                "setting",
+                lambda: node.set_ephemeral_database(InMemoryArrowDatabase()),
+            ),
         ):
             try:
                 use()
@@ -578,7 +628,7 @@ def test_another_thread_is_refused_while_an_operation_is_in_progress() -> None:
     assert same_thread == [3]
     assert re.fullmatch(refused(READ, BIND), outcomes["read"]), outcomes
     assert re.fullmatch(refused(CHANGE, BIND), outcomes["setting"]), outcomes
-    assert node.node_config is config
+    assert node.ephemeral_result_database is ephemeral
     assert CALLS == []
     assert marked(job)
 

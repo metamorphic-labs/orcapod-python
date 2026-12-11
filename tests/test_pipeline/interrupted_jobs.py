@@ -26,7 +26,6 @@ from orcapod.core.output_bindings import identity_lock
 from orcapod.core.operators import SelectDataColumns
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.pipeline import PipelineRepository
-from orcapod.types import NodeConfig
 
 
 @cache
@@ -78,7 +77,7 @@ ACTIONS = (
     "bind",
     "record steps into",
     "record a step into",
-    "apply a node config to",
+    "change the ephemeral database of",
     "change a slot binding of",
     "add a template to",
     "save",
@@ -148,8 +147,8 @@ def refuses_every_operation(job: PipelineJob, operation: str | None = None) -> N
             job.record_operator_pod_invocation(
                 SelectDataColumns(["unused"]), (nodes[0],)
             )
-    with refuses("apply a node config to"):
-        job.apply_node_config(NodeConfig())
+    with refuses("change the ephemeral database of"):
+        job.set_ephemeral_database(InMemoryArrowDatabase())
     for node in nodes:
         if isinstance(node, SourceJobNode):
             with refuses("change a slot binding of"):

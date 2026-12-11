@@ -190,7 +190,8 @@ for that pod. See [Limiting in-flight calls](concepts/function-pods.md#limiting-
 
 **Cause.** An operation that changes the job (`job.bind(...)`, `job.compile()` or the
 compile on leaving a `with job:` block, a slot's `bound_source` setter,
-`apply_node_config`, `add_from_template`, recording a step) was stopped midway, by a
+`set_ephemeral_database` on the job or one of its function nodes, `add_from_template`,
+recording a step) was stopped midway, by a
 `KeyboardInterrupt` or another exception. The job may be partly changed, so it refuses
 every operation: binds, compiles, recording, runs of every kind, `save()` and
 `publish()`. Reading its slots or nodes is refused the same way (`Cannot read a node of

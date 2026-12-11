@@ -1,7 +1,7 @@
 """Compiling new steps keeps the job's existing nodes and what is attached to them.
 
 ITL-2122: a compile used to rebuild every node, so a database attached to a node
-(``node.attach_databases``), a node config or an ephemeral database was dropped
+(``node.attach_databases``), an operator's cache mode or an ephemeral database was dropped
 silently, and later runs wrote that node's results to the job's default store.
 """
 
@@ -29,7 +29,7 @@ from orcapod.errors import SourceSpecMismatchError
 from orcapod.pipeline import AsyncPipelineOrchestrator
 from orcapod.side_effects import SideEffectPod, tap_pod
 from orcapod.sources import ArrowTableSource, DerivedSource, DictSource
-from orcapod.types import CacheMode, NodeConfig
+from orcapod.types import CacheMode
 from tests.test_pipeline.interrupted_jobs import (
     assert_no_lock_left_held,
     can_stop_here,
@@ -183,7 +183,7 @@ def test_auto_compile_keeps_the_attachment(runner: str) -> None:
 
 
 def test_operator_cache_and_node_settings_survive_a_compile() -> None:
-    """An operator's own log and cache mode, a node config and an ephemeral store."""
+    """An operator's own log and cache mode, an ephemeral step and its store."""
     default = InMemoryArrowDatabase()
     attached = InMemoryArrowDatabase()
     ephemeral = InMemoryArrowDatabase()
@@ -191,13 +191,12 @@ def test_operator_cache_and_node_settings_survive_a_compile() -> None:
     job = PipelineJob("job", default, auto_compile=False)
     with job:
         selected = source.select_data_columns(["x", "y"], label="selected")
-        counted_total.pod(selected, label="total")
+        counted_total.pod(selected, label="total", ephemeral=True)
     job.compile()
     operator = job.nodes["selected"]
     function = job.nodes["total"]
+    assert isinstance(function, FunctionJobNode)
     operator.attach_databases(pipeline_database=attached, cache_mode=CacheMode.LOG)
-    config = NodeConfig(is_result_ephemeral=True)
-    job.apply_node_config(config)
     job.set_ephemeral_database(ephemeral)
 
     _add_second_step(job, source, "disjoint")
@@ -206,7 +205,7 @@ def test_operator_cache_and_node_settings_survive_a_compile() -> None:
     assert job.nodes["selected"] is operator
     assert job.nodes["total"] is function
     assert operator.cache_mode == CacheMode.LOG
-    assert function.node_config == config
+    assert function.ephemeral
     assert function.ephemeral_result_database is ephemeral
     job.run()
     # The operator logged to its own store; the new results went to the ephemeral one.
@@ -311,10 +310,12 @@ def _total_of(x: int, y: int) -> int:
 
 
 def test_an_ephemeral_database_shared_with_the_job_is_not_dropped() -> None:
-    """An ephemeral database is the node's own, even the job's own result database.
+    """A node's ephemeral database is its own, even the job's own result database.
 
     CodeRabbit on #742: one that is the job's separately given result database
-    counted as the job's, so a rebuild dropped it silently.
+    counted as the job's, so a rebuild dropped it silently. One given to the node
+    is its own; the job's ephemeral database (ITL-2184) is given to a rebuilt node
+    again.
     """
     results = InMemoryArrowDatabase()
     job = PipelineJob(
@@ -325,7 +326,8 @@ def test_an_ephemeral_database_shared_with_the_job_is_not_dropped() -> None:
         function_pod(output_keys="total")(_total_of).pod(source, label="total")
     job.compile()
     node = job.nodes["total"]
-    job.set_ephemeral_database(results)
+    assert isinstance(node, FunctionJobNode)
+    node.set_ephemeral_database(results)
 
     again = function_pod(output_keys="total")(_total_of)
     with pytest.raises(ValueError, match="'total'.*attach"):
@@ -333,6 +335,28 @@ def test_an_ephemeral_database_shared_with_the_job_is_not_dropped() -> None:
             again.pod(source, label="total")
         job.compile()
     assert node.ephemeral_result_database is results
+
+
+def test_the_job_ephemeral_database_is_given_to_a_rebuilt_node() -> None:
+    """The job's own ephemeral database is not the node's: a rebuild keeps it."""
+    results = InMemoryArrowDatabase()
+    job = PipelineJob(
+        "job", InMemoryArrowDatabase(), result_database=results, auto_compile=False
+    )
+    source = _source()
+    with job:
+        function_pod(output_keys="total")(_total_of).pod(source, label="total")
+    job.compile()
+    job.set_ephemeral_database(results)
+
+    again = function_pod(output_keys="total")(_total_of)
+    with job:
+        again.pod(source, label="total")
+    job.compile()
+    rebuilt = job.nodes["total"]
+    assert isinstance(rebuilt, FunctionJobNode)
+    assert rebuilt.producer is again.pod
+    assert rebuilt.ephemeral_result_database is results
 
 
 def _labelled(job: PipelineJob) -> dict[str, str]:

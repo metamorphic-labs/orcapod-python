@@ -10,8 +10,8 @@ loaded job's first extension stopped while it published its nodes, or while it
 restored the saved steps, came back with its operators no longer logging.
 
 Developer decision INTERRUPT-B: every operation that changes a job (bind,
-compile, the ``bound_source`` setter, ``apply_node_config``, a template import, a
-recording) sets the job's one mark as its first change and clears it only when it
+compile, the ``bound_source`` setter, ``set_ephemeral_database``, a template
+import, a recording) sets the job's one mark as its first change and clears it only when it
 completes. A call refused by its checks leaves no mark. A marked job refuses every
 operation for good; it is rebuilt (``PipelineJob.load`` or the script run again),
 and stored results are unaffected.
@@ -37,6 +37,7 @@ import pyarrow as pa
 import pytest
 
 from orcapod import PipelineJob
+from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.nodes.source_node import SourceJobNode
 from orcapod.core.operators import SelectDataColumns
@@ -44,7 +45,7 @@ from orcapod.core.sources import ArrowTableSource
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.errors import InconsistentSourceError, SourceSpecMismatchError
 from orcapod.sources import CSVSource
-from orcapod.types import CacheMode, NodeConfig
+from orcapod.types import CacheMode
 from tests.test_pipeline.interrupted_jobs import (
     assert_no_lock_left_held,
     can_stop_here,
@@ -664,30 +665,46 @@ def test_a_recording_refused_by_its_checks_leaves_no_mark() -> None:
     job.run()
 
 
-@pytest.mark.parametrize("replace_existing", [False, True])
-def test_a_node_config_applied_and_stopped_at_any_line_refuses(
-    replace_existing: bool,
-) -> None:
-    """``apply_node_config`` stopped after its first change marks the job."""
-    lines = {("job.py", "apply_node_config"), MARK}
+EPHEMERAL_SWITCH_LINES = {
+    ("job.py", "set_ephemeral_database"),
+    ("function_node.py", "set_ephemeral_database"),
+    ("function_node.py", "_switch_ephemeral_database"),
+    MARK,
+}
+
+
+@pytest.mark.parametrize("level", ["job", "node"])
+def test_an_ephemeral_database_switch_stopped_at_any_line_refuses(level: str) -> None:
+    """An ephemeral database switch stopped after its first change marks the job.
+
+    The job's ``set_ephemeral_database`` and a node's own (ITL-2184) are
+    operations that change the job, as ``apply_node_config`` was: a stop before
+    the first change leaves the job usable, every other stop leaves it refusing
+    every operation.
+    """
     line = 0
     marked_stops = unmarked_stops = 0
     while True:
         line += 1
         job = _compiled_job(InMemoryArrowDatabase())
 
-        def apply(job: PipelineJob = job) -> None:
-            job.apply_node_config(NodeConfig(), replace_existing=replace_existing)
+        def switch(job: PipelineJob = job) -> None:
+            if level == "job":
+                job.set_ephemeral_database(InMemoryArrowDatabase())
+            else:
+                node = job.nodes["total"]
+                assert isinstance(node, FunctionJobNode)
+                node.set_ephemeral_database(InMemoryArrowDatabase())
 
-        if not _stopped(apply, lines, line):
+        if not _stopped(switch, EPHEMERAL_SWITCH_LINES, line):
             break
         if not marked(job):
             unmarked_stops += 1
-            apply()
+            switch()
             job.run()
             continue
         marked_stops += 1
-        refuses_every_operation(job, "applying a node config")
+        refuses_every_operation(job)
     assert unmarked_stops > 0
     assert marked_stops > 0
 
@@ -774,7 +791,7 @@ def test_completed_operations_leave_no_mark(tmp_path: Path) -> None:
         counted_product.pod(job.nodes["input"], label="extra")
     job.compile()
     job.add_from_template(_template_file(tmp_path))
-    job.apply_node_config(NodeConfig())
+    job.set_ephemeral_database(InMemoryArrowDatabase())
     job.bind(sources=_new_sources("other-first"))
     job.bind(sources=_new_sources("input-first"), database=InMemoryArrowDatabase())
     slot = job.nodes["other"]

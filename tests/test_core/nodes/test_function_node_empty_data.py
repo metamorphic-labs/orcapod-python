@@ -15,7 +15,6 @@ from orcapod.core.sources import ArrowTableSource
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.protocols.core_protocols import DataProtocol, TagProtocol
 from orcapod.system_constants import constants
-from orcapod.types import NodeConfig
 from orcapod.errors import EphemeralResultMissingError
 
 
@@ -91,8 +90,8 @@ def ephemeral_node():
         src,
         pipeline_database=InMemoryArrowDatabase(),
         result_database=None,
+        ephemeral=True,
     )
-    node.node_config = NodeConfig(is_result_ephemeral=True)
     node.set_ephemeral_database(InMemoryArrowDatabase())
     return node
 

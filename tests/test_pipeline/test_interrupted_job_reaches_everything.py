@@ -31,7 +31,7 @@ from orcapod.core.operators import SelectDataColumns
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.errors import InconsistentSourceError
 from orcapod.pipeline.pod_invocation import OperatorInvocation
-from orcapod.types import CacheMode, NodeConfig
+from orcapod.types import CacheMode
 from tests.test_pipeline.interrupted_jobs import marked, refused
 from tests.test_pipeline.test_interruption_marks_first import (
     BIND_LINES,
@@ -347,9 +347,10 @@ def test_prepare_invocation_on_a_marked_job_refuses(tmp_path: Path) -> None:
 
 
 def test_a_marked_jobs_node_settings_refuse() -> None:
-    """A node's ``node_config`` and ``attach_databases`` refuse on a marked job.
+    """A node's ``set_ephemeral_database`` and ``attach_databases`` refuse on a marked job.
 
-    Review of #756, finding 7: both succeeded on a marked job.
+    Review of #756, finding 7: both succeeded on a marked job. The node's own
+    ephemeral setter (ITL-2184) takes the place of the removed ``node_config``.
     """
     job = PipelineJob("job", InMemoryArrowDatabase(), auto_compile=False)
     with job:
@@ -360,11 +361,11 @@ def test_a_marked_jobs_node_settings_refuse() -> None:
     operator_node = job.nodes["selected"]
     assert isinstance(function_node, FunctionJobNode)
     assert isinstance(operator_node, OperatorJobNode)
-    config = function_node.node_config
+    ephemeral = function_node.ephemeral_result_database
     _interrupt_a_bind(job)
     with pytest.raises(RuntimeError, match=refused(CHANGE, BIND)):
-        function_node.node_config = NodeConfig(is_result_ephemeral=False)
-    assert function_node.node_config is config
+        function_node.set_ephemeral_database(InMemoryArrowDatabase())
+    assert function_node.ephemeral_result_database is ephemeral
     with pytest.raises(RuntimeError, match=refused(CHANGE, BIND)):
         function_node.attach_databases(InMemoryArrowDatabase())
     with pytest.raises(RuntimeError, match=refused(CHANGE, BIND)):
@@ -383,7 +384,8 @@ def test_a_usable_jobs_node_settings_apply() -> None:
     operator_node = job.nodes["selected"]
     assert isinstance(function_node, FunctionJobNode)
     assert isinstance(operator_node, OperatorJobNode)
-    function_node.node_config = NodeConfig(is_result_ephemeral=False)
-    assert function_node.node_config.is_result_ephemeral is False
+    given = InMemoryArrowDatabase()
+    function_node.set_ephemeral_database(given)
+    assert function_node.ephemeral_result_database is given
     operator_node.attach_databases(InMemoryArrowDatabase(), CacheMode.LOG)
     assert operator_node.cache_mode == CacheMode.LOG

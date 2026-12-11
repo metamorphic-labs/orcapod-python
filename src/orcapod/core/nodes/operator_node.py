@@ -2157,6 +2157,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         self._refuse_if_job_marked("run")
         from orcapod.pipeline.node_run import (
             database_write_scope,
+            refuse_ephemeral_steps_that_store,
             refuse_interrupted_job_install,
         )
         from orcapod.pipeline.restrictions import refuse_restriction_conflicts
@@ -2171,6 +2172,9 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             raise self._cannot_compute_error()
         require_live_source_bindings([self])
         require_consistent_sources([(f"node {self.label!r}", self)])
+        # An ephemeral step it depends on whose function, through a proxy's binding,
+        # would store its results is refused before any source is read (ITL-2184).
+        refuse_ephemeral_steps_that_store(self)
         # A source read under two restrictions, or a caching operator over a restricted
         # source, is refused before any source is checked and before anything is
         # computed or written (ITL-1218).
