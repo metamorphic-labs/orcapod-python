@@ -1074,18 +1074,27 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
     @property
     def database(self) -> "ArrowDatabaseProtocol | None":
-        """The job's database: pipeline records, operator caches, side-effect logs.
+        """The database the job writes its nodes' records to, read-only.
 
-        It also holds the function results unless ``result_database`` is set.
+        It holds each function node's pipeline records, the operator caches and
+        the side-effect logs, under the job's name, and the function results too
+        unless ``result_database`` is set. Change it with ``bind(database=...)``.
+
+        Returns:
+            The database as given, or ``None`` for a job created without one and
+            for a loaded job whose saved database binding could not be opened.
         """
         return self._database
 
     @property
     def result_database(self) -> "ArrowDatabaseProtocol | None":
-        """The separate database for function results, or ``None`` when not given.
+        """The separate database for function results, read-only.
 
-        ``None`` means the results are stored in the job's own database, under
-        ``<name>/_result`` (ITL-1408).
+        Change it with ``bind(result_database=...)``.
+
+        Returns:
+            The database as given, or ``None`` when the results are stored in the
+            job's own ``database``, under ``<name>/_result`` (ITL-1408).
         """
         return self._result_database
 

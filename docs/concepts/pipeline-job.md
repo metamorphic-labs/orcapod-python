@@ -355,6 +355,29 @@ call the function again if the result was discarded or deleted. To perform an ac
 each row, use a
 [`SideEffectPod`](function-pods.md#side-effects-in-a-job-delivered-by-a-run-never-by-a-read).
 
+### Reading a job's databases
+
+Three read-only properties say where a job keeps what it writes. Change the first two with
+`job.bind(...)` and the third with `job.set_ephemeral_database(...)`.
+
+- `job.database`: the database the job writes its nodes' records to (each function node's
+  pipeline records, operator caches, side-effect logs), under the job's name, and its
+  function results too unless `result_database` is set. `None` for a job created without
+  one, and for a loaded job whose saved database binding could not be opened (bind one with
+  `job.bind(database=...)`).
+- `job.result_database`: the separate database for function results, as given, or `None`
+  when the results are kept in `job.database` under `<job name>/_result`.
+- `job.ephemeral_database`: the database that holds the results of ephemeral steps for the
+  session, or `None` while the job has none. It is never saved: a loaded job starts with a
+  new one.
+
+```python
+print(job.database is database, job.result_database, job.ephemeral_database)
+# True None None
+print(study.database is not None, study.result_database is results)
+# True True
+```
+
 ### Result commit ordering
 
 A function node publishes its pipeline records after the referenced results
