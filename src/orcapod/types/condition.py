@@ -1462,7 +1462,7 @@ def cols(*names: str) -> ColumnsRef:
     ``col(a).is_in(...) & col(b).is_in(...)`` keeps every combination of the two sets
     (their cross product). ``cols(a, b).is_in(tuples)`` keeps only the rows whose
     ``(a, b)`` is one of ``tuples`` (ITL-2242). Only ``SpiralDBTableSource.where()``
-    takes it (provisional, as SpiralDB restrictions are).
+    takes it.
 
     Example::
 

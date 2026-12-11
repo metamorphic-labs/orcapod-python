@@ -42,6 +42,7 @@ from orcapod.types.condition import (
     Negation,
     Node,
     Term,
+    TupleMembership,
     check_condition,
 )
 from orcapod.utils import arrow_utils
@@ -226,6 +227,9 @@ def _node_mask(table: pa.Table, node: Node) -> _Values:
         return _term_mask(table, node)
     if isinstance(node, Negation):
         return pc.invert(_node_mask(table, node.child))
+    if isinstance(node, TupleMembership):
+        # check_filter_condition refuses it first (ITL-2242).
+        raise TypeError("Filter takes no tuple membership (cols(...).is_in)")
     if not node.children:
         # An empty AND holds everywhere; an empty OR nowhere.
         return pa.chunked_array(

@@ -163,8 +163,16 @@ class TestCondition:
             (lambda: cols("a", "b").is_in([]), ValueError, "at least one tuple"),
             (lambda: cols("a", "b").is_in([(1, None)]), ValueError, "None is refused"),
             (lambda: cols("a", "b").is_in([(1, 2, 3)]), ValueError, "2 values"),
-            (lambda: cols("a", "b").is_in([1]), TypeError, "tuple of 2 values"),
-            (lambda: cols("a", "b").is_in("ab"), TypeError, "collection of tuples"),
+            (
+                lambda: cols("a", "b").is_in([1]),  # pyright: ignore[reportArgumentType]  # the refusal under test
+                TypeError,
+                "tuple of 2 values",
+            ),
+            (
+                lambda: cols("a", "b").is_in("ab"),  # pyright: ignore[reportArgumentType]  # the refusal under test
+                TypeError,
+                "collection of tuples",
+            ),
             (
                 lambda: cols("a", "b").is_in([(1, 2), ("x", 3)]),
                 TypeError,

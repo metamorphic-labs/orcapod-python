@@ -746,6 +746,15 @@ class SpiralDBTableSource(RootSource):
         ranges of unsupported types such as floats and strings. Anything else
         (``is_null()``, ``!=``, two columns, ``|``, or negation of a comparison) is refused.
 
+        Several columns can be restricted together to a set of tuples,
+        ``cols("a", "b").is_in({(1, "x"), (2, "y")})`` (``orcapod.types``, ITL-2242):
+        only rows whose ``(a, b)`` is one of the tuples are read, never the cross
+        product that two single-column memberships admit. Each value follows the
+        membership rules below. SpiralDB reads one point range per tuple over the
+        leading key columns the tuples and equalities fix; the rest of each tuple is
+        matched exactly, in the scan when it fits the membership budget and after it
+        otherwise, before ``limit``.
+
         Membership uses the equality rules for each value. None and empty sets are
         refused. Order and duplicates have no effect. A leading key or a later key
         with every preceding key fixed by equality uses exact point ranges at every

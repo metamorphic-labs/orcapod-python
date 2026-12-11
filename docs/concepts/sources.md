@@ -867,6 +867,34 @@ integer, date and microsecond timestamp keys. Range bounds support integers, dat
 microsecond timestamps. A gap or a condition on a later key column prevents this
 optimization. Timestamps in other units still use scan filters.
 
+**Tuples of key values.** Memberships of two columns, `col("probe").is_in(["A", "B"])` and
+`col("unit_id").is_in([5, 9, 12])`, keep every combination of the two sets: their cross
+product. When `unit_id` is unique only within a `probe` and the rows wanted are
+`("A", 5)`, `("A", 9)` and `("B", 12)`, those two memberships also read `("A", 12)`,
+`("B", 5)` and `("B", 9)`. `cols(...).is_in(...)` (`orcapod.types`) restricts several columns
+together, exactly to a set of tuples:
+
+<!-- docs-test: skip -->
+```python
+from orcapod.types import cols
+
+wanted = units.where(cols("probe", "unit_id").is_in({("A", 5), ("A", 9), ("B", 12)}))
+```
+
+Each tuple holds one value per column, in the order the columns are named. The order of the
+columns and of the tuples never counts: `cols("unit_id", "probe").is_in({(5, "A"), ...})`
+is the same restriction. Each value follows the rules of `col(c).is_in` (exactly of its
+column's type, never `None`, no `-0.0` or NaN); an empty set or a tuple of another length is
+refused. It combines with every other condition of `where`, in one call or across chained
+calls: `col("unit_id").is_in([5, 12])` after it keeps `("A", 5)` and `("B", 12)`. SpiralDB
+reads one point range per tuple over the leading key columns the tuples (and equalities) fix:
+with key `(probe, unit_id)` exactly the wanted keys are read. With key
+`(probe, timestamp, unit_id)` only `probe` is a key prefix: SpiralDB reads the rows of the
+wanted probes, and the whole tuple is still matched exactly, in the scan's filter when the
+set is small and after the read otherwise, before any `limit`. Only `SpiralDBTableSource.where`
+takes this form; `filter` refuses it. Conditions
+joined by `|` are not taken (a follow-up may add them).
+
 Use `filter` for float ranges. Orcapod evaluates `filter` after the read, treating `0.0` and
 `-0.0` as equal and all NaNs as one value ordered after every number. `where` pushes the
 condition into SpiralDB, whose IEEE 754 total order puts `-0.0` below `0.0`. For example,
