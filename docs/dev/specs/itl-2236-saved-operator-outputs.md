@@ -287,13 +287,13 @@ fail on its missing columns anyway (`require_stored_stream_column_names`).
 New columns (every read into a stream drops them, like `_STORED_ONLY_COLUMNS`; which of them
 enter the row key is stated after the table):
 
-| Column | Type | Row-local | Whole-set | Matched / reuse off |
+| Column | Type | Row-local | Whole-set | Matched |
 |---|---|---|---|---|
 | `__reuse_key` | `large_binary`, nullable | the input row's instance id (labelled), or `operator_input_row_v1` for a multi-input operator | the run's `operator_input_v1` digest | null |
 | `__reuse_position` | `int64`, nullable | position of this output row among the rows of its input row (`Explode` gives several) | position in the run's output | null |
 | `__reuse_count` | `int64`, nullable | how many output rows its input row gave | how many rows the run gave | null |
 
-The key columns are written whenever `save_outputs` is on and the operator's reuse kind is
+The reuse columns are written whenever `save_outputs` is on and the operator's reuse kind is
 not `"none"`, also when reuse is off, so a node can turn reuse on later over rows it saved.
 
 **The row key covers the reuse key.** One output row can be saved under several reuse keys:
@@ -304,34 +304,38 @@ input row whose dropped data value changed between runs (same system tags, anoth
 id). With ITL-2237's key alone, the second write would be skipped as a duplicate and the second
 digest (or instance id) would never have a complete set of rows: a miss on every later run.
 So when the reuse columns are written, `_record_hash` is the hash of the whole output row with
-`__node_content_hash`, `__node_hash`, `__reuse_key` and `__reuse_position` (one recipe, in the
-operator node beside today's; `__reuse_count` is not in it, since key and position fix it).
-When they are null (a `"none"` operator, or saving off) the recipe is ITL-2237's unchanged.
+`__node_content_hash`, `__node_hash`, `__reuse_key`, `__reuse_position` and `__reuse_count`
+(one recipe, in the operator node beside today's). Each row carries the count of the full
+output set it came from, including when the writer stores that set in batches.
+For saved rows from a `"none"` operator, the reuse columns are null and the recipe is
+ITL-2237's unchanged.
 
-- Each (reuse key, position) is then its own stored row, and every key keeps its complete
-  association: a row shared by two whole-input digests is stored twice, once per digest, with
-  identical user columns. Runs over disjoint row sets share no output row and are unaffected.
+- Each reuse key keeps its complete row association: a row shared by two whole-input digests
+  is stored twice, once per digest, with identical user columns. Runs over disjoint row sets
+  share no output row and are unaffected.
 - **A colliding write** (a row whose `_record_hash` the table already holds) is skipped, as
-  today: the key now covers the reuse key and position, so a collision is the same row saved
-  for the same key and position again, never a second key's row.
+  today. A collision is the same output row saved for the same reuse key, position and count.
+  If concurrent writers save `[A, B]` and `[A]` for the same key, both copies of `A` are kept
+  because they carry different counts. The same holds for sequential writes in either order.
 - **The stored view** (`as_source()`, publishing) may therefore hold one output row several
-  times, once per key. It already serves the most recent readable row per lineage
-  (`DerivedSource`'s rule); the copies are identical in every column it serves, so which one
-  it picks changes nothing. Two copies with one recording time cannot come from one node (one
-  run writes each output row under one key, since its rows' system tags are unique); a table
-  holding them was written by hand, and the existing tie rule refuses it.
+  times with different reuse bookkeeping. It serves the most recent readable row per lineage
+  (`DerivedSource`'s rule). The copies are identical in every column it serves. The existing
+  tie rule still applies if copies share a recording time.
 
-- **A hit** is a key whose stored rows (current data context only, this node's node hash and
-  node content hash, as ITL-2237's stored views select) number exactly `__reuse_count`, with positions `0 .. count-1`. A partial write
-  (a failure between batches) is a miss and recomputes; it is never served.
+- **A reuse read** checks all rows for the key within the current data context, node hash and
+  node content hash, as ITL-2237's stored views select. It refuses the key, naming it in an
+  error like `CachedSourceChangedRowError`, if the rows lack a shared positive count or any
+  row has a duplicate, null or out-of-range position (`0 .. count-1` is valid). This check
+  happens before looking for a complete set, so conflicting writers' rows are never served
+  by picking one set.
+  A hit requires one agreed count and exactly one row at each position. If rows are missing
+  without a conflict (a failure between batches, for example), the read misses and recomputes.
 - **An input row with no output** (filtered out, `Explode` of an empty list) stores no row,
-  so it is a miss and recomputes every run. That is correct and cheap. (Q5: a separate
-  input ledger table, `oin_v1`, would record zero-output inputs; recommendation: not now.)
+  so it is a miss and recomputes every run. Conflict detection covers nonempty saved sets.
+  (Q5: a separate input ledger table, `oin_v1`, would record zero-output inputs;
+  recommendation: not now.)
 - **Order**: a run that mixes hits and misses emits rows in input order, each input row's
   rows by `__reuse_position`, exactly the order a full computation gives.
-- Two saved row sets for one key (two writers, or a table written by hand) with different
-  content: refused on read, naming the key, like `CachedSourceChangedRowError`; never a
-  tie-break.
 
 ## 6. Restrictions (ITL-1219)
 
@@ -568,12 +572,14 @@ batches), several operator kinds.
 - Matched: `reuse_saved_outputs=True` on `Join`, `SemiJoin`, `MergeJoin`, `Rejoin`,
   `PolarsFilter` and a user operator is refused at the setter; `A join B` saved, then
   `Asub join Bsub` computes and gives correct rows.
-- Two stored row sets for one key with different content are refused on read.
+- Two stored row sets for one key with different content and the same count are refused on
+  read. With `[A, B]` and `[A]` under one reuse key, both copies of `A` survive and reuse
+  refuses the key. Check both sequential write orders and concurrent writers.
 - One output row under two keys: `GroupBy` saved over A, then over A plus B (group A's row is
   identical in both), then each input again: both reruns reuse, and the table holds group A's
   row once per digest; likewise a `SelectDataColumns` input row whose dropped value changed
-  between runs. A repeated write of the same row, key and position is skipped. The stored
-  view gives group A's row once.
+  between runs. A repeated write of the same row, key, position and count is skipped. The
+  stored view gives group A's row once.
 - `odb_v3` and `odb_v4` tables under the node's name are reported by stale accounting, never
   read; rows of
   another data context are never reused.
