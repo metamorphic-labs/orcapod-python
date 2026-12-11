@@ -3071,7 +3071,7 @@ def test_point_ranges_require_each_preceding_key_equality(project):
 
     gap = source.where(member, group="a")
     assert gap.as_table()["payload"].to_pylist() == [10, 20, 30]
-    assert fake_spiral_sdk.scan_log[-1].key_ranges is None
+    assert _point_keys(fake_spiral_sdk.scan_log[-1]) == [("a",)]
 
 
 def test_date64_prefix_point_uses_physical_key_order(project):
