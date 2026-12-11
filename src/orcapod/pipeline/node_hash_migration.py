@@ -144,9 +144,7 @@ class NodeMigration:
         status: ``"migrated"`` (written and checked), ``"dry run"``,
             ``"skipped"`` (see ``skipped``), ``"failed"`` (see ``failure``) or
             ``"not attempted"`` (an earlier node failed).
-        node_hash: The node hash written on the node's rows, as text; ``None``
-            where it is undefined (a custom operator, or a step after one): the rows
-            then carry a null node hash, as a run of this version writes them.
+        node_hash: The node hash written on the node's rows, as text, if resolved.
         old_table: The table at the earlier layout, from the root of the
             database; ``None`` for a node skipped before it was looked for.
         new_table: The table at the current layout, from the root of the database.
@@ -224,10 +222,7 @@ class NodeHashMigrationReport:
                 lines.append(f"  failed: {node.failure}")
             lines.append(f"  from {'/'.join(node.old_table or ())}")
             lines.append(f"  to   {'/'.join(node.new_table or ())}")
-            lines.append(
-                "  node hash: "
-                + (node.node_hash or "null (undefined: after a custom operator)")
-            )
+            lines.append(f"  node hash: {node.node_hash}")
             lines.append(
                 f"  rows {verb}: {node.rows_migrated}; already present: "
                 f"{node.rows_already_present}"
@@ -273,7 +268,7 @@ class _Plan:
     label: str
     kind: Literal["function", "operator"]
     database: Any
-    node_hash: ContentHash | None
+    node_hash: ContentHash
     content_hash: ContentHash
     data_context_key: str
     hasher: ArrowHasherProtocol
@@ -298,9 +293,9 @@ class _Plan:
     failure: str | None = None
 
     @property
-    def node_hash_value(self) -> bytes | None:
-        """The stored ``__node_hash`` value, or ``None`` where it is undefined."""
-        return None if self.node_hash is None else self.node_hash.to_prefixed_digest()
+    def node_hash_value(self) -> bytes:
+        """The stored ``__node_hash`` value."""
+        return self.node_hash.to_prefixed_digest()
 
 
 def migrate_node_hash_layout(
@@ -315,9 +310,7 @@ def migrate_node_hash_layout(
     Best effort: see the module's docstring for what is guaranteed and what is
     not. Each saved job is loaded in full (a job given twice is migrated once). A
     node's node hash comes from the saved structure and slot names, so a node whose
-    function cannot be imported is migrated too; a node whose node hash is
-    undefined (a custom operator, or a step after one) is migrated with a null node
-    hash, as a run of this version writes its rows. For each function and operator
+    function cannot be imported is migrated too. For each function and operator
     node, the earlier table at the node's path is found by listing the database
     under the node's name, and its rows that hold the node's saved run content hash
     and the job's data context, follow the earlier key recipe and can be traced to
@@ -342,8 +335,7 @@ def migrate_node_hash_layout(
 
     Raises:
         NodeHashMigrationError: Before anything is written: a job holds an
-            operator that is not registered (``register_operator``), or a
-            database cannot list its tables.
+            custom or unknown operator, or a database cannot list its tables.
         UnsupportedMigrationDatabaseError: A job's pipeline database is neither a
             Delta Lake nor a writable SpiralDB database; raised before anything is
             written.
@@ -367,7 +359,7 @@ def migrate_node_hash_layout(
         # Before a load, which attaches it to every node and can refuse it there.
         require_supported_database(database)
     for path in paths:
-        _require_registered_operators(path)
+        _require_builtin_operators(path)
 
     plans: list[_Plan] = []
     entries: list[NodeMigration | _Plan] = []
@@ -432,7 +424,7 @@ def _report_entry(
         label=entry.label,
         kind=entry.kind,
         status=entry.status,
-        node_hash=None if entry.node_hash is None else entry.node_hash.to_string(),
+        node_hash=entry.node_hash.to_string(),
         old_table=tuple(entry.database.base_path) + entry.old_path,
         new_table=tuple(entry.database.base_path) + entry.new_path,
         rows_migrated=entry.written,
@@ -444,8 +436,9 @@ def _report_entry(
     )
 
 
-def _require_registered_operators(path: str | Path) -> None:
-    """Refuse a saved job holding an operator this process cannot rebuild."""
+def _require_builtin_operators(path: str | Path) -> None:
+    """Refuse a saved operator outside the current writer's supported set."""
+    from orcapod.core.operators import BUILTIN_OPERATOR_TYPES
     from orcapod.pipeline import serialization
 
     serialization._ensure_registries()  # pyright: ignore[reportPrivateUsage]  # the registries the load resolves operators from
@@ -456,13 +449,21 @@ def _require_registered_operators(path: str | Path) -> None:
             continue
         config = descriptor.get("operator_config") or {}
         class_name = config.get("class_name")
-        if class_name not in serialization.OPERATOR_REGISTRY:
+        module = config.get("module_path")
+        operator_type = (
+            serialization.OPERATOR_REGISTRY.get(class_name)
+            if isinstance(class_name, str)
+            else None
+        )
+        if (
+            operator_type is None
+            or operator_type not in BUILTIN_OPERATOR_TYPES
+            or module != operator_type.__module__
+        ):
             raise NodeHashMigrationError(
                 f"{path}: node {descriptor.get('label')!r} uses the operator "
-                f"{class_name!r} (module {config.get('module_path')!r}), which is not "
-                "registered in this process. Import it and call "
-                f"orcapod.pipeline.serialization.register_operator({class_name!r}, "
-                "<class>) before migrating; nothing was written."
+                f"{class_name!r} (module {module!r}). Only built-in operators are "
+                "supported by the current layout. Nothing was written."
             )
 
 
@@ -491,8 +492,6 @@ def _plan_job(path: str, job: PipelineJob) -> Iterable[NodeMigration | _Plan]:
             yield NodeMigration(path, label, kind, "skipped", skipped=NODE_NO_DATABASE)
             continue
         require_supported_database(database)
-        node_hash = node._stored_view_node_hash()  # pyright: ignore[reportPrivateUsage]  # the node hash a run writes on its rows
-        node_hash_text = None if node_hash is None else node_hash.to_string()
         content_hash = node._stored_run_content_hash  # pyright: ignore[reportPrivateUsage]  # the saved run's content hash, which its rows hold
         if content_hash is None:
             yield NodeMigration(
@@ -500,10 +499,10 @@ def _plan_job(path: str, job: PipelineJob) -> Iterable[NodeMigration | _Plan]:
                 label,
                 kind,
                 "skipped",
-                node_hash=node_hash_text,
                 skipped=NODE_NO_RUN,
             )
             continue
+        node_hash = node._stored_view_node_hash()  # pyright: ignore[reportPrivateUsage]  # the node hash a run writes on its rows
         # The table the saved run wrote: with table_scope="content_hash" its path
         # holds the run's content hash, which a source rebuilt on load with another
         # identity no longer gives (review of PR 764).
@@ -524,7 +523,7 @@ def _plan_job(path: str, job: PipelineJob) -> Iterable[NodeMigration | _Plan]:
                 label,
                 kind,
                 "skipped",
-                node_hash=node_hash_text,
+                node_hash=node_hash.to_string(),
                 old_table=tuple(database.base_path) + old_path,
                 new_table=tuple(database.base_path) + new_path,
                 other_tables=tuple(
@@ -777,7 +776,7 @@ _OPERATOR_BOOKKEEPING = (
 )
 
 
-def _operator_preimage(rows: pa.Table, node_hash: bytes | None) -> pa.Table:
+def _operator_preimage(rows: pa.Table, node_hash: bytes) -> pa.Table:
     """The rows' key preimage with ``node_hash``, from their own stored columns."""
     content = rows[constants.NODE_CONTENT_HASH_COL].to_pylist()
     operator_rows = rows.drop(
@@ -850,7 +849,9 @@ def _earlier_keys_of_current_rows(plan: _Plan, rows: pa.Table) -> list[bytes | N
         return list(
             _keys_of(
                 plan.hasher,
-                _operator_preimage(rows, None).drop([constants.NODE_HASH_COL]),
+                _operator_preimage(rows, plan.node_hash_value).drop(
+                    [constants.NODE_HASH_COL]
+                ),
             )
         )
     keys: list[bytes | None] = []
@@ -1109,7 +1110,7 @@ def _pipeline_record_ids(plan: _Plan, rows: pa.Table) -> list[bytes | None]:
             isinstance(content, bytes)
             and isinstance(instance, bytes)
             and isinstance(result, bytes)
-            and (node_hash is None or isinstance(node_hash, bytes))
+            and isinstance(node_hash, bytes)
         ):
             ids.append(None)
             continue
@@ -1119,9 +1120,7 @@ def _pipeline_record_ids(plan: _Plan, rows: pa.Table) -> list[bytes | None]:
                 ContentHash.from_prefixed_digest(content),
                 ContentHash.from_prefixed_digest(instance),
                 uuid.UUID(bytes=result),
-                node_hash=None
-                if node_hash is None
-                else ContentHash.from_prefixed_digest(node_hash),
+                node_hash=ContentHash.from_prefixed_digest(node_hash),
             ).to_prefixed_digest()
         )
     return ids

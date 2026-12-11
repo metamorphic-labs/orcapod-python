@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
+import threading
 from collections.abc import Mapping, Set
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -32,7 +34,10 @@ from orcapod.hashing.labelled_hash import canonical_json
 from orcapod.core.nodes.source_node import SourceNodeBase
 from orcapod.pipeline.graph import saved_slot_name
 from orcapod.pipeline.job import PipelineJob
-from orcapod.pipeline.serialization import saved_source_identifiers
+from orcapod.pipeline.serialization import (
+    config_without_run_restrictions,
+    saved_source_identifiers,
+)
 from orcapod.pipeline.source_only_job import SourceOnlyPipelineJob
 from orcapod.protocols.database_protocols import PublisherIdentityProtocol
 from orcapod.system_constants import PIPELINE_REPOSITORY_SCHEMA_VERSION, constants
@@ -79,6 +84,25 @@ _PUBLICATION_SCHEMA = pa.schema(
         pa.field(_SAVED_JOB, pa.large_string(), nullable=False),
     ]
 )
+
+# One publication write (stage, flush and readback) at a time in this process, so
+# publishers on several threads never open two write scopes of one SpiralDB dataset
+# at once (ITL-2257). Reentrant: a publish may be called from inside another's write.
+_publication_write_lock = threading.RLock()
+
+
+def _new_publication_lock_in_child() -> None:
+    """In a forked child: leave the parent's publication lock.
+
+    A thread of the parent may hold it at the fork; that thread does not exist in the
+    child, which would wait for it for ever on its first publication.
+    """
+    global _publication_write_lock
+    _publication_write_lock = threading.RLock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_new_publication_lock_in_child)
 
 PIPELINE_IDENTITY_HASH_LABEL = "pipeline_identity_v1"
 PIPELINE_DOCUMENT_HASH_LABEL = "pipeline_document_v1"
@@ -211,6 +235,29 @@ def _publication_hash(job: PipelineJob) -> ContentHash:
     )
 
 
+def _without_run_restrictions(
+    saved_text: str, document: dict[str, Any]
+) -> tuple[str, dict[str, Any]]:
+    """Take the run restrictions out of a saved job's source bindings (ITL-2255).
+
+    Returns the saved text and document unchanged when no binding holds one, so
+    an unrestricted job publishes exactly the text ``PipelineJob.save`` writes.
+    """
+    sources = document["bindings"]["sources"]
+    stripped = {
+        name: config_without_run_restrictions(config)
+        for name, config in sources.items()
+    }
+    if stripped == sources:
+        return saved_text, document
+    document = {
+        **document,
+        "bindings": {**document["bindings"], "sources": stripped},
+    }
+    # The same encoding as ``PipelineJob._saved_text``.
+    return json.dumps(document, indent=2), document
+
+
 def _document_hash(saved_text: str) -> ContentHash:
     """Hash the saved document in the form publications are compared in.
 
@@ -313,7 +360,17 @@ def _publication_from_row(
 
 
 # What decoding a stored publication row (its saved job included) can raise.
-_DECODE_ERRORS = (ValueError, KeyError, TypeError, AttributeError)
+_DECODE_ERRORS = (ValueError, KeyError, TypeError, AttributeError, OverflowError)
+
+
+def _decoded_publication(
+    name: tuple[str, ...], version: int, row: pa.Table
+) -> PipelinePublication:
+    """Decode one stored publication row, naming the publication when it cannot."""
+    try:
+        return _publication_from_row(row.to_pylist()[0])
+    except _DECODE_ERRORS as exc:
+        raise _unreadable_publication(name, version) from exc
 
 
 def _unreadable_publication(name: tuple[str, ...], version: object) -> RuntimeError:
@@ -327,9 +384,17 @@ def _unreadable_publication(name: tuple[str, ...], version: object) -> RuntimeEr
 class PipelineRepository:
     """Store saved jobs in a database, with a version history for each name.
 
-    Publish to a given name from one writer at a time. The repository database
-    holds job definitions and publication metadata. A loaded job's saved
-    bindings and database overrides determine where its node results live.
+    Each concurrent publisher opens its own repository on the shared store
+    (ITL-2257). A publisher that loses the race for a version gets the matching
+    stored publication or ``PipelinePublicationConflictError``. Within one process,
+    publication writes and their readbacks are serialized. Delta Lake, SQLite and
+    PostgreSQL support concurrent publishing across processes. For SpiralDB, every
+    publisher's connector must use a shared ``WriteLock`` for that guarantee.
+    Without one, publishers in separate processes can lose a version with no error.
+
+    The repository database holds job definitions and publication metadata. A
+    loaded job's saved bindings and database overrides determine where its node
+    results live.
     """
 
     def __init__(self, database: ArrowDatabaseProtocol) -> None:
@@ -379,7 +444,7 @@ class PipelineRepository:
         self,
         name: tuple[str, ...] | None = None,
         *,
-        include_saved_job: bool = False,
+        columns: tuple[str, ...] = _METADATA_COLUMNS,
     ) -> list[dict[str, object]]:
         """Read publication metadata in the current data context."""
         self._report_old_layouts()
@@ -390,9 +455,7 @@ class PipelineRepository:
         rows = self._database.get_records_with_column_value(
             _TABLE_PATH,
             filters,
-            columns=(*_METADATA_COLUMNS, _SAVED_JOB)
-            if include_saved_job
-            else _METADATA_COLUMNS,
+            columns=columns,
             committed_only=True,
         )
         if rows is None:
@@ -405,13 +468,23 @@ class PipelineRepository:
         name: str | tuple[str, ...] | None = None,
         author: str | None = None,
         description: str | None = None,
+        *,
+        keep_restrictions: bool = False,
     ) -> PipelinePublication:
         """Publish a saved snapshot and return its publication.
+
+        A restriction (``SpiralDBTableSource.where``, ``limit=``, or
+        ``PollingSource.where``) only chooses which rows a run reads and is part
+        of no identity, so by default the publication saves each source without
+        it: runs of one pipeline over different subsets publish one version, and
+        the loaded job reads the unrestricted sources. A restriction that defines
+        its source (``restriction_defines_source=True``) is always kept.
 
         A saved document identical to the latest publication's returns that
         publication and preserves its version, timestamp, author and
         description. The job hash is the job's identity alone, so a new version
         can share it with an earlier one when only the saved document differs.
+        The returned record becomes ``job.publication``.
 
         Args:
             job: The compiled job to publish.
@@ -419,6 +492,11 @@ class PipelineRepository:
             author: Publication author. Defaults to the authenticated identity
                 when available, or `None`.
             description: Optional free text for the new publication.
+            keep_restrictions: Keyword-only. ``True`` publishes the sources with
+                the restrictions they read under, as ``PipelineJob.save`` writes
+                them; a version of its own when they differ from the latest
+                publication's. Default ``False``: every restriction but a
+                defining one is left out.
 
         Raises:
             PipelinePublicationConflictError: If another writer stored a
@@ -427,16 +505,40 @@ class PipelineRepository:
                 response that suggests missing write access.
             ValueError: If the name is empty, the database discards records,
                 or the job cannot be saved.
-            RuntimeError: If a bind that changes the job's databases, or a
-                compile, was interrupted and the job has not recovered (as
-                ``job.run`` refuses; ITL-2208); nothing is written then.
+            RuntimeError: If an operation that changes the job was interrupted
+                (as ``job.run`` refuses; ITL-2208, ITL-2210); nothing is written
+                then.
         """
-        job._refuse_interrupted_install("publish")  # pyright: ignore[reportPrivateUsage]  # a marked job's graph may be partial (ITL-2208)
+        publication = self._publish(
+            job, name, author, description, keep_restrictions=keep_restrictions
+        )
+        # The job records what it was last published as (ITL-2260). Kept in this
+        # one place so that the publish-side record can be dropped on its own.
+        job._publication = publication  # pyright: ignore[reportPrivateUsage]  # the record of this publish
+        return publication
+
+    def _publish(
+        self,
+        job: PipelineJob,
+        name: str | tuple[str, ...] | None,
+        author: str | None,
+        description: str | None,
+        *,
+        keep_restrictions: bool,
+    ) -> PipelinePublication:
+        """Publish a saved snapshot and return its publication (see ``publish``)."""
+        job._refuse_if_interrupted("publish")  # pyright: ignore[reportPrivateUsage]  # a marked job may be partly changed (ITL-2208, ITL-2210)
         name = _name_tuple(job.name if name is None else name)
         if not self._database.stores_records:
             raise ValueError("Publishing requires a database that stores records.")
+        if keep_restrictions is not False and keep_restrictions is not True:
+            raise TypeError(
+                f"keep_restrictions must be True or False, got {keep_restrictions!r}"
+            )
         saved_text = job._saved_text()
         document = json.loads(saved_text)
+        if not keep_restrictions:
+            saved_text, document = _without_run_restrictions(saved_text, document)
         job_hash = _publication_hash(job).to_string()
         document_hash = _document_hash(saved_text).to_string()
         latest = self._latest(name, for_publish=True)
@@ -493,6 +595,13 @@ class PipelineRepository:
         self, publication: PipelinePublication, saved_text: str
     ) -> PipelinePublication:
         """Stage one candidate and resolve its outcome from committed storage."""
+        with _publication_write_lock:
+            return self._write_publication_now(publication, saved_text)
+
+    def _write_publication_now(
+        self, publication: PipelinePublication, saved_text: str
+    ) -> PipelinePublication:
+        """Write one candidate while holding the process's publication lock."""
         record_id = self._record_id(publication.name, publication.version)
         document_hash = _document_hash(saved_text).to_string()
         retry_key = (publication.name, publication.job_hash, document_hash)
@@ -661,7 +770,7 @@ class PipelineRepository:
         """Return publications for the name, sorted by version, or an empty list."""
         name = _name_tuple(name)
         publications: list[PipelinePublication] = []
-        for row in self._publications(name, include_saved_job=True):
+        for row in self._publications(name, columns=(*_METADATA_COLUMNS, _SAVED_JOB)):
             try:
                 publications.append(_publication_from_row(row))
             except _DECODE_ERRORS as exc:
@@ -741,16 +850,18 @@ class PipelineRepository:
 
         Returns:
             A `PipelineJob` by default, or a `SourceOnlyPipelineJob` when
-            `read_only=True`.
+            `read_only=True`. Its ``publication`` is the loaded publication's
+            record, or ``None`` (with a logged warning) when that record cannot
+            be read: the job itself still loads.
 
         Raises:
             KeyError: If the name or requested version has no publication.
             ValueError: If the name or version is invalid, or the job cannot be loaded.
         """
-        name, ver, saved_text = self._saved_publication(name, ver)
+        name, ver, row = self._publication_row(name, ver)
         try:
-            return PipelineJob._load_saved_job(
-                StringIO(saved_text),
+            job = PipelineJob._load_saved_job(
+                StringIO(cast(str, row[_SAVED_JOB][0].as_py())),
                 database=database,
                 result_database=result_database,
                 read_only=read_only,
@@ -759,17 +870,64 @@ class PipelineRepository:
         except ValueError as exc:
             exc.add_note(f"Loading pipeline {name!r} at version {ver}.")
             raise
+        # The saved job alone decides whether the job loads: a publication record
+        # that cannot be decoded leaves ``publication`` unset, never refuses an
+        # otherwise readable job (CodeRabbit on PR 766).
+        try:
+            publication = _decoded_publication(name, ver, row)
+        except RuntimeError:
+            logger.warning(
+                "Pipeline %r at version %s is loaded without its publication "
+                "record, which cannot be read.",
+                name,
+                ver,
+                exc_info=True,
+            )
+            return job
+        if isinstance(job, SourceOnlyPipelineJob):
+            return replace(job, publication=publication)
+        job._publication = publication  # pyright: ignore[reportPrivateUsage]  # the record of this load (ITL-2260)
+        return job
+
+    def publication(
+        self, name: str | tuple[str, ...], ver: int | None = None
+    ) -> PipelinePublication:
+        """Return the record of one publication.
+
+        Args:
+            name: Pipeline name as a string or tuple of name components.
+            ver: Publication to describe. Defaults to the latest version.
+
+        Returns:
+            The publication's record, as `list_versions` lists it.
+
+        Raises:
+            KeyError: If the name or requested version has no publication.
+            ValueError: If the name or version is invalid.
+            RuntimeError: If the stored publication cannot be read.
+        """
+        name, ver, row = self._publication_row(name, ver)
+        return _decoded_publication(name, ver, row)
 
     def _saved_publication(
         self, name: str | tuple[str, ...], ver: int | None
     ) -> tuple[tuple[str, ...], int, str]:
         """Return the name, version, and saved job text of a publication."""
+        name, ver, row = self._publication_row(name, ver)
+        return name, ver, cast(str, row[_SAVED_JOB][0].as_py())
+
+    def _publication_row(
+        self, name: str | tuple[str, ...], ver: int | None
+    ) -> tuple[tuple[str, ...], int, pa.Table]:
+        """Return the name, version, and stored Arrow row of a publication."""
         name = _name_tuple(name)
         if ver is None:
-            latest = self._latest(name)
-            if latest is None:
+            # Decode only the selected record's metadata. An older record's
+            # unreadable metadata does not prevent choosing the latest version.
+            versions = self._publications(name, columns=(_VERSION,))
+            if not versions:
                 raise KeyError(f"Pipeline {name!r} has no publications.")
-            ver = cast(int, latest[_VERSION])
+            ver = max(cast(int, row[_VERSION]) for row in versions)
         elif not isinstance(ver, int) or isinstance(ver, bool) or ver < 1:
             raise ValueError("A publication version must be a positive integer.")
         else:
@@ -778,4 +936,4 @@ class PipelineRepository:
         rows = self._publication_rows(name, ver)
         if rows is None or not rows.num_rows:
             raise KeyError(f"Pipeline {name!r} has no publication at version {ver}.")
-        return name, ver, cast(str, rows[_SAVED_JOB][0].as_py())
+        return name, ver, rows.slice(0, 1)

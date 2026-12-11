@@ -21,6 +21,7 @@ from collections.abc import (
     AsyncIterator,
     Callable,
     Collection,
+    Generator,
     Iterator,
     Mapping,
     Sequence,
@@ -35,6 +36,10 @@ import pyarrow as pa
 from orcapod import contexts
 from orcapod.semantic_types.narrow_float_keys import (
     require_python_schema_without_narrow_float_keys,
+)
+from orcapod.core.nodes.marked_job_refusal import (
+    RefusesWhenJobMarked,
+    clean_up_after_refusal,
 )
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
 from orcapod.config import OrcapodConfig
@@ -86,6 +91,7 @@ from orcapod.protocols.core_protocols import DataProtocol, TagProtocol
 from orcapod.types import ColumnConfig, ContentHash, Schema
 from orcapod.utils import arrow_utils
 from orcapod.utils.arrow_utils import system_tag_column_names
+from orcapod.utils.marked_job_guard import JobMark, MarkableJobProtocol
 from orcapod.utils.schema_utils import (
     arrow_schema_identity,
     compute_schema_hash,
@@ -815,7 +821,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         """Use the declared slot name and follow the binding to a concrete source."""
         if not walk.include_sources:
             return self.name, None
-        return self._binding_identity_leaf(walk, self._bound_stream())
+        return self._binding_identity_leaf(walk, self._inspected_binding())
 
     def _binding_identity_leaf(
         self, walk: IdentityWalkProtocol, bound: StreamProtocol | None
@@ -834,9 +840,17 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         """The concrete stream bound to this slot; a declaration has none."""
         return None
 
+    def _inspected_binding(self) -> "StreamProtocol | None":
+        """The bound stream as an inspection member reads it; a declaration has none.
+
+        Unlike ``_bound_stream`` it refuses nothing on a marked job: it reads the
+        binding, a declared fact, and calls no public member (ITL-2210).
+        """
+        return None
+
     def _schema_binding(self) -> _SourceBinding:
         """Return the binding used for schema and Python identity reads."""
-        return self._bound_stream(), None
+        return self._inspected_binding(), None
 
     def content_hash(self, hasher=None) -> ContentHash:
         """Return the identity of the declared schema with the slot's live binding."""
@@ -990,6 +1004,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         Returns:
             An ``Explanation``; for a slot with no source bound, that it has none.
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.core.streams.explain import explain
 
         return explain(self)
@@ -1014,6 +1029,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
 
     @upstreams.setter
     def upstreams(self, value: "tuple[StreamProtocol, ...]") -> None:
+        self._refuse_if_job_marked("change a node of")
         if len(value) != 0:
             raise ValueError("SourceNode upstreams must be empty")
 
@@ -1103,6 +1119,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
                 the declared one does not accept, or the source's system-tag columns
                 are not exactly one source-id and one record-id column.
         """
+        self._refuse_if_job_marked("read a node of")
         _ = self._fit(source)
 
     def _fit(self, source: "StreamProtocol") -> tuple[Schema, Schema, frozenset[str]]:
@@ -1397,6 +1414,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         Returns:
             The input channel.
         """
+        self._refuse_if_job_marked("read a node of")
         return InputChannel(self, _ExecuteOutputFeed(self))
 
     async def async_iter_data(self):
@@ -1478,6 +1496,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         Raises:
             UnboundSourceError: When no concrete data is available.
         """
+        self._refuse_if_job_marked("run")
         from orcapod.core.output_bindings import capture_output_bindings
 
         bindings = capture_output_bindings(self)
@@ -1572,12 +1591,25 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         """
         return None
 
+    def restricted_batches(
+        self, columns: Sequence[str], rows: Collection[tuple[object, ...]]
+    ) -> tuple[Iterator[StreamProtocol], WholeRead] | None:
+        """This node's rows restricted to the key tuples ``rows`` of ``columns``, in
+        batches, and its whole read (ITL-2256), or ``None``: read whole.
+
+        ``None`` here: a node that carries no data of its own is read whole. A bound
+        job node whose source restricts itself reads only those rows.
+        """
+        return None
+
     async def async_execute(
         self,
         output: "WritableChannel[tuple[TagProtocol, DataProtocol]]",
         *,
         observer: ExecutionObserverProtocol | None = None,
         read_columns: Collection[str] | None = None,
+        key_restriction: tuple[Sequence[str], Collection[tuple[object, ...]]]
+        | None = None,
     ) -> StreamProtocol | None:
         """Push all (tag, data) pairs to the output channel.
 
@@ -1593,6 +1625,11 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
                 without the unread data columns, which every successor drops. They
                 are read and sent batch by batch, off the event loop, as the whole
                 read's are (``async_iter_data``).
+            key_restriction: The key columns and the key tuples the node's one
+                successor, a join, can match (``pipeline.key_demand``, ITL-2256): a
+                source that can restrict its read sends only the rows whose key
+                columns hold one of the tuples, batch by batch, off the event loop.
+                Not given with ``read_columns``.
 
         Returns:
             The node's whole output when the rows sent are a narrowed read's (main's
@@ -1604,6 +1641,12 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         Raises:
             UnboundSourceError: When no concrete data is available.
         """
+        try:
+            self._refuse_if_job_marked("run")
+        except BaseException as error:
+            # The output is closed, so no reader waits on a refused run (ITL-2210).
+            await clean_up_after_refusal(error, lambda: output.close())
+            raise
         from orcapod.core.operators.static_output_pod import rows_on_read_of
         from orcapod.core.output_bindings import capture_output_bindings
 
@@ -1614,7 +1657,19 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
                 observer.on_node_start(node_label, node_hash)
             projected = None
             whole: StreamProtocol | None = None
-            if read_columns is not None:
+            if key_restriction is not None:
+                key_columns, key_rows = key_restriction
+                restricted = await asyncio.to_thread(
+                    self.restricted_batches, key_columns, key_rows
+                )
+                if restricted is not None:
+                    restricted_streams, restricted_whole = restricted
+                    bindings = capture_output_bindings(self)
+                    _ = await _send_batches(restricted_streams, output)
+                    # The node's output is its whole read, never the restricted rows
+                    # its successor received.
+                    whole = rows_on_read_of(self, restricted_whole, bindings=bindings)
+            elif read_columns is not None:
                 bindings = capture_output_bindings(self)
                 projected = await asyncio.to_thread(
                     self._projected_batches, read_columns, bindings
@@ -1629,7 +1684,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
                         whole = rows_on_read_of(
                             self, whole_read(sent), bindings=bindings
                         )
-            if projected is None:
+            if projected is None and whole is None:
                 async for tag, data in self.async_iter_data():
                     await output.send((tag, data))
             if observer is not None:
@@ -1662,6 +1717,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         Returns:
             The describing stream: this node, or its narrowed output.
         """
+        self._refuse_if_job_marked("read a node of")
         from orcapod.core.operators.static_output_pod import StaticOutputOperatorPod
 
         if read_columns is None:
@@ -1809,6 +1865,17 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         Raises:
             UnboundSourceError: When no concrete data is available.
         """
+        try:
+            self._refuse_if_job_marked("run")
+        except BaseException as error:
+            # The unsent snapshot streams close and the output fails, so no reader
+            # waits on a refused run (ITL-2210).
+            await clean_up_after_refusal(
+                error,
+                lambda: _close_unsent(snapshot_streams),
+                lambda failed=error: output.fail(failed),
+            )
+            raise
         from orcapod.core.operators.static_output_pod import (
             BatchStreams,
             rows_on_read,
@@ -2104,7 +2171,7 @@ def prospective_source_bindings(
         _prospective_bindings.reset(token)
 
 
-class SourceJobNode(ProvenanceMethods, SourceNodeBase):
+class SourceJobNode(RefusesWhenJobMarked, ProvenanceMethods, SourceNodeBase):
     """Execution-ready source node wrapping an optional concrete stream.
 
     Used inside ``PipelineJob._persistent_node_map``.  The ``_concrete``
@@ -2204,6 +2271,14 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         self._binding_generation = 0
         self._declared_form: _DeclaredForm | None = None
         self._binding_owner: weakref.ReferenceType[PipelineJob] | None = None
+        # The job and operation that released this slot, while that operation's
+        # mark may still stand (``_owning_job``, ITL-2210).
+        self._retired_from: (
+            tuple[weakref.ReferenceType[PipelineJob], JobMark, int] | None
+        ) = None
+        # The mark of the job that owns this slot, kept with it: the slot refuses
+        # while that mark stands, also once the job is gone (ITL-2210).
+        self._owner_mark: JobMark | None = None
         self._slot_display_position: int | None = None
         # A read-only view's unbound slot keeps what its saved job-backed binding
         # records, so its stored results save the same dependencies (ITL-2072).
@@ -2240,6 +2315,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             ValueError: If ``load_only`` and the bound stream computes or delivers
                 when read (``node_run.refuse_unloadable_inputs``).
         """
+        self._refuse_if_job_marked("run")
         from orcapod.pipeline.node_run import (
             check_sources,
             database_write_scope,
@@ -2251,9 +2327,10 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             require_live_source_bindings,
         )
 
+        # A job an interrupted operation marked refuses first (ITL-2210).
+        refuse_interrupted_job_install(self)
         require_live_source_bindings([self])
         require_consistent_sources([(f"node {self.label!r}", self)])
-        refuse_interrupted_job_install(self)
         # A cached source writes its cache when checked or read: its store's writer
         # scope is held for the run.
         with database_write_scope([self], load_only=load_only):
@@ -2287,9 +2364,11 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             InconsistentSourceError: If the replacement introduces conflicting sources.
             SourceSpecMismatchError: If *value* does not fit the declared schema or
                 depends on a bindable source slot or on this job's own node (ITL-1559).
-            RuntimeError: If an interrupted compile replaced this slot and no
-                compile has completed since to release it (ITL-2206).
+            RuntimeError: If an operation that changes the slot's job was
+                interrupted (ITL-2210), a compile that replaced this slot among them
+                (ITL-2206).
         """
+        self._refuse_if_job_marked("change a slot binding of")
         from orcapod.pipeline.source_consistency import (
             require_live_source_bindings,
         )
@@ -2310,17 +2389,74 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
     def _set_binding_owner(self, owner: PipelineJob | None) -> None:
         """Route changes to a job while this is one of its active slots."""
         self._binding_owner = weakref.ref(owner) if owner is not None else None
+        self._owner_mark = owner._mark if owner is not None else None  # pyright: ignore[reportPrivateUsage]  # the job's one mark
+        self._retired_from = None
+
+    def _owning_job(self) -> MarkableJobProtocol | None:
+        """What refuses this slot's uses: its job, the mark that retired it, or ``None``.
+
+        The job it belongs to; or, for a slot an operation of a job replaced, that
+        job while the mark of that operation stands, or the mark itself once the
+        job is gone, so the slot still refuses (ITL-2210).
+        """
+        owner = self._get_binding_owner()
+        if owner is not None:
+            return owner
+        if self._retired_from is not None:
+            job_ref, mark, episode = self._retired_from
+            if not mark.stands(episode):
+                return None
+            job = job_ref()
+            return job if job is not None else mark
+        if self._owner_mark is not None and self._owner_mark.stands():
+            return self._owner_mark  # the owning job is gone, marked
+        return None
+
+    def _retire_from(self, job: PipelineJob, mark: JobMark) -> None:
+        """Release this slot from ``job``, whose operation of ``mark`` replaced it.
+
+        The slot belongs to no job afterwards; it keeps the job's refusals while
+        that operation's mark stands, holding the mark, not the job (ITL-2210).
+
+        Args:
+            job: The job releasing the slot.
+            mark: The job's mark, while the replacing operation runs.
+        """
+        self._retired_from = (weakref.ref(job), mark, mark.episode)
+        self._binding_owner = None
+        self._owner_mark = None
 
     def _get_binding_owner(self) -> PipelineJob | None:
         """Return the job that owns this active slot, if any."""
         return self._binding_owner() if self._binding_owner is not None else None
 
     def _bound_stream(self) -> StreamProtocol | None:
-        """Resolve the live binding before reading it, even if its rows are cached."""
+        """Resolve the live binding before reading it, even if its rows are cached.
+
+        A slot of a job an interruption marked refuses before it says it is
+        unbound: binding it again is refused too (ITL-2210).
+        """
+        from orcapod.pipeline.source_consistency import (
+            refuse_use_of_interrupted_job,
+            require_live_source_bindings,
+        )
+
+        refuse_use_of_interrupted_job(self, "read a node of")
+        if self._bound_source is not None:
+            require_live_source_bindings((self,))
+        return self._bound_source
+
+    def _inspected_binding(self) -> StreamProtocol | None:
+        """Check the live binding as an inspection does and return it (ITL-2210).
+
+        The walk reads the declared structure of a marked job instead of refusing
+        it (``require_live_source_bindings(..., inspecting=True)``); every public
+        member reached otherwise refuses as anywhere.
+        """
         from orcapod.pipeline.source_consistency import require_live_source_bindings
 
         if self._bound_source is not None:
-            require_live_source_bindings((self,))
+            require_live_source_bindings((self,), inspecting=True)
         return self._bound_source
 
     def _schema_binding(self) -> _SourceBinding:
@@ -2328,7 +2464,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         bindings = _prospective_bindings.get()
         if bindings is not None and (binding := bindings.get(id(self))) is not None:
             return binding
-        return self._bound_stream(), self._declared_form
+        return self._inspected_binding(), self._declared_form
 
     def _bind(self, value: StreamProtocol | None) -> None:
         """Check and install a binding once its independence from slots is checked.
@@ -2386,7 +2522,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         source object and bind it, or clear the dependent nodes.
         """
         own = self._modified_time
-        source = self._bound_stream()
+        source = self._inspected_binding()
         if source is None:
             return own
         bound = source.last_modified
@@ -2532,6 +2668,11 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         track_binding_dependency(self)
         source, _ = self._schema_binding()
         if source is not None:
+            from orcapod.core.sources.cached_source import wraps_polling_source
+
+            if wraps_polling_source(source):
+                # Its identity calls user code: a marked job refuses (ITL-2210).
+                self._refuse_if_job_marked("read a node of")
             return source.identity_structure()
         return super().identity_structure()
 
@@ -2543,7 +2684,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         and an unbound slot answer with the slot's own keys: their description reports
         its types undeclared (``arrow_types_declared``).
         """
-        source = self._bound_stream()
+        source = self._inspected_binding()
         if source is None or self._declared_form is not None:
             return self.keys()
         table = typed_zero_row_input(source)
@@ -2725,6 +2866,155 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
 
         return streams, lambda num_rows: WholeRead(whole, None, keys, num_rows)
 
+    def _key_restricted_snapshot(
+        self, columns: Sequence[str], rows: Collection[tuple[object, ...]]
+    ) -> tuple[SourceProtocol, SourceProtocol, SourceProtocol, pa.Table] | None:
+        """The bound source, its snapshot, the snapshot restricted to ``rows`` of
+        ``columns`` and its zero-row table (ITL-2256), or ``None``: read whole.
+
+        Only where a projected read could be made (``_projection_snapshot``: the table
+        route, no declared form, the node's data context, a pinned version), and the
+        snapshot restricts itself (``SourceProtocol.restricted_to_keys``).
+        """
+        found = self._projection_snapshot()
+        if found is None:
+            return None
+        source, snapshot, zero_rows = found
+        restricted = snapshot.restricted_to_keys(columns, rows)
+        if restricted is None:
+            return None
+        return source, snapshot, restricted, zero_rows
+
+    def execute_restricted_to_keys(
+        self,
+        columns: Sequence[str],
+        rows: Collection[tuple[object, ...]],
+        *,
+        observer: ExecutionObserverProtocol | None = None,
+    ) -> tuple[StreamProtocol, StreamProtocol] | None:
+        """Read this node's source restricted to the key tuples ``rows`` (ITL-2256).
+
+        Asked by the sync orchestrator for a source node whose one successor is a join
+        (``pipeline.key_demand``), once the join's other input is complete: the join
+        gets only the rows whose ``columns`` hold one of ``rows``, the only rows it can
+        match. Those rows are this node's rows, unchanged, through the same F as the
+        whole read. The node's own output is still its whole read, made from the same
+        snapshot when its rows are first read (``whole_on_read``). An execution
+        detail: no hash, schema, record id or stored row depends on it.
+
+        Args:
+            columns: The key columns, in the order of each tuple's values.
+            rows: The key tuples.
+            observer: Optional execution observer.
+
+        Returns:
+            The stream for the join and the node's own output, or ``None`` (nothing
+            read, no observer event): the caller executes the node as before.
+        """
+        self._refuse_if_job_marked("run")
+        from orcapod.core.operators.static_output_pod import (
+            RowBuiltFormUnavailable,
+            StaticOutputOperatorPod,
+            at_edge,
+            rows_on_read,
+            whole_on_read,
+        )
+        from orcapod.core.output_bindings import capture_output_bindings
+        from orcapod.core.streams.arrow_table_stream import ArrowTableStream, WholeRead
+
+        found = self._key_restricted_snapshot(columns, rows)
+        if found is None:
+            return None
+        source, snapshot, restricted, zero_rows = found
+        bindings = capture_output_bindings(self)
+        node_label = self.label
+        node_hash = graph_hash(self).to_string()
+        if observer is not None:
+            observer.on_node_start(node_label, node_hash)
+        try:
+            table = restricted.as_table(columns=ZERO_ROW_INPUT_COLUMNS)
+            edge: StreamProtocol | None = None
+            if system_tags_as_rows_give(table):
+                try:
+                    edge = StaticOutputOperatorPod._output_stream(  # pyright: ignore[reportPrivateUsage]  # F and the identity, as the whole read
+                        table,
+                        keys_of_rows(table, source.keys()),
+                        self,
+                        bindings=bindings,
+                    )
+                except RowBuiltFormUnavailable:
+                    edge = None
+            if edge is None:
+                # The rows decide, as the whole read's do (``_whole_output_of``).
+                edge = at_edge(
+                    rows_on_read(list(restricted.iter_data()), self, bindings=bindings)
+                )
+        finally:
+            _close_copy(restricted)
+
+        def whole() -> ArrowTableStream:
+            # The whole read, of the snapshot the restricted rows were read from.
+            stream = at_edge(self._whole_output_of(snapshot, bindings))
+            assert isinstance(stream, ArrowTableStream)
+            return stream
+
+        own = whole_on_read(
+            self,
+            WholeRead(whole, None, keys_of_rows(zero_rows, source.keys()), None),
+            bindings=bindings,
+        )
+        if observer is not None:
+            observer.on_node_end(node_label, node_hash)
+        return edge, own
+
+    def restricted_batches(
+        self, columns: Sequence[str], rows: Collection[tuple[object, ...]]
+    ) -> tuple[Iterator[StreamProtocol], WholeRead] | None:
+        """This node's source restricted to the key tuples ``rows``, in batches, and
+        the node's whole read (ITL-2256); ``None``: read whole.
+
+        The async route's form of ``execute_restricted_to_keys``: the restricted
+        snapshot's batch streams, read as they are asked for, and the node's whole
+        read (``WholeRead``) of the same snapshot, made when its rows are first read.
+        The restricted copy is closed when the streams end or are closed.
+
+        Args:
+            columns: The key columns, in the order of each tuple's values.
+            rows: The key tuples.
+        """
+        self._refuse_if_job_marked("read a node of")
+        from orcapod.core.operators.static_output_pod import at_edge
+        from orcapod.core.output_bindings import capture_output_bindings
+        from orcapod.core.streams.arrow_table_stream import ArrowTableStream, WholeRead
+
+        found = self._key_restricted_snapshot(columns, rows)
+        if found is None:
+            return None
+        source, snapshot, restricted, zero_rows = found
+        streams = restricted.snapshot_batch_streams()
+        if streams is None:
+            _close_copy(restricted)
+            return None
+        bindings = capture_output_bindings(self)
+
+        def whole() -> ArrowTableStream:
+            stream = at_edge(self._whole_output_of(snapshot, bindings))
+            assert isinstance(stream, ArrowTableStream)
+            return stream
+
+        def closing() -> Generator[StreamProtocol, None, None]:
+            try:
+                yield from streams
+            finally:
+                close = getattr(streams, "close", None)
+                if close is not None:
+                    close()
+                _close_copy(restricted)
+
+        return closing(), WholeRead(
+            whole, None, keys_of_rows(zero_rows, source.keys()), None
+        )
+
     def region_snapshot_batches(self) -> Iterator[StreamProtocol] | None:
         """The bound source's snapshot batch streams, asked when a job's async run
         decides this node's route (ITL-1347, stage 5a), or ``None``.
@@ -2738,6 +3028,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         node's data context, a pinned version) and where its
         ``snapshot_batch_streams`` answers ``None``.
         """
+        self._refuse_if_job_marked("read a node of")
         return self._snapshot_batch_streams()
 
     def _snapshot_batch_streams(self) -> Iterator[StreamProtocol] | None:
@@ -2825,6 +3116,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         Raises:
             UnboundSourceError: When no concrete source is attached.
         """
+        self._refuse_if_job_marked("read a node of")
         source = self._bound_stream()
         if source is None:
             raise UnboundSourceError(
@@ -2847,8 +3139,12 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         context is entered for each advance only, so it never leaks to the caller
         between rows. Closing this iterator closes *rows* (in the slot's context),
         so a source that keeps its iterator still runs its cleanup.
+
+        Its first advance checks the job again: an iterator taken before an
+        interruption marked the job refuses then, and reads nothing (ITL-2210).
         """
         try:
+            self._refuse_if_job_marked("read a node of")
             while True:
                 with self._stored_source_read():
                     try:
@@ -2915,6 +3211,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
 
         A narrower bound source's rows are shown as rows of the declared schema.
         """
+        self._refuse_if_job_marked("read a node of")
         source = self._bound_stream()
         if source is None:
             check_head_size(n)
@@ -2969,6 +3266,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         Raises:
             UnboundSourceError: When no concrete source is attached.
         """
+        self._refuse_if_job_marked("read a node of")
         source = self._bound_stream()
         if source is None:
             raise UnboundSourceError(
@@ -3013,6 +3311,11 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         if source is None or form is not None:
             # Unbound, or bound to a narrower source given as the declared schema.
             return super().output_schema(columns=columns, all_info=all_info)
+        # An inspection does no I/O: on a marked job, a schema the source learns
+        # by reading (a polling source not yet polled) is refused (ITL-2210).
+        config = ColumnConfig.handle_config(columns, all_info=all_info)
+        if schema_requires_io(source, config):
+            self._refuse_if_job_marked("read a node of")
         return source.output_schema(columns=columns, all_info=all_info)
 
     def as_table(
@@ -3033,6 +3336,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         Raises:
             UnboundSourceError: When no concrete source is attached.
         """
+        self._refuse_if_job_marked("read a node of")
         source = self._bound_stream()
         if source is None:
             raise UnboundSourceError(
@@ -3186,6 +3490,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         Returns:
             A new ``SourceNode`` with the same name and schemas.
         """
+        self._refuse_if_job_marked("read a node of")
         node = SourceNode(
             name=self._name,
             tag_schema=self._tag_schema,
@@ -3195,6 +3500,14 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         )
         node._take_saved_state_of(self)
         return node
+
+
+def _close_copy(source: object) -> None:
+    """Close a source copy made for one read (a key-restricted read, ITL-2256), when
+    its kind holds a connection; a kind without ``close`` holds nothing to close."""
+    close = getattr(source, "close", None)
+    if close is not None:
+        close()
 
 
 async def _send_batches(

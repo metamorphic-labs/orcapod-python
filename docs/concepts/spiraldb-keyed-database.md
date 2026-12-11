@@ -104,6 +104,13 @@ handle whose `release()` method runs when the scope ends, including on failure.
 An acquisition error reaches the caller unchanged and prevents the write or
 delivery. A scope that has no writes or effects to perform never acquires the lock.
 
+Another process can write the dataset before the lock is acquired. When a shared
+provider's lock is first acquired, the scope therefore discards what it has read
+and checks again which keys each written table holds. A row another process wrote
+first is never overwritten. With `NoWriteLock`, no other process is expected, and
+the scope keeps its reads. Concurrent pipeline publishing needs this lock across
+processes (see [Pipelines and Jobs](pipeline-job.md#publishing-from-several-places-at-once)).
+
 A function job node's `run()` can commit every 100 rows and at the end of the node.
 Batching requires an attached pipeline database and a pod that takes no invocation
 context. The node must commit only to writable SpiralDB databases or

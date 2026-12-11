@@ -1462,15 +1462,10 @@ print(merged.as_table().schema.field("subject_id").type)
 
 ### Writing your own operator
 
-For a given set of input schemas, your operator's result must always have the same columns,
-Arrow types and nullability, including for nested fields. This applies regardless of the
-input rows and when `static_process` runs on zero-row inputs. The schema predicted by
-`output_schema()` must agree with the result.
-
-For example, an operator must give a list column the same item nullability whether or not
-the current rows contain null items. Operators whose result schema depends on the data are
-unsupported. Orcapod does not check this today. A later version will reject results that
-violate this rule.
+Custom operators are not supported for now (ITL-2269). A pipeline or a job refuses an
+operator class defined outside the library when it records the step, and the error names
+the operator class. Use the library's operators, or a function pod for a step that computes
+new values.
 
 ## Using operators
 

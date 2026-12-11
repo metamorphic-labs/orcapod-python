@@ -173,7 +173,7 @@ def record_id_preimage(
     instance: "ContentHash",
     result_id: uuid.UUID,
     *,
-    node_hash: "ContentHash | None",
+    node_hash: "ContentHash",
 ) -> "pa.Table":
     """Build the preimage of a stored row's record id.
 
@@ -181,26 +181,34 @@ def record_id_preimage(
         node_content_hash: The content hash of the node that records the row.
         instance: The row's instance id.
         result_id: The id of the result the row points at.
-        node_hash: The node hash of the node that records the row, or ``None``
-            for a node without one (a step after a custom operator).
+        node_hash: The node hash of the node that records the row.
 
     Returns:
         A one-row table: ``__node_content_hash`` (``large_binary``, the labelled
         digest of the node's content hash), then ``__node_hash`` (``large_binary``,
-        the labelled digest of the node hash, or null), then
+        the labelled digest of the node hash), then
         ``__pipeline_instance_id`` (``large_binary``, the labelled digest of the
         instance id), then ``__data_id`` (``large_binary``, the bytes of the
         result id). A pipeline row stores the four columns as they are here, so it
         gives its record id again from its own columns.
     """
+    return _record_id_preimage_before_node_hash(
+        node_content_hash, instance, result_id
+    ).add_column(
+        1,
+        constants.NODE_HASH_COL,
+        pa.array([node_hash.to_prefixed_digest()], type=pa.large_binary()),
+    )
+
+
+def _record_id_preimage_before_node_hash(
+    node_content_hash: "ContentHash", instance: "ContentHash", result_id: uuid.UUID
+) -> "pa.Table":
+    """Build the record-id preimage shared by both layouts, without the node hash."""
     return pa.table(
         {
             constants.NODE_CONTENT_HASH_COL: pa.array(
                 [node_content_hash.to_prefixed_digest()], type=pa.large_binary()
-            ),
-            constants.NODE_HASH_COL: pa.array(
-                [None if node_hash is None else node_hash.to_prefixed_digest()],
-                type=pa.large_binary(),
             ),
             INSTANCE_ID_COL: pa.array(
                 [instance.to_prefixed_digest()], type=pa.large_binary()
@@ -218,7 +226,7 @@ def record_id(
     instance: "ContentHash",
     result_id: uuid.UUID,
     *,
-    node_hash: "ContentHash | None",
+    node_hash: "ContentHash",
 ) -> "ContentHash":
     """Return a stored row's record id.
 
@@ -236,8 +244,7 @@ def record_id(
         node_content_hash: The content hash of the node that records the row.
         instance: The row's instance id.
         result_id: The id of the result the row points at.
-        node_hash: The node hash of the node that records the row, or ``None``
-            for a node without one.
+        node_hash: The node hash of the node that records the row.
 
     Returns:
         The record id.
@@ -270,7 +277,6 @@ def record_id_before_node_hash(
     Returns:
         The record id the ``pdb_v2`` layout stored.
     """
-    preimage = record_id_preimage(
-        node_content_hash, instance, result_id, node_hash=None
+    return hasher.hash_table(
+        _record_id_preimage_before_node_hash(node_content_hash, instance, result_id)
     )
-    return hasher.hash_table(preimage.drop([constants.NODE_HASH_COL]))

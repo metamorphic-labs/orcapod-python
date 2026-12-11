@@ -389,66 +389,22 @@ def test_a_failed_check_stops_and_reports_every_node(tmp_path: Path) -> None:
 # ------------------------------------------------------ custom operators (P1)
 
 
-@pytest.fixture
-def registered(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(
-        serialization.OPERATOR_REGISTRY, "KeepColumns", scenario.KeepColumns
-    )
-
-
-def test_rows_after_a_custom_operator_carry_a_null_node_hash(
-    tmp_path: Path, registered: None
+@pytest.mark.parametrize("registered", [False, True])
+def test_a_custom_operator_is_refused_before_anything_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, registered: bool
 ) -> None:
-    """A custom operator's node hash is undefined, and so is every step's after it:
-    their rows are carried with a null node hash and the key recipe for it, as a run
-    of this version writes them."""
-    migrated = _copy(scenario.CUSTOM_FIXTURE, tmp_path / "migrated")
-    fresh = _copy(scenario.CUSTOM_FIXTURE, tmp_path / "fresh")
-
-    report = migrate_node_hash_layout(
-        migrated / "job.json", DeltaTableDatabase(migrated / "db")
-    )
-
-    for label in ("fn", "custom", "fn2"):
-        node = _node(report, "job.json", label)
-        assert (node.status, node.rows_migrated) == ("migrated", 3), label
-    assert _node(report, "job.json", "fn").node_hash is not None
-    assert _node(report, "job.json", "custom").node_hash is None
-    assert _node(report, "job.json", "fn2").node_hash is None
-    assert "null (undefined" in report.summary()
-    job = PipelineJob.load(migrated / "job.json", DeltaTableDatabase(migrated / "db"))
-    for label in ("fn", "custom", "fn2"):
-        records = job.nodes[label].get_all_records()
-        assert records is not None and records.num_rows == 3, label
-
-    database = DeltaTableDatabase(fresh / "db")
-    job = PipelineJob.load(fresh / "job.json", database)
-    job.bind(sources={"a": scenario.source()})
-    job.nodes["custom"].attach_databases(
-        pipeline_database=database.at("custom"), cache_mode=CacheMode.LOG
-    )
-    _ = job.run()
-    assert scenario.CALLS == []
-    tables = _new_tables(DeltaTableDatabase(migrated / "db"))
-    _same_tables(tables, _new_tables(DeltaTableDatabase(fresh / "db")))
-    nulls = [
-        table[constants.NODE_HASH_COL].null_count
-        for path, table in tables.items()
-        if path[1] != "combine"
-    ]
-    assert nulls == [3, 3]
-
-
-def test_an_unregistered_custom_operator_is_refused_before_anything_is_written(
-    tmp_path: Path,
-) -> None:
+    if registered:
+        monkeypatch.setitem(
+            serialization.OPERATOR_REGISTRY, "KeepColumns", scenario.KeepColumns
+        )
     root = _copy(scenario.CUSTOM_FIXTURE, tmp_path / "store")
     files = _files(root)
 
     with pytest.raises(NodeHashMigrationError, match="'KeepColumns'") as raised:
         _ = migrate_node_hash_layout(root / "job.json", DeltaTableDatabase(root / "db"))
 
-    assert "'custom'" in str(raised.value) and "register_operator" in str(raised.value)
+    assert "'custom'" in str(raised.value)
+    assert "Only built-in operators" in str(raised.value)
     assert _files(root) == files
 
 

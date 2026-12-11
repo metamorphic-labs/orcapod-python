@@ -538,6 +538,7 @@ def test_stored_result_label_changes_only_the_consumer_node_hash(
     assert (
         source.source_name
         == f"producer:{producer.measurements.content_hash().to_string()}"
+        f":{producer.measurements.node_hash().to_string()}"
     )
     assert source.source_id == original.source_id
     assert source.content_hash() == original.content_hash()

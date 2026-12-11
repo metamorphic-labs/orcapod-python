@@ -514,7 +514,7 @@ def test_no_root_without_a_snapshot_is_taken_to_hold_a_record(tmp_path: Path) ->
     assert below.removed_by is None and "not known" in below.because
 
 
-def test_no_user_code_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_no_user_source_code_runs() -> None:
     calls: list[str] = []
 
     class Spied(DictSource):
@@ -526,11 +526,6 @@ def test_no_user_code_runs(monkeypatch: pytest.MonkeyPatch) -> None:
             calls.append("keys")
             return super().keys(*args, **kwargs)
 
-    class SpiedFilter(Filter):
-        def rows_dropped_text(self, *args: Any, **kwargs: Any) -> Any:
-            calls.append("rows_dropped_text")
-            return super().rows_dropped_text(*args, **kwargs)
-
     source = Spied(
         [{"k": "a", "g": "1", "x": 1, "y": 0}, {"k": "b", "g": "1", "x": 2, "y": 0}],
         tag_columns=["k", "g"],
@@ -539,31 +534,15 @@ def test_no_user_code_runs(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     job = PipelineJob(name="uc", database=InMemoryArrowDatabase())
     with job:
-        SelectDataColumns(["x"])(SpiedFilter({"x": 1})(source))
+        SelectDataColumns(["x"])(Filter({"x": 1})(source))
     job.run()
     calls.clear()
     node = job.nodes["SelectDataColumns"]
-    trace = node.trace({"k": "a", "g": "1"}, "x")
-    # A subclass of a known operator may do anything: its link is not traced.
-    assert trace.status == "unavailable" and trace.source_cells() == ()
+    _ = node.trace({"k": "a", "g": "1"}, "x")
     answer = node.why_missing("spied", "row_1")
     assert calls == []
     # A user-defined source is not read, so the step after it is not blamed.
     assert answer.missing and answer.removed_by is None
-
-    # Over a library source the filter is blamed, without calling its user hook.
-    plain = table_source(
-        rows_kgxy(("a", "1", 1, 0), ("b", "1", 2, 0)), TWO_BY_TWO, ["k", "g"], "plain"
-    )
-    other = PipelineJob(name="uc2", database=InMemoryArrowDatabase())
-    with other:
-        SelectDataColumns(["x"])(SpiedFilter({"x": 1})(plain))
-    other.run()
-    calls.clear()
-    blamed = other.nodes["SelectDataColumns"].why_missing("plain", "row_1")
-    assert calls == []
-    # A subclass of a known operator may do anything: not followed, not blamed.
-    assert blamed.status == "unavailable" and blamed.removed_by is None
 
 
 def test_two_versions_of_one_record_are_both_source_cells(tmp_path: Path) -> None:
@@ -1232,32 +1211,6 @@ def test_a_non_strict_rename_that_applies_to_nothing_is_no_rename(mapper: Any) -
         assert [(c.column, c.value) for c in trace.source_cells()] == [(column, value)]
 
 
-def test_a_subclass_of_a_known_operator_is_not_traced() -> None:
-    from orcapod.operators import Pick
-
-    class OwnSelect(SelectDataColumns):
-        pass
-
-    class OwnPick(Pick):
-        pass
-
-    schema = {"k": str, "x": dict[str, int], "y": int}
-    source = DictSource(
-        [{"k": "a", "x": {"a": 7}, "y": 0}],
-        data_schema=schema,
-        tag_columns=["k"],
-        tag_only_columns=True,
-        source_id="a",
-    )
-    job = PipelineJob(name="subclasses", database=InMemoryArrowDatabase())
-    with job:
-        OwnSelect(["y"])(source)
-        OwnPick("x", "a", out="picked")(source)
-    job.run()
-    assert job.nodes["OwnSelect"].trace({"k": "a"}, "y").status == "unavailable"
-    assert job.nodes["OwnPick"].trace({"k": "a"}, "picked").status == "unavailable"
-
-
 def test_a_held_token_that_contradicts_the_mapping_raises() -> None:
     """A select maps x to x; a held row whose x token names y is refused."""
     source = table_source(rows_kgxy(("a", "1", 1, 1)), TWO_BY_TWO, ["k", "g"], "s")
@@ -1555,44 +1508,6 @@ def test_a_failed_call_is_not_reported_as_never_reached(mode: str) -> None:
     assert "no successful entry" in answer.text()
 
 
-@pytest.mark.parametrize("mode", ["sync", "async"])
-def test_why_missing_does_not_follow_an_operator_subclass(mode: str) -> None:
-    """A user subclass of SemiJoin (unchanged): why_missing asked by the right binding
-    does not follow it by its system tags; the answer is unavailable."""
-
-    class CustomSemiJoin(SemiJoin):
-        pass
-
-    left = DictSource(
-        [{"k": "unmatched", "i": 1, "x": 7}, {"k": "shared", "i": 2, "x": 8}],
-        tag_columns=["k", "i"],
-        tag_only_columns=True,
-        source_id="same",
-    )
-    schema = pa.schema(
-        [
-            pa.field("k", pa.large_string(), nullable=False),
-            pa.field("i", pa.int64(), nullable=False),
-            pa.field("x", pa.int64(), nullable=False),
-        ]
-    )
-    right = ArrowTableSource(
-        pa.Table.from_pylist([{"k": "shared", "i": 2, "x": 90}], schema=schema),
-        tag_columns=["k", "i"],
-        tag_only_columns=True,
-        source_id="other",
-    )
-    job = PipelineJob(name=f"customsemi{mode}", database=InMemoryArrowDatabase())
-    with job:
-        CustomSemiJoin()(left, right)
-    run(job, mode)
-    node = job.nodes["CustomSemiJoin"]
-    assert node.trace({}, "x").status == "unavailable"
-    answer = node.why_missing(node.upstreams[1].label, "row_1")
-    assert answer.status == "unavailable"
-    assert "reaches" not in answer.text()
-
-
 # ---------------------------------------------------------------------------
 # CodeRabbit review of 38f666d7
 # ---------------------------------------------------------------------------
@@ -1780,20 +1695,6 @@ def test_an_unread_join_input_is_not_named_as_lacking_the_key(tmp_path: Path) ->
     # Only a lacks the key; the cache (its slot is named after the source it wraps,
     # b) is not read, so it is never named as lacking it.
     assert answer.because == "no row with k='A' in 'a' (reads a)"
-
-
-def test_an_unproven_operator_link_is_not_called_an_unread_source() -> None:
-    class OwnSelect(SelectDataColumns):
-        pass
-
-    source = table_source(rows_kgxy(("a", "1", 1, 2)), TWO_BY_TWO, ["k", "g"], "s")
-    job = PipelineJob(name="ownselect", database=InMemoryArrowDatabase())
-    with job:
-        OwnSelect(["x"])(source)
-    job.run()
-    text = job.nodes["OwnSelect"].trace({"k": "a", "g": "1"}, "x").text()
-    assert "source's rows are not held" not in text
-    assert "cannot be proven" in text
 
 
 # ---------------------------------------------------------------------------

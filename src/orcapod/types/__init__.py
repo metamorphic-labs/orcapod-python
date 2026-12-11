@@ -35,6 +35,8 @@ from typing_extensions import override
 from orcapod.types.condition import ColumnRef as ColumnRef
 from orcapod.types.condition import Condition as Condition
 from orcapod.types.condition import col as col
+from orcapod.types.condition import cols as cols
+from orcapod.types.condition import ColumnsRef as ColumnsRef
 
 # Re-exported: what ``stream.explain()`` returns (ITL-1402).
 from orcapod.types.explanation import Explanation as Explanation
@@ -58,6 +60,7 @@ __all__ = [
     "ColumnConfig",
     "ColumnInfo",
     "ColumnRef",
+    "ColumnsRef",
     "Condition",
     "ContentHash",
     "Cursor",
@@ -83,6 +86,7 @@ __all__ = [
     "Trace",
     "TraceStep",
     "col",
+    "cols",
 ]
 
 logger = logging.getLogger(__name__)
@@ -792,6 +796,18 @@ class PollingConfig:
         error_backoff_base: Base wait in seconds for exponential backoff on
             errors. Wait after the nth error is
             ``error_backoff_base * 2 ** (n - 1)``.
+        stop_when_idle: End the async polling loop at the first poll that finds
+            no new rows (``poll()`` returns ``False``, or ``fetch()`` returns no
+            rows), after yielding every row already fetched. ``False`` (the
+            default) keeps polling until ``duration`` elapses or the run is
+            cancelled. ``duration`` and the error limits still apply. With the
+            option a sync read also polls and fetches until a poll finds no new
+            rows (a positive ``duration`` caps it), so sync and async reads give
+            the same rows, and a backend with no rows gives zero rows of the
+            declared schema; without it a sync read polls once (ITL-2253). On
+            both paths ``duration`` decides only whether another poll starts: a
+            ``poll()`` or ``fetch()`` already running is not interrupted, so a
+            hard deadline needs a timeout in the backend itself.
     """
 
     interval: float = 1.0
@@ -799,6 +815,7 @@ class PollingConfig:
     max_missed_intervals: int = 5
     max_consecutive_errors: int = 3
     error_backoff_base: float = 1.0
+    stop_when_idle: bool = False
 
     def __post_init__(self) -> None:
         if self.interval <= 0:

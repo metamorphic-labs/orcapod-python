@@ -548,7 +548,9 @@ def test_operator_storage_keeps_one_declared_token_schema(
     assert stored is not None
     assert stored.num_rows == 2
     assert stored.schema.field("_source_x") == schema.field("_source_x")
-    preimage = stored.select([*schema.names, constants.NODE_CONTENT_HASH_COL])
+    preimage = stored.select(
+        [*schema.names, constants.NODE_CONTENT_HASH_COL, constants.NODE_HASH_COL]
+    )
     for i, saved in enumerate(stored["_record_hash"].to_pylist()):
         assert (
             node.data_context.arrow_hasher.hash_table(
@@ -598,7 +600,11 @@ def test_merge_join_cache_keeps_declared_system_tag_fields(
     assert sorted(cast("list[int]", stored["k"].to_pylist())) == [1, 2]
     assert stored.schema.field(system_tag.name).equals(system_tag, check_metadata=True)
     preimage = stored.select(
-        [*node.arrow_schema().names, constants.NODE_CONTENT_HASH_COL]
+        [
+            *node.arrow_schema().names,
+            constants.NODE_CONTENT_HASH_COL,
+            constants.NODE_HASH_COL,
+        ]
     )
     assert [
         node.data_context.arrow_hasher.hash_table(

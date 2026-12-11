@@ -206,7 +206,7 @@ for the entry, including:
 |---|---|---|---|
 | `_input_source_<column>` | the input token's Arrow type | yes | The token of an input data column. The instance id hashes these fields under their stored names. |
 | `__pipeline_instance_id` | `large_binary` | yes | The row's instance id: the hash of its entry id (tags, system tags, input data hash) and the input's source-info tokens. The node looks a row up by it. |
-| `__node_hash` | `large_binary` | yes | The node hash of the node that recorded the row, with its label: the pipeline hash with the slot names. A stored view keeps the rows that hold both its node's content hash and its node hash. It enters the record id, not the entry or instance id. Null for a node without a node hash (a step after a custom operator). |
+| `__node_hash` | `large_binary` | yes | The node hash of the node that recorded the row, with its label: the pipeline hash with the slot names. Every row holds one: custom operators, which have no node hash, are not supported for now (ITL-2269). A stored view keeps the rows that hold both its node's content hash and its node hash. It enters the record id and leaves the entry and instance ids unchanged. |
 | `__pipeline_record_id` | `large_binary` | yes | The row's record id: the hash of the node's content hash (`__node_content_hash`), its node hash (`__node_hash`), its instance id and the id of its result. It is the table's key. |
 | `__pipeline_run_id` | `large_string` | yes | The ID of the job run that recorded the entry. A node run outside a job stores null. |
 | `__recorded_at` | `timestamp[us, tz=UTC]` | no | The UTC time the node recorded the entry. |
@@ -269,7 +269,11 @@ Pipeline tables written by a release candidate before the three ids are at the
 layout `pdb_v1`, and those written before rows stored their node hash at `pdb_v2`.
 Orcapod reports and preserves them, and reads neither as current. The result
 tables (`rdb_v1`) did not move, so a run over a new `pdb_v3` table rebuilds its rows
-from the stored results without calling the function.
+from the stored results without calling the function. A function that takes the
+invocation context (`ctx_arg`) is the exception: finding a `pdb_v2` table under its
+name, its run raises `SideEffectLogDataContextError` before it delivers anything, so
+that table has to be moved out of the store first, accepting that its inputs are
+delivered again ([the data context of a stored row](hashing.md#the-data-context-of-a-stored-row)).
 
 ## Where it is declared, and how a released declaration is kept
 

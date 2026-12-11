@@ -297,15 +297,22 @@ def test_a_loaded_job_reads_its_rows_after_the_migration(root: Path) -> None:
         before = PipelineJob.load(_jobs(root, slot)[0], _delta(root))
         assert before.nodes["fn"].get_all_records() is None
 
-    _ = migrate_node_hash_layout(_jobs(root), _delta(root))
+    report = migrate_node_hash_layout(_jobs(root), _delta(root))
 
+    source_ids: dict[str, set[str]] = {label: set() for label in LOGGED}
     for slot in scenario.SLOTS:
         job = PipelineJob.load(_jobs(root, slot)[0], _delta(root))
         for label in LOGGED:
-            records = job.nodes[label].get_all_records()
+            node = job.nodes[label]
+            records = node.get_all_records()
             assert records is not None and records.num_rows == 3, (slot, label)
+            source_id = node.as_source().source_id
+            writer_hash = _node(report, slot, label).node_hash
+            assert writer_hash is not None and source_id.endswith(f":{writer_hash}")
+            source_ids[label].add(source_id)
         totals = job.nodes["fn"].as_source().as_table()["total"].to_pylist()
         assert sorted(totals) == [11.5, 21.0, 33.5]
+    assert all(len(ids) == len(scenario.SLOTS) for ids in source_ids.values())
 
 
 @pytest.mark.parametrize("orchestrator", ["sync", "async"])

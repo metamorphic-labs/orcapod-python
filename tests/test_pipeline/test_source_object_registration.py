@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -626,13 +626,13 @@ def test_warm_operator_read_validates_live_bindings_once(
     validate = source_consistency.require_live_source_bindings
     calls = 0
 
-    def count_validation(streams: Iterable[StreamProtocol]) -> None:
+    def count_validation(streams: Iterable[StreamProtocol], **kwargs: Any) -> None:
         """Count validations starting at the compiled operator."""
         nonlocal calls
         roots = tuple(streams)
         if len(roots) == 1 and roots[0] is mapped:
             calls += 1
-        validate(roots)
+        validate(roots, **kwargs)
 
     monkeypatch.setattr(
         source_consistency, "require_live_source_bindings", count_validation
@@ -1583,6 +1583,11 @@ def test_live_derived_source_refuses_a_wrapped_foreign_slot(
             return None
 
         def pinned_snapshot(self) -> SourceProtocol | None:
+            return None
+
+        def restricted_to_keys(
+            self, columns: Sequence[str], rows: Collection[tuple[object, ...]]
+        ) -> SourceProtocol | None:
             return None
 
         def snapshot_batch_streams(self) -> Iterator[StreamProtocol] | None:

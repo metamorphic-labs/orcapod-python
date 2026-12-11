@@ -241,20 +241,30 @@ def joined_location(separator: str, *parts: str) -> str:
 
 
 def derived_source_name(
-    job_name: tuple[str, ...] | None, node_hash: ContentHash
+    job_name: tuple[str, ...] | None,
+    content_hash: ContentHash,
+    writer_hash: ContentHash,
 ) -> str:
     """Return the default name of a source over a job node's stored rows.
 
+    The name is ``<job path>:<content hash>:<writer hash>``, each hash labelled:
+    the rows are the content hash's rows written by that node (ITL-2237). This is
+    a deliberate finer distinction: two jobs of one name that bind the same
+    sources under other slot names name two separate sources.
+
     Args:
         job_name: The job name components used to scope the stored rows.
-        node_hash: The origin node's content hash.
+        content_hash: The origin node's content hash (of its selected run).
+        writer_hash: The node hash of the writer of its stored rows.
 
     Raises:
         ValueError: If the job name is missing or a component is empty or contains
             a separator. Give the source a ``source_id`` in these cases.
     """
     job_path = derived_source_job_path(job_name)
-    return location_source_name(f"{job_path}:{hash_source_name(node_hash)}")
+    return location_source_name(
+        f"{job_path}:{hash_source_name(content_hash)}:{hash_source_name(writer_hash)}"
+    )
 
 
 def derived_source_job_path(job_name: tuple[str, ...] | None) -> str:

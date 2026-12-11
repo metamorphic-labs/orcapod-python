@@ -11,16 +11,20 @@ from __future__ import annotations
 import importlib
 import weakref
 from collections.abc import Iterable
-from typing import Any
+from typing import Any, cast
 
+from orcapod.core.nodes.marked_job_refusal import RefusesWhenJobMarked
 from orcapod.errors import live_input_cycle_error
+from orcapod.utils.marked_job_guard import JobMark, MarkableJobProtocol
 
 
-class RunHoldingNode:
+class RunHoldingNode(RefusesWhenJobMarked):
     """Mixin of the job nodes that hold the rows of their current run.
 
     ``FunctionJobNode``, ``OperatorJobNode`` and ``SideEffectJobNode`` mix it in ahead of
-    their stream base, so their ``is_stale`` covers their whole ancestry.
+    their stream base, so their ``is_stale`` covers their whole ancestry. Every public
+    member of such a node refuses once its job is marked by an interrupted operation,
+    except the inspection members (``RefusesWhenJobMarked``, ITL-2210).
     """
 
     # PipelineJob sets this on the nodes that can serve their stored rows as a source.
@@ -30,10 +34,22 @@ class RunHoldingNode:
     # default so nodes rebuilt from a saved descriptor start without one.
     _last_run: Any = None
     _pipeline_job: weakref.ReferenceType[object] | None = None
+    # The mark of that job, kept with the node: the node refuses while it stands,
+    # also once the job is gone (ITL-2210).
+    _job_mark: JobMark | None = None
 
     def _set_pipeline_job(self, job: object) -> None:
         """Keep a node's job provenance through recompilation without owning the job."""
         self._pipeline_job = weakref.ref(job)
+        mark: object = getattr(job, "_mark", None)
+        self._job_mark = mark if isinstance(mark, JobMark) else None
+
+    def _owning_job(self) -> MarkableJobProtocol | None:
+        """The job this node was compiled or loaded in, its mark once it is gone, or ``None``."""
+        job = self._pipeline_job() if self._pipeline_job is not None else None
+        if job is None and self._job_mark is not None and self._job_mark.stands():
+            return self._job_mark
+        return cast("MarkableJobProtocol | None", job)
 
     def _belongs_to_job(self, job: object) -> bool:
         """Whether this node was compiled or loaded as part of this job."""
@@ -59,7 +75,7 @@ class RunHoldingNode:
         stale (ITL-1095). A stale node reads empty until it runs again. Each node of
         the ancestry is checked once, however many paths lead to it.
         """
-        self._require_live_bindings()
+        self._require_live_bindings(inspecting=True)
         return _stale(self, {})
 
     def _own_staleness(self) -> bool:
@@ -84,17 +100,23 @@ class RunHoldingNode:
         Returns:
             ``True`` if the node holds a current run for such a run.
         """
-        self._require_live_bindings()
+        self._require_live_bindings(inspecting=True)
         return _current(self, load_only, {}, {})
 
-    def _require_live_bindings(self) -> None:
-        """Validate the stream graph even when there are no held rows to check."""
+    def _require_live_bindings(self, *, inspecting: bool = False) -> None:
+        """Validate the stream graph even when there are no held rows to check.
+
+        Args:
+            inspecting: For an inspection member: the walk reads the declared
+                structure of a marked job's nodes instead of refusing them
+                (``require_live_source_bindings``, ITL-2210).
+        """
         # Source consistency sits above this mixin in the import graph and uses it
         # to recognize job nodes. Resolve the module when the graph is checked.
         source_consistency = importlib.import_module(
             "orcapod.pipeline.source_consistency"
         )
-        source_consistency.require_live_source_bindings((self,))
+        source_consistency.require_live_source_bindings((self,), inspecting=inspecting)
 
     def _holds_run(self, *, load_only: bool) -> bool:
         """Whether the node holds the rows of a completed run good for such a run."""

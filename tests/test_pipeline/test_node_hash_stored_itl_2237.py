@@ -13,6 +13,7 @@ on the sync and the async route.
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections import Counter
 from pathlib import Path
@@ -22,14 +23,18 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 
-from orcapod import PipelineJob, discover_function_results, function_pod
+from orcapod import Pipeline, PipelineJob, discover_function_results, function_pod
 from orcapod.contexts.stored import CURRENT_LAYOUTS, tables_of_another_layout
 from orcapod.core import row_ids
+from orcapod.core.identity_chains import NODE_HASH_LABEL
 from orcapod.core.nodes import SourceNode
-from orcapod.core.operators import SelectDataColumns
-from orcapod.core.sources import ArrowTableSource
+from orcapod.core.operators import Join, SelectDataColumns
+from orcapod.core.sources import ArrowTableSource, CachedSource, DerivedSource
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
+from orcapod.pipeline.base import InvocationGraph
+from orcapod.pipeline.pod_invocation import OperatorInvocation
+from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.system_constants import (
     OPERATOR_DB_SCHEMA_VERSION,
     PIPELINE_DB_SCHEMA_VERSION,
@@ -158,7 +163,11 @@ def test_every_stored_row_holds_its_writers_node_hash(orchestrator: str) -> None
             node.node_hash().to_prefixed_digest()
         }
         # The labelled form: a hash stored as a value carries its label.
-        assert node.node_hash().to_prefixed_digest().startswith(b"node_hash_v1:")
+        assert (
+            node.node_hash()
+            .to_prefixed_digest()
+            .startswith(f"{NODE_HASH_LABEL}:".encode())
+        )
         # The column never reaches a reader.
         rows = job.nodes[label].as_table()
         assert constants.NODE_HASH_COL not in rows.column_names
@@ -205,7 +214,7 @@ def _foreign_copy(
     return copy
 
 
-FOREIGN = b"node_hash_v1:" + bytes(32)
+FOREIGN = f"{NODE_HASH_LABEL}:".encode() + bytes(32)
 
 
 @ORCHESTRATOR
@@ -360,32 +369,44 @@ def test_two_jobs_with_other_slot_names_each_see_their_own_rows(
 
 
 class _CustomSelect(SelectDataColumns):
-    """A user's operator: it has no node hash (its identity is not defined)."""
+    """An operator subclass defined outside the library."""
 
 
-@ORCHESTRATOR
-def test_rows_of_a_node_without_a_node_hash_store_a_null(orchestrator: str) -> None:
-    """A custom operator, and a function after it, store a null node hash and read it."""
-    database = InMemoryArrowDatabase()
-    slot = SourceNode(name="units", tag_schema=TAGS, data_schema=DATA)
-    job = PipelineJob(name="shared", database=database)
-    with job:
-        picked: Any = _CustomSelect(["x", "w"])(slot, label="pick")
-        combine.pod(picked, label="fn")
-    job.bind(sources={"units": _source()})
-    job.nodes["pick"].attach_databases(  # pyright: ignore[reportAttributeAccessIssue]  # an operator node
-        pipeline_database=database.at("shared"), cache_mode=CacheMode.LOG
+@pytest.mark.parametrize("graph_type", [Pipeline, PipelineJob])
+def test_recording_a_custom_operator_is_refused(graph_type: type) -> None:
+    """A capture refuses an operator class defined outside the library (ITL-2269)."""
+    graph = graph_type(name="shared")
+    with graph:
+        with pytest.raises(
+            ValueError,
+            match=r"_CustomSelect: custom operators are not supported for now",
+        ):
+            _CustomSelect(["x", "w"])(_source(), label="custom")
+        SelectDataColumns(["x", "w"])(_source(), label="library")
+    assert "custom" not in graph.nodes
+    assert "library" in graph.nodes
+
+
+@pytest.mark.parametrize("graph_type", [Pipeline, PipelineJob])
+def test_rebuilding_from_invocations_refuses_a_custom_operator(
+    graph_type: type,
+) -> None:
+    """``from_invocations`` applies the capture's custom-operator refusal (PR 762)."""
+    pipeline = Pipeline(name="shared")
+    with pipeline:
+        SelectDataColumns(["x", "w"])(_source(), label="library")
+    graph = pipeline.to_invocations()
+    (library,) = graph.invocations
+    custom = OperatorInvocation(
+        _CustomSelect(["x", "w"]), tuple(library.input_streams), label="custom"
     )
-    _run(job, orchestrator)
-    database.flush()
-    for layout in ("pdb_v3", "odb_v4"):
-        stored = _table(database, layout)
-        assert stored.num_rows == 3
-        assert stored.column(constants.NODE_HASH_COL).null_count == 3, layout
-    assert _totals(job.nodes["fn"].as_source().as_table()) == TOTALS
-    assert sorted(
-        cast("list[int]", job.nodes["pick"].as_source().as_table()["x"].to_pylist())
-    ) == [10, 20, 30]
+    with pytest.raises(
+        ValueError,
+        match=r"_CustomSelect: custom operators are not supported for now",
+    ):
+        graph_type.from_invocations(
+            InvocationGraph((library, custom), graph.source_streams), name="shared"
+        )
 
 
 @ORCHESTRATOR
@@ -397,8 +418,6 @@ def test_a_loaded_job_reads_by_the_node_hashes_its_file_records(
     Rows of the same content hash under another node hash, written after the save,
     stay out of the loaded job's views: a read-only load and a load-only run.
     """
-    import json
-
     database = DeltaTableDatabase(tmp_path / "store")
     job = _job(database, "units")
     _run(job, orchestrator)
@@ -423,3 +442,356 @@ def test_a_loaded_job_reads_by_the_node_hashes_its_file_records(
     _ = loaded.run(orchestrator=ORCHESTRATORS[orchestrator](), load_only=True)
     assert _totals(loaded.nodes["fn"].as_table()) == TOTALS
     assert _totals(loaded.nodes["fn"].as_source().as_table()) == TOTALS
+
+
+def _in_content_hash_scope(job: PipelineJob) -> PipelineJob:
+    """Put the job's function and operator nodes in ``table_scope="content_hash"``.
+
+    A job builds its nodes in the default scope; the scope is a node's own
+    setting, kept when the job compiles again.
+    """
+    for label in ("fn", "sel"):
+        node = cast(Any, job.nodes[label])
+        node._table_scope = "content_hash"
+        node._node_identity_path_cache = None
+    return job
+
+
+@ORCHESTRATOR
+def test_two_jobs_with_other_slot_names_each_see_their_own_rows_in_content_hash_scope(
+    orchestrator: str, tmp_path: Path
+) -> None:
+    """In ``content_hash`` scope the table is the content hash's, so two jobs that
+    bind one source under two slot names share it too (review items on PR 762).
+
+    Every stored view of each job (the function's stored source, records and
+    provenance, the operator's stored source and records) keeps the rows of its
+    own node hash only.
+    """
+    database = DeltaTableDatabase(tmp_path / "store")
+    first = _in_content_hash_scope(_job(database, "units"))
+    second = _in_content_hash_scope(_job(database, "cells"))
+    _run(first, orchestrator)
+    _run(second, orchestrator)
+    assert sum(calls.values()) == 3
+    assert first.nodes["fn"].content_hash() == second.nodes["fn"].content_hash()
+    assert first.nodes["fn"].node_hash() != second.nodes["fn"].node_hash()
+    for layout in ("pdb_v3", "odb_v4"):
+        (path,) = _paths(database, layout)
+        assert any(part.startswith("instance:") for part in path), path
+        stored = _table(database, layout)
+        assert stored.num_rows == 6, layout
+        assert len(pc.unique(stored.column(constants.NODE_HASH_COL))) == 2, layout
+    for job in (first, second):
+        for label in ("fn", "sel"):
+            node = cast(Any, job.nodes[label])
+            assert _totals(node.as_source().as_table()) == TOTALS, label
+            assert _totals(node.get_all_records()) == TOTALS, label
+        entries, _ = cast(Any, job.nodes["fn"])._stored_provenance()
+        assert entries.num_rows == 3
+        assert set(entries.column(constants.NODE_HASH_COL).to_pylist()) == {
+            job.nodes["fn"].node_hash().to_prefixed_digest()
+        }
+
+
+@ORCHESTRATOR
+def test_a_rewired_loaded_job_writes_under_its_new_node_hash(
+    orchestrator: str, tmp_path: Path
+) -> None:
+    """A loaded node whose input is rewired writes under its current node hash.
+
+    Review items on PR 762: the node hash saved with a loaded node names the rows
+    of its saved run, never the rows a run of another wiring writes. The job binds
+    one source to two slots; the loaded ``fn`` is moved from ``units`` to
+    ``cells`` (one content hash, another node hash, and so for ``sel`` after it),
+    and its run writes new rows under the new node hashes, read back by them; the
+    saved file then records the new node hashes.
+    """
+    database = DeltaTableDatabase(tmp_path / "store")
+    units = SourceNode(name="units", tag_schema=TAGS, data_schema=DATA)
+    cells = SourceNode(name="cells", tag_schema=TAGS, data_schema=DATA)
+    job = PipelineJob(name="shared", database=database)
+    with job:
+        fn: Any = combine.pod(units, label="fn")
+        SelectDataColumns(["total", "scaled"])(fn, label="sel")
+        SelectDataColumns(["x"])(cells, label="other")
+    source = _source()
+    job.bind(sources={"units": source, "cells": source})
+    job.nodes["sel"].attach_databases(  # pyright: ignore[reportAttributeAccessIssue]  # an operator node
+        pipeline_database=database.at("shared"), cache_mode=CacheMode.LOG
+    )
+    _run(job, orchestrator)
+    job.save(tmp_path / "job.json")
+    saved = {label: job.nodes[label].node_hash() for label in ("fn", "sel")}
+
+    loaded = PipelineJob.load(tmp_path / "job.json", database)
+    again = _source()
+    loaded.bind(sources={"units": again, "cells": again})
+    loaded.nodes["sel"].attach_databases(  # pyright: ignore[reportAttributeAccessIssue]  # an operator node
+        pipeline_database=database.at("shared"), cache_mode=CacheMode.LOG
+    )
+    loaded.nodes["fn"].upstreams = (loaded.nodes["cells"],)
+    rewired = {label: loaded.nodes[label].node_hash() for label in ("fn", "sel")}
+    for label in ("fn", "sel"):
+        assert rewired[label] != saved[label], label
+    assert loaded.nodes["fn"].content_hash() == job.nodes["fn"].content_hash()
+    retained = {}
+    for label in ("fn", "sel"):
+        node = loaded.nodes[label]
+        assert node.as_source().source_id.endswith(saved[label].to_string())
+        assert _totals(node.as_source().as_table()) == TOTALS
+        retained[label] = node.as_source()
+        assert retained[label].source_id.endswith(saved[label].to_string())
+    _run(loaded, orchestrator)
+    # A source kept from before the run names the run's writer once the node
+    # reads that run's rows (CodeRabbit on PR 762), as a fresh source does.
+    for label in ("fn", "sel"):
+        assert retained[label].source_id.endswith(rewired[label].to_string()), label
+        assert retained[label].source_id == loaded.nodes[label].as_source().source_id, (
+            label
+        )
+    database.flush()
+    for layout, label in (("pdb_v3", "fn"), ("odb_v4", "sel")):
+        stored = _table(database, layout)
+        assert stored.num_rows == 6, layout
+        held = Counter(stored.column(constants.NODE_HASH_COL).to_pylist())
+        assert held == {
+            saved[label].to_prefixed_digest(): 3,
+            rewired[label].to_prefixed_digest(): 3,
+        }, layout
+        source = loaded.nodes[label].as_source()
+        assert source.source_id.endswith(rewired[label].to_string())
+        assert _totals(source.as_table()) == TOTALS
+    loaded.save(tmp_path / "rewired.json")
+    recorded = json.loads((tmp_path / "rewired.json").read_text())
+    for label in ("fn", "sel"):
+        assert recorded["run"]["node_hashes"][label] == rewired[label].to_string()
+    previous = PipelineJob.load(tmp_path / "job.json", database, read_only=True)
+    for label in ("fn", "sel"):
+        source = previous.nodes[label]
+        assert isinstance(source, DerivedSource)
+        assert source.source_id.endswith(saved[label].to_string())
+        assert _totals(source.as_table()) == TOTALS
+
+
+@ORCHESTRATOR
+def test_a_replay_in_content_hash_scope_reads_only_its_own_rows(
+    orchestrator: str, tmp_path: Path
+) -> None:
+    """Replay each job from the same content-scoped operator table."""
+    database = DeltaTableDatabase(tmp_path / "store")
+    first = _in_content_hash_scope(_job(database, "units"))
+    second = _in_content_hash_scope(_job(database, "cells"))
+    _run(first, orchestrator)
+    _run(second, orchestrator)
+    assert _table(database, "odb_v4").num_rows == 6
+    for job in (first, second):
+        operator = cast(Any, job.nodes["sel"])
+        operator.attach_databases(
+            pipeline_database=database.at("shared"), cache_mode=CacheMode.REPLAY
+        )
+        operator.clear_cache()
+        _run(job, orchestrator)
+        replayed = operator.as_table()
+        assert replayed.num_rows == 3
+        assert _totals(replayed) == TOTALS
+
+
+# The runtime offset of ``shifted``: a value the function's identity does not see,
+# so two jobs that store under one key would show each other's values.
+_offset: list[float] = [0.0]
+
+
+@function_pod(output_keys=["total", "scaled"])
+def shifted(x: int, w: float) -> tuple[float, float]:
+    """``combine`` plus ``_offset``, which its identity does not see.
+
+    Two jobs that run it with other offsets store other values under one
+    function identity, so a read that served another writer's rows would show.
+    """
+    return x + w + _offset[0], x * w
+
+
+def _multi_slot_job(
+    database: DeltaTableDatabase,
+    result_database: DeltaTableDatabase,
+    slots: tuple[str, str],
+) -> PipelineJob:
+    """``Join`` of two slots, then ``shifted`` (fn) and a logging ``sel``.
+
+    Each job gets its own result database: ``shifted``'s results are memoized by
+    input hash, and the offset is outside its identity, so a shared result
+    database would serve the first job's values to the second.
+    """
+    left_name, right_name = slots
+    left = SourceNode(
+        name=left_name, tag_schema=TAGS, data_schema=pa.schema([DATA.field("x")])
+    )
+    right = SourceNode(
+        name=right_name, tag_schema=TAGS, data_schema=pa.schema([DATA.field("w")])
+    )
+    job = PipelineJob(name="shared", database=database, result_database=result_database)
+    with job:
+        joined = Join()(left, right, label="joined")
+        fn = shifted.pod(joined, label="fn")
+        SelectDataColumns(["total", "scaled"])(fn, label="sel")
+    job.bind(sources=_multi_slot_sources(slots))
+    cast(Any, job.nodes["sel"]).attach_databases(
+        pipeline_database=database.at("shared"), cache_mode=CacheMode.LOG
+    )
+    return job
+
+
+def _multi_slot_sources(slots: tuple[str, str]) -> dict[str, StreamProtocol]:
+    """The tag columns with ``x`` for the first slot and with ``w`` for the second."""
+    table = _source().as_table()
+    return {
+        slot: ArrowTableSource(
+            table.select([*TAGS.names, column]),
+            tag_columns=TAGS.names,
+            tag_only_columns=True,
+            source_id=source_id,
+        )
+        for slot, column, source_id in zip(
+            slots, ("x", "w"), ("left", "right"), strict=True
+        )
+    }
+
+
+SLOTS = (("units", "probes"), ("cells", "sensors"))
+
+
+@ORCHESTRATOR
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+@pytest.mark.parametrize("scope", ["pipeline_hash", "content_hash"])
+def test_two_multi_slot_jobs_read_only_their_own_distinct_values(
+    orchestrator: str, order: tuple[int, int], scope: str, tmp_path: Path
+) -> None:
+    """Two jobs, one content hash, two node hashes, other values: each reads its own."""
+    database = DeltaTableDatabase(tmp_path / "store")
+    results = [DeltaTableDatabase(tmp_path / f"result{index}") for index in (0, 1)]
+    jobs = [_multi_slot_job(database, results[index], SLOTS[index]) for index in (0, 1)]
+    if scope == "content_hash":
+        for job in jobs:
+            _in_content_hash_scope(job)
+    for label in ("fn", "sel"):
+        assert (
+            jobs[0].nodes[label].content_hash() == jobs[1].nodes[label].content_hash()
+        )
+        assert jobs[0].nodes[label].node_hash() != jobs[1].nodes[label].node_hash()
+    try:
+        for index in order:
+            _offset[0] = 100.0 * index
+            _run(jobs[index], orchestrator)
+    finally:
+        _offset[0] = 0.0
+    for layout in ("pdb_v3", "odb_v4"):
+        assert _table(database, layout).num_rows == 6
+    for index, job in enumerate(jobs):
+        expected = [total + 100.0 * index for total in TOTALS]
+        for label in ("fn", "sel"):
+            node = cast(Any, job.nodes[label])
+            assert _totals(node.get_all_records()) == expected
+            source = node.as_source()
+            assert _totals(source.as_table()) == expected
+            assert (
+                _totals(DerivedSource.from_config(source.to_config()).as_table())
+                == expected
+            )
+        trace = cast(Any, job.nodes["fn"]).trace(
+            {"subject": "m1", "session": 1}, "total"
+        )
+        assert len(trace.roots) == 1
+        saved_path = tmp_path / f"{index}.json"
+        job.save(saved_path)
+        saved = json.loads(saved_path.read_text())
+        assert saved["run"]["expected_rows"]["fn"] == 3
+        view = PipelineJob.load(
+            saved_path, database, result_database=results[index], read_only=True
+        )
+        assert _totals(view.nodes["fn"].as_table()) == expected
+        assert _totals(view.nodes["sel"].as_table()) == expected
+        loaded = PipelineJob.load(saved_path, database, result_database=results[index])
+        loaded.bind(sources=_multi_slot_sources(SLOTS[index]))
+        _ = loaded.run(orchestrator=ORCHESTRATORS[orchestrator](), load_only=True)
+        assert _totals(loaded.nodes["fn"].as_table()) == expected
+        found = discover_function_results(database, result_database=results[index])
+        assert len(found) == 1
+        assert found[0].node_hash == job.nodes["fn"].node_hash()
+        assert _totals(found[0].as_source().as_table()) == expected
+
+
+# The rows ``flaky`` fails on: a runtime condition its identity does not see.
+_fail_on: set[int] = set()
+
+
+@function_pod(output_keys=["total", "scaled"])
+def flaky(x: int, w: float) -> tuple[float, float]:
+    """``combine``, failing on the rows in ``_fail_on``.
+
+    Failing one row makes one writer store fewer rows than the other, so a
+    cache that served the other writer's rows would show it in the row count.
+    """
+    if x in _fail_on:
+        raise RuntimeError("fails on purpose")
+    return x + w, x * w
+
+
+def _flaky_job(database: Any, slot_name: str) -> PipelineJob:
+    """``slot -> flaky (fn)``, bound to the three-row source."""
+    slot = SourceNode(name=slot_name, tag_schema=TAGS, data_schema=DATA)
+    job = PipelineJob(name="shared", database=database)
+    with job:
+        flaky.pod(slot, label="fn")
+    job.bind(sources={slot_name: _source()})
+    return job
+
+
+@ORCHESTRATOR
+@pytest.mark.parametrize("complete_first", [True, False])
+def test_a_cache_over_one_jobs_stored_source_never_serves_anothers(
+    orchestrator: str, complete_first: bool, tmp_path: Path
+) -> None:
+    """Default stored-source ids name the writer (Codex review of 3d3cc3e).
+
+    Two jobs of one name bind one source under two slot names; the second job's
+    function fails on one row, so it stores two. Their stored sources, live and
+    discovered (with a surrogate name), have two ids, so two caches in one
+    database keep two tables and each serves its own rows only, whichever is
+    read first.
+    """
+    database = DeltaTableDatabase(tmp_path / "store")
+    complete, partial = _flaky_job(database, "units"), _flaky_job(database, "cells")
+    _fail_on.add(30)
+    try:
+        _run(partial, orchestrator)
+    finally:
+        _fail_on.clear()
+    _run(complete, orchestrator)
+    database.flush()
+    live = {
+        "complete": complete.nodes["fn"].as_source(),
+        "partial": partial.nodes["fn"].as_source(),
+    }
+    found = discover_function_results(database)
+    assert len(found) == 2
+    discovered = {
+        "complete" if entry.pipeline_record_count == 3 else "partial": (
+            entry.as_source(pipeline_name="surrogate")
+        )
+        for entry in found
+    }
+    expected = {"complete": TOTALS, "partial": TOTALS[:2]}
+    order = ["complete", "partial"] if complete_first else ["partial", "complete"]
+    for sources, cache_name in ((live, "live"), (discovered, "discovered")):
+        for which, job in (("complete", complete), ("partial", partial)):
+            node = job.nodes["fn"]
+            name = "shared" if cache_name == "live" else "surrogate"
+            assert sources[which].source_id == (
+                f"derived_v1:{name}:{node.content_hash().to_string()}:"
+                f"{node.node_hash().to_string()}"
+            )
+        cache = DeltaTableDatabase(tmp_path / cache_name)
+        for which in order:
+            cached = CachedSource(sources[which], cache)
+            assert _totals(cached.as_table()) == expected[which], (cache_name, which)
