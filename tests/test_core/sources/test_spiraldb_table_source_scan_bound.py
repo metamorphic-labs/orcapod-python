@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import warnings
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pyarrow as pa
 import pytest
@@ -105,14 +105,14 @@ def _source(table: str = "wide", **kwargs: Any) -> SpiralDBTableSource:
 
 def _units(source: SpiralDBTableSource) -> list[tuple[str, int, int]]:
     table = source.as_table()
-    return sorted(
-        zip(
-            table["group"].to_pylist(),
-            table["t"].to_pylist(),
-            table["unit"].to_pylist(),
-            strict=True,
-        )
-    )
+    groups = cast("list[str]", table["group"].to_pylist())
+    times = cast("list[int]", table["t"].to_pylist())
+    units = cast("list[int]", table["unit"].to_pylist())
+    return sorted(zip(groups, times, units, strict=True))
+
+
+def _ns(table: pa.Table) -> list[int]:
+    return sorted(cast("list[int]", table["n"].to_pylist()))
 
 
 _UNKEYED = [
@@ -283,14 +283,14 @@ class TestNotRefused:
         estimates(_HUGE)
         table = _source("numbered").where(col("n") >= 4).where(kind="a").as_table()
 
-        assert sorted(table["n"].to_pylist()) == [4, 5]
+        assert _ns(table) == [4, 5]
         assert not fake_spiral_sdk.scan_log[-1].splits_asked
 
     def test_a_ranged_plan_on_an_integer_key(self, project, estimates):
         estimates(_HUGE)
         table = _source("numbered").where(col("n") >= 4).as_table()
 
-        assert sorted(table["n"].to_pylist()) == [4, 4, 5, 5]
+        assert _ns(table) == [4, 4, 5, 5]
         assert not fake_spiral_sdk.scan_log[-1].splits_asked
 
     def test_an_unrestricted_read_is_not_checked(self, project, estimates):
