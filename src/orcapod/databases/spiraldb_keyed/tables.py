@@ -158,7 +158,8 @@ class RunState:
         catalog_attempted: Whether a listing has already been attempted in the scope.
         commits: Counts every append's start and its end (odd while one is in
             flight): a snapshot opened at an even count equal to the count now holds
-            every append the scope's connectors made.
+            every append the scope's connectors made. ``forget_reads`` moves it on
+            (never back), so no snapshot opened before it is current after it.
         rows_by_table: The stored rows of each table a read of the run read whole
             (oldest first, within ``KEPT_ROWS_BUDGET_BYTES``),
             by table id, as the service returned them: kept only from a snapshot that
@@ -205,7 +206,10 @@ class RunState:
             self.table_ids.clear()
             self.catalog = None
             self.catalog_attempted = False
-            self.commits = 0
+            # Never reset: a read whose snapshot was opened before now, and that ends
+            # after, must not be taken for current (``_snapshot_is_current``). Two
+            # keep the count even, as with no append in flight.
+            self.commits += 2
             self.rows_by_table.clear()
             self.found_by_id.clear()
             self.ids_by_name.clear()

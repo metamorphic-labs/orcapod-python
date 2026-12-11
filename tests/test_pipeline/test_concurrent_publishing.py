@@ -13,8 +13,14 @@ case repeats a bounded number of rounds to catch races.
 from __future__ import annotations
 
 import multiprocessing
+import os
+import signal
 import subprocess
 import sys
+import threading
+import time
+import traceback
+import warnings
 from collections.abc import Iterator
 from multiprocessing.pool import Pool
 from pathlib import Path
@@ -22,8 +28,13 @@ from pathlib import Path
 import pytest
 
 from orcapod import PipelineRepository
-from orcapod.databases import ConnectorArrowDatabase, SpiralDBKeyedConnector
+from orcapod.databases import (
+    ConnectorArrowDatabase,
+    InMemoryArrowDatabase,
+    SpiralDBKeyedConnector,
+)
 from orcapod.databases.write_lock import WriteLockHandle
+from orcapod.pipeline import repository as repository_module
 from orcapod.pipeline.repository import _TABLE_PATH  # pyright: ignore[reportPrivateUsage]
 from tests.test_databases import fake_spiral_sdk
 from tests.test_pipeline import concurrent_publishing as cp
@@ -201,3 +212,55 @@ def test_a_write_under_a_shared_lock_keeps_a_row_another_process_wrote_meanwhile
     if table_exists:
         expected[b"earlier"] = "earlier"
     assert stored == expected
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork is POSIX")
+def test_a_forked_child_publishes_while_a_parent_thread_holds_the_publication_lock() -> (
+    None
+):
+    """Review item on PR 771: a thread of the parent may hold the process's
+    publication lock at a fork. That thread does not exist in the child, whose first
+    publication must not wait for it for ever."""
+    lock = repository_module._publication_write_lock  # pyright: ignore[reportPrivateUsage]  # the inherited lock is the subject
+    job = cp.make_job("forked", 1)
+    taken, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with lock:
+            taken.set()
+            _ = release.wait(30)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    assert taken.wait(10)
+    try:
+        with warnings.catch_warnings():
+            # Python warns of a fork with threads: that is what is tested.
+            warnings.simplefilter("ignore")
+            pid = os.fork()
+        if pid == 0:  # the child: never returns to pytest
+            code = 1
+            try:
+                # In memory: a store whose runtime the parent started may not
+                # survive a fork, and the lock, not the store, is the subject.
+                database = InMemoryArrowDatabase()
+                published = PipelineRepository(database).publish(job)
+                code = 0 if published.version == 1 else 2
+            except BaseException:  # noqa: BLE001  # reported by the parent's status
+                traceback.print_exc()
+            finally:
+                os._exit(code)
+        status: int | None = None
+        for _ in range(3000):
+            done, found = os.waitpid(pid, os.WNOHANG)
+            if done:
+                status = os.waitstatus_to_exitcode(found)
+                break
+            time.sleep(0.01)
+        if status is None:
+            os.kill(pid, signal.SIGKILL)
+            _ = os.waitpid(pid, 0)
+        assert status == 0, "the child waited for the lock" if status is None else ""
+    finally:
+        release.set()
+        holder.join(10)

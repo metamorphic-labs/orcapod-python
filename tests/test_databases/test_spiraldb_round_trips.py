@@ -25,6 +25,7 @@ from orcapod.databases.spiraldb_keyed import (
     identity as spiral_database_identity,
 )
 from orcapod.databases.spiraldb_keyed.tables import RunState, SpiralDBTables
+from orcapod.databases.write_lock import NoWriteLock
 from orcapod.databases.spiraldb_keyed.write_scope import database_writes
 from orcapod.types import CacheMode
 from tests.test_databases import fake_spiral_sdk as fake
@@ -43,6 +44,10 @@ pytestmark = [
         "ignore::orcapod.core.data_tags.DataTagMaterializationWarning"
     ),
 ]
+
+
+class _SharedLock(NoWriteLock):
+    """A shared ``WriteLock`` for the tests: a type other than ``NoWriteLock``."""
 
 
 @dataclass(frozen=True)
@@ -337,6 +342,57 @@ def test_rows_read_from_a_snapshot_older_than_an_append_are_not_kept(
             b"a",
             b"b",
         ]
+
+
+@pytest.mark.usefixtures("root")
+def test_rows_read_across_the_lock_acquisition_are_not_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A whole read opened before the scope acquired a shared write lock, and ended
+    after it, keeps nothing: another process may have written meanwhile, and the
+    next key check must see that write (review item on PR 771, ITL-2257)."""
+    db = _database(write_lock=_SharedLock())
+    path = ("fn", "rdb_v1")
+    db.add_records(path, _key_rows("a"), record_id_column="__record_id", flush=True)
+    # The stored form of key ``k``, written in another dataset to be appended to
+    # this one as another process would, outside this process's scope.
+    staging = _database("staging")
+    staging.add_records(
+        path, _key_rows("k"), record_id_column="__record_id", flush=True
+    )
+    staging_tables = staging._spiral  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(staging_tables, SpiralDBTables)
+    name = staging_tables.table_name(path)
+    stored_k = fake.FakeClient().keyed_table("p", "staging", name).scan().to_table()
+    scan = fake.FakeKeyedTable.scan
+
+    def write_in_another_process() -> None:
+        """Commit key ``k`` from a writer outside this scope."""
+        _ = fake.FakeClient().keyed_table("p", "d", name).append(stored_k)
+
+    with database_writes([db]):
+        tables = db._spiral  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(tables, SpiralDBTables)
+        state = tables._run_state  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(state, RunState)
+
+        def scan_across_the_acquisition(
+            table: fake.FakeKeyedTable, columns: list[str] | None = None, **kwargs: Any
+        ) -> fake.FakeScan:
+            """Open the first whole scan, then let another writer commit and the
+            scope acquire its lock (as another thread would) before it ends."""
+            old = scan(table, columns, **kwargs)
+            if columns is None and kwargs.get("limit") is None:
+                monkeypatch.setattr(fake.FakeKeyedTable, "scan", scan)
+                write_in_another_process()
+                assert state.acquire_lock()
+            return old
+
+        monkeypatch.setattr(fake.FakeKeyedTable, "scan", scan_across_the_acquisition)
+        old = db.get_all_records(path, record_id_column="__record_id")
+        assert old is not None and old["__record_id"].to_pylist() == [b"a"]
+        assert state.rows_by_table == {}
+        assert tables.holds_record_id(tables.table_name(path), b"k") is True
 
 
 @pytest.mark.usefixtures("root")
