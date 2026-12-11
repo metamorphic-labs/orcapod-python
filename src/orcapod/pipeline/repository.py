@@ -509,7 +509,9 @@ class PipelineRepository:
                 (as ``job.run`` refuses; ITL-2208, ITL-2210); nothing is written
                 then.
         """
-        publication = self._publish(job, name, author, description)
+        publication = self._publish(
+            job, name, author, description, keep_restrictions=keep_restrictions
+        )
         # The job records what it was last published as (ITL-2260). Kept in this
         # one place so that the publish-side record can be dropped on its own.
         job._publication = publication  # pyright: ignore[reportPrivateUsage]  # the record of this publish
@@ -521,6 +523,8 @@ class PipelineRepository:
         name: str | tuple[str, ...] | None,
         author: str | None,
         description: str | None,
+        *,
+        keep_restrictions: bool,
     ) -> PipelinePublication:
         """Publish a saved snapshot and return its publication (see ``publish``)."""
         job._refuse_if_interrupted("publish")  # pyright: ignore[reportPrivateUsage]  # a marked job may be partly changed (ITL-2208, ITL-2210)
