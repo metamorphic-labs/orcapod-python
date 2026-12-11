@@ -32,7 +32,7 @@ from orcapod.errors import (
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.pipeline import key_demand
 from orcapod.sources import ArrowTableSource, DictSource, SpiralDBTableSource
-from orcapod.types import CacheMode, col
+from orcapod.types import CacheMode, Condition, col, cols
 from tests.test_databases import fake_spiral_sdk as fake
 
 _GROUPS = ("A", "B", "C", "D")
@@ -592,29 +592,40 @@ def test_typed_join_keys_with_nulls_match_the_whole_read(
     first, second = values
     table = pa.table(
         {
-            "row_key": [1, 2, 3, 4],
-            "key": pa.array([first, second, first, second], arrow_type),
-            "probe": ["A", "A", "B", "B"],
-            "unit": [1, 2, 1, 2],
-            "value": [10, 20, 30, 40],
+            "row_key": [1, 2, 3, 4, 5],
+            "key": pa.array([first, second, first, second, second], arrow_type),
+            "probe": ["A", "A", "B", "B", "A"],
+            "unit": [1, 2, 1, 2, 1],
+            "value": [10, 20, 30, 40, 50],
         }
     )
     primary = ("probe", "unit", "row_key") if multiple else ("row_key",)
     _write_key_table(project, table, primary)
 
+    restrictions: list[Condition] = []
+    where = SpiralDBTableSource.where
+
+    def capture_where(
+        source: SpiralDBTableSource, condition: Condition
+    ) -> SpiralDBTableSource:
+        restrictions.append(condition)
+        return where(source, condition)
+
+    monkeypatch.setattr(SpiralDBTableSource, "where", capture_where)
+
     def steps(_small_input: Any) -> None:
         tags = ["unit", "key", "probe"] if multiple else ["key"]
         small_table = pa.table(
             {
-                "note": ["wanted", "null"],
-                "unit": [1, 2],
-                "key": pa.array([first, None], arrow_type),
-                "probe": ["A", "B"],
-                "weight": [0.5, 0.75],
+                "note": ["wanted", "null", "also wanted"],
+                "unit": [1, 2, 2],
+                "key": pa.array([first, None, second], arrow_type),
+                "probe": ["A", "B", "B"],
+                "weight": [0.5, 0.75, 1.0],
             }
         )
         if not multiple:
-            small_table = small_table.select(["note", "key", "weight"])
+            small_table = small_table.slice(0, 2).select(["note", "key", "weight"])
         other = ArrowTableSource(
             small_table,
             tag_columns=tags,
@@ -631,11 +642,21 @@ def test_typed_join_keys_with_nulls_match_the_whole_read(
         other.join(big, label="view")
 
     got, whole = _compare(monkeypatch, steps, route)
-    expected_matches = 1 if multiple else 2
+    expected_matches = 2
     assert len(got["rows"]["view"]) == expected_matches
     (scan,) = got["scans"]
     (full_scan,) = whole["scans"]
-    assert scan.rows_read == expected_matches
+    if multiple:
+        # The scan can return a superset of the requested tuples within these prefixes.
+        assert scan.rows_read == 3
+        first_key, second_key = pa.array(values, arrow_type).to_pylist()
+        assert restrictions == [
+            cols("probe", "unit", "key").is_in(
+                [("A", 1, first_key), ("B", 2, second_key)]
+            )
+        ]
+    else:
+        assert scan.rows_read == expected_matches
     assert full_scan.rows_read == table.num_rows
     assert (scan.key_ranges is not None) == multiple
 
@@ -714,22 +735,29 @@ def test_mismatched_join_key_types_are_refused_with_or_without_pushdown(
 
 @pytest.mark.parametrize("route", ["sync", "async"])
 @pytest.mark.parametrize(
-    ("record_id_columns", "values", "message"),
+    ("primary", "record_id_columns", "values", "message"),
     [
-        (("rid",), [7, 7], "key values must be unique"),
-        (("row_key", "rid"), [7, None], "null"),
+        (("row_key",), ("rid",), [7, 7], "key values must be unique"),
+        (("row_key",), ("row_key", "rid"), [7, None], "null"),
+        (
+            ("key", "rid"),
+            None,
+            pa.array([0, 320_000_000_000_000_000], pa.timestamp("us")),
+            "outside years 1 to 9999",
+        ),
     ],
-    ids=["duplicate-custom-id", "null-extra-id-column"],
+    ids=["duplicate-custom-id", "null-extra-id-column", "timestamp-primary-key"],
 )
 def test_the_join_does_not_skip_source_record_id_validation(
     project: fake.ExternalProject,
     route: Route,
-    record_id_columns: tuple[str, ...],
-    values: list[int | None],
+    primary: tuple[str, ...],
+    record_id_columns: tuple[str, ...] | None,
+    values: list[int | None] | pa.Array[Any],
     message: str,
 ) -> None:
     table = pa.table({"row_key": [1, 2], "rid": values, "key": ["wanted", "other"]})
-    _write_key_table(project, table, ("row_key",))
+    _write_key_table(project, table, primary)
     orchestrator = (
         SyncPipelineOrchestrator if route == "sync" else AsyncPipelineOrchestrator
     )

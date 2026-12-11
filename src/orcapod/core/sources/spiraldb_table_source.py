@@ -1675,10 +1675,12 @@ class SpiralDBTableSource(RootSource):
         record_keys = set(self._key_columns)
         if not primary_key or not primary_key <= record_keys:
             return False
-        # Additional ID columns can still fail validation outside the narrowed scan.
-        for name in record_keys - primary_key:
+        # A narrowed scan can hide out-of-range temporal IDs or null extra ID columns.
+        for name in record_keys:
             field = self._table_schema.field(name)
-            if field.nullable or pa.types.is_temporal(field.type):
+            if pa.types.is_temporal(field.type) or (
+                name not in primary_key and field.nullable
+            ):
                 return False
         return True
 
