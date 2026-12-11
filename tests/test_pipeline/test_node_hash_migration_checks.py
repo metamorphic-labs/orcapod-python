@@ -10,6 +10,7 @@ what a run fills on its own (recording time, run id, ``__computed``).
 
 from __future__ import annotations
 
+import json
 import shutil
 from collections.abc import Iterator
 from pathlib import Path
@@ -20,6 +21,7 @@ import pyarrow.compute as pc
 import pytest
 
 from orcapod import PipelineJob
+from orcapod.core.sources import CSVSource
 from orcapod.databases import DeltaTableDatabase
 from orcapod.errors import TableListingNotSupportedError
 from orcapod.pipeline import serialization
@@ -503,6 +505,59 @@ def test_an_earlier_table_at_another_path_is_reported_never_read(
         for p in DeltaTableDatabase(root / "db").list_table_paths()
         if p[-1] == "pdb_v3" and p[1] == "combine"
     ]
+
+
+def test_content_scoped_tables_are_found_at_the_saved_runs_path(
+    tmp_path: Path,
+) -> None:
+    """With ``table_scope="content_hash"`` a node's table path holds the saved run's
+    content hash. A slot rebuilt on load with another identity (here a CSV file
+    named like the run's in-memory source) gives the node another live content
+    hash; the migration still reads and writes the tables at the saved run's path
+    (review of PR 764, the item at ``node_hash_migration.py:497``)."""
+    root = _copy(scenario.FIXTURE, tmp_path / "store")
+    path = root / "job_a.json"
+    saved: dict[str, Any] = json.loads(path.read_text())
+    for descriptor in saved["pipeline"]["nodes"].values():
+        if descriptor.get("label") in ("fn", "sel"):
+            descriptor["table_scope"] = "content_hash"
+    units = root / "units.csv"
+    units.write_text("subject,session,x,w,label\nm1,1,10,0.5,p\n")
+    saved["bindings"]["sources"]["a"] = CSVSource(
+        str(units),
+        tag_columns=["subject", "session"],
+        tag_only_columns=True,
+        source_id="units",
+        schema=pa.schema([*scenario.TAGS, *scenario.DATA]),
+    ).to_config()
+    path.write_text(json.dumps(saved))
+    run_hashes = saved["run"]["node_job_content_hashes"]
+    database = DeltaTableDatabase(root / "db")
+    earlier = {
+        "fn": next(p for p in database.list_table_paths() if p[1] == "combine"),
+        "sel": next(
+            p
+            for p in database.list_table_paths()
+            if p[-1] == "odb_v3" and p[2].startswith("973debf9")
+        ),
+    }
+    for label, table in earlier.items():
+        instance = "instance:" + ContentHash.from_string(run_hashes[label]).to_hex()
+        folder = root / "db" / Path(*table[:-1])
+        (folder / instance).mkdir()
+        _ = shutil.move(folder / table[-1], folder / instance / table[-1])
+
+    report = migrate_node_hash_layout([path], DeltaTableDatabase(root / "db"))
+
+    reopened = DeltaTableDatabase(root / "db")
+    for label, table in earlier.items():
+        node = _node(report, "job_a.json", label)
+        instance = "instance:" + ContentHash.from_string(run_hashes[label]).to_hex()
+        assert (node.status, node.rows_migrated) == ("migrated", 3), label
+        assert node.old_table == (*table[:-1], instance, table[-1])
+        assert node.new_table is not None and node.new_table[-2] == instance
+        written = reopened.get_committed_records(node.new_table, record_id_column=KEY)
+        assert written is not None and written.num_rows == 3, label
 
 
 # --------------------------------------------------- counts and claims (P2)

@@ -414,6 +414,16 @@ def migrate_node_hash_layout(
 def _report_entry(
     entry: NodeMigration | _Plan, claims: Mapping[int, tuple[tuple[str, ...], int]]
 ) -> NodeMigration:
+    """Return the report entry of a node.
+
+    Args:
+        entry: A node's report entry (returned as it is) or its plan.
+        claims: Each plan's other claimants and the number of rows they share,
+            keyed by the plan's ``id``.
+
+    Returns:
+        The node's report entry.
+    """
     if isinstance(entry, NodeMigration):
         return entry
     claimed_from, rows_claimed = claims[id(entry)]
@@ -494,7 +504,13 @@ def _plan_job(path: str, job: PipelineJob) -> Iterable[NodeMigration | _Plan]:
                 skipped=NODE_NO_RUN,
             )
             continue
-        base = tuple(node.node_identity_path)
+        # The table the saved run wrote: with table_scope="content_hash" its path
+        # holds the run's content hash, which a source rebuilt on load with another
+        # identity no longer gives (review of PR 764).
+        if isinstance(node, OperatorJobNode):
+            base = tuple(node._stored_view_table_path[:-1])  # pyright: ignore[reportPrivateUsage]  # the saved run's table
+        else:
+            base = tuple(node._saved_view_pipeline_path(node._saved_view_hash)[:-1])  # pyright: ignore[reportPrivateUsage]  # the saved run's table
         old_path, new_path = base + (old_layout,), base + (new_layout,)
         if base[: len(name_path)] != name_path or not name_path:
             raise NodeHashMigrationError(
@@ -606,6 +622,11 @@ def _token_texts(value: object) -> Iterable[str]:
 
 
 def _function_type_ids() -> set[str]:
+    """Return the data function type ids a source info token's source can name.
+
+    The serialization registries are initialized first; the ids are the keys of
+    ``DATA_FUNCTION_REGISTRY``.
+    """
     from orcapod.pipeline import serialization
 
     serialization._ensure_registries()  # pyright: ignore[reportPrivateUsage]  # the data function types a token's source can name
@@ -769,6 +790,15 @@ def _operator_preimage(rows: pa.Table, node_hash: bytes | None) -> pa.Table:
 
 
 def _keys_of(hasher: ArrowHasherProtocol, preimage: pa.Table) -> list[bytes]:
+    """Return the operator row key of each row of ``preimage``, in row order.
+
+    Args:
+        hasher: The node's Arrow hasher.
+        preimage: Rows as ``operator_row_preimage`` (or its earlier form) gives them.
+
+    Returns:
+        One key per row, aligned with the rows of ``preimage``.
+    """
     return [
         operator_row_key(hasher, preimage.slice(index, 1))
         for index in range(preimage.num_rows)
@@ -851,8 +881,19 @@ def _earlier_keys_of_current_rows(plan: _Plan, rows: pa.Table) -> list[bytes | N
     return keys
 
 
-# A row's own key columns, which a carried row's value differs in by design.
 def _key_columns(kind: Literal["function", "operator"]) -> tuple[str, ...]:
+    """Return the columns a carried row differs in from its earlier row by design.
+
+    A function row's row key, record id and node hash; an operator row's row key
+    and node hash. Every other column is compared bit for bit when an earlier row
+    is matched to a current one.
+
+    Args:
+        kind: The node's kind.
+
+    Returns:
+        The column names.
+    """
     if kind == "function":
         return (_ROW_KEY, row_ids.RECORD_ID_COL, constants.NODE_HASH_COL)
     return (_ROW_KEY, constants.NODE_HASH_COL)
