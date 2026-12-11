@@ -17,6 +17,15 @@ if TYPE_CHECKING:
 # Guard flag: cloudpickle Logger dispatch is registered at most once per process.
 _cloudpickle_dispatch_registered = False
 
+_NATIVE_THREAD_ENV_VARS = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "BLIS_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+)
+
 
 class RayExecutor(PythonFunctionExecutorBase):
     """Executor that dispatches Python data functions to a Ray cluster.
@@ -52,6 +61,7 @@ class RayExecutor(PythonFunctionExecutorBase):
         num_cpus: int | None = None,
         num_gpus: int | None = None,
         resources: dict[str, float] | None = None,
+        native_threads_per_worker: int | None = None,
         **ray_remote_opts: Any,
     ) -> None:
         """Create a RayExecutor.
@@ -64,19 +74,28 @@ class RayExecutor(PythonFunctionExecutorBase):
             runtime_env: Runtime environment configuration passed to
                 ``ray.init()``.  Supports ``py_modules`` (as module
                 objects or paths), ``pip``, ``working_dir``, ``env_vars``,
-                etc.  Applied cluster-wide at init time — not per-task —
-                so that dependencies are set up once rather than on every
-                remote call.
+                etc. Applied to the Ray job at initialization.
             num_cpus: Number of CPUs to request per remote task.  Passed
                 directly to ``ray.remote(num_cpus=...)``.
             num_gpus: Number of GPUs to request per remote task.  Passed
                 directly to ``ray.remote(num_gpus=...)``.
             resources: Custom resource requirements dict forwarded to
                 ``ray.remote(resources=...)``.
+            native_threads_per_worker: Positive thread limit supplied to native
+                libraries in Ray workers through their startup environment.
+                Overrides the corresponding job environment variables for this
+                executor's tasks. ``None`` uses Ray's existing behavior.
             **ray_remote_opts: Any additional keyword arguments accepted by
                 ``ray.remote()`` (e.g. ``memory``, ``max_calls``,
                 ``accelerator_type``).
         """
+        if native_threads_per_worker is not None and (
+            type(native_threads_per_worker) is not int or native_threads_per_worker < 1
+        ):
+            raise ValueError(
+                "native_threads_per_worker must be a positive integer or None"
+            )
+
         try:
             import ray  # noqa: F401
         except ImportError as exc:
@@ -87,6 +106,7 @@ class RayExecutor(PythonFunctionExecutorBase):
 
         self._ray_address = ray_address
         self._runtime_env = runtime_env
+        self._native_threads_per_worker: int | None = native_threads_per_worker
 
         # Collect all remote opts into a single dict so that arbitrary Ray
         # options (memory, max_calls, accelerator_type, label_selector, …)
@@ -168,8 +188,15 @@ class RayExecutor(PythonFunctionExecutorBase):
         return True
 
     def _build_remote_opts(self) -> dict[str, Any]:
-        """Return a copy of the Ray remote options dict."""
-        return dict(self._remote_opts)
+        """Return Ray task options including the worker environment overrides."""
+        opts = dict(self._remote_opts)
+        if self._native_threads_per_worker is not None:
+            limit = str(self._native_threads_per_worker)
+            # Ray merges task env_vars key by key into the job runtime environment.
+            opts["runtime_env"] = {
+                "env_vars": dict.fromkeys(_NATIVE_THREAD_ENV_VARS, limit)
+            }
+        return opts
 
     def return_container_options(self, container: type) -> dict[str, object]:
         """Request that the Ray worker check the output container before transport."""
@@ -358,15 +385,15 @@ class RayExecutor(PythonFunctionExecutorBase):
     def with_options(self, **opts: Any) -> RayExecutor:
         """Return a new ``RayExecutor`` with the given options merged in.
 
-        The returned executor shares the same ``ray_address`` and
-        ``runtime_env``.  All opts are passed through to
-        ``ray.remote()``/``.options()`` as-is — no keys are hardcoded,
-        so any option Ray supports (``num_cpus``, ``num_gpus``,
-        ``memory``, ``max_calls``, ``accelerator_type``,
-        ``label_selector``, …) can be used.  Node-level opts override
-        pipeline-level defaults.
+        The returned executor inherits ``ray_address``, ``runtime_env``, and
+        ``native_threads_per_worker`` unless overridden. Other opts are passed
+        through to Ray (e.g. ``num_cpus``, ``memory``, ``label_selector``).
+        Node-level opts override pipeline-level defaults.
         """
         merged = {**self._remote_opts, **opts}
+        _ = merged.setdefault(
+            "native_threads_per_worker", self._native_threads_per_worker
+        )
         # Pop constructor-level keys so they don't collide with the explicit
         # keyword arguments below.
         ray_address = merged.pop("ray_address", self._ray_address)

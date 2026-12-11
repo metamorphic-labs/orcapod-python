@@ -19,6 +19,7 @@ import pyarrow as pa
 from typing_extensions import override
 
 from orcapod.core.base import TraceableBase
+from orcapod.core.nodes.marked_job_refusal import clean_up_after_refusal
 from orcapod.core.nodes.staleness import RunHoldingNode
 import orcapod.core.row_ids as row_ids
 from orcapod.core.nodes.function_node import (
@@ -1068,6 +1069,7 @@ class SideEffectNode(StreamBase):
         all_info: bool = False,
     ) -> pa.Table:
         """Collect all rows from ``iter_data()`` into an Arrow table."""
+        self._refuse_if_job_marked("read a node of")
         column_config = ColumnConfig.handle_config(columns, all_info=all_info)
         return _table_of_rows(
             self.iter_data(),
@@ -1172,6 +1174,7 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
         Its next ``run()`` (or job run) delivers again what its invocation log does not
         record (every row without ``track_completion``) (ITL-1095).
         """
+        self._refuse_if_job_marked("change a node of")
         self._held_rows = None
         self._run_load_only = False
         self._set_modified_time(None)
@@ -1241,6 +1244,7 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
             UnstorableColumnError: If the database cannot store a column, naming
                 this node.
         """
+        self._refuse_if_job_marked("read a node of")
         require_storable_path(
             pipeline_database, self._invocation_log_path, node_label=self.label
         )
@@ -1264,6 +1268,7 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
             pipeline_database: Pre-scoped pipeline DB (at pipeline root),
                 or ``None`` to detach.
         """
+        self._refuse_if_job_marked("change a node of")
         if pipeline_database is not None:
             # A database that cannot store the invocation log refuses it now,
             # before anything is delivered or changes (ITL-1162).
@@ -1313,6 +1318,7 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
             SideEffectLogDataContextError: If the invocation log holds deliveries
                 logged under another data context; nothing is delivered then.
         """
+        self._refuse_if_job_marked("run")
         from orcapod.core.output_bindings import capture_output_bindings
 
         # The checker cannot match the side-effect node's mixin against the protocol.
@@ -1399,10 +1405,13 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
 
         Held rows go stale, and are dropped, when an upstream changed after the run: the
         judgement ``FunctionJobNode`` uses for the rows it holds.
+
+        The ordinary walk comes first, held rows or not: an upstream job a later
+        interruption marked refuses the read (ITL-2210), which ``is_stale`` (an
+        inspection) does not.
         """
-        if self._held_rows is None:
-            self._require_live_bindings()
-        elif self.is_stale:
+        self._require_live_bindings()
+        if self._held_rows is not None and self.is_stale:
             self._held_rows = None
         return self._held_rows
 
@@ -1420,6 +1429,7 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
         job has not run, the last run raised, or an upstream changed since), there are
         no rows. ``run()`` or ``job.run()`` delivers.
         """
+        self._refuse_if_job_marked("read a node of")
         yield from self._current_rows() or ()
 
     def held_row_count(self) -> int:
@@ -1428,7 +1438,13 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
         Returns:
             The row count; 0 with no rows from a completed run, as ``iter_data``.
         """
-        return len(self._current_rows() or ())
+        # An inspection: it counts what is held and drops nothing (ITL-2210).
+        if self._held_rows is None:
+            self._require_live_bindings(inspecting=True)
+            return 0
+        if self.is_stale:
+            return 0
+        return len(self._held_rows)
 
     @override
     def head(
@@ -1446,6 +1462,7 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
         polling a source, no columns either: ``head`` never polls. See
         ``StreamBase.head``.
         """
+        self._refuse_if_job_marked("read a node of")
         check_head_size(n)
         config = ColumnConfig.handle_config(columns, all_info=all_info)
         rows = self._current_rows()
@@ -1517,6 +1534,7 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
             SourceSpecMismatchError: If a bound source now depends on a bindable slot
                 or the live inputs contain a cycle (ITL-1559).
         """
+        self._refuse_if_job_marked("run")
         import sys
 
         skipped = run_job_node(
@@ -1595,6 +1613,12 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
         Raises:
             ValueError: If ``inputs`` does not contain exactly one channel.
         """
+        try:
+            self._refuse_if_job_marked("run")
+        except BaseException as error:
+            # The output is closed, so no reader waits on a refused run (ITL-2210).
+            await clean_up_after_refusal(error, lambda: output.close())
+            raise
         if len(inputs) != 1:
             raise ValueError(
                 f"SideEffectJobNode.async_execute expects exactly 1 input channel; "
